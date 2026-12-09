@@ -7,6 +7,7 @@ import { registerStagingBootstrapRoutes } from "./staging-bootstrap-route";
 import { handleQueue } from "./events/consumer";
 import { resolveHttpPrincipal } from "./http-principal";
 import { registerControlPlaneRoutes } from "./control-plane";
+import { registerMcpRoutes } from "./mcp-route";
 import { registerWorkflowStartRoutes } from "./workflow-start-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 
@@ -296,6 +297,7 @@ registerHumanBootstrapRoutes(app);
 registerWorkflowStartRoutes(app);
 registerStagingBootstrapRoutes(app);
 registerControlPlaneRoutes(app);
+registerMcpRoutes(app);
 
 app.notFound((c) =>
   c.json(
