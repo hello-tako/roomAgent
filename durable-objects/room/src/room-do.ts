@@ -30,6 +30,7 @@ interface RoomEnv {
 }
 
 type RoomActorType = "human" | "employee";
+type EventActorType = RoomActorType | "system";
 
 interface ActorCommand {
   orgId: string;
@@ -40,6 +41,20 @@ interface ActorCommand {
 
 export interface RoomMembershipCommand extends ActorCommand {
   employeeId: string;
+}
+
+export type RoomControlAction = "pause" | "resume" | "mute_agent" | "unmute_agent" | "kick_agent";
+
+export interface RoomControlCommand extends ActorCommand {
+  action: RoomControlAction;
+  employeeId?: string | null;
+  reason?: string | null;
+}
+
+export interface RoomLimitsCommand extends ActorCommand {
+  turnCap?: number;
+  turnCapCooldownMs?: number;
+  agentRatePerMin?: number;
 }
 
 export interface RoomReadCommand extends ActorCommand {
@@ -87,6 +102,7 @@ export interface RoomDecision {
 export interface RoomMutation extends RoomDecision {
   event: RoomEnvelope | null;
   duplicate: boolean;
+  retryAfterMs?: number;
 }
 
 export interface RoomLog extends RoomDecision {
@@ -276,6 +292,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         .run();
     } catch (error) {
       if (alreadyMember(error)) {
+        this.upsertLocalMember(command.employeeId, membershipId, "active", at, null);
         return { ...allow(this.seq()), event: null, duplicate: true };
       }
       if (tenantMismatch(error)) {
@@ -283,6 +300,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       throw error;
     }
+    this.upsertLocalMember(command.employeeId, membershipId, "active", at, null);
     const applied = this.append({
       type: "member.joined",
       actorType: command.actorType,
@@ -318,6 +336,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return { ...allow(opened.seq), event: null, duplicate: true };
     }
     const at = new Date().toISOString();
+    this.ctx.storage.sql.exec(
+      `UPDATE members SET status = 'left', left_at = ? WHERE employee_id = ?`,
+      at,
+      command.employeeId,
+    );
     await this.env.DB.prepare(
       `UPDATE room_memberships
        SET status = 'left', left_at = ?
@@ -343,6 +366,317 @@ export class RoomDO extends DurableObject<RoomEnv> {
     await this.project(command.orgId, command.roomId, applied);
     this.broadcast(applied.envelope);
     this.revokeSockets(command.employeeId, "MEMBERSHIP_LEFT");
+    return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  async isMember(input: { orgId: string; roomId: string; employeeId: string }): Promise<{
+    decision: "ALLOW" | "DENY";
+    isMember: boolean;
+    roomState: "active" | "paused";
+  }> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      input.roomId !== bound.roomId ||
+      !isId(input.employeeId, "emp")
+    ) {
+      return { decision: "DENY", isMember: false, roomState: "active" };
+    }
+    const active = await this.activeMembership(input.orgId, input.roomId, input.employeeId);
+    return {
+      decision: "ALLOW",
+      isMember: active !== null,
+      roomState: this.currentRoomState(),
+    };
+  }
+
+  async applyControl(
+    command: RoomControlCommand,
+  ): Promise<RoomMutation & { roomState: "active" | "paused" }> {
+    if (command.actorType !== "human") {
+      return {
+        ...deny("NO_PERMISSION", this.seq()),
+        event: null,
+        duplicate: false,
+        roomState: this.currentRoomState(),
+      };
+    }
+    const opened = await this.open(command, "agent.remove");
+    if (opened.decision === "DENY") {
+      return { ...opened, event: null, duplicate: false, roomState: this.currentRoomState() };
+    }
+    const at = new Date().toISOString();
+    const reason =
+      typeof command.reason === "string" && command.reason.trim()
+        ? command.reason.trim().slice(0, 500)
+        : null;
+
+    if (command.action === "pause") {
+      this.ensureRoomStateRow();
+      this.ctx.storage.sql.exec(
+        `UPDATE room_state SET state = 'paused', paused_by = ?, paused_at = ? WHERE id = 1`,
+        command.actorId,
+        at,
+      );
+      const data: RoomData = { actor_id: command.actorId, actor_type: "human", at };
+      if (reason) data.reason = reason;
+      const applied = this.append({
+        type: "room.paused",
+        actorType: "human",
+        actorId: command.actorId,
+        idempotencyKey: null,
+        data,
+      });
+      if (!applied) {
+        return {
+          ...deny("TENANT_BOUNDARY", this.seq()),
+          event: null,
+          duplicate: false,
+          roomState: "paused",
+        };
+      }
+      await this.project(command.orgId, command.roomId, applied);
+      this.broadcast(applied.envelope);
+      return {
+        ...allow(applied.envelope.seq),
+        event: applied.envelope,
+        duplicate: false,
+        roomState: "paused",
+      };
+    }
+
+    if (command.action === "resume") {
+      this.ensureRoomStateRow();
+      this.ctx.storage.sql.exec(
+        `UPDATE room_state SET state = 'active', paused_by = NULL, paused_at = NULL, consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
+      );
+      const applied = this.append({
+        type: "room.resumed",
+        actorType: "human",
+        actorId: command.actorId,
+        idempotencyKey: null,
+        data: { actor_id: command.actorId, actor_type: "human", at },
+      });
+      if (!applied) {
+        return {
+          ...deny("TENANT_BOUNDARY", this.seq()),
+          event: null,
+          duplicate: false,
+          roomState: "active",
+        };
+      }
+      await this.project(command.orgId, command.roomId, applied);
+      this.broadcast(applied.envelope);
+      return {
+        ...allow(applied.envelope.seq),
+        event: applied.envelope,
+        duplicate: false,
+        roomState: "active",
+      };
+    }
+
+    const targetEmployee = command.employeeId ?? null;
+    if (!targetEmployee || !isId(targetEmployee, "emp")) {
+      return {
+        ...deny("INVALID_INPUT", this.seq()),
+        event: null,
+        duplicate: false,
+        roomState: this.currentRoomState(),
+      };
+    }
+
+    if (command.action === "mute_agent") {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO muted_agents (employee_id, muted_by, muted_at) VALUES (?, ?, ?)
+         ON CONFLICT(employee_id) DO UPDATE SET muted_by = excluded.muted_by, muted_at = excluded.muted_at`,
+        targetEmployee,
+        command.actorId,
+        at,
+      );
+      const data: RoomData = {
+        employee_id: targetEmployee,
+        actor_id: command.actorId,
+        actor_type: "human",
+        at,
+      };
+      if (reason) data.reason = reason;
+      const applied = this.append({
+        type: "agent.muted",
+        actorType: "human",
+        actorId: command.actorId,
+        idempotencyKey: null,
+        data,
+      });
+      if (!applied) {
+        return {
+          ...deny("TENANT_BOUNDARY", this.seq()),
+          event: null,
+          duplicate: false,
+          roomState: this.currentRoomState(),
+        };
+      }
+      await this.project(command.orgId, command.roomId, applied);
+      this.broadcast(applied.envelope);
+      return {
+        ...allow(applied.envelope.seq),
+        event: applied.envelope,
+        duplicate: false,
+        roomState: this.currentRoomState(),
+      };
+    }
+
+    if (command.action === "unmute_agent") {
+      this.ctx.storage.sql.exec(`DELETE FROM muted_agents WHERE employee_id = ?`, targetEmployee);
+      const applied = this.append({
+        type: "agent.unmuted",
+        actorType: "human",
+        actorId: command.actorId,
+        idempotencyKey: null,
+        data: { employee_id: targetEmployee, actor_id: command.actorId, actor_type: "human", at },
+      });
+      if (!applied) {
+        return {
+          ...deny("TENANT_BOUNDARY", this.seq()),
+          event: null,
+          duplicate: false,
+          roomState: this.currentRoomState(),
+        };
+      }
+      await this.project(command.orgId, command.roomId, applied);
+      this.broadcast(applied.envelope);
+      return {
+        ...allow(applied.envelope.seq),
+        event: applied.envelope,
+        duplicate: false,
+        roomState: this.currentRoomState(),
+      };
+    }
+
+    if (command.action === "kick_agent") {
+      await this.ensureMembersHydrated(command.orgId, command.roomId);
+      this.ctx.storage.sql.exec(
+        `UPDATE members SET status = 'left', left_at = ? WHERE employee_id = ?`,
+        at,
+        targetEmployee,
+      );
+      this.ctx.storage.sql.exec(`DELETE FROM muted_agents WHERE employee_id = ?`, targetEmployee);
+      await this.env.DB.prepare(
+        `UPDATE room_memberships
+         SET status = 'left', left_at = ?
+         WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+      )
+        .bind(at, command.orgId, command.roomId, targetEmployee)
+        .run();
+      await this.env.AGENT.getByName(`agent:${command.orgId}:${targetEmployee}`).revokeAllSessions({
+        orgId: command.orgId,
+        actorType: "human",
+        actorId: command.actorId,
+        employeeId: targetEmployee,
+      });
+      const data: RoomData = {
+        employee_id: targetEmployee,
+        actor_id: command.actorId,
+        actor_type: "human",
+        kicked: true,
+        at,
+      };
+      if (reason) data.reason = reason;
+      const applied = this.append({
+        type: "member.left",
+        actorType: "human",
+        actorId: command.actorId,
+        idempotencyKey: null,
+        data,
+      });
+      if (!applied) {
+        return {
+          ...deny("TENANT_BOUNDARY", this.seq()),
+          event: null,
+          duplicate: false,
+          roomState: this.currentRoomState(),
+        };
+      }
+      await this.project(command.orgId, command.roomId, applied);
+      this.broadcast(applied.envelope);
+      this.revokeSockets(targetEmployee, "AGENT_KICKED");
+      return {
+        ...allow(applied.envelope.seq),
+        event: applied.envelope,
+        duplicate: false,
+        roomState: this.currentRoomState(),
+      };
+    }
+
+    return {
+      ...deny("INVALID_INPUT", this.seq()),
+      event: null,
+      duplicate: false,
+      roomState: this.currentRoomState(),
+    };
+  }
+
+  async configureLimits(command: RoomLimitsCommand): Promise<RoomDecision> {
+    if (command.actorType !== "human") {
+      return deny("NO_PERMISSION", this.seq());
+    }
+    const opened = await this.open(command, "agent.remove");
+    if (opened.decision === "DENY") {
+      return opened;
+    }
+    const current = this.roomConfig();
+    const turnCap = command.turnCap ?? current.turnCap;
+    const turnCapCooldownMs = command.turnCapCooldownMs ?? current.turnCapCooldownMs;
+    const agentRatePerMin = command.agentRatePerMin ?? current.agentRatePerMin;
+    if (
+      !Number.isInteger(turnCap) ||
+      turnCap < 1 ||
+      turnCap > 100 ||
+      !Number.isInteger(turnCapCooldownMs) ||
+      turnCapCooldownMs < 1_000 ||
+      turnCapCooldownMs > 86_400_000 ||
+      !Number.isInteger(agentRatePerMin) ||
+      agentRatePerMin < 1 ||
+      agentRatePerMin > 1_000
+    ) {
+      return deny("INVALID_INPUT", this.seq());
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO room_config (id, turn_cap, turn_cap_cooldown_ms, agent_rate_per_min)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         turn_cap = excluded.turn_cap,
+         turn_cap_cooldown_ms = excluded.turn_cap_cooldown_ms,
+         agent_rate_per_min = excluded.agent_rate_per_min`,
+      turnCap,
+      turnCapCooldownMs,
+      agentRatePerMin,
+    );
+    return allow(this.seq());
+  }
+
+  async emitSystemEvent(input: {
+    orgId: string;
+    roomId: string;
+    type: string;
+    data: RoomData;
+  }): Promise<RoomMutation> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || input.roomId !== bound.roomId) {
+      return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+    }
+    const applied = this.append({
+      type: input.type,
+      actorType: "system",
+      actorId: "system",
+      idempotencyKey: null,
+      data: input.data,
+    });
+    if (!applied) {
+      return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+    }
+    await this.project(input.orgId, input.roomId, applied);
+    this.broadcast(applied.envelope);
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
   }
 
@@ -380,7 +714,26 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       return { ...allow(existing.seq), event: existing, duplicate: true };
     }
+    const nowMs = Date.now();
     if (command.actorType === "employee") {
+      if (this.currentRoomState() === "paused") {
+        return { ...deny("ROOM_PAUSED", this.seq()), event: null, duplicate: false };
+      }
+      if (this.isAgentMuted(command.actorId)) {
+        return { ...deny("AGENT_MUTED", this.seq()), event: null, duplicate: false };
+      }
+      const rateLimit = this.checkAgentRateLimit(command.actorId, nowMs);
+      if (rateLimit.limited) {
+        return {
+          ...deny("RATE_LIMITED", this.seq()),
+          event: null,
+          duplicate: false,
+          retryAfterMs: rateLimit.retryAfterMs,
+        };
+      }
+      if (this.isTurnCapTripped(nowMs)) {
+        return { ...deny("TURN_CAP", this.seq()), event: null, duplicate: false };
+      }
       const agent = await this.env.AGENT.getByName(
         `agent:${command.orgId}:${command.actorId}`,
       ).snapshot({
@@ -408,13 +761,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
       actor_type: command.actorType,
       body,
       idempotency_key: key,
-      at: new Date().toISOString(),
+      at: new Date(nowMs).toISOString(),
     };
     if (mentionsJson !== null) data.mentions_json = mentionsJson;
     if (replyToSeq !== null) data.reply_to_seq = replyToSeq;
     if (taskId !== null) data.task_id = taskId;
     if (attachmentsJson !== null) data.attachments_json = attachmentsJson;
-    return this.publish({
+    const published = await this.publish({
       type: "message.created",
       actorType: command.actorType,
       actorId: command.actorId,
@@ -423,6 +776,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
       orgId: command.orgId,
       roomId: command.roomId,
     });
+    if (published.decision === "ALLOW" && !published.duplicate) {
+      if (command.actorType === "employee") {
+        this.recordAgentMessageMetrics(command.actorId, nowMs);
+      } else {
+        this.resetTurnCap();
+      }
+    }
+    return published;
   }
 
   async publishTask(command: RoomTaskCommand): Promise<RoomMutation> {
@@ -535,7 +896,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ...opened,
         events: [],
         nextSeq: opened.seq,
-        roomState: "active",
+        roomState: this.currentRoomState(),
         truncated: false,
       };
     }
@@ -545,7 +906,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ...member,
         events: [],
         nextSeq: member.seq,
-        roomState: "active",
+        roomState: this.currentRoomState(),
         truncated: false,
       };
     }
@@ -554,7 +915,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ...deny("INVALID_SEQUENCE", opened.seq),
         events: [],
         nextSeq: opened.seq,
-        roomState: "active",
+        roomState: this.currentRoomState(),
         truncated: false,
       };
     }
@@ -582,7 +943,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ...allow(headSeq),
         events,
         nextSeq: headSeq,
-        roomState: "active",
+        roomState: this.currentRoomState(),
         truncated: true,
       };
     }
@@ -592,7 +953,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ...allow(headSeq),
         events,
         nextSeq: events.length > 0 ? events[events.length - 1]!.seq : headSeq,
-        roomState: "active",
+        roomState: this.currentRoomState(),
         truncated: false,
       };
     }
@@ -601,7 +962,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ...deny("RATE_LIMITED", headSeq),
         events: [],
         nextSeq: headSeq,
-        roomState: "active",
+        roomState: this.currentRoomState(),
         truncated: false,
       };
     }
@@ -613,7 +974,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       events,
       nextSeq:
         events.length > 0 ? events[events.length - 1]!.seq : Math.max(latestSeq, command.sinceSeq),
-      roomState: "active",
+      roomState: this.currentRoomState(),
       truncated: false,
     };
   }
@@ -1289,17 +1650,82 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return row.status === "suspended" ? "suspended" : "active";
   }
 
+  private async ensureMembersHydrated(orgId: string, roomId: string): Promise<void> {
+    const synced = this.ctx.storage.sql
+      .exec<{ hydrated: number }>(`SELECT hydrated FROM member_sync WHERE id = 1`)
+      .toArray()[0];
+    if (synced?.hydrated === 1) {
+      return;
+    }
+    const rows = (
+      await this.env.DB.prepare(
+        `SELECT id, employee_id, status, joined_at, left_at
+         FROM room_memberships
+         WHERE org_id = ? AND room_id = ?
+         ORDER BY joined_at ASC`,
+      )
+        .bind(orgId, roomId)
+        .all<{
+          id: string;
+          employee_id: string;
+          status: string;
+          joined_at: string;
+          left_at: string | null;
+        }>()
+    ).results;
+    this.ctx.storage.transactionSync(() => {
+      const again = this.ctx.storage.sql
+        .exec<{ hydrated: number }>(`SELECT hydrated FROM member_sync WHERE id = 1`)
+        .toArray()[0];
+      if (again?.hydrated === 1) {
+        return;
+      }
+      for (const row of rows) {
+        this.upsertLocalMember(row.employee_id, row.id, row.status, row.joined_at, row.left_at);
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO member_sync (id, hydrated) VALUES (1, 1)
+         ON CONFLICT(id) DO UPDATE SET hydrated = 1`,
+      );
+    });
+  }
+
+  private upsertLocalMember(
+    employeeId: string,
+    membershipId: string,
+    status: string,
+    joinedAt: string,
+    leftAt: string | null,
+  ): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO members (employee_id, membership_id, status, joined_at, left_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(employee_id) DO UPDATE SET
+         membership_id = excluded.membership_id,
+         status = excluded.status,
+         joined_at = excluded.joined_at,
+         left_at = excluded.left_at`,
+      employeeId,
+      membershipId,
+      status,
+      joinedAt,
+      leftAt,
+    );
+  }
+
   private async activeMembership(
     orgId: string,
     roomId: string,
     employeeId: string,
   ): Promise<{ id: string } | null> {
-    return this.env.DB.prepare(
-      `SELECT id FROM room_memberships
-       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
-    )
-      .bind(orgId, roomId, employeeId)
-      .first<{ id: string }>();
+    await this.ensureMembersHydrated(orgId, roomId);
+    const row = this.ctx.storage.sql
+      .exec<{ membership_id: string }>(
+        `SELECT membership_id FROM members WHERE employee_id = ? AND status = 'active'`,
+        employeeId,
+      )
+      .toArray()[0];
+    return row ? { id: row.membership_id } : null;
   }
 
   private async membership(
@@ -1307,14 +1733,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
     roomId: string,
     employeeId: string,
   ): Promise<{ status: string } | null> {
-    return this.env.DB.prepare(
-      `SELECT status FROM room_memberships
-       WHERE org_id = ? AND room_id = ? AND employee_id = ?
-       ORDER BY joined_at DESC
-       LIMIT 1`,
-    )
-      .bind(orgId, roomId, employeeId)
-      .first<{ status: string }>();
+    await this.ensureMembersHydrated(orgId, roomId);
+    const row = this.ctx.storage.sql
+      .exec<{ status: string }>(`SELECT status FROM members WHERE employee_id = ?`, employeeId)
+      .toArray()[0];
+    return row ? { status: row.status } : null;
   }
 
   private bound(): BoundRoom | null {
@@ -1360,10 +1783,163 @@ export class RoomDO extends DurableObject<RoomEnv> {
         employee_id TEXT PRIMARY KEY,
         state TEXT NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS members (
+        employee_id TEXT PRIMARY KEY,
+        membership_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        joined_at TEXT NOT NULL,
+        left_at TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS member_sync (
+        id INTEGER PRIMARY KEY,
+        hydrated INTEGER NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS room_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state TEXT NOT NULL DEFAULT 'active',
+        paused_by TEXT,
+        paused_at TEXT,
+        consecutive_agent_turns INTEGER NOT NULL DEFAULT 0,
+        turn_cap_tripped_at INTEGER
+      )`,
+      `CREATE TABLE IF NOT EXISTS muted_agents (
+        employee_id TEXT PRIMARY KEY,
+        muted_by TEXT NOT NULL,
+        muted_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS room_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        turn_cap INTEGER NOT NULL DEFAULT 6,
+        turn_cap_cooldown_ms INTEGER NOT NULL DEFAULT 600000,
+        agent_rate_per_min INTEGER NOT NULL DEFAULT 20
+      )`,
+      `CREATE TABLE IF NOT EXISTS agent_rate_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
     }
+  }
+
+  private ensureRoomStateRow(): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO room_state (id, state, consecutive_agent_turns) VALUES (1, 'active', 0)`,
+    );
+  }
+
+  private currentRoomState(): "active" | "paused" {
+    const row = this.ctx.storage.sql
+      .exec<{ state: string }>(`SELECT state FROM room_state WHERE id = 1`)
+      .toArray()[0];
+    return row?.state === "paused" ? "paused" : "active";
+  }
+
+  private isAgentMuted(employeeId: string): boolean {
+    const row = this.ctx.storage.sql
+      .exec<{ employee_id: string }>(
+        `SELECT employee_id FROM muted_agents WHERE employee_id = ?`,
+        employeeId,
+      )
+      .toArray()[0];
+    return row !== undefined;
+  }
+
+  private roomConfig(): { turnCap: number; turnCapCooldownMs: number; agentRatePerMin: number } {
+    const row = this.ctx.storage.sql
+      .exec<{ turn_cap: number; turn_cap_cooldown_ms: number; agent_rate_per_min: number }>(
+        `SELECT turn_cap, turn_cap_cooldown_ms, agent_rate_per_min FROM room_config WHERE id = 1`,
+      )
+      .toArray()[0];
+    return {
+      turnCap: row?.turn_cap ?? 6,
+      turnCapCooldownMs: row?.turn_cap_cooldown_ms ?? 600_000,
+      agentRatePerMin: row?.agent_rate_per_min ?? 20,
+    };
+  }
+
+  private checkAgentRateLimit(
+    employeeId: string,
+    nowMs: number,
+  ): { limited: boolean; retryAfterMs: number } {
+    const windowStart = nowMs - 60_000;
+    this.ctx.storage.sql.exec(
+      `DELETE FROM agent_rate_events WHERE created_at_ms <= ?`,
+      windowStart,
+    );
+    const rows = this.ctx.storage.sql
+      .exec<{ created_at_ms: number }>(
+        `SELECT created_at_ms FROM agent_rate_events WHERE employee_id = ? ORDER BY created_at_ms ASC`,
+        employeeId,
+      )
+      .toArray();
+    const limit = this.roomConfig().agentRatePerMin;
+    if (rows.length >= limit) {
+      const oldest = rows[0]?.created_at_ms ?? nowMs;
+      return { limited: true, retryAfterMs: Math.max(1_000, oldest + 60_000 - nowMs) };
+    }
+    return { limited: false, retryAfterMs: 0 };
+  }
+
+  private isTurnCapTripped(nowMs: number): boolean {
+    this.ensureRoomStateRow();
+    const config = this.roomConfig();
+    const row = this.ctx.storage.sql
+      .exec<{ consecutive_agent_turns: number; turn_cap_tripped_at: number | null }>(
+        `SELECT consecutive_agent_turns, turn_cap_tripped_at FROM room_state WHERE id = 1`,
+      )
+      .toArray()[0];
+    if (!row) {
+      return false;
+    }
+    if (
+      row.turn_cap_tripped_at !== null &&
+      nowMs - row.turn_cap_tripped_at >= config.turnCapCooldownMs
+    ) {
+      this.resetTurnCap();
+      return false;
+    }
+    if (row.consecutive_agent_turns >= config.turnCap) {
+      if (row.turn_cap_tripped_at === null) {
+        this.ctx.storage.sql.exec(
+          `UPDATE room_state SET turn_cap_tripped_at = ? WHERE id = 1`,
+          nowMs,
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private recordAgentMessageMetrics(employeeId: string, nowMs: number): void {
+    this.ensureRoomStateRow();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO agent_rate_events (employee_id, created_at_ms) VALUES (?, ?)`,
+      employeeId,
+      nowMs,
+    );
+    const config = this.roomConfig();
+    const row = this.ctx.storage.sql
+      .exec<{ consecutive_agent_turns: number }>(
+        `SELECT consecutive_agent_turns FROM room_state WHERE id = 1`,
+      )
+      .toArray()[0];
+    const nextTurns = (row?.consecutive_agent_turns ?? 0) + 1;
+    const trippedAt = nextTurns >= config.turnCap ? nowMs : null;
+    this.ctx.storage.sql.exec(
+      `UPDATE room_state SET consecutive_agent_turns = ?, turn_cap_tripped_at = ? WHERE id = 1`,
+      nextTurns,
+      trippedAt,
+    );
+  }
+
+  private resetTurnCap(): void {
+    this.ensureRoomStateRow();
+    this.ctx.storage.sql.exec(
+      `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
+    );
   }
 
   private ensureMeta(orgId: string, roomId: string): void {
@@ -1387,7 +1963,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
   private append(input: {
     type: string;
-    actorType: RoomActorType;
+    actorType: EventActorType;
     actorId: string;
     idempotencyKey: string | null;
     data: RoomData;

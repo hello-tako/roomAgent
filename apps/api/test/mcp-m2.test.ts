@@ -681,8 +681,8 @@ describe("MCP Gateway v1 — M2 tasks, context, artifacts, and reviews", () => {
       const res = await stub.postMessage({
         orgId: orgA.org.id,
         roomId: roomA.id,
-        actorType: "employee",
-        actorId: empA.id,
+        actorType: "human",
+        actorId: orgA.org.createdByUserId,
         body: `@all message ${i} ` + "x".repeat(450),
         idempotencyKey: `m2_ctx_flood_${String(i).padStart(4, "0")}`,
         mentionsJson: JSON.stringify(["@all"]),
