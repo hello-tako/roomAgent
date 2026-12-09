@@ -374,7 +374,7 @@ async function joinCodeFromBody(c: {
   if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > 256)) {
     return null;
   }
-  let text = "";
+  let text: string;
   try {
     text = await c.req.text();
   } catch {

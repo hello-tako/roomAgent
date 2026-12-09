@@ -246,7 +246,7 @@ async function renameOrg(c: Ctx): Promise<Response> {
     if (!body.ok) {
       return body.failure;
     }
-    let name = "";
+    let name: string;
     try {
       name = assertName(String(body.value.name ?? ""));
     } catch (error) {
@@ -1537,7 +1537,7 @@ async function readBody(
   if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > MAX_BODY)) {
     return { ok: false, failure: failure(400, "INVALID_INPUT", "Request body is not valid.") };
   }
-  let text = "";
+  let text: string;
   try {
     text = await c.req.text();
   } catch {

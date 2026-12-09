@@ -27,7 +27,7 @@ export function fixtureRequestAllowed(
   requestUrl: string,
   hostHeader: string | undefined,
 ): boolean {
-  let hostname = "";
+  let hostname: string;
   try {
     hostname = new URL(requestUrl).hostname;
   } catch {

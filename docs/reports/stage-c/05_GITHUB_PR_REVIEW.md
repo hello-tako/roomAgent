@@ -6,7 +6,7 @@ Evidence level: pull request 5 is open. CI on `268cda8558a817571091c1e89830f1294
 
 ```text
 repository_id = 1410359112
-repository = takovn2/roomAgent
+repository = hello-tako/roomAgent
 base = main
 baseline_main_sha = 3528f923692b53c80559ba55a7101773e9a8bd1b
 head_branch = feat/stage-c-bootstrap-smoke-v1
@@ -39,7 +39,7 @@ Preferred reviewer: `vn-taphoanhatung`. Permission observed for that account: `r
 
 Three separate facts:
 
-1. A formal review request is rejected. `POST /repos/takovn2/roomAgent/pulls/5/requested_reviewers` returned HTTP 422, “Reviews may only be requested from collaborators.” Do not retry that call.
+1. A formal review request is rejected. `POST /repos/hello-tako/roomAgent/pulls/5/requested_reviewers` returned HTTP 422, “Reviews may only be requested from collaborators.” Do not retry that call.
 2. That account can submit an approving review itself. Pull request 4 received APPROVED reviews `5478570269` and `5478603547` from `vn-taphoanhatung` on head `6f5a9d118e734e7e95e78f3b97b90a0ba0d477f8`, and the human owner merged that pull request.
 3. No visible ruleset requires a write-level reviewer. Repository rulesets returned `[]`. Branch protection returned HTTP 404 to this token. Pull request 4 merged with an empty `reviewDecision`. The human owner already accepted that review style. A permission upgrade is not requested.
 

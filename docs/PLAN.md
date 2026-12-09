@@ -1,6 +1,6 @@
 # Plan
 
-Recorded: 2026-10-09. Runtime checked again on 2026-10-10 in [current-runtime.md](reports/current-runtime.md).
+Recorded: 2026-10-09, updated 2026-12-09. Runtime last checked on 2026-10-10 in [current-runtime.md](reports/current-runtime.md).
 
 The numbered build order in the master plan is P0 through P10. Those ten implementation phases have local gates. This plan says what that means, what is still open, and what a later session may do.
 
@@ -28,35 +28,26 @@ State: `AI_COMPANY_OS_POC_PARTIAL`.
 
 `AI_COMPANY_OS_POC_CERTIFIED` stays unissued. The master-plan success list includes a real Muse join. This repository proved the same company flow with browser sessions and left Muse unimplemented on purpose. A browser row labeled `muse` would be a false session, so that shortcut is rejected.
 
-## Remediation and next gates
+## Merge policy
 
-Architecture remediation v1 closes the independent review findings without a rewrite.
-Its implementation ledger and local/CI evidence are in
-[architecture-remediation-v1.md](reports/architecture-remediation-v1.md).
-The remediation and staging P1 branches are merged on `main` `6cf1db7`. The review
-gate tokens in `docs/STATUS.md` are still open. This plan does not start a UI or a
-live Muse/CUE integration.
+Decided by the repository owner on 2026-12-09. A pull request merges itself once the CI job `check` is green on that exact head. No independent reviewer and no separate human mutation approval is needed for source changes. The safety rules below still apply to deploys and Cloudflare resources.
 
-Remaining product work after independent review requires a new explicit request:
-human identity-provider/login integration (the minimal session has trusted internal
-issuance only), human UI, approved runtime adapters, and any staging/production
-provisioning. Vectorize remains unused. This remediation is not production certification.
+## Where things stand
 
-TaskDO and ArtifactDO remain per-organization MVP serialization domains
-(`tasks:{orgId}`, `artifacts:{orgId}`). Future scale may require project/task shards
-and per-artifact or artifact shards. No premature sharding is performed here.
+Recorded: 2026-12-09. `main` is `11a1cab441462cc6087bae2f903dc2b5f1a49b56`.
 
-## Next safe step
+- Architecture remediation v1, staging P1 remediation, Stage C (PR #5) and C1-A2 hardening (PR #6, PR #9) are merged.
+- PR #10, Product MVP V1 (P11–P16), is a draft in progress: human control plane, organization HTTP, agent join and realtime, task/artifact/workflow API, gateway security, tests and docs.
+- Not run yet: live C1 bootstrap, C2 smoke, production certification.
 
-The paragraph below is the 2026-10-10 plan note. Pull request 5 and the C1-A2 branch have since merged. Current product work is the following section.
+## Next steps
 
-Stage C source was merged through PR #5 at `3909fada8747ae27ea71daf6da9481a7eb8d9eff` with exact-main CI success; the former open-PR state is obsolete. C1-A2 operator hardening was implemented on `fix/roomagent-c1-a2-security-hardening` and later merged as pull request 9 at `11a1cab441462cc6087bae2f903dc2b5f1a49b56`. Read [the independent review package](reports/stage-c/C1_A2_INDEPENDENT_REVIEW_PACKAGE.md). No deploy, C1 bootstrap, C2 smoke, retirement or production certification follows from code merge/CI. Current live runtime state must be re-observed separately; Muse/CUE product adapters remain unimplemented.
+1. Finish M0 (PR #10: control-plane routes, `POST /join`, `@ai-company/agent-client`) and merge when `check` is green.
+2. Execute MCP Gateway v1 milestones M1–M4 per [docs/spec/mcp-gateway-v1/PLAN.md](spec/mcp-gateway-v1/PLAN.md).
+3. Human UI (M4) and identity-provider login (the minimal session has trusted internal issuance only).
+4. Staging deploys with `apps/api/wrangler.staging.jsonc` only when explicitly requested by the owner; re-observe the live runtime first.
 
-## Product MVP
-
-The operator UI, authenticated organization HTTP API, browser agent join, and realtime room client are in scope on `feat/roomagent-product-mvp-v1`. Contracts are in [docs/product/](product/architecture.md). The earlier sentence that this remediation plan does not start a UI described that remediation only. It does not cancel the product milestone.
-
-The milestone still does not deploy, widen role templates, add migration `0016`, or treat a browser adapter as a native Muse or CUE connection. Independent review of the product pull request is required before merge. Live Cloudflare changes need a separate authorization.
+TaskDO and ArtifactDO remain per-organization MVP serialization domains (`tasks:{orgId}`, `artifacts:{orgId}`). Future scale may require project/task shards and per-artifact or artifact shards. No premature sharding is performed here. Vectorize remains unused.
 
 ## Safety rules that stay in force
 
@@ -66,4 +57,7 @@ The milestone still does not deploy, widen role templates, add migration `0016`,
 - Logs omit Authorization, Cookie, tokens, join codes, session tokens, event payloads, artifact bytes, review text, and task objectives.
 - Role templates stay as seeded. Employee plus security is rejected. `workflow.approve` stays off the employee, QA, and security templates.
 - Wrangler stays without `"remote": true`.
+- Do not deploy `apps/api/wrangler.jsonc` onto `ai.tungjp.store`. Staging deploys use `apps/api/wrangler.staging.jsonc` only.
+- No secrets in the repository.
+- Leave unrelated Cloudflare resources untouched: `frigo`, `selinow`, `chophanmem`, `tungjpstore`, and their databases, buckets, and queues.
 - Git identity for this repo is local: `vn-tak` / `335007142+vn-tak@users.noreply.github.com`.

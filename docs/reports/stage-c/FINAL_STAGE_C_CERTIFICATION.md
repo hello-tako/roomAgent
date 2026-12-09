@@ -4,7 +4,7 @@
 STATUS = ROOMAGENT_STAGE_C_MERGED_CI_VERIFIED
 ```
 
-Verified on 2026-10-11 against GitHub: PR [#5](https://github.com/takovn2/roomAgent/pull/5) is MERGED, with `vn-taphoanhatung` APPROVED on `08e379e96c029ac929277622a0933a5db7c9810b`. Main after merge is `3909fada8747ae27ea71daf6da9481a7eb8d9eff`; exact-main CI [38093203477](https://github.com/takovn2/roomAgent/actions/runs/38093203477) concluded SUCCESS. The previous OPEN/not-merged/awaiting-review text is superseded.
+Verified on 2026-10-11 against GitHub: PR [#5](https://github.com/hello-tako/roomAgent/pull/5) is MERGED, with `vn-taphoanhatung` APPROVED on `08e379e96c029ac929277622a0933a5db7c9810b`. Main after merge is `3909fada8747ae27ea71daf6da9481a7eb8d9eff`; exact-main CI [38093203477](https://github.com/hello-tako/roomAgent/actions/runs/38093203477) concluded SUCCESS. The previous OPEN/not-merged/awaiting-review text is superseded.
 
 | Gate                                | Evidence/state                                              |
 | ----------------------------------- | ----------------------------------------------------------- |

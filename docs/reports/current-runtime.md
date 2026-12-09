@@ -2,10 +2,10 @@
 
 Recorded: 2026-10-10. GitHub `main` is `6cf1db7`.
 
-Canonical repository: https://github.com/takovn2/roomAgent.
-`origin` is still `https://github.com/vn-tak/roomAgent.git`. GitHub resolves that URL to `takovn2/roomAgent`.
+Canonical repository: https://github.com/hello-tako/roomAgent.
+The repository is `https://github.com/hello-tako/roomAgent`.
 
-Certification stays `AI_COMPANY_OS_POC_PARTIAL`. This record does not issue `AI_COMPANY_OS_POC_CERTIFIED`. Muse and CUE were not contacted. CI for `6cf1db7` passed: https://github.com/takovn2/roomAgent/actions/runs/38044689758.
+Certification stays `AI_COMPANY_OS_POC_PARTIAL`. This record does not issue `AI_COMPANY_OS_POC_CERTIFIED`. Muse and CUE were not contacted. CI for `6cf1db7` passed: https://github.com/hello-tako/roomAgent/actions/runs/38044689758.
 
 ## Public Worker
 
