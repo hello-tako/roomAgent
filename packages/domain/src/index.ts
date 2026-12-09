@@ -106,6 +106,7 @@ export {
   isGithubPrUrl,
   isLeaseGlob,
   isRepoSlug,
+  normalizeRepoSlug,
   pathCoveredByGlob,
   pathCoveredByGlobs,
 } from "./lease";
