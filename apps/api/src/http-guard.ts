@@ -45,7 +45,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   c.header("vary", "origin");
   c.header(
     "access-control-allow-headers",
-    "authorization, content-type, x-idempotency-key, x-employee-id, x-request-id",
+    "authorization, content-type, x-idempotency-key, x-employee-id, x-request-id, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id",
   );
   c.header("access-control-allow-methods", "GET, POST, DELETE, PUT, OPTIONS");
   c.header("access-control-max-age", "600");

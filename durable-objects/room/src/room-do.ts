@@ -46,9 +46,29 @@ export interface RoomReadCommand extends ActorCommand {
   afterSeq: number;
 }
 
+export interface RoomHistoryCommand extends ActorCommand {
+  beforeSeq?: number | null;
+  limit?: number;
+}
+
+export interface RoomWaitCommand extends ActorCommand {
+  sinceSeq: number;
+  timeoutMs: number;
+  maxEvents: number;
+}
+
+export interface RoomPresenceCommand extends ActorCommand {
+  state: "online" | "away" | "offline";
+}
+
 export interface RoomMessageCommand extends ActorCommand {
   body: string;
   idempotencyKey: string;
+  strictIdempotency?: boolean;
+  mentionsJson?: string | null;
+  replyToSeq?: number | null;
+  taskId?: string | null;
+  attachmentsJson?: string | null;
 }
 
 export interface RoomTaskCommand extends ActorCommand {
@@ -71,6 +91,13 @@ export interface RoomMutation extends RoomDecision {
 
 export interface RoomLog extends RoomDecision {
   events: RoomEnvelope[];
+}
+
+export interface RoomWaitResult extends RoomDecision {
+  events: RoomEnvelope[];
+  nextSeq: number;
+  roomState: "active" | "paused";
+  truncated: boolean;
 }
 
 interface BoundRoom {
@@ -138,6 +165,9 @@ export interface RoomSnapshot {
 }
 
 const WS_AUTH_TIMEOUT_MS = 10_000;
+const MAX_WAITERS = 50;
+const MIN_WAIT_TIMEOUT_MS = 100;
+const MAX_WAIT_TIMEOUT_MS = 25_000;
 
 const TASK_PERMISSION = {
   "task.available": "task.create",
@@ -166,6 +196,8 @@ function allow(seq: number): RoomDecision {
 }
 
 export class RoomDO extends DurableObject<RoomEnv> {
+  private readonly waiters = new Set<() => void>();
+
   constructor(ctx: DurableObjectState, env: RoomEnv) {
     super(ctx, env);
     // A bare "ping" frame is answered by the runtime and does not wake a hibernated room.
@@ -328,8 +360,24 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!body || !key) {
       return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     }
+    const mentionsJson = command.mentionsJson ?? null;
+    const replyToSeq = command.replyToSeq ?? null;
+    const taskId = command.taskId ?? null;
+    const attachmentsJson = command.attachmentsJson ?? null;
     const existing = this.findIdempotent(command.actorId, key);
     if (existing) {
+      if (command.strictIdempotency) {
+        const samePayload =
+          existing.type === "message.created" &&
+          existing.data.body === body &&
+          (existing.data.mentions_json ?? null) === mentionsJson &&
+          (existing.data.reply_to_seq ?? null) === replyToSeq &&
+          (existing.data.task_id ?? null) === taskId &&
+          (existing.data.attachments_json ?? null) === attachmentsJson;
+        if (!samePayload) {
+          return { ...deny("IDEMPOTENCY_MISMATCH", this.seq()), event: null, duplicate: false };
+        }
+      }
       return { ...allow(existing.seq), event: existing, duplicate: true };
     }
     if (command.actorType === "employee") {
@@ -355,18 +403,23 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
     }
+    const data: RoomData = {
+      actor_id: command.actorId,
+      actor_type: command.actorType,
+      body,
+      idempotency_key: key,
+      at: new Date().toISOString(),
+    };
+    if (mentionsJson !== null) data.mentions_json = mentionsJson;
+    if (replyToSeq !== null) data.reply_to_seq = replyToSeq;
+    if (taskId !== null) data.task_id = taskId;
+    if (attachmentsJson !== null) data.attachments_json = attachmentsJson;
     return this.publish({
       type: "message.created",
       actorType: command.actorType,
       actorId: command.actorId,
       idempotencyKey: key,
-      data: {
-        actor_id: command.actorId,
-        actor_type: command.actorType,
-        body,
-        idempotency_key: key,
-        at: new Date().toISOString(),
-      },
+      data,
       orgId: command.orgId,
       roomId: command.roomId,
     });
@@ -430,6 +483,154 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return { decision: "DENY", reason: "RESYNC_REQUIRED", seq: opened.seq, events: [] };
     }
     return { ...allow(opened.seq), events };
+  }
+
+  async history(command: RoomHistoryCommand): Promise<RoomLog> {
+    const opened = await this.open(command, "room.read");
+    if (opened.decision === "DENY") {
+      return { ...opened, events: [] };
+    }
+    const member = await this.requireMember(command);
+    if (member) {
+      return { ...member, events: [] };
+    }
+    const limit =
+      command.limit === undefined
+        ? 50
+        : Number.isInteger(command.limit) && command.limit >= 1 && command.limit <= MAX_REPLAY
+          ? command.limit
+          : null;
+    if (limit === null) {
+      return { ...deny("INVALID_INPUT", opened.seq), events: [] };
+    }
+    const beforeSeq = command.beforeSeq ?? null;
+    if (beforeSeq !== null && (!Number.isInteger(beforeSeq) || beforeSeq < 0)) {
+      return { ...deny("INVALID_SEQUENCE", opened.seq), events: [] };
+    }
+    const rows =
+      beforeSeq === null
+        ? this.ctx.storage.sql
+            .exec<StoredEvent>(
+              `SELECT seq, event_id, type, body FROM events ORDER BY seq DESC LIMIT ?`,
+              limit,
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<StoredEvent>(
+              `SELECT seq, event_id, type, body FROM events WHERE seq < ? ORDER BY seq DESC LIMIT ?`,
+              beforeSeq,
+              limit,
+            )
+            .toArray();
+    const events = rows
+      .reverse()
+      .map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
+    return { ...allow(opened.seq), events };
+  }
+
+  async waitEvents(command: RoomWaitCommand): Promise<RoomWaitResult> {
+    const opened = await this.open(command, "room.read");
+    if (opened.decision === "DENY") {
+      return {
+        ...opened,
+        events: [],
+        nextSeq: opened.seq,
+        roomState: "active",
+        truncated: false,
+      };
+    }
+    const member = await this.requireMember(command);
+    if (member) {
+      return {
+        ...member,
+        events: [],
+        nextSeq: member.seq,
+        roomState: "active",
+        truncated: false,
+      };
+    }
+    if (readSequence(command.sinceSeq) === null) {
+      return {
+        ...deny("INVALID_SEQUENCE", opened.seq),
+        events: [],
+        nextSeq: opened.seq,
+        roomState: "active",
+        truncated: false,
+      };
+    }
+    const maxEvents = Math.max(1, Math.min(MAX_REPLAY, Math.floor(command.maxEvents || 50)));
+    const timeoutMs = Math.max(
+      MIN_WAIT_TIMEOUT_MS,
+      Math.min(MAX_WAIT_TIMEOUT_MS, Math.floor(command.timeoutMs || 20_000)),
+    );
+    if (command.actorType === "employee") {
+      this.touchPresence(command.actorId, "online");
+    }
+    const headSeq = this.seq();
+    if (headSeq - command.sinceSeq > MAX_REPLAY) {
+      const rows = this.ctx.storage.sql
+        .exec<StoredEvent>(
+          `SELECT seq, event_id, type, body FROM events ORDER BY seq DESC LIMIT ?`,
+          maxEvents,
+        )
+        .toArray()
+        .reverse();
+      const events = rows.map((row) =>
+        envelope(row.type, row.event_id, row.seq, parseData(row.body)),
+      );
+      return {
+        ...allow(headSeq),
+        events,
+        nextSeq: headSeq,
+        roomState: "active",
+        truncated: true,
+      };
+    }
+    if (headSeq > command.sinceSeq) {
+      const events = this.readAfter(command.sinceSeq, maxEvents);
+      return {
+        ...allow(headSeq),
+        events,
+        nextSeq: events.length > 0 ? events[events.length - 1]!.seq : headSeq,
+        roomState: "active",
+        truncated: false,
+      };
+    }
+    if (this.waiters.size >= MAX_WAITERS) {
+      return {
+        ...deny("RATE_LIMITED", headSeq),
+        events: [],
+        nextSeq: headSeq,
+        roomState: "active",
+        truncated: false,
+      };
+    }
+    await this.awaitWake(timeoutMs);
+    const latestSeq = this.seq();
+    const events = latestSeq > command.sinceSeq ? this.readAfter(command.sinceSeq, maxEvents) : [];
+    return {
+      ...allow(latestSeq),
+      events,
+      nextSeq:
+        events.length > 0 ? events[events.length - 1]!.seq : Math.max(latestSeq, command.sinceSeq),
+      roomState: "active",
+      truncated: false,
+    };
+  }
+
+  async setPresence(command: RoomPresenceCommand): Promise<RoomDecision> {
+    const opened = await this.open(command, "room.read");
+    if (opened.decision === "DENY") {
+      return opened;
+    }
+    const member = await this.requireMember(command);
+    if (member) {
+      return member;
+    }
+    if (command.actorType === "employee") {
+      this.touchPresence(command.actorId, command.state);
+    }
+    return allow(this.seq());
   }
 
   async snapshot(command: RoomSnapshotCommand): Promise<RoomSnapshot> {
@@ -1343,7 +1544,49 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
   }
 
+  private readAfter(sinceSeq: number, maxEvents: number): RoomEnvelope[] {
+    const rows = this.ctx.storage.sql
+      .exec<StoredEvent>(
+        `SELECT seq, event_id, type, body FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+        sinceSeq,
+        maxEvents,
+      )
+      .toArray();
+    return rows.map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
+  }
+
+  private touchPresence(employeeId: string, state: Presence): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO presence (employee_id, state) VALUES (?, ?)
+       ON CONFLICT(employee_id) DO UPDATE SET state = excluded.state`,
+      employeeId,
+      state,
+    );
+  }
+
+  private awaitWake(timeoutMs: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.waiters.add(done);
+    });
+  }
+
+  private notifyWaiters(): void {
+    for (const wake of [...this.waiters]) {
+      wake();
+    }
+  }
+
   private broadcast(event: RoomEnvelope, except?: WebSocket): void {
+    this.notifyWaiters();
     const text = JSON.stringify(event);
     for (const socket of this.ctx.getWebSockets()) {
       if (

@@ -15,7 +15,9 @@
     "@ai-company/organization": "workspace:*",
     "@ai-company/room": "workspace:*",
     "@ai-company/task": "workspace:*",
-    "hono": "4.10.7"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "hono": "4.10.7",
+    "zod": "3.25.76"
   },
   "devDependencies": {
     "@ai-company/domain": "workspace:*",

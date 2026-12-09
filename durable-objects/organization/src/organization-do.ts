@@ -240,23 +240,43 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     reason: string;
     owner: boolean;
     permissions: string[];
+    roles: string[];
   }> {
     if (this.boundary(command.orgId) || !(await this.ensureHydrated(command.orgId))) {
-      return { decision: "DENY", reason: "TENANT_BOUNDARY", owner: false, permissions: [] };
+      return {
+        decision: "DENY",
+        reason: "TENANT_BOUNDARY",
+        owner: false,
+        permissions: [],
+        roles: [],
+      };
     }
     if (command.actorType !== "human" && command.actorType !== "employee") {
-      return { decision: "DENY", reason: "TENANT_BOUNDARY", owner: false, permissions: [] };
+      return {
+        decision: "DENY",
+        reason: "TENANT_BOUNDARY",
+        owner: false,
+        permissions: [],
+        roles: [],
+      };
     }
     const snapshot = this.snapshot();
     const permissions = actorPermissions(snapshot, command.actorType, command.actorId);
     if (command.actorType === "employee" && !snapshot.employees.has(command.actorId)) {
-      return { decision: "DENY", reason: "TENANT_BOUNDARY", owner: false, permissions: [] };
+      return {
+        decision: "DENY",
+        reason: "TENANT_BOUNDARY",
+        owner: false,
+        permissions: [],
+        roles: [],
+      };
     }
     return {
       decision: "ALLOW",
       reason: "ALLOWED",
       owner: command.actorType === "human" && command.actorId === snapshot.ownerHumanId,
       permissions: [...(permissions ?? [])].sort(),
+      roles: command.actorType === "employee" ? this.roleCodes(command.actorId).sort() : [],
     };
   }
 
