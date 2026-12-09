@@ -17,9 +17,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   approvalAuthorized,
   bootstrapHarnessAllowed,
+  registerStagingBootstrapRoutes,
   stagingBootstrapEnabled,
 } from "../src/staging-bootstrap-route";
 import { createStudio } from "./helpers";
+import { Hono } from "hono";
 
 const TEAM = "https://roomagent-test.cloudflareaccess.com";
 const AUD = "a".repeat(64);
@@ -92,7 +94,7 @@ function plan(name: string, overrides: Partial<BootstrapPlan> = {}): BootstrapPl
     accountId: STAGING_ACCOUNT_ID,
     databaseId: "11111111-2222-4333-8444-555555555555",
     databaseName: "local-simulator",
-    schemaVersion: "0017",
+    schemaVersion: "0018",
     repositorySha: SHA,
     orgName: name,
     ownerDisplayName: `${name} owner`,
@@ -446,5 +448,22 @@ describe("staging owner bootstrap", () => {
       },
     );
     expect(wrongOrg.status).toBe(403);
+  });
+
+  it("returns 404 from the registered route when the bootstrap flag is absent", async () => {
+    const app = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
+    app.use("*", async (c, next) => {
+      c.set("requestId", "bootstrap-retired-test");
+      await next();
+    });
+    registerStagingBootstrapRoutes(app);
+
+    const response = await app.request(
+      "https://example.test/operator/staging-bootstrap",
+      { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+      {} as unknown as Env,
+    );
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
   });
 });

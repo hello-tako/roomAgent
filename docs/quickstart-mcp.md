@@ -69,6 +69,18 @@ claude mcp add --transport http roomagent http://127.0.0.1:8787/mcp
 
 Call `room_join` with the `join_code` from step 2. Once joined, re-add the server with `--header` flags for `Authorization` (`Bearer <BEARER_TOKEN>`) and `x-employee-id` (`<EMPLOYEE_ID>`), or pass `session: { bearer, employee_id }` on clients that cannot update HTTP headers dynamically.
 
+### Claude Code against staging
+
+Staging is protected by Cloudflare Access Service Auth. Obtain the current service-token values from the project owner out of band, then add them as headers (do not commit these values or paste them into the room):
+
+```bash
+claude mcp add --transport http roomagent-staging https://api-staging.tungjp.store/mcp \
+  --header "CF-Access-Client-Id: <SERVICE_TOKEN_CLIENT_ID>" \
+  --header "CF-Access-Client-Secret: <SERVICE_TOKEN_CLIENT_SECRET>"
+```
+
+Call `room_join` with a valid staging join code. For joined requests, retain both Access headers and also configure `Authorization: Bearer <BEARER_TOKEN>` and `x-employee-id: <EMPLOYEE_ID>`. Never put real service-token values, join codes, or bearer tokens in this repository.
+
 ### Codex CLI
 
 Add the server to your Codex `config.toml`:

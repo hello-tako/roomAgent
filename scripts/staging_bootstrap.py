@@ -49,8 +49,9 @@ def target_reasons(staging):
     if staging.get("workers_dev") is not False:
         reasons.append("STAGING_PUBLIC_WORKERS_DEV_ENABLED")
     vars_ = staging.get("vars") or {}
-    if vars_.get("STAGING_OPERATOR_BOOTSTRAP") != "enabled":
-        reasons.append("STAGING_BOOTSTRAP_FLAG_NOT_ENABLED")
+    bootstrap_state = vars_.get("STAGING_OPERATOR_BOOTSTRAP")
+    if bootstrap_state not in (None, "retired"):
+        reasons.append("STAGING_BOOTSTRAP_FLAG_NOT_RETIRED")
     if vars_.get("STAGING_ACCOUNT_ID") != STAGING_ACCOUNT:
         reasons.append("STAGING_ACCOUNT_VAR_MISMATCH")
     if vars_.get("STAGING_DATABASE_ID") != STAGING_D1:
@@ -147,7 +148,7 @@ def main(argv=None):
             "accountId": STAGING_ACCOUNT,
             "databaseId": STAGING_D1,
             "databaseName": STAGING_NAME,
-            "schemaVersion": "0017",
+            "schemaVersion": "0018",
             "orgName": "roomAgent Staging Smoke",
             "expectedPreState": "uninitialized",
             "expected_writes": "one D1 batch after a separate human gate",

@@ -11,6 +11,7 @@ import {
   type TaskState,
 } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { resolveHttpPrincipal } from "./http-principal";
 import {
   chargeFixture,
   fixtureRequestAllowed,
@@ -1295,9 +1296,20 @@ async function task(c: Ctx): Promise<Response> {
 }
 
 async function leases(c: Ctx): Promise<Response> {
-  const actor = await requireHuman(c, "room.read");
-  if (!actor.ok) {
-    return actor.response;
+  const orgId = c.req.param("orgId");
+  if (!isId(orgId, "org")) {
+    return jsonError(c, 404, "NOT_FOUND", "Organization was not found.");
+  }
+  const principal = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "room.read",
+  );
+  if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
+    const status = principal.reason === "SESSION_INVALID" ? 401 : 403;
+    return jsonError(c, status, principal.reason, "Request was rejected.");
   }
   const roomId = c.req.query("room_id");
   if (roomId && !isId(roomId, "room")) {
@@ -1307,6 +1319,57 @@ async function leases(c: Ctx): Promise<Response> {
   const repo = rawRepo ? normalizeRepoSlug(rawRepo) : null;
   if (repo !== null && !isRepoSlug(repo)) {
     return jsonError(c, 400, "INVALID_INPUT", "Repository is not valid.");
+  }
+  if (principal.actorType === "employee") {
+    if (!roomId) {
+      return jsonError(c, 403, "ROOM_SCOPE_REQUIRED", "A room filter is required.");
+    }
+    const result = await c.env.TASK.getByName(`tasks:${orgId}`).listLeases({
+      orgId,
+      employeeId: principal.actorId,
+      roomId,
+      repo,
+    });
+    if (result.decision !== "ALLOW") {
+      return jsonError(c, 403, "FORBIDDEN", "Request was rejected.");
+    }
+    const visible = result.leases.slice(0, 100);
+    const employeeIds = [...new Set(visible.map((lease) => lease.employeeId))];
+    const employeeNames = new Map<string, string>();
+    if (employeeIds.length > 0) {
+      const placeholders = employeeIds.map(() => "?").join(", ");
+      const names = await c.env.DB.prepare(
+        `SELECT id, display_name FROM employees WHERE org_id = ? AND id IN (${placeholders})`,
+      )
+        .bind(orgId, ...employeeIds)
+        .all<{ id: string; display_name: string }>();
+      for (const row of names.results) employeeNames.set(row.id, row.display_name);
+    }
+    return c.json({
+      leases: visible.map((lease) => ({
+        lease_id: lease.leaseId,
+        room_id: lease.roomId,
+        task_id: lease.taskId,
+        employee_id: lease.employeeId,
+        employee_name: employeeNames.get(lease.employeeId) ?? lease.employeeId,
+        repo: lease.repo,
+        paths: lease.paths,
+        status: lease.status,
+        acquired_at: lease.acquiredAt,
+        expires_at: lease.expiresAt,
+      })),
+    });
+  }
+  const orgWide = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+    orgId,
+    actorType: "human",
+    actorId: principal.actorId,
+    action: "room.read",
+    resourceType: "organization",
+    resourceId: orgId,
+  });
+  if (orgWide.decision !== "ALLOW") {
+    return jsonError(c, 403, "FORBIDDEN", "Request was rejected.");
   }
   const now = new Date().toISOString();
   const rows = await c.env.DB.prepare(
@@ -1319,7 +1382,7 @@ async function leases(c: Ctx): Promise<Response> {
        AND (? IS NULL OR l.repo = ?)
      ORDER BY l.expires_at ASC LIMIT 100`,
   )
-    .bind(actor.orgId, now, roomId ?? null, roomId ?? null, repo, repo)
+    .bind(orgId, now, roomId ?? null, roomId ?? null, repo, repo)
     .all<{
       id: string;
       room_id: string | null;
