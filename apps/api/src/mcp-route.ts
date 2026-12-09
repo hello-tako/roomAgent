@@ -259,31 +259,44 @@ function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
   }
 }
 
-function mapArtifactDeny(reason: string): { code: McpErrorCode; message: string } {
+function mapArtifactDeny(reason: string): {
+  code: McpErrorCode;
+  message: string;
+  reason: string;
+} {
   switch (reason) {
     case "NO_SELF_APPROVAL":
-      return { code: "SELF_APPROVAL", message: "Authors cannot review or approve their own work." };
+      return {
+        code: "SELF_APPROVAL",
+        message: "Authors cannot review or approve their own work.",
+        reason,
+      };
     case "IDEMPOTENCY_MISMATCH":
       return {
         code: "CONFLICT_IDEMPOTENCY",
         message: "Idempotency key was reused with different arguments.",
+        reason,
       };
     case "INVALID_INPUT":
     case "CHECKSUM_MISMATCH":
     case "PAYLOAD_TOO_LARGE":
-      return { code: "VALIDATION", message: "Artifact arguments are not valid." };
+      return { code: "VALIDATION", message: "Artifact arguments are not valid.", reason };
     case "UPLOAD_CAPABILITY_INVALID":
     case "UPLOAD_MISSING":
-      return { code: "NOT_FOUND", message: "Artifact upload or download link is invalid." };
+      return {
+        code: "NOT_FOUND",
+        message: "Artifact upload or download link is invalid.",
+        reason,
+      };
     case "TENANT_BOUNDARY":
     case "ROOM_MISMATCH":
     case "NOT_MEMBER":
     case "NOT_CREATOR":
     case "NO_PERMISSION":
     case "SUSPENDED_AGENT_DENY":
-      return { code: "FORBIDDEN", message: "Access to this artifact is forbidden." };
+      return { code: "FORBIDDEN", message: "Access to this artifact is forbidden.", reason };
     default:
-      return { code: "FORBIDDEN", message: "Artifact operation was rejected." };
+      return { code: "FORBIDDEN", message: "Artifact operation was rejected.", reason };
   }
 }
 
@@ -428,10 +441,12 @@ function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> 
   if (employee.permissions.has("task.accept")) {
     allowed.add("task_claim");
     allowed.add("task_update");
-    allowed.add("artifact_submit");
     allowed.add("lease_acquire");
     allowed.add("lease_renew");
     allowed.add("lease_release");
+  }
+  if (employee.permissions.has("task.accept") && employee.permissions.has("artifact.create")) {
+    allowed.add("artifact_submit");
   }
   if (employee.permissions.has("task.assign")) {
     allowed.add("task_handoff");
@@ -1680,7 +1695,7 @@ function buildMcpServer(
         });
         if (reserved.decision !== "ALLOW" || !reserved.artifactId) {
           const mapped = mapArtifactDeny(reserved.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
         }
         const uploadUrl = reserved.uploadToken
           ? new URL(
@@ -1729,7 +1744,7 @@ function buildMcpServer(
         });
         if (issued.decision !== "ALLOW" || !issued.downloadToken) {
           const mapped = mapArtifactDeny(issued.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
         }
         const downloadUrl = new URL(
           `/orgs/${encodeURIComponent(employee.orgId)}/artifacts/downloads/${issued.downloadToken}`,
@@ -1859,7 +1874,7 @@ function buildMcpServer(
           });
           if (stored.decision !== "ALLOW" || !stored.artifactId || stored.version === null) {
             const mapped = mapArtifactDeny(stored.reason);
-            return toolErr(mapped.code, mapped.message);
+            return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
           }
           const submitted = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
             orgId: employee.orgId,
@@ -1905,7 +1920,7 @@ function buildMcpServer(
         });
         if (checked.decision !== "ALLOW") {
           const mapped = mapArtifactDeny(checked.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
         }
         const submitted = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
           orgId: employee.orgId,
@@ -1971,7 +1986,7 @@ function buildMcpServer(
           });
           if (checked.decision !== "ALLOW") {
             const mapped = mapArtifactDeny(checked.reason);
-            return toolErr(mapped.code, mapped.message);
+            return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
           }
           return toolOk({
             artifact_id: args.artifact_id,
@@ -1993,7 +2008,7 @@ function buildMcpServer(
         });
         if (reviewed.decision !== "ALLOW") {
           const mapped = mapArtifactDeny(reviewed.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
         }
 
         let taskState: string | null = null;

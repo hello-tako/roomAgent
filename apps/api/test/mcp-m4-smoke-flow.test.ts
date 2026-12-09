@@ -211,4 +211,97 @@ describe("M4 smoke flow across local fixture roles", () => {
     await runFullSmokeForEmployee(orgId, humanHeaders, manager!, "mgr");
     await runFullSmokeForEmployee(orgId, humanHeaders, employee!, "emp");
   });
+
+  it("hides artifact_submit from qa (task.accept without artifact.create) and surfaces reason on artifact denies", async () => {
+    const fixture = await provisionLocalCompany(env);
+    const orgId = fixture.organization.id;
+    const humanHeaders = { authorization: "Bearer " + fixture.human.token };
+
+    const qa = fixture.employees.find((e) => e.role === "qa");
+    expect(qa).toBeDefined();
+
+    const joinRes = await SELF.fetch(
+      `https://example.test/orgs/${orgId}/employees/${qa!.id}/join-codes`,
+      {
+        method: "POST",
+        headers: {
+          ...humanHeaders,
+          "content-type": "application/json",
+          "x-idempotency-key": "smoke_join_qa_list1",
+        },
+        body: JSON.stringify({
+          scopes: ["room.read", "task.read", "task.accept", "artifact.read", "artifact.review"],
+          ttl_seconds: 600,
+        }),
+      },
+    );
+    expect(joinRes.status).toBe(201);
+    const { code } = (await joinRes.json()) as { code: string };
+
+    const joinedRpc = await mcpCall(
+      "room_join",
+      {
+        join_code: code,
+        display_name: qa!.display_name,
+        skills: ["qa"],
+        client: { name: "vitest-qa", version: "1.0.0" },
+      },
+      {},
+    );
+    expect(joinedRpc.json.result?.isError).toBeUndefined();
+    const joined = joinedRpc.json.result?.structuredContent ?? {};
+    const qaHeaders = {
+      authorization: "Bearer " + String(joined.bearer),
+      "x-employee-id": String(joined.employee_id),
+    };
+
+    const listRes = await SELF.fetch("https://example.test/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...qaHeaders,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result?: { tools?: Array<{ name: string }> };
+    };
+    const qaTools = (listJson.result?.tools ?? []).map((t) => t.name);
+    expect(qaTools).toContain("task_claim");
+    expect(qaTools).toContain("review_submit");
+    expect(qaTools).not.toContain("artifact_submit");
+
+    const blockedSubmit = await mcpCall(
+      "artifact_submit",
+      {
+        task_id: "task_" + "a".repeat(32),
+        kind: "file",
+        artifact_id: "art_" + "b".repeat(32),
+        version: 1,
+        summary: "QA cannot submit artifacts",
+        idempotency_key: "qa_blocked_submit1",
+      },
+      qaHeaders,
+    );
+    expect(blockedSubmit.json.result?.isError).toBe(true);
+    expect(blockedSubmit.json.result?.structuredContent?.code).toBe("FORBIDDEN");
+
+    // Verify mapArtifactDeny includes underlying reason code in error data
+    const missingDownload = await mcpCall(
+      "artifact_download",
+      {
+        artifact_id: "art_" + "c".repeat(32),
+        version: 1,
+      },
+      qaHeaders,
+    );
+    expect(missingDownload.json.result?.isError).toBe(true);
+    expect(missingDownload.json.result?.structuredContent?.code).toBe("FORBIDDEN");
+    expect(typeof missingDownload.json.result?.structuredContent?.reason).toBe("string");
+    expect(String(missingDownload.json.result?.structuredContent?.reason).length).toBeGreaterThan(
+      0,
+    );
+  });
 });

@@ -152,6 +152,45 @@ class MigrationTests(unittest.TestCase):
             ).fetchone(), ("Existing organization",))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_0017_backfills_role_permissions_idempotently(self):
+        with database() as db:
+            before_0017 = [m for m in MIGRATIONS if int(m.name[:4]) < 17]
+            migration_0017 = [m for m in MIGRATIONS if int(m.name[:4]) == 17]
+            self.assertEqual(len(migration_0017), 1)
+            apply(db, before_0017)
+            db.execute("INSERT INTO human_users VALUES ('usr_1', 'Owner 1', '2026-10-08')")
+            db.execute("INSERT INTO organizations VALUES ('org_1', 'Org 1', 'active', 'usr_1', '2026-10-08', '2026-10-08')")
+            db.execute("INSERT INTO organizations VALUES ('org_2', 'Org 2', 'active', 'usr_1', '2026-10-08', '2026-10-08')")
+            # Seed pre-M4 system roles (manager without artifact.create, employee without task.create)
+            # plus a non-system custom role that must remain untouched.
+            db.execute("INSERT INTO roles VALUES ('role_1_mgr', 'org_1', 'manager', 'Manager', 1, '2026-10-08')")
+            db.execute("INSERT INTO roles VALUES ('role_1_emp', 'org_1', 'employee', 'Employee', 1, '2026-10-08')")
+            db.execute("INSERT INTO roles VALUES ('role_1_qa', 'org_1', 'qa', 'QA', 1, '2026-10-08')")
+            db.execute("INSERT INTO roles VALUES ('role_2_mgr', 'org_2', 'manager', 'Manager', 1, '2026-10-08')")
+            db.execute("INSERT INTO roles VALUES ('role_2_emp', 'org_2', 'employee', 'Employee', 1, '2026-10-08')")
+            db.execute("INSERT INTO roles VALUES ('role_2_custom', 'org_2', 'custom_mgr', 'Custom', 0, '2026-10-08')")
+            # Org 2 already has artifact.create on manager to verify INSERT OR IGNORE idempotency
+            db.execute("INSERT INTO role_permissions VALUES ('org_2', 'role_2_mgr', 'artifact.create')")
+            db.commit()
+
+            apply(db, migration_0017)
+            # Re-running must be a no-op without integrity errors
+            apply(db, migration_0017)
+
+            granted = set(
+                db.execute("SELECT org_id, role_id, permission_code FROM role_permissions").fetchall()
+            )
+            self.assertEqual(
+                granted,
+                {
+                    ("org_1", "role_1_mgr", "artifact.create"),
+                    ("org_1", "role_1_emp", "task.create"),
+                    ("org_2", "role_2_mgr", "artifact.create"),
+                    ("org_2", "role_2_emp", "task.create"),
+                },
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 class Migration0013RecoveryTests(unittest.TestCase):
     """Offline model of the 0013 runbook. A SQLite backup stands in for a D1 Time Travel

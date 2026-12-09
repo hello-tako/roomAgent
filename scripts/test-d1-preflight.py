@@ -119,6 +119,20 @@ class D1PreflightTests(unittest.TestCase):
         self.assertEqual(report["result"], "PASS", report["gates"])
         self.assertEqual(report["pending"], [])
 
+    def test_0015_staging_upgrade_applies_0016_and_0017(self):
+        db = database(15)
+        report = verify(evidence(db))
+        self.assertEqual(report["result"], "PASS", report["gates"])
+        self.assertEqual(report["classification"], "PARTIALLY_MIGRATED_DATABASE")
+        self.assertEqual(report["pending"], ["0016_leases.sql", "0017_role_permissions_m4.sql"])
+        for path in FILES[15:]:
+            db.executescript(path.read_text())
+            db.execute("INSERT INTO d1_migrations (name) VALUES (?)", (path.name,))
+        report = verify(evidence(db))
+        self.assertEqual(report["classification"], "FULLY_MIGRATED_DATABASE")
+        self.assertEqual(report["result"], "PASS", report["gates"])
+        self.assertEqual(report["pending"], [])
+
     def test_missing_migration_in_ledger_blocks_apply(self):
         db = sqlite3.connect(":memory:")
         db.execute(LEDGER_DDL)

@@ -92,7 +92,7 @@ function plan(name: string, overrides: Partial<BootstrapPlan> = {}): BootstrapPl
     accountId: STAGING_ACCOUNT_ID,
     databaseId: "11111111-2222-4333-8444-555555555555",
     databaseName: "local-simulator",
-    schemaVersion: "0016",
+    schemaVersion: "0017",
     repositorySha: SHA,
     orgName: name,
     ownerDisplayName: `${name} owner`,
@@ -260,7 +260,7 @@ describe("staging owner bootstrap", () => {
       .then((page) => page.results.map((row) => row.name));
     expect(migrationLedgerDenial(names)).toBeNull();
     expect(migrationLedgerDenial(EXPECTED_MIGRATION_NAMES.slice(0, 10))).toBe("SCHEMA_INCOMPLETE");
-    expect(migrationLedgerDenial([...EXPECTED_MIGRATION_NAMES, "0017_extra.sql"])).toBe(
+    expect(migrationLedgerDenial([...EXPECTED_MIGRATION_NAMES, "0018_extra.sql"])).toBe(
       "SCHEMA_DRIFT",
     );
     expect(roleAssignmentDenial([])).toBe("ROLE_TEMPLATE_CONFLICT");
