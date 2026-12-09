@@ -80,19 +80,19 @@ async function assignRoleAndJoin(
   if (joined.decision !== "ALLOW") throw new Error(joined.reason);
 }
 
-const MCP_SCOPES = new Set([
+const MCP_SCOPES = [
   "room.read",
   "room.message.send",
   "task.read",
   "task.create",
   "task.assign",
   "task.accept",
-  "task.cancel",
   "artifact.read",
   "artifact.create",
-  "artifact.modify",
   "artifact.review",
-]);
+  "artifact.modify",
+  "task.cancel",
+] as const;
 
 async function openRoleSession(
   org: Awaited<ReturnType<typeof createStudio>>["org"],
@@ -110,7 +110,8 @@ async function openRoleSession(
   if (described.decision !== "ALLOW") {
     throw new Error(described.reason);
   }
-  const scopes = described.permissions.filter((perm) => MCP_SCOPES.has(perm)).slice(0, 8);
+  const allowed = new Set(described.permissions);
+  const scopes = MCP_SCOPES.filter((perm) => allowed.has(perm)).slice(0, 8);
   return openBrowserSession(org, employeeId, scopes);
 }
 
