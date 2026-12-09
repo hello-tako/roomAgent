@@ -25,7 +25,7 @@ Last observed: 2026-10-10. Re-observe before any deploy. Detail: [current-runtim
 
 `apps/api/wrangler.jsonc` on `main` is still the local placeholder. Do not deploy it onto `ai.tungjp.store`.
 
-**Pending staging migration**: `api-staging.tungjp.store` (`ai-company-os-staging`) requires applying `migrations/0016_leases.sql` before the next deploy. The repository owner will run this migration manually; automation does not apply remote or staging D1 migrations.
+**Pending staging migrations**: `api-staging.tungjp.store` (`ai-company-os-staging`) requires applying `migrations/0016_leases.sql` and `migrations/0017_role_permissions_m4.sql` before the next deploy. The repository owner will run these migrations manually; automation does not apply remote or staging D1 migrations.
 
 ## Historical baseline (superseded where noted)
 
