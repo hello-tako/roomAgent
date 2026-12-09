@@ -111,8 +111,8 @@ Re-run them after any edit.
 6. Extend `.github/workflows/ci.yml` without renaming `check` and without
    deploy credentials.
 7. Reconcile product docs with the built UI.
-8. Run the full command list. Open or update one PR. Request independent
-   review only when CI is green on that exact head.
+8. Run the full command list. Open or update one PR. Merge it when CI job
+   `check` is green on that exact head.
 
 ## 8. Regression tests that must keep passing
 
@@ -128,12 +128,13 @@ Re-run them after any edit.
 Finish `ROOMAGENT_PRODUCT_MVP_V1_P11_P16` as a locally functioning browser
 MVP. Do not self-issue production certified or staging deployed.
 
-## 10. When to request review
+## 10. Merge khi CI check xanh
 
-Request Muse (`vn-taphoanhatung`) or another owner-designated reviewer only
-against the exact head whose `check` run is green. Do not request review of
-this pause commit. Do not merge. Do not self-approve. PR #9 approval does not
-cover this branch.
+Owner decision, 2026-12-09: a pull request merges once CI job `check` is
+green on its exact head. No independent reviewer and no separate human
+mutation approval is needed for source changes. Mark the PR ready and merge
+it after that run passes. Deploys and Cloudflare changes still follow the
+safety rules in `docs/PLAN.md`.
 
 ## Decisions that must not be reversed casually
 

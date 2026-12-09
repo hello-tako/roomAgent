@@ -129,7 +129,7 @@ Details: [IMPLEMENTATION_LEDGER.md](IMPLEMENTATION_LEDGER.md),
 - Do not deploy, write remote D1, change Access, DNS, secrets, branch
   protection, or collaborators.
 - Do not force-push or rewrite the checkpoint commit.
-- Do not self-approve or merge.
+- Merge only when CI job `check` is green on the exact head.
 - Do not print join codes, bearer tokens, Access JWTs, or Cloudflare tokens.
 
 ## START HERE — INCOMING AGENT
@@ -149,6 +149,5 @@ Details: [IMPLEMENTATION_LEDGER.md](IMPLEMENTATION_LEDGER.md),
 5. First coding task: build the missing operator UI on the existing HTTP and
    room protocol. Do not redesign the backend that already passes the company
    scenario unless a failing test proves a defect.
-6. The product is ready for independent review only when the definition of
-   done in the original P11–P16 request is met and CI job `check` is green
-   on that head. Do not request Muse review of this pause commit.
+6. Merge when the definition of done in the original P11–P16 request is met
+   and CI job `check` is green on that head. No independent review is needed.
