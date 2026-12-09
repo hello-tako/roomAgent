@@ -4,7 +4,7 @@ Status: `ROOMAGENT_REMEDIATION_IMPLEMENTED_AWAITING_INDEPENDENT_REVIEW`.
 
 ## Scope and provenance
 
-- Repository: `vn-tak/roomAgent`; repository ID: `1410359112`.
+- Repository: `hello-tako/roomAgent`; repository ID: `1410359112`.
 - Reviewed base SHA: `0263e45784e85f3fe3ee32fa9304bb3af6de63aa` (the supplied reference resolves to this commit; remote `main` still matches).
 - Branch: `fix/architecture-remediation-v1`.
 - The immutable publication head and exact-head CI run/job IDs will be pinned in the PR verification record. This document cannot contain its own commit hash.

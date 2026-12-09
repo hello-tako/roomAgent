@@ -1,56 +1,35 @@
 # Status
 
-## Stage C and C1-A2
+## Merge policy
 
-PR [#5](https://github.com/takovn2/roomAgent/pull/5) was merged on 2026-10-10 UTC. Its independently APPROVED head was `08e379e96c029ac929277622a0933a5db7c9810b`; resulting main `3909fada8747ae27ea71daf6da9481a7eb8d9eff` passed exact-main CI [38093203477](https://github.com/takovn2/roomAgent/actions/runs/38093203477). This approval covers Stage C source, not the subsequent C1-A2 operator hardening.
+Decided by the repository owner on 2026-12-09. A pull request merges itself once the CI job `check` is green on that exact head. No independent reviewer (Muse or anyone else) is required, and source changes need no separate human mutation approval. Technical safety rules at the end of this file still apply.
 
-C1-A2 source is on `fix/roomagent-c1-a2-security-hardening`, derived from verified handoff `6fac326a7fd3f504a51c23372485af252012e2c8` (one commit ahead of the unchanged baseline main). The original handoff CI [38105477230](https://github.com/takovn2/roomAgent/actions/runs/38105477230) failed formatting; later checks were skipped. Source/negative tests/CI integration are now implemented for a new independent review. Read the [hardening report](reports/stage-c/C1_A2_SECURITY_HARDENING_REPORT.md) and [Muse review package](reports/stage-c/C1_A2_INDEPENDENT_REVIEW_PACKAGE.md); exact implementation head and CI are recorded in the PR after publication.
+## Current state
 
-**GATE B and human mutation approval remain PENDING.** This task did not deploy, write remote D1, perform W1/W2/B1, create a staging owner/session, retire secrets or modify production. No new live Cloudflare observation/certification is claimed. `ROOMAGENT_STAGING_STAGE_C_RUNTIME_CERTIFIED`, `ROOMAGENT_STAGE_C1_SYNTHETIC_BOOTSTRAP_VERIFIED` and `AI_COMPANY_OS_POC_CERTIFIED` are not issued; POC remains PARTIAL. Historical runtime observations below are not fresh evidence for this implementation.
+Recorded: 2026-12-09.
+
+- `main` is `11a1cab441462cc6087bae2f903dc2b5f1a49b56`.
+- PR [#5](https://github.com/hello-tako/roomAgent/pull/5) (Stage C bootstrap and smoke) is merged.
+- PR [#6](https://github.com/hello-tako/roomAgent/pull/6) and PR [#9](https://github.com/hello-tako/roomAgent/pull/9) (C1-A2 hardening and review follow-up) are merged.
+- PR [#10](https://github.com/hello-tako/roomAgent/pull/10) (Product MVP V1, P11–P16) is a draft work in progress.
+- Live C1 bootstrap, C2 smoke and production certification have not been run. Certification stays `AI_COMPANY_OS_POC_PARTIAL`. Muse and CUE adapters are not implemented.
 
 ## Current runtime
 
-Recorded: 2026-10-10. The runtime note below was drafted against `6cf1db7`. The commit that published it is `3528f923692b53c80559ba55a7101773e9a8bd1b` on https://github.com/takovn2/roomAgent.
-`origin` is still `https://github.com/vn-tak/roomAgent.git`, and GitHub resolves it to `takovn2/roomAgent`.
-
-Certification stays `AI_COMPANY_OS_POC_PARTIAL`. The detail is [current-runtime.md](reports/current-runtime.md).
+Last observed: 2026-10-10. Re-observe before any deploy. Detail: [current-runtime.md](reports/current-runtime.md).
 
 | Surface                            | What is live                                                                                                                                                                                                           |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `https://ai.tungjp.store`          | Worker `ai-company-os-api` version `a7acb953-ebae-46f8-9757-841100e121be`, uploaded 2026-10-08. `GET /health` returned HTTP 200. D1 `ai-company-os` has migrations `0001`–`0010`. This build is older than `main`.     |
 | `https://api-staging.tungjp.store` | Worker `ai-company-os-api-staging` version `3aeb3cbc-0f44-470c-af2c-30ab64d1bc55`, uploaded 2026-10-10. Cloudflare Access returns HTTP 302 before the Worker. D1 `ai-company-os-staging` has migrations `0001`–`0015`. |
 
-`apps/api/wrangler.jsonc` on `main` is still the local placeholder. The public hostname was deployed from an earlier tree. Do not deploy the current placeholder file onto `ai.tungjp.store`. CI for `6cf1db7` passed. Muse and CUE were not contacted.
-
-## Staging P1 remediation
-
-State: `ROOMAGENT_STAGING_P1_REMEDIATION_AWAITING_INDEPENDENT_REVIEW`.
-
-P1-01 through P1-05 are implemented with local regression coverage on top of the merged
-remediation v1 (`main` `dee1e56`). The record is
-[staging-p1-remediation.md](reports/staging-p1-remediation.md). That record said nothing was
-deployed. The live account on 2026-10-10 is in Current runtime above. This status update does
-not close the review gate.
-
-## Architecture remediation v1
-
-State: `ROOMAGENT_REMEDIATION_IMPLEMENTED_AWAITING_INDEPENDENT_REVIEW`.
-
-Implementation is on `fix/architecture-remediation-v1`, based on the reviewed publication commit.
-R1–R17 have local regression coverage: 135 tests / 41 files PASS, plus two migration checks.
-Exact-head CI evidence is recorded on the remediation PR. That record said no merge or
-deployment was authorized. The work is now on `main` at `6cf1db7`. See Current runtime for
-what is actually uploaded. The implementation ledger is
-[architecture-remediation-v1.md](reports/architecture-remediation-v1.md).
-Historical phase gates below are not evidence for the new remediation.
-
-This status update does not authorize a new deploy and does not contact Muse or CUE.
+`apps/api/wrangler.jsonc` on `main` is still the local placeholder. Do not deploy it onto `ai.tungjp.store`.
 
 ## Historical baseline (superseded where noted)
 
 Recorded: 2026-10-09
 
-Repository: https://github.com/vn-tak/roomAgent
+Repository: https://github.com/hello-tako/roomAgent
 Branch: `main`
 Publication: the first commit on `main`. Phase reports still say ending SHA `none` because each phase closed while the tree was untracked.
 
@@ -123,11 +102,12 @@ These commands passed at the close of Phase 10, before this publication document
 
 The push of this commit is the first GitHub Actions run. CI uses pnpm 10.33.2, Node 22, a frozen lockfile, `pnpm --filter @ai-company/api types`, format, lint, typecheck, and test. CI does not deploy.
 
-## Production and secrets
+## Safety rules
 
-Production mutations: none.
-Secrets: none.
-Unrelated Cloudflare resources on the same login stay untouched. Examples named during discovery include `frigo`, `selinow`, `chophanmem`, `tungjpstore`, and their databases, buckets, and queues.
+- Do not deploy `apps/api/wrangler.jsonc` onto `ai.tungjp.store`. It would replace the Worker that is already there.
+- Staging deploys use `apps/api/wrangler.staging.jsonc` only.
+- Never commit secrets.
+- Leave unrelated Cloudflare resources on the same login untouched: `frigo`, `selinow`, `chophanmem`, `tungjpstore`, and their databases, buckets, and queues.
 
 ## Known engine limits
 

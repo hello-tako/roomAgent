@@ -2,7 +2,7 @@
 
 STATUS: PHASE8_GOVERNANCE_PASS
 
-Repository: https://github.com/vn-tak/roomAgent
+Repository: https://github.com/hello-tako/roomAgent
 Branch: main
 Starting SHA: none
 Ending SHA: none. Changes are local and uncommitted.

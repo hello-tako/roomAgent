@@ -4,7 +4,7 @@ STATUS: PHASE0_DISCOVERY_COMPLETE
 
 ## Repository
 
-- Remote: https://github.com/vn-tak/roomAgent
+- Remote: https://github.com/hello-tako/roomAgent
 - Local: `/Users/tunbee27/Documents/roomAgent`
 - Branch: `main`
 - Starting SHA: none. The GitHub repository was created 2026-10-08T13:08:49Z and had no commits.

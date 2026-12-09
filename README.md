@@ -6,9 +6,11 @@ Muse and CUE are replaceable execution runtimes. They are not the employee recor
 
 ## Status
 
-Phase 0 discovery through Phase 10 company POC records are in this repository. The six-agent company test ran locally on browser sessions. Muse and CUE were not contacted.
+`main` is `11a1cab`. Phases 0–10, architecture remediation, Stage C (PR #5) and C1-A2 hardening (PR #6, PR #9) are merged. PR #10, Product MVP V1, is a draft in progress. Certification stays `AI_COMPANY_OS_POC_PARTIAL`: the six-agent company test ran on browser sessions, and Muse and CUE adapters are not implemented.
 
-Historical certification: `AI_COMPANY_OS_POC_PARTIAL`. Baseline `main` for Stage C is `3528f923692b53c80559ba55a7101773e9a8bd1b`. `https://ai.tungjp.store` serves the 2026-10-08 Worker. `https://api-staging.tungjp.store` is the 2026-10-10 staging Worker behind Cloudflare Access. Neither hostname is a production certification or a Muse session. Stage C bootstrap and smoke code is on open pull request 5 (`feat/stage-c-bootstrap-smoke-v1`). Review is blocked until an independent approval of the final head. It is not merged and not deployed. See [docs/reports/stage-c/FINAL_STAGE_C_CERTIFICATION.md](docs/reports/stage-c/FINAL_STAGE_C_CERTIFICATION.md).
+`https://api-staging.tungjp.store` runs the staging Worker behind Cloudflare Access. `https://ai.tungjp.store` still serves an older 2026-10-08 Worker.
+
+Merge policy: a pull request merges once the CI job `check` is green on that exact head. No independent reviewer is required.
 
 - Current runtime: [docs/reports/current-runtime.md](docs/reports/current-runtime.md)
 - Remediation ledger: [docs/reports/architecture-remediation-v1.md](docs/reports/architecture-remediation-v1.md)
