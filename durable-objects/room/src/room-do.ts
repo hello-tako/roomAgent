@@ -276,6 +276,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         .run();
     } catch (error) {
       if (alreadyMember(error)) {
+        this.upsertLocalMember(command.employeeId, membershipId, "active", at, null);
         return { ...allow(this.seq()), event: null, duplicate: true };
       }
       if (tenantMismatch(error)) {
@@ -283,6 +284,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       throw error;
     }
+    this.upsertLocalMember(command.employeeId, membershipId, "active", at, null);
     const applied = this.append({
       type: "member.joined",
       actorType: command.actorType,
@@ -318,6 +320,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return { ...allow(opened.seq), event: null, duplicate: true };
     }
     const at = new Date().toISOString();
+    this.ctx.storage.sql.exec(
+      `UPDATE members SET status = 'left', left_at = ? WHERE employee_id = ?`,
+      at,
+      command.employeeId,
+    );
     await this.env.DB.prepare(
       `UPDATE room_memberships
        SET status = 'left', left_at = ?
@@ -344,6 +351,28 @@ export class RoomDO extends DurableObject<RoomEnv> {
     this.broadcast(applied.envelope);
     this.revokeSockets(command.employeeId, "MEMBERSHIP_LEFT");
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  async isMember(input: { orgId: string; roomId: string; employeeId: string }): Promise<{
+    decision: "ALLOW" | "DENY";
+    isMember: boolean;
+    roomState: "active" | "paused";
+  }> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      input.roomId !== bound.roomId ||
+      !isId(input.employeeId, "emp")
+    ) {
+      return { decision: "DENY", isMember: false, roomState: "active" };
+    }
+    const active = await this.activeMembership(input.orgId, input.roomId, input.employeeId);
+    return {
+      decision: "ALLOW",
+      isMember: active !== null,
+      roomState: "active",
+    };
   }
 
   async postMessage(command: RoomMessageCommand): Promise<RoomMutation> {
@@ -1289,17 +1318,82 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return row.status === "suspended" ? "suspended" : "active";
   }
 
+  private async ensureMembersHydrated(orgId: string, roomId: string): Promise<void> {
+    const synced = this.ctx.storage.sql
+      .exec<{ hydrated: number }>(`SELECT hydrated FROM member_sync WHERE id = 1`)
+      .toArray()[0];
+    if (synced?.hydrated === 1) {
+      return;
+    }
+    const rows = (
+      await this.env.DB.prepare(
+        `SELECT id, employee_id, status, joined_at, left_at
+         FROM room_memberships
+         WHERE org_id = ? AND room_id = ?
+         ORDER BY joined_at ASC`,
+      )
+        .bind(orgId, roomId)
+        .all<{
+          id: string;
+          employee_id: string;
+          status: string;
+          joined_at: string;
+          left_at: string | null;
+        }>()
+    ).results;
+    this.ctx.storage.transactionSync(() => {
+      const again = this.ctx.storage.sql
+        .exec<{ hydrated: number }>(`SELECT hydrated FROM member_sync WHERE id = 1`)
+        .toArray()[0];
+      if (again?.hydrated === 1) {
+        return;
+      }
+      for (const row of rows) {
+        this.upsertLocalMember(row.employee_id, row.id, row.status, row.joined_at, row.left_at);
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO member_sync (id, hydrated) VALUES (1, 1)
+         ON CONFLICT(id) DO UPDATE SET hydrated = 1`,
+      );
+    });
+  }
+
+  private upsertLocalMember(
+    employeeId: string,
+    membershipId: string,
+    status: string,
+    joinedAt: string,
+    leftAt: string | null,
+  ): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO members (employee_id, membership_id, status, joined_at, left_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(employee_id) DO UPDATE SET
+         membership_id = excluded.membership_id,
+         status = excluded.status,
+         joined_at = excluded.joined_at,
+         left_at = excluded.left_at`,
+      employeeId,
+      membershipId,
+      status,
+      joinedAt,
+      leftAt,
+    );
+  }
+
   private async activeMembership(
     orgId: string,
     roomId: string,
     employeeId: string,
   ): Promise<{ id: string } | null> {
-    return this.env.DB.prepare(
-      `SELECT id FROM room_memberships
-       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
-    )
-      .bind(orgId, roomId, employeeId)
-      .first<{ id: string }>();
+    await this.ensureMembersHydrated(orgId, roomId);
+    const row = this.ctx.storage.sql
+      .exec<{ membership_id: string }>(
+        `SELECT membership_id FROM members WHERE employee_id = ? AND status = 'active'`,
+        employeeId,
+      )
+      .toArray()[0];
+    return row ? { id: row.membership_id } : null;
   }
 
   private async membership(
@@ -1307,14 +1401,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
     roomId: string,
     employeeId: string,
   ): Promise<{ status: string } | null> {
-    return this.env.DB.prepare(
-      `SELECT status FROM room_memberships
-       WHERE org_id = ? AND room_id = ? AND employee_id = ?
-       ORDER BY joined_at DESC
-       LIMIT 1`,
-    )
-      .bind(orgId, roomId, employeeId)
-      .first<{ status: string }>();
+    await this.ensureMembersHydrated(orgId, roomId);
+    const row = this.ctx.storage.sql
+      .exec<{ status: string }>(`SELECT status FROM members WHERE employee_id = ?`, employeeId)
+      .toArray()[0];
+    return row ? { status: row.status } : null;
   }
 
   private bound(): BoundRoom | null {
@@ -1359,6 +1450,17 @@ export class RoomDO extends DurableObject<RoomEnv> {
       `CREATE TABLE IF NOT EXISTS presence (
         employee_id TEXT PRIMARY KEY,
         state TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS members (
+        employee_id TEXT PRIMARY KEY,
+        membership_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        joined_at TEXT NOT NULL,
+        left_at TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS member_sync (
+        id INTEGER PRIMARY KEY,
+        hydrated INTEGER NOT NULL
       )`,
     ];
     for (const statement of statements) {

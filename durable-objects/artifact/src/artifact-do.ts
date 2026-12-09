@@ -20,9 +20,18 @@ import {
 } from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
 
+interface RoomAuthorityStub {
+  isMember(input: { orgId: string; roomId: string; employeeId: string }): Promise<{
+    decision: "ALLOW" | "DENY";
+    isMember: boolean;
+    roomState: "active" | "paused";
+  }>;
+}
+
 interface ArtifactEnv {
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
+  ROOM?: DurableObjectNamespace;
   ARTIFACTS: R2Bucket;
   DOMAIN_EVENTS: Queue<DomainEvent>;
   TEST_MIGRATIONS?: unknown;
@@ -994,6 +1003,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    this.purgeExpiredDownloadCapabilities(now);
     const pending = this.ctx.storage.sql
       .exec<{ event_id: string; body: string; outbox: OutboxTable }>(
         `SELECT event_id, body, 'event_outbox' AS outbox FROM event_outbox
@@ -1127,9 +1137,11 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
         expiresAt: null,
       };
     }
+    const now = Date.now();
+    this.purgeExpiredDownloadCapabilities(now);
     const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
     const tokenHash = await sha256Hex(token);
-    const expiresAt = Date.now() + DOWNLOAD_TOKEN_TTL_MS;
+    const expiresAt = now + DOWNLOAD_TOKEN_TTL_MS;
     this.ctx.storage.sql.exec(
       `INSERT INTO download_capabilities (token_hash, artifact_id, version, expires_at)
        VALUES (?, ?, ?, ?)`,
@@ -1138,6 +1150,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       verified.version,
       expiresAt,
     );
+    await this.scheduleOutboxAlarm();
     return {
       decision: "ALLOW",
       reason: "ALLOWED",
@@ -1177,7 +1190,11 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
         tokenHash,
       )
       .toArray()[0];
-    if (!row || row.expires_at < Date.now()) {
+    const now = Date.now();
+    if (!row || row.expires_at < now) {
+      if (row) {
+        this.purgeExpiredDownloadCapabilities(now);
+      }
       return {
         decision: "DENY",
         reason: "UPLOAD_CAPABILITY_INVALID",
@@ -1215,6 +1232,47 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       size: version.size,
       filename: version.filename,
     };
+  }
+
+  async checkReviewComment(command: {
+    orgId: string;
+    actorType: "human" | "employee";
+    actorId: string;
+    artifactId: string;
+    version: number;
+  }): Promise<{ decision: "ALLOW" | "DENY"; reason: string }> {
+    const bound = this.bound();
+    if (!bound || command.orgId !== bound.orgId || !isId(command.artifactId, "art")) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY" };
+    }
+    const actor = actorProblem(command);
+    if (actor) {
+      return { decision: "DENY", reason: actor };
+    }
+    if (!Number.isInteger(command.version) || command.version < 1 || command.version > 1_000_000) {
+      return { decision: "DENY", reason: "INVALID_INPUT" };
+    }
+    const artifact = this.artifactById(command.artifactId);
+    const version = artifact ? this.versionBy(artifact.id, command.version) : null;
+    if (!artifact || !version || version.status !== "stored") {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY" };
+    }
+    const decision = await this.authorize(
+      command,
+      "artifact.review",
+      artifact.id,
+      artifact.creator_id,
+    );
+    if (decision.decision === "DENY") {
+      return { decision: "DENY", reason: decision.reason };
+    }
+    if (
+      command.actorType === "employee" &&
+      !(await this.activeMember(command.orgId, artifact.room_id, command.actorId))
+    ) {
+      return { decision: "DENY", reason: "NOT_MEMBER" };
+    }
+    return { decision: "ALLOW", reason: "ALLOWED" };
   }
 
   async review(command: ArtifactReview): Promise<GovernanceResult> {
@@ -1307,6 +1365,38 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     );
     await this.scheduleOutboxAlarm();
     return true;
+  }
+
+  async downloadCapabilityCountForTest(): Promise<number> {
+    if (!this.testMode()) {
+      return 0;
+    }
+    return (
+      this.ctx.storage.sql
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM download_capabilities`)
+        .toArray()[0]?.n ?? 0
+    );
+  }
+
+  async expireDownloadCapabilitiesForTest(): Promise<number> {
+    if (!this.testMode()) {
+      return 0;
+    }
+    const expiredAt = Date.now() - 1_000;
+    this.ctx.storage.sql.exec(`UPDATE download_capabilities SET expires_at = ?`, expiredAt);
+    return (
+      this.ctx.storage.sql
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM download_capabilities`)
+        .toArray()[0]?.n ?? 0
+    );
+  }
+
+  async runAlarmForTest(): Promise<{ ran: boolean }> {
+    if (!this.testMode()) {
+      return { ran: false };
+    }
+    await this.alarm();
+    return { ran: true };
   }
 
   private async finish(
@@ -1774,14 +1864,17 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     return { decision: "ALLOW", reason: "ALLOWED", correlationId };
   }
 
+  private purgeExpiredDownloadCapabilities(now: number): void {
+    this.ctx.storage.sql.exec(`DELETE FROM download_capabilities WHERE expires_at <= ?`, now);
+  }
+
   private async activeMember(orgId: string, roomId: string, employeeId: string): Promise<boolean> {
-    const row = await this.env.DB.prepare(
-      `SELECT id FROM room_memberships
-       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
-    )
-      .bind(orgId, roomId, employeeId)
-      .first<{ id: string }>();
-    return row !== null;
+    if (!this.env.ROOM) {
+      return false;
+    }
+    const stub = this.env.ROOM.getByName(`room:${orgId}:${roomId}`) as unknown as RoomAuthorityStub;
+    const res = await stub.isMember({ orgId, roomId, employeeId });
+    return res.decision === "ALLOW" && res.isMember;
   }
 
   private bound(): { orgId: string } | null {
@@ -1879,6 +1972,8 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
            SELECT COALESCE(next_retry_at, 0) AS at FROM event_outbox WHERE status = 'pending'
            UNION ALL
            SELECT COALESCE(next_retry_at, 0) AS at FROM governance_outbox WHERE status = 'pending'
+           UNION ALL
+           SELECT expires_at AS at FROM download_capabilities
          )`,
       )
       .toArray()[0]?.at;

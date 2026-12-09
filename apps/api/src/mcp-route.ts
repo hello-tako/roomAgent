@@ -1780,34 +1780,14 @@ function buildMcpServer(
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
         if (args.verdict === "comment") {
-          const artifactRow = await env.DB.prepare(
-            `SELECT id, creator_id FROM artifacts WHERE org_id = ? AND id = ?`,
-          )
-            .bind(employee.orgId, args.artifact_id)
-            .first<{ id: string; creator_id: string }>();
-          if (!artifactRow) {
-            return toolErr("FORBIDDEN", "Access to this artifact is forbidden.");
-          }
-          const authz = await env.ORGANIZATION.getByName(`org:${employee.orgId}`).authorize({
-            orgId: employee.orgId,
-            actorType: "employee",
-            actorId: employee.employeeId,
-            action: "artifact.review",
-            resourceType: "artifact",
-            resourceId: artifactRow.id,
-            creatorId: artifactRow.creator_id,
-          });
-          if (authz.decision !== "ALLOW") {
-            const mapped = mapArtifactDeny(authz.reason);
-            return toolErr(mapped.code, mapped.message);
-          }
-          const checked = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).read({
+          const checked = await env.ARTIFACT.getByName(
+            `artifacts:${employee.orgId}`,
+          ).checkReviewComment({
             orgId: employee.orgId,
             actorType: "employee",
             actorId: employee.employeeId,
             artifactId: args.artifact_id,
             version: args.version,
-            metadataOnly: true,
           });
           if (checked.decision !== "ALLOW") {
             const mapped = mapArtifactDeny(checked.reason);

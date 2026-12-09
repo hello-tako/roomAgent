@@ -21,10 +21,19 @@ import {
 } from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
 
+interface RoomAuthorityStub {
+  isMember(input: { orgId: string; roomId: string; employeeId: string }): Promise<{
+    decision: "ALLOW" | "DENY";
+    isMember: boolean;
+    roomState: "active" | "paused";
+  }>;
+}
+
 interface TaskEnv {
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   AGENT: DurableObjectNamespace<AgentDO>;
+  ROOM?: DurableObjectNamespace;
   DOMAIN_EVENTS: Queue<DomainEvent>;
   TEST_MIGRATIONS?: unknown;
   TASK_BUDGETS?: Partial<TaskBudgets>;
@@ -296,14 +305,16 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return denied(authorized.reason, current);
     }
     if (current.room_id) {
-      const member = await this.env.DB.prepare(
-        `SELECT id FROM room_memberships
-         WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
-      )
-        .bind(input.orgId, current.room_id, input.employeeId)
-        .first<{ id: string }>();
-      if (!member) {
+      const roomCheck = await this.checkRoomAuthority(
+        input.orgId,
+        current.room_id,
+        input.employeeId,
+      );
+      if (!roomCheck.isMember) {
         return denied("NOT_MEMBER", current);
+      }
+      if (roomCheck.roomState === "paused") {
+        return denied("ROOM_PAUSED", current);
       }
     }
     const replay = this.replay(assignCommand);
@@ -1099,6 +1110,22 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return null;
     }
     return row.status === "suspended" ? "suspended" : "active";
+  }
+
+  private async checkRoomAuthority(
+    orgId: string,
+    roomId: string,
+    employeeId: string,
+  ): Promise<{ isMember: boolean; roomState: "active" | "paused" }> {
+    if (!this.env.ROOM) {
+      return { isMember: false, roomState: "active" };
+    }
+    const stub = this.env.ROOM.getByName(`room:${orgId}:${roomId}`) as unknown as RoomAuthorityStub;
+    const res = await stub.isMember({ orgId, roomId, employeeId });
+    return {
+      isMember: res.decision === "ALLOW" && res.isMember,
+      roomState: res.roomState,
+    };
   }
 
   private async roomExists(orgId: string, roomId: string): Promise<boolean> {
