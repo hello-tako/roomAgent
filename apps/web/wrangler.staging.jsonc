@@ -1,0 +1,26 @@
+{
+  // Staging-only Worker serving the M4 operator console (apps/web/dist) and
+  // proxying API/WebSocket/MCP routes to ai-company-os-api-staging via Service Binding.
+  "name": "ai-company-os-web-staging",
+  "main": "worker.ts",
+  "account_id": "ef250a88911fd24073cb73d1c07e0218",
+  "compatibility_date": "2026-10-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/orgs/*", "/access/*", "/join", "/j/*", "/health", "/mcp"],
+  },
+  "services": [
+    {
+      "binding": "API",
+      "service": "ai-company-os-api-staging",
+    },
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+  },
+}
