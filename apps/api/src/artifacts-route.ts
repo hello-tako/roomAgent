@@ -169,6 +169,41 @@ export function registerArtifactRoutes(app: App): void {
     });
     return putResponse(c, requestId, result);
   });
+
+  app.get("/orgs/:orgId/artifacts/downloads/:downloadToken", async (c) => {
+    const requestId = c.get("requestId");
+    const orgId = c.req.param("orgId");
+    if (!isId(orgId, "org")) {
+      return c.json(errorBody(requestId, "NOT_FOUND", "Artifact was not found."), 404);
+    }
+    const target = await c.env.ARTIFACT.getByName(`artifacts:${orgId}`).downloadTarget({
+      orgId,
+      downloadToken: c.req.param("downloadToken"),
+    });
+    if (
+      target.decision !== "ALLOW" ||
+      !target.r2Key ||
+      !target.mediaType ||
+      !target.sha256 ||
+      target.size === null
+    ) {
+      const reason = target.decision === "DENY" ? target.reason : "UPLOAD_CAPABILITY_INVALID";
+      return c.json(errorBody(requestId, reason, messageFor(reason)), statusFor(reason));
+    }
+    return readResponse(c, requestId, {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      artifactId: target.artifactId,
+      version: target.version,
+      canonicalVersion: target.version,
+      r2Key: target.r2Key,
+      sha256: target.sha256,
+      mediaType: target.mediaType,
+      size: target.size,
+      filename: target.filename,
+      bodyBase64: null,
+    });
+  });
 }
 
 async function openSession(

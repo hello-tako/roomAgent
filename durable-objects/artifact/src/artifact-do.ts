@@ -74,8 +74,34 @@ export interface ArtifactUploadCommand {
   uploadToken: string;
 }
 
+export interface ArtifactDownloadIssueResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  artifactId: string | null;
+  version: number | null;
+  sha256: string | null;
+  mediaType: string | null;
+  size: number | null;
+  filename: string | null;
+  downloadToken: string | null;
+  expiresAt: number | null;
+}
+
+export interface ArtifactDownloadTarget {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  artifactId: string | null;
+  version: number | null;
+  r2Key: string | null;
+  sha256: string | null;
+  mediaType: string | null;
+  size: number | null;
+  filename: string | null;
+}
+
 export { MAX_DIRECT_ARTIFACT_BYTES };
 const UPLOAD_TOKEN_TTL_MS = 15 * 60 * 1000;
+const DOWNLOAD_TOKEN_TTL_MS = 5 * 60 * 1000;
 const OUTBOX_RETRY_DELAYS_MS = [1_000, 5_000, 15_000, 60_000, 300_000] as const;
 
 export interface ArtifactResult {
@@ -1078,6 +1104,119 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     };
   }
 
+  async issueDownload(command: ArtifactRead): Promise<ArtifactDownloadIssueResult> {
+    const verified = await this.read({ ...command, metadataOnly: true });
+    if (
+      verified.decision !== "ALLOW" ||
+      !verified.artifactId ||
+      verified.version === null ||
+      !verified.sha256 ||
+      !verified.mediaType ||
+      verified.size === null
+    ) {
+      return {
+        decision: "DENY",
+        reason: verified.reason,
+        artifactId: verified.artifactId,
+        version: verified.version,
+        sha256: null,
+        mediaType: null,
+        size: null,
+        filename: null,
+        downloadToken: null,
+        expiresAt: null,
+      };
+    }
+    const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
+    const tokenHash = await sha256Hex(token);
+    const expiresAt = Date.now() + DOWNLOAD_TOKEN_TTL_MS;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO download_capabilities (token_hash, artifact_id, version, expires_at)
+       VALUES (?, ?, ?, ?)`,
+      tokenHash,
+      verified.artifactId,
+      verified.version,
+      expiresAt,
+    );
+    return {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      artifactId: verified.artifactId,
+      version: verified.version,
+      sha256: verified.sha256,
+      mediaType: verified.mediaType,
+      size: verified.size,
+      filename: verified.filename,
+      downloadToken: token,
+      expiresAt,
+    };
+  }
+
+  async downloadTarget(command: {
+    orgId: string;
+    downloadToken: string;
+  }): Promise<ArtifactDownloadTarget> {
+    const bound = this.bound();
+    if (!bound || command.orgId !== bound.orgId || !/^[0-9a-f]{64}$/.test(command.downloadToken)) {
+      return {
+        decision: "DENY",
+        reason: "UPLOAD_CAPABILITY_INVALID",
+        artifactId: null,
+        version: null,
+        r2Key: null,
+        sha256: null,
+        mediaType: null,
+        size: null,
+        filename: null,
+      };
+    }
+    const tokenHash = await sha256Hex(command.downloadToken);
+    const row = this.ctx.storage.sql
+      .exec<{ artifact_id: string; version: number; expires_at: number }>(
+        `SELECT artifact_id, version, expires_at FROM download_capabilities WHERE token_hash = ?`,
+        tokenHash,
+      )
+      .toArray()[0];
+    if (!row || row.expires_at < Date.now()) {
+      return {
+        decision: "DENY",
+        reason: "UPLOAD_CAPABILITY_INVALID",
+        artifactId: null,
+        version: null,
+        r2Key: null,
+        sha256: null,
+        mediaType: null,
+        size: null,
+        filename: null,
+      };
+    }
+    const version = this.versionBy(row.artifact_id, row.version);
+    if (!version || version.status !== "stored") {
+      return {
+        decision: "DENY",
+        reason: "TENANT_BOUNDARY",
+        artifactId: null,
+        version: null,
+        r2Key: null,
+        sha256: null,
+        mediaType: null,
+        size: null,
+        filename: null,
+      };
+    }
+    return {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      artifactId: version.artifact_id,
+      version: version.version,
+      r2Key: version.r2_key,
+      sha256: version.sha256,
+      mediaType: version.media_type,
+      size: version.size,
+      filename: version.filename,
+    };
+  }
+
   async review(command: ArtifactReview): Promise<GovernanceResult> {
     const opened = await this.openGovernance(command, "review", command.result);
     if (opened.kind === "result") {
@@ -1901,8 +2040,11 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     if (decision.decision === "DENY" && decision.reason !== "NO_SELF_APPROVAL") {
       return { kind: "result", result: denyGovernance(decision.reason) };
     }
-    if (decision.reason === "NO_SELF_APPROVAL" && kind === "review") {
-      return { kind: "result", result: denyGovernance(decision.reason) };
+    if (
+      kind === "review" &&
+      (decision.reason === "NO_SELF_APPROVAL" || artifact.creator_id === command.actorId)
+    ) {
+      return { kind: "result", result: denyGovernance("NO_SELF_APPROVAL") };
     }
     const allowedDecision = decision.decision === "ALLOW";
     return {
@@ -2504,6 +2646,12 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       version INTEGER NOT NULL,
       expires_at INTEGER NOT NULL,
       status TEXT NOT NULL
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS download_capabilities (
+      token_hash TEXT PRIMARY KEY,
+      artifact_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
     )`);
     this.ensureColumn("artifacts", "correlation_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("artifact_versions", "correlation_id", "TEXT NOT NULL DEFAULT ''");

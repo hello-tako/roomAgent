@@ -257,6 +257,103 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return this.mutate(command);
   }
 
+  async claim(input: {
+    orgId: string;
+    employeeId: string;
+    taskId: string;
+    idempotencyKey: string;
+  }): Promise<TaskResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) {
+      return denied("TENANT_BOUNDARY");
+    }
+    if (
+      !isId(input.employeeId, "emp") ||
+      !isId(input.taskId, "task") ||
+      !idempotencyKey(input.idempotencyKey)
+    ) {
+      return denied("INVALID_INPUT");
+    }
+    const current = this.taskById(input.taskId);
+    if (!current || !isTaskState(current.state)) {
+      return denied("TENANT_BOUNDARY");
+    }
+    const assignCommand: TaskCommand = {
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      idempotencyKey: input.idempotencyKey,
+      command: "assign",
+      taskId: input.taskId,
+      assigneeId: input.employeeId,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    };
+    const authorized = await this.authorize(assignCommand, "task.accept", current.id, null);
+    if (authorized.decision === "DENY") {
+      return denied(authorized.reason, current);
+    }
+    if (current.room_id) {
+      const member = await this.env.DB.prepare(
+        `SELECT id FROM room_memberships
+         WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+      )
+        .bind(input.orgId, current.room_id, input.employeeId)
+        .first<{ id: string }>();
+      if (!member) {
+        return denied("NOT_MEMBER", current);
+      }
+    }
+    const replay = this.replay(assignCommand);
+    if (replay) {
+      if (replay.decision === "ALLOW") {
+        await this.publishStaged(assignCommand);
+        const fresh = this.taskById(input.taskId);
+        if (fresh) {
+          return allowed(fresh, replay.reason, true);
+        }
+      }
+      return replay;
+    }
+    if (current.state !== "CREATED" || current.assignee_id !== null) {
+      return denied("INVALID_TRANSITION", current);
+    }
+    const dependency = this.dependencyBlock(current.id);
+    if (dependency) {
+      return denied(dependency, current);
+    }
+    const assigned = await this.assign(assignCommand, current);
+    if (assigned.decision !== "ALLOW" || assigned.state !== "QUEUED") {
+      return assigned;
+    }
+    await this.publishStaged(assignCommand);
+    const queued = this.taskById(current.id);
+    if (!queued || queued.state !== "QUEUED") {
+      return assigned;
+    }
+    const deliverKey = `${input.idempotencyKey.slice(0, 74)}_dlv`;
+    const deliverCommand: TaskCommand = {
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      idempotencyKey: deliverKey,
+      command: "deliver",
+      taskId: current.id,
+      assigneeId: null,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    };
+    const delivered = await this.deliver(deliverCommand, queued, "DELIVERED");
+    if (delivered.decision !== "ALLOW") {
+      return assigned;
+    }
+    return delivered;
+  }
+
   async recordAgentMessage(input: TaskAgentMessageInput): Promise<TaskResult> {
     const bound = this.bound();
     if (!bound || input.orgId !== bound.orgId) {

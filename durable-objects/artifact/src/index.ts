@@ -1,5 +1,7 @@
 export { ArtifactDO } from "./artifact-do";
 export type {
+  ArtifactDownloadIssueResult,
+  ArtifactDownloadTarget,
   ArtifactFinalize,
   ArtifactPut,
   ArtifactRead,
