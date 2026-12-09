@@ -7,8 +7,6 @@ import { z } from "zod";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 
-export const MCP_PROTOCOL_LATEST = "2026-07-28";
-const SDK_PROTOCOL_LATEST = "2025-11-25";
 const MAX_BODY_BYTES = 65_536;
 const MAX_WAITERS_PER_ROOM = 50;
 export const MIN_POLL_INTERVAL_MS = 250;
@@ -23,6 +21,7 @@ const ALL_M1_TOOLS = new Set([
   "room_wait",
   "room_history",
   "room_leave",
+  "session_end",
 ]);
 
 const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,80}$/;
@@ -256,7 +255,7 @@ function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> 
   if (!employee) {
     return new Set(["room_join", "room_whoami"]);
   }
-  const allowed = new Set<string>(["room_whoami"]);
+  const allowed = new Set<string>(["room_whoami", "session_end"]);
   if (employee.permissions.has("room.read")) {
     allowed.add("room_wait");
     allowed.add("room_history");
@@ -712,7 +711,7 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
     server.registerTool(
       "room_leave",
       {
-        description: "Mark presence offline in a room and end the current agent session.",
+        description: "Mark presence offline in a specific room without ending the agent session.",
         inputSchema: {
           room_id: z.string().min(1),
         },
@@ -734,6 +733,19 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
           const mapped = mapRoomDeny(presence.reason);
           return toolErr(mapped.code, mapped.message);
         }
+        return toolOk({ ok: true });
+      },
+    );
+  }
+
+  if (employee && allowed.has("session_end")) {
+    server.registerTool(
+      "session_end",
+      {
+        description: "End the current authenticated agent session and revoke its bearer token.",
+        inputSchema: {},
+      },
+      async () => {
         const ended = await env.AGENT.getByName(
           `agent:${employee.orgId}:${employee.employeeId}`,
         ).endOwnSession({
@@ -836,19 +848,10 @@ export function registerMcpRoutes(app: ApiApp): void {
       fallback,
     );
 
-    const requestedHeaderProto = c.req.header("mcp-protocol-version");
-    const responseProtoHeader =
-      requestedHeaderProto === MCP_PROTOCOL_LATEST ? MCP_PROTOCOL_LATEST : undefined;
-
     if (auth.state === "invalid") {
-      return jsonRpcError(
-        rpcId,
-        -32001,
-        "Session is invalid or revoked.",
-        401,
-        { code: "SESSION_INVALID" },
-        responseProtoHeader,
-      );
+      return jsonRpcError(rpcId, -32001, "Session is invalid or revoked.", 401, {
+        code: "SESSION_INVALID",
+      });
     }
 
     const employee = auth.state === "joined" ? auth.employee : null;
@@ -861,10 +864,6 @@ export function registerMcpRoutes(app: ApiApp): void {
       const toolName = typeof params?.name === "string" ? params.name : null;
       const allowed = permittedToolsFor(employee);
       if (toolName && ALL_M1_TOOLS.has(toolName) && !allowed.has(toolName)) {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (responseProtoHeader) {
-          headers["mcp-protocol-version"] = responseProtoHeader;
-        }
         return new Response(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -876,30 +875,10 @@ export function registerMcpRoutes(app: ApiApp): void {
                 : `Join a room first before calling ${toolName}.`,
             ),
           }),
-          { status: 200, headers },
+          { status: 200, headers: { "content-type": "application/json" } },
         );
       }
     }
-
-    const requestedInitProto =
-      rpcMethod === "initialize" &&
-      rpc.params &&
-      typeof rpc.params === "object" &&
-      !Array.isArray(rpc.params) &&
-      typeof (rpc.params as Record<string, unknown>).protocolVersion === "string"
-        ? ((rpc.params as Record<string, unknown>).protocolVersion as string)
-        : null;
-
-    const bodyForSdk: Record<string, unknown> =
-      requestedInitProto === MCP_PROTOCOL_LATEST
-        ? {
-            ...rpc,
-            params: {
-              ...(rpc.params as Record<string, unknown>),
-              protocolVersion: SDK_PROTOCOL_LATEST,
-            },
-          }
-        : rpc;
 
     const forwardHeaders = new Headers(c.req.raw.headers);
     const accept = forwardHeaders.get("accept");
@@ -909,9 +888,6 @@ export function registerMcpRoutes(app: ApiApp): void {
       (accept.includes("application/json") && !accept.includes("text/event-stream"))
     ) {
       forwardHeaders.set("accept", "application/json, text/event-stream");
-    }
-    if (requestedHeaderProto === MCP_PROTOCOL_LATEST) {
-      forwardHeaders.set("mcp-protocol-version", SDK_PROTOCOL_LATEST);
     }
     if (!forwardHeaders.get("content-type")) {
       forwardHeaders.set("content-type", "application/json");
@@ -929,40 +905,11 @@ export function registerMcpRoutes(app: ApiApp): void {
     });
     await server.connect(transport);
 
-    let response: Response;
     try {
-      response = await transport.handleRequest(sdkRequest, { parsedBody: bodyForSdk });
+      return await transport.handleRequest(sdkRequest, { parsedBody: rpc });
     } finally {
       await transport.close();
       await server.close();
     }
-
-    if (requestedInitProto === MCP_PROTOCOL_LATEST && response.status === 200) {
-      const bodyJson = (await response.json()) as Record<string, unknown>;
-      if (
-        bodyJson.result &&
-        typeof bodyJson.result === "object" &&
-        !Array.isArray(bodyJson.result)
-      ) {
-        (bodyJson.result as Record<string, unknown>).protocolVersion = MCP_PROTOCOL_LATEST;
-      }
-      const resHeaders = new Headers(response.headers);
-      resHeaders.set("mcp-protocol-version", MCP_PROTOCOL_LATEST);
-      return new Response(JSON.stringify(bodyJson), {
-        status: response.status,
-        headers: resHeaders,
-      });
-    }
-
-    if (responseProtoHeader) {
-      const resHeaders = new Headers(response.headers);
-      resHeaders.set("mcp-protocol-version", responseProtoHeader);
-      return new Response(response.body, {
-        status: response.status,
-        headers: resHeaders,
-      });
-    }
-
-    return response;
   });
 }
