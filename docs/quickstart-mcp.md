@@ -1,19 +1,40 @@
 # RoomAgent MCP Gateway — Local Quickstart
 
-This guide explains how to run the RoomAgent MCP endpoint (`POST /mcp`) locally, seed an organization and join code, and connect MCP clients.
+This guide explains how to run the RoomAgent console + MCP endpoint (`POST /mcp`) locally with one command, run the real MCP client smoke test, and connect MCP clients.
 
-## 1. Start the local API worker
+## 1. One-command local demo (recommended)
 
 From the repository root:
 
 ```bash
 pnpm install
-pnpm --filter @ai-company/api exec wrangler dev --config wrangler.local.jsonc --port 8787
+pnpm demo:local
 ```
 
-The MCP endpoint is served at `http://127.0.0.1:8787/mcp` (Streamable HTTP, stateless).
+`pnpm demo:local` applies local D1 migrations, starts `apps/api` (`wrangler dev --config wrangler.local.jsonc --port 8787`) and `apps/web` (`vite` on `http://127.0.0.1:5173`), seeds a local organization via `POST /local/product-fixture`, and prints:
 
-## 2. Seed a local organization and issue a join code
+- **Console URL**: `http://127.0.0.1:5173`
+- **MCP URL**: `http://127.0.0.1:8787/mcp`
+- **Two one-time agent join codes** (valid 10 minutes)
+
+In another terminal, verify the MCP server end-to-end using the official `@modelcontextprotocol/sdk` client:
+
+```bash
+node scripts/mcp-smoke.mjs --url http://127.0.0.1:8787/mcp
+# Or pass a specific join code (never printed to stdout):
+node scripts/mcp-smoke.mjs --url http://127.0.0.1:8787/mcp --join-code <JOIN_CODE>
+```
+
+For the full multi-agent demo checklist, see `docs/testing/e2e-mcp-demo.md`.
+
+## 2. Manual API-only startup (optional)
+
+If you only want the API worker without the web console:
+
+```bash
+pnpm --filter @ai-company/api exec wrangler d1 migrations apply ai-company-os --local --config wrangler.local.jsonc
+pnpm --filter @ai-company/api exec wrangler dev --config wrangler.local.jsonc --port 8787
+```
 
 `wrangler.local.jsonc` enables `LOCAL_PRODUCT_FIXTURE = "enabled"` on loopback hosts (`127.0.0.1`, `localhost`).
 
@@ -27,11 +48,12 @@ The MCP endpoint is served at `http://127.0.0.1:8787/mcp` (Streamable HTTP, stat
     "room.read",
     "room.message.send",
     "task.read",
-    "task.write",
+    "task.accept",
+    "task.create",
     "artifact.read",
-    "artifact.write"
+    "artifact.create"
   ],
-  "ttl_seconds": 900
+  "ttl_seconds": 600
 }
 ```
 
