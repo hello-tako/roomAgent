@@ -6,7 +6,7 @@ Not `STAGING_READY`, `STAGING_CERTIFIED`, or `PRODUCTION_READY`: nothing ran on 
 
 ## Provenance
 
-- Repository `takovn2/roomAgent` (previously `vn-tak/roomAgent`), ID `1410359112`.
+- Repository `hello-tako/roomAgent` (previously `hello-tako/roomAgent`), ID `1410359112`.
 - Base: exact `main` `dee1e56f247c12538bd8ad3c7dfe1459e8bc4cf9`. Its push CI run
   `37878441191` / job `113652285668` concluded `success` on that SHA, and remote `main` still
   pointed to it when work started.

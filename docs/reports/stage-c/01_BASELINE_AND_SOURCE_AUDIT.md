@@ -9,7 +9,7 @@ Nothing here is DEPLOYED or REMOTE_TESTED.
 ```text
 REPOSITORY_AUTHORITY_VERIFIED
 repository_id = 1410359112
-repository = takovn2/roomAgent
+repository = hello-tako/roomAgent
 default_branch = main
 baseline_main_sha = 3528f923692b53c80559ba55a7101773e9a8bd1b
 parent = 6cf1db7a5c014296c432963ec0559334a7f83ae2

@@ -10,7 +10,7 @@ The original publication record below remains historical. Do not merge or deploy
 
 STATUS: `AI_COMPANY_OS_POC_PARTIAL`
 
-Repository: https://github.com/vn-tak/roomAgent
+Repository: https://github.com/hello-tako/roomAgent
 Branch: `main`
 Starting SHA: none. The GitHub repository was empty.
 Ending SHA: this commit. It is the first commit on `main`.
