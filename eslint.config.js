@@ -17,10 +17,14 @@ export default tseslint.config(
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ["handoff/c1-a2/operator/**/*.mjs"],
+    files: ["handoff/c1-a2/operator/**/*.mjs", "scripts/**/*.mjs"],
     languageOptions: {
       globals: {
+        AbortSignal: "readonly",
         Buffer: "readonly",
+        console: "readonly",
+        crypto: "readonly",
+        fetch: "readonly",
         process: "readonly",
         URL: "readonly",
         TextDecoder: "readonly",

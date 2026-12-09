@@ -3,8 +3,10 @@ import {
   DomainError,
   assertName,
   isId,
+  isRepoSlug,
   isTaskCompletionPolicy,
   isTaskState,
+  normalizeRepoSlug,
   type TaskCompletionPolicy,
   type TaskState,
 } from "@ai-company/domain";
@@ -111,6 +113,7 @@ export function registerControlPlaneRoutes(app: App): void {
   app.post("/orgs/:orgId/tasks", (c) => createTask(c));
   app.get("/orgs/:orgId/tasks/:taskId", (c) => task(c));
   app.post("/orgs/:orgId/tasks/:taskId/commands", (c) => taskCommand(c));
+  app.get("/orgs/:orgId/leases", (c) => leases(c));
   app.get("/orgs/:orgId/artifacts", (c) => artifacts(c));
   app.get("/orgs/:orgId/approvals", (c) => approvals(c));
   app.get("/orgs/:orgId/workflows", (c) => workflows(c));
@@ -1288,6 +1291,71 @@ async function task(c: Ctx): Promise<Response> {
       occurred_at: event.occurred_at,
       detail: publicEventBody(event.body),
     })),
+  });
+}
+
+async function leases(c: Ctx): Promise<Response> {
+  const actor = await requireHuman(c, "room.read");
+  if (!actor.ok) {
+    return actor.response;
+  }
+  const roomId = c.req.query("room_id");
+  if (roomId && !isId(roomId, "room")) {
+    return jsonError(c, 400, "INVALID_INPUT", "Room is not valid.");
+  }
+  const rawRepo = c.req.query("repo");
+  const repo = rawRepo ? normalizeRepoSlug(rawRepo) : null;
+  if (repo !== null && !isRepoSlug(repo)) {
+    return jsonError(c, 400, "INVALID_INPUT", "Repository is not valid.");
+  }
+  const now = new Date().toISOString();
+  const rows = await c.env.DB.prepare(
+    `SELECT l.id, l.room_id, l.task_id, l.employee_id, e.display_name AS employee_name,
+            l.repo, l.paths_json, l.status, l.acquired_at, l.expires_at
+     FROM leases l
+     LEFT JOIN employees e ON e.org_id = l.org_id AND e.id = l.employee_id
+     WHERE l.org_id = ? AND l.status = 'active' AND l.expires_at > ?
+       AND (? IS NULL OR l.room_id = ?)
+       AND (? IS NULL OR l.repo = ?)
+     ORDER BY l.expires_at ASC LIMIT 100`,
+  )
+    .bind(actor.orgId, now, roomId ?? null, roomId ?? null, repo, repo)
+    .all<{
+      id: string;
+      room_id: string | null;
+      task_id: string;
+      employee_id: string;
+      employee_name: string | null;
+      repo: string;
+      paths_json: string;
+      status: string;
+      acquired_at: string;
+      expires_at: string;
+    }>();
+  return c.json({
+    leases: rows.results.map((row) => {
+      let paths: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(row.paths_json);
+        if (Array.isArray(parsed)) {
+          paths = parsed.filter((item): item is string => typeof item === "string");
+        }
+      } catch {
+        paths = [];
+      }
+      return {
+        lease_id: row.id,
+        room_id: row.room_id,
+        task_id: row.task_id,
+        employee_id: row.employee_id,
+        employee_name: row.employee_name ?? row.employee_id,
+        repo: row.repo,
+        paths,
+        status: row.status,
+        acquired_at: row.acquired_at,
+        expires_at: row.expires_at,
+      };
+    }),
   });
 }
 

@@ -1,0 +1,453 @@
+import type { RoomEvent } from "@ai-company/agent-client";
+import { getHuman, notifyUnauthorized } from "./session";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function makeIdempotencyKey(prefix = "web"): string {
+  const id = crypto.randomUUID().replaceAll("-", "");
+  return `${prefix}_${id}`.slice(0, 48);
+}
+
+async function requestJson<T>(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    auth?: boolean;
+    idempotencyKey?: string;
+  } = {},
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options.auth !== false) {
+    const human = getHuman();
+    if (!human) {
+      throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
+    }
+    headers.authorization = `Bearer ${human.token}`;
+  }
+  if (options.idempotencyKey) {
+    headers["x-idempotency-key"] = options.idempotencyKey;
+  }
+  let payload: string | undefined;
+  if (options.body !== undefined) {
+    headers["content-type"] = "application/json";
+    payload = JSON.stringify(options.body);
+  }
+  const response = await fetch(path, {
+    method: options.method ?? "GET",
+    headers,
+    body: payload,
+  });
+  if (response.status === 401 && options.auth !== false) {
+    notifyUnauthorized();
+  }
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text.length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!response.ok) {
+    const errObj =
+      parsed && typeof parsed === "object" && "error" in parsed
+        ? (parsed as { error?: { code?: string; message?: string } }).error
+        : undefined;
+    throw new ApiError(
+      response.status,
+      errObj?.code ?? "REQUEST_FAILED",
+      errObj?.message ?? `Request failed (${response.status})`,
+    );
+  }
+  return parsed as T;
+}
+
+export interface LocalFixtureResponse {
+  organization: { id: string; name: string };
+  human: {
+    user_id: string;
+    display_name: string;
+    session_id: string;
+    token: string;
+    expires_at: string;
+  };
+  departments: Array<{ id: string; name: string }>;
+  employees: Array<{ id: string; display_name: string; role: string; status: string }>;
+  rooms: Array<{ id: string; name: string; member_ids: string[] }>;
+}
+
+export function bootstrapLocalFixture(idempotencyKey = makeIdempotencyKey("fixture")) {
+  return requestJson<LocalFixtureResponse>("/local/product-fixture", {
+    method: "POST",
+    auth: false,
+    idempotencyKey,
+  });
+}
+
+export function listAccessOrganizations() {
+  return requestJson<{
+    organizations: Array<{ id: string; name: string; status: string }>;
+  }>("/access/organizations", { auth: false });
+}
+
+export function createHumanSession(orgId: string) {
+  return requestJson<{
+    session_id: string;
+    token: string;
+    expires_at: string;
+    token_type: string;
+  }>(`/orgs/${encodeURIComponent(orgId)}/human-sessions`, {
+    method: "POST",
+    auth: false,
+  });
+}
+
+export interface MeResponse {
+  user_id: string;
+  display_name: string;
+  session_id: string;
+  expires_at: string;
+  organization: { id: string; name: string; status: string };
+  owner: boolean;
+  permissions: string[];
+}
+
+export function fetchMe(orgId: string) {
+  return requestJson<MeResponse>(`/orgs/${encodeURIComponent(orgId)}/me`);
+}
+
+export interface RoomSummary {
+  id: string;
+  name: string;
+  department_id: string | null;
+  status: string;
+  created_at: string;
+}
+
+export function listRooms(orgId: string) {
+  return requestJson<{ items: RoomSummary[]; next_cursor: string | null }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms?limit=50`,
+  );
+}
+
+export function createRoom(orgId: string, name: string, departmentId: string | null = null) {
+  return requestJson<{ id: string; name: string; department_id: string | null }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms`,
+    {
+      method: "POST",
+      body: { name, department_id: departmentId },
+      idempotencyKey: makeIdempotencyKey("room"),
+    },
+  );
+}
+
+export interface RoomDetailResponse {
+  room: RoomSummary;
+  members: Array<{
+    employee_id: string;
+    display_name: string;
+    status: string;
+    joined_at: string;
+  }>;
+  task_counts: Array<{ state: string; n: number }>;
+  head_seq: number;
+  presence: Array<{ employee_id: string; state: string }>;
+}
+
+export function getRoom(orgId: string, roomId: string) {
+  return requestJson<RoomDetailResponse>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}`,
+  );
+}
+
+export function addRoomMember(orgId: string, roomId: string, employeeId: string) {
+  return requestJson<{ room_id: string; employee_id: string; duplicate: boolean }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/members`,
+    {
+      method: "POST",
+      body: { employee_id: employeeId },
+      idempotencyKey: makeIdempotencyKey("member"),
+    },
+  );
+}
+
+export function postRoomMessage(orgId: string, roomId: string, body: string) {
+  return requestJson<{ event: RoomEvent; duplicate: boolean }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/messages`,
+    {
+      method: "POST",
+      body: { body },
+      idempotencyKey: makeIdempotencyKey("msg"),
+    },
+  );
+}
+
+export function listRoomEvents(orgId: string, roomId: string, afterSeq: number) {
+  return requestJson<{ head_seq: number; events: RoomEvent[] }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/events?after=${afterSeq}`,
+  );
+}
+
+export type RoomControlAction = "pause" | "resume" | "mute_agent" | "unmute_agent" | "kick_agent";
+
+export function applyRoomControl(
+  orgId: string,
+  roomId: string,
+  action: RoomControlAction,
+  employeeId?: string,
+  reason?: string,
+) {
+  const body: Record<string, unknown> = { action };
+  if (employeeId) {
+    body.employee_id = employeeId;
+  }
+  if (reason) {
+    body.reason = reason;
+  }
+  return requestJson<{
+    ok: boolean;
+    action: RoomControlAction;
+    room_state: string;
+    seq: number;
+    event_id: string | null;
+  }>(`/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/controls`, {
+    method: "POST",
+    body,
+  });
+}
+
+export interface LeaseItem {
+  lease_id: string;
+  room_id: string | null;
+  task_id: string;
+  employee_id: string;
+  employee_name: string;
+  repo: string;
+  paths: string[];
+  status: string;
+  acquired_at: string;
+  expires_at: string;
+}
+
+export function listLeases(orgId: string, roomId?: string) {
+  const qs = roomId ? `?room_id=${encodeURIComponent(roomId)}` : "";
+  return requestJson<{ leases: LeaseItem[] }>(`/orgs/${encodeURIComponent(orgId)}/leases${qs}`);
+}
+
+export interface EmployeeSummary {
+  id: string;
+  display_name: string;
+  status: string;
+  created_at: string;
+  online: boolean;
+}
+
+export function listEmployees(orgId: string) {
+  return requestJson<{ items: EmployeeSummary[]; next_cursor: string | null }>(
+    `/orgs/${encodeURIComponent(orgId)}/employees?limit=50`,
+  );
+}
+
+export interface EmployeeDetail {
+  id: string;
+  display_name: string;
+  status: string;
+  created_at: string;
+  roles: Array<{ id: string; code: string; name: string }>;
+  permissions: string[];
+}
+
+export function getEmployee(orgId: string, employeeId: string) {
+  return requestJson<EmployeeDetail>(
+    `/orgs/${encodeURIComponent(orgId)}/employees/${encodeURIComponent(employeeId)}`,
+  );
+}
+
+export function issueJoinCode(
+  orgId: string,
+  employeeId: string,
+  scopes: string[],
+  ttlSeconds = 600,
+) {
+  return requestJson<{ join_id: string; code: string; expires_at: string }>(
+    `/orgs/${encodeURIComponent(orgId)}/employees/${encodeURIComponent(employeeId)}/join-codes`,
+    {
+      method: "POST",
+      body: { scopes, ttl_seconds: ttlSeconds },
+      idempotencyKey: makeIdempotencyKey("join"),
+    },
+  );
+}
+
+export interface TaskListItem {
+  id: string;
+  title: string;
+  state: string;
+  assignee_id: string | null;
+  room_id: string | null;
+  handoff_count: number;
+  pause_reason: string | null;
+  updated_at: string;
+}
+
+export function listTasks(orgId: string, options: { roomId?: string; view?: string } = {}) {
+  const params = new URLSearchParams({ limit: "50" });
+  if (options.roomId) {
+    params.set("room_id", options.roomId);
+  }
+  if (options.view) {
+    params.set("view", options.view);
+  }
+  return requestJson<{ items: TaskListItem[]; next_cursor: string | null }>(
+    `/orgs/${encodeURIComponent(orgId)}/tasks?${params.toString()}`,
+  );
+}
+
+export function createTask(
+  orgId: string,
+  input: {
+    title: string;
+    objective: string;
+    roomId: string;
+    assigneeId: string | null;
+  },
+) {
+  return requestJson<{ task_id: string; state: string; duplicate: boolean }>(
+    `/orgs/${encodeURIComponent(orgId)}/tasks`,
+    {
+      method: "POST",
+      body: {
+        title: input.title,
+        objective: input.objective,
+        room_id: input.roomId,
+        assignee_id: input.assigneeId,
+        depends_on: [],
+        completion_policy: "review_required",
+      },
+      idempotencyKey: makeIdempotencyKey("task"),
+    },
+  );
+}
+
+export interface TaskDetailResponse {
+  task: {
+    id: string;
+    title: string;
+    objective: string;
+    state: string;
+    creator_type: string;
+    creator_id: string;
+    assignee_id: string | null;
+    room_id: string | null;
+    completion_policy: string;
+    handoff_count: number;
+    human_review_required: number;
+    pause_reason: string | null;
+    created_at: string;
+    updated_at: string;
+  };
+  dependencies: string[];
+  artifacts: Array<{
+    id: string;
+    canonical_version: number;
+    creator_type: string;
+    creator_id: string;
+    sha256: string;
+    media_type: string;
+    size: number;
+    filename: string | null;
+  }>;
+  reviews: Array<{
+    id: string;
+    artifact_id: string;
+    artifact_version: number;
+    reviewer_type: string;
+    reviewer_id: string;
+    result: string;
+    created_at: string;
+  }>;
+  approvals: Array<{
+    id: string;
+    artifact_id: string;
+    artifact_version: number;
+    kind: string;
+    actor_type: string;
+    actor_id: string;
+    decision: string;
+    reason: string | null;
+    created_at: string;
+  }>;
+}
+
+export function getTask(orgId: string, taskId: string) {
+  return requestJson<TaskDetailResponse>(
+    `/orgs/${encodeURIComponent(orgId)}/tasks/${encodeURIComponent(taskId)}`,
+  );
+}
+
+export function sendTaskCommand(
+  orgId: string,
+  taskId: string,
+  command: string,
+  assigneeId: string | null = null,
+) {
+  return requestJson<{ task_id: string; state: string; duplicate: boolean }>(
+    `/orgs/${encodeURIComponent(orgId)}/tasks/${encodeURIComponent(taskId)}/commands`,
+    {
+      method: "POST",
+      body: { command, assignee_id: assigneeId },
+      idempotencyKey: makeIdempotencyKey("tcmd"),
+    },
+  );
+}
+
+export function approveArtifact(orgId: string, artifactId: string, version: number) {
+  return requestJson<{
+    record_id: string;
+    artifact_id: string;
+    version: number;
+    result: string;
+    duplicate: boolean;
+  }>(`/orgs/${encodeURIComponent(orgId)}/artifacts/${encodeURIComponent(artifactId)}/approvals`, {
+    method: "POST",
+    body: { version },
+    idempotencyKey: makeIdempotencyKey("aprv"),
+  });
+}
+
+export async function fetchArtifactContent(
+  orgId: string,
+  artifactId: string,
+  version?: number,
+): Promise<{ contentType: string; sha256: string; text: string }> {
+  const human = getHuman();
+  if (!human) {
+    throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
+  }
+  const qs = version ? `?version=${version}` : "";
+  const response = await fetch(
+    `/orgs/${encodeURIComponent(orgId)}/artifacts/${encodeURIComponent(artifactId)}${qs}`,
+    { headers: { authorization: `Bearer ${human.token}` } },
+  );
+  if (response.status === 401) {
+    notifyUnauthorized();
+  }
+  if (!response.ok) {
+    throw new ApiError(response.status, "ARTIFACT_READ_FAILED", "Could not load artifact.");
+  }
+  const contentType = response.headers.get("content-type") ?? "application/octet-stream";
+  const sha256 = response.headers.get("x-checksum-sha256") ?? "";
+  const text = await response.text();
+  return { contentType, sha256, text };
+}
