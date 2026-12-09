@@ -18,6 +18,7 @@ import {
   isLeaseGlob,
   isRepoSlug,
   isTaskCommand,
+  normalizeRepoSlug,
   isTaskCompletionPolicy,
   isTaskState,
   nextTaskState,
@@ -712,12 +713,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (!bound || input.orgId !== bound.orgId) {
       return { decision: "DENY", reason: "TENANT_BOUNDARY", lease: null, duplicate: false };
     }
+    const repo = normalizeRepoSlug(input.repo);
     const ttlS = input.ttlS ?? DEFAULT_LEASE_TTL_S;
     if (
       !isId(input.employeeId, "emp") ||
       !isId(input.taskId, "task") ||
       !idempotencyKey(input.idempotencyKey) ||
-      !isRepoSlug(input.repo) ||
+      !isRepoSlug(repo) ||
       !Array.isArray(input.paths) ||
       input.paths.length < 1 ||
       input.paths.length > MAX_LEASE_PATHS ||
@@ -755,7 +757,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     const payloadHash = JSON.stringify({
       taskId: input.taskId,
-      repo: input.repo,
+      repo,
       paths: input.paths,
       ttlS,
     });
@@ -802,8 +804,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
         .exec<LeaseRow>(
           `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
                   acquired_at_ms, expires_at_ms, released_at_ms
-           FROM leases WHERE repo = ? AND status = 'active' AND expires_at_ms > ?`,
-          input.repo,
+           FROM leases WHERE LOWER(repo) = ? AND status = 'active' AND expires_at_ms > ?`,
+          repo,
           nowMs,
         )
         .toArray();
@@ -838,7 +840,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         task.room_id,
         input.taskId,
         input.employeeId,
-        input.repo,
+        repo,
         pathsJson,
         nowMs,
         expiresAtMs,
@@ -848,7 +850,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         roomId: task.room_id,
         taskId: input.taskId,
         employeeId: input.employeeId,
-        repo: input.repo,
+        repo,
         paths: [...input.paths],
         status: "active",
         acquiredAt: new Date(nowMs).toISOString(),
@@ -944,12 +946,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (nowMs >= maxExpiresAtMs || requestedExpiresAtMs > maxExpiresAtMs) {
       return { decision: "DENY", reason: "LEASE_EXPIRED", lease: null, duplicate: false };
     }
+    const normalizedRepo = normalizeRepoSlug(lease.repo);
     const updated: LeaseRecord = {
       leaseId: lease.id,
       roomId: lease.room_id,
       taskId: lease.task_id,
       employeeId: lease.employee_id,
-      repo: lease.repo,
+      repo: normalizedRepo,
       paths: parseStringArray(lease.paths_json),
       status: "active",
       acquiredAt: new Date(lease.acquired_at_ms).toISOString(),
@@ -1045,7 +1048,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       roomId: lease.room_id,
       taskId: lease.task_id,
       employeeId: lease.employee_id,
-      repo: lease.repo,
+      repo: normalizeRepoSlug(lease.repo),
       paths: parseStringArray(lease.paths_json),
       status: "released",
       acquiredAt: new Date(lease.acquired_at_ms).toISOString(),
@@ -1100,7 +1103,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
         return { decision: "DENY", reason: "NOT_MEMBER", leases: [] };
       }
     }
-    if (input.repo && !isRepoSlug(input.repo)) {
+    const filterRepo = input.repo ? normalizeRepoSlug(input.repo) : null;
+    if (filterRepo && !isRepoSlug(filterRepo)) {
       return { decision: "DENY", reason: "INVALID_INPUT", leases: [] };
     }
     const nowMs = Date.now();
@@ -1116,7 +1120,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       .toArray();
     const filtered = rows.filter((row) => {
       if (input.roomId && row.room_id !== input.roomId) return false;
-      if (input.repo && row.repo !== input.repo) return false;
+      if (filterRepo && normalizeRepoSlug(row.repo) !== filterRepo) return false;
       if (input.onlyMine && row.employee_id !== input.employeeId) return false;
       return true;
     });
@@ -1137,8 +1141,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
       return { decision: "DENY", reason: "TENANT_BOUNDARY", uncoveredPaths: [], holders: [] };
     }
+    const repo = normalizeRepoSlug(input.repo);
     if (
-      !isRepoSlug(input.repo) ||
+      !isRepoSlug(repo) ||
       !Array.isArray(input.changedPaths) ||
       input.changedPaths.length < 1 ||
       !input.changedPaths.every((p) => typeof p === "string" && isChangedPath(p))
@@ -1152,11 +1157,11 @@ export class TaskDO extends DurableObject<TaskEnv> {
         `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
                 acquired_at_ms, expires_at_ms, released_at_ms
          FROM leases
-         WHERE employee_id = ? AND repo = ?
+         WHERE employee_id = ? AND LOWER(repo) = ?
            AND status IN ('active', 'expired')
            AND expires_at_ms >= ?`,
         input.employeeId,
-        input.repo,
+        repo,
         graceCutoffMs,
       )
       .toArray();
@@ -1172,8 +1177,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
       .exec<LeaseRow>(
         `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
                 acquired_at_ms, expires_at_ms, released_at_ms
-         FROM leases WHERE repo = ? AND status = 'active' AND expires_at_ms > ?`,
-        input.repo,
+         FROM leases WHERE LOWER(repo) = ? AND status = 'active' AND expires_at_ms > ?`,
+        repo,
         nowMs,
       )
       .toArray();
@@ -1735,15 +1740,14 @@ export class TaskDO extends DurableObject<TaskEnv> {
     orgId: string,
     employeeId: string,
   ): Promise<"active" | "suspended" | null> {
-    const row = await this.env.DB.prepare(
-      `SELECT status FROM employees WHERE org_id = ? AND id = ?`,
-    )
-      .bind(orgId, employeeId)
-      .first<{ status: string }>();
-    if (!row) {
+    const res = await this.env.ORGANIZATION.getByName(`org:${orgId}`).employeeStatus({
+      orgId,
+      employeeId,
+    });
+    if (res.decision !== "ALLOW") {
       return null;
     }
-    return row.status === "suspended" ? "suspended" : "active";
+    return res.status;
   }
 
   private async checkRoomAuthority(
@@ -2449,12 +2453,14 @@ export class TaskDO extends DurableObject<TaskEnv> {
   }
 
   private async projectLeaseUpsert(orgId: string, lease: LeaseRecord): Promise<void> {
+    const normalizedRepo = normalizeRepoSlug(lease.repo);
     await this.env.DB.prepare(
       `INSERT INTO leases (
         id, org_id, room_id, task_id, employee_id, repo, paths_json, status,
         acquired_at, expires_at, released_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        repo = excluded.repo,
         status = excluded.status,
         expires_at = excluded.expires_at,
         released_at = excluded.released_at`,
@@ -2465,7 +2471,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         lease.roomId,
         lease.taskId,
         lease.employeeId,
-        lease.repo,
+        normalizedRepo,
         JSON.stringify(lease.paths),
         lease.status,
         lease.acquiredAt,
@@ -2708,7 +2714,7 @@ function leaseRowToRecord(row: LeaseRow): LeaseRecord {
     roomId: row.room_id,
     taskId: row.task_id,
     employeeId: row.employee_id,
-    repo: row.repo,
+    repo: normalizeRepoSlug(row.repo),
     paths: parseStringArray(row.paths_json),
     status:
       row.status === "released" ? "released" : row.status === "expired" ? "expired" : "active",

@@ -11,6 +11,7 @@ import {
   isId,
   isLeaseGlob,
   isRepoSlug,
+  normalizeRepoSlug,
   sha256Hex,
   type TaskCommandName,
 } from "@ai-company/domain";
@@ -2061,7 +2062,8 @@ function buildMcpServer(
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
-        if (!isRepoSlug(args.repo)) {
+        const repo = normalizeRepoSlug(args.repo);
+        if (!isRepoSlug(repo)) {
           return toolErr("VALIDATION", "repo must be in owner/name format.");
         }
         if (!args.paths.every((p) => isLeaseGlob(p))) {
@@ -2075,7 +2077,7 @@ function buildMcpServer(
           orgId: employee.orgId,
           employeeId: employee.employeeId,
           taskId: args.task_id,
-          repo: args.repo,
+          repo,
           paths: args.paths,
           ttlS: args.ttl_s,
           idempotencyKey: args.idempotency_key,
@@ -2208,7 +2210,8 @@ function buildMcpServer(
         if (args.room_id !== undefined && !isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
-        if (args.repo !== undefined && !isRepoSlug(args.repo)) {
+        const repo = args.repo !== undefined ? normalizeRepoSlug(args.repo) : null;
+        if (repo !== null && !isRepoSlug(repo)) {
           return toolErr("VALIDATION", "repo must be in owner/name format.");
         }
         const scope = employee.permissions.has("room.read") ? "room.read" : "task.read";
@@ -2220,7 +2223,7 @@ function buildMcpServer(
           orgId: employee.orgId,
           employeeId: employee.employeeId,
           roomId: args.room_id ?? null,
-          repo: args.repo ?? null,
+          repo,
         });
         if (res.decision !== "ALLOW") {
           const mapped = mapTaskDeny(res.reason);

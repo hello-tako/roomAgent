@@ -280,6 +280,20 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     };
   }
 
+  async employeeStatus(command: {
+    orgId: string;
+    employeeId: string;
+  }): Promise<{ decision: "ALLOW" | "DENY"; status: "active" | "suspended" | null }> {
+    if (this.boundary(command.orgId) || !(await this.ensureHydrated(command.orgId))) {
+      return { decision: "DENY", status: null };
+    }
+    if (!isId(command.employeeId, "emp")) {
+      return { decision: "DENY", status: null };
+    }
+    const status = await this.targetStatus(command.orgId, command.employeeId);
+    return { decision: "ALLOW", status };
+  }
+
   // D1 is the employee record. Authority sqlite hydrates once, so a later hire must be adopted.
   async adoptEmployee(command: SuspendEmployeeCommand): Promise<AuthorityDecision> {
     const gate = await this.gate(command, "agent.invite");
@@ -1572,6 +1586,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     orgId: string,
     employeeId: string,
   ): Promise<"active" | "suspended" | null> {
+    const local = this.employeeRow(employeeId);
+    if (local) {
+      return local.status === "suspended" ? "suspended" : "active";
+    }
     const row = await this.env.DB.prepare(
       `SELECT status FROM employees WHERE org_id = ? AND id = ?`,
     )
@@ -1580,7 +1598,13 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!row) {
       return null;
     }
-    return row.status === "suspended" ? "suspended" : "active";
+    const normalized = row.status === "suspended" ? "suspended" : "active";
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO employees (id, status) VALUES (?, ?)`,
+      employeeId,
+      normalized,
+    );
+    return normalized;
   }
 
   private joinByHash(hash: string): JoinRow | null {

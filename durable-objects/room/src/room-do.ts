@@ -1639,15 +1639,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
     orgId: string,
     employeeId: string,
   ): Promise<"active" | "suspended" | null> {
-    const row = await this.env.DB.prepare(
-      `SELECT status FROM employees WHERE org_id = ? AND id = ?`,
-    )
-      .bind(orgId, employeeId)
-      .first<{ status: string }>();
-    if (!row) {
+    const res = await this.env.ORGANIZATION.getByName(`org:${orgId}`).employeeStatus({
+      orgId,
+      employeeId,
+    });
+    if (res.decision !== "ALLOW") {
       return null;
     }
-    return row.status === "suspended" ? "suspended" : "active";
+    return res.status;
   }
 
   private async ensureMembersHydrated(orgId: string, roomId: string): Promise<void> {

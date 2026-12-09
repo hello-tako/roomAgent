@@ -8,11 +8,16 @@ export const PR_LEASE_GRACE_MS = 30 * 60 * 1000;
 const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const GITHUB_PR_URL_RE = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/\d+$/;
 
+export function normalizeRepoSlug(value: string): string {
+  return value.trim().toLowerCase();
+}
+
 export function isRepoSlug(value: string): boolean {
-  if (value.length < 3 || value.length > 120 || !REPO_SLUG_RE.test(value)) {
+  const normalized = normalizeRepoSlug(value);
+  if (normalized.length < 3 || normalized.length > 120 || !REPO_SLUG_RE.test(normalized)) {
     return false;
   }
-  const [owner, name] = value.split("/");
+  const [owner, name] = normalized.split("/");
   return Boolean(owner && name && owner !== "." && owner !== ".." && name !== "." && name !== "..");
 }
 
@@ -22,7 +27,7 @@ export function isGithubPrUrl(value: string): boolean {
 
 export function githubPrRepo(value: string): string | null {
   const match = GITHUB_PR_URL_RE.exec(value);
-  return match?.[1] ?? null;
+  return match?.[1] ? normalizeRepoSlug(match[1]) : null;
 }
 
 export function isLeaseGlob(value: string): boolean {
