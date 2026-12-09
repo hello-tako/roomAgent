@@ -42,10 +42,10 @@ Recorded: 2026-12-09. `main` is `11a1cab441462cc6087bae2f903dc2b5f1a49b56`.
 
 ## Next steps
 
-1. Finish PR #10 and merge it when `check` is green.
-2. Human UI and identity-provider login (the minimal session has trusted internal issuance only).
-3. Approved runtime adapters (Muse, CUE or a generic LLM adapter).
-4. Staging deploys with `apps/api/wrangler.staging.jsonc`; re-observe the live runtime first.
+1. Finish M0 (PR #10: control-plane routes, `POST /join`, `@ai-company/agent-client`) and merge when `check` is green.
+2. Execute MCP Gateway v1 milestones M1–M4 per [docs/spec/mcp-gateway-v1/PLAN.md](spec/mcp-gateway-v1/PLAN.md).
+3. Human UI (M4) and identity-provider login (the minimal session has trusted internal issuance only).
+4. Staging deploys with `apps/api/wrangler.staging.jsonc` only when explicitly requested by the owner; re-observe the live runtime first.
 
 TaskDO and ArtifactDO remain per-organization MVP serialization domains (`tasks:{orgId}`, `artifacts:{orgId}`). Future scale may require project/task shards and per-artifact or artifact shards. No premature sharding is performed here. Vectorize remains unused.
 

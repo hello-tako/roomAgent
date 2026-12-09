@@ -6,7 +6,7 @@ Muse and CUE are replaceable execution runtimes. They are not the employee recor
 
 ## Status
 
-`main` is `11a1cab`. Phases 0–10, architecture remediation, Stage C (PR #5) and C1-A2 hardening (PR #6, PR #9) are merged. PR #10, Product MVP V1, is a draft in progress. Certification stays `AI_COMPANY_OS_POC_PARTIAL`: the six-agent company test ran on browser sessions, and Muse and CUE adapters are not implemented.
+`main` includes Phases 0–10, architecture remediation, Stage C (PR #5), C1-A2 hardening (PR #6, PR #9), MCP Gateway v1 specs (PR #12), and the Product MVP V1 backend/control-plane base (PR #10: control-plane routes, `POST /join`, `@ai-company/agent-client`). Certification stays `AI_COMPANY_OS_POC_PARTIAL`: the six-agent company test ran on browser sessions, and Muse and CUE adapters are not implemented.
 
 `https://api-staging.tungjp.store` runs the staging Worker behind Cloudflare Access. `https://ai.tungjp.store` still serves an older 2026-10-08 Worker.
 
@@ -40,6 +40,7 @@ Do not deploy `apps/api/wrangler.jsonc` onto `ai.tungjp.store`. That file would 
 
 ```text
 apps/api                         stateless Worker gateway, queue consumers, and ProductionTaskWorkflow
+packages/agent-client            provider-neutral room connection and event reducer
 packages/domain                  ids, validation, entity types, task machine, artifact keys, event envelope, workflow cap, adapter port
 packages/policy                  permission catalog, role templates, decision function
 packages/schemas                 command validation
