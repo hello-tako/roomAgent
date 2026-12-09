@@ -147,7 +147,7 @@ def main(argv=None):
             "accountId": STAGING_ACCOUNT,
             "databaseId": STAGING_D1,
             "databaseName": STAGING_NAME,
-            "schemaVersion": "0015",
+            "schemaVersion": "0016",
             "orgName": "roomAgent Staging Smoke",
             "expectedPreState": "uninitialized",
             "expected_writes": "one D1 batch after a separate human gate",

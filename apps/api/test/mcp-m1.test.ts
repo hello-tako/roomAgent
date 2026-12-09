@@ -244,6 +244,10 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "artifact_download",
       "artifact_submit",
       "artifact_upload",
+      "lease_acquire",
+      "lease_list",
+      "lease_release",
+      "lease_renew",
       "room_context",
       "room_history",
       "room_leave",
@@ -266,6 +270,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       (t) => t.name,
     );
     expect(roNames.sort()).toEqual([
+      "lease_list",
       "room_context",
       "room_history",
       "room_leave",
@@ -762,8 +767,8 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       const res = await stub.postMessage({
         orgId: org.id,
         roomId: room.id,
-        actorType: "employee",
-        actorId: employee.id,
+        actorType: "human",
+        actorId: org.createdByUserId,
         body: `bulk message ${i}`,
         idempotencyKey: `bulk_msg_key_${String(i).padStart(4, "0")}`,
       });
@@ -845,6 +850,10 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "artifact_download",
       "artifact_submit",
       "artifact_upload",
+      "lease_acquire",
+      "lease_list",
+      "lease_release",
+      "lease_renew",
       "room_context",
       "room_history",
       "room_leave",

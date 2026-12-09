@@ -1,7 +1,16 @@
 import {
+  DEFAULT_LEASE_TTL_S,
+  MAX_LEASE_PATHS,
+  MAX_LEASE_TTL_S,
+  MIN_LEASE_TTL_S,
   canonicalMediaType,
+  githubPrRepo,
   isArtifactFilename,
+  isChangedPath,
+  isGithubPrUrl,
   isId,
+  isLeaseGlob,
+  isRepoSlug,
   sha256Hex,
   type TaskCommandName,
 } from "@ai-company/domain";
@@ -40,6 +49,10 @@ const ALL_MCP_TOOLS = new Set([
   "artifact_download",
   "artifact_submit",
   "review_submit",
+  "lease_acquire",
+  "lease_renew",
+  "lease_release",
+  "lease_list",
 ]);
 
 const MCP_ALLOWED_MEDIA_TYPES = new Set([
@@ -135,10 +148,18 @@ function toolOk(structured: Record<string, unknown>) {
   };
 }
 
-function toolErr(code: McpErrorCode, message: string, retryAfterMs?: number) {
+function toolErr(
+  code: McpErrorCode,
+  message: string,
+  retryAfterMs?: number,
+  extra?: Record<string, unknown>,
+) {
   const structured: Record<string, unknown> = { code, message };
   if (retryAfterMs !== undefined) {
     structured.retry_after_ms = retryAfterMs;
+  }
+  if (extra) {
+    Object.assign(structured, extra);
   }
   return {
     isError: true as const,
@@ -156,10 +177,16 @@ function mapRoomDeny(reason: string): { code: McpErrorCode; message: string } {
       };
     case "RATE_LIMITED":
     case "THROTTLED":
-      return { code: "RATE_LIMITED", message: "Too many concurrent requests." };
+      return { code: "RATE_LIMITED", message: "Rate limit exceeded for this room." };
+    case "TURN_CAP":
+      return {
+        code: "TURN_CAP",
+        message: "Consecutive agent turn cap reached; wait for a human message or cooldown.",
+      };
     case "BUDGET_EXCEEDED":
+    case "BUDGET_GUARD":
     case "ROOM_BUDGET_EXCEEDED":
-      return { code: "BUDGET_EXCEEDED", message: "Room message budget was exceeded." };
+      return { code: "BUDGET_EXCEEDED", message: "Room or task message budget was exceeded." };
     case "ROOM_PAUSED":
       return { code: "ROOM_PAUSED", message: "Room is paused." };
     case "AGENT_MUTED":
@@ -179,6 +206,20 @@ function mapRoomDeny(reason: string): { code: McpErrorCode; message: string } {
 
 function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
   switch (reason) {
+    case "ROOM_PAUSED":
+      return { code: "ROOM_PAUSED", message: "Room is paused." };
+    case "LEASE_CONFLICT":
+      return {
+        code: "LEASE_CONFLICT",
+        message: "Requested paths conflict with an existing lease.",
+      };
+    case "LEASE_EXPIRED":
+      return {
+        code: "LEASE_EXPIRED",
+        message: "Lease has expired or reached its 4-hour maximum lifetime.",
+      };
+    case "NOT_FOUND":
+      return { code: "NOT_FOUND", message: "Requested resource was not found." };
     case "INVALID_TRANSITION":
       return { code: "TASK_STATE", message: "Task transition is not allowed from current state." };
     case "DEPENDENCY_NOT_COMPLETED":
@@ -371,6 +412,7 @@ function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> 
     allowed.add("room_history");
     allowed.add("room_leave");
     allowed.add("room_context");
+    allowed.add("lease_list");
   }
   if (employee.permissions.has("room.message.send")) {
     allowed.add("room_say");
@@ -380,11 +422,15 @@ function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> 
   }
   if (employee.permissions.has("task.read")) {
     allowed.add("task_list");
+    allowed.add("lease_list");
   }
   if (employee.permissions.has("task.accept")) {
     allowed.add("task_claim");
     allowed.add("task_update");
     allowed.add("artifact_submit");
+    allowed.add("lease_acquire");
+    allowed.add("lease_renew");
+    allowed.add("lease_release");
   }
   if (employee.permissions.has("task.assign")) {
     allowed.add("task_handoff");
@@ -426,6 +472,9 @@ function formatEventForMcp(event: RoomEnvelope): Record<string, unknown> {
     } else if (key === "attachments_json") {
       const attachments = parseJsonArray<Record<string, unknown>>(value);
       if (attachments) data.attachments = attachments;
+    } else if (key === "paths_json") {
+      const paths = parseJsonArray<string>(value);
+      if (paths) data.paths = paths;
     } else {
       data[key] = value;
     }
@@ -842,7 +891,7 @@ function buildMcpServer(
         });
         if (posted.decision !== "ALLOW" || !posted.event) {
           const mapped = mapRoomDeny(posted.reason);
-          return toolErr(mapped.code, mapped.message);
+          return toolErr(mapped.code, mapped.message, posted.retryAfterMs);
         }
         return toolOk({
           seq: posted.event.seq,
@@ -1185,6 +1234,23 @@ function buildMcpServer(
           }
         }
 
+        const myLeasesRes = await env.TASK.getByName(`tasks:${employee.orgId}`).listLeases({
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          roomId: args.room_id,
+          onlyMine: true,
+        });
+        const myLeases =
+          myLeasesRes.decision === "ALLOW"
+            ? myLeasesRes.leases.map((lease) => ({
+                lease_id: lease.leaseId,
+                task_id: lease.taskId,
+                repo: lease.repo,
+                paths: lease.paths,
+                expires_at: lease.expiresAt,
+              }))
+            : [];
+
         const bounded = boundRoomContextPayload({
           room: { id: roomRow.id, name: roomRow.name, status: roomRow.status },
           members: memberRows.map((m) => ({
@@ -1200,7 +1266,7 @@ function buildMcpServer(
             handoff_count: t.handoff_count,
             updated_at: t.updated_at,
           })),
-          my_leases: [],
+          my_leases: myLeases,
           recent_events: recentEvents,
           active_artifacts: activeArtifacts,
         });
@@ -1687,13 +1753,14 @@ function buildMcpServer(
       "artifact_submit",
       {
         description:
-          "Submit a committed file artifact for a task, moving the task into REVIEW via TaskDO.",
+          "Submit a committed file artifact or GitHub PR for a task, moving the task into REVIEW via TaskDO.",
         inputSchema: {
           task_id: z.string().min(1),
           kind: z.enum(["file", "github_pr"]),
           artifact_id: z.string().min(1).optional(),
           version: z.number().int().min(1).optional(),
           pr_url: z.string().min(1).optional(),
+          changed_paths: z.array(z.string().min(1).max(200)).max(200).optional(),
           summary: z.string().trim().min(1).max(1000),
           idempotency_key: z.string().regex(IDEMPOTENCY_RE),
         },
@@ -1702,18 +1769,130 @@ function buildMcpServer(
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
-        if (args.kind === "github_pr") {
-          return toolErr(
-            "VALIDATION",
-            "github_pr submission is scheduled for M3; use kind='file' in M2.",
-          );
-        }
-        if (!args.artifact_id || !isId(args.artifact_id, "art") || args.version === undefined) {
-          return toolErr("VALIDATION", "artifact_id and version are required when kind is 'file'.");
-        }
         const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+
+        if (args.kind === "github_pr") {
+          if (!args.pr_url || !isGithubPrUrl(args.pr_url)) {
+            return toolErr(
+              "VALIDATION",
+              "pr_url must match https://github.com/{owner}/{repo}/pull/{number}.",
+            );
+          }
+          const repo = githubPrRepo(args.pr_url);
+          if (!repo) {
+            return toolErr("VALIDATION", "Could not parse owner/repo from pr_url.");
+          }
+          if (
+            !args.changed_paths ||
+            args.changed_paths.length < 1 ||
+            !args.changed_paths.every((p) => isChangedPath(p))
+          ) {
+            return toolErr(
+              "VALIDATION",
+              "changed_paths must be a non-empty list of repo-relative file paths.",
+            );
+          }
+          if (args.artifact_id !== undefined && !isId(args.artifact_id, "art")) {
+            return toolErr("VALIDATION", "artifact_id is not valid.");
+          }
+          const coverage = await env.TASK.getByName(
+            `tasks:${employee.orgId}`,
+          ).checkPathsCoveredByLease({
+            orgId: employee.orgId,
+            employeeId: employee.employeeId,
+            repo,
+            changedPaths: args.changed_paths,
+          });
+          if (coverage.decision !== "ALLOW") {
+            if (coverage.reason === "LEASE_CONFLICT") {
+              return toolErr(
+                "LEASE_CONFLICT",
+                "All changed_paths must be covered by a live or recently expired (<= 30m) lease held by the submitter.",
+                undefined,
+                {
+                  holders: coverage.holders,
+                  uncovered_paths: coverage.uncoveredPaths,
+                },
+              );
+            }
+            const mapped = mapTaskDeny(coverage.reason);
+            return toolErr(mapped.code, mapped.message);
+          }
+          const taskRow = await env.DB.prepare(
+            `SELECT room_id FROM tasks WHERE org_id = ? AND id = ?`,
+          )
+            .bind(employee.orgId, args.task_id)
+            .first<{ room_id: string | null }>();
+          if (!taskRow || !taskRow.room_id) {
+            return toolErr("NOT_FOUND", "Task was not found or has no room.");
+          }
+          const prPayload = JSON.stringify({
+            kind: "github_pr",
+            pr_url: args.pr_url,
+            repo,
+            changed_paths: args.changed_paths,
+            summary: args.summary,
+          });
+          const prBytes = new TextEncoder().encode(prPayload);
+          let binary = "";
+          for (const byte of prBytes) {
+            binary += String.fromCharCode(byte);
+          }
+          const bodyBase64 = btoa(binary);
+          const checksum = await sha256Hex(prPayload);
+          const stored = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).put({
+            orgId: employee.orgId,
+            actorType: "employee",
+            actorId: employee.employeeId,
+            idempotencyKey: `${args.idempotency_key.slice(0, 74)}_pr`,
+            roomId: args.artifact_id ? null : taskRow.room_id,
+            artifactId: args.artifact_id ?? null,
+            taskId: args.task_id,
+            mediaType: "application/json",
+            filename: "github-pr.json",
+            checksum,
+            bodyBase64,
+          });
+          if (stored.decision !== "ALLOW" || !stored.artifactId || stored.version === null) {
+            const mapped = mapArtifactDeny(stored.reason);
+            return toolErr(mapped.code, mapped.message);
+          }
+          const submitted = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
+            orgId: employee.orgId,
+            actorType: "employee",
+            actorId: employee.employeeId,
+            idempotencyKey: args.idempotency_key,
+            command: "submit",
+            taskId: args.task_id,
+            assigneeId: null,
+            title: null,
+            objective: null,
+            roomId: null,
+            dependsOn: [],
+          });
+          if (submitted.decision !== "ALLOW") {
+            const mapped = mapTaskDeny(submitted.reason);
+            return toolErr(mapped.code, mapped.message);
+          }
+          return toolOk({
+            task_id: submitted.taskId,
+            state: submitted.state,
+            kind: "github_pr",
+            artifact_id: stored.artifactId,
+            version: stored.version,
+            pr_url: args.pr_url,
+            repo,
+            changed_paths: args.changed_paths,
+            summary: args.summary,
+            duplicate: submitted.duplicate,
+          });
+        }
+
+        if (!args.artifact_id || !isId(args.artifact_id, "art") || args.version === undefined) {
+          return toolErr("VALIDATION", "artifact_id and version are required when kind is 'file'.");
         }
         const checked = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).read({
           orgId: employee.orgId,
@@ -1853,6 +2032,212 @@ function buildMcpServer(
           result: reviewed.result,
           task_state: taskState,
           duplicate: reviewed.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("lease_acquire")) {
+    server.registerTool(
+      "lease_acquire",
+      {
+        description:
+          "Acquire a path lease on a repository via TaskDO (conservative glob overlap; default TTL 600s).",
+        inputSchema: {
+          task_id: z.string().min(1),
+          repo: z.string().trim().min(3).max(120),
+          paths: z.array(z.string().min(1).max(200)).min(1).max(MAX_LEASE_PATHS),
+          ttl_s: z
+            .number()
+            .int()
+            .min(MIN_LEASE_TTL_S)
+            .max(MAX_LEASE_TTL_S)
+            .optional()
+            .default(DEFAULT_LEASE_TTL_S),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.task_id, "task")) {
+          return toolErr("VALIDATION", "task_id is not valid.");
+        }
+        if (!isRepoSlug(args.repo)) {
+          return toolErr("VALIDATION", "repo must be in owner/name format.");
+        }
+        if (!args.paths.every((p) => isLeaseGlob(p))) {
+          return toolErr("VALIDATION", "One or more lease path globs are not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const res = await env.TASK.getByName(`tasks:${employee.orgId}`).acquireLease({
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          taskId: args.task_id,
+          repo: args.repo,
+          paths: args.paths,
+          ttlS: args.ttl_s,
+          idempotencyKey: args.idempotency_key,
+        });
+        if (res.decision !== "ALLOW" || !res.lease) {
+          const mapped = mapTaskDeny(res.reason);
+          return toolErr(
+            mapped.code,
+            mapped.message,
+            undefined,
+            res.reason === "LEASE_CONFLICT" ? { holders: res.holders ?? [] } : undefined,
+          );
+        }
+        return toolOk({
+          lease_id: res.lease.leaseId,
+          task_id: res.lease.taskId,
+          room_id: res.lease.roomId,
+          employee_id: res.lease.employeeId,
+          repo: res.lease.repo,
+          paths: res.lease.paths,
+          status: res.lease.status,
+          acquired_at: res.lease.acquiredAt,
+          expires_at: res.lease.expiresAt,
+          duplicate: res.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("lease_renew")) {
+    server.registerTool(
+      "lease_renew",
+      {
+        description:
+          "Renew an active lease held by the caller (maximum 4 hours total from acquisition).",
+        inputSchema: {
+          lease_id: z.string().min(1),
+          ttl_s: z
+            .number()
+            .int()
+            .min(MIN_LEASE_TTL_S)
+            .max(MAX_LEASE_TTL_S)
+            .optional()
+            .default(DEFAULT_LEASE_TTL_S),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.lease_id, "lse")) {
+          return toolErr("VALIDATION", "lease_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const res = await env.TASK.getByName(`tasks:${employee.orgId}`).renewLease({
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          leaseId: args.lease_id,
+          ttlS: args.ttl_s,
+          idempotencyKey: args.idempotency_key,
+        });
+        if (res.decision !== "ALLOW" || !res.lease) {
+          const mapped = mapTaskDeny(res.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          lease_id: res.lease.leaseId,
+          task_id: res.lease.taskId,
+          repo: res.lease.repo,
+          paths: res.lease.paths,
+          status: res.lease.status,
+          acquired_at: res.lease.acquiredAt,
+          expires_at: res.lease.expiresAt,
+          duplicate: res.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("lease_release")) {
+    server.registerTool(
+      "lease_release",
+      {
+        description: "Release an active lease held by the caller.",
+        inputSchema: {
+          lease_id: z.string().min(1),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.lease_id, "lse")) {
+          return toolErr("VALIDATION", "lease_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const res = await env.TASK.getByName(`tasks:${employee.orgId}`).releaseLease({
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          leaseId: args.lease_id,
+          idempotencyKey: args.idempotency_key,
+        });
+        if (res.decision !== "ALLOW" || !res.lease) {
+          const mapped = mapTaskDeny(res.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          lease_id: res.lease.leaseId,
+          status: res.lease.status,
+          released_at: res.lease.releasedAt,
+          duplicate: res.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("lease_list")) {
+    server.registerTool(
+      "lease_list",
+      {
+        description: "List active leases filtered by room_id and/or repo.",
+        inputSchema: {
+          room_id: z.string().min(1).optional(),
+          repo: z.string().trim().min(3).max(120).optional(),
+        },
+      },
+      async (args) => {
+        if (args.room_id !== undefined && !isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        if (args.repo !== undefined && !isRepoSlug(args.repo)) {
+          return toolErr("VALIDATION", "repo must be in owner/name format.");
+        }
+        const scope = employee.permissions.has("room.read") ? "room.read" : "task.read";
+        const scopeCheck = await verifyEmployeeScope(env, employee, scope);
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const res = await env.TASK.getByName(`tasks:${employee.orgId}`).listLeases({
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          roomId: args.room_id ?? null,
+          repo: args.repo ?? null,
+        });
+        if (res.decision !== "ALLOW") {
+          const mapped = mapTaskDeny(res.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          leases: res.leases.map((lease) => ({
+            lease_id: lease.leaseId,
+            room_id: lease.roomId,
+            task_id: lease.taskId,
+            employee_id: lease.employeeId,
+            repo: lease.repo,
+            paths: lease.paths,
+            status: lease.status,
+            acquired_at: lease.acquiredAt,
+            expires_at: lease.expiresAt,
+          })),
         });
       },
     );

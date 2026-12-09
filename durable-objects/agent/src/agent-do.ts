@@ -625,6 +625,55 @@ export class AgentDO extends DurableObject<AgentEnv> {
     });
   }
 
+  async revokeAllSessions(command: {
+    orgId: string;
+    actorType: ActorType;
+    actorId: string;
+    employeeId: string;
+  }): Promise<{ decision: "ALLOW" | "DENY"; reason: string; revokedCount: number }> {
+    const bound = this.bound();
+    if (!bound || command.orgId !== bound.orgId || command.employeeId !== bound.employeeId) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", revokedCount: 0 };
+    }
+    const decision = await this.env.ORGANIZATION.getByName(`org:${command.orgId}`).authorize({
+      orgId: command.orgId,
+      actorType: command.actorType,
+      actorId: command.actorId,
+      action: "agent.remove",
+      resourceType: "employee",
+      resourceId: bound.employeeId,
+    });
+    if (decision.decision === "DENY") {
+      return { decision: "DENY", reason: decision.reason, revokedCount: 0 };
+    }
+    const at = new Date().toISOString();
+    let revokedCount = 0;
+    this.ctx.storage.transactionSync(() => {
+      const openRows = this.ctx.storage.sql
+        .exec<{ id: string }>(`SELECT id FROM sessions WHERE revoked_at IS NULL`)
+        .toArray();
+      revokedCount = openRows.length;
+      if (revokedCount > 0) {
+        this.ctx.storage.sql.exec(
+          `UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL`,
+          at,
+        );
+      }
+      this.ctx.storage.sql.exec(
+        `UPDATE meta SET reachability = 'UNREACHABLE', availability = 'OFFLINE'`,
+      );
+    });
+    await this.env.DB.prepare(
+      `UPDATE runtime_sessions
+       SET revoked_at = ?
+       WHERE org_id = ? AND employee_id = ? AND revoked_at IS NULL`,
+    )
+      .bind(at, command.orgId, command.employeeId)
+      .run();
+    this.closeSockets("AGENT_KICKED");
+    return { decision: "ALLOW", reason: "ALLOWED", revokedCount };
+  }
+
   // The runtime ends only the session that presented this token.
   async endOwnSession(command: {
     orgId: string;

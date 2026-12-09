@@ -164,6 +164,165 @@ app.get("/orgs/:orgId/rooms/:roomId/snapshot", async (c) => {
   });
 });
 
+app.post("/orgs/:orgId/rooms/:roomId/controls", async (c) => {
+  const requestId = c.get("requestId");
+  const orgId = c.req.param("orgId");
+  const roomId = c.req.param("roomId");
+  if (!isId(orgId, "org") || !isId(roomId, "room")) {
+    return c.json(notFoundBody(requestId, "Room was not found."), 404);
+  }
+  const principal = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "agent.remove",
+  );
+  if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
+    const status =
+      principal.reason === "TENANT_BOUNDARY"
+        ? 404
+        : principal.reason === "NO_SCOPE" || principal.reason === "SUSPENDED_AGENT_DENY"
+          ? 403
+          : 401;
+    return c.json(
+      {
+        error: {
+          code: principal.reason === "SESSION_INVALID" ? "SESSION_INVALID" : principal.reason,
+          message: "A valid human session is required.",
+          request_id: requestId,
+        },
+      },
+      status,
+    );
+  }
+  if (principal.actorType !== "human") {
+    return c.json(
+      {
+        error: {
+          code: "NO_PERMISSION",
+          message: "Room controls are restricted to human operators.",
+          request_id: requestId,
+        },
+      },
+      403,
+    );
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json(
+      {
+        error: {
+          code: "INVALID_INPUT",
+          message: "Control request body is not valid.",
+          request_id: requestId,
+        },
+      },
+      400,
+    );
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return c.json(
+      {
+        error: {
+          code: "INVALID_INPUT",
+          message: "Control request body is not valid.",
+          request_id: requestId,
+        },
+      },
+      400,
+    );
+  }
+  const record = body as Record<string, unknown>;
+  const action = record.action;
+  if (
+    action !== "pause" &&
+    action !== "resume" &&
+    action !== "mute_agent" &&
+    action !== "unmute_agent" &&
+    action !== "kick_agent"
+  ) {
+    return c.json(
+      {
+        error: {
+          code: "INVALID_INPUT",
+          message: "Control action is not valid.",
+          request_id: requestId,
+        },
+      },
+      400,
+    );
+  }
+  const employeeId =
+    record.employee_id === undefined || record.employee_id === null
+      ? null
+      : typeof record.employee_id === "string"
+        ? record.employee_id
+        : undefined;
+  if (employeeId === undefined) {
+    return c.json(
+      {
+        error: {
+          code: "INVALID_INPUT",
+          message: "employee_id must be a string.",
+          request_id: requestId,
+        },
+      },
+      400,
+    );
+  }
+  const reason =
+    record.reason === undefined || record.reason === null
+      ? null
+      : typeof record.reason === "string"
+        ? record.reason
+        : undefined;
+  if (reason === undefined) {
+    return c.json(
+      {
+        error: {
+          code: "INVALID_INPUT",
+          message: "reason must be a string.",
+          request_id: requestId,
+        },
+      },
+      400,
+    );
+  }
+  const result = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).applyControl({
+    orgId,
+    roomId,
+    actorType: "human",
+    actorId: principal.actorId,
+    action,
+    employeeId,
+    reason,
+  });
+  if (result.decision === "DENY") {
+    const status =
+      result.reason === "INVALID_INPUT" ? 400 : result.reason === "TENANT_BOUNDARY" ? 404 : 403;
+    return c.json(
+      {
+        error: {
+          code: result.reason,
+          message: "Room control was rejected.",
+          request_id: requestId,
+        },
+      },
+      status,
+    );
+  }
+  return c.json({
+    ok: true,
+    action,
+    room_state: result.roomState,
+    seq: result.seq,
+    event_id: result.event?.event_id ?? null,
+  });
+});
+
 app.post("/orgs/:orgId/join", async (c) => {
   const requestId = c.get("requestId");
   const orgId = c.req.param("orgId");

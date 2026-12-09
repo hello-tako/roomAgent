@@ -72,8 +72,8 @@ describe("room snapshot and replay recovery", () => {
       const posted = await live.postMessage({
         orgId: studio.org.id,
         roomId: room.id,
-        actorType: "employee",
-        actorId: author.id,
+        actorType: "human",
+        actorId: studio.org.createdByUserId,
         body: `Message ${index}`,
         idempotencyKey: `snapshot_event_${String(index).padStart(4, "0")}`,
       });

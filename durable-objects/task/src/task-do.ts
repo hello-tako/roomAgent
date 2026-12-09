@@ -1,17 +1,28 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
-  MAX_HANDOFFS,
+  DEFAULT_LEASE_TTL_S,
   DEFAULT_TASK_BUDGETS,
+  MAX_HANDOFFS,
+  MAX_LEASE_PATHS,
+  MAX_LEASE_TOTAL_MS,
+  MAX_LEASE_TTL_S,
+  MIN_LEASE_TTL_S,
+  PR_LEASE_GRACE_MS,
   buildTaskEvent,
   createId,
   dependencyCycle,
+  globListsOverlap,
+  isChangedPath,
   isId,
+  isLeaseGlob,
+  isRepoSlug,
   isTaskCommand,
   isTaskCompletionPolicy,
   isTaskState,
   nextTaskState,
   parseDomainEvent,
+  pathCoveredByGlobs,
   taskBudgetExceeded,
   type DomainEvent,
   type TaskBudgets,
@@ -27,7 +38,76 @@ interface RoomAuthorityStub {
     isMember: boolean;
     roomState: "active" | "paused";
   }>;
+  emitSystemEvent(input: {
+    orgId: string;
+    roomId: string;
+    type: string;
+    data: Record<string, string | number | boolean | null>;
+  }): Promise<{ decision: "ALLOW" | "DENY"; reason: string; seq: number }>;
 }
+
+export interface LeaseRecord {
+  leaseId: string;
+  roomId: string | null;
+  taskId: string;
+  employeeId: string;
+  repo: string;
+  paths: string[];
+  status: "active" | "released" | "expired";
+  acquiredAt: string;
+  expiresAt: string;
+  releasedAt: string | null;
+}
+
+export interface LeaseHolder {
+  employee_id: string;
+  task_id: string;
+  paths: string[];
+  expires_at: string;
+}
+
+export interface LeaseResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  lease: LeaseRecord | null;
+  holders?: LeaseHolder[];
+  duplicate: boolean;
+}
+
+export interface LeaseListResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  leases: LeaseRecord[];
+}
+
+export interface LeaseCoverageResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  uncoveredPaths: string[];
+  holders: LeaseHolder[];
+}
+
+type LeaseRow = {
+  id: string;
+  room_id: string | null;
+  task_id: string;
+  employee_id: string;
+  repo: string;
+  paths_json: string;
+  status: string;
+  acquired_at_ms: number;
+  expires_at_ms: number;
+  released_at_ms: number | null;
+};
+
+type LeaseCommandRow = {
+  action: string;
+  payload_hash: string;
+  lease_id: string | null;
+  decision: string;
+  reason: string;
+  response_json: string;
+};
 
 interface TaskEnv {
   DB: D1Database;
@@ -619,10 +699,554 @@ export class TaskDO extends DurableObject<TaskEnv> {
     };
   }
 
+  async acquireLease(input: {
+    orgId: string;
+    employeeId: string;
+    taskId: string;
+    repo: string;
+    paths: string[];
+    ttlS?: number;
+    idempotencyKey: string;
+  }): Promise<LeaseResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", lease: null, duplicate: false };
+    }
+    const ttlS = input.ttlS ?? DEFAULT_LEASE_TTL_S;
+    if (
+      !isId(input.employeeId, "emp") ||
+      !isId(input.taskId, "task") ||
+      !idempotencyKey(input.idempotencyKey) ||
+      !isRepoSlug(input.repo) ||
+      !Array.isArray(input.paths) ||
+      input.paths.length < 1 ||
+      input.paths.length > MAX_LEASE_PATHS ||
+      !input.paths.every((p) => typeof p === "string" && isLeaseGlob(p)) ||
+      !Number.isInteger(ttlS) ||
+      ttlS < MIN_LEASE_TTL_S ||
+      ttlS > MAX_LEASE_TTL_S
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT", lease: null, duplicate: false };
+    }
+    const task = this.taskById(input.taskId);
+    if (!task) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", lease: null, duplicate: false };
+    }
+    const authz = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      action: "task.accept",
+      resourceType: "task",
+      resourceId: input.taskId,
+      creatorId: null,
+    });
+    if (authz.decision === "DENY") {
+      return { decision: "DENY", reason: authz.reason, lease: null, duplicate: false };
+    }
+    if (task.room_id) {
+      const roomCheck = await this.checkRoomAuthority(input.orgId, task.room_id, input.employeeId);
+      if (!roomCheck.isMember) {
+        return { decision: "DENY", reason: "NOT_MEMBER", lease: null, duplicate: false };
+      }
+      if (roomCheck.roomState === "paused") {
+        return { decision: "DENY", reason: "ROOM_PAUSED", lease: null, duplicate: false };
+      }
+    }
+    const payloadHash = JSON.stringify({
+      taskId: input.taskId,
+      repo: input.repo,
+      paths: input.paths,
+      ttlS,
+    });
+    const existingCmd = this.leaseCommandByKey(input.employeeId, input.idempotencyKey);
+    if (existingCmd) {
+      if (existingCmd.action !== "acquire" || existingCmd.payload_hash !== payloadHash) {
+        return { decision: "DENY", reason: "IDEMPOTENCY_MISMATCH", lease: null, duplicate: false };
+      }
+      const cached = readJson(existingCmd.response_json) as LeaseResult | null;
+      if (cached) {
+        return { ...cached, duplicate: true };
+      }
+    }
+    const nowMs = Date.now();
+    const expiresAtMs = nowMs + ttlS * 1000;
+    const leaseId = createId("lse");
+    const pathsJson = JSON.stringify(input.paths);
+
+    let outcome: LeaseResult = {
+      decision: "DENY",
+      reason: "INVALID_INPUT",
+      lease: null,
+      duplicate: false,
+    };
+    this.ctx.storage.transactionSync(() => {
+      const again = this.leaseCommandByKey(input.employeeId, input.idempotencyKey);
+      if (again) {
+        if (again.action !== "acquire" || again.payload_hash !== payloadHash) {
+          outcome = {
+            decision: "DENY",
+            reason: "IDEMPOTENCY_MISMATCH",
+            lease: null,
+            duplicate: false,
+          };
+          return;
+        }
+        const cached = readJson(again.response_json) as LeaseResult | null;
+        if (cached) {
+          outcome = { ...cached, duplicate: true };
+          return;
+        }
+      }
+      const activeRows = this.ctx.storage.sql
+        .exec<LeaseRow>(
+          `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                  acquired_at_ms, expires_at_ms, released_at_ms
+           FROM leases WHERE repo = ? AND status = 'active' AND expires_at_ms > ?`,
+          input.repo,
+          nowMs,
+        )
+        .toArray();
+      const holders: LeaseHolder[] = [];
+      for (const row of activeRows) {
+        const existingPaths = parseStringArray(row.paths_json);
+        if (globListsOverlap(input.paths, existingPaths)) {
+          holders.push({
+            employee_id: row.employee_id,
+            task_id: row.task_id,
+            paths: existingPaths,
+            expires_at: new Date(row.expires_at_ms).toISOString(),
+          });
+        }
+      }
+      if (holders.length > 0) {
+        outcome = {
+          decision: "DENY",
+          reason: "LEASE_CONFLICT",
+          lease: null,
+          holders,
+          duplicate: false,
+        };
+        return;
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO leases (
+          id, room_id, task_id, employee_id, repo, paths_json, status,
+          acquired_at_ms, expires_at_ms, released_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)`,
+        leaseId,
+        task.room_id,
+        input.taskId,
+        input.employeeId,
+        input.repo,
+        pathsJson,
+        nowMs,
+        expiresAtMs,
+      );
+      const record: LeaseRecord = {
+        leaseId,
+        roomId: task.room_id,
+        taskId: input.taskId,
+        employeeId: input.employeeId,
+        repo: input.repo,
+        paths: [...input.paths],
+        status: "active",
+        acquiredAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        releasedAt: null,
+      };
+      outcome = { decision: "ALLOW", reason: "ALLOWED", lease: record, duplicate: false };
+      this.ctx.storage.sql.exec(
+        `INSERT INTO lease_commands (
+          actor_id, idempotency_key, action, payload_hash, lease_id, decision, reason, response_json
+        ) VALUES (?, ?, 'acquire', ?, ?, 'ALLOW', 'ALLOWED', ?)`,
+        input.employeeId,
+        input.idempotencyKey,
+        payloadHash,
+        leaseId,
+        JSON.stringify(outcome),
+      );
+    });
+    if (outcome.decision === "ALLOW" && outcome.lease && !outcome.duplicate) {
+      await this.projectLeaseUpsert(input.orgId, outcome.lease);
+      await this.ensureOutboxAlarm();
+    }
+    return outcome;
+  }
+
+  async renewLease(input: {
+    orgId: string;
+    employeeId: string;
+    leaseId: string;
+    ttlS?: number;
+    idempotencyKey: string;
+  }): Promise<LeaseResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", lease: null, duplicate: false };
+    }
+    const ttlS = input.ttlS ?? DEFAULT_LEASE_TTL_S;
+    if (
+      !isId(input.employeeId, "emp") ||
+      !isId(input.leaseId, "lse") ||
+      !idempotencyKey(input.idempotencyKey) ||
+      !Number.isInteger(ttlS) ||
+      ttlS < MIN_LEASE_TTL_S ||
+      ttlS > MAX_LEASE_TTL_S
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT", lease: null, duplicate: false };
+    }
+    const authz = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      action: "task.accept",
+      resourceType: "task",
+      resourceId: input.leaseId,
+      creatorId: null,
+    });
+    if (authz.decision === "DENY") {
+      return { decision: "DENY", reason: authz.reason, lease: null, duplicate: false };
+    }
+    const payloadHash = JSON.stringify({ leaseId: input.leaseId, ttlS });
+    const existingCmd = this.leaseCommandByKey(input.employeeId, input.idempotencyKey);
+    if (existingCmd) {
+      if (existingCmd.action !== "renew" || existingCmd.payload_hash !== payloadHash) {
+        return { decision: "DENY", reason: "IDEMPOTENCY_MISMATCH", lease: null, duplicate: false };
+      }
+      const cached = readJson(existingCmd.response_json) as LeaseResult | null;
+      if (cached) {
+        return { ...cached, duplicate: true };
+      }
+    }
+    const lease = this.leaseById(input.leaseId);
+    if (!lease) {
+      return { decision: "DENY", reason: "NOT_FOUND", lease: null, duplicate: false };
+    }
+    if (lease.employee_id !== input.employeeId) {
+      return { decision: "DENY", reason: "NO_PERMISSION", lease: null, duplicate: false };
+    }
+    if (lease.room_id) {
+      const roomCheck = await this.checkRoomAuthority(input.orgId, lease.room_id, input.employeeId);
+      if (!roomCheck.isMember) {
+        return { decision: "DENY", reason: "NOT_MEMBER", lease: null, duplicate: false };
+      }
+      if (roomCheck.roomState === "paused") {
+        return { decision: "DENY", reason: "ROOM_PAUSED", lease: null, duplicate: false };
+      }
+    }
+    const nowMs = Date.now();
+    if (lease.status !== "active" || lease.expires_at_ms <= nowMs) {
+      return { decision: "DENY", reason: "LEASE_EXPIRED", lease: null, duplicate: false };
+    }
+    const maxExpiresAtMs = lease.acquired_at_ms + MAX_LEASE_TOTAL_MS;
+    const requestedExpiresAtMs = nowMs + ttlS * 1000;
+    if (nowMs >= maxExpiresAtMs || requestedExpiresAtMs > maxExpiresAtMs) {
+      return { decision: "DENY", reason: "LEASE_EXPIRED", lease: null, duplicate: false };
+    }
+    const updated: LeaseRecord = {
+      leaseId: lease.id,
+      roomId: lease.room_id,
+      taskId: lease.task_id,
+      employeeId: lease.employee_id,
+      repo: lease.repo,
+      paths: parseStringArray(lease.paths_json),
+      status: "active",
+      acquiredAt: new Date(lease.acquired_at_ms).toISOString(),
+      expiresAt: new Date(requestedExpiresAtMs).toISOString(),
+      releasedAt: null,
+    };
+    const outcome: LeaseResult = {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      lease: updated,
+      duplicate: false,
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE leases SET expires_at_ms = ? WHERE id = ?`,
+        requestedExpiresAtMs,
+        lease.id,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO lease_commands (
+          actor_id, idempotency_key, action, payload_hash, lease_id, decision, reason, response_json
+        ) VALUES (?, ?, 'renew', ?, ?, 'ALLOW', 'ALLOWED', ?)`,
+        input.employeeId,
+        input.idempotencyKey,
+        payloadHash,
+        lease.id,
+        JSON.stringify(outcome),
+      );
+    });
+    await this.projectLeaseUpsert(input.orgId, updated);
+    await this.ensureOutboxAlarm();
+    return outcome;
+  }
+
+  async releaseLease(input: {
+    orgId: string;
+    employeeId: string;
+    leaseId: string;
+    idempotencyKey: string;
+  }): Promise<LeaseResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", lease: null, duplicate: false };
+    }
+    if (
+      !isId(input.employeeId, "emp") ||
+      !isId(input.leaseId, "lse") ||
+      !idempotencyKey(input.idempotencyKey)
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT", lease: null, duplicate: false };
+    }
+    const authz = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      action: "task.accept",
+      resourceType: "task",
+      resourceId: input.leaseId,
+      creatorId: null,
+    });
+    if (authz.decision === "DENY") {
+      return { decision: "DENY", reason: authz.reason, lease: null, duplicate: false };
+    }
+    const payloadHash = JSON.stringify({ leaseId: input.leaseId });
+    const existingCmd = this.leaseCommandByKey(input.employeeId, input.idempotencyKey);
+    if (existingCmd) {
+      if (existingCmd.action !== "release" || existingCmd.payload_hash !== payloadHash) {
+        return { decision: "DENY", reason: "IDEMPOTENCY_MISMATCH", lease: null, duplicate: false };
+      }
+      const cached = readJson(existingCmd.response_json) as LeaseResult | null;
+      if (cached) {
+        return { ...cached, duplicate: true };
+      }
+    }
+    const lease = this.leaseById(input.leaseId);
+    if (!lease) {
+      return { decision: "DENY", reason: "NOT_FOUND", lease: null, duplicate: false };
+    }
+    if (lease.employee_id !== input.employeeId) {
+      return { decision: "DENY", reason: "NO_PERMISSION", lease: null, duplicate: false };
+    }
+    if (lease.status === "released") {
+      return {
+        decision: "ALLOW",
+        reason: "ALLOWED",
+        lease: leaseRowToRecord(lease),
+        duplicate: true,
+      };
+    }
+    const nowMs = Date.now();
+    const released: LeaseRecord = {
+      leaseId: lease.id,
+      roomId: lease.room_id,
+      taskId: lease.task_id,
+      employeeId: lease.employee_id,
+      repo: lease.repo,
+      paths: parseStringArray(lease.paths_json),
+      status: "released",
+      acquiredAt: new Date(lease.acquired_at_ms).toISOString(),
+      expiresAt: new Date(lease.expires_at_ms).toISOString(),
+      releasedAt: new Date(nowMs).toISOString(),
+    };
+    const outcome: LeaseResult = {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      lease: released,
+      duplicate: false,
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE leases SET status = 'released', released_at_ms = ? WHERE id = ?`,
+        nowMs,
+        lease.id,
+      );
+      this.ctx.storage.sql.exec(
+        `INSERT INTO lease_commands (
+          actor_id, idempotency_key, action, payload_hash, lease_id, decision, reason, response_json
+        ) VALUES (?, ?, 'release', ?, ?, 'ALLOW', 'ALLOWED', ?)`,
+        input.employeeId,
+        input.idempotencyKey,
+        payloadHash,
+        lease.id,
+        JSON.stringify(outcome),
+      );
+    });
+    await this.projectLeaseUpsert(input.orgId, released);
+    await this.ensureOutboxAlarm();
+    return outcome;
+  }
+
+  async listLeases(input: {
+    orgId: string;
+    employeeId: string;
+    roomId?: string | null;
+    repo?: string | null;
+    onlyMine?: boolean;
+  }): Promise<LeaseListResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", leases: [] };
+    }
+    if (input.roomId) {
+      if (!isId(input.roomId, "room")) {
+        return { decision: "DENY", reason: "INVALID_INPUT", leases: [] };
+      }
+      const roomCheck = await this.checkRoomAuthority(input.orgId, input.roomId, input.employeeId);
+      if (!roomCheck.isMember) {
+        return { decision: "DENY", reason: "NOT_MEMBER", leases: [] };
+      }
+    }
+    if (input.repo && !isRepoSlug(input.repo)) {
+      return { decision: "DENY", reason: "INVALID_INPUT", leases: [] };
+    }
+    const nowMs = Date.now();
+    const rows = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases
+         WHERE status = 'active' AND expires_at_ms > ?
+         ORDER BY acquired_at_ms DESC, id DESC`,
+        nowMs,
+      )
+      .toArray();
+    const filtered = rows.filter((row) => {
+      if (input.roomId && row.room_id !== input.roomId) return false;
+      if (input.repo && row.repo !== input.repo) return false;
+      if (input.onlyMine && row.employee_id !== input.employeeId) return false;
+      return true;
+    });
+    return {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      leases: filtered.map(leaseRowToRecord),
+    };
+  }
+
+  async checkPathsCoveredByLease(input: {
+    orgId: string;
+    employeeId: string;
+    repo: string;
+    changedPaths: string[];
+  }): Promise<LeaseCoverageResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", uncoveredPaths: [], holders: [] };
+    }
+    if (
+      !isRepoSlug(input.repo) ||
+      !Array.isArray(input.changedPaths) ||
+      input.changedPaths.length < 1 ||
+      !input.changedPaths.every((p) => typeof p === "string" && isChangedPath(p))
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT", uncoveredPaths: [], holders: [] };
+    }
+    const nowMs = Date.now();
+    const graceCutoffMs = nowMs - PR_LEASE_GRACE_MS;
+    const qualifying = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases
+         WHERE employee_id = ? AND repo = ?
+           AND status IN ('active', 'expired')
+           AND expires_at_ms >= ?`,
+        input.employeeId,
+        input.repo,
+        graceCutoffMs,
+      )
+      .toArray();
+    const allGlobs: string[] = [];
+    for (const row of qualifying) {
+      allGlobs.push(...parseStringArray(row.paths_json));
+    }
+    const uncovered = input.changedPaths.filter((path) => !pathCoveredByGlobs(path, allGlobs));
+    if (uncovered.length === 0) {
+      return { decision: "ALLOW", reason: "ALLOWED", uncoveredPaths: [], holders: [] };
+    }
+    const activeRows = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases WHERE repo = ? AND status = 'active' AND expires_at_ms > ?`,
+        input.repo,
+        nowMs,
+      )
+      .toArray();
+    const holders: LeaseHolder[] = activeRows
+      .filter((row) => globListsOverlap(uncovered, parseStringArray(row.paths_json)))
+      .map((row) => ({
+        employee_id: row.employee_id,
+        task_id: row.task_id,
+        paths: parseStringArray(row.paths_json),
+        expires_at: new Date(row.expires_at_ms).toISOString(),
+      }));
+    return {
+      decision: "DENY",
+      reason: "LEASE_CONFLICT",
+      uncoveredPaths: uncovered,
+      holders,
+    };
+  }
+
+  async expireLeasesNowForTest(leaseId?: string): Promise<{ expired: number }> {
+    if (!this.testMode()) {
+      return { expired: 0 };
+    }
+    const pastMs = Date.now() - 1_000;
+    if (leaseId) {
+      this.ctx.storage.sql.exec(
+        `UPDATE leases SET expires_at_ms = ? WHERE id = ? AND status = 'active'`,
+        pastMs,
+        leaseId,
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `UPDATE leases SET expires_at_ms = ? WHERE status = 'active'`,
+        pastMs,
+      );
+    }
+    const before =
+      this.ctx.storage.sql
+        .exec<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM leases WHERE status = 'active' AND expires_at_ms <= ?`,
+          Date.now(),
+        )
+        .toArray()[0]?.n ?? 0;
+    await this.alarm();
+    return { expired: before };
+  }
+
+  async ageLeaseForTest(leaseId: string, ageMs: number): Promise<{ updated: boolean }> {
+    if (!this.testMode() || !isId(leaseId, "lse") || !Number.isFinite(ageMs) || ageMs < 0) {
+      return { updated: false };
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE leases SET acquired_at_ms = acquired_at_ms - ? WHERE id = ?`,
+      Math.floor(ageMs),
+      leaseId,
+    );
+    return { updated: true };
+  }
+
   private async create(command: TaskCommand): Promise<TaskResult> {
     const decision = await this.authorize(command, "task.create", command.orgId, null);
     if (decision.decision === "DENY") {
       return denied(decision.reason);
+    }
+    if (command.actorType === "employee" && command.roomId && isId(command.roomId, "room")) {
+      const roomCheck = await this.checkRoomAuthority(
+        command.orgId,
+        command.roomId,
+        command.actorId,
+      );
+      if (roomCheck.roomState === "paused") {
+        return denied("ROOM_PAUSED");
+      }
     }
     const replay = this.replay(command);
     if (replay) {
@@ -738,6 +1362,16 @@ export class TaskDO extends DurableObject<TaskEnv> {
     );
     if (decision.decision === "DENY") {
       return denied(decision.reason, current);
+    }
+    if (command.actorType === "employee" && current.room_id) {
+      const roomCheck = await this.checkRoomAuthority(
+        command.orgId,
+        current.room_id,
+        command.actorId,
+      );
+      if (roomCheck.roomState === "paused") {
+        return denied("ROOM_PAUSED", current);
+      }
     }
     if (command.command === "approve" || command.command === "complete") {
       const evidenceFailure = await this.completionEvidenceFailure(command, current);
@@ -1636,6 +2270,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    await this.expireDueLeases(now);
     const events = this.ctx.storage.sql
       .exec<OutboxRow>(
         `SELECT event_id, body, attempts, next_attempt_at FROM event_outbox
@@ -1787,6 +2422,101 @@ export class TaskDO extends DurableObject<TaskEnv> {
     );
   }
 
+  private leaseById(id: string): LeaseRow | null {
+    return (
+      this.ctx.storage.sql
+        .exec<LeaseRow>(
+          `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                  acquired_at_ms, expires_at_ms, released_at_ms
+           FROM leases WHERE id = ?`,
+          id,
+        )
+        .toArray()[0] ?? null
+    );
+  }
+
+  private leaseCommandByKey(actorId: string, key: string): LeaseCommandRow | null {
+    return (
+      this.ctx.storage.sql
+        .exec<LeaseCommandRow>(
+          `SELECT action, payload_hash, lease_id, decision, reason, response_json
+           FROM lease_commands WHERE actor_id = ? AND idempotency_key = ?`,
+          actorId,
+          key,
+        )
+        .toArray()[0] ?? null
+    );
+  }
+
+  private async projectLeaseUpsert(orgId: string, lease: LeaseRecord): Promise<void> {
+    await this.env.DB.prepare(
+      `INSERT INTO leases (
+        id, org_id, room_id, task_id, employee_id, repo, paths_json, status,
+        acquired_at, expires_at, released_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        expires_at = excluded.expires_at,
+        released_at = excluded.released_at`,
+    )
+      .bind(
+        lease.leaseId,
+        orgId,
+        lease.roomId,
+        lease.taskId,
+        lease.employeeId,
+        lease.repo,
+        JSON.stringify(lease.paths),
+        lease.status,
+        lease.acquiredAt,
+        lease.expiresAt,
+        lease.releasedAt,
+      )
+      .run();
+  }
+
+  private async expireDueLeases(nowMs: number): Promise<void> {
+    const orgId = this.bound()?.orgId;
+    if (!orgId) {
+      return;
+    }
+    const due = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases WHERE status = 'active' AND expires_at_ms <= ?`,
+        nowMs,
+      )
+      .toArray();
+    for (const row of due) {
+      this.ctx.storage.sql.exec(
+        `UPDATE leases SET status = 'expired' WHERE id = ? AND status = 'active'`,
+        row.id,
+      );
+      await this.env.DB.prepare(`UPDATE leases SET status = 'expired' WHERE org_id = ? AND id = ?`)
+        .bind(orgId, row.id)
+        .run();
+      if (row.room_id && this.env.ROOM) {
+        const stub = this.env.ROOM.getByName(
+          `room:${orgId}:${row.room_id}`,
+        ) as unknown as RoomAuthorityStub;
+        await stub.emitSystemEvent({
+          orgId,
+          roomId: row.room_id,
+          type: "lease.expired",
+          data: {
+            lease_id: row.id,
+            task_id: row.task_id,
+            employee_id: row.employee_id,
+            repo: row.repo,
+            paths_json: row.paths_json,
+            expired_at: new Date(nowMs).toISOString(),
+          },
+        });
+      }
+    }
+  }
+
   private async ensureOutboxAlarm(): Promise<void> {
     const pending = this.ctx.storage.sql
       .exec<{ next_at: number | null }>(
@@ -1794,6 +2524,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
           SELECT next_attempt_at AS next_at FROM event_outbox WHERE status = 'pending'
           UNION ALL
           SELECT next_attempt_at AS next_at FROM ack_projection_outbox WHERE status = 'pending'
+          UNION ALL
+          SELECT expires_at_ms AS next_at FROM leases WHERE status = 'active'
         )`,
       )
       .toArray()[0]?.next_at;
@@ -1907,6 +2639,29 @@ export class TaskDO extends DurableObject<TaskEnv> {
       created_at TEXT NOT NULL,
       PRIMARY KEY (employee_id, idempotency_key)
     )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS leases (
+      id TEXT PRIMARY KEY,
+      room_id TEXT,
+      task_id TEXT NOT NULL,
+      employee_id TEXT NOT NULL,
+      repo TEXT NOT NULL,
+      paths_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      acquired_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      released_at_ms INTEGER
+    )`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS lease_commands (
+      actor_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      action TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      lease_id TEXT,
+      decision TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      PRIMARY KEY (actor_id, idempotency_key)
+    )`);
     this.addColumnIfMissing("tasks", "completion_policy", "TEXT NOT NULL DEFAULT 'NONE'");
     this.addColumnIfMissing("tasks", "correlation_id", "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing("event_outbox", "attempts", "INTEGER NOT NULL DEFAULT 0");
@@ -1937,4 +2692,28 @@ export class TaskDO extends DurableObject<TaskEnv> {
       this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${declaration}`);
     }
   }
+}
+
+function parseStringArray(raw: string): string[] {
+  const parsed = readJson(raw);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return parsed.filter((item): item is string => typeof item === "string");
+}
+
+function leaseRowToRecord(row: LeaseRow): LeaseRecord {
+  return {
+    leaseId: row.id,
+    roomId: row.room_id,
+    taskId: row.task_id,
+    employeeId: row.employee_id,
+    repo: row.repo,
+    paths: parseStringArray(row.paths_json),
+    status:
+      row.status === "released" ? "released" : row.status === "expired" ? "expired" : "active",
+    acquiredAt: new Date(row.acquired_at_ms).toISOString(),
+    expiresAt: new Date(row.expires_at_ms).toISOString(),
+    releasedAt: row.released_at_ms !== null ? new Date(row.released_at_ms).toISOString() : null,
+  };
 }

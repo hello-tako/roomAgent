@@ -60,6 +60,10 @@
     {
       "name": "0015_workflow_start_claims_and_human_identities.sql",
       "sha256": "8536ff2d19f94f3952f9f17764d68e15fba3b53cd5d15bd3037011d1383a55eb"
+    },
+    {
+      "name": "0016_leases.sql",
+      "sha256": "9ecd2c9d6b01c7f2d037c844eb9b815d7908075ecb080c030e67c582ec4df70f"
     }
   ]
 }
