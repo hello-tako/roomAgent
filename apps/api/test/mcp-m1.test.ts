@@ -95,7 +95,7 @@ async function setupRoomWithEmployee(
 }
 
 describe("MCP Gateway v1 — M1 room tools", () => {
-  it("supports 2026-07-28 and 2025-style initialize and enforces protocol headers and 64 KiB body limit", async () => {
+  it("negotiates SDK-supported protocol versions honestly, allows stateless calls without initialize, and enforces headers and 64 KiB limit", async () => {
     const init2026 = await mcpPost(
       {
         jsonrpc: "2.0",
@@ -110,9 +110,28 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       { "mcp-protocol-version": "2026-07-28", "mcp-method": "initialize" },
     );
     expect(init2026.status).toBe(200);
-    expect(init2026.json.result?.protocolVersion).toBe("2026-07-28");
+    expect(init2026.json.result?.protocolVersion).toBe("2025-11-25");
     expect(String(init2026.json.result?.instructions ?? "")).toContain("room_wait");
     expect(String(init2026.json.result?.instructions ?? "")).toContain("artifact_submit");
+
+    // Stateless calls without prior initialize work directly
+    const statelessList = await mcpPost({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/list",
+      params: {},
+    });
+    expect(statelessList.status).toBe(200);
+    expect(Array.isArray(statelessList.json.result?.tools)).toBe(true);
+
+    const statelessCall = await mcpPost({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "room_whoami", arguments: {} },
+    });
+    expect(statelessCall.status).toBe(200);
+    expect(statelessCall.json.result?.structuredContent).toEqual({ joined: false });
 
     const init2025 = await mcpPost({
       jsonrpc: "2.0",
@@ -227,6 +246,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "room_say",
       "room_wait",
       "room_whoami",
+      "session_end",
     ]);
 
     const ro = await setupRoomWithEmployee("MCP Role ReadOnly", "readonly");
@@ -238,7 +258,13 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     const roNames = ((roList.json.result?.tools as Array<{ name: string }>) ?? []).map(
       (t) => t.name,
     );
-    expect(roNames.sort()).toEqual(["room_history", "room_leave", "room_wait", "room_whoami"]);
+    expect(roNames.sort()).toEqual([
+      "room_history",
+      "room_leave",
+      "room_wait",
+      "room_whoami",
+      "session_end",
+    ]);
     expect(roNames).not.toContain("room_say");
 
     const roSay = await mcpPost(
@@ -401,11 +427,20 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(revoked.json.error?.data?.code).toBe("SESSION_INVALID");
   });
 
-  it("supports room_say idempotency, session fallback arg, room_history, and room_leave", async () => {
-    const { org, employee, room } = await setupRoomWithEmployee(
+  it("supports room_say idempotency, session fallback arg, room_history, multi-room room_leave, and session_end", async () => {
+    const { store, org, employee, room } = await setupRoomWithEmployee(
       "MCP Say History Leave",
       "employee",
     );
+    const room2 = await store.createRoom(org.id, { name: "design", departmentId: null });
+    const joined2 = await roomStub(org.id, room2.id).join({
+      orgId: org.id,
+      roomId: room2.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: employee.id,
+    });
+    if (joined2.decision !== "ALLOW") throw new Error(joined2.reason);
     const session = await openBrowserSession(org, employee.id);
 
     const first = await mcpPost(
@@ -518,13 +553,48 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
     expect(left.json.result?.structuredContent).toEqual({ ok: true });
 
-    const afterLeave = await mcpPost(
-      { jsonrpc: "2.0", id: 7, method: "tools/list", params: {} },
+    // Leaving room 1 only updates presence offline in room 1; employee can still speak in room 2
+    const sayRoom2 = await mcpPost(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "room_say",
+          arguments: {
+            room_id: room2.id,
+            text: "still active in room 2",
+            idempotency_key: "say_room2_after_leave",
+          },
+        },
+      },
       authHeaders(session.token, employee.id),
     );
-    expect(afterLeave.status).toBe(401);
-    expect(afterLeave.json.error?.code).toBe(-32001);
-    expect(afterLeave.json.error?.data?.code).toBe("SESSION_INVALID");
+    expect(sayRoom2.json.result?.isError).toBeUndefined();
+    expect((sayRoom2.json.result?.structuredContent as { seq: number }).seq).toBeGreaterThan(0);
+
+    // Ending session via session_end invalidates the bearer
+    const ended = await mcpPost(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "session_end",
+          arguments: {},
+        },
+      },
+      authHeaders(session.token, employee.id),
+    );
+    expect(ended.json.result?.structuredContent).toEqual({ ok: true });
+
+    const afterEnd = await mcpPost(
+      { jsonrpc: "2.0", id: 9, method: "tools/list", params: {} },
+      authHeaders(session.token, employee.id),
+    );
+    expect(afterEnd.status).toBe(401);
+    expect(afterEnd.json.error?.code).toBe(-32001);
+    expect(afterEnd.json.error?.data?.code).toBe("SESSION_INVALID");
   });
 
   it("handles room_wait immediate backlog, live wake < 2s, timeout [], truncated window, and waiter cap / poll floor", async () => {
@@ -769,6 +839,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "room_say",
       "room_wait",
       "room_whoami",
+      "session_end",
     ]);
 
     const sayRes = await joinedClient.callTool({
