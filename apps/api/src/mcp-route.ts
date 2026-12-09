@@ -1,4 +1,10 @@
-import { isId, sha256Hex } from "@ai-company/domain";
+import {
+  canonicalMediaType,
+  isArtifactFilename,
+  isId,
+  sha256Hex,
+  type TaskCommandName,
+} from "@ai-company/domain";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { RoomEnvelope } from "@ai-company/room";
@@ -9,12 +15,14 @@ type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 
 const MAX_BODY_BYTES = 65_536;
 const MAX_WAITERS_PER_ROOM = 50;
+const MAX_MCP_ARTIFACT_BYTES = 25 * 1_048_576;
+const MAX_ROOM_CONTEXT_BYTES = 8_192;
 export const MIN_POLL_INTERVAL_MS = 250;
 
 const MCP_INSTRUCTIONS =
   "Call room_wait after every step. Reply only when mentioned or assigned. Acquire a lease before editing files. Work on your own branch. Submit work with artifact_submit. Never paste secrets into the room.";
 
-const ALL_M1_TOOLS = new Set([
+const ALL_MCP_TOOLS = new Set([
   "room_join",
   "room_whoami",
   "room_say",
@@ -22,7 +30,37 @@ const ALL_M1_TOOLS = new Set([
   "room_history",
   "room_leave",
   "session_end",
+  "room_context",
+  "task_create",
+  "task_list",
+  "task_claim",
+  "task_update",
+  "task_handoff",
+  "artifact_upload",
+  "artifact_download",
+  "artifact_submit",
+  "review_submit",
 ]);
+
+const MCP_ALLOWED_MEDIA_TYPES = new Set([
+  "text/plain",
+  "text/markdown",
+  "application/json",
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+]);
+
+const AGENT_TASK_TRANSITIONS = [
+  "deliver",
+  "ack",
+  "start",
+  "submit",
+  "request_revision",
+  "complete",
+  "fail",
+  "cancel",
+] as const;
 
 const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,80}$/;
 const SKILL_RE = /^[a-z0-9-]{2,24}$/;
@@ -50,6 +88,7 @@ type McpErrorCode =
 interface AuthenticatedEmployee {
   orgId: string;
   employeeId: string;
+  displayName: string;
   token: string;
   sessionId: string;
   roles: string[];
@@ -138,6 +177,74 @@ function mapRoomDeny(reason: string): { code: McpErrorCode; message: string } {
   }
 }
 
+function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
+  switch (reason) {
+    case "INVALID_TRANSITION":
+      return { code: "TASK_STATE", message: "Task transition is not allowed from current state." };
+    case "DEPENDENCY_NOT_COMPLETED":
+      return { code: "TASK_STATE", message: "Task has unfinished dependencies." };
+    case "DEPENDENCY_CYCLE":
+      return { code: "TASK_STATE", message: "Task dependencies contain a cycle." };
+    case "COMPLETION_POLICY_EVIDENCE_REQUIRED":
+      return { code: "TASK_STATE", message: "Task completion policy evidence is not satisfied." };
+    case "TASK_NOT_ACTIVE":
+      return { code: "TASK_STATE", message: "Task is not active." };
+    case "LOOP_GUARD":
+      return {
+        code: "HANDOFF_CAP",
+        message: "Task reached the maximum handoff limit and was paused for human review.",
+      };
+    case "BUDGET_GUARD":
+      return { code: "BUDGET_EXCEEDED", message: "Task action budget was exceeded." };
+    case "IDEMPOTENCY_MISMATCH":
+      return {
+        code: "CONFLICT_IDEMPOTENCY",
+        message: "Idempotency key was reused with different arguments.",
+      };
+    case "NO_SELF_APPROVAL":
+      return { code: "SELF_APPROVAL", message: "Authors cannot approve their own work." };
+    case "INVALID_INPUT":
+      return { code: "VALIDATION", message: "Task arguments are not valid." };
+    case "TENANT_BOUNDARY":
+    case "ROOM_MISMATCH":
+    case "NOT_ASSIGNEE":
+    case "NOT_MEMBER":
+    case "NO_PERMISSION":
+    case "SUSPENDED_AGENT_DENY":
+      return { code: "FORBIDDEN", message: "Task operation is forbidden." };
+    default:
+      return { code: "FORBIDDEN", message: "Task operation was rejected." };
+  }
+}
+
+function mapArtifactDeny(reason: string): { code: McpErrorCode; message: string } {
+  switch (reason) {
+    case "NO_SELF_APPROVAL":
+      return { code: "SELF_APPROVAL", message: "Authors cannot review or approve their own work." };
+    case "IDEMPOTENCY_MISMATCH":
+      return {
+        code: "CONFLICT_IDEMPOTENCY",
+        message: "Idempotency key was reused with different arguments.",
+      };
+    case "INVALID_INPUT":
+    case "CHECKSUM_MISMATCH":
+    case "PAYLOAD_TOO_LARGE":
+      return { code: "VALIDATION", message: "Artifact arguments are not valid." };
+    case "UPLOAD_CAPABILITY_INVALID":
+    case "UPLOAD_MISSING":
+      return { code: "NOT_FOUND", message: "Artifact upload or download link is invalid." };
+    case "TENANT_BOUNDARY":
+    case "ROOM_MISMATCH":
+    case "NOT_MEMBER":
+    case "NOT_CREATOR":
+    case "NO_PERMISSION":
+    case "SUSPENDED_AGENT_DENY":
+      return { code: "FORBIDDEN", message: "Access to this artifact is forbidden." };
+    default:
+      return { code: "FORBIDDEN", message: "Artifact operation was rejected." };
+  }
+}
+
 function extractSessionFallback(parsed: Record<string, unknown>): {
   present: boolean;
   value: SessionFallback | null;
@@ -211,9 +318,11 @@ async function resolveMcpEmployee(
     return { state: "invalid" };
   }
 
-  const employeeRow = await env.DB.prepare(`SELECT org_id FROM employees WHERE id = ?`)
+  const employeeRow = await env.DB.prepare(
+    `SELECT org_id, display_name FROM employees WHERE id = ?`,
+  )
     .bind(employeeId)
-    .first<{ org_id: string }>();
+    .first<{ org_id: string; display_name: string }>();
   if (!employeeRow || !isId(employeeRow.org_id, "org")) {
     return { state: "invalid" };
   }
@@ -243,6 +352,7 @@ async function resolveMcpEmployee(
     employee: {
       orgId,
       employeeId,
+      displayName: employeeRow.display_name,
       token,
       sessionId: verified.sessionId,
       roles: described.roles,
@@ -260,9 +370,37 @@ function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> 
     allowed.add("room_wait");
     allowed.add("room_history");
     allowed.add("room_leave");
+    allowed.add("room_context");
   }
   if (employee.permissions.has("room.message.send")) {
     allowed.add("room_say");
+  }
+  if (employee.permissions.has("task.create")) {
+    allowed.add("task_create");
+  }
+  if (employee.permissions.has("task.read")) {
+    allowed.add("task_list");
+  }
+  if (employee.permissions.has("task.accept")) {
+    allowed.add("task_claim");
+    allowed.add("task_update");
+    allowed.add("artifact_submit");
+  }
+  if (employee.permissions.has("task.assign")) {
+    allowed.add("task_handoff");
+    allowed.add("task_update");
+  }
+  if (employee.permissions.has("task.cancel") || employee.permissions.has("artifact.review")) {
+    allowed.add("task_update");
+  }
+  if (employee.permissions.has("artifact.create") || employee.permissions.has("artifact.modify")) {
+    allowed.add("artifact_upload");
+  }
+  if (employee.permissions.has("artifact.read")) {
+    allowed.add("artifact_download");
+  }
+  if (employee.permissions.has("artifact.review")) {
+    allowed.add("review_submit");
   }
   return allowed;
 }
@@ -301,9 +439,86 @@ function formatEventForMcp(event: RoomEnvelope): Record<string, unknown> {
   };
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function textMentionsName(text: string, displayName: string): boolean {
+  const trimmed = displayName.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const re = new RegExp(`(^|[^\\w])@${escapeRegExp(trimmed)}(?=$|[\\s,.;:!?)]|$)`, "i");
+  return re.test(text);
+}
+
+function resolveMentionsFromTextAndInput(
+  text: string,
+  explicitMentions: string[] | undefined,
+  members: Array<{ id: string; display_name: string }>,
+): string[] {
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string) => {
+    if (!seen.has(value)) {
+      seen.add(value);
+      resolved.push(value);
+    }
+  };
+
+  const memberIds = new Set(members.map((m) => m.id));
+  const byNameLower = new Map<string, string>();
+  for (const member of members) {
+    byNameLower.set(member.display_name.trim().toLowerCase(), member.id);
+  }
+
+  for (const raw of explicitMentions ?? []) {
+    const token = raw.trim();
+    const lower = token.toLowerCase();
+    if (lower === "@all" || lower === "@here") {
+      add(lower);
+    } else if (isId(token, "emp")) {
+      add(token);
+    } else {
+      const stripped = token.startsWith("@") ? token.slice(1).trim().toLowerCase() : lower;
+      const mapped = byNameLower.get(stripped);
+      if (mapped) {
+        add(mapped);
+      }
+    }
+  }
+
+  if (/(^|[^\w])@all(?=$|[\s,.;:!?)]|$)/i.test(text)) {
+    add("@all");
+  }
+  if (/(^|[^\w])@here(?=$|[\s,.;:!?)]|$)/i.test(text)) {
+    add("@here");
+  }
+
+  const empMatches = text.matchAll(/@(emp_[0-9a-f]{32})\b/g);
+  for (const match of empMatches) {
+    const id = match[1];
+    if (id && memberIds.has(id)) {
+      add(id);
+    }
+  }
+
+  const sortedMembers = [...members].sort(
+    (a, b) => b.display_name.trim().length - a.display_name.trim().length,
+  );
+  for (const member of sortedMembers) {
+    if (textMentionsName(text, member.display_name)) {
+      add(member.id);
+    }
+  }
+
+  return resolved;
+}
+
 function isRelevantEvent(
   event: RoomEnvelope,
   employeeId: string,
+  displayName: string,
   assignedTaskIds: ReadonlySet<string>,
 ): boolean {
   const type = event.type;
@@ -327,7 +542,12 @@ function isRelevantEvent(
       return true;
     }
     const body = typeof event.data.body === "string" ? event.data.body : "";
-    if (body.includes("@all") || body.includes("@here") || body.includes(`@${employeeId}`)) {
+    if (
+      /(^|[^\w])@all(?=$|[\s,.;:!?)]|$)/i.test(body) ||
+      /(^|[^\w])@here(?=$|[\s,.;:!?)]|$)/i.test(body) ||
+      body.includes(`@${employeeId}`) ||
+      textMentionsName(body, displayName)
+    ) {
       return true;
     }
     const taskId = typeof event.data.task_id === "string" ? event.data.task_id : null;
@@ -339,7 +559,74 @@ function isRelevantEvent(
   return false;
 }
 
-function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpServer {
+function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function boundRoomContextPayload(payload: {
+  room: Record<string, unknown>;
+  members: Array<Record<string, unknown>>;
+  my_tasks: Array<Record<string, unknown>>;
+  my_leases: Array<Record<string, unknown>>;
+  recent_events: Array<Record<string, unknown>>;
+  active_artifacts: Array<Record<string, unknown>>;
+}): Record<string, unknown> {
+  const result = {
+    room: payload.room,
+    members: [...payload.members],
+    my_tasks: [...payload.my_tasks],
+    my_leases: [...payload.my_leases],
+    recent_events: [...payload.recent_events],
+    active_artifacts: [...payload.active_artifacts],
+  };
+
+  while (
+    utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES &&
+    result.recent_events.length > 0
+  ) {
+    result.recent_events.shift();
+  }
+  while (
+    utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES &&
+    result.active_artifacts.length > 0
+  ) {
+    result.active_artifacts.pop();
+  }
+  while (utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES && result.my_tasks.length > 0) {
+    result.my_tasks.pop();
+  }
+  while (utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES && result.members.length > 0) {
+    result.members.pop();
+  }
+  return result;
+}
+
+async function verifyEmployeeScope(
+  env: Env,
+  employee: AuthenticatedEmployee,
+  scope: string,
+): Promise<{ ok: true } | { ok: false; code: McpErrorCode; message: string }> {
+  const verified = await env.AGENT.getByName(
+    `agent:${employee.orgId}:${employee.employeeId}`,
+  ).verify({
+    orgId: employee.orgId,
+    employeeId: employee.employeeId,
+    token: employee.token,
+    scope,
+  });
+  if (verified.decision !== "ALLOW") {
+    return verified.reason === "NO_SCOPE"
+      ? { ok: false, code: "FORBIDDEN", message: `Session lacks ${scope} scope.` }
+      : { ok: false, code: "SESSION_INVALID", message: "Session is not valid." };
+  }
+  return { ok: true };
+}
+
+function buildMcpServer(
+  env: Env,
+  employee: AuthenticatedEmployee | null,
+  requestUrl: string,
+): McpServer {
   const server = new McpServer(
     { name: "roomagent", version: "1.0.0" },
     { instructions: MCP_INSTRUCTIONS },
@@ -467,9 +754,9 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
               z.object({
                 artifact_id: z.string().min(1),
                 version: z.number().int().min(1),
-                filename: z.string().min(1).max(200),
-                media_type: z.string().min(1).max(120),
-                size: z.number().int().min(0),
+                filename: z.string().min(1).max(200).optional(),
+                media_type: z.string().min(1).max(120).optional(),
+                size: z.number().int().min(0).optional(),
               }),
             )
             .max(5)
@@ -484,22 +771,60 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
         if (args.task_id !== undefined && !isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
-        const scopeCheck = await env.AGENT.getByName(
-          `agent:${employee.orgId}:${employee.employeeId}`,
-        ).verify({
-          orgId: employee.orgId,
-          employeeId: employee.employeeId,
-          token: employee.token,
-          scope: "room.message.send",
-        });
-        if (scopeCheck.decision !== "ALLOW") {
-          return toolErr(
-            scopeCheck.reason === "NO_SCOPE" ? "FORBIDDEN" : "SESSION_INVALID",
-            scopeCheck.reason === "NO_SCOPE"
-              ? "Session lacks room.message.send scope."
-              : "Session is not valid.",
-          );
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
         }
+
+        // Server-side @display_name resolution merged with explicit mentions[] (max 10)
+        const members = (
+          await env.DB.prepare(
+            `SELECT e.id, e.display_name FROM room_memberships m
+             JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
+             WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'`,
+          )
+            .bind(employee.orgId, args.room_id)
+            .all<{ id: string; display_name: string }>()
+        ).results;
+
+        const resolvedMentions = resolveMentionsFromTextAndInput(args.text, args.mentions, members);
+        if (resolvedMentions.length > 10) {
+          return toolErr("VALIDATION", "Maximum 10 mentions are allowed per message.");
+        }
+
+        // Verify each attachment references an existing artifact version the sender can read
+        let verifiedAttachments: Array<Record<string, unknown>> | null = null;
+        if (args.attachments && args.attachments.length > 0) {
+          verifiedAttachments = [];
+          const artifactStub = env.ARTIFACT.getByName(`artifacts:${employee.orgId}`);
+          for (const att of args.attachments) {
+            if (!isId(att.artifact_id, "art")) {
+              return toolErr("VALIDATION", "Attachment artifact_id is not valid.");
+            }
+            const checked = await artifactStub.read({
+              orgId: employee.orgId,
+              actorType: "employee",
+              actorId: employee.employeeId,
+              artifactId: att.artifact_id,
+              version: att.version,
+              metadataOnly: true,
+            });
+            if (checked.decision !== "ALLOW") {
+              return toolErr(
+                "FORBIDDEN",
+                "Attachment references an artifact that is not readable by the sender.",
+              );
+            }
+            verifiedAttachments.push({
+              artifact_id: checked.artifactId,
+              version: checked.version,
+              filename: checked.filename ?? att.filename ?? "artifact",
+              media_type: checked.mediaType ?? att.media_type ?? "application/octet-stream",
+              size: checked.size ?? att.size ?? 0,
+            });
+          }
+        }
+
         const posted = await env.ROOM.getByName(
           `room:${employee.orgId}:${args.room_id}`,
         ).postMessage({
@@ -510,10 +835,10 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
           body: args.text,
           idempotencyKey: args.idempotency_key,
           strictIdempotency: true,
-          mentionsJson: args.mentions ? JSON.stringify(args.mentions) : null,
+          mentionsJson: resolvedMentions.length > 0 ? JSON.stringify(resolvedMentions) : null,
           replyToSeq: args.reply_to_seq ?? null,
           taskId: args.task_id ?? null,
-          attachmentsJson: args.attachments ? JSON.stringify(args.attachments) : null,
+          attachmentsJson: verifiedAttachments ? JSON.stringify(verifiedAttachments) : null,
         });
         if (posted.decision !== "ALLOW" || !posted.event) {
           const mapped = mapRoomDeny(posted.reason);
@@ -522,6 +847,7 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
         return toolOk({
           seq: posted.event.seq,
           event_id: posted.event.event_id,
+          mentions: resolvedMentions,
         });
       },
     );
@@ -545,21 +871,9 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
-        const scopeCheck = await env.AGENT.getByName(
-          `agent:${employee.orgId}:${employee.employeeId}`,
-        ).verify({
-          orgId: employee.orgId,
-          employeeId: employee.employeeId,
-          token: employee.token,
-          scope: "room.read",
-        });
-        if (scopeCheck.decision !== "ALLOW") {
-          return toolErr(
-            scopeCheck.reason === "NO_SCOPE" ? "FORBIDDEN" : "SESSION_INVALID",
-            scopeCheck.reason === "NO_SCOPE"
-              ? "Session lacks room.read scope."
-              : "Session is not valid.",
-          );
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
         }
         const waiterKey = `${employee.orgId}:${args.room_id}`;
         const currentWaiters = activeWaitersByRoom.get(waiterKey) ?? 0;
@@ -621,7 +935,7 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
             }
             const filtered = args.only_relevant
               ? waited.events.filter((ev) =>
-                  isRelevantEvent(ev, employee.employeeId, assignedTasks),
+                  isRelevantEvent(ev, employee.employeeId, employee.displayName, assignedTasks),
                 )
               : waited.events;
 
@@ -672,21 +986,9 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
-        const scopeCheck = await env.AGENT.getByName(
-          `agent:${employee.orgId}:${employee.employeeId}`,
-        ).verify({
-          orgId: employee.orgId,
-          employeeId: employee.employeeId,
-          token: employee.token,
-          scope: "room.read",
-        });
-        if (scopeCheck.decision !== "ALLOW") {
-          return toolErr(
-            scopeCheck.reason === "NO_SCOPE" ? "FORBIDDEN" : "SESSION_INVALID",
-            scopeCheck.reason === "NO_SCOPE"
-              ? "Session lacks room.read scope."
-              : "Session is not valid.",
-          );
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
         }
         const log = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).history({
           orgId: employee.orgId,
@@ -757,6 +1059,821 @@ function buildMcpServer(env: Env, employee: AuthenticatedEmployee | null): McpSe
           return toolErr("SESSION_INVALID", "Session could not be ended.");
         }
         return toolOk({ ok: true });
+      },
+    );
+  }
+
+  if (employee && allowed.has("room_context")) {
+    server.registerTool(
+      "room_context",
+      {
+        description:
+          "Return a deterministic, bounded (<= 8 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
+        inputSchema: {
+          room_id: z.string().min(1),
+        },
+      },
+      async (args) => {
+        if (!isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        // RoomDO.history enforces OrganizationDO room.read + active room membership
+        const log = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).history({
+          orgId: employee.orgId,
+          roomId: args.room_id,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          beforeSeq: null,
+          limit: 50,
+        });
+        if (log.decision !== "ALLOW") {
+          const mapped = mapRoomDeny(log.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+
+        const roomRow = await env.DB.prepare(
+          `SELECT id, name, status FROM rooms WHERE org_id = ? AND id = ?`,
+        )
+          .bind(employee.orgId, args.room_id)
+          .first<{ id: string; name: string; status: string }>();
+        if (!roomRow) {
+          return toolErr("FORBIDDEN", "Access to this room is forbidden.");
+        }
+
+        const memberRows = (
+          await env.DB.prepare(
+            `SELECT e.id AS employee_id, e.display_name,
+                    COALESCE((SELECT r.code FROM employee_roles er
+                              JOIN roles r ON r.org_id = er.org_id AND r.id = er.role_id
+                              WHERE er.org_id = e.org_id AND er.employee_id = e.id
+                              ORDER BY er.assigned_at LIMIT 1), 'employee') AS role
+             FROM room_memberships m
+             JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
+             WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'
+             ORDER BY m.joined_at, e.id
+             LIMIT 30`,
+          )
+            .bind(employee.orgId, args.room_id)
+            .all<{ employee_id: string; display_name: string; role: string }>()
+        ).results;
+
+        const myTasksRows = (
+          await env.DB.prepare(
+            `SELECT id, title, state, assignee_id, handoff_count, updated_at
+             FROM tasks
+             WHERE org_id = ? AND room_id = ? AND assignee_id = ?
+               AND state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED')
+             ORDER BY updated_at DESC
+             LIMIT 20`,
+          )
+            .bind(employee.orgId, args.room_id, employee.employeeId)
+            .all<{
+              id: string;
+              title: string;
+              state: string;
+              assignee_id: string | null;
+              handoff_count: number;
+              updated_at: string;
+            }>()
+        ).results;
+
+        const assignedTaskIds = new Set(myTasksRows.map((t) => t.id));
+        const recentEvents = log.events
+          .filter((ev) =>
+            isRelevantEvent(ev, employee.employeeId, employee.displayName, assignedTaskIds),
+          )
+          .slice(-20)
+          .map(formatEventForMcp);
+
+        const activeArtifacts: Array<Record<string, unknown>> = [];
+        if (myTasksRows.length > 0) {
+          const placeholders = myTasksRows.map(() => "?").join(", ");
+          const artifactRows = (
+            await env.DB.prepare(
+              `SELECT a.id AS artifact_id, a.task_id, a.canonical_version AS version,
+                      v.filename, v.media_type, v.size
+               FROM artifacts a
+               JOIN artifact_versions v
+                 ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+               WHERE a.org_id = ? AND a.room_id = ? AND a.task_id IN (${placeholders})
+               ORDER BY a.updated_at DESC
+               LIMIT 15`,
+            )
+              .bind(employee.orgId, args.room_id, ...myTasksRows.map((t) => t.id))
+              .all<{
+                artifact_id: string;
+                task_id: string | null;
+                version: number;
+                filename: string | null;
+                media_type: string;
+                size: number;
+              }>()
+          ).results;
+          for (const art of artifactRows) {
+            activeArtifacts.push({
+              artifact_id: art.artifact_id,
+              task_id: art.task_id,
+              version: art.version,
+              filename: art.filename,
+              media_type: art.media_type,
+              size: art.size,
+            });
+          }
+        }
+
+        const bounded = boundRoomContextPayload({
+          room: { id: roomRow.id, name: roomRow.name, status: roomRow.status },
+          members: memberRows.map((m) => ({
+            employee_id: m.employee_id,
+            display_name: m.display_name,
+            role: m.role,
+          })),
+          my_tasks: myTasksRows.map((t) => ({
+            task_id: t.id,
+            title: t.title,
+            state: t.state,
+            assignee_id: t.assignee_id,
+            handoff_count: t.handoff_count,
+            updated_at: t.updated_at,
+          })),
+          my_leases: [],
+          recent_events: recentEvents,
+          active_artifacts: activeArtifacts,
+        });
+
+        return toolOk(bounded);
+      },
+    );
+  }
+
+  if (employee && allowed.has("task_create")) {
+    server.registerTool(
+      "task_create",
+      {
+        description: "Create a new task in a room via TaskDO.",
+        inputSchema: {
+          room_id: z.string().min(1),
+          title: z.string().trim().min(1).max(120),
+          objective: z.string().trim().min(1).max(2000),
+          assignee_id: z.string().min(1).optional(),
+          depends_on: z.array(z.string().min(1)).max(8).optional(),
+          paths: z.array(z.string().min(1).max(200)).max(20).optional(),
+          skills_required: z.array(z.string().regex(SKILL_RE)).max(12).optional(),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        if (args.assignee_id !== undefined && !isId(args.assignee_id, "emp")) {
+          return toolErr("VALIDATION", "assignee_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.create");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const taskStub = env.TASK.getByName(`tasks:${employee.orgId}`);
+        const created = await taskStub.execute({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          idempotencyKey: args.idempotency_key,
+          command: "create",
+          taskId: null,
+          assigneeId: null,
+          title: args.title,
+          objective: args.objective,
+          roomId: args.room_id,
+          dependsOn: args.depends_on ?? [],
+        });
+        if (created.decision !== "ALLOW" || !created.taskId) {
+          const mapped = mapTaskDeny(created.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        let finalState = created.state;
+        let assigneeId: string | null = null;
+        if (args.assignee_id && !created.duplicate) {
+          const assigned = await taskStub.execute({
+            orgId: employee.orgId,
+            actorType: "employee",
+            actorId: employee.employeeId,
+            idempotencyKey: `${args.idempotency_key.slice(0, 74)}_asg`,
+            command: "assign",
+            taskId: created.taskId,
+            assigneeId: args.assignee_id,
+            title: null,
+            objective: null,
+            roomId: null,
+            dependsOn: [],
+          });
+          if (assigned.decision === "ALLOW") {
+            finalState = assigned.state;
+            assigneeId = args.assignee_id;
+          }
+        }
+        return toolOk({
+          task_id: created.taskId,
+          room_id: args.room_id,
+          state: finalState,
+          assignee_id: assigneeId,
+          handoff_count: created.handoffCount,
+          duplicate: created.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("task_list")) {
+    server.registerTool(
+      "task_list",
+      {
+        description:
+          "List tasks in a room, optionally filtered by state or assignee ('me' allowed).",
+        inputSchema: {
+          room_id: z.string().min(1),
+          state: z.string().min(1).max(40).optional(),
+          assignee: z.string().min(1).max(80).optional(),
+          limit: z.number().int().min(1).max(50).optional().default(20),
+        },
+      },
+      async (args) => {
+        if (!isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        // Authorize task.read via OrganizationDO and active room membership via RoomDO
+        const authz = await env.ORGANIZATION.getByName(`org:${employee.orgId}`).authorize({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          action: "task.read",
+          resourceType: "room",
+          resourceId: args.room_id,
+          creatorId: null,
+        });
+        if (authz.decision !== "ALLOW") {
+          return toolErr("FORBIDDEN", "Not authorized to read tasks in this room.");
+        }
+        const memberCheck = await env.ROOM.getByName(
+          `room:${employee.orgId}:${args.room_id}`,
+        ).history({
+          orgId: employee.orgId,
+          roomId: args.room_id,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          beforeSeq: null,
+          limit: 1,
+        });
+        if (memberCheck.decision !== "ALLOW") {
+          const mapped = mapRoomDeny(memberCheck.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+
+        const assigneeId =
+          args.assignee === undefined
+            ? null
+            : args.assignee === "me"
+              ? employee.employeeId
+              : args.assignee;
+        if (assigneeId !== null && !isId(assigneeId, "emp")) {
+          return toolErr("VALIDATION", "assignee must be 'me' or a valid employee_id.");
+        }
+
+        const conditions = ["org_id = ?", "room_id = ?"];
+        const bindings: Array<string | number> = [employee.orgId, args.room_id];
+        if (args.state) {
+          conditions.push("state = ?");
+          bindings.push(args.state.toUpperCase());
+        }
+        if (assigneeId) {
+          conditions.push("assignee_id = ?");
+          bindings.push(assigneeId);
+        }
+        bindings.push(args.limit);
+
+        const rows = (
+          await env.DB.prepare(
+            `SELECT id, title, objective, state, assignee_id, handoff_count, human_review_required,
+                    pause_reason, created_at, updated_at
+             FROM tasks
+             WHERE ${conditions.join(" AND ")}
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?`,
+          )
+            .bind(...bindings)
+            .all<{
+              id: string;
+              title: string;
+              objective: string;
+              state: string;
+              assignee_id: string | null;
+              handoff_count: number;
+              human_review_required: number;
+              pause_reason: string | null;
+              created_at: string;
+              updated_at: string;
+            }>()
+        ).results;
+
+        return toolOk({
+          tasks: rows.map((row) => ({
+            task_id: row.id,
+            title: row.title,
+            objective: row.objective,
+            state: row.state,
+            assignee_id: row.assignee_id,
+            handoff_count: row.handoff_count,
+            human_review_required: row.human_review_required === 1,
+            pause_reason: row.pause_reason,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          })),
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("task_claim")) {
+    server.registerTool(
+      "task_claim",
+      {
+        description:
+          "Claim an unassigned CREATED task whose dependencies are all COMPLETED via TaskDO.",
+        inputSchema: {
+          task_id: z.string().min(1),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.task_id, "task")) {
+          return toolErr("VALIDATION", "task_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const claimed = await env.TASK.getByName(`tasks:${employee.orgId}`).claim({
+          orgId: employee.orgId,
+          employeeId: employee.employeeId,
+          taskId: args.task_id,
+          idempotencyKey: args.idempotency_key,
+        });
+        if (claimed.decision !== "ALLOW") {
+          const mapped = mapTaskDeny(claimed.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          task_id: claimed.taskId,
+          state: claimed.state,
+          assignee_id: employee.employeeId,
+          handoff_count: claimed.handoffCount,
+          duplicate: claimed.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("task_update")) {
+    server.registerTool(
+      "task_update",
+      {
+        description:
+          "Apply an existing TaskDO state machine transition (workflow.approve remains human-only).",
+        inputSchema: {
+          task_id: z.string().min(1),
+          transition: z.enum(AGENT_TASK_TRANSITIONS),
+          note: z.string().max(500).optional(),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.task_id, "task")) {
+          return toolErr("VALIDATION", "task_id is not valid.");
+        }
+        const transition: TaskCommandName = args.transition;
+        const requiredScope =
+          transition === "ack" || transition === "start" || transition === "submit"
+            ? "task.accept"
+            : transition === "deliver" || transition === "complete"
+              ? "task.assign"
+              : transition === "request_revision"
+                ? "artifact.review"
+                : "task.accept";
+        const scopeCheck = await verifyEmployeeScope(env, employee, requiredScope);
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const updated = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          idempotencyKey: args.idempotency_key,
+          command: transition,
+          taskId: args.task_id,
+          assigneeId: null,
+          title: null,
+          objective: null,
+          roomId: null,
+          dependsOn: [],
+        });
+        if (updated.decision !== "ALLOW") {
+          const mapped = mapTaskDeny(updated.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          task_id: updated.taskId,
+          state: updated.state,
+          handoff_count: updated.handoffCount,
+          human_review_required: updated.humanReviewRequired,
+          pause_reason: updated.pauseReason,
+          duplicate: updated.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("task_handoff")) {
+    server.registerTool(
+      "task_handoff",
+      {
+        description:
+          "Hand off a task to another employee via TaskDO (enforcing the 8-handoff cap).",
+        inputSchema: {
+          task_id: z.string().min(1),
+          to_employee_id: z.string().min(1),
+          reason: z.string().trim().min(1).max(500),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.task_id, "task") || !isId(args.to_employee_id, "emp")) {
+          return toolErr("VALIDATION", "task_id and to_employee_id must be valid IDs.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.assign");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const handed = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          idempotencyKey: args.idempotency_key,
+          command: "assign",
+          taskId: args.task_id,
+          assigneeId: args.to_employee_id,
+          title: null,
+          objective: null,
+          roomId: null,
+          dependsOn: [],
+        });
+        if (handed.reason === "LOOP_GUARD") {
+          return toolErr(
+            "HANDOFF_CAP",
+            "Task exceeded maximum handoff limit of 8 and was paused for human review.",
+          );
+        }
+        if (handed.decision !== "ALLOW") {
+          const mapped = mapTaskDeny(handed.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          task_id: handed.taskId,
+          state: handed.state,
+          assignee_id: args.to_employee_id,
+          handoff_count: handed.handoffCount,
+          duplicate: handed.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("artifact_upload")) {
+    server.registerTool(
+      "artifact_upload",
+      {
+        description:
+          "Reserve a short-lived direct-upload URL for an artifact (<= 25 MiB). Bytes never pass through MCP.",
+        inputSchema: {
+          task_id: z.string().min(1),
+          artifact_id: z.string().min(1).optional(),
+          filename: z.string().trim().min(1).max(80),
+          media_type: z.string().trim().min(1).max(120),
+          size: z.number().int().min(1).max(MAX_MCP_ARTIFACT_BYTES),
+          sha256: z.string().regex(HEX_64_RE),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.task_id, "task")) {
+          return toolErr("VALIDATION", "task_id is not valid.");
+        }
+        if (args.artifact_id !== undefined && !isId(args.artifact_id, "art")) {
+          return toolErr("VALIDATION", "artifact_id is not valid.");
+        }
+        if (!isArtifactFilename(args.filename)) {
+          return toolErr("VALIDATION", "filename is not valid.");
+        }
+        const normalizedMedia = canonicalMediaType(args.media_type);
+        if (!normalizedMedia || !MCP_ALLOWED_MEDIA_TYPES.has(normalizedMedia)) {
+          return toolErr("VALIDATION", "media_type is not in the allowed list.");
+        }
+        const requiredScope = args.artifact_id ? "artifact.modify" : "artifact.create";
+        const scopeCheck = await verifyEmployeeScope(env, employee, requiredScope);
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const taskRow = await env.DB.prepare(
+          `SELECT room_id FROM tasks WHERE org_id = ? AND id = ?`,
+        )
+          .bind(employee.orgId, args.task_id)
+          .first<{ room_id: string | null }>();
+        if (!taskRow || !taskRow.room_id) {
+          return toolErr("NOT_FOUND", "Task was not found or has no room.");
+        }
+        const reserved = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).reserveUpload({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          idempotencyKey: args.idempotency_key,
+          roomId: args.artifact_id ? null : taskRow.room_id,
+          artifactId: args.artifact_id ?? null,
+          taskId: args.task_id,
+          mediaType: normalizedMedia,
+          filename: args.filename,
+          checksum: args.sha256,
+          size: args.size,
+        });
+        if (reserved.decision !== "ALLOW" || !reserved.artifactId) {
+          const mapped = mapArtifactDeny(reserved.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        const uploadUrl = reserved.uploadToken
+          ? new URL(
+              `/orgs/${encodeURIComponent(employee.orgId)}/artifacts/uploads/${reserved.uploadToken}`,
+              requestUrl,
+            ).toString()
+          : null;
+        return toolOk({
+          artifact_id: reserved.artifactId,
+          version: reserved.version,
+          sha256: reserved.sha256,
+          upload_url: uploadUrl,
+          commit_url: uploadUrl ? `${uploadUrl}/commit` : null,
+          expires_at: reserved.expiresAt ? new Date(reserved.expiresAt).toISOString() : null,
+          duplicate: reserved.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("artifact_download")) {
+    server.registerTool(
+      "artifact_download",
+      {
+        description:
+          "Issue a short-lived (<= 5 min) download URL for an artifact version after ArtifactDO access check.",
+        inputSchema: {
+          artifact_id: z.string().min(1),
+          version: z.number().int().min(1).optional(),
+        },
+      },
+      async (args) => {
+        if (!isId(args.artifact_id, "art")) {
+          return toolErr("VALIDATION", "artifact_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "artifact.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const issued = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).issueDownload({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          artifactId: args.artifact_id,
+          version: args.version ?? null,
+        });
+        if (issued.decision !== "ALLOW" || !issued.downloadToken) {
+          const mapped = mapArtifactDeny(issued.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        const downloadUrl = new URL(
+          `/orgs/${encodeURIComponent(employee.orgId)}/artifacts/downloads/${issued.downloadToken}`,
+          requestUrl,
+        ).toString();
+        return toolOk({
+          artifact_id: issued.artifactId,
+          version: issued.version,
+          filename: issued.filename,
+          media_type: issued.mediaType,
+          size: issued.size,
+          sha256: issued.sha256,
+          download_url: downloadUrl,
+          expires_at: issued.expiresAt ? new Date(issued.expiresAt).toISOString() : null,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("artifact_submit")) {
+    server.registerTool(
+      "artifact_submit",
+      {
+        description:
+          "Submit a committed file artifact for a task, moving the task into REVIEW via TaskDO.",
+        inputSchema: {
+          task_id: z.string().min(1),
+          kind: z.enum(["file", "github_pr"]),
+          artifact_id: z.string().min(1).optional(),
+          version: z.number().int().min(1).optional(),
+          pr_url: z.string().min(1).optional(),
+          summary: z.string().trim().min(1).max(1000),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.task_id, "task")) {
+          return toolErr("VALIDATION", "task_id is not valid.");
+        }
+        if (args.kind === "github_pr") {
+          return toolErr(
+            "VALIDATION",
+            "github_pr submission is scheduled for M3; use kind='file' in M2.",
+          );
+        }
+        if (!args.artifact_id || !isId(args.artifact_id, "art") || args.version === undefined) {
+          return toolErr("VALIDATION", "artifact_id and version are required when kind is 'file'.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const checked = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).read({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          artifactId: args.artifact_id,
+          version: args.version,
+          metadataOnly: true,
+        });
+        if (checked.decision !== "ALLOW") {
+          const mapped = mapArtifactDeny(checked.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        const submitted = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          idempotencyKey: args.idempotency_key,
+          command: "submit",
+          taskId: args.task_id,
+          assigneeId: null,
+          title: null,
+          objective: null,
+          roomId: null,
+          dependsOn: [],
+        });
+        if (submitted.decision !== "ALLOW") {
+          const mapped = mapTaskDeny(submitted.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+        return toolOk({
+          task_id: submitted.taskId,
+          state: submitted.state,
+          kind: "file",
+          artifact_id: args.artifact_id,
+          version: args.version,
+          summary: args.summary,
+          duplicate: submitted.duplicate,
+        });
+      },
+    );
+  }
+
+  if (employee && allowed.has("review_submit")) {
+    server.registerTool(
+      "review_submit",
+      {
+        description:
+          "Submit a peer review on an artifact version via ArtifactDO (no self-approval; workflow.approve remains human-only).",
+        inputSchema: {
+          artifact_id: z.string().min(1),
+          version: z.number().int().min(1),
+          verdict: z.enum(["approve", "request_changes", "comment"]),
+          notes: z.string().max(2000).optional().default(""),
+          idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        },
+      },
+      async (args) => {
+        if (!isId(args.artifact_id, "art")) {
+          return toolErr("VALIDATION", "artifact_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "artifact.review");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        if (args.verdict === "comment") {
+          const artifactRow = await env.DB.prepare(
+            `SELECT id, creator_id FROM artifacts WHERE org_id = ? AND id = ?`,
+          )
+            .bind(employee.orgId, args.artifact_id)
+            .first<{ id: string; creator_id: string }>();
+          if (!artifactRow) {
+            return toolErr("FORBIDDEN", "Access to this artifact is forbidden.");
+          }
+          const authz = await env.ORGANIZATION.getByName(`org:${employee.orgId}`).authorize({
+            orgId: employee.orgId,
+            actorType: "employee",
+            actorId: employee.employeeId,
+            action: "artifact.review",
+            resourceType: "artifact",
+            resourceId: artifactRow.id,
+            creatorId: artifactRow.creator_id,
+          });
+          if (authz.decision !== "ALLOW") {
+            const mapped = mapArtifactDeny(authz.reason);
+            return toolErr(mapped.code, mapped.message);
+          }
+          const checked = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).read({
+            orgId: employee.orgId,
+            actorType: "employee",
+            actorId: employee.employeeId,
+            artifactId: args.artifact_id,
+            version: args.version,
+            metadataOnly: true,
+          });
+          if (checked.decision !== "ALLOW") {
+            const mapped = mapArtifactDeny(checked.reason);
+            return toolErr(mapped.code, mapped.message);
+          }
+          return toolOk({
+            artifact_id: args.artifact_id,
+            version: args.version,
+            verdict: "comment",
+            notes: args.notes,
+          });
+        }
+
+        const reviewResult = args.verdict === "approve" ? "PASS" : "REVISION_REQUIRED";
+        const reviewed = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).review({
+          orgId: employee.orgId,
+          actorType: "employee",
+          actorId: employee.employeeId,
+          idempotencyKey: args.idempotency_key,
+          artifactId: args.artifact_id,
+          version: args.version,
+          result: reviewResult,
+        });
+        if (reviewed.decision !== "ALLOW") {
+          const mapped = mapArtifactDeny(reviewed.reason);
+          return toolErr(mapped.code, mapped.message);
+        }
+
+        let taskState: string | null = null;
+        if (args.verdict === "request_changes") {
+          const linked = await env.DB.prepare(
+            `SELECT a.task_id, t.state FROM artifacts a
+             JOIN tasks t ON t.org_id = a.org_id AND t.id = a.task_id
+             WHERE a.org_id = ? AND a.id = ?`,
+          )
+            .bind(employee.orgId, args.artifact_id)
+            .first<{ task_id: string | null; state: string }>();
+          if (linked?.task_id && linked.state === "REVIEW") {
+            const revRes = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
+              orgId: employee.orgId,
+              actorType: "employee",
+              actorId: employee.employeeId,
+              idempotencyKey: `${args.idempotency_key.slice(0, 74)}_rev`,
+              command: "request_revision",
+              taskId: linked.task_id,
+              assigneeId: null,
+              title: null,
+              objective: null,
+              roomId: null,
+              dependsOn: [],
+            });
+            if (revRes.decision === "ALLOW") {
+              taskState = revRes.state;
+            }
+          }
+        }
+
+        return toolOk({
+          record_id: reviewed.recordId,
+          artifact_id: reviewed.artifactId,
+          version: reviewed.version,
+          verdict: args.verdict,
+          result: reviewed.result,
+          task_state: taskState,
+          duplicate: reviewed.duplicate,
+        });
       },
     );
   }
@@ -863,7 +1980,7 @@ export function registerMcpRoutes(app: ApiApp): void {
           : null;
       const toolName = typeof params?.name === "string" ? params.name : null;
       const allowed = permittedToolsFor(employee);
-      if (toolName && ALL_M1_TOOLS.has(toolName) && !allowed.has(toolName)) {
+      if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
         return new Response(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -898,7 +2015,7 @@ export function registerMcpRoutes(app: ApiApp): void {
       headers: forwardHeaders,
     });
 
-    const server = buildMcpServer(c.env, employee);
+    const server = buildMcpServer(c.env, employee, c.req.url);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

@@ -241,12 +241,19 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       (t) => t.name,
     );
     expect(engNames.sort()).toEqual([
+      "artifact_download",
+      "artifact_submit",
+      "artifact_upload",
+      "room_context",
       "room_history",
       "room_leave",
       "room_say",
       "room_wait",
       "room_whoami",
       "session_end",
+      "task_claim",
+      "task_list",
+      "task_update",
     ]);
 
     const ro = await setupRoomWithEmployee("MCP Role ReadOnly", "readonly");
@@ -259,6 +266,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       (t) => t.name,
     );
     expect(roNames.sort()).toEqual([
+      "room_context",
       "room_history",
       "room_leave",
       "room_wait",
@@ -834,12 +842,19 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     await joinedClient.connect(joinedTransport);
     const joinedTools = await joinedClient.listTools();
     expect(joinedTools.tools.map((t) => t.name).sort()).toEqual([
+      "artifact_download",
+      "artifact_submit",
+      "artifact_upload",
+      "room_context",
       "room_history",
       "room_leave",
       "room_say",
       "room_wait",
       "room_whoami",
       "session_end",
+      "task_claim",
+      "task_list",
+      "task_update",
     ]);
 
     const sayRes = await joinedClient.callTool({
