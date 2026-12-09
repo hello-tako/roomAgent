@@ -18,10 +18,10 @@ const PREFERRED_SCOPES = [
   "task.read",
   "task.accept",
   "task.create",
-  "task.assign",
   "artifact.read",
-  "artifact.review",
   "artifact.create",
+  "artifact.review",
+  "task.assign",
   "artifact.modify",
 ];
 

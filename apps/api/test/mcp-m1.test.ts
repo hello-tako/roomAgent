@@ -256,6 +256,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "room_whoami",
       "session_end",
       "task_claim",
+      "task_create",
       "task_list",
       "task_update",
     ]);
@@ -862,6 +863,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "room_whoami",
       "session_end",
       "task_claim",
+      "task_create",
       "task_list",
       "task_update",
     ]);
