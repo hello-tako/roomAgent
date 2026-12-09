@@ -18,14 +18,14 @@ Recorded: 2026-12-09.
 
 Last observed: 2026-10-10. Re-observe before any deploy. Detail: [current-runtime.md](reports/current-runtime.md).
 
-| Surface                            | What is live                                                                                                                                                                                                           |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `https://ai.tungjp.store`          | Worker `ai-company-os-api` version `a7acb953-ebae-46f8-9757-841100e121be`, uploaded 2026-10-08. `GET /health` returned HTTP 200. D1 `ai-company-os` has migrations `0001`–`0010`. This build is older than `main`.     |
-| `https://api-staging.tungjp.store` | Worker `ai-company-os-api-staging` version `3aeb3cbc-0f44-470c-af2c-30ab64d1bc55`, uploaded 2026-10-10. Cloudflare Access returns HTTP 302 before the Worker. D1 `ai-company-os-staging` has migrations `0001`–`0015`. |
+| Surface                            | What is live                                                                                                                                                                                                                                                                       |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `https://ai.tungjp.store`          | Worker `ai-company-os-api` version `a7acb953-ebae-46f8-9757-841100e121be`, uploaded 2026-10-08. `GET /health` returned HTTP 200. D1 `ai-company-os` has migrations `0001`–`0010`. This build is older than `main`.                                                                 |
+| `https://api-staging.tungjp.store` | Worker `ai-company-os-api-staging` version `cd03f994-9bc8-4aca-84c0-0f11ce9e0b8d`, uploaded 2026-10-10. Cloudflare Access returns HTTP 302 before the Worker. D1 `ai-company-os-staging` has migrations `0001`–`0017` applied (0016 and 0017 applied 2026-12-10, 0 FK violations). |
 
 `apps/api/wrangler.jsonc` on `main` is still the local placeholder. Do not deploy it onto `ai.tungjp.store`.
 
-**Pending staging migrations**: `api-staging.tungjp.store` (`ai-company-os-staging`) requires applying `migrations/0016_leases.sql` and `migrations/0017_role_permissions_m4.sql` before the next deploy. The repository owner will run these migrations manually; automation does not apply remote or staging D1 migrations.
+**Staging deploy status (2026-12-10)**: D1 `ai-company-os-staging` migrations `0016_leases.sql` and `0017_role_permissions_m4.sql` are applied (`17/17`). Next owner steps from an authenticated Mac (`wrangler login`): deploy API with `pnpm --filter @ai-company/api exec wrangler deploy --config wrangler.staging.jsonc`, and deploy Console M4 with `pnpm --filter @ai-company/web build && pnpm --filter @ai-company/api exec wrangler deploy --config ../web/wrangler.staging.jsonc`.
 
 ## Historical baseline (superseded where noted)
 
