@@ -70,6 +70,88 @@ CREATE TABLE github_audit_events (
 CREATE INDEX github_audit_events_org_idx
   ON github_audit_events (org_id, occurred_at, event_id);
 
+CREATE TABLE github_merge_attempts (
+  artifact_id TEXT PRIMARY KEY REFERENCES artifacts (id),
+  org_id TEXT NOT NULL REFERENCES organizations (id),
+  task_id TEXT NOT NULL REFERENCES tasks (id),
+  repo_full_name TEXT NOT NULL,
+  pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+  head_sha TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'merged')),
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('human', 'employee')),
+  actor_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX github_merge_attempts_org_idx
+  ON github_merge_attempts (org_id, state, updated_at);
+
+CREATE TRIGGER github_merge_attempts_same_org
+BEFORE INSERT ON github_merge_attempts
+FOR EACH ROW
+BEGIN
+  SELECT RAISE(ABORT, 'TENANT_MISMATCH')
+  WHERE (SELECT org_id FROM artifacts WHERE id = NEW.artifact_id) IS NOT NEW.org_id
+     OR (SELECT org_id FROM tasks WHERE id = NEW.task_id) IS NOT NEW.org_id
+     OR (
+       NEW.actor_type = 'employee'
+       AND (SELECT org_id FROM employees WHERE id = NEW.actor_id) IS NOT NEW.org_id
+     )
+     OR (
+       NEW.actor_type = 'human'
+       AND (SELECT id FROM human_users WHERE id = NEW.actor_id) IS NULL
+     );
+END;
+
+CREATE TABLE github_merge_events (
+  event_id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations (id),
+  artifact_id TEXT NOT NULL REFERENCES artifacts (id),
+  task_id TEXT NOT NULL REFERENCES tasks (id),
+  repo_full_name TEXT NOT NULL,
+  pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+  head_sha TEXT NOT NULL,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('human', 'employee')),
+  actor_id TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  UNIQUE (artifact_id)
+);
+
+CREATE INDEX github_merge_events_org_idx
+  ON github_merge_events (org_id, occurred_at, event_id);
+
+CREATE TRIGGER github_merge_events_same_org
+BEFORE INSERT ON github_merge_events
+FOR EACH ROW
+BEGIN
+  SELECT RAISE(ABORT, 'TENANT_MISMATCH')
+  WHERE (SELECT org_id FROM artifacts WHERE id = NEW.artifact_id) IS NOT NEW.org_id
+     OR (SELECT org_id FROM tasks WHERE id = NEW.task_id) IS NOT NEW.org_id
+     OR (
+       NEW.actor_type = 'employee'
+       AND (SELECT org_id FROM employees WHERE id = NEW.actor_id) IS NOT NEW.org_id
+     )
+     OR (
+       NEW.actor_type = 'human'
+       AND (SELECT id FROM human_users WHERE id = NEW.actor_id) IS NULL
+     );
+END;
+
+CREATE TRIGGER github_merge_events_no_update
+BEFORE UPDATE ON github_merge_events
+FOR EACH ROW
+BEGIN
+  SELECT RAISE(ABORT, 'GITHUB_AUDIT_IMMUTABLE');
+END;
+
+CREATE TRIGGER github_merge_events_no_delete
+BEFORE DELETE ON github_merge_events
+FOR EACH ROW
+BEGIN
+  SELECT RAISE(ABORT, 'GITHUB_AUDIT_IMMUTABLE');
+END;
+
 CREATE TRIGGER github_audit_events_same_org
 BEFORE INSERT ON github_audit_events
 FOR EACH ROW

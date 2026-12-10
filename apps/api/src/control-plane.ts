@@ -1247,9 +1247,14 @@ async function task(c: Ctx): Promise<Response> {
     .bind(actor.orgId, taskId)
     .all<{ depends_on: string }>();
   const artifactsForTask = await c.env.DB.prepare(
-    `SELECT a.id, a.canonical_version, a.creator_type, a.creator_id, v.sha256, v.media_type, v.size, v.filename
+    `SELECT a.id, a.canonical_version, a.creator_type, a.creator_id, v.sha256, v.media_type, v.size, v.filename,
+            g.repo_full_name AS github_repo_full_name, g.pr_number AS github_pr_number,
+            g.head_sha AS github_head_sha, g.ci_state AS github_ci_state,
+            g.review_state AS github_review_state, g.mergeable AS github_mergeable,
+            g.lease_check AS github_lease_check, g.violation_paths_json AS github_violation_paths_json
      FROM artifacts a
      JOIN artifact_versions v ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+     LEFT JOIN artifact_github_state g ON g.artifact_id = a.id
      WHERE a.org_id = ? AND a.task_id = ?
      ORDER BY a.id ASC`,
   )
@@ -1755,10 +1760,19 @@ async function audit(c: Ctx): Promise<Response> {
       installation_id: string | null;
       occurred_at: string;
     }>();
+  const githubMerges = await c.env.DB.prepare(
+    `SELECT event_id, artifact_id, task_id, repo_full_name, pr_number, head_sha,
+            actor_type, actor_id, occurred_at
+     FROM github_merge_events WHERE org_id = ?
+     ORDER BY occurred_at DESC, event_id DESC LIMIT 50`,
+  )
+    .bind(actor.orgId)
+    .all<Record<string, string | number>>();
   return c.json({
     ...paged,
     session_audit: sessions.results,
     github_repo_actions: githubActions.results,
+    github_merges: githubMerges.results,
   });
 }
 

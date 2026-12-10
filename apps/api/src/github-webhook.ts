@@ -3,6 +3,7 @@ import type { RoomDO } from "@ai-company/room";
 import type { GitHubAppEnvironment } from "./github-client";
 import { GitHubClient, GitHubClientError, isGitHubConfigured } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
+import { getPullRequestCiState } from "./github-ci";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -31,11 +32,6 @@ interface TrackedArtifact {
   installation_id: string;
   creator_type?: string;
   creator_id?: string;
-}
-
-interface CheckRun {
-  status?: unknown;
-  conclusion?: unknown;
 }
 
 export function registerGitHubWebhookRoutes(
@@ -285,6 +281,13 @@ async function processPullRequest(
 
   if (action === "closed" && pullRequest.merged === true) {
     for (const item of tracked) {
+      await c.env.DB.prepare(
+        `UPDATE artifact_github_state
+         SET review_state = 'merged', mergeable = 1, updated_at = ?
+         WHERE artifact_id = ? AND head_sha = ?`,
+      )
+        .bind(now, item.artifact_id, headSha)
+        .run();
       await emitRoomEvent(c, item, "artifact.merged", {
         artifact_id: item.artifact_id,
         task_id: item.task_id,
@@ -343,17 +346,18 @@ async function processChecks(
   const tracked = await findTrackedByHead(c, repository, installationId, headSha);
   if (!tracked.length) return;
 
-  let ciState: CiState = "pending";
-  if (string(payload.action) === "completed") {
-    ciState = await aggregateCheckRuns(
-      githubClientFactory(c.env),
-      installationId,
-      repository,
-      headSha,
-    );
-  }
+  const completed = string(payload.action) === "completed";
   const now = new Date().toISOString();
   for (const item of tracked) {
+    const ciState = completed
+      ? await getPullRequestCiState(
+          githubClientFactory(c.env),
+          installationId,
+          repository,
+          item.pr_number,
+          headSha,
+        )
+      : "pending";
     if (item.ci_state === ciState) continue;
     await c.env.DB.prepare(
       "UPDATE artifact_github_state SET ci_state = ?, updated_at = ? WHERE artifact_id = ? AND head_sha = ?",
@@ -368,35 +372,6 @@ async function processChecks(
       ci_state: ciState,
     });
   }
-}
-
-async function aggregateCheckRuns(
-  client: GitHubClient,
-  installationId: string,
-  repository: string,
-  headSha: string,
-): Promise<CiState> {
-  const [owner, repo] = repository.split("/");
-  if (!owner || !repo) return "unknown";
-  const allRuns: CheckRun[] = [];
-  let totalCount: number | null = null;
-  for (let page = 1; page <= 30; page += 1) {
-    const response = await client.request(
-      installationId,
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100&page=${page}`,
-    );
-    if (!response.ok) throw new Error("GitHub check-run request failed");
-    const body: unknown = await response.json();
-    if (!isRecord(body) || !Array.isArray(body.check_runs))
-      throw new Error("Invalid check-run response");
-    if (totalCount === null) totalCount = positiveOrZeroInt(body.total_count);
-    allRuns.push(...(body.check_runs.filter(isRecord) as CheckRun[]));
-    if (allRuns.length >= totalCount || body.check_runs.length < 100) break;
-  }
-  if (totalCount === null || totalCount === 0) return "unknown";
-  if (allRuns.length < totalCount) return "unknown";
-  if (allRuns.some((run) => run.status !== "completed")) return "pending";
-  return allRuns.every((run) => run.conclusion === "success") ? "success" : "failure";
 }
 
 async function revokeInstallation(c: Ctx, payload: Record<string, unknown>): Promise<void> {
@@ -533,10 +508,6 @@ function positiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2_147_483_647
     ? value
     : null;
-}
-
-function positiveOrZeroInt(value: unknown): number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
 }
 
 function string(value: unknown): string | null {

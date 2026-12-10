@@ -23,6 +23,7 @@ export interface GitHubPullRequestDiff {
   prNumber: number;
   headSha: string;
   mergeable: boolean | null;
+  merged: boolean | null;
   changedPaths: string[];
   fileCount: number;
 }
@@ -33,6 +34,7 @@ interface PullRequestDetails {
   headRepoIsFork: boolean;
   headSha: string;
   mergeable: boolean | null;
+  merged: boolean | null;
   changedFiles: number;
 }
 
@@ -155,6 +157,7 @@ export async function fetchGitHubPullRequestDiff(
     prNumber,
     headSha: pull.headSha,
     mergeable: pull.mergeable,
+    merged: pull.merged,
     changedPaths: [...filePaths],
     fileCount: files.length,
   };
@@ -178,6 +181,7 @@ function readPullRequestDetails(value: unknown): PullRequestDetails | null {
   const headSha = head ? string(head.sha) : null;
   const changedFiles = value.changed_files;
   const mergeable = typeof value.mergeable === "boolean" ? value.mergeable : null;
+  const merged = typeof value.merged === "boolean" ? value.merged : null;
   if (
     !baseRepo ||
     !headRepoName ||
@@ -196,6 +200,7 @@ function readPullRequestDetails(value: unknown): PullRequestDetails | null {
     headRepoIsFork: (headRepo as Record<string, unknown>).fork as boolean,
     headSha,
     mergeable,
+    merged,
     changedFiles,
   };
 }

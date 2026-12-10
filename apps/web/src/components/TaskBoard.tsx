@@ -2,12 +2,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
   approveArtifact,
+  approveAndMergeArtifact,
   createTask,
   fetchArtifactContent,
   getTask,
   listTasks,
   sendTaskCommand,
   type EmployeeSummary,
+  type TaskDetailResponse,
 } from "../api";
 import { TASK_VIEWS, type TaskViewId } from "../task-views";
 
@@ -15,9 +17,10 @@ interface TaskBoardProps {
   orgId: string;
   roomId: string;
   employees: EmployeeSummary[];
+  canApproveArtifacts: boolean;
 }
 
-export function TaskBoard({ orgId, roomId, employees }: TaskBoardProps) {
+export function TaskBoard({ orgId, roomId, employees, canApproveArtifacts }: TaskBoardProps) {
   const queryClient = useQueryClient();
   const [view, setView] = useState<TaskViewId | "all">("all");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -31,6 +34,9 @@ export function TaskBoard({ orgId, roomId, employees }: TaskBoardProps) {
     contentType: string;
     text: string;
   } | null>(null);
+  const [mergeTarget, setMergeTarget] = useState<{ artifactId: string; headSha: string } | null>(
+    null,
+  );
   const [actionError, setActionError] = useState<string | null>(null);
 
   const tasksQuery = useQuery({
@@ -63,6 +69,25 @@ export function TaskBoard({ orgId, roomId, employees }: TaskBoardProps) {
       setObjective("");
       setSelectedTaskId(created.task_id);
       void queryClient.invalidateQueries({ queryKey: ["tasks", orgId, roomId] });
+    },
+  });
+
+  const mergeMutation = useMutation({
+    mutationFn: (input: { artifactId: string; headSha: string }) =>
+      approveAndMergeArtifact(orgId, input.artifactId, input.headSha),
+    onSuccess: async (result) => {
+      setMergeTarget(null);
+      setActionError(
+        result.task_completed
+          ? null
+          : "GitHub merged the PR; task completion is still being finalized.",
+      );
+      await queryClient.invalidateQueries({ queryKey: ["task", orgId, selectedTaskId] });
+      await queryClient.invalidateQueries({ queryKey: ["tasks", orgId, roomId] });
+    },
+    onError: async (err) => {
+      setActionError(err instanceof Error ? err.message : "Approve & Merge failed.");
+      await queryClient.invalidateQueries({ queryKey: ["task", orgId, selectedTaskId] });
     },
   });
 
@@ -298,6 +323,22 @@ export function TaskBoard({ orgId, roomId, employees }: TaskBoardProps) {
                         <div className="meta-text">
                           v{art.canonical_version} · {art.media_type} · {art.size} bytes
                         </div>
+                        {art.github_repo_full_name && (
+                          <GitHubArtifactGate
+                            artifact={art}
+                            canApprove={canApproveArtifacts}
+                            taskState={detail.task.state}
+                            onMerge={() => {
+                              if (art.github_head_sha) {
+                                setActionError(null);
+                                setMergeTarget({
+                                  artifactId: art.id,
+                                  headSha: art.github_head_sha,
+                                });
+                              }
+                            }}
+                          />
+                        )}
                       </div>
                       <button
                         type="button"
@@ -376,8 +417,130 @@ export function TaskBoard({ orgId, roomId, employees }: TaskBoardProps) {
           </div>
         </div>
       )}
+
+      {mergeTarget && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm GitHub merge"
+        >
+          <div className="modal stack">
+            <h3>Approve & Merge GitHub PR?</h3>
+            <div>
+              This approves the artifact and asks GitHub to squash-merge the pull request at the
+              verified head SHA below. The server rechecks lease coverage, CI, mergeability and SHA
+              immediately before merging.
+            </div>
+            <code className="badge">{mergeTarget.headSha}</code>
+            {mergeMutation.error && (
+              <div className="error-banner">
+                {mergeMutation.error instanceof Error
+                  ? mergeMutation.error.message
+                  : "Merge failed."}
+              </div>
+            )}
+            <div className="row" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                disabled={mergeMutation.isPending}
+                onClick={() => setMergeTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="success"
+                disabled={mergeMutation.isPending}
+                onClick={() => mergeMutation.mutate(mergeTarget)}
+              >
+                {mergeMutation.isPending ? "Merging…" : "Confirm squash merge"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
+}
+
+function GitHubArtifactGate({
+  artifact,
+  canApprove,
+  taskState,
+  onMerge,
+}: {
+  artifact: TaskDetailResponse["artifacts"][number];
+  canApprove: boolean;
+  taskState: string;
+  onMerge: () => void;
+}) {
+  const violations = parseViolationSummary(artifact.github_violation_paths_json);
+  const canMerge =
+    canApprove &&
+    (taskState === "REVIEW" || taskState === "APPROVED") &&
+    artifact.github_ci_state === "success" &&
+    artifact.github_lease_check === "ok" &&
+    artifact.github_mergeable === 1 &&
+    Boolean(artifact.github_head_sha) &&
+    artifact.github_review_state !== "merged";
+
+  return (
+    <div
+      className="stack"
+      style={{ marginTop: 8, gap: 4 }}
+      data-testid={`github-gate-${artifact.id}`}
+    >
+      <div className="meta-text">
+        GitHub PR: {artifact.github_repo_full_name}#{artifact.github_pr_number} · CI:{" "}
+        {artifact.github_ci_state ?? "unknown"} · Review:{" "}
+        {artifact.github_review_state ?? "unknown"} · Lease:{" "}
+        {artifact.github_lease_check ?? "unchecked"} · Mergeable:{" "}
+        {artifact.github_mergeable === 1
+          ? "yes"
+          : artifact.github_mergeable === 0
+            ? "no"
+            : "unknown"}
+      </div>
+      {artifact.github_head_sha && (
+        <code className="meta-text">Head {artifact.github_head_sha.slice(0, 12)}</code>
+      )}
+      {violations.total > 0 && (
+        <div className="error-banner">
+          Lease violations ({violations.total}): {violations.paths.join(", ")}
+          {violations.total > violations.paths.length ? " …" : ""}
+        </div>
+      )}
+      {canApprove && artifact.github_review_state !== "merged" && (
+        <button type="button" className="success" disabled={!canMerge} onClick={onMerge}>
+          Approve & Merge
+        </button>
+      )}
+      {artifact.github_review_state === "merged" && <span className="badge online">Merged</span>}
+    </div>
+  );
+}
+
+function parseViolationSummary(raw: string | null): { paths: string[]; total: number } {
+  if (!raw) return { paths: [], total: 0 };
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (Array.isArray(value))
+      return {
+        paths: value.filter((item): item is string => typeof item === "string"),
+        total: value.length,
+      };
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      const paths = Array.isArray(record.paths)
+        ? record.paths.filter((item): item is string => typeof item === "string")
+        : [];
+      return { paths, total: typeof record.total === "number" ? record.total : paths.length };
+    }
+  } catch {
+    return { paths: [], total: 0 };
+  }
+  return { paths: [], total: 0 };
 }
 
 function ArtifactPreviewBody({ contentType, text }: { contentType: string; text: string }) {

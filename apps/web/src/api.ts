@@ -367,6 +367,14 @@ export interface TaskDetailResponse {
     media_type: string;
     size: number;
     filename: string | null;
+    github_repo_full_name: string | null;
+    github_pr_number: number | null;
+    github_head_sha: string | null;
+    github_ci_state: "pending" | "success" | "failure" | "unknown" | null;
+    github_review_state: string | null;
+    github_mergeable: number | null;
+    github_lease_check: "ok" | "violation" | "unchecked" | null;
+    github_violation_paths_json: string | null;
   }>;
   reviews: Array<{
     id: string;
@@ -424,6 +432,26 @@ export function approveArtifact(orgId: string, artifactId: string, version: numb
     body: { version },
     idempotencyKey: makeIdempotencyKey("aprv"),
   });
+}
+
+export function approveAndMergeArtifact(orgId: string, artifactId: string, headSha: string) {
+  return requestJson<{
+    merged: boolean;
+    task_completed: boolean;
+    task_state: string | null;
+    artifact_id: string;
+    task_id: string | null;
+    head_sha: string;
+    duplicate: boolean;
+    merge_commit_sha: string | null;
+  }>(
+    `/orgs/${encodeURIComponent(orgId)}/artifacts/${encodeURIComponent(artifactId)}/approve-merge`,
+    {
+      method: "POST",
+      body: { head_sha: headSha },
+      idempotencyKey: makeIdempotencyKey("ghmerge"),
+    },
+  );
 }
 
 export async function fetchArtifactContent(

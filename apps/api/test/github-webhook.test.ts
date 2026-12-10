@@ -29,6 +29,7 @@ function testApp(
     ciConclusion?: string;
     ciConclusions?: string[];
     pullFiles?: Array<Record<string, string>>;
+    pullHeadSha?: string;
   } = {},
 ): {
   app: TestApp;
@@ -66,11 +67,14 @@ function testApp(
       if (path.includes("/pulls/")) {
         return Response.json({
           number: 1,
-          base: { repo: { full_name: REPO } },
-          head: { sha: NEW_SHA, repo: { full_name: REPO, fork: false } },
+          base: { repo: { full_name: REPO }, ref: "main" },
+          head: { sha: options.pullHeadSha ?? NEW_SHA, repo: { full_name: REPO, fork: false } },
           changed_files: options.pullFiles?.length ?? 0,
           mergeable: true,
         });
+      }
+      if (path.includes("/protection/required_status_checks")) {
+        return new Response(null, { status: 404 });
       }
       const conclusions = options.ciConclusions ?? [options.ciConclusion ?? "success"];
       const conclusion = conclusions[Math.min(conclusionIndex++, conclusions.length - 1)];
@@ -301,14 +305,20 @@ async function createEmployeeTaskWithLease(fixture: Fixture): Promise<{
   return { employeeId: employee.id, taskId: created.taskId };
 }
 
-function payloadForPr(installationId: string, action: string, prNumber = 7, headSha = NEW_SHA) {
+function payloadForPr(
+  installationId: string,
+  action: string,
+  prNumber = 7,
+  headSha = NEW_SHA,
+  merged = false,
+) {
   return JSON.stringify({
     action,
     installation: { id: Number(installationId) },
     repository: { full_name: REPO },
     pull_request: {
       number: prNumber,
-      merged: false,
+      merged,
       mergeable: true,
       head: { sha: headSha },
     },
@@ -403,6 +413,39 @@ describe("GitHub webhook authentication and projection", () => {
     });
   });
 
+  it("projects an externally merged pull request and emits a merge timeline event", async () => {
+    const fixture = await provision(`github-webhook-merged-${crypto.randomUUID().slice(0, 12)}`);
+    const seeded = await seedTrackedPr(fixture, "205");
+    const { app, bindings, secret, events } = testApp();
+    const rawBody = payloadForPr(seeded.installationId, "closed", seeded.prNumber, OLD_SHA, true);
+    const response = await deliver(
+      app,
+      bindings,
+      rawBody,
+      "pull_request",
+      crypto.randomUUID(),
+      await sign(secret, rawBody),
+    );
+    expect(response.status).toBe(202);
+    const state = await env.DB.prepare(
+      "SELECT review_state, head_sha FROM artifact_github_state WHERE artifact_id = ?",
+    )
+      .bind(seeded.artifactId)
+      .first<{ review_state: string; head_sha: string }>();
+    expect(state).toEqual({ review_state: "merged", head_sha: OLD_SHA });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "artifact.merged",
+        data: expect.objectContaining({
+          artifact_id: seeded.artifactId,
+          task_id: seeded.taskId,
+          head_sha: OLD_SHA,
+          source: "github_webhook",
+        }),
+      }),
+    );
+  });
+
   it("rechecks a real task lease on synchronize and records renamed paths outside its scope", async () => {
     const fixture = await provision(`github-webhook-lease-${crypto.randomUUID().slice(0, 12)}`);
     const owner = await createEmployeeTaskWithLease(fixture);
@@ -463,7 +506,10 @@ describe("GitHub webhook authentication and projection", () => {
   it("projects pending, failing and successful checks and publishes review updates", async () => {
     const fixture = await provision(`github-webhook-checks-${crypto.randomUUID().slice(0, 12)}`);
     const seeded = await seedTrackedPr(fixture, "202");
-    const { app, bindings, secret, events } = testApp({ ciConclusions: ["failure", "success"] });
+    const { app, bindings, secret, events } = testApp({
+      ciConclusions: ["failure", "success"],
+      pullHeadSha: OLD_SHA,
+    });
     const checkBody = JSON.stringify({
       action: "in_progress",
       installation: { id: Number(seeded.installationId) },

@@ -281,6 +281,9 @@ function ConsoleShell({ session }: { session: HumanSession }) {
               <RoomWorkspace
                 orgId={session.orgId}
                 employees={employees}
+                canApproveArtifacts={
+                  meQuery.data?.permissions.includes("artifact.approve") ?? false
+                }
                 onOpenJoin={() => setJoinOpen(true)}
               />
             }
@@ -335,9 +338,11 @@ function JoinCodeModalRoute({
 function RoomWorkspace({
   orgId,
   employees,
+  canApproveArtifacts,
   onOpenJoin,
 }: {
   orgId: string;
+  canApproveArtifacts: boolean;
   employees: Array<{
     id: string;
     display_name: string;
@@ -382,7 +387,12 @@ function RoomWorkspace({
         {tab === "timeline" ? (
           <RoomTimeline orgId={orgId} roomId={roomId} />
         ) : (
-          <TaskBoard orgId={orgId} roomId={roomId} employees={employees} />
+          <TaskBoard
+            orgId={orgId}
+            roomId={roomId}
+            employees={employees}
+            canApproveArtifacts={canApproveArtifacts}
+          />
         )}
       </section>
     </>
