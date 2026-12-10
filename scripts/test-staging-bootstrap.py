@@ -17,6 +17,28 @@ class StagingBootstrapGuardTest(unittest.TestCase):
         self.assertEqual(report["remote_writes"], 0)
         self.assertEqual(report["staging_database_id"], sb.STAGING_D1)
         self.assertNotEqual(report["staging_database_id"], sb.PUBLIC_D1)
+        self.assertNotIn("STAGING_OPERATOR_BOOTSTRAP", sb.load_jsonc(sb.STAGING_CONFIG)["vars"])
+
+    def test_bootstrap_flag_may_be_absent_or_retired_but_not_enabled(self):
+        staging = {
+            "name": sb.STAGING_WORKER,
+            "account_id": sb.STAGING_ACCOUNT,
+            "workers_dev": False,
+            "d1_databases": [
+                {"database_name": sb.STAGING_NAME, "database_id": sb.STAGING_D1},
+            ],
+            "vars": {
+                "STAGING_RUNTIME": "cloudflare",
+                "STAGING_ACCOUNT_ID": sb.STAGING_ACCOUNT,
+                "STAGING_DATABASE_ID": sb.STAGING_D1,
+                "STAGING_DATABASE_NAME": sb.STAGING_NAME,
+            },
+        }
+        self.assertEqual(sb.target_reasons(staging), [])
+        staging["vars"]["STAGING_OPERATOR_BOOTSTRAP"] = "retired"
+        self.assertEqual(sb.target_reasons(staging), [])
+        staging["vars"]["STAGING_OPERATOR_BOOTSTRAP"] = "enabled"
+        self.assertIn("STAGING_BOOTSTRAP_FLAG_NOT_RETIRED", sb.target_reasons(staging))
 
     def test_public_database_and_missing_approval_block_mutation(self):
         self.assertEqual(sb.mutation_blocked("apply-bootstrap", None), "BOOTSTRAP_APPROVAL_MISSING")

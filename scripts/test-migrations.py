@@ -191,6 +191,35 @@ class MigrationTests(unittest.TestCase):
             )
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_0018_normalizes_legacy_lease_repo_without_changing_paths(self):
+        with database() as db:
+            before_0018 = [m for m in MIGRATIONS if int(m.name[:4]) < 18]
+            migration_0018 = [m for m in MIGRATIONS if int(m.name[:4]) == 18]
+            self.assertEqual(len(migration_0018), 1)
+            apply(db, before_0018)
+            db.execute("INSERT INTO human_users VALUES ('usr_1', 'Owner', '2026-10-08')")
+            db.execute(
+                "INSERT INTO organizations VALUES "
+                "('org_1', 'Org 1', 'active', 'usr_1', '2026-10-08', '2026-10-08')"
+            )
+            paths_json = '["src/CaseSensitive/File.ts"]'
+            db.execute(
+                """INSERT INTO leases
+                   (id, org_id, room_id, task_id, employee_id, repo, paths_json,
+                    status, acquired_at, expires_at, released_at)
+                   VALUES ('lse_legacy', 'org_1', NULL, 'task_legacy', 'emp_legacy',
+                           ' Acme/DemoApp ', ?, 'active', '2026-10-08', '2026-10-09', NULL)""",
+                (paths_json,),
+            )
+
+            apply(db, migration_0018)
+            apply(db, migration_0018)
+            self.assertEqual(
+                db.execute("SELECT repo, paths_json FROM leases WHERE id = 'lse_legacy'").fetchone(),
+                ("acme/demoapp", paths_json),
+            )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 class Migration0013RecoveryTests(unittest.TestCase):
     """Offline model of the 0013 runbook. A SQLite backup stands in for a D1 Time Travel

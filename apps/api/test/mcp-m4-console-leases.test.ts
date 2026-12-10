@@ -39,7 +39,11 @@ describe("M4 console leases endpoint", () => {
     const fixture = await provisionLocalCompany(env);
     const orgId = fixture.organization.id;
     const roomId = fixture.rooms[0]!.id;
-    const emp = fixture.employees[0]!;
+    const emp = fixture.employees.find(
+      (candidate) =>
+        fixture.rooms[0]!.member_ids.includes(candidate.id) &&
+        !fixture.rooms[1]!.member_ids.includes(candidate.id),
+    )!;
     const humanHeaders = { authorization: "Bearer " + fixture.human.token };
 
     const unauth = await SELF.fetch(`https://example.test/orgs/${orgId}/leases`);
@@ -133,5 +137,26 @@ describe("M4 console leases endpoint", () => {
     expect(leasesBody.leases[0]!.repo).toBe("acme/demoapp");
     expect(leasesBody.leases[0]!.paths).toEqual(["apps/web/src/**"]);
     expect(leasesBody.leases[0]!.employee_id).toBe(emp.id);
+
+    const memberRes = await SELF.fetch(
+      `https://example.test/orgs/${orgId}/leases?room_id=${roomId}&repo=Acme/DemoApp`,
+      { headers: agentHeaders },
+    );
+    expect(memberRes.status).toBe(200);
+    const memberBody = (await memberRes.json()) as { leases: Array<{ lease_id: string }> };
+    expect(memberBody.leases.map((lease) => lease.lease_id)).toEqual([leaseId]);
+
+    const nonmemberRes = await SELF.fetch(
+      `https://example.test/orgs/${orgId}/leases?room_id=${fixture.rooms[1]!.id}`,
+      { headers: agentHeaders },
+    );
+    expect(nonmemberRes.status).toBe(403);
+    expect(await nonmemberRes.json()).toMatchObject({ error: { code: "FORBIDDEN" } });
+
+    const unscopedRes = await SELF.fetch(`https://example.test/orgs/${orgId}/leases`, {
+      headers: agentHeaders,
+    });
+    expect(unscopedRes.status).toBe(403);
+    expect(await unscopedRes.json()).toMatchObject({ error: { code: "ROOM_SCOPE_REQUIRED" } });
   });
 });

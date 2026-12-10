@@ -68,6 +68,10 @@
     {
       "name": "0017_role_permissions_m4.sql",
       "sha256": "07d0fe49c41af4803a513b42796bf60bfd83ac4931e00f94d84e6b3b9a3297cd"
+    },
+    {
+      "name": "0018_normalize_lease_repo_slugs.sql",
+      "sha256": "0a1ab8996b446aa5879c77bdda3948b6a229e12b154f091c172a1109a735d8a4"
     }
   ]
 }

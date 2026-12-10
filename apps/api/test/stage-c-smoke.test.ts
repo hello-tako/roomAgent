@@ -28,7 +28,7 @@ function plan(name: string, subject: string, email: string): BootstrapPlan {
     accountId: STAGING_ACCOUNT_ID,
     databaseId: "11111111-2222-4333-8444-555555555555",
     databaseName: "local-simulator",
-    schemaVersion: "0017",
+    schemaVersion: "0018",
     repositorySha: SHA,
     orgName: name,
     ownerDisplayName: `${name} owner`,
