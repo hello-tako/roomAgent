@@ -58,6 +58,8 @@ function makeConfig(
     githubApiUrl: "https://api.github.example.test",
     sessionPath: resolve(fixture.rootDir, "bridge.json"),
     statePath: fixture.statePath,
+    agentEnvDenylist: [],
+    agentEnvAllowlist: [],
     ...overrides,
   };
 }

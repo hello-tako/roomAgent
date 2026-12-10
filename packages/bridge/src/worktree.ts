@@ -240,16 +240,31 @@ export async function getChangedFiles(input: {
   baseSha: string;
 }): Promise<ChangedFilesResult> {
   const committedOut = await runGit(
-    ["diff", "--name-only", `${input.baseSha}...HEAD`],
+    ["diff", "--name-status", "-M", `${input.baseSha}...HEAD`],
     input.worktreePath,
   );
   const statusOut = await runGit(["status", "--porcelain"], input.worktreePath);
 
   const set = new Set<string>();
-  for (const line of committedOut.split(/\r?\n/)) {
-    const normalized = normalizeRepoRelativePath(line);
+  const addPath = (raw: string | undefined) => {
+    if (!raw) return;
+    const normalized = normalizeRepoRelativePath(raw);
     if (normalized && !normalized.startsWith(".roomagent/")) {
       set.add(normalized);
+    }
+  };
+
+  for (const line of committedOut.split(/\r?\n/)) {
+    if (!line.trim()) {
+      continue;
+    }
+    const parts = line.split("\t");
+    const status = parts[0] ?? "";
+    if (status.startsWith("R") || status.startsWith("C")) {
+      addPath(parts[1]);
+      addPath(parts[2]);
+    } else {
+      addPath(parts[1]);
     }
   }
 
@@ -259,11 +274,13 @@ export async function getChangedFiles(input: {
       continue;
     }
     const rawPath = rawLine.slice(3).trim();
-    const candidate = rawPath.includes(" -> ") ? (rawPath.split(" -> ").pop() ?? "") : rawPath;
-    const normalized = normalizeRepoRelativePath(candidate);
-    if (normalized && !normalized.startsWith(".roomagent/")) {
-      hasUncommittedChanges = true;
-      set.add(normalized);
+    const candidates = rawPath.includes(" -> ") ? rawPath.split(" -> ") : [rawPath];
+    for (const candidate of candidates) {
+      const normalized = normalizeRepoRelativePath(candidate);
+      if (normalized && !normalized.startsWith(".roomagent/")) {
+        hasUncommittedChanges = true;
+        set.add(normalized);
+      }
     }
   }
 

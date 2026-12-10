@@ -42,10 +42,15 @@ const PATH_LINE_RE = /(?:^|\n)\s*(?:paths|lease|files)\s*:\s*([^\n]+)/gi;
 const BACKTICK_PATH_RE = /`([^`\n]+)`/g;
 const INLINE_PATH_RE = /(?:^|[\s(,])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.*-]+)+)/g;
 
-export function extractLeasePathsFromTask(
+export interface ExtractedLeasePaths {
+  paths: string[];
+  inferred: boolean;
+}
+
+export function extractLeasePathsWithSource(
   task: { paths?: readonly string[] | undefined; objective?: string; title?: string },
   fallbackPaths: readonly string[] = [],
-): string[] {
+): ExtractedLeasePaths {
   const seen = new Set<string>();
   const add = (candidate: string) => {
     const cleaned = normalizeRepoRelativePath(candidate.replace(/[,;.)]+$/, ""));
@@ -59,7 +64,7 @@ export function extractLeasePathsFromTask(
       add(p);
     }
     if (seen.size > 0) {
-      return [...seen];
+      return { paths: [...seen], inferred: false };
     }
   }
 
@@ -98,5 +103,12 @@ export function extractLeasePathsFromTask(
     }
   }
 
-  return [...seen].slice(0, 20);
+  return { paths: [...seen].slice(0, 20), inferred: true };
+}
+
+export function extractLeasePathsFromTask(
+  task: { paths?: readonly string[] | undefined; objective?: string; title?: string },
+  fallbackPaths: readonly string[] = [],
+): string[] {
+  return extractLeasePathsWithSource(task, fallbackPaths).paths;
 }

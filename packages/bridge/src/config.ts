@@ -44,6 +44,8 @@ const ConfigFileSchema = z
     githubApiUrl: z.string().url().optional(),
     defaultLeasePaths: z.array(z.string().min(1)).max(20).optional(),
     extraHeaderEnv: z.record(z.string().min(1), z.string().min(1)).optional(),
+    agentEnvDenylist: z.array(z.string().min(1)).max(100).optional(),
+    agentEnvAllowlist: z.array(z.string().min(1)).max(100).optional(),
   })
   .strict();
 
@@ -72,6 +74,8 @@ export interface BridgeConfig {
   githubApiUrl: string;
   defaultLeasePaths: string[];
   extraHeaders: Record<string, string>;
+  agentEnvDenylist: string[];
+  agentEnvAllowlist: string[];
 }
 
 export interface LoadConfigOptions {
@@ -291,6 +295,23 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     : undefined;
   const defaultLeasePaths = envDefaultPaths ?? fileData.defaultLeasePaths ?? [];
 
+  const envDenylist = env.ROOMAGENT_AGENT_ENV_DENYLIST?.trim()
+    ? env.ROOMAGENT_AGENT_ENV_DENYLIST.split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const extraHeaderEnvVars = fileData.extraHeaderEnv ? Object.values(fileData.extraHeaderEnv) : [];
+  const agentEnvDenylist = [
+    ...new Set([...(fileData.agentEnvDenylist ?? []), ...envDenylist, ...extraHeaderEnvVars]),
+  ];
+
+  const envAllowlist = env.ROOMAGENT_AGENT_ENV_ALLOWLIST?.trim()
+    ? env.ROOMAGENT_AGENT_ENV_ALLOWLIST.split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+  const agentEnvAllowlist = envAllowlist ?? fileData.agentEnvAllowlist ?? [];
+
   const sessionPath = resolveMaybeRelative(
     cwd,
     env.ROOMAGENT_SESSION_PATH?.trim() || fileData.sessionPath || defaultSessionPath(home),
@@ -331,6 +352,8 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     githubApiUrl,
     defaultLeasePaths,
     extraHeaders: parseExtraHeadersFromEnv(env, fileData.extraHeaderEnv),
+    agentEnvDenylist,
+    agentEnvAllowlist,
   };
 }
 

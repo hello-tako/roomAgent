@@ -1,13 +1,24 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { filterBridgeEvents } from "../src/bridge.js";
 import { loadConfig } from "../src/config.js";
-import { checkDiffAgainstLease, extractLeasePathsFromTask } from "../src/lease-guard.js";
+import {
+  checkDiffAgainstLease,
+  extractLeasePathsFromTask,
+  extractLeasePathsWithSource,
+} from "../src/lease-guard.js";
 import { redactSecrets } from "../src/redact.js";
-import { buildAgentArgv, runAgentProcess, tokenizeCommandTemplate } from "../src/runner.js";
+import {
+  buildAgentArgv,
+  buildAgentEnv,
+  runAgentProcess,
+  tokenizeCommandTemplate,
+} from "../src/runner.js";
 import { deleteSession, loadSession, saveSession } from "../src/session.js";
+import { getChangedFiles } from "../src/worktree.js";
 
 const tempDirs: string[] = [];
 
@@ -294,5 +305,157 @@ describe("shell-injection-safe spawn argv builder", () => {
     expect(logText).toContain("READ_OK:");
     expect(logText).not.toContain("9".repeat(64));
     expect(logText).toContain("Bearer [REDACTED]");
+  });
+});
+
+describe("child agent env sanitization (F1)", () => {
+  it("strips bridge/github/access vars while keeping PATH and GEMINI_API_KEY in spawn env", async () => {
+    const dir = makeTempDir("bridge-env-");
+    const logPath = join(dir, "agent.log");
+    const outPath = join(dir, "env-dump.json");
+    const scriptPath = join(dir, "dump-env.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(outPath)}, JSON.stringify(process.env), "utf8");`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const fakeGh = ["gh", "val", "1"].join("-");
+    const fakeCfId = ["cf", "id", "1"].join("-");
+    const fakeCfVal = ["cf", "val", "1"].join("-");
+    const fakeGem = ["gem", "val", "1"].join("-");
+    const fakeAws = ["aws", "val", "1"].join("-");
+
+    const sourceEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      GEMINI_API_KEY: fakeGem,
+      GITHUB_TOKEN: fakeGh,
+      GH_TOKEN: fakeGh,
+      CF_ACCESS_CLIENT_ID: fakeCfId,
+      CF_ACCESS_CLIENT_SECRET: fakeCfVal,
+      ROOMAGENT_URL: "https://api-staging.example.test/mcp",
+      ROOMAGENT_AGENT: "gemini",
+      AWS_SESSION_VAL: fakeAws,
+    };
+
+    // Direct unit check on buildAgentEnv
+    const sanitized = buildAgentEnv(sourceEnv, { denylist: ["AWS_*"] });
+    expect(sanitized.PATH).toBe(sourceEnv.PATH);
+    expect(sanitized.GEMINI_API_KEY).toBe(fakeGem);
+    expect(sanitized.GITHUB_TOKEN).toBeUndefined();
+    expect(sanitized.GH_TOKEN).toBeUndefined();
+    expect(sanitized.CF_ACCESS_CLIENT_ID).toBeUndefined();
+    expect(sanitized.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
+    expect(sanitized.ROOMAGENT_URL).toBeUndefined();
+    expect(sanitized.ROOMAGENT_AGENT).toBeUndefined();
+    expect(sanitized.AWS_SESSION_VAL).toBeUndefined();
+
+    // Allowlist mode still enforces default denylist
+    const allowlisted = buildAgentEnv(sourceEnv, {
+      allowlist: ["PATH", "GEMINI_API_KEY", "GITHUB_TOKEN"],
+    });
+    expect(Object.keys(allowlisted).sort()).toEqual(["GEMINI_API_KEY", "PATH"]);
+
+    // End-to-end spawn check with process.env temporarily populated
+    const savedKeys = [
+      "GITHUB_TOKEN",
+      "GH_TOKEN",
+      "CF_ACCESS_CLIENT_ID",
+      "CF_ACCESS_CLIENT_SECRET",
+      "ROOMAGENT_URL",
+      "ROOMAGENT_AGENT",
+      "GEMINI_API_KEY",
+      "AWS_SESSION_VAL",
+    ] as const;
+    const backup: Record<string, string | undefined> = {};
+    for (const key of savedKeys) {
+      backup[key] = process.env[key];
+      process.env[key] = sourceEnv[key];
+    }
+    try {
+      const res = await runAgentProcess({
+        command: process.execPath,
+        args: [scriptPath],
+        cwd: dir,
+        timeoutMs: 10_000,
+        logFilePath: logPath,
+        envDenylist: ["AWS_*"],
+      });
+      expect(res.exitCode).toBe(0);
+    } finally {
+      for (const key of savedKeys) {
+        if (backup[key] === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = backup[key];
+        }
+      }
+    }
+
+    const childEnv = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, string>;
+    expect(childEnv.PATH).toBeTruthy();
+    expect(childEnv.GEMINI_API_KEY).toBe(fakeGem);
+    expect(childEnv.GITHUB_TOKEN).toBeUndefined();
+    expect(childEnv.GH_TOKEN).toBeUndefined();
+    expect(childEnv.CF_ACCESS_CLIENT_ID).toBeUndefined();
+    expect(childEnv.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
+    expect(childEnv.ROOMAGENT_URL).toBeUndefined();
+    expect(childEnv.ROOMAGENT_AGENT).toBeUndefined();
+    expect(childEnv.AWS_SESSION_VAL).toBeUndefined();
+  });
+});
+
+describe("rename diff detection (F2) and lease inference source (F3)", () => {
+  it("returns both old and new paths when a file is renamed", async () => {
+    const repoDir = makeTempDir("bridge-rename-");
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.test",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.test",
+        },
+      }).trim();
+
+    git(["init", "-b", "main"]);
+    mkdirSync(join(repoDir, "src/alpha"), { recursive: true });
+    mkdirSync(join(repoDir, "src/beta"), { recursive: true });
+    writeFileSync(join(repoDir, "src/alpha/a.ts"), "export const a = 1;\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+    const baseSha = git(["rev-parse", "HEAD"]);
+
+    git(["mv", "src/alpha/a.ts", "src/beta/a.ts"]);
+    git(["commit", "-m", "rename"]);
+
+    const changed = await getChangedFiles({ worktreePath: repoDir, baseSha });
+    expect(changed.files).toContain("src/alpha/a.ts");
+    expect(changed.files).toContain("src/beta/a.ts");
+
+    // Lease only covers src/beta/**, so renaming from src/alpha/a.ts must be flagged out-of-lease
+    const check = checkDiffAgainstLease(changed.files, ["src/beta/**"]);
+    expect(check.ok).toBe(false);
+    expect(check.outOfLease).toEqual(["src/alpha/a.ts"]);
+  });
+
+  it("distinguishes explicit task.paths from inferred paths", () => {
+    const explicit = extractLeasePathsWithSource({
+      title: "Task",
+      paths: ["src/a.ts"],
+    });
+    expect(explicit).toEqual({ paths: ["src/a.ts"], inferred: false });
+
+    const inferred = extractLeasePathsWithSource({
+      title: "Fix packages/bridge/src/runner.ts",
+      objective: "Update env handling",
+    });
+    expect(inferred).toEqual({ paths: ["packages/bridge/src/runner.ts"], inferred: true });
   });
 });

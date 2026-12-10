@@ -17,9 +17,10 @@ export type { OpenPullRequestInput, PullRequestResult } from "./github-pr.js";
 export {
   checkDiffAgainstLease,
   extractLeasePathsFromTask,
+  extractLeasePathsWithSource,
   normalizeRepoRelativePath,
 } from "./lease-guard.js";
-export type { LeaseCheckResult } from "./lease-guard.js";
+export type { ExtractedLeasePaths, LeaseCheckResult } from "./lease-guard.js";
 export { BridgeMcpClient, McpToolError } from "./mcp-client.js";
 export type {
   ArtifactStatusResult,
@@ -35,8 +36,13 @@ export type {
   RoomWhoamiResult,
 } from "./mcp-client.js";
 export { createRedactingTransform, redactSecrets } from "./redact.js";
-export { buildAgentArgv, runAgentProcess, tokenizeCommandTemplate } from "./runner.js";
-export type { RunAgentOptions, RunAgentResult } from "./runner.js";
+export {
+  buildAgentArgv,
+  buildAgentEnv,
+  runAgentProcess,
+  tokenizeCommandTemplate,
+} from "./runner.js";
+export type { BuildAgentEnvOptions, RunAgentOptions, RunAgentResult } from "./runner.js";
 export {
   deleteSession,
   emptyBridgeState,

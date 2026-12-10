@@ -85,6 +85,8 @@ Example `~/.config/roomagent/bridge.config.json`:
     "codex": "codex exec --full-auto -f {prompt_file}"
   },
   "agentTimeoutMs": 2700000,
+  "agentEnvDenylist": ["AWS_*"],
+  "agentEnvAllowlist": [],
   "extraHeaderEnv": {
     "X-Custom-Gate": "CUSTOM_GATE_ENV"
   }
@@ -105,11 +107,18 @@ Example `~/.config/roomagent/bridge.config.json`:
 | `ROOMAGENT_DEFAULT_BRANCH`                        | Base branch override                                                                       | `origin/HEAD` or `main`                    |
 | `ROOMAGENT_ROOM_IDS`                              | Comma-separated room IDs to watch                                                          | all rooms from `room_whoami`               |
 | `ROOMAGENT_DEFAULT_LEASE_PATHS`                   | Fallback comma-separated lease globs if task objective omits `paths:`                      | none                                       |
+| `ROOMAGENT_AGENT_ENV_DENYLIST`                    | Comma-separated env names or `PREFIX*` patterns additionally stripped from child agent env | unset                                      |
+| `ROOMAGENT_AGENT_ENV_ALLOWLIST`                   | Optional comma-separated env names or `PREFIX*` patterns to restrict child agent env to    | unset (all non-denied vars)                |
 | `GITHUB_TOKEN`                                    | Personal GitHub token for opening PRs via REST API (falls back to `gh pr create` if unset) | unset                                      |
 | `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | Automatically forwarded as Cloudflare Access headers when set in env                       | unset                                      |
 | `ROOMAGENT_EXTRA_HEADERS_ENV`                     | Comma-separated `Header-Name=ENV_VAR` mappings for custom auth headers                     | unset                                      |
 
-> **Security note**: `roomagent-bridge` never spawns a shell (`shell: false`). Task titles and objectives are written to `.roomagent/prompt.md` and only the prompt file path is substituted for `{prompt_file}`. Never put secret values directly in `bridge.config.json`; always reference them via environment variables (`CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` or `extraHeaderEnv`).
+> **Security notes**:
+>
+> - **No shell execution**: `roomagent-bridge` never spawns a shell (`shell: false`). Task titles and objectives are written to `.roomagent/prompt.md` and only the prompt file path is substituted for `{prompt_file}`. Never put secret values directly in `bridge.config.json`; always reference them via environment variables (`CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` or `extraHeaderEnv`).
+> - **Sanitized child agent environment**: Child agent processes do **not** inherit `GITHUB_TOKEN`, `GH_TOKEN`, any `CF_ACCESS_*`, any `ROOMAGENT_*`, or any env var listed in `extraHeaderEnv`. Other vars needed by the CLI (such as `PATH` and `GEMINI_API_KEY`) are preserved, and you can further tighten isolation via `agentEnvDenylist` / `agentEnvAllowlist`.
+> - **Dedicated git clone recommended**: Because `git worktree` shares the parent repository's `.git` directory (including `.git/hooks`), a compromised or prompt-injected agent could modify `.git/hooks` in the main repo. Run `roomagent-bridge` against a dedicated, separate `git clone` rather than your primary working checkout.
+> - **Declare `paths` explicitly on tasks**: Always declare `paths` explicitly in each task (or `paths: ...` in the task objective). When `task.paths` is omitted, the bridge infers lease paths from the title/objective and logs the inferred list to `room_say` before running the agent.
 
 ---
 

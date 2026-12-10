@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { reconnectDelayMs } from "@ai-company/agent-client";
 import { extractSecretValues, type BridgeConfig } from "./config.js";
 import { openPullRequest } from "./github-pr.js";
-import { checkDiffAgainstLease, extractLeasePathsFromTask } from "./lease-guard.js";
+import { checkDiffAgainstLease, extractLeasePathsWithSource } from "./lease-guard.js";
 import {
   BridgeMcpClient,
   McpToolError,
@@ -711,12 +711,20 @@ export class RoomAgentBridge {
       return;
     }
 
-    const leasedPaths = extractLeasePathsFromTask(task, this.config.defaultLeasePaths);
+    const extractedPaths = extractLeasePathsWithSource(task, this.config.defaultLeasePaths);
+    const leasedPaths = extractedPaths.paths;
     if (leasedPaths.length === 0) {
       const reason = "No lease paths specified in task objective or ROOMAGENT_DEFAULT_LEASE_PATHS.";
       await this.safeFailTask(taskId, reason);
       await this.safeRoomSay(roomId, `Task ${taskId} failed: ${reason}`, taskId);
       return;
+    }
+    if (extractedPaths.inferred) {
+      await this.safeRoomSay(
+        roomId,
+        `Task ${taskId} has no explicit paths; inferred lease paths: [${leasedPaths.join(", ")}].`,
+        taskId,
+      );
     }
 
     let leaseId: string;
@@ -799,6 +807,8 @@ export class RoomAgentBridge {
         timeoutMs: this.config.agentTimeoutMs,
         logFilePath,
         extraSecrets: this.secrets,
+        envDenylist: this.config.agentEnvDenylist,
+        envAllowlist: this.config.agentEnvAllowlist,
         renewIntervalMs: this.config.leaseRenewIntervalMs,
         onRenewLease: async () => {
           await this.client.leaseRenew({

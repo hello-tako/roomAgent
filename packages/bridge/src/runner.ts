@@ -93,6 +93,64 @@ export function buildAgentArgv(
   };
 }
 
+const MANDATORY_DENY_ENV_PATTERNS: readonly RegExp[] = [
+  /^GITHUB_TOKEN$/i,
+  /^GH_TOKEN$/i,
+  /^CF_ACCESS_/i,
+  /^ROOMAGENT_/i,
+];
+
+function matchesEnvPattern(key: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (trimmed.endsWith("*")) {
+    const prefix = trimmed.slice(0, -1).toUpperCase();
+    return key.toUpperCase().startsWith(prefix);
+  }
+  return key.toUpperCase() === trimmed.toUpperCase();
+}
+
+export interface BuildAgentEnvOptions {
+  denylist?: readonly string[];
+  allowlist?: readonly string[];
+}
+
+/**
+ * Builds a sanitized environment for the child agent process:
+ * - Always strips GITHUB_TOKEN, GH_TOKEN, CF_ACCESS_*, and ROOMAGENT_*
+ * - Applies optional denylist and allowlist (exact names or prefix* globs)
+ * - Preserves remaining variables needed by agent CLIs (e.g. PATH, GEMINI_API_KEY)
+ */
+export function buildAgentEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  options: BuildAgentEnvOptions = {},
+): NodeJS.ProcessEnv {
+  const denylist = options.denylist ?? [];
+  const allowlist = options.allowlist ?? [];
+  const hasAllowlist = allowlist.length > 0;
+  const result: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (MANDATORY_DENY_ENV_PATTERNS.some((re) => re.test(key))) {
+      continue;
+    }
+    if (denylist.some((pattern) => matchesEnvPattern(key, pattern))) {
+      continue;
+    }
+    if (hasAllowlist && !allowlist.some((pattern) => matchesEnvPattern(key, pattern))) {
+      continue;
+    }
+    result[key] = value;
+  }
+
+  return result;
+}
+
 export interface RunAgentOptions {
   command: string;
   args: readonly string[];
@@ -105,6 +163,8 @@ export interface RunAgentOptions {
   abortSignal?: AbortSignal;
   killGraceMs?: number;
   env?: NodeJS.ProcessEnv;
+  envDenylist?: readonly string[];
+  envAllowlist?: readonly string[];
 }
 
 export interface RunAgentResult {
@@ -125,11 +185,16 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
   };
   writeHeader(`[bridge] starting agent: ${options.command} ${options.args.join(" ")}`);
 
+  const childEnv = buildAgentEnv(options.env ?? process.env, {
+    ...(options.envDenylist ? { denylist: options.envDenylist } : {}),
+    ...(options.envAllowlist ? { allowlist: options.envAllowlist } : {}),
+  });
+
   const child = spawn(options.command, [...options.args], {
     cwd: options.cwd,
     shell: false,
     stdio: ["ignore", "pipe", "pipe"],
-    env: options.env ?? process.env,
+    env: childEnv,
   });
 
   const stdoutRedactor = createRedactingTransform(secrets);
