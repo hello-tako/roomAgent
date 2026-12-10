@@ -30,7 +30,7 @@ const MAX_ROOM_CONTEXT_BYTES = 8_192;
 export const MIN_POLL_INTERVAL_MS = 250;
 
 const MCP_INSTRUCTIONS =
-  "Call room_wait after every step. Reply only when mentioned or assigned. Acquire a lease before editing files. Work on your own branch. Submit work with artifact_submit. Never paste secrets into the room.";
+  "After room_join, pass the returned session as `session: { bearer, employee_id }` on every subsequent tool call, or send the Authorization header and x-employee-id header with every request. Call room_wait after every step. Reply only when mentioned or assigned. Acquire a lease before editing files. Work on your own branch. Submit work with artifact_submit. Never paste secrets into the room.";
 
 const ALL_MCP_TOOLS = new Set([
   "room_join",
@@ -55,6 +55,89 @@ const ALL_MCP_TOOLS = new Set([
   "lease_release",
   "lease_list",
 ]);
+
+type ToolPermissionRequirement =
+  | { kind: "none"; permissions: readonly string[] }
+  | { kind: "all"; permissions: readonly string[] }
+  | { kind: "any"; permissions: readonly string[] };
+
+const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
+  room_join: { kind: "none", permissions: [] },
+  room_whoami: { kind: "none", permissions: [] },
+  room_say: { kind: "all", permissions: ["room.message.send"] },
+  room_wait: { kind: "all", permissions: ["room.read"] },
+  room_history: { kind: "all", permissions: ["room.read"] },
+  room_leave: { kind: "all", permissions: ["room.read"] },
+  session_end: { kind: "none", permissions: [] },
+  room_context: { kind: "all", permissions: ["room.read"] },
+  task_create: { kind: "all", permissions: ["task.create"] },
+  task_list: { kind: "all", permissions: ["task.read"] },
+  task_claim: { kind: "all", permissions: ["task.accept"] },
+  task_update: {
+    kind: "any",
+    permissions: ["task.accept", "task.assign", "task.cancel", "artifact.review"],
+  },
+  task_handoff: { kind: "all", permissions: ["task.assign"] },
+  artifact_upload: { kind: "any", permissions: ["artifact.create", "artifact.modify"] },
+  artifact_download: { kind: "all", permissions: ["artifact.read"] },
+  artifact_submit: { kind: "all", permissions: ["task.accept", "artifact.create"] },
+  review_submit: { kind: "all", permissions: ["artifact.review"] },
+  lease_acquire: { kind: "all", permissions: ["task.accept"] },
+  lease_renew: { kind: "all", permissions: ["task.accept"] },
+  lease_release: { kind: "all", permissions: ["task.accept"] },
+  lease_list: { kind: "any", permissions: ["room.read", "task.read"] },
+};
+
+function permissionRequirementDescription(toolName: string): string {
+  const requirement = MCP_TOOL_PERMISSION_REQUIREMENTS[toolName];
+  if (!requirement || requirement.kind === "none") {
+    return "No additional permission is required.";
+  }
+  if (requirement.kind === "all") {
+    return `Requires all permissions: ${requirement.permissions.join(" and ")}.`;
+  }
+  return `Requires at least one permission: ${requirement.permissions.join(" or ")}.`;
+}
+
+function describeToolAccess(toolName: string, summary: string): string {
+  const permissionDescription = permissionRequirementDescription(toolName);
+  if (toolName === "room_whoami") {
+    return `${summary} This tool works before joining and then reports only joined status; no permission is required. When joined, pass session: { bearer, employee_id } on every call, or provide the Authorization and x-employee-id headers.`;
+  }
+  return `${summary} Join first with room_join. For every subsequent call, pass session: { bearer, employee_id }, or provide the Authorization and x-employee-id headers. ${permissionDescription}`;
+}
+
+function forbiddenToolCallError(toolName: string) {
+  if (toolName === "room_join") {
+    return toolErr("FORBIDDEN", "room_join is only available before joining.", undefined, {
+      required_permissions: [],
+      permission_rule: "unjoined-only",
+    });
+  }
+  const requirement = MCP_TOOL_PERMISSION_REQUIREMENTS[toolName];
+  if (!requirement || requirement.kind === "none") {
+    return toolErr(
+      "FORBIDDEN",
+      `Calling ${toolName} is not permitted for this session.`,
+      undefined,
+      {
+        required_permissions: [],
+      },
+    );
+  }
+  const permissionList = requirement.permissions.join(
+    requirement.kind === "all" ? " and " : " or ",
+  );
+  const message =
+    requirement.kind === "all"
+      ? `Requires all permissions: ${permissionList}.`
+      : `Requires at least one permission: ${permissionList}.`;
+  return toolErr("FORBIDDEN", message, undefined, {
+    ...(requirement.permissions.length === 1 ? { permission: requirement.permissions[0] } : {}),
+    required_permissions: [...requirement.permissions],
+    permission_rule: requirement.kind,
+  });
+}
 
 const MCP_ALLOWED_MEDIA_TYPES = new Set([
   "text/plain",
@@ -81,7 +164,8 @@ const SKILL_RE = /^[a-z0-9-]{2,24}$/;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 
 type McpErrorCode =
-  | "SESSION_INVALID"
+  | "NOT_AUTHENTICATED"
+  | "NOT_JOINED"
   | "FORBIDDEN"
   | "NOT_FOUND"
   | "VALIDATION"
@@ -682,28 +766,28 @@ async function verifyEmployeeScope(
   if (verified.decision !== "ALLOW") {
     return verified.reason === "NO_SCOPE"
       ? { ok: false, code: "FORBIDDEN", message: `Session lacks ${scope} scope.` }
-      : { ok: false, code: "SESSION_INVALID", message: "Session is not valid." };
+      : { ok: false, code: "NOT_AUTHENTICATED", message: "Session is not valid." };
   }
   return { ok: true };
 }
 
 function buildMcpServer(
   env: Env,
-  employee: AuthenticatedEmployee | null,
+  employeeContext: AuthenticatedEmployee | null,
   requestUrl: string,
 ): McpServer {
+  // Tool definitions are static; tools/call authorization runs before this server handles a request.
+  const employee = employeeContext as AuthenticatedEmployee;
   const server = new McpServer(
     { name: "roomagent", version: "1.0.0" },
     { instructions: MCP_INSTRUCTIONS },
   );
-  const allowed = permittedToolsFor(employee);
-
-  if (allowed.has("room_join")) {
+  if (ALL_MCP_TOOLS.has("room_join")) {
     server.registerTool(
       "room_join",
       {
         description:
-          "Redeem a one-time join code to authenticate an agent employee and receive a session bearer.",
+          "Redeem a one-time join code to authenticate an agent employee and receive the session. After joining, use the returned session for every later call.",
         inputSchema: {
           join_code: z.string().min(1),
           display_name: z.string().trim().min(1).max(40),
@@ -772,11 +856,14 @@ function buildMcpServer(
     );
   }
 
-  if (allowed.has("room_whoami")) {
+  if (ALL_MCP_TOOLS.has("room_whoami")) {
     server.registerTool(
       "room_whoami",
       {
-        description: "Return the current authenticated agent identity, role, scopes, and rooms.",
+        description: describeToolAccess(
+          "room_whoami",
+          "Return the current authenticated agent identity, role, scopes, and rooms.",
+        ),
         inputSchema: {},
       },
       async () => {
@@ -803,11 +890,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("room_say")) {
+  if (ALL_MCP_TOOLS.has("room_say")) {
     server.registerTool(
       "room_say",
       {
-        description: "Post a message to a room with an idempotency key.",
+        description: describeToolAccess(
+          "room_say",
+          "Post a message to a room with an idempotency key.",
+        ),
         inputSchema: {
           room_id: z.string().min(1),
           text: z.string().min(1).max(2000),
@@ -918,12 +1008,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("room_wait")) {
+  if (ALL_MCP_TOOLS.has("room_wait")) {
     server.registerTool(
       "room_wait",
       {
-        description:
+        description: describeToolAccess(
+          "room_wait",
           "Wait for new events in a room after since_seq, returning immediately if events exist.",
+        ),
         inputSchema: {
           room_id: z.string().min(1),
           since_seq: z.number().int().min(0),
@@ -1036,11 +1128,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("room_history")) {
+  if (ALL_MCP_TOOLS.has("room_history")) {
     server.registerTool(
       "room_history",
       {
-        description: "Read recent or older events from a room in chronological order.",
+        description: describeToolAccess(
+          "room_history",
+          "Read recent or older events from a room in chronological order.",
+        ),
         inputSchema: {
           room_id: z.string().min(1),
           before_seq: z.number().int().min(0).optional(),
@@ -1074,11 +1169,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("room_leave")) {
+  if (ALL_MCP_TOOLS.has("room_leave")) {
     server.registerTool(
       "room_leave",
       {
-        description: "Mark presence offline in a specific room without ending the agent session.",
+        description: describeToolAccess(
+          "room_leave",
+          "Mark presence offline in a specific room without ending the agent session.",
+        ),
         inputSchema: {
           room_id: z.string().min(1),
         },
@@ -1105,11 +1203,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("session_end")) {
+  if (ALL_MCP_TOOLS.has("session_end")) {
     server.registerTool(
       "session_end",
       {
-        description: "End the current authenticated agent session and revoke its bearer token.",
+        description: describeToolAccess(
+          "session_end",
+          "End the current authenticated agent session and revoke its bearer token.",
+        ),
         inputSchema: {},
       },
       async () => {
@@ -1121,19 +1222,21 @@ function buildMcpServer(
           token: employee.token,
         });
         if (ended.decision !== "ALLOW") {
-          return toolErr("SESSION_INVALID", "Session could not be ended.");
+          return toolErr("NOT_AUTHENTICATED", "Session could not be ended.");
         }
         return toolOk({ ok: true });
       },
     );
   }
 
-  if (employee && allowed.has("room_context")) {
+  if (ALL_MCP_TOOLS.has("room_context")) {
     server.registerTool(
       "room_context",
       {
-        description:
+        description: describeToolAccess(
+          "room_context",
           "Return a deterministic, bounded (<= 8 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
+        ),
         inputSchema: {
           room_id: z.string().min(1),
         },
@@ -1292,11 +1395,11 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("task_create")) {
+  if (ALL_MCP_TOOLS.has("task_create")) {
     server.registerTool(
       "task_create",
       {
-        description: "Create a new task in a room via TaskDO.",
+        description: describeToolAccess("task_create", "Create a new task in a room via TaskDO."),
         inputSchema: {
           room_id: z.string().min(1),
           title: z.string().trim().min(1).max(120),
@@ -1370,12 +1473,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("task_list")) {
+  if (ALL_MCP_TOOLS.has("task_list")) {
     server.registerTool(
       "task_list",
       {
-        description:
+        description: describeToolAccess(
+          "task_list",
           "List tasks in a room, optionally filtered by state or assignee ('me' allowed).",
+        ),
         inputSchema: {
           room_id: z.string().min(1),
           state: z.string().min(1).max(40).optional(),
@@ -1483,12 +1588,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("task_claim")) {
+  if (ALL_MCP_TOOLS.has("task_claim")) {
     server.registerTool(
       "task_claim",
       {
-        description:
+        description: describeToolAccess(
+          "task_claim",
           "Claim an unassigned CREATED task whose dependencies are all COMPLETED via TaskDO.",
+        ),
         inputSchema: {
           task_id: z.string().min(1),
           idempotency_key: z.string().regex(IDEMPOTENCY_RE),
@@ -1523,12 +1630,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("task_update")) {
+  if (ALL_MCP_TOOLS.has("task_update")) {
     server.registerTool(
       "task_update",
       {
-        description:
+        description: describeToolAccess(
+          "task_update",
           "Apply an existing TaskDO state machine transition (workflow.approve remains human-only).",
+        ),
         inputSchema: {
           task_id: z.string().min(1),
           transition: z.enum(AGENT_TASK_TRANSITIONS),
@@ -1582,12 +1691,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("task_handoff")) {
+  if (ALL_MCP_TOOLS.has("task_handoff")) {
     server.registerTool(
       "task_handoff",
       {
-        description:
+        description: describeToolAccess(
+          "task_handoff",
           "Hand off a task to another employee via TaskDO (enforcing the 8-handoff cap).",
+        ),
         inputSchema: {
           task_id: z.string().min(1),
           to_employee_id: z.string().min(1),
@@ -1637,12 +1748,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("artifact_upload")) {
+  if (ALL_MCP_TOOLS.has("artifact_upload")) {
     server.registerTool(
       "artifact_upload",
       {
-        description:
+        description: describeToolAccess(
+          "artifact_upload",
           "Reserve a short-lived direct-upload URL for an artifact (<= 25 MiB). Bytes never pass through MCP.",
+        ),
         inputSchema: {
           task_id: z.string().min(1),
           artifact_id: z.string().min(1).optional(),
@@ -1716,12 +1829,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("artifact_download")) {
+  if (ALL_MCP_TOOLS.has("artifact_download")) {
     server.registerTool(
       "artifact_download",
       {
-        description:
+        description: describeToolAccess(
+          "artifact_download",
           "Issue a short-lived (<= 5 min) download URL for an artifact version after ArtifactDO access check.",
+        ),
         inputSchema: {
           artifact_id: z.string().min(1),
           version: z.number().int().min(1).optional(),
@@ -1764,12 +1879,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("artifact_submit")) {
+  if (ALL_MCP_TOOLS.has("artifact_submit")) {
     server.registerTool(
       "artifact_submit",
       {
-        description:
+        description: describeToolAccess(
+          "artifact_submit",
           "Submit a committed file artifact or GitHub PR for a task, moving the task into REVIEW via TaskDO.",
+        ),
         inputSchema: {
           task_id: z.string().min(1),
           kind: z.enum(["file", "github_pr"]),
@@ -1952,12 +2069,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("review_submit")) {
+  if (ALL_MCP_TOOLS.has("review_submit")) {
     server.registerTool(
       "review_submit",
       {
-        description:
+        description: describeToolAccess(
+          "review_submit",
           "Submit a peer review on an artifact version via ArtifactDO (no self-approval; workflow.approve remains human-only).",
+        ),
         inputSchema: {
           artifact_id: z.string().min(1),
           version: z.number().int().min(1),
@@ -2053,12 +2172,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("lease_acquire")) {
+  if (ALL_MCP_TOOLS.has("lease_acquire")) {
     server.registerTool(
       "lease_acquire",
       {
-        description:
+        description: describeToolAccess(
+          "lease_acquire",
           "Acquire a path lease on a repository via TaskDO (conservative glob overlap; default TTL 600s).",
+        ),
         inputSchema: {
           task_id: z.string().min(1),
           repo: z.string().trim().min(3).max(120),
@@ -2122,12 +2243,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("lease_renew")) {
+  if (ALL_MCP_TOOLS.has("lease_renew")) {
     server.registerTool(
       "lease_renew",
       {
-        description:
+        description: describeToolAccess(
+          "lease_renew",
           "Renew an active lease held by the caller (maximum 4 hours total from acquisition).",
+        ),
         inputSchema: {
           lease_id: z.string().min(1),
           ttl_s: z
@@ -2173,11 +2296,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("lease_release")) {
+  if (ALL_MCP_TOOLS.has("lease_release")) {
     server.registerTool(
       "lease_release",
       {
-        description: "Release an active lease held by the caller.",
+        description: describeToolAccess(
+          "lease_release",
+          "Release an active lease held by the caller.",
+        ),
         inputSchema: {
           lease_id: z.string().min(1),
           idempotency_key: z.string().regex(IDEMPOTENCY_RE),
@@ -2211,11 +2337,14 @@ function buildMcpServer(
     );
   }
 
-  if (employee && allowed.has("lease_list")) {
+  if (ALL_MCP_TOOLS.has("lease_list")) {
     server.registerTool(
       "lease_list",
       {
-        description: "List active leases filtered by room_id and/or repo.",
+        description: describeToolAccess(
+          "lease_list",
+          "List active leases filtered by room_id and/or repo.",
+        ),
         inputSchema: {
           room_id: z.string().min(1).optional(),
           repo: z.string().trim().min(3).max(120).optional(),
@@ -2350,7 +2479,7 @@ export function registerMcpRoutes(app: ApiApp): void {
 
     if (auth.state === "invalid") {
       return jsonRpcError(rpcId, -32001, "Session is invalid or revoked.", 401, {
-        code: "SESSION_INVALID",
+        code: "NOT_AUTHENTICATED",
       });
     }
 
@@ -2364,19 +2493,13 @@ export function registerMcpRoutes(app: ApiApp): void {
       const toolName = typeof params?.name === "string" ? params.name : null;
       const allowed = permittedToolsFor(employee);
       if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpcId,
-            result: toolErr(
-              "FORBIDDEN",
-              employee
-                ? `Role does not permit calling ${toolName}.`
-                : `Join a room first before calling ${toolName}.`,
-            ),
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+        const denial = employee
+          ? forbiddenToolCallError(toolName)
+          : toolErr("NOT_JOINED", `Join a room first before calling ${toolName}.`);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: denial }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
     }
 

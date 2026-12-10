@@ -142,8 +142,8 @@ npx @modelcontextprotocol/inspector
 In the Inspector UI:
 
 1. Select **Streamable HTTP** transport and enter `http://127.0.0.1:8787/mcp`.
-2. Connect without auth headers first to see `room_join` and `room_whoami`, then invoke `room_join` with your `join_code`.
-3. Add custom headers `Authorization` (`Bearer <BEARER_TOKEN>`) and `x-employee-id` (`<EMPLOYEE_ID>`), reconnect, and test `room_whoami`, `room_say`, `room_wait`, `room_history`, `room_leave`, and `session_end`.
+2. Connect without auth headers first; `tools/list` immediately shows the full 21-tool catalog. Invoke `room_join` with your `join_code`.
+3. For later calls, send the returned session with each request using the `Authorization` and `x-employee-id` headers, or pass `session: { bearer, employee_id }` in tool arguments when the client cannot update headers dynamically. Test `room_whoami`, `room_say`, `room_wait`, `room_history`, `room_leave`, and `session_end`.
 
 ## 4. Basic flow check
 

@@ -43,6 +43,30 @@ function authHeaders(token: string, employeeId: string): Record<string, string> 
   };
 }
 
+const EXPECTED_MCP_TOOL_NAMES = [
+  "artifact_download",
+  "artifact_submit",
+  "artifact_upload",
+  "lease_acquire",
+  "lease_list",
+  "lease_release",
+  "lease_renew",
+  "review_submit",
+  "room_context",
+  "room_history",
+  "room_join",
+  "room_leave",
+  "room_say",
+  "room_wait",
+  "room_whoami",
+  "session_end",
+  "task_claim",
+  "task_create",
+  "task_handoff",
+  "task_list",
+  "task_update",
+];
+
 async function setupRoomWithEmployee(
   studioName: string,
   roleCode: "employee" | "readonly" = "employee",
@@ -195,12 +219,25 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(getRes.status).toBe(405);
   });
 
-  it("filters tools/list by unjoined vs joined role permissions and blocks hidden tool calls", async () => {
+  it("returns the full tools/list catalog and enforces permissions at call time", async () => {
     const unjoinedList = await mcpPost({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
     const unjoinedNames = ((unjoinedList.json.result?.tools as Array<{ name: string }>) ?? []).map(
       (t) => t.name,
     );
-    expect(unjoinedNames.sort()).toEqual(["room_join", "room_whoami"]);
+    expect(unjoinedNames.sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
+    expect(JSON.stringify(unjoinedList.json.result?.tools)).not.toMatch(
+      /(?:org|room)_[0-9a-f]{32}/,
+    );
+    const unjoinedTools =
+      (unjoinedList.json.result?.tools as Array<{ name: string; description: string }>) ?? [];
+    for (const tool of unjoinedTools) {
+      if (tool.name === "room_join") continue;
+      expect(tool.description).toContain("session: { bearer, employee_id }");
+      expect(tool.description.toLowerCase()).toContain("permission");
+      expect(tool.description.toLowerCase()).toContain(
+        tool.name === "room_whoami" ? "before joining" : "join first with room_join",
+      );
+    }
 
     const unjoinedWhoami = await mcpPost({
       jsonrpc: "2.0",
@@ -225,7 +262,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     });
     expect(unjoinedSay.json.result?.isError).toBe(true);
     expect((unjoinedSay.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
-      "FORBIDDEN",
+      "NOT_JOINED",
     );
 
     const eng = await setupRoomWithEmployee("MCP Role Full", "employee");
@@ -240,26 +277,8 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     const engNames = ((engList.json.result?.tools as Array<{ name: string }>) ?? []).map(
       (t) => t.name,
     );
-    expect(engNames.sort()).toEqual([
-      "artifact_download",
-      "artifact_submit",
-      "artifact_upload",
-      "lease_acquire",
-      "lease_list",
-      "lease_release",
-      "lease_renew",
-      "room_context",
-      "room_history",
-      "room_leave",
-      "room_say",
-      "room_wait",
-      "room_whoami",
-      "session_end",
-      "task_claim",
-      "task_create",
-      "task_list",
-      "task_update",
-    ]);
+    expect(engNames.sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
+    expect(engList.json.result?.tools).toEqual(unjoinedList.json.result?.tools);
 
     const ro = await setupRoomWithEmployee("MCP Role ReadOnly", "readonly");
     const roSession = await openBrowserSession(ro.org, ro.employee.id, ["room.read"]);
@@ -270,16 +289,8 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     const roNames = ((roList.json.result?.tools as Array<{ name: string }>) ?? []).map(
       (t) => t.name,
     );
-    expect(roNames.sort()).toEqual([
-      "lease_list",
-      "room_context",
-      "room_history",
-      "room_leave",
-      "room_wait",
-      "room_whoami",
-      "session_end",
-    ]);
-    expect(roNames).not.toContain("room_say");
+    expect(roNames.sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
+    expect(roList.json.result?.tools).toEqual(unjoinedList.json.result?.tools);
 
     const roSay = await mcpPost(
       {
@@ -294,9 +305,25 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       authHeaders(roSession.token, ro.employee.id),
     );
     expect(roSay.json.result?.isError).toBe(true);
-    expect((roSay.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
-      "FORBIDDEN",
+    const roSayError = roSay.json.result?.structuredContent as Record<string, unknown>;
+    expect(roSayError.code).toBe("FORBIDDEN");
+    expect(roSayError.permission).toBe("room.message.send");
+
+    const roTaskCreate = await mcpPost(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "task_create", arguments: {} },
+      },
+      authHeaders(roSession.token, ro.employee.id),
     );
+    const roTaskCreateError = roTaskCreate.json.result?.structuredContent as Record<
+      string,
+      unknown
+    >;
+    expect(roTaskCreateError.code).toBe("FORBIDDEN");
+    expect(roTaskCreateError.permission).toBe("task.create");
   });
 
   it("handles room_join for bad, expired, valid, and replayed join codes", async () => {
@@ -399,7 +426,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
   });
 
-  it("rejects revoked bearer with -32001 SESSION_INVALID and cross-org room access with FORBIDDEN", async () => {
+  it("rejects revoked bearer with -32001 NOT_AUTHENTICATED and cross-org room access with FORBIDDEN", async () => {
     const orgA = await setupRoomWithEmployee("MCP Org A", "employee");
     const orgB = await setupRoomWithEmployee("MCP Org B", "employee");
     const sessionA = await openBrowserSession(orgA.org, orgA.employee.id);
@@ -438,7 +465,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
     expect(revoked.status).toBe(401);
     expect(revoked.json.error?.code).toBe(-32001);
-    expect(revoked.json.error?.data?.code).toBe("SESSION_INVALID");
+    expect(revoked.json.error?.data?.code).toBe("NOT_AUTHENTICATED");
   });
 
   it("supports room_say idempotency, session fallback arg, room_history, multi-room room_leave, and session_end", async () => {
@@ -608,7 +635,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
     expect(afterEnd.status).toBe(401);
     expect(afterEnd.json.error?.code).toBe(-32001);
-    expect(afterEnd.json.error?.data?.code).toBe("SESSION_INVALID");
+    expect(afterEnd.json.error?.data?.code).toBe("NOT_AUTHENTICATED");
   });
 
   it("handles room_wait immediate backlog, live wake < 2s, timeout [], truncated window, and waiter cap / poll floor", async () => {
@@ -823,7 +850,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
     await unjoinedClient.connect(unjoinedTransport);
     const initialTools = await unjoinedClient.listTools();
-    expect(initialTools.tools.map((t) => t.name).sort()).toEqual(["room_join", "room_whoami"]);
+    expect(initialTools.tools.map((t) => t.name).sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
 
     const joinedRes = await unjoinedClient.callTool({
       name: "room_join",
@@ -834,8 +861,13 @@ describe("MCP Gateway v1 — M1 room tools", () => {
         client: { name: "sdk-test-client", version: "1.32.2" },
       },
     });
-    const joinPayload = joinedRes.structuredContent as { bearer: string; employee_id: string };
+    const joinPayload = joinedRes.structuredContent as {
+      bearer: string;
+      employee_id: string;
+      instructions: string;
+    };
     expect(joinPayload.employee_id).toBe(employee.id);
+    expect(joinPayload.instructions).toContain("session: { bearer, employee_id }");
     await unjoinedClient.close();
 
     const joinedClient = new Client({ name: "sdk-test-client", version: "1.32.2" });
@@ -847,26 +879,8 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     });
     await joinedClient.connect(joinedTransport);
     const joinedTools = await joinedClient.listTools();
-    expect(joinedTools.tools.map((t) => t.name).sort()).toEqual([
-      "artifact_download",
-      "artifact_submit",
-      "artifact_upload",
-      "lease_acquire",
-      "lease_list",
-      "lease_release",
-      "lease_renew",
-      "room_context",
-      "room_history",
-      "room_leave",
-      "room_say",
-      "room_wait",
-      "room_whoami",
-      "session_end",
-      "task_claim",
-      "task_create",
-      "task_list",
-      "task_update",
-    ]);
+    expect(joinedTools.tools.map((t) => t.name).sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
+    expect(joinedTools.tools).toEqual(initialTools.tools);
 
     const sayRes = await joinedClient.callTool({
       name: "room_say",

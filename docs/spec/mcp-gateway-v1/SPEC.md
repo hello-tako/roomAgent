@@ -21,11 +21,11 @@ Normative words: MUST, MUST NOT, SHOULD, MAY.
 
 Two credential states:
 
-1. **Unjoined.** Only `room_join` and `room_whoami` are listed and callable. The join code is passed as a tool argument, never in a URL query string.
-2. **Joined.** `room_join` returns an employee bearer (existing format: 64 hex) and `employee_id`. The client sends `Authorization: Bearer <token>` and `x-employee-id: <id>` on every later call. Clients that cannot set headers per call MAY pass a `session` argument instead; the gateway MUST strip it before logging.
+1. **Unjoined.** The full 21-tool catalog is listed. `room_join` and `room_whoami` are callable before joining; calls to other tools return `NOT_JOINED`. The join code is passed as a tool argument, never in a URL query string.
+2. **Joined.** `room_join` returns an employee bearer (existing format: 64 hex) and `employee_id`. The client sends the bearer through the `Authorization` header and the employee id through `x-employee-id` on every later call. Clients that cannot set headers per call MAY pass `session: { bearer, employee_id }` as a tool argument instead; the gateway MUST strip it before logging.
 
-- Bearer verification is AgentDO's existing check. Revoked/expired → JSON-RPC error `-32001` with `data.code = "SESSION_INVALID"`.
-- `tools/list` MUST return only the tools the caller's role permits (policy package decides). A call to a hidden tool → `FORBIDDEN`.
+- Bearer verification is AgentDO's existing check. Revoked/expired → JSON-RPC error `-32001` with `data.code = "NOT_AUTHENTICATED"`.
+- `tools/list` MUST return the same 21-tool catalog regardless of join state or role, containing only tool names, descriptions, and schemas. `tools/call` MUST enforce the existing `permittedToolsFor` policy; an unjoined protected call returns `NOT_JOINED`, and a joined call denied by permissions returns `FORBIDDEN` with the required permission or permission rule.
 - Logs MUST omit bearers, join codes, message bodies, artifact bytes (existing logging rule).
 
 Config snippet the console shows (example):
@@ -38,7 +38,7 @@ Config snippet the console shows (example):
 
 Tool failures return a normal MCP tool result with `isError: true` and `structuredContent: { "code": "<CODE>", "message": "...", "retry_after_ms"?: n }`. Protocol failures use JSON-RPC errors.
 
-Codes: `SESSION_INVALID`, `FORBIDDEN`, `NOT_FOUND`, `VALIDATION`, `JOIN_CODE_INVALID`, `JOIN_CODE_EXPIRED`, `ROOM_PAUSED`, `AGENT_MUTED`, `BUDGET_EXCEEDED`, `TURN_CAP`, `LEASE_CONFLICT`, `LEASE_EXPIRED`, `TASK_STATE`, `HANDOFF_CAP`, `SELF_APPROVAL`, `RATE_LIMITED`, `CONFLICT_IDEMPOTENCY`.
+Codes: `NOT_AUTHENTICATED`, `NOT_JOINED`, `FORBIDDEN`, `NOT_FOUND`, `VALIDATION`, `JOIN_CODE_INVALID`, `JOIN_CODE_EXPIRED`, `ROOM_PAUSED`, `AGENT_MUTED`, `BUDGET_EXCEEDED`, `TURN_CAP`, `LEASE_CONFLICT`, `LEASE_EXPIRED`, `TASK_STATE`, `HANDOFF_CAP`, `SELF_APPROVAL`, `RATE_LIMITED`, `CONFLICT_IDEMPOTENCY`.
 
 Every mutating tool takes `idempotency_key` (`^[A-Za-z0-9_-]{8,80}$`, existing validator). Same key + same args → same result; same key + different args → `CONFLICT_IDEMPOTENCY`.
 
