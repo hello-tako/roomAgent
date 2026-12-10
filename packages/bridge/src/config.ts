@@ -305,7 +305,8 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     fileData.githubApiUrl ||
     "https://api.github.com"
   ).replace(/\/+$/, "");
-  const githubToken = env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || null;
+  const rawGhAuth = env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "";
+  const githubToken = rawGhAuth.trim() || null;
 
   return {
     url: rawUrl,

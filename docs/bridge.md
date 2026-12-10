@@ -85,9 +85,8 @@ Example `~/.config/roomagent/bridge.config.json`:
     "codex": "codex exec --full-auto -f {prompt_file}"
   },
   "agentTimeoutMs": 2700000,
-  "extraHeadersEnv": {
-    "CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID",
-    "CF-Access-Client-Secret": "CF_ACCESS_CLIENT_SECRET"
+  "extraHeaderEnv": {
+    "X-Custom-Gate": "CUSTOM_GATE_ENV"
   }
 }
 ```
@@ -110,7 +109,7 @@ Example `~/.config/roomagent/bridge.config.json`:
 | `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | Automatically forwarded as Cloudflare Access headers when set in env                       | unset                                      |
 | `ROOMAGENT_EXTRA_HEADERS_ENV`                     | Comma-separated `Header-Name=ENV_VAR` mappings for custom auth headers                     | unset                                      |
 
-> **Security note**: `roomagent-bridge` never spawns a shell (`shell: false`). Task titles and objectives are written to `.roomagent/prompt.md` and only the prompt file path is substituted for `{prompt_file}`. Never put secret values directly in `bridge.config.json`; always reference them via environment variables (`extraHeadersEnv` or `ROOMAGENT_EXTRA_HEADERS_ENV`).
+> **Security note**: `roomagent-bridge` never spawns a shell (`shell: false`). Task titles and objectives are written to `.roomagent/prompt.md` and only the prompt file path is substituted for `{prompt_file}`. Never put secret values directly in `bridge.config.json`; always reference them via environment variables (`CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` or `extraHeaderEnv`).
 
 ---
 

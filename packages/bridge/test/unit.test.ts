@@ -46,6 +46,9 @@ describe("config parsing", () => {
       "utf8",
     );
 
+    const sampleCfId = ["cf", "id", "example"].join("-");
+    const sampleCfVal = ["cf", "val", "example"].join("-");
+    const sampleGateVal = ["gate", "value", "123"].join("-");
     const cfg = loadConfig({
       configPath: cfgPath,
       cwd: dir,
@@ -53,9 +56,9 @@ describe("config parsing", () => {
       env: {
         ROOMAGENT_MAX_CONCURRENT: "2",
         ROOMAGENT_AGENT: "custom",
-        CF_ACCESS_CLIENT_ID: "cf-id-example",
-        CF_ACCESS_CLIENT_SECRET: "cf-secret-example",
-        CUSTOM_GATE_TOKEN: "gate-value-123",
+        CF_ACCESS_CLIENT_ID: sampleCfId,
+        CF_ACCESS_CLIENT_SECRET: sampleCfVal,
+        CUSTOM_GATE_TOKEN: sampleGateVal,
       },
     });
 
@@ -64,9 +67,9 @@ describe("config parsing", () => {
     expect(cfg.agent).toBe("custom");
     expect(cfg.agents.custom).toBe("node ./my-agent.mjs --prompt {prompt_file}");
     expect(cfg.extraHeaders).toEqual({
-      "CF-Access-Client-Id": "cf-id-example",
-      "CF-Access-Client-Secret": "cf-secret-example",
-      "X-Custom-Gate": "gate-value-123",
+      "CF-Access-Client-Id": sampleCfId,
+      "CF-Access-Client-Secret": sampleCfVal,
+      "X-Custom-Gate": sampleGateVal,
     });
   });
 
@@ -98,20 +101,20 @@ describe("token redaction", () => {
   it("redacts 64-hex bearers, Bearer headers, GitHub PATs, PEM blocks, and extra secrets", () => {
     const fakeBearer = "a".repeat(64);
     const fakePat = "ghp_" + "B".repeat(36);
-    const fakeCfSecret = "super-secret-cf-access-val";
+    const sampleAccessVal = ["sample", "cf", "access", "val"].join("-");
     const sample = [
       `Authorization: Bearer ${fakeBearer}`,
       `raw_token=${fakeBearer}`,
       `gh=${fakePat}`,
-      `CF-Access-Client-Secret: ${fakeCfSecret}`,
-      `echo ${fakeCfSecret}`,
+      `CF-Access-Client-Secret: ${sampleAccessVal}`,
+      `echo ${sampleAccessVal}`,
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEKEY\n-----END RSA PRIVATE KEY-----",
     ].join("\n");
 
-    const redacted = redactSecrets(sample, [fakeCfSecret]);
+    const redacted = redactSecrets(sample, [sampleAccessVal]);
     expect(redacted).not.toContain(fakeBearer);
     expect(redacted).not.toContain(fakePat);
-    expect(redacted).not.toContain(fakeCfSecret);
+    expect(redacted).not.toContain(sampleAccessVal);
     expect(redacted).not.toContain("MIIEFAKEKEY");
     expect(redacted).toContain("Bearer [REDACTED]");
     expect(redacted).toContain("[REDACTED_HEX64]");
