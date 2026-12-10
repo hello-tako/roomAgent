@@ -1,6 +1,7 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Cpu,
   Hash,
   Kanban,
   LogOut,
@@ -9,47 +10,76 @@ import {
   Moon,
   PanelRight,
   Plus,
+  Rocket,
   Search,
+  Settings,
+  ShieldCheck,
   Sun,
   UserPlus,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { NavLink, Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
-  bootstrapLocalFixture,
-  createHumanSession,
+  NavLink,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router-dom";
+import {
   createRoom,
   fetchMe,
-  listAccessOrganizations,
   listEmployees,
   listLeases,
   listRooms,
   type EmployeeSummary,
 } from "./api";
+import { AgentFleetDeck } from "./components/AgentFleetDeck";
 import { CommandPalette } from "./components/CommandPalette";
 import { JoinCodeModal } from "./components/JoinCodeModal";
 import { RoomTimeline } from "./components/RoomTimeline";
 import { TaskBoard } from "./components/TaskBoard";
-import { AgentAvatar, BrandMark, ErrorBanner } from "./components/ui/Primitives";
+import { AgentAvatar, BrandMark, RuntimeBadge } from "./components/ui/Primitives";
+import { resolveAgentBrand, type AgentBrandId } from "./lib/agent-brands";
 import { useTheme } from "./lib/theme";
 import { useToast } from "./lib/toast";
+import { AuthPages } from "./pages/AuthPages";
 import {
   clearHuman,
   getHuman,
   humanExpired,
-  setHuman,
   setUnauthorizedHandler,
   subscribe,
   type HumanSession,
 } from "./session";
 
-const LOCAL_FIXTURE = import.meta.env.VITE_LOCAL_FIXTURE === "true";
+const AdminConsolePage = lazy(() =>
+  import("./pages/AdminConsolePage").then((m) => ({ default: m.AdminConsolePage })),
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const OnboardingWizardPage = lazy(() =>
+  import("./pages/OnboardingWizardPage").then((m) => ({ default: m.OnboardingWizardPage })),
+);
 
 function useHumanSession(): HumanSession | null {
   const [session, setSession] = useState<HumanSession | null>(() => getHuman());
   useEffect(() => subscribe(() => setSession(getHuman())), []);
   return session && !humanExpired(session) ? session : null;
+}
+
+function PageFallback() {
+  return (
+    <div className="flex flex-1 items-center justify-center p-8">
+      <div className="w-full max-w-md space-y-3">
+        <div className="skeleton h-6 w-48" />
+        <div className="skeleton h-28 w-full" />
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -65,179 +95,66 @@ export function App() {
 
   if (!session) {
     return (
-      <AuthGate
-        sessionExpired={sessionExpiredNotice}
-        onSignedIn={() => setSessionExpiredNotice(false)}
-      />
+      <Routes>
+        <Route
+          path="/login"
+          element={
+            <AuthPages
+              view="login"
+              sessionExpired={sessionExpiredNotice}
+              onSignedIn={() => setSessionExpiredNotice(false)}
+            />
+          }
+        />
+        <Route
+          path="/signup"
+          element={
+            <AuthPages
+              view="signup"
+              sessionExpired={sessionExpiredNotice}
+              onSignedIn={() => setSessionExpiredNotice(false)}
+            />
+          }
+        />
+        <Route
+          path="/forgot-password"
+          element={
+            <AuthPages
+              view="forgot-password"
+              sessionExpired={sessionExpiredNotice}
+              onSignedIn={() => setSessionExpiredNotice(false)}
+            />
+          }
+        />
+        <Route
+          path="*"
+          element={
+            <AuthPages
+              view="login"
+              sessionExpired={sessionExpiredNotice}
+              onSignedIn={() => setSessionExpiredNotice(false)}
+            />
+          }
+        />
+      </Routes>
     );
   }
 
   return <ConsoleShell session={session} />;
 }
 
-function AuthGate({
-  sessionExpired,
-  onSignedIn,
-}: {
-  sessionExpired: boolean;
-  onSignedIn: () => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [orgs, setOrgs] = useState<Array<{ id: string; name: string; status: string }>>([]);
-
-  useEffect(() => {
-    if (LOCAL_FIXTURE && !sessionExpired) {
-      let active = true;
-      setBusy(true);
-      bootstrapLocalFixture()
-        .then((res) => {
-          if (!active) return;
-          setHuman({
-            orgId: res.organization.id,
-            token: res.human.token,
-            expiresAt: res.human.expires_at,
-            displayName: res.human.display_name,
-          });
-          onSignedIn();
-        })
-        .catch((err: unknown) => {
-          if (!active) return;
-          setError(err instanceof Error ? err.message : "Local fixture bootstrap failed.");
-        })
-        .finally(() => {
-          if (active) setBusy(false);
-        });
-      return () => {
-        active = false;
-      };
-    }
-
-    if (!LOCAL_FIXTURE) {
-      listAccessOrganizations()
-        .then((res) => setOrgs(res.organizations))
-        .catch((err: unknown) => {
-          setError(err instanceof Error ? err.message : "Could not load Cloudflare Access orgs.");
-        });
-    }
-    return undefined;
-  }, [sessionExpired, onSignedIn]);
-
-  async function signInLocal() {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await bootstrapLocalFixture();
-      setHuman({
-        orgId: res.organization.id,
-        token: res.human.token,
-        expiresAt: res.human.expires_at,
-        displayName: res.human.display_name,
-      });
-      onSignedIn();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Local fixture bootstrap failed.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function signInAccess(orgId: string) {
-    setBusy(true);
-    setError(null);
-    try {
-      const created = await createHumanSession(orgId);
-      setHuman({
-        orgId,
-        token: created.token,
-        expiresAt: created.expires_at,
-        displayName: "Operator",
-      });
-      const me = await fetchMe(orgId);
-      setHuman({
-        orgId,
-        token: created.token,
-        expiresAt: created.expires_at,
-        displayName: me.display_name,
-      });
-      onSignedIn();
-    } catch (err) {
-      clearHuman();
-      setError(err instanceof Error ? err.message : "Sign-in failed.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] px-4 py-10">
-      <div className="w-full max-w-md rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-7 shadow-xl">
-        <div className="flex items-center gap-3">
-          <BrandMark size={32} />
-          <div>
-            <h1 className="m-0 text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-              roomAgent Console
-            </h1>
-            <p className="m-0 text-[12.5px] text-[var(--text-muted)]">
-              {LOCAL_FIXTURE
-                ? "Local fixture mode · bearer stays in memory only"
-                : "Sign in with your Cloudflare Access organization"}
-            </p>
-          </div>
-        </div>
-
-        <div className="mt-5 space-y-3">
-          {sessionExpired && (
-            <ErrorBanner message="Your session expired (401 / NO_JWT). Sign in again to continue." />
-          )}
-          {error && <ErrorBanner message={error} />}
-
-          {LOCAL_FIXTURE ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void signInLocal()}
-              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-              className="w-full rounded-lg px-4 py-2.5 text-[13.5px] font-semibold hover:opacity-90 disabled:opacity-50"
-            >
-              {busy ? "Bootstrapping local demo…" : "Enter local demo"}
-            </button>
-          ) : (
-            <div className="space-y-2">
-              {orgs.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-[var(--border-default)] p-4 text-center text-[12.5px] text-[var(--text-muted)]">
-                  No organizations available for this Cloudflare Access identity.
-                </div>
-              ) : (
-                orgs.map((org) => (
-                  <button
-                    key={org.id}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void signInAccess(org.id)}
-                    style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                    className="w-full rounded-lg px-4 py-2.5 text-[13.5px] font-semibold hover:opacity-90 disabled:opacity-50"
-                  >
-                    Sign in to {org.name}
-                  </button>
-                ))
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function ConsoleShell({ session }: { session: HumanSession }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const location = useLocation();
   const { theme, toggleTheme } = useTheme();
   const { pushToast } = useToast();
 
   const [newRoomName, setNewRoomName] = useState("");
   const [joinOpen, setJoinOpen] = useState(false);
+  const [joinInitialPreset, setJoinInitialPreset] = useState<AgentBrandId>("claude");
+  const [joinInitialEmployeeId, setJoinInitialEmployeeId] = useState<string | undefined>(undefined);
+  const [fleetDeckOpen, setFleetDeckOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showRightPanel, setShowRightPanel] = useState(true);
@@ -303,18 +220,25 @@ function ConsoleShell({ session }: { session: HumanSession }) {
     return map;
   }, [orgLeasesQuery.data?.leases]);
 
-  const activeRoomMatch = window.location.pathname.match(/^\/rooms\/([^/]+)/);
+  const activeRoomMatch = location.pathname.match(/^\/rooms\/([^/]+)/);
   const currentRoomId = activeRoomMatch?.[1] ?? null;
   const currentRoomName = rooms.find((r) => r.id === currentRoomId)?.name;
+  const isRoomRoute = Boolean(currentRoomId);
+
+  function openJoinWithPreset(preset: AgentBrandId = "claude", empId?: string) {
+    setJoinInitialPreset(preset);
+    setJoinInitialEmployeeId(empId);
+    setJoinOpen(true);
+  }
 
   const sidebarContent = (
     <div className="flex h-full flex-col">
       {/* Brand + Org header */}
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <BrandMark size={26} />
+          <BrandMark size={28} />
           <div className="min-w-0">
-            <div className="truncate text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <div className="truncate text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]">
               roomAgent
             </div>
             <div className="truncate text-[11.5px] text-[var(--text-muted)]">{orgName}</div>
@@ -330,7 +254,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
         </button>
       </div>
 
-      {/* Rooms & Agents scrollable nav */}
+      {/* Rooms, SaaS Management, & Agents scrollable nav */}
       <div className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
         {/* Rooms list */}
         <div>
@@ -399,45 +323,132 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           </form>
         </div>
 
-        {/* Agents online list matching Mockup #2 */}
+        {/* Workspace & SaaS Management Links */}
+        <div>
+          <div className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
+            Workspace
+          </div>
+          <ul className="m-0 list-none space-y-0.5 p-0">
+            <li>
+              <NavLink
+                to="/admin"
+                data-testid="nav-admin"
+                onClick={() => setMobileNavOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[13px] no-underline transition-colors ${
+                    isActive
+                      ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`
+                }
+              >
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                <span>Admin Center</span>
+              </NavLink>
+            </li>
+            <li>
+              <NavLink
+                to="/settings"
+                data-testid="nav-settings"
+                onClick={() => setMobileNavOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[13px] no-underline transition-colors ${
+                    isActive
+                      ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`
+                }
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]" />
+                <span>Console Settings</span>
+              </NavLink>
+            </li>
+            <li>
+              <NavLink
+                to="/onboarding"
+                data-testid="nav-onboarding"
+                onClick={() => setMobileNavOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[13px] no-underline transition-colors ${
+                    isActive
+                      ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`
+                }
+              >
+                <Rocket className="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]" />
+                <span>Onboarding Guide</span>
+              </NavLink>
+            </li>
+          </ul>
+        </div>
+
+        {/* Agents online list with canonical logos & runtime badges */}
         <div>
           <div className="mb-2 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
             <span>Agents ({employees.length})</span>
-            <button
-              type="button"
-              onClick={() => setJoinOpen(true)}
-              aria-label="Invite agent"
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setFleetDeckOpen(true)}
+                title="Open Agent Fleet & Runtime Matrix"
+                className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+              >
+                Fleet
+              </button>
+              <button
+                type="button"
+                onClick={() => openJoinWithPreset("claude")}
+                aria-label="Invite agent"
+                className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="space-y-1">
             {employees.map((emp) => {
               const leasesCount = leaseCountByEmployee.get(emp.id) ?? 0;
+              const brand = resolveAgentBrand(emp.display_name, emp.id);
               return (
                 <div
                   key={emp.id}
-                  className="flex items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  onClick={() => setFleetDeckOpen(true)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") setFleetDeckOpen(true);
+                  }}
+                  className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
                 >
-                  <AgentAvatar employeeId={emp.id} name={emp.display_name} size="sm" />
+                  <AgentAvatar
+                    employeeId={emp.id}
+                    name={emp.display_name}
+                    size="sm"
+                    showOnlineRing={emp.online}
+                  />
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                        {emp.display_name}
+                      </span>
+                      <RuntimeBadge brand={brand} />
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                       <span
-                        className="h-2 w-2 shrink-0 rounded-full"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full"
                         style={{
                           backgroundColor: emp.online
                             ? "var(--status-success)"
                             : "var(--status-idle)",
                         }}
                       />
-                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                        {emp.display_name}
+                      <span>{brand.shortName}</span>
+                      <span>·</span>
+                      <span>
+                        {leasesCount} {leasesCount === 1 ? "lease" : "leases"}
                       </span>
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      {leasesCount} {leasesCount === 1 ? "lease" : "leases"}
                     </div>
                   </div>
                 </div>
@@ -447,11 +458,24 @@ function ConsoleShell({ session }: { session: HumanSession }) {
         </div>
       </div>
 
-      {/* Bottom Invite CTA */}
-      <div className="border-t border-[var(--border-subtle)] p-3">
+      {/* Bottom Invite & Fleet Actions */}
+      <div className="space-y-2 border-t border-[var(--border-subtle)] p-3">
         <button
           type="button"
-          onClick={() => setJoinOpen(true)}
+          onClick={() => setFleetDeckOpen(true)}
+          data-testid="open-fleet-deck"
+          className="flex w-full items-center justify-between rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>Agent Fleet &amp; Runtimes</span>
+          </span>
+          <span className="font-mono text-[10.5px] text-[var(--text-muted)]">10</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openJoinWithPreset("claude")}
           style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13px] font-semibold hover:opacity-90"
         >
@@ -465,7 +489,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden w-[250px] shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] lg:block">
+      <aside className="hidden w-[264px] shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] lg:block">
         {sidebarContent}
       </aside>
 
@@ -477,7 +501,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
             onClick={() => setMobileNavOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-[270px] max-w-[85vw] border-r border-[var(--border-default)] bg-[var(--bg-sidebar)]">
+          <aside className="relative z-10 w-[274px] max-w-[85vw] border-r border-[var(--border-default)] bg-[var(--bg-sidebar)]">
             {sidebarContent}
           </aside>
         </div>
@@ -497,35 +521,45 @@ function ConsoleShell({ session }: { session: HumanSession }) {
               <Menu className="h-4 w-4" />
             </button>
 
-            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab("timeline");
-                  setSelectedTaskId(null);
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
-                  activeTab === "timeline"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <MessageSquare className="h-3.5 w-3.5" />
-                <span>Room</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("tasks")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
-                  activeTab === "tasks"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Kanban className="h-3.5 w-3.5" />
-                <span>Tasks &amp; Approvals</span>
-              </button>
-            </div>
+            {isRoomRoute ? (
+              <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("timeline");
+                    setSelectedTaskId(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
+                    activeTab === "timeline"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  <span>Room</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("tasks")}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
+                    activeTab === "tasks"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Kanban className="h-3.5 w-3.5" />
+                  <span>Tasks &amp; Approvals</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
+                {location.pathname.startsWith("/admin")
+                  ? "Admin Control Center"
+                  : location.pathname.startsWith("/settings")
+                    ? "Console Settings"
+                    : "Workspace Onboarding"}
+              </div>
+            )}
           </div>
 
           {/* Center Cmd+K Search Trigger */}
@@ -538,14 +572,14 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">Search rooms, tasks, or actions…</span>
+              <span className="truncate">Search rooms, admin, settings, or runtimes…</span>
             </span>
             <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px]">
               ⌘K
             </kbd>
           </button>
 
-          {/* Right Controls: Theme Toggle, Context Panel Toggle, User Menu */}
+          {/* Right Controls: Agent Fleet Deck, Theme Toggle, Context Panel Toggle, User Menu */}
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -558,6 +592,17 @@ function ConsoleShell({ session }: { session: HumanSession }) {
 
             <button
               type="button"
+              onClick={() => setFleetDeckOpen(true)}
+              aria-label="Open Agent Fleet Deck"
+              title="Agent Fleet & Runtime Matrix"
+              className="hidden h-8 items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:inline-flex"
+            >
+              <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>Fleet</span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleTheme}
               data-testid="theme-toggle"
               aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
@@ -566,18 +611,20 @@ function ConsoleShell({ session }: { session: HumanSession }) {
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowRightPanel((prev) => !prev)}
-              aria-label={showRightPanel ? "Hide context panel" : "Show context panel"}
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
-                showRightPanel
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <PanelRight className="h-4 w-4" />
-            </button>
+            {isRoomRoute && (
+              <button
+                type="button"
+                onClick={() => setShowRightPanel((prev) => !prev)}
+                aria-label={showRightPanel ? "Hide context panel" : "Show context panel"}
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
+                  showRightPanel
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                <PanelRight className="h-4 w-4" />
+              </button>
+            )}
 
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
@@ -600,7 +647,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                   align="end"
                   sideOffset={6}
                   style={{ boxShadow: "var(--shadow-dropdown)" }}
-                  className="z-50 min-w-[180px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 text-[13px]"
+                  className="z-50 min-w-[205px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 text-[13px]"
                 >
                   <div className="px-2.5 py-1.5 text-[11.5px] text-[var(--text-muted)]">
                     Signed in as{" "}
@@ -608,7 +655,32 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                   </div>
                   <DropdownMenu.Separator className="my-1 h-px bg-[var(--border-subtle)]" />
                   <DropdownMenu.Item
-                    onSelect={() => clearHuman()}
+                    onSelect={() => void navigate("/admin")}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[var(--text-secondary)] outline-none hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    Admin Center
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    onSelect={() => void navigate("/settings")}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[var(--text-secondary)] outline-none hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    Console Settings
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    onSelect={() => void navigate("/onboarding")}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[var(--text-secondary)] outline-none hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Rocket className="h-3.5 w-3.5" />
+                    Onboarding Guide
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator className="my-1 h-px bg-[var(--border-subtle)]" />
+                  <DropdownMenu.Item
+                    onSelect={() => {
+                      clearHuman();
+                      void navigate("/login");
+                    }}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[var(--status-danger-fg)] outline-none hover:bg-[var(--status-danger-bg)]"
                   >
                     <LogOut className="h-3.5 w-3.5" />
@@ -622,42 +694,81 @@ function ConsoleShell({ session }: { session: HumanSession }) {
 
         {/* Active Route View */}
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <Routes>
-            <Route
-              path="/"
-              element={
-                rooms[0] ? (
-                  <Navigate to={`/rooms/${rooms[0].id}`} replace />
-                ) : (
-                  <div className="flex flex-1 items-center justify-center p-6 text-[13.5px] text-[var(--text-muted)]">
-                    Create or select a room from the sidebar to begin.
-                  </div>
-                )
-              }
-            />
-            <Route
-              path="/rooms/:roomId"
-              element={
-                <RoomWorkspace
-                  orgId={session.orgId}
-                  employees={employees}
-                  canApproveArtifacts={isOwner || permissions.includes("artifact.approve")}
-                  currentUserId={meQuery.data?.user_id}
-                  tab={activeTab}
-                  showRightPanel={showRightPanel}
-                  onToggleRightPanel={() => setShowRightPanel((prev) => !prev)}
-                  selectedTaskId={selectedTaskId}
-                  onSelectTask={(taskId) => {
-                    setSelectedTaskId(taskId);
-                    if (taskId) setActiveTab("tasks");
-                  }}
-                  createTaskOpen={createTaskOpen}
-                  onCreateTaskOpenChange={setCreateTaskOpen}
-                  onOpenJoin={() => setJoinOpen(true)}
-                />
-              }
-            />
-          </Routes>
+          <Suspense fallback={<PageFallback />}>
+            <Routes>
+              <Route
+                path="/"
+                element={
+                  rooms[0] ? (
+                    <Navigate to={`/rooms/${rooms[0].id}`} replace />
+                  ) : (
+                    <div className="flex flex-1 items-center justify-center p-6 text-[13.5px] text-[var(--text-muted)]">
+                      Create or select a room from the sidebar to begin.
+                    </div>
+                  )
+                }
+              />
+              <Route
+                path="/rooms/:roomId"
+                element={
+                  <RoomWorkspace
+                    orgId={session.orgId}
+                    employees={employees}
+                    canApproveArtifacts={isOwner || permissions.includes("artifact.approve")}
+                    currentUserId={meQuery.data?.user_id}
+                    tab={activeTab}
+                    showRightPanel={showRightPanel}
+                    onToggleRightPanel={() => setShowRightPanel((prev) => !prev)}
+                    selectedTaskId={selectedTaskId}
+                    onSelectTask={(taskId) => {
+                      setSelectedTaskId(taskId);
+                      if (taskId) setActiveTab("tasks");
+                    }}
+                    createTaskOpen={createTaskOpen}
+                    onCreateTaskOpenChange={setCreateTaskOpen}
+                    onOpenJoin={() => openJoinWithPreset("claude")}
+                  />
+                }
+              />
+              <Route
+                path="/admin"
+                element={
+                  <AdminConsolePage
+                    orgId={session.orgId}
+                    me={meQuery.data}
+                    rooms={rooms}
+                    employees={employees}
+                    leases={orgLeasesQuery.data?.leases ?? []}
+                    onOpenJoinWithPreset={(preset, empId) => openJoinWithPreset(preset, empId)}
+                  />
+                }
+              />
+              <Route
+                path="/settings"
+                element={
+                  <SettingsPage
+                    orgId={session.orgId}
+                    me={meQuery.data}
+                    sessionExpiresAt={session.expiresAt}
+                    onOpenFleetDeck={() => setFleetDeckOpen(true)}
+                  />
+                }
+              />
+              <Route
+                path="/onboarding"
+                element={
+                  <OnboardingWizardPage
+                    orgId={session.orgId}
+                    me={meQuery.data}
+                    rooms={rooms}
+                    employees={employees}
+                    onOpenJoinWithPreset={(preset, empId) => openJoinWithPreset(preset, empId)}
+                  />
+                }
+              />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
         </main>
       </div>
 
@@ -668,6 +779,8 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           roomId={currentRoomId}
           roomName={currentRoomName}
           employees={employees}
+          initialPreset={joinInitialPreset}
+          initialEmployeeId={joinInitialEmployeeId}
           onClose={() => setJoinOpen(false)}
           onMemberAdded={() => {
             void queryClient.invalidateQueries({ queryKey: ["room", session.orgId] });
@@ -675,6 +788,16 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           }}
         />
       )}
+
+      {/* Agent Fleet & Runtime Architecture Deck */}
+      <AgentFleetDeck
+        open={fleetDeckOpen}
+        onOpenChange={setFleetDeckOpen}
+        orgId={session.orgId}
+        employees={employees}
+        leases={orgLeasesQuery.data?.leases ?? []}
+        onInviteWithPreset={(preset, empId) => openJoinWithPreset(preset, empId)}
+      />
 
       {/* Command Palette (Cmd+K) */}
       <CommandPalette
@@ -692,11 +815,15 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           setSelectedTaskId(null);
           setCreateTaskOpen(true);
         }}
-        onInviteAgent={() => setJoinOpen(true)}
+        onInviteAgent={() => openJoinWithPreset("claude")}
+        onOpenFleetDeck={() => setFleetDeckOpen(true)}
         onCreateRoom={() => {
           setMobileNavOpen(true);
           window.setTimeout(() => newRoomInputRef.current?.focus(), 50);
         }}
+        onOpenAdmin={() => void navigate("/admin")}
+        onOpenSettings={() => void navigate("/settings")}
+        onOpenOnboarding={() => void navigate("/onboarding")}
       />
     </div>
   );

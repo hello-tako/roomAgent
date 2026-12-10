@@ -1,5 +1,16 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { Hash, Moon, Plus, Search, Sun, UserPlus } from "lucide-react";
+import {
+  Cpu,
+  Hash,
+  Moon,
+  Plus,
+  Rocket,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sun,
+  UserPlus,
+} from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { RoomSummary } from "../api";
 import { useTheme } from "../lib/theme";
@@ -14,7 +25,11 @@ interface CommandPaletteProps {
   onSelectRoom: (roomId: string) => void;
   onCreateTask: () => void;
   onInviteAgent: () => void;
+  onOpenFleetDeck: () => void;
   onCreateRoom: () => void;
+  onOpenAdmin: () => void;
+  onOpenSettings: () => void;
+  onOpenOnboarding: () => void;
 }
 
 interface PaletteAction {
@@ -35,7 +50,11 @@ export function CommandPalette({
   onSelectRoom,
   onCreateTask,
   onInviteAgent,
+  onOpenFleetDeck,
   onCreateRoom,
+  onOpenAdmin,
+  onOpenSettings,
+  onOpenOnboarding,
 }: CommandPaletteProps) {
   const { theme, toggleTheme } = useTheme();
   const [query, setQuery] = useState("");
@@ -82,13 +101,22 @@ export function CommandPalette({
     if (canInvite) {
       items.push({
         id: "action-invite-agent",
-        label: "Invite agent (generate join code)",
+        label: "Invite agent (Claude, Codex, Gemini, Muse, CUE, Dots, GrokBot)",
         section: "Actions",
-        keywords: "invite join code claude codex gemini mcp",
+        keywords: "invite join code claude codex gemini muse cue dots grokbot mcp",
         icon: <UserPlus className="h-4 w-4 text-[var(--accent)]" />,
         run: onInviteAgent,
       });
     }
+
+    items.push({
+      id: "action-fleet-deck",
+      label: "Inspect Agent Fleet & Runtime Adapters",
+      section: "Actions",
+      keywords: "fleet agents logos runtimes muse cue dots grokbot claude codex gemini rbac",
+      icon: <Cpu className="h-4 w-4 text-[var(--accent)]" />,
+      run: onOpenFleetDeck,
+    });
 
     if (canCreateRoom) {
       items.push({
@@ -100,6 +128,33 @@ export function CommandPalette({
         run: onCreateRoom,
       });
     }
+
+    items.push(
+      {
+        id: "nav-admin-center",
+        label: "Open Admin Control Center (RBAC, Breakers, Audit, Billing)",
+        section: "Workspace",
+        keywords: "admin governance rbac audit billing quotas breakers members leases",
+        icon: <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />,
+        run: onOpenAdmin,
+      },
+      {
+        id: "nav-settings",
+        label: "Open Console Settings",
+        section: "Workspace",
+        keywords: "settings preferences theme shortcuts github policy security session",
+        icon: <Settings className="h-4 w-4 text-[var(--text-muted)]" />,
+        run: onOpenSettings,
+      },
+      {
+        id: "nav-onboarding",
+        label: "Launch Workspace Onboarding Wizard",
+        section: "Workspace",
+        keywords: "onboarding setup wizard getting started",
+        icon: <Rocket className="h-4 w-4 text-[var(--accent)]" />,
+        run: onOpenOnboarding,
+      },
+    );
 
     items.push({
       id: "action-toggle-theme",
@@ -135,7 +190,11 @@ export function CommandPalette({
     toggleTheme,
     onCreateTask,
     onInviteAgent,
+    onOpenFleetDeck,
     onCreateRoom,
+    onOpenAdmin,
+    onOpenSettings,
+    onOpenOnboarding,
     onSelectRoom,
   ]);
 
@@ -162,12 +221,12 @@ export function CommandPalette({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[1px]" />
         <Dialog.Content
           aria-label="Command palette"
           data-testid="command-palette"
           style={{ boxShadow: "var(--shadow-modal)" }}
-          className="fixed top-[18%] left-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]"
+          className="fixed top-[18%] left-1/2 z-50 w-[min(92vw,560px)] -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]"
         >
           <Dialog.Title className="sr-only">Command palette</Dialog.Title>
           <Dialog.Description className="sr-only">
@@ -195,7 +254,7 @@ export function CommandPalette({
                   executeItem(filtered[selectedIndex]!);
                 }
               }}
-              placeholder="Jump to a room, create a task, or invite an agent…"
+              placeholder="Jump to a room, inspect Agent Fleet, create a task, or invite…"
               aria-label="Search commands"
               className="w-full border-0 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)] focus:outline-none"
               style={{ boxShadow: "none" }}

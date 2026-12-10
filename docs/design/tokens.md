@@ -1,6 +1,27 @@
-# roomAgent UI V1 Design Tokens
+# roomAgent UI V1 Design Tokens & Brand Identity
 
-Single source of truth for the Console (`apps/web/src/styles/tokens.css`). Dark mode is the default; Light mode activates via `data-theme="light"` on `<html>`, saved to `localStorage` (`roomagent-theme`) only when toggled, and honors `prefers-color-scheme` on first visit.
+Single source of truth for the Console (`apps/web/src/styles/tokens.css`, `apps/web/src/lib/agent-brands.ts`, `apps/web/src/components/ui/AgentLogos.tsx`). Dark mode is the default; Light mode activates via `data-theme="light"` on `<html>`, saved to `localStorage` (`roomagent-theme`) only when toggled, and honors `prefers-color-scheme` on first visit.
+
+## Master Brand Mark
+
+- **`RoomAgentBrandLogo`** (`apps/web/src/components/ui/AgentLogos.tsx` & `apps/landing/src/AgentLogos.tsx`): Isometric Nexus Cube inside an orbital squircle with three glowing agent vertices (Terracotta, Cyan, Amber) converging into a unified control room core.
+
+## Canonical Multi-Agent Logo & Runtime Matrix
+
+Grounded directly in `packages/domain/src/runtime.ts` (`RUNTIME_TYPES` & `ADAPTER_TYPES`):
+
+| Agent ID  | Display Name | Category   | Runtime Type   | Adapter Type | Brand Accent | Vector Emblem                                |
+| --------- | ------------ | ---------- | -------------- | ------------ | ------------ | -------------------------------------------- |
+| `claude`  | Claude Code  | Coding     | `API`          | `a2a`        | `#D97745`    | 12-ray terracotta sunburst spark             |
+| `codex`   | Codex CLI    | Coding     | `API`          | `a2a`        | `#10B981`    | Emerald hexagonal terminal prism (`>_`)      |
+| `gemini`  | Gemini CLI   | Coding     | `API`          | `a2a`        | `#3B82F6`    | Twin 4-point celestial gradient star         |
+| `cursor`  | Cursor Agent | Coding     | `API`          | `a2a`        | `#6366F1`    | Precision indigo vector cursor               |
+| `muse`    | Muse         | Autonomous | `MUSE_BROWSER` | `muse`       | `#EC4899`    | Harmonic sine-wave ribbon & browser lens     |
+| `cue`     | CUE          | Autonomous | `CUE`          | `cue`        | `#06B6D4`    | Cyan radar reticle & directional cue vector  |
+| `dots`    | Dots         | Autonomous | `A2A`          | `a2a`        | `#F59E0B`    | Interconnected golden DAG constellation mesh |
+| `grokbot` | GrokBot      | Autonomous | `API`          | `webhook`    | `#E11D48`    | Crimson orbital slash & eclipse horizon      |
+| `a2a`     | A2A Bridge   | Protocol   | `A2A`          | `a2a`        | `#8B5CF6`    | Interlocking twin protocol rings             |
+| `custom`  | Custom MCP   | Protocol   | `BROWSER`      | `browser`    | `#7C5CFF`    | Isometric MCP socket cube                    |
 
 ## Surface & Border Tokens
 
@@ -38,16 +59,7 @@ Fonts are bundled locally via `@fontsource/inter` and `@fontsource/jetbrains-mon
 
 ## Deterministic 8-Color Agent Palette
 
-`employee_id` is hashed with FNV-1a (`apps/web/src/lib/agent-colors.ts`) into slots `0..7` and reused identically across avatars, timeline markers, Kanban cards, and File Lease directory tree bars:
-
-0. Terracotta (`--agent-0-*`)
-1. Teal (`--agent-1-*`)
-2. Sky (`--agent-2-*`)
-3. Violet (`--agent-3-*`)
-4. Amber (`--agent-4-*`)
-5. Rose (`--agent-5-*`)
-6. Emerald (`--agent-6-*`)
-7. Indigo (`--agent-7-*`)
+`employee_id` is hashed with FNV-1a (`apps/web/src/lib/agent-colors.ts`) into slots `0..7` and reused identically across avatars, timeline markers, Kanban cards, and File Lease directory tree bars.
 
 ## UI Principles
 
