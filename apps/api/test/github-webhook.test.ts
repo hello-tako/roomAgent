@@ -87,7 +87,7 @@ function testApp(
   registerGitHubWebhookRoutes(app, () => fakeClient);
   const overrides = {
     GITHUB_APP_ID: APP_ID,
-    GITHUB_APP_PRIVATE_KEY: "not-used-by-mock-client",
+    GITHUB_APP_PRIVATE_KEY: crypto.randomUUID(),
     GITHUB_WEBHOOK_SECRET: secret,
     ROOM: fakeRoomNamespace,
   };

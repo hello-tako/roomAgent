@@ -1,6 +1,9 @@
 import { env } from "cloudflare:workers";
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import { GitHubClient } from "../src/github-client";
+import { registerMcpRoutes } from "../src/mcp-route";
 import {
   createStudio,
   hire,
@@ -18,6 +21,7 @@ interface RpcResponse {
     structuredContent?: Record<string, unknown>;
   };
 }
+type TestMcpApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 
 async function mcpCall(
   name: string,
@@ -39,6 +43,56 @@ async function mcpCall(
     }),
   });
   return { status: response.status, json: (await response.json()) as RpcResponse };
+}
+
+async function mcpCallOn(
+  app: TestMcpApp,
+  bindings: Env,
+  name: string,
+  args: Record<string, unknown>,
+  headers: Record<string, string>,
+): Promise<{ status: number; json: RpcResponse }> {
+  const response = await app.fetch(
+    new Request("https://example.test/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...headers,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    }),
+    bindings,
+  );
+  return { status: response.status, json: (await response.json()) as RpcResponse };
+}
+
+async function generatedPrivateKey(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: Uint8Array.from([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const der = new Uint8Array(
+    (await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer,
+  );
+  let binary = "";
+  for (const byte of der) binary += String.fromCharCode(byte);
+  const encoded =
+    btoa(binary)
+      .match(/.{1,64}/g)
+      ?.join("\n") ?? btoa(binary);
+  return `-----BEGIN PRIVATE KEY-----\n${encoded}\n-----END PRIVATE KEY-----`;
 }
 
 const MCP_SCOPES = new Set([
@@ -197,7 +251,61 @@ describe("MCP Gateway v1 — M3 Audit Fixes (F1 repo casing, F2 authoritative su
     );
     expect(renewed.json.result?.structuredContent?.repo).toBe("hello-tako/roomagent");
 
-    const prSubmit = await mcpCall(
+    const installationId = `${Date.now()}${crypto
+      .getRandomValues(new Uint16Array(1))[0]!
+      .toString()
+      .padStart(5, "0")}`;
+    const linkedAt = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+       VALUES (?, ?, 'hello-tako', ?, NULL)`,
+    )
+      .bind(org.id, installationId, linkedAt)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO org_repos (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+       VALUES (?, 'hello-tako/roomagent', ?, 'main', ?, ?)`,
+    )
+      .bind(org.id, installationId, a.agent.id, linkedAt)
+      .run();
+
+    const githubFetcher: typeof fetch = async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/access_tokens")) {
+        return Response.json({
+          token: `ghs_${crypto.randomUUID()}`,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      if (url.includes("/pulls/99/files")) return Response.json([{ filename: "src/a.ts" }]);
+      if (url.endsWith("/pulls/99")) {
+        return Response.json({
+          number: 99,
+          base: { repo: { full_name: "hello-tako/roomagent" } },
+          head: {
+            sha: "a".repeat(40),
+            repo: { full_name: "hello-tako/roomagent", fork: false },
+          },
+          changed_files: 1,
+          mergeable: true,
+        });
+      }
+      throw new Error(`Unexpected mocked GitHub request: ${url}`);
+    };
+    const githubMcpApp = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
+    githubMcpApp.use("*", async (c, next) => {
+      c.set("requestId", "m3_f1_github_test");
+      await next();
+    });
+    registerMcpRoutes(githubMcpApp, (githubEnv) => new GitHubClient(githubEnv, githubFetcher));
+    const githubBindings = Object.assign(Object.create(env) as Env, {
+      GITHUB_APP_ID: "31415926",
+      GITHUB_APP_PRIVATE_KEY: await generatedPrivateKey(),
+      GITHUB_WEBHOOK_SECRET: crypto.randomUUID(),
+    });
+    const prSubmit = await mcpCallOn(
+      githubMcpApp,
+      githubBindings,
       "artifact_submit",
       {
         task_id: taskA.taskId!,

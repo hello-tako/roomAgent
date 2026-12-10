@@ -222,7 +222,7 @@ describe("GitHub App client", () => {
     const fetcher: typeof fetch = async () => {
       throw new Error("fetch must not be called");
     };
-    const incomplete = { GITHUB_APP_ID: APP_ID, GITHUB_APP_PRIVATE_KEY: "unused" };
+    const incomplete = { GITHUB_APP_ID: APP_ID, GITHUB_APP_PRIVATE_KEY: crypto.randomUUID() };
     expect(isGitHubConfigured(incomplete)).toBe(false);
     const client = new GitHubClient(incomplete, fetcher);
     await expect(client.request(123, "/repos/hello-tako/roomAgent")).rejects.toBeInstanceOf(

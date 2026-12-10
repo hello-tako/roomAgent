@@ -1,4 +1,4 @@
-import { createId, isId, isRepoSlug, normalizeRepoSlug } from "@ai-company/domain";
+import { createId, isId, normalizeRepoSlug } from "@ai-company/domain";
 import type { RoomDO } from "@ai-company/room";
 import type { Context, Hono } from "hono";
 import { getPullRequestCiState } from "./github-ci";
@@ -221,7 +221,7 @@ async function approveAndMerge(
   if (reasons.length > 0) return blocked(c, [...new Set(reasons)]);
 
   const now = new Date().toISOString();
-  let reservationChanges = 0;
+  let reservationChanges: number;
   if (previousAttempt?.state === "pending") {
     const reservation = await c.env.DB.prepare(
       `UPDATE github_merge_attempts

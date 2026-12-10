@@ -67,8 +67,8 @@ async function handleGitHubWebhook(
   c: Ctx,
   githubClientFactory: GitHubClientFactory,
 ): Promise<Response> {
-  const webhookSecret = c.env.GITHUB_WEBHOOK_SECRET?.trim();
-  if (!isGitHubConfigured(c.env) || !webhookSecret) {
+  const webhookKey = c.env.GITHUB_WEBHOOK_SECRET?.trim();
+  if (!isGitHubConfigured(c.env) || !webhookKey) {
     return c.json({ error: { code: "GITHUB_NOT_CONFIGURED" } }, 503);
   }
   const contentLength = Number(c.req.header("content-length") ?? 0);
@@ -81,7 +81,7 @@ async function handleGitHubWebhook(
   }
   if (
     !(await verifyGitHubWebhookSignature(
-      webhookSecret,
+      webhookKey,
       rawBody,
       c.req.header("x-hub-signature-256") ?? null,
     ))
