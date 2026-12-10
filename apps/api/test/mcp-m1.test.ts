@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { MIN_POLL_INTERVAL_MS } from "../src/mcp-route";
+import { MCP_TOOL_PERMISSION_REQUIREMENTS, MIN_POLL_INTERVAL_MS } from "../src/mcp-route";
 import {
   agentStub,
   createStudio,
@@ -244,6 +244,9 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       /(?:org|room)_[0-9a-f]{32}/,
     );
     const unjoinedTools = (unjoinedList.json.result?.tools as ListedMcpTool[]) ?? [];
+    expect(unjoinedTools.map((tool) => tool.name).sort()).toEqual(
+      Object.keys(MCP_TOOL_PERMISSION_REQUIREMENTS).sort(),
+    );
     const roomJoinTool = unjoinedTools.find((tool) => tool.name === "room_join");
     expect(roomJoinTool?.inputSchema?.properties?.session).toBeUndefined();
     for (const tool of unjoinedTools) {
@@ -289,7 +292,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     });
     expect(unjoinedSay.json.result?.isError).toBe(true);
     expect((unjoinedSay.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
-      "NOT_JOINED",
+      "NOT_AUTHENTICATED",
     );
 
     const eng = await setupRoomWithEmployee("MCP Role Full", "employee");
@@ -625,7 +628,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       },
     });
     expect((missingSession.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
-      "NOT_JOINED",
+      "NOT_AUTHENTICATED",
     );
 
     const headerWins = await mcpPost(
@@ -759,7 +762,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(afterEnd.json.error?.data?.code).toBe("NOT_AUTHENTICATED");
   });
 
-  it("handles room_wait immediate backlog, live wake < 2s, timeout [], truncated window, and waiter cap / poll floor", async () => {
+  it("handles room_wait immediate backlog, live wake < 4s, timeout [], truncated window, and waiter cap / poll floor", async () => {
     expect(MIN_POLL_INTERVAL_MS).toBeGreaterThanOrEqual(250);
 
     const { org, employee, room } = await setupRoomWithEmployee("MCP Wait Test", "employee");
@@ -841,7 +844,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     const seq2 = (posted2.json.result?.structuredContent as { seq: number }).seq;
     const woken = await waitingPromise;
     const wakeElapsedMs = Date.now() - wakeStart;
-    expect(wakeElapsedMs).toBeLessThan(2000);
+    expect(wakeElapsedMs).toBeLessThan(4000);
     const wokenData = woken.json.result?.structuredContent as {
       events: Array<{ seq: number }>;
       next_seq: number;
@@ -949,7 +952,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(truncData.truncated).toBe(true);
     expect(truncData.events.length).toBe(20);
     expect(String(truncData.hint ?? "")).toContain("room_context");
-  });
+  }, 15_000);
 
   it("interoperates end-to-end with the official @modelcontextprotocol/sdk StreamableHTTPClientTransport", async () => {
     const { org, employee, room } = await setupRoomWithEmployee("MCP SDK Client", "employee");

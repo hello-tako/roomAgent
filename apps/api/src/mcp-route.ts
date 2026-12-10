@@ -32,36 +32,12 @@ export const MIN_POLL_INTERVAL_MS = 250;
 const MCP_INSTRUCTIONS =
   "After room_join, pass the returned session as `session: { bearer, employee_id }` on every subsequent tool call, or send the Authorization header and x-employee-id header with every request. Call room_wait after every step. Reply only when mentioned or assigned. Acquire a lease before editing files. Work on your own branch. Submit work with artifact_submit. Never paste secrets into the room.";
 
-const ALL_MCP_TOOLS = new Set([
-  "room_join",
-  "room_whoami",
-  "room_say",
-  "room_wait",
-  "room_history",
-  "room_leave",
-  "session_end",
-  "room_context",
-  "task_create",
-  "task_list",
-  "task_claim",
-  "task_update",
-  "task_handoff",
-  "artifact_upload",
-  "artifact_download",
-  "artifact_submit",
-  "review_submit",
-  "lease_acquire",
-  "lease_renew",
-  "lease_release",
-  "lease_list",
-]);
-
 type ToolPermissionRequirement =
   | { kind: "none"; permissions: readonly string[] }
   | { kind: "all"; permissions: readonly string[] }
   | { kind: "any"; permissions: readonly string[] };
 
-const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
+export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
   room_join: { kind: "none", permissions: [] },
   room_whoami: { kind: "none", permissions: [] },
   room_say: { kind: "all", permissions: ["room.message.send"] },
@@ -87,6 +63,8 @@ const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequirement
   lease_release: { kind: "all", permissions: ["task.accept"] },
   lease_list: { kind: "any", permissions: ["room.read", "task.read"] },
 };
+
+const ALL_MCP_TOOLS = new Set(Object.keys(MCP_TOOL_PERMISSION_REQUIREMENTS));
 
 function permissionRequirementDescription(toolName: string): string {
   const requirement = MCP_TOOL_PERMISSION_REQUIREMENTS[toolName];
@@ -202,6 +180,22 @@ interface AuthenticatedEmployee {
   sessionId: string;
   roles: string[];
   permissions: Set<string>;
+}
+
+function isAuthenticatedEmployee(value: unknown): value is AuthenticatedEmployee {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const candidate = value as Partial<AuthenticatedEmployee>;
+  return (
+    typeof candidate.orgId === "string" &&
+    typeof candidate.employeeId === "string" &&
+    typeof candidate.displayName === "string" &&
+    typeof candidate.token === "string" &&
+    typeof candidate.sessionId === "string" &&
+    Array.isArray(candidate.roles) &&
+    candidate.permissions instanceof Set
+  );
 }
 
 interface SessionFallback {
@@ -512,52 +506,26 @@ async function resolveMcpEmployee(
 }
 
 function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> {
-  if (!employee) {
-    return new Set(["room_join", "room_whoami"]);
-  }
-  const allowed = new Set<string>(["room_whoami", "session_end"]);
-  if (employee.permissions.has("room.read")) {
-    allowed.add("room_wait");
-    allowed.add("room_history");
-    allowed.add("room_leave");
-    allowed.add("room_context");
-    allowed.add("lease_list");
-  }
-  if (employee.permissions.has("room.message.send")) {
-    allowed.add("room_say");
-  }
-  if (employee.permissions.has("task.create")) {
-    allowed.add("task_create");
-  }
-  if (employee.permissions.has("task.read")) {
-    allowed.add("task_list");
-    allowed.add("lease_list");
-  }
-  if (employee.permissions.has("task.accept")) {
-    allowed.add("task_claim");
-    allowed.add("task_update");
-    allowed.add("lease_acquire");
-    allowed.add("lease_renew");
-    allowed.add("lease_release");
-  }
-  if (employee.permissions.has("task.accept") && employee.permissions.has("artifact.create")) {
-    allowed.add("artifact_submit");
-  }
-  if (employee.permissions.has("task.assign")) {
-    allowed.add("task_handoff");
-    allowed.add("task_update");
-  }
-  if (employee.permissions.has("task.cancel") || employee.permissions.has("artifact.review")) {
-    allowed.add("task_update");
-  }
-  if (employee.permissions.has("artifact.create") || employee.permissions.has("artifact.modify")) {
-    allowed.add("artifact_upload");
-  }
-  if (employee.permissions.has("artifact.read")) {
-    allowed.add("artifact_download");
-  }
-  if (employee.permissions.has("artifact.review")) {
-    allowed.add("review_submit");
+  const allowed = new Set<string>();
+  for (const [toolName, requirement] of Object.entries(MCP_TOOL_PERMISSION_REQUIREMENTS)) {
+    if (!employee) {
+      if (toolName === "room_join" || toolName === "room_whoami") {
+        allowed.add(toolName);
+      }
+      continue;
+    }
+    if (toolName === "room_join") {
+      continue;
+    }
+    const permissionMatch =
+      requirement.kind === "none" ||
+      (requirement.kind === "all" &&
+        requirement.permissions.every((p) => employee.permissions.has(p))) ||
+      (requirement.kind === "any" &&
+        requirement.permissions.some((p) => employee.permissions.has(p)));
+    if (permissionMatch) {
+      allowed.add(toolName);
+    }
   }
   return allowed;
 }
@@ -788,7 +756,7 @@ function buildMcpServer(
   requestUrl: string,
 ): McpServer {
   // Tool definitions are static; tools/call authorization runs before this server handles a request.
-  const employee = employeeContext as AuthenticatedEmployee;
+  const employee = isAuthenticatedEmployee(employeeContext) ? employeeContext : null;
   const server = new McpServer(
     { name: "roomagent", version: "1.0.0" },
     { instructions: MCP_INSTRUCTIONS },
@@ -933,6 +901,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1039,6 +1010,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1158,6 +1132,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1198,6 +1175,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1230,6 +1210,9 @@ function buildMcpServer(
         inputSchema: { ...sessionArgSchema },
       },
       async () => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         const ended = await env.AGENT.getByName(
           `agent:${employee.orgId}:${employee.employeeId}`,
         ).endOwnSession({
@@ -1259,6 +1242,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1430,6 +1416,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1508,6 +1497,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -1622,6 +1614,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
@@ -1667,6 +1662,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
@@ -1729,6 +1727,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.task_id, "task") || !isId(args.to_employee_id, "emp")) {
           return toolErr("VALIDATION", "task_id and to_employee_id must be valid IDs.");
         }
@@ -1790,6 +1791,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
@@ -1867,6 +1871,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.artifact_id, "art")) {
           return toolErr("VALIDATION", "artifact_id is not valid.");
         }
@@ -1924,6 +1931,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
@@ -2112,6 +2122,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.artifact_id, "art")) {
           return toolErr("VALIDATION", "artifact_id is not valid.");
         }
@@ -2222,6 +2235,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.task_id, "task")) {
           return toolErr("VALIDATION", "task_id is not valid.");
         }
@@ -2292,6 +2308,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.lease_id, "lse")) {
           return toolErr("VALIDATION", "lease_id is not valid.");
         }
@@ -2339,6 +2358,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (!isId(args.lease_id, "lse")) {
           return toolErr("VALIDATION", "lease_id is not valid.");
         }
@@ -2381,6 +2403,9 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
         if (args.room_id !== undefined && !isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
         }
@@ -2525,7 +2550,7 @@ export function registerMcpRoutes(app: ApiApp): void {
       if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
         const denial = employee
           ? forbiddenToolCallError(toolName)
-          : toolErr("NOT_JOINED", `Join a room first before calling ${toolName}.`);
+          : toolErr("NOT_AUTHENTICATED", `A valid session is required to call ${toolName}.`);
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: denial }), {
           status: 200,
           headers: { "content-type": "application/json" },
