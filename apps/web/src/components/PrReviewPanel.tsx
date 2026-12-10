@@ -518,8 +518,10 @@ export function PrReviewPanel({
                 </div>
                 <p className="m-0 text-[12px]">
                   This task has {detail.artifacts.length} submitted{" "}
-                  {detail.artifacts.length === 1 ? "artifact" : "artifacts"}. You can still review
-                  and approve it directly.
+                  {detail.artifacts.length === 1 ? "artifact" : "artifacts"}.{" "}
+                  {detail.task.state === "REVIEW" || detail.task.state === "SUBMITTED"
+                    ? "You can still review and approve it directly."
+                    : "Approve becomes available once the task is submitted for review."}
                 </p>
               </div>
             )}

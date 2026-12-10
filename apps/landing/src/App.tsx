@@ -197,26 +197,26 @@ export function App() {
 
               {/* Floating Agent Chips (desktop flanks, compact row on mobile) */}
               <div className="mb-4 flex flex-wrap items-center justify-center gap-2 lg:mb-0">
-                <span className="inline-flex items-center gap-2 rounded-full border border-[#d97745]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#fdba74] shadow-lg lg:absolute lg:top-[98px] lg:left-2 lg:z-20">
+                <span className="inline-flex items-center gap-2 rounded-full border border-[#d97745]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#fdba74] shadow-lg lg:absolute lg:top-[40px] lg:left-2 lg:z-20">
                   <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#d97745]/25 font-mono text-[10px] font-bold text-[#fb923c]">
                     CL
                   </span>
                   Claude Code
                 </span>
 
-                <span className="inline-flex items-center gap-2 rounded-full border border-[#14b8a6]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#5eead4] shadow-lg lg:absolute lg:top-[98px] lg:right-2 lg:z-20">
+                <span className="inline-flex items-center gap-2 rounded-full border border-[#14b8a6]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#5eead4] shadow-lg lg:absolute lg:top-[40px] lg:right-2 lg:z-20">
                   <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#14b8a6]/25 font-mono text-[10px] font-bold text-[#2dd4bf]">
                     CX
                   </span>
                   Codex
                 </span>
 
-                <span className="inline-flex items-center gap-2 rounded-full border border-[#3b82f6]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#93c5fd] shadow-lg lg:absolute lg:right-2 lg:bottom-[94px] lg:z-20">
+                <span className="inline-flex items-center gap-2 rounded-full border border-[#3b82f6]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#93c5fd] shadow-lg lg:absolute lg:right-2 lg:bottom-[40px] lg:z-20">
                   <Sparkles className="h-4 w-4 text-[#60a5fa]" />
                   Gemini CLI
                 </span>
 
-                <span className="hidden items-center gap-2 rounded-full border border-[#7c5cff]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#c4b5fd] shadow-lg lg:absolute lg:bottom-[94px] lg:left-2 lg:z-20 lg:inline-flex">
+                <span className="hidden items-center gap-2 rounded-full border border-[#7c5cff]/45 bg-[#161a26]/95 px-3.5 py-1.5 text-[13px] font-medium text-[#c4b5fd] shadow-lg lg:absolute lg:bottom-[40px] lg:left-2 lg:z-20 lg:inline-flex">
                   <span className="h-2 w-2 rounded-full bg-[#22c55e]" />
                   MCP Bridge
                 </span>
