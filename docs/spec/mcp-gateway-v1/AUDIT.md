@@ -17,7 +17,8 @@ The auditor reads the diff, CI logs, and the evidence block. Verdict per PR: `PA
 
 M1:
 
-- `tools/list` returns the same full 21-tool catalog before and after joining; `tools/call` returns `NOT_JOINED` before join and `FORBIDDEN` with the required permission when a joined employee lacks access.
+- `tools/list` returns the same full 22-tool catalog before and after joining; `tools/call` returns `NOT_JOINED` before join and `FORBIDDEN` with the required permission when a joined employee lacks access.
+- `repo_list` requires `room.read`, accepts the `session` argument, filters revoked installations, and returns no repositories from another organization.
 - `room_join` with bad / expired / replayed code → `JOIN_CODE_INVALID` / `JOIN_CODE_EXPIRED`.
 - Revoked bearer → `NOT_AUTHENTICATED`; bearer of org A on room of org B → `FORBIDDEN` (tenant isolation).
 - `room_wait` returns immediately on backlog, wakes within 2 s on new event, times out with `[]`, `truncated` path.

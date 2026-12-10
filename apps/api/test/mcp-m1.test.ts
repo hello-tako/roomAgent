@@ -52,6 +52,7 @@ const EXPECTED_MCP_TOOL_NAMES = [
   "lease_list",
   "lease_release",
   "lease_renew",
+  "repo_list",
   "review_submit",
   "room_context",
   "room_history",
@@ -84,7 +85,7 @@ interface ListedMcpTool {
 
 async function setupRoomWithEmployee(
   studioName: string,
-  roleCode: "employee" | "readonly" = "employee",
+  roleCode: "employee" | "readonly" | "taskread" = "employee",
 ) {
   const { store, org } = await createStudio(studioName);
   const employee = await hire(store, org.id, "Bot Alpha");
@@ -97,11 +98,12 @@ async function setupRoomWithEmployee(
     if (!role) throw new Error("Missing employee role");
     roleId = role.id;
   } else {
+    const isReadOnly = roleCode === "readonly";
     const custom = await store.createRole(org.id, {
-      code: "observer_ro",
-      name: "Read Only Observer",
+      code: isReadOnly ? "observer_ro" : "task_reader",
+      name: isReadOnly ? "Read Only Observer" : "Task Reader",
     });
-    await store.assignPermission(org.id, custom.id, "room.read");
+    await store.assignPermission(org.id, custom.id, isReadOnly ? "room.read" : "task.read");
     const adopted = await orgDo.adoptRole({
       orgId: org.id,
       actorType: "human",
@@ -354,6 +356,100 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     >;
     expect(roTaskCreateError.code).toBe("FORBIDDEN");
     expect(roTaskCreateError.permission).toBe("task.create");
+  });
+
+  it("lists only linked repositories in the employee organization and requires room.read", async () => {
+    const local = await setupRoomWithEmployee("MCP Repo List Local", "employee");
+    const foreign = await setupRoomWithEmployee("MCP Repo List Foreign", "employee");
+    const activeInstallation = `${Date.now()}201`;
+    const revokedInstallation = `${Date.now()}202`;
+    const foreignInstallation = `${Date.now()}203`;
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'hello-tako', ?, NULL)`,
+      ).bind(local.org.id, activeInstallation, now),
+      env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'hello-tako', ?, ?)`,
+      ).bind(local.org.id, revokedInstallation, now, now),
+      env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'hello-tako', ?, NULL)`,
+      ).bind(foreign.org.id, foreignInstallation, now),
+      env.DB.prepare(
+        `INSERT INTO org_repos
+           (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        local.org.id,
+        "hello-tako/active-repo",
+        activeInstallation,
+        "main",
+        local.org.createdByUserId,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO org_repos
+           (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        local.org.id,
+        "hello-tako/revoked-repo",
+        revokedInstallation,
+        "main",
+        local.org.createdByUserId,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO org_repos
+           (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        foreign.org.id,
+        "hello-tako/foreign-repo",
+        foreignInstallation,
+        "main",
+        foreign.org.createdByUserId,
+        now,
+      ),
+    ]);
+
+    const roomRead = await openBrowserSession(local.org, local.employee.id, ["room.read"]);
+    const listed = await mcpPost({
+      jsonrpc: "2.0",
+      id: 80,
+      method: "tools/call",
+      params: {
+        name: "repo_list",
+        arguments: {
+          session: { bearer: roomRead.token, employee_id: local.employee.id },
+        },
+      },
+    });
+    expect(listed.status).toBe(200);
+    expect(listed.json.result?.structuredContent).toEqual({
+      repositories: [{ repo_full_name: "hello-tako/active-repo", default_branch: "main" }],
+    });
+
+    const noRead = await setupRoomWithEmployee("MCP Repo List No Read", "taskread");
+    const noRoomRead = await openBrowserSession(noRead.org, noRead.employee.id, ["task.read"]);
+    const denied = await mcpPost({
+      jsonrpc: "2.0",
+      id: 81,
+      method: "tools/call",
+      params: {
+        name: "repo_list",
+        arguments: {
+          session: { bearer: noRoomRead.token, employee_id: noRead.employee.id },
+        },
+      },
+    });
+    expect(denied.json.result?.isError).toBe(true);
+    const deniedBody = denied.json.result?.structuredContent as Record<string, unknown>;
+    expect(deniedBody.code).toBe("FORBIDDEN");
+    expect(deniedBody.permission).toBe("room.read");
   });
 
   it("handles room_join for bad, expired, valid, and replayed join codes", async () => {

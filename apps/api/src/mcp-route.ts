@@ -62,6 +62,7 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
   lease_renew: { kind: "all", permissions: ["task.accept"] },
   lease_release: { kind: "all", permissions: ["task.accept"] },
   lease_list: { kind: "any", permissions: ["room.read", "task.read"] },
+  repo_list: { kind: "all", permissions: ["room.read"] },
 };
 
 const ALL_MCP_TOOLS = new Set(Object.keys(MCP_TOOL_PERMISSION_REQUIREMENTS));
@@ -2441,6 +2442,39 @@ function buildMcpServer(
             expires_at: lease.expiresAt,
           })),
         });
+      },
+    );
+  }
+
+  if (ALL_MCP_TOOLS.has("repo_list")) {
+    server.registerTool(
+      "repo_list",
+      {
+        description: describeToolAccess(
+          "repo_list",
+          "List GitHub repositories linked to the current organization.",
+        ),
+        inputSchema: { ...sessionArgSchema },
+      },
+      async () => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const rows = await env.DB.prepare(
+          `SELECT r.repo_full_name, r.default_branch
+           FROM org_repos r
+           JOIN github_installations i
+             ON i.org_id = r.org_id AND i.installation_id = r.installation_id
+           WHERE r.org_id = ? AND i.revoked_at IS NULL
+           ORDER BY r.repo_full_name ASC LIMIT 100`,
+        )
+          .bind(employee.orgId)
+          .all<{ repo_full_name: string; default_branch: string }>();
+        return toolOk({ repositories: rows.results });
       },
     );
   }
