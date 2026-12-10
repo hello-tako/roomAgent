@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SELF } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { MIN_POLL_INTERVAL_MS } from "../src/mcp-route";
 import {
@@ -66,6 +67,20 @@ const EXPECTED_MCP_TOOL_NAMES = [
   "task_list",
   "task_update",
 ];
+
+interface JsonSchemaNode {
+  type?: string;
+  description?: string;
+  pattern?: string;
+  required?: string[];
+  properties?: Record<string, JsonSchemaNode>;
+}
+
+interface ListedMcpTool {
+  name: string;
+  description: string;
+  inputSchema?: JsonSchemaNode;
+}
 
 async function setupRoomWithEmployee(
   studioName: string,
@@ -228,10 +243,22 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(JSON.stringify(unjoinedList.json.result?.tools)).not.toMatch(
       /(?:org|room)_[0-9a-f]{32}/,
     );
-    const unjoinedTools =
-      (unjoinedList.json.result?.tools as Array<{ name: string; description: string }>) ?? [];
+    const unjoinedTools = (unjoinedList.json.result?.tools as ListedMcpTool[]) ?? [];
+    const roomJoinTool = unjoinedTools.find((tool) => tool.name === "room_join");
+    expect(roomJoinTool?.inputSchema?.properties?.session).toBeUndefined();
     for (const tool of unjoinedTools) {
       if (tool.name === "room_join") continue;
+      expect(tool.inputSchema?.required ?? []).not.toContain("session");
+      const sessionProperty = tool.inputSchema?.properties?.session;
+      expect(sessionProperty?.type).toBe("object");
+      expect(sessionProperty?.description).toBe(
+        "Session returned by room_join. Omit when sending Authorization + x-employee-id headers.",
+      );
+      expect(sessionProperty?.properties?.bearer).toMatchObject({
+        type: "string",
+        pattern: "^[0-9a-f]{64}$",
+      });
+      expect(sessionProperty?.properties?.employee_id?.type).toBe("string");
       expect(tool.description).toContain("session: { bearer, employee_id }");
       expect(tool.description.toLowerCase()).toContain("permission");
       expect(tool.description.toLowerCase()).toContain(
@@ -404,6 +431,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(joinData.room_ids).toEqual([room.id]);
     expect(joinData.role).toBe("employee");
     expect(typeof joinData.bearer).toBe("string");
+    expect(joinData.session).toEqual({ bearer: joinData.bearer, employee_id: employee.id });
     expect(String(joinData.instructions)).toContain("room_wait");
 
     const replayed = await mcpPost({
@@ -545,6 +573,81 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       "CONFLICT_IDEMPOTENCY",
     );
 
+    const sessionArg = { bearer: session.token, employee_id: employee.id };
+    const sessionArgSay = await mcpPost({
+      jsonrpc: "2.0",
+      id: 31,
+      method: "tools/call",
+      params: {
+        name: "room_say",
+        arguments: {
+          room_id: room.id,
+          text: "hello using session argument",
+          idempotency_key: "session_arg_say_01",
+          session: sessionArg,
+        },
+      },
+    });
+    expect(sessionArgSay.status).toBe(200);
+    expect(sessionArgSay.json.result?.isError).toBeUndefined();
+    expect(JSON.stringify(sessionArgSay.json)).not.toContain(session.token);
+
+    const invalidBearer = "f".repeat(64);
+    const invalidSession = await mcpPost({
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: {
+        name: "room_say",
+        arguments: {
+          room_id: room.id,
+          text: "must not be posted",
+          idempotency_key: "invalid_session_01",
+          session: { bearer: invalidBearer, employee_id: employee.id },
+        },
+      },
+    });
+    expect(invalidSession.status).toBe(401);
+    expect(invalidSession.json.error?.data?.code).toBe("NOT_AUTHENTICATED");
+    expect(JSON.stringify(invalidSession.json)).not.toContain(invalidBearer);
+
+    const missingSession = await mcpPost({
+      jsonrpc: "2.0",
+      id: 33,
+      method: "tools/call",
+      params: {
+        name: "room_say",
+        arguments: {
+          room_id: room.id,
+          text: "must not be posted",
+          idempotency_key: "missing_session_01",
+        },
+      },
+    });
+    expect((missingSession.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
+      "NOT_JOINED",
+    );
+
+    const headerWins = await mcpPost(
+      {
+        jsonrpc: "2.0",
+        id: 34,
+        method: "tools/call",
+        params: {
+          name: "room_say",
+          arguments: {
+            room_id: room.id,
+            text: "headers take priority",
+            idempotency_key: "header_priority_01",
+            session: { bearer: invalidBearer, employee_id: employee.id },
+          },
+        },
+      },
+      authHeaders(session.token, employee.id),
+    );
+    expect(headerWins.status).toBe(200);
+    expect(headerWins.json.result?.isError).toBeUndefined();
+
     const fallbackWhoami = await mcpPost({
       jsonrpc: "2.0",
       id: 4,
@@ -579,6 +682,24 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(msgEvent).toBeDefined();
     expect((msgEvent?.data as Record<string, unknown>)?.mentions).toEqual(["@all"]);
     expect((msgEvent?.data as Record<string, unknown>)?.mentions_json).toBeUndefined();
+    expect(
+      events.some(
+        (event) => (event.data as Record<string, unknown>)?.body === "hello using session argument",
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(history.json.result)).not.toContain(session.token);
+
+    const [domainEvents, auditEvents] = await Promise.all([
+      env.DB.prepare("SELECT * FROM domain_events WHERE org_id = ?")
+        .bind(org.id)
+        .all<Record<string, unknown>>(),
+      env.DB.prepare("SELECT * FROM audit_events WHERE org_id = ?")
+        .bind(org.id)
+        .all<Record<string, unknown>>(),
+    ]);
+    expect(JSON.stringify([domainEvents.results, auditEvents.results])).not.toContain(
+      session.token,
+    );
 
     const left = await mcpPost(
       {

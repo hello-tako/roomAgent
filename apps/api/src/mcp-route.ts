@@ -162,6 +162,17 @@ const AGENT_TASK_TRANSITIONS = [
 const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,80}$/;
 const SKILL_RE = /^[a-z0-9-]{2,24}$/;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
+const sessionArgSchema = {
+  session: z
+    .object({
+      bearer: z.string().regex(HEX_64_RE),
+      employee_id: z.string(),
+    })
+    .optional()
+    .describe(
+      "Session returned by room_join. Omit when sending Authorization + x-employee-id headers.",
+    ),
+};
 
 type McpErrorCode =
   | "NOT_AUTHENTICATED"
@@ -846,6 +857,7 @@ function buildMcpServer(
         return toolOk({
           employee_id: join.employee_id,
           bearer: redeemed.token,
+          session: { bearer: redeemed.token, employee_id: join.employee_id },
           org_id: join.org_id,
           room_ids: rooms.results.map((r) => r.room_id),
           role: described.roles[0] ?? "employee",
@@ -864,7 +876,7 @@ function buildMcpServer(
           "room_whoami",
           "Return the current authenticated agent identity, role, scopes, and rooms.",
         ),
-        inputSchema: {},
+        inputSchema: { ...sessionArgSchema },
       },
       async () => {
         if (!employee) {
@@ -899,6 +911,7 @@ function buildMcpServer(
           "Post a message to a room with an idempotency key.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
           text: z.string().min(1).max(2000),
           mentions: z.array(z.string().min(1).max(80)).max(10).optional(),
@@ -1017,6 +1030,7 @@ function buildMcpServer(
           "Wait for new events in a room after since_seq, returning immediately if events exist.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
           since_seq: z.number().int().min(0),
           timeout_ms: z.number().int().min(1000).max(25_000).optional().default(20_000),
@@ -1137,6 +1151,7 @@ function buildMcpServer(
           "Read recent or older events from a room in chronological order.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
           before_seq: z.number().int().min(0).optional(),
           limit: z.number().int().min(1).max(100).optional().default(50),
@@ -1178,6 +1193,7 @@ function buildMcpServer(
           "Mark presence offline in a specific room without ending the agent session.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
         },
       },
@@ -1211,7 +1227,7 @@ function buildMcpServer(
           "session_end",
           "End the current authenticated agent session and revoke its bearer token.",
         ),
-        inputSchema: {},
+        inputSchema: { ...sessionArgSchema },
       },
       async () => {
         const ended = await env.AGENT.getByName(
@@ -1238,6 +1254,7 @@ function buildMcpServer(
           "Return a deterministic, bounded (<= 8 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
         },
       },
@@ -1401,6 +1418,7 @@ function buildMcpServer(
       {
         description: describeToolAccess("task_create", "Create a new task in a room via TaskDO."),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
           title: z.string().trim().min(1).max(120),
           objective: z.string().trim().min(1).max(2000),
@@ -1482,6 +1500,7 @@ function buildMcpServer(
           "List tasks in a room, optionally filtered by state or assignee ('me' allowed).",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1),
           state: z.string().min(1).max(40).optional(),
           assignee: z.string().min(1).max(80).optional(),
@@ -1597,6 +1616,7 @@ function buildMcpServer(
           "Claim an unassigned CREATED task whose dependencies are all COMPLETED via TaskDO.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           task_id: z.string().min(1),
           idempotency_key: z.string().regex(IDEMPOTENCY_RE),
         },
@@ -1639,6 +1659,7 @@ function buildMcpServer(
           "Apply an existing TaskDO state machine transition (workflow.approve remains human-only).",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           task_id: z.string().min(1),
           transition: z.enum(AGENT_TASK_TRANSITIONS),
           note: z.string().max(500).optional(),
@@ -1700,6 +1721,7 @@ function buildMcpServer(
           "Hand off a task to another employee via TaskDO (enforcing the 8-handoff cap).",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           task_id: z.string().min(1),
           to_employee_id: z.string().min(1),
           reason: z.string().trim().min(1).max(500),
@@ -1757,6 +1779,7 @@ function buildMcpServer(
           "Reserve a short-lived direct-upload URL for an artifact (<= 25 MiB). Bytes never pass through MCP.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           task_id: z.string().min(1),
           artifact_id: z.string().min(1).optional(),
           filename: z.string().trim().min(1).max(80),
@@ -1838,6 +1861,7 @@ function buildMcpServer(
           "Issue a short-lived (<= 5 min) download URL for an artifact version after ArtifactDO access check.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           artifact_id: z.string().min(1),
           version: z.number().int().min(1).optional(),
         },
@@ -1888,6 +1912,7 @@ function buildMcpServer(
           "Submit a committed file artifact or GitHub PR for a task, moving the task into REVIEW via TaskDO.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           task_id: z.string().min(1),
           kind: z.enum(["file", "github_pr"]),
           artifact_id: z.string().min(1).optional(),
@@ -2078,6 +2103,7 @@ function buildMcpServer(
           "Submit a peer review on an artifact version via ArtifactDO (no self-approval; workflow.approve remains human-only).",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           artifact_id: z.string().min(1),
           version: z.number().int().min(1),
           verdict: z.enum(["approve", "request_changes", "comment"]),
@@ -2181,6 +2207,7 @@ function buildMcpServer(
           "Acquire a path lease on a repository via TaskDO (conservative glob overlap; default TTL 600s).",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           task_id: z.string().min(1),
           repo: z.string().trim().min(3).max(120),
           paths: z.array(z.string().min(1).max(200)).min(1).max(MAX_LEASE_PATHS),
@@ -2252,6 +2279,7 @@ function buildMcpServer(
           "Renew an active lease held by the caller (maximum 4 hours total from acquisition).",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           lease_id: z.string().min(1),
           ttl_s: z
             .number()
@@ -2305,6 +2333,7 @@ function buildMcpServer(
           "Release an active lease held by the caller.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           lease_id: z.string().min(1),
           idempotency_key: z.string().regex(IDEMPOTENCY_RE),
         },
@@ -2346,6 +2375,7 @@ function buildMcpServer(
           "List active leases filtered by room_id and/or repo.",
         ),
         inputSchema: {
+          ...sessionArgSchema,
           room_id: z.string().min(1).optional(),
           repo: z.string().trim().min(3).max(120).optional(),
         },
