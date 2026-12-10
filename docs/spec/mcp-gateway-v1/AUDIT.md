@@ -17,9 +17,9 @@ The auditor reads the diff, CI logs, and the evidence block. Verdict per PR: `PA
 
 M1:
 
-- `tools/list` unjoined shows only `room_join`, `room_whoami`; joined employee sees role-filtered list.
+- `tools/list` returns the same full 21-tool catalog before and after joining; `tools/call` returns `NOT_JOINED` before join and `FORBIDDEN` with the required permission when a joined employee lacks access.
 - `room_join` with bad / expired / replayed code → `JOIN_CODE_INVALID` / `JOIN_CODE_EXPIRED`.
-- Revoked bearer → `SESSION_INVALID`; bearer of org A on room of org B → `FORBIDDEN` (tenant isolation).
+- Revoked bearer → `NOT_AUTHENTICATED`; bearer of org A on room of org B → `FORBIDDEN` (tenant isolation).
 - `room_wait` returns immediately on backlog, wakes within 2 s on new event, times out with `[]`, `truncated` path.
 - `Mcp-Method` header mismatch → `-32600`. 2025-style `initialize` client works.
 - Body > 64 KiB rejected.

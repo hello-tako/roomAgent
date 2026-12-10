@@ -271,7 +271,7 @@ describe("M4 smoke flow across local fixture roles", () => {
     const qaTools = (listJson.result?.tools ?? []).map((t) => t.name);
     expect(qaTools).toContain("task_claim");
     expect(qaTools).toContain("review_submit");
-    expect(qaTools).not.toContain("artifact_submit");
+    expect(qaTools).toContain("artifact_submit");
 
     const blockedSubmit = await mcpCall(
       "artifact_submit",
@@ -287,6 +287,10 @@ describe("M4 smoke flow across local fixture roles", () => {
     );
     expect(blockedSubmit.json.result?.isError).toBe(true);
     expect(blockedSubmit.json.result?.structuredContent?.code).toBe("FORBIDDEN");
+    expect(blockedSubmit.json.result?.structuredContent?.required_permissions).toEqual([
+      "task.accept",
+      "artifact.create",
+    ]);
 
     // Verify mapArtifactDeny includes underlying reason code in error data
     const missingDownload = await mcpCall(
