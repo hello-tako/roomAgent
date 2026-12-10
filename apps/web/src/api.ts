@@ -337,7 +337,7 @@ export function createTask(
         room_id: input.roomId,
         assignee_id: input.assigneeId,
         depends_on: [],
-        completion_policy: "review_required",
+        completion_policy: "ARTIFACT_APPROVED",
       },
       idempotencyKey: makeIdempotencyKey("task"),
     },
