@@ -1083,6 +1083,149 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return outcome;
   }
 
+  async completeAfterGitHubMerge(input: {
+    orgId: string;
+    taskId: string;
+    artifactId: string;
+    repo: string;
+    headSha: string;
+    actorType: "human" | "employee";
+    actorId: string;
+  }): Promise<TaskResult> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      !isId(input.taskId, "task") ||
+      !isId(input.artifactId, "art") ||
+      !isRepoSlug(normalizeRepoSlug(input.repo)) ||
+      !/^[0-9a-f]{40}$/i.test(input.headSha) ||
+      !isId(input.actorId, input.actorType === "human" ? "usr" : "emp")
+    ) {
+      return denied("INVALID_INPUT");
+    }
+    const evidence = await this.env.DB.prepare(
+      `SELECT 1 AS ok
+       FROM artifacts a
+       JOIN artifact_github_state g ON g.artifact_id = a.id
+       WHERE a.org_id = ? AND a.id = ? AND a.task_id = ?
+         AND g.repo_full_name = ?
+         AND g.head_sha = ? AND g.review_state = 'merged' AND g.ci_state = 'success'
+         AND g.lease_check = 'ok' AND g.mergeable = 1
+       LIMIT 1`,
+    )
+      .bind(
+        input.orgId,
+        input.artifactId,
+        input.taskId,
+        normalizeRepoSlug(input.repo),
+        input.headSha,
+      )
+      .first<{ ok: number }>();
+    if (!evidence) return denied("MERGE_EVIDENCE_REQUIRED");
+
+    let current = this.taskById(input.taskId);
+    if (!current) return denied("TENANT_BOUNDARY");
+    if (current.state === "COMPLETED") {
+      await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
+      return allowed(current, "ALLOWED", true);
+    }
+    if (current.state !== "REVIEW" && current.state !== "APPROVED") {
+      return denied("INVALID_TRANSITION", current);
+    }
+
+    const commandFor = (command: "approve" | "complete"): TaskCommand => ({
+      orgId: input.orgId,
+      actorType: input.actorType,
+      actorId: input.actorId,
+      idempotencyKey: `ghmerge_${input.artifactId.slice(-12)}_${command}`,
+      command,
+      taskId: input.taskId,
+      assigneeId: null,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    });
+
+    if (current.state === "REVIEW") {
+      const command = commandFor("approve");
+      const approved = await this.transition(command, current, {
+        state: "APPROVED",
+        assigneeId: current.assignee_id,
+        handoffCount: current.handoff_count,
+        humanReviewRequired: current.human_review_required,
+        pauseReason: current.pause_reason,
+        reason: "ALLOWED",
+      });
+      if (approved.decision !== "ALLOW") return approved;
+      await this.publishStaged(command);
+      current = this.taskById(input.taskId);
+      if (!current) return denied("TENANT_BOUNDARY");
+    }
+
+    const dependency = this.dependencyBlock(current.id);
+    if (dependency) return denied(dependency, current);
+    const command = commandFor("complete");
+    const completed = await this.transition(command, current, {
+      state: "COMPLETED",
+      assigneeId: current.assignee_id,
+      handoffCount: current.handoff_count,
+      humanReviewRequired: current.human_review_required,
+      pauseReason: current.pause_reason,
+      reason: "ALLOWED",
+    });
+    if (completed.decision === "ALLOW") {
+      await this.publishStaged(command);
+      await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
+    }
+    return completed;
+  }
+
+  private async releaseTaskLeasesAfterGitHubMerge(
+    orgId: string,
+    taskId: string,
+    rawRepo: string,
+  ): Promise<void> {
+    const repo = normalizeRepoSlug(rawRepo);
+    const nowMs = Date.now();
+    const rows = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases WHERE task_id = ? AND LOWER(repo) = ? AND status = 'active'`,
+        taskId,
+        repo,
+      )
+      .toArray();
+    const released = rows.map((row): LeaseRecord => ({
+      leaseId: row.id,
+      roomId: row.room_id,
+      taskId: row.task_id,
+      employeeId: row.employee_id,
+      repo: normalizeRepoSlug(row.repo),
+      paths: parseStringArray(row.paths_json),
+      status: "released",
+      acquiredAt: new Date(row.acquired_at_ms).toISOString(),
+      expiresAt: new Date(row.expires_at_ms).toISOString(),
+      releasedAt: new Date(nowMs).toISOString(),
+    }));
+    this.ctx.storage.transactionSync(() => {
+      for (const lease of released) {
+        this.ctx.storage.sql.exec(
+          `UPDATE leases SET status = 'released', released_at_ms = ?
+           WHERE id = ? AND status = 'active'`,
+          nowMs,
+          lease.leaseId,
+        );
+      }
+    });
+    for (const lease of released) {
+      await this.projectLeaseUpsert(orgId, lease);
+    }
+    if (released.length > 0) await this.ensureOutboxAlarm();
+  }
+
   async listLeases(input: {
     orgId: string;
     employeeId: string;
@@ -1134,11 +1277,17 @@ export class TaskDO extends DurableObject<TaskEnv> {
   async checkPathsCoveredByLease(input: {
     orgId: string;
     employeeId: string;
+    taskId: string;
     repo: string;
     changedPaths: string[];
   }): Promise<LeaseCoverageResult> {
     const bound = this.bound();
-    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      !isId(input.employeeId, "emp") ||
+      !isId(input.taskId, "task")
+    ) {
       return { decision: "DENY", reason: "TENANT_BOUNDARY", uncoveredPaths: [], holders: [] };
     }
     const repo = normalizeRepoSlug(input.repo);
@@ -1157,11 +1306,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
         `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
                 acquired_at_ms, expires_at_ms, released_at_ms
          FROM leases
-         WHERE employee_id = ? AND LOWER(repo) = ?
+         WHERE employee_id = ? AND LOWER(repo) = ? AND task_id = ?
            AND status IN ('active', 'expired')
            AND expires_at_ms >= ?`,
         input.employeeId,
         repo,
+        input.taskId,
         graceCutoffMs,
       )
       .toArray();

@@ -9,6 +9,8 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { registerControlPlaneRoutes } from "./control-plane";
 import { registerMcpRoutes } from "./mcp-route";
 import { registerWorkflowStartRoutes } from "./workflow-start-route";
+import { registerGitHubWebhookRoutes } from "./github-webhook";
+import { registerGitHubMergeRoutes } from "./github-merge-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 
 export { AgentDO } from "@ai-company/agent";
@@ -456,6 +458,8 @@ registerHumanBootstrapRoutes(app);
 registerWorkflowStartRoutes(app);
 registerStagingBootstrapRoutes(app);
 registerControlPlaneRoutes(app);
+registerGitHubWebhookRoutes(app);
+registerGitHubMergeRoutes(app);
 registerMcpRoutes(app);
 
 app.notFound((c) =>

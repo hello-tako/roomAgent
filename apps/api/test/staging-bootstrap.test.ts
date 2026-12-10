@@ -94,7 +94,7 @@ function plan(name: string, overrides: Partial<BootstrapPlan> = {}): BootstrapPl
     accountId: STAGING_ACCOUNT_ID,
     databaseId: "11111111-2222-4333-8444-555555555555",
     databaseName: "local-simulator",
-    schemaVersion: "0018",
+    schemaVersion: "0019",
     repositorySha: SHA,
     orgName: name,
     ownerDisplayName: `${name} owner`,

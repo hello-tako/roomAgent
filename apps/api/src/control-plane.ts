@@ -1,5 +1,6 @@
 import { FoundationStore } from "@ai-company/db";
 import {
+  createId,
   DomainError,
   assertName,
   isId,
@@ -11,6 +12,12 @@ import {
   type TaskState,
 } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import {
+  GitHubClient,
+  GitHubClientError,
+  isGitHubConfigured,
+  type GitHubAppEnvironment,
+} from "./github-client";
 import { resolveHttpPrincipal } from "./http-principal";
 import {
   chargeFixture,
@@ -23,7 +30,8 @@ import {
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
-type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 503;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 502 | 503;
+type GitHubClientFactory = (env: GitHubAppEnvironment) => GitHubClient;
 
 const KEY = /^[A-Za-z0-9_-]{8,80}$/;
 const MAX_BODY = 16_384;
@@ -79,7 +87,10 @@ interface HumanActor {
   sessionId: string;
 }
 
-export function registerControlPlaneRoutes(app: App): void {
+export function registerControlPlaneRoutes(
+  app: App,
+  githubClientFactory: GitHubClientFactory = (env) => new GitHubClient(env),
+): void {
   app.post("/local/product-fixture", (c) => fixture(c));
   app.get("/orgs/:orgId/me", (c) => me(c));
   app.get("/orgs/:orgId/summary", (c) => summary(c));
@@ -115,6 +126,9 @@ export function registerControlPlaneRoutes(app: App): void {
   app.get("/orgs/:orgId/tasks/:taskId", (c) => task(c));
   app.post("/orgs/:orgId/tasks/:taskId/commands", (c) => taskCommand(c));
   app.get("/orgs/:orgId/leases", (c) => leases(c));
+  app.get("/orgs/:orgId/github/repos", (c) => githubRepos(c));
+  app.post("/orgs/:orgId/github/repos", (c) => linkGithubRepo(c, githubClientFactory));
+  app.delete("/orgs/:orgId/github/repos", (c) => unlinkGithubRepo(c));
   app.get("/orgs/:orgId/artifacts", (c) => artifacts(c));
   app.get("/orgs/:orgId/approvals", (c) => approvals(c));
   app.get("/orgs/:orgId/workflows", (c) => workflows(c));
@@ -1233,9 +1247,14 @@ async function task(c: Ctx): Promise<Response> {
     .bind(actor.orgId, taskId)
     .all<{ depends_on: string }>();
   const artifactsForTask = await c.env.DB.prepare(
-    `SELECT a.id, a.canonical_version, a.creator_type, a.creator_id, v.sha256, v.media_type, v.size, v.filename
+    `SELECT a.id, a.canonical_version, a.creator_type, a.creator_id, v.sha256, v.media_type, v.size, v.filename,
+            g.repo_full_name AS github_repo_full_name, g.pr_number AS github_pr_number,
+            g.head_sha AS github_head_sha, g.ci_state AS github_ci_state,
+            g.review_state AS github_review_state, g.mergeable AS github_mergeable,
+            g.lease_check AS github_lease_check, g.violation_paths_json AS github_violation_paths_json
      FROM artifacts a
      JOIN artifact_versions v ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+     LEFT JOIN artifact_github_state g ON g.artifact_id = a.id
      WHERE a.org_id = ? AND a.task_id = ?
      ORDER BY a.id ASC`,
   )
@@ -1422,6 +1441,210 @@ async function leases(c: Ctx): Promise<Response> {
   });
 }
 
+async function githubRepos(c: Ctx): Promise<Response> {
+  const actor = await requireManagerActor(c);
+  if (!actor.ok) {
+    return actor.response;
+  }
+  const rows = await c.env.DB.prepare(
+    `SELECT r.repo_full_name, r.installation_id, r.default_branch, r.linked_by, r.created_at,
+            CASE WHEN i.revoked_at IS NULL THEN 0 ELSE 1 END AS installation_revoked
+     FROM org_repos r
+     JOIN github_installations i
+       ON i.org_id = r.org_id AND i.installation_id = r.installation_id
+     WHERE r.org_id = ?
+     ORDER BY r.repo_full_name ASC LIMIT 100`,
+  )
+    .bind(actor.orgId)
+    .all<{
+      repo_full_name: string;
+      installation_id: string;
+      default_branch: string;
+      linked_by: string;
+      created_at: string;
+      installation_revoked: number;
+    }>();
+  return c.json({ repositories: rows.results });
+}
+
+async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory): Promise<Response> {
+  const actor = await requireManagerActor(c);
+  if (!actor.ok) {
+    return actor.response;
+  }
+  const body = await readBody(c, ["installation_id", "repo_full_name"]);
+  if (!body.ok) {
+    return c.json(body.failure.body, body.failure.status as 400);
+  }
+  const installationId = body.value.installation_id;
+  const rawRepo = body.value.repo_full_name;
+  if (
+    typeof installationId !== "string" ||
+    !/^\d{1,20}$/.test(installationId) ||
+    typeof rawRepo !== "string"
+  ) {
+    return jsonError(c, 400, "INVALID_INPUT", "GitHub repository link is not valid.");
+  }
+  const repoFullName = normalizeRepoSlug(rawRepo);
+  if (!isRepoSlug(repoFullName)) {
+    return jsonError(c, 400, "INVALID_INPUT", "Repository must use owner/name format.");
+  }
+  if (!isGitHubConfigured(c.env)) {
+    return jsonError(c, 503, "GITHUB_NOT_CONFIGURED", "GitHub App integration is not configured.");
+  }
+
+  return mutate(c, actor.actorId, `github.repo.link:${repoFullName}`, async () => {
+    const installation = await c.env.DB.prepare(
+      `SELECT revoked_at FROM github_installations WHERE org_id = ? AND installation_id = ?`,
+    )
+      .bind(actor.orgId, installationId)
+      .first<{ revoked_at: string | null }>();
+    if (!installation || installation.revoked_at) {
+      return failure(
+        404,
+        "GITHUB_INSTALLATION_NOT_AVAILABLE",
+        "GitHub installation is not available.",
+      );
+    }
+
+    try {
+      const [owner, name] = repoFullName.split("/");
+      const response = await githubClientFactory(c.env).request(
+        installationId,
+        `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}`,
+      );
+      if (!response.ok) {
+        if (response.status === 403 || response.status === 404) {
+          return failure(
+            403,
+            "GITHUB_REPO_ACCESS_DENIED",
+            "The GitHub App installation cannot access this repository.",
+          );
+        }
+        if (response.status === 401) {
+          return failure(503, "GITHUB_APP_AUTH_FAILED", "GitHub App authentication failed.");
+        }
+        return failure(502, "GITHUB_API_ERROR", "GitHub repository verification failed.");
+      }
+
+      let details: unknown;
+      try {
+        details = await response.json();
+      } catch {
+        return failure(502, "GITHUB_API_ERROR", "GitHub repository response was invalid.");
+      }
+      if (!details || typeof details !== "object" || Array.isArray(details)) {
+        return failure(502, "GITHUB_API_ERROR", "GitHub repository response was invalid.");
+      }
+      const record = details as Record<string, unknown>;
+      const verifiedRepo =
+        typeof record.full_name === "string" ? normalizeRepoSlug(record.full_name) : "";
+      const defaultBranch = record.default_branch;
+      if (
+        !isRepoSlug(verifiedRepo) ||
+        verifiedRepo !== repoFullName ||
+        typeof defaultBranch !== "string" ||
+        !defaultBranch ||
+        defaultBranch !== defaultBranch.trim() ||
+        defaultBranch.length > 255 ||
+        Array.from(defaultBranch).some((character) => {
+          const code = character.charCodeAt(0);
+          return code < 0x20 || code === 0x7f;
+        })
+      ) {
+        return failure(502, "GITHUB_API_ERROR", "GitHub repository response was invalid.");
+      }
+
+      const now = new Date().toISOString();
+      const eventId = createId("evt");
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `INSERT INTO org_repos
+             (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(org_id, repo_full_name) DO UPDATE SET
+             installation_id = excluded.installation_id,
+             default_branch = excluded.default_branch,
+             linked_by = excluded.linked_by,
+             created_at = excluded.created_at`,
+        ).bind(actor.orgId, repoFullName, installationId, defaultBranch, actor.actorId, now),
+        c.env.DB.prepare(
+          `INSERT INTO github_audit_events
+             (event_id, org_id, actor_type, actor_id, action, repo_full_name, installation_id, occurred_at)
+           VALUES (?, ?, ?, ?, 'repo.linked', ?, ?, ?)`,
+        ).bind(
+          eventId,
+          actor.orgId,
+          actor.actorType,
+          actor.actorId,
+          repoFullName,
+          installationId,
+          now,
+        ),
+      ]);
+      return {
+        status: 201,
+        body: {
+          repo_full_name: repoFullName,
+          installation_id: installationId,
+          default_branch: defaultBranch,
+          linked_by: actor.actorId,
+          created_at: now,
+        },
+      };
+    } catch (error) {
+      if (error instanceof GitHubClientError) {
+        const status = error.code === "GITHUB_NOT_CONFIGURED" ? 503 : 502;
+        const message =
+          error.code === "GITHUB_NOT_CONFIGURED"
+            ? "GitHub App integration is not configured."
+            : "GitHub repository verification failed.";
+        return failure(status, error.code, message);
+      }
+      throw error;
+    }
+  });
+}
+
+async function unlinkGithubRepo(c: Ctx): Promise<Response> {
+  const actor = await requireManagerActor(c);
+  if (!actor.ok) {
+    return actor.response;
+  }
+  const body = await readBody(c, ["repo_full_name"]);
+  if (!body.ok) {
+    return c.json(body.failure.body, body.failure.status as 400);
+  }
+  const rawRepo = body.value.repo_full_name;
+  if (typeof rawRepo !== "string") {
+    return jsonError(c, 400, "INVALID_INPUT", "Repository is not valid.");
+  }
+  const repoFullName = normalizeRepoSlug(rawRepo);
+  if (!isRepoSlug(repoFullName)) {
+    return jsonError(c, 400, "INVALID_INPUT", "Repository must use owner/name format.");
+  }
+
+  return mutate(c, actor.actorId, `github.repo.unlink:${repoFullName}`, async () => {
+    const now = new Date().toISOString();
+    const results = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO github_audit_events
+           (event_id, org_id, actor_type, actor_id, action, repo_full_name, installation_id, occurred_at)
+         SELECT ?, r.org_id, ?, ?, 'repo.unlinked', r.repo_full_name, r.installation_id, ?
+         FROM org_repos r WHERE r.org_id = ? AND r.repo_full_name = ?`,
+      ).bind(createId("evt"), actor.actorType, actor.actorId, now, actor.orgId, repoFullName),
+      c.env.DB.prepare(`DELETE FROM org_repos WHERE org_id = ? AND repo_full_name = ?`).bind(
+        actor.orgId,
+        repoFullName,
+      ),
+    ]);
+    if (results[0]?.meta.changes !== 1 || results[1]?.meta.changes !== 1) {
+      return failure(404, "NOT_FOUND", "Linked repository was not found.");
+    }
+    return { status: 200, body: { repo_full_name: repoFullName, unlinked: true } };
+  });
+}
+
 async function artifacts(c: Ctx): Promise<Response> {
   const actor = await requireHuman(c, "artifact.read");
   if (!actor.ok) {
@@ -1522,7 +1745,35 @@ async function audit(c: Ctx): Promise<Response> {
       recorded_at: string;
     }>();
   const paged = pageBody(rows.results, page.limit, (row) => row);
-  return c.json({ ...paged, session_audit: sessions.results });
+  const githubActions = await c.env.DB.prepare(
+    `SELECT event_id, actor_type, actor_id, action, repo_full_name, installation_id, occurred_at
+     FROM github_audit_events WHERE org_id = ?
+     ORDER BY occurred_at DESC, event_id DESC LIMIT 50`,
+  )
+    .bind(actor.orgId)
+    .all<{
+      event_id: string;
+      actor_type: string;
+      actor_id: string;
+      action: string;
+      repo_full_name: string;
+      installation_id: string | null;
+      occurred_at: string;
+    }>();
+  const githubMerges = await c.env.DB.prepare(
+    `SELECT event_id, artifact_id, task_id, repo_full_name, pr_number, head_sha,
+            actor_type, actor_id, occurred_at
+     FROM github_merge_events WHERE org_id = ?
+     ORDER BY occurred_at DESC, event_id DESC LIMIT 50`,
+  )
+    .bind(actor.orgId)
+    .all<Record<string, string | number>>();
+  return c.json({
+    ...paged,
+    session_audit: sessions.results,
+    github_repo_actions: githubActions.results,
+    github_merges: githubMerges.results,
+  });
 }
 
 async function requireActor(
@@ -1561,6 +1812,33 @@ async function requireActor(
     return { ok: false, response: jsonError(c, 401, "SESSION_INVALID", "Session is not valid.") };
   }
   return { ok: true, orgId, actorType: "employee", actorId: employeeId, token };
+}
+
+async function requireManagerActor(
+  c: Ctx,
+): Promise<
+  | { ok: true; orgId: string; actorType: "human" | "employee"; actorId: string; token: string }
+  | { ok: false; response: Response }
+> {
+  const actor = await requireActor(c);
+  if (!actor.ok) {
+    return actor;
+  }
+  const described = await c.env.ORGANIZATION.getByName(`org:${actor.orgId}`).describeActor({
+    orgId: actor.orgId,
+    actorType: actor.actorType,
+    actorId: actor.actorId,
+  });
+  if (described.decision !== "ALLOW") {
+    return { ok: false, response: jsonError(c, 403, "FORBIDDEN", "Request was rejected.") };
+  }
+  const isManager =
+    (actor.actorType === "human" && described.owner) ||
+    (actor.actorType === "employee" && described.roles.includes("manager"));
+  if (!isManager) {
+    return { ok: false, response: jsonError(c, 403, "FORBIDDEN", "Manager access is required.") };
+  }
+  return actor;
 }
 
 async function requireHuman(

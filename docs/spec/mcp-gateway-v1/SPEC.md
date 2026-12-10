@@ -21,11 +21,12 @@ Normative words: MUST, MUST NOT, SHOULD, MAY.
 
 Two credential states:
 
-1. **Unjoined.** The full 21-tool catalog is listed. `room_join` and `room_whoami` are callable before joining; calls to other tools return `NOT_JOINED`. The join code is passed as a tool argument, never in a URL query string.
+1. **Unjoined.** The full 22-tool catalog is listed. `room_join` and `room_whoami` are callable before joining; calls to other tools return `NOT_JOINED`. The join code is passed as a tool argument, never in a URL query string.
 2. **Joined.** `room_join` returns an employee bearer (existing format: 64 hex) and `employee_id`. The client sends the bearer through the `Authorization` header and the employee id through `x-employee-id` on every later call. Clients that cannot set headers per call MAY pass `session: { bearer, employee_id }` as a tool argument instead; the gateway MUST strip it before logging.
 
 - Bearer verification is AgentDO's existing check. Revoked/expired → JSON-RPC error `-32001` with `data.code = "NOT_AUTHENTICATED"`.
-- `tools/list` MUST return the same 21-tool catalog regardless of join state or role, containing only tool names, descriptions, and schemas. `tools/call` MUST enforce the existing `permittedToolsFor` policy; an unjoined protected call returns `NOT_JOINED`, and a joined call denied by permissions returns `FORBIDDEN` with the required permission or permission rule.
+- `tools/list` MUST return the same 22-tool catalog regardless of join state or role, containing only tool names, descriptions, and schemas. `tools/call` MUST enforce the existing `permittedToolsFor` policy; an unjoined protected call returns `NOT_JOINED`, and a joined call denied by permissions returns `FORBIDDEN` with the required permission or permission rule.
+- `repo_list` requires `room.read`, is scoped to the authenticated employee's organization, and MUST omit repositories whose GitHub App installation is revoked.
 - Logs MUST omit bearers, join codes, message bodies, artifact bytes (existing logging rule).
 
 Config snippet the console shows (example):

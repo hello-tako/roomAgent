@@ -72,6 +72,10 @@
     {
       "name": "0018_normalize_lease_repo_slugs.sql",
       "sha256": "0a1ab8996b446aa5879c77bdda3948b6a229e12b154f091c172a1109a735d8a4"
+    },
+    {
+      "name": "0019_github_app_gate.sql",
+      "sha256": "0f7633141d3309e4ab1f98d5a1d5dcf9a713dc2016dbd7b082adb5218eaa2893"
     }
   ]
 }

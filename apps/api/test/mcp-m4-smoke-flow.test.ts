@@ -178,7 +178,7 @@ async function runFullSmokeForEmployee(
   );
   expect(leaseRpc.json.result?.isError).toBeUndefined();
 
-  // 6. artifact_submit (github_pr)
+  // 6. GitHub PR submission stays safely disabled without App secrets in the local harness.
   const prUrl = ["https://github.com", "hello-tako", "roomagent", "pull", "999"].join("/");
   const submitRpc = await mcpCall(
     "artifact_submit",
@@ -192,9 +192,8 @@ async function runFullSmokeForEmployee(
     },
     agentHeaders,
   );
-  expect(submitRpc.json.result?.isError).toBeUndefined();
-  expect(submitRpc.json.result?.structuredContent?.state).toBe("REVIEW");
-  expect(submitRpc.json.result?.structuredContent?.kind).toBe("github_pr");
+  expect(submitRpc.json.result?.isError).toBe(true);
+  expect(submitRpc.json.result?.structuredContent?.code).toBe("GITHUB_NOT_CONFIGURED");
 }
 
 describe("M4 smoke flow across local fixture roles", () => {

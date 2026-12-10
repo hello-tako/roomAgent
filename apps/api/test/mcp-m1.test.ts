@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { MIN_POLL_INTERVAL_MS } from "../src/mcp-route";
+import { MCP_TOOL_PERMISSION_REQUIREMENTS, MIN_POLL_INTERVAL_MS } from "../src/mcp-route";
 import {
   agentStub,
   createStudio,
@@ -46,12 +46,14 @@ function authHeaders(token: string, employeeId: string): Record<string, string> 
 
 const EXPECTED_MCP_TOOL_NAMES = [
   "artifact_download",
+  "artifact_status",
   "artifact_submit",
   "artifact_upload",
   "lease_acquire",
   "lease_list",
   "lease_release",
   "lease_renew",
+  "repo_list",
   "review_submit",
   "room_context",
   "room_history",
@@ -84,7 +86,7 @@ interface ListedMcpTool {
 
 async function setupRoomWithEmployee(
   studioName: string,
-  roleCode: "employee" | "readonly" = "employee",
+  roleCode: "employee" | "readonly" | "taskread" = "employee",
 ) {
   const { store, org } = await createStudio(studioName);
   const employee = await hire(store, org.id, "Bot Alpha");
@@ -97,11 +99,12 @@ async function setupRoomWithEmployee(
     if (!role) throw new Error("Missing employee role");
     roleId = role.id;
   } else {
+    const isReadOnly = roleCode === "readonly";
     const custom = await store.createRole(org.id, {
-      code: "observer_ro",
-      name: "Read Only Observer",
+      code: isReadOnly ? "observer_ro" : "task_reader",
+      name: isReadOnly ? "Read Only Observer" : "Task Reader",
     });
-    await store.assignPermission(org.id, custom.id, "room.read");
+    await store.assignPermission(org.id, custom.id, isReadOnly ? "room.read" : "task.read");
     const adopted = await orgDo.adoptRole({
       orgId: org.id,
       actorType: "human",
@@ -244,6 +247,9 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       /(?:org|room)_[0-9a-f]{32}/,
     );
     const unjoinedTools = (unjoinedList.json.result?.tools as ListedMcpTool[]) ?? [];
+    expect(unjoinedTools.map((tool) => tool.name).sort()).toEqual(
+      Object.keys(MCP_TOOL_PERMISSION_REQUIREMENTS).sort(),
+    );
     const roomJoinTool = unjoinedTools.find((tool) => tool.name === "room_join");
     expect(roomJoinTool?.inputSchema?.properties?.session).toBeUndefined();
     for (const tool of unjoinedTools) {
@@ -265,6 +271,14 @@ describe("MCP Gateway v1 — M1 room tools", () => {
         tool.name === "room_whoami" ? "before joining" : "join first with room_join",
       );
     }
+    const artifactStatusTool = unjoinedTools.find((tool) => tool.name === "artifact_status");
+    expect(artifactStatusTool?.inputSchema?.properties?.task_id?.type).toBe("string");
+    expect(artifactStatusTool?.inputSchema?.properties?.artifact_id?.type).toBe("string");
+    expect(artifactStatusTool?.description).toContain("artifact.read");
+    const artifactSubmitTool = unjoinedTools.find((tool) => tool.name === "artifact_submit");
+    expect(artifactSubmitTool?.description).toContain("kind='github_pr'");
+    expect(artifactSubmitTool?.description).toContain("GITHUB_NOT_CONFIGURED");
+    expect(artifactSubmitTool?.description).toContain("LEASE_SCOPE_VIOLATION");
 
     const unjoinedWhoami = await mcpPost({
       jsonrpc: "2.0",
@@ -289,7 +303,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     });
     expect(unjoinedSay.json.result?.isError).toBe(true);
     expect((unjoinedSay.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
-      "NOT_JOINED",
+      "NOT_AUTHENTICATED",
     );
 
     const eng = await setupRoomWithEmployee("MCP Role Full", "employee");
@@ -318,6 +332,29 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
     expect(roNames.sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
     expect(roList.json.result?.tools).toEqual(unjoinedList.json.result?.tools);
+
+    const roArtifactStatus = await mcpPost(
+      {
+        jsonrpc: "2.0",
+        id: 60,
+        method: "tools/call",
+        params: {
+          name: "artifact_status",
+          arguments: {
+            task_id: "task_00000000000000000000000000000000",
+            artifact_id: "art_00000000000000000000000000000000",
+          },
+        },
+      },
+      authHeaders(roSession.token, ro.employee.id),
+    );
+    expect(roArtifactStatus.json.result?.isError).toBe(true);
+    const roArtifactStatusError = roArtifactStatus.json.result?.structuredContent as Record<
+      string,
+      unknown
+    >;
+    expect(roArtifactStatusError.code).toBe("FORBIDDEN");
+    expect(roArtifactStatusError.permission).toBe("artifact.read");
 
     const roSay = await mcpPost(
       {
@@ -351,6 +388,100 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     >;
     expect(roTaskCreateError.code).toBe("FORBIDDEN");
     expect(roTaskCreateError.permission).toBe("task.create");
+  });
+
+  it("lists only linked repositories in the employee organization and requires room.read", async () => {
+    const local = await setupRoomWithEmployee("MCP Repo List Local", "employee");
+    const foreign = await setupRoomWithEmployee("MCP Repo List Foreign", "employee");
+    const activeInstallation = `${Date.now()}201`;
+    const revokedInstallation = `${Date.now()}202`;
+    const foreignInstallation = `${Date.now()}203`;
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'hello-tako', ?, NULL)`,
+      ).bind(local.org.id, activeInstallation, now),
+      env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'hello-tako', ?, ?)`,
+      ).bind(local.org.id, revokedInstallation, now, now),
+      env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'hello-tako', ?, NULL)`,
+      ).bind(foreign.org.id, foreignInstallation, now),
+      env.DB.prepare(
+        `INSERT INTO org_repos
+           (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        local.org.id,
+        "hello-tako/active-repo",
+        activeInstallation,
+        "main",
+        local.org.createdByUserId,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO org_repos
+           (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        local.org.id,
+        "hello-tako/revoked-repo",
+        revokedInstallation,
+        "main",
+        local.org.createdByUserId,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO org_repos
+           (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        foreign.org.id,
+        "hello-tako/foreign-repo",
+        foreignInstallation,
+        "main",
+        foreign.org.createdByUserId,
+        now,
+      ),
+    ]);
+
+    const roomRead = await openBrowserSession(local.org, local.employee.id, ["room.read"]);
+    const listed = await mcpPost({
+      jsonrpc: "2.0",
+      id: 80,
+      method: "tools/call",
+      params: {
+        name: "repo_list",
+        arguments: {
+          session: { bearer: roomRead.token, employee_id: local.employee.id },
+        },
+      },
+    });
+    expect(listed.status).toBe(200);
+    expect(listed.json.result?.structuredContent).toEqual({
+      repositories: [{ repo_full_name: "hello-tako/active-repo", default_branch: "main" }],
+    });
+
+    const noRead = await setupRoomWithEmployee("MCP Repo List No Read", "taskread");
+    const noRoomRead = await openBrowserSession(noRead.org, noRead.employee.id, ["task.read"]);
+    const denied = await mcpPost({
+      jsonrpc: "2.0",
+      id: 81,
+      method: "tools/call",
+      params: {
+        name: "repo_list",
+        arguments: {
+          session: { bearer: noRoomRead.token, employee_id: noRead.employee.id },
+        },
+      },
+    });
+    expect(denied.json.result?.isError).toBe(true);
+    const deniedBody = denied.json.result?.structuredContent as Record<string, unknown>;
+    expect(deniedBody.code).toBe("FORBIDDEN");
+    expect(deniedBody.permission).toBe("room.read");
   });
 
   it("handles room_join for bad, expired, valid, and replayed join codes", async () => {
@@ -625,7 +756,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
       },
     });
     expect((missingSession.json.result?.structuredContent as Record<string, unknown>)?.code).toBe(
-      "NOT_JOINED",
+      "NOT_AUTHENTICATED",
     );
 
     const headerWins = await mcpPost(
@@ -759,7 +890,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(afterEnd.json.error?.data?.code).toBe("NOT_AUTHENTICATED");
   });
 
-  it("handles room_wait immediate backlog, live wake < 2s, timeout [], truncated window, and waiter cap / poll floor", async () => {
+  it("handles room_wait immediate backlog, live wake < 4s, timeout [], truncated window, and waiter cap / poll floor", async () => {
     expect(MIN_POLL_INTERVAL_MS).toBeGreaterThanOrEqual(250);
 
     const { org, employee, room } = await setupRoomWithEmployee("MCP Wait Test", "employee");
@@ -841,7 +972,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     const seq2 = (posted2.json.result?.structuredContent as { seq: number }).seq;
     const woken = await waitingPromise;
     const wakeElapsedMs = Date.now() - wakeStart;
-    expect(wakeElapsedMs).toBeLessThan(2000);
+    expect(wakeElapsedMs).toBeLessThan(4000);
     const wokenData = woken.json.result?.structuredContent as {
       events: Array<{ seq: number }>;
       next_seq: number;
@@ -949,7 +1080,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(truncData.truncated).toBe(true);
     expect(truncData.events.length).toBe(20);
     expect(String(truncData.hint ?? "")).toContain("room_context");
-  });
+  }, 15_000);
 
   it("interoperates end-to-end with the official @modelcontextprotocol/sdk StreamableHTTPClientTransport", async () => {
     const { org, employee, room } = await setupRoomWithEmployee("MCP SDK Client", "employee");

@@ -220,6 +220,69 @@ class MigrationTests(unittest.TestCase):
             )
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_0019_creates_github_gate_tables_and_enforces_installation_scope(self):
+        with database() as db:
+            before_0019 = [m for m in MIGRATIONS if int(m.name[:4]) < 19]
+            migration_0019 = [m for m in MIGRATIONS if int(m.name[:4]) == 19]
+            self.assertEqual(len(migration_0019), 1)
+            historical = [m for m in before_0019 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in before_0019 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            apply(db, migration_0019)
+
+            db.execute(
+                "INSERT INTO github_installations VALUES "
+                "('org_existing', '987654321', 'hello-tako', '2026-12-10', NULL)"
+            )
+            db.execute(
+                "INSERT INTO org_repos VALUES "
+                "('org_existing', 'hello-tako/roomAgent', '987654321', 'main', "
+                "'usr_existing', '2026-12-10')"
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY constraint failed"):
+                db.execute(
+                    "INSERT INTO org_repos VALUES "
+                    "('org_existing', 'hello-tako/other', '987654322', 'main', "
+                    "'usr_existing', '2026-12-10')"
+                )
+
+            db.execute("INSERT INTO github_deliveries VALUES ('delivery_1', 'pull_request', 'now')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO github_deliveries VALUES ('delivery_1', 'check_run', 'now')")
+
+            db.execute(
+                "INSERT INTO artifact_github_state "
+                "(artifact_id, repo_full_name, pr_number, head_sha, updated_at) "
+                "VALUES ('art_existing', 'hello-tako/roomAgent', 12, 'abc123', 'now')"
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT ci_state, review_state, lease_check, violation_paths_json "
+                    "FROM artifact_github_state WHERE artifact_id = 'art_existing'"
+                ).fetchone(),
+                ("unknown", "unknown", "unchecked", "[]"),
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
+                db.execute(
+                    "UPDATE artifact_github_state SET ci_state = 'green' "
+                    "WHERE artifact_id = 'art_existing'"
+                )
+            db.execute(
+                "INSERT INTO github_audit_events VALUES "
+                "('evt_github_1', 'org_existing', 'human', 'usr_existing', 'repo.linked', "
+                "'hello-tako/roomAgent', '987654321', 'now')"
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "GITHUB_AUDIT_IMMUTABLE"):
+                db.execute(
+                    "UPDATE github_audit_events SET action = 'repo.unlinked' "
+                    "WHERE event_id = 'evt_github_1'"
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "GITHUB_AUDIT_IMMUTABLE"):
+                db.execute("DELETE FROM github_audit_events WHERE event_id = 'evt_github_1'")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 class Migration0013RecoveryTests(unittest.TestCase):
     """Offline model of the 0013 runbook. A SQLite backup stands in for a D1 Time Travel

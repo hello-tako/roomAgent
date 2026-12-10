@@ -597,7 +597,7 @@ describe("MCP Gateway v1 — M2 tasks, context, artifacts, and reviews", () => {
       headers,
     );
     expect(prSubmit.json.result?.isError).toBe(true);
-    expect(prSubmit.json.result?.structuredContent?.code).toBe("VALIDATION");
+    expect(prSubmit.json.result?.structuredContent?.code).toBe("GITHUB_NOT_CONFIGURED");
   });
 
   it("bounds room_context to <= 8 KiB deterministically and exposes only caller-visible data", async () => {
