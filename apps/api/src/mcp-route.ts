@@ -675,12 +675,19 @@ function isRelevantEvent(
     const targetEmployee = event.data.employee_id;
     return targetEmployee === undefined || targetEmployee === employeeId;
   }
-  if (type === "task.available" || type === "task.updated") {
+  if (type === "task.available" || type === "task.updated" || type === "task.assigned") {
     const taskId = typeof event.data.task_id === "string" ? event.data.task_id : null;
     if (taskId && assignedTaskIds.has(taskId)) {
       return true;
     }
     return event.data.assignee_id === employeeId;
+  }
+  if (type.startsWith("artifact.")) {
+    const taskId = typeof event.data.task_id === "string" ? event.data.task_id : null;
+    if (taskId && assignedTaskIds.has(taskId)) {
+      return true;
+    }
+    return event.data.employee_id === employeeId;
   }
   if (type === "message.created") {
     const mentions = parseJsonArray<string>(event.data.mentions_json) ?? [];

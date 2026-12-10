@@ -217,6 +217,34 @@ importers:
         specifier: ^4.1.11
         version: 4.1.11(@types/node@22.19.1)(vite@8.3.4(@types/node@22.19.1)(esbuild@0.28.1))
 
+  packages/bridge:
+    dependencies:
+      '@ai-company/agent-client':
+        specifier: workspace:*
+        version: link:../agent-client
+      '@ai-company/domain':
+        specifier: workspace:*
+        version: link:../domain
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@3.25.76)
+      zod:
+        specifier: 3.25.76
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: 22.19.1
+        version: 22.19.1
+      esbuild:
+        specifier: 0.28.1
+        version: 0.28.1
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@types/node@22.19.1)(vite@8.3.4(@types/node@22.19.1)(esbuild@0.28.1))
+
   packages/db:
     dependencies:
       '@ai-company/domain':
@@ -3449,7 +3477,7 @@ snapshots:
 
   estree-walker@3.0.3:
     dependencies:
-      '@types/estree': 1.0.9
+      '@types/estree': 1.0.11
 
   esutils@2.0.3: {}
 

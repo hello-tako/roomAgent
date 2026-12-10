@@ -1599,8 +1599,44 @@ export class TaskDO extends DurableObject<TaskEnv> {
       if (command.command === "ack" && result.state === "ACKNOWLEDGED") {
         await this.projectAgentAcknowledgement(current.id);
       }
+      if (current.room_id) {
+        if (command.command === "assign" && result.state === "QUEUED" && command.assigneeId) {
+          await this.notifyRoomTaskEvent(command.orgId, current.room_id, "task.assigned", {
+            task_id: current.id,
+            assignee_id: command.assigneeId,
+            title: current.title,
+            state: result.state,
+          });
+        } else if (command.command === "cancel" && result.state === "CANCELLED") {
+          await this.notifyRoomTaskEvent(command.orgId, current.room_id, "task.updated", {
+            task_id: current.id,
+            assignee_id: current.assignee_id,
+            title: current.title,
+            state: result.state,
+          });
+        }
+      }
     }
     return result;
+  }
+
+  private async notifyRoomTaskEvent(
+    orgId: string,
+    roomId: string,
+    type: string,
+    data: Record<string, string | number | boolean | null>,
+  ): Promise<void> {
+    if (!this.env.ROOM) {
+      return;
+    }
+    try {
+      const stub = this.env.ROOM.getByName(
+        `room:${orgId}:${roomId}`,
+      ) as unknown as RoomAuthorityStub;
+      await stub.emitSystemEvent({ orgId, roomId, type, data });
+    } catch {
+      // Room notification is best-effort; canonical task state is already persisted.
+    }
   }
 
   private async assign(command: TaskCommand, current: TaskRow): Promise<TaskResult> {

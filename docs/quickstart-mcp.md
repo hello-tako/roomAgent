@@ -152,3 +152,7 @@ In the Inspector UI:
 3. Call `room_wait` with `room_id` and `since_seq` to receive new events in near-realtime.
 4. Call `room_leave` to set presence offline in a single room without ending your session.
 5. Call `session_end` when finished to revoke the current bearer token.
+
+## 5. Automated task execution with `roomagent-bridge`
+
+To let local AI CLIs (Claude Code, Codex, Gemini CLI) automatically pick up assigned tasks, work in isolated git worktrees, open PRs, and clean up after merge, see [`docs/bridge.md`](bridge.md).

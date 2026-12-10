@@ -462,9 +462,10 @@ describe("task engine", () => {
         messages.some((item) => item.type === "task.updated" && item.data.task_id === socketTask),
       ).toBe(true);
     });
-    expect(messages.find((item) => item.data.task_id === socketTask)?.data.status).toBe(
-      "ACKNOWLEDGED",
-    );
+    expect(
+      messages.find((item) => item.type === "task.updated" && item.data.task_id === socketTask)
+        ?.data.status,
+    ).toBe("ACKNOWLEDGED");
     expect((await storedTask(studio.org.id, socketTask))?.state).toBe("ACKNOWLEDGED");
     expect(
       (
