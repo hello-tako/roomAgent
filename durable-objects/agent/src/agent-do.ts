@@ -109,6 +109,28 @@ export interface SweepResult {
   expired: number;
 }
 
+export type AgentStreamEventType =
+  | "task.assigned"
+  | "task.updated"
+  | "task.cancelled"
+  | "room.message"
+  | "lease.expiring"
+  | "artifact.status";
+
+export interface PushStreamEventCommand {
+  orgId: string;
+  employeeId: string;
+  type: AgentStreamEventType;
+  data: AgentData;
+  eventId?: string;
+}
+
+export interface PushStreamEventResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  seq: number;
+}
+
 interface BoundAgent {
   orgId: string;
   employeeId: string;
@@ -141,14 +163,30 @@ type MetaRow = {
 };
 
 interface SocketAttachment {
+  kind?: "inbox" | "stream";
   authenticated: boolean;
   authDeadlineAt: number;
   sessionId?: string;
+  connectedAt?: number;
+  missedPongs?: number;
+  awaitingPong?: boolean;
+  nextPingAt?: number;
 }
 
 interface AuthenticatedSocketAttachment extends SocketAttachment {
+  kind?: "inbox";
   authenticated: true;
   sessionId: string;
+}
+
+interface StreamSocketAttachment extends SocketAttachment {
+  kind: "stream";
+  authenticated: true;
+  sessionId: string;
+  connectedAt: number;
+  missedPongs: number;
+  awaitingPong: boolean;
+  nextPingAt: number;
 }
 
 interface TaskAckCommand {
@@ -213,6 +251,19 @@ const LEASE_MS = 30_000;
 const WS_AUTH_TIMEOUT_MS = 10_000;
 const WORK_ACK_RETRY_BASE_MS = 1_000;
 const WORK_ACK_RETRY_MAX_MS = 60_000;
+const STREAM_MAX_EVENTS = 500;
+const STREAM_RETENTION_MS = 24 * 60 * 60 * 1000;
+const STREAM_HEARTBEAT_INTERVAL_MS = 30_000;
+const STREAM_MAX_MISSED_PONGS = 2;
+const STREAM_MAX_CONNECTIONS = 3;
+const STREAM_EVENT_TYPES = new Set<AgentStreamEventType>([
+  "task.assigned",
+  "task.updated",
+  "task.cancelled",
+  "room.message",
+  "lease.expiring",
+  "artifact.status",
+]);
 const ACCEPTED_TASK_STATES = new Set([
   "ACKNOWLEDGED",
   "WORKING",
@@ -241,7 +292,11 @@ export class AgentDO extends DurableObject<AgentEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    if (request.headers.get("Upgrade") !== "websocket") {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith("/stream")) {
+      return this.handleStreamUpgrade(request, url);
+    }
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return Response.json(
         { error: { code: "UPGRADE_REQUIRED", message: "WebSocket upgrade is required." } },
         { status: 426 },
@@ -259,6 +314,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({
+      kind: "inbox",
       authenticated: false,
       authDeadlineAt: Date.now() + WS_AUTH_TIMEOUT_MS,
     } satisfies SocketAttachment);
@@ -266,9 +322,323 @@ export class AgentDO extends DurableObject<AgentEnv> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  private async handleStreamUpgrade(request: Request, url: URL): Promise<Response> {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return Response.json(
+        { error: { code: "UPGRADE_REQUIRED", message: "WebSocket upgrade is required." } },
+        { status: 426 },
+      );
+    }
+    const bound = this.bound();
+    if (!bound || !(await this.employeeExists(bound))) {
+      return Response.json(
+        { error: { code: "TENANT_BOUNDARY", message: "Employee was not found." } },
+        { status: 404 },
+      );
+    }
+    const headerEmployee = request.headers.get("x-employee-id");
+    if (headerEmployee && headerEmployee !== bound.employeeId) {
+      return Response.json(
+        {
+          error: {
+            code: "EMPLOYEE_MISMATCH",
+            message: "Employee header does not match stream target.",
+          },
+        },
+        { status: 403 },
+      );
+    }
+    const authHeader = request.headers.get("authorization") ?? "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!/^[0-9a-f]{64}$/.test(token)) {
+      return Response.json(
+        {
+          error: {
+            code: "NOT_AUTHENTICATED",
+            message: "A valid runtime session bearer token is required.",
+          },
+        },
+        { status: 401 },
+      );
+    }
+    const verified = await this.verify({
+      orgId: bound.orgId,
+      employeeId: bound.employeeId,
+      token,
+      scope: "",
+    });
+    if (verified.decision === "DENY" || !verified.sessionId) {
+      const status =
+        verified.reason === "TENANT_BOUNDARY"
+          ? 404
+          : verified.reason === "SUSPENDED_AGENT_DENY" || verified.reason === "NO_SCOPE"
+            ? 403
+            : 401;
+      return Response.json(
+        { error: { code: verified.reason, message: "Session was rejected." } },
+        { status },
+      );
+    }
+
+    const rawResume = url.searchParams.get("resume_from");
+    let resumeFrom: number | null = null;
+    if (rawResume !== null && rawResume !== "") {
+      if (!/^\d+$/.test(rawResume)) {
+        return Response.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "resume_from must be a non-negative integer.",
+            },
+          },
+          { status: 400 },
+        );
+      }
+      const parsed = Number(rawResume);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        return Response.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "resume_from must be a non-negative integer.",
+            },
+          },
+          { status: 400 },
+        );
+      }
+      resumeFrom = parsed;
+    }
+
+    const now = Date.now();
+    // Enforce max 3 concurrent stream connections per employee (evict oldest first).
+    const existingStreams = this.openStreamSockets()
+      .map((socket) => ({ socket, att: readStreamAttachment(socket)! }))
+      .sort((a, b) => a.att.connectedAt - b.att.connectedAt);
+    while (existingStreams.length >= STREAM_MAX_CONNECTIONS) {
+      const oldest = existingStreams.shift();
+      if (oldest) {
+        try {
+          oldest.socket.send(
+            JSON.stringify({
+              v: 1,
+              type: "stream.evicted",
+              data: { reason: "CONNECTION_LIMIT_EXCEEDED" },
+            }),
+          );
+        } catch {
+          // Best-effort notice before close.
+        }
+        oldest.socket.close(4009, "connection_limit_exceeded");
+      }
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    this.ctx.acceptWebSocket(server, ["stream"]);
+    server.serializeAttachment({
+      kind: "stream",
+      authenticated: true,
+      authDeadlineAt: 0,
+      sessionId: verified.sessionId,
+      connectedAt: now,
+      missedPongs: 0,
+      awaitingPong: false,
+      nextPingAt: now + STREAM_HEARTBEAT_INTERVAL_MS,
+    } satisfies StreamSocketAttachment);
+
+    const nowIso = new Date(now).toISOString();
+    this.ctx.storage.transactionSync(() => {
+      this.ensureMeta(bound.orgId, bound.employeeId);
+      this.ensureStreamMeta();
+      this.pruneStreamEvents(now);
+      const meta = this.meta();
+      const availability = meta?.current_task_id ? "BUSY" : "IDLE";
+      this.ctx.storage.sql.exec(
+        `UPDATE meta SET reachability = 'BROWSER_CONNECTED', availability = ?, last_seen = ?, last_heartbeat = ?`,
+        availability,
+        nowIso,
+        nowIso,
+      );
+    });
+
+    const streamMeta = this.readStreamMeta();
+    server.send(
+      JSON.stringify({
+        v: 1,
+        type: "stream.ready",
+        seq: streamMeta.latest_seq,
+        data: {
+          session_id: verified.sessionId,
+          employee_id: bound.employeeId,
+          latest_seq: streamMeta.latest_seq,
+        },
+      }),
+    );
+
+    if (resumeFrom !== null) {
+      const oldestKept = this.oldestStreamSeq();
+      const outOfWindow =
+        resumeFrom > streamMeta.latest_seq ||
+        resumeFrom < streamMeta.pruned_before_seq ||
+        (oldestKept !== null && resumeFrom < oldestKept - 1);
+      if (outOfWindow) {
+        server.send(
+          JSON.stringify({
+            v: 1,
+            type: "resync_required",
+            data: {
+              resume_from: resumeFrom,
+              oldest_seq: oldestKept ?? streamMeta.latest_seq,
+              latest_seq: streamMeta.latest_seq,
+            },
+          }),
+        );
+      } else {
+        const replayRows = this.ctx.storage.sql
+          .exec<{
+            seq: number;
+            event_id: string;
+            type: string;
+            data_json: string;
+            created_at_ms: number;
+          }>(
+            `SELECT seq, event_id, type, data_json, created_at_ms
+             FROM stream_events WHERE seq > ? ORDER BY seq ASC`,
+            resumeFrom,
+          )
+          .toArray();
+        for (const row of replayRows) {
+          server.send(formatStreamEventFrame(row));
+        }
+      }
+    }
+
+    await this.refreshAlarm();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async pushStreamEvent(command: PushStreamEventCommand): Promise<PushStreamEventResult> {
+    if (!this.same(command.orgId, command.employeeId)) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", seq: 0 };
+    }
+    if (!STREAM_EVENT_TYPES.has(command.type)) {
+      return { decision: "DENY", reason: "INVALID_INPUT", seq: 0 };
+    }
+    const now = Date.now();
+    const eventId = command.eventId ?? createId("evt");
+    const dataJson = JSON.stringify(command.data ?? {});
+    let seq = 0;
+    this.ctx.storage.transactionSync(() => {
+      this.ensureMeta(command.orgId, command.employeeId);
+      this.ensureStreamMeta();
+      const currentMeta = this.readStreamMeta();
+      seq = currentMeta.latest_seq + 1;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO stream_events (seq, event_id, type, data_json, created_at_ms)
+         VALUES (?, ?, ?, ?, ?)`,
+        seq,
+        eventId,
+        command.type,
+        dataJson,
+        now,
+      );
+      this.ctx.storage.sql.exec(`UPDATE stream_meta SET latest_seq = ? WHERE id = 1`, seq);
+      this.pruneStreamEvents(now);
+    });
+    const frame = formatStreamEventFrame({
+      seq,
+      event_id: eventId,
+      type: command.type,
+      data_json: dataJson,
+      created_at_ms: now,
+    });
+    for (const socket of this.openStreamSockets()) {
+      try {
+        socket.send(frame);
+      } catch {
+        // Best-effort delivery; dead sockets will close.
+      }
+    }
+    return { decision: "ALLOW", reason: "ALLOWED", seq };
+  }
+
+  async expireSessionForTest(sessionId: string): Promise<{ expired: boolean }> {
+    if (!this.testMode() || !isId(sessionId, "ses")) {
+      return { expired: false };
+    }
+    const past = new Date(Date.now() - 60_000).toISOString();
+    this.ctx.storage.sql.exec(`UPDATE sessions SET expires_at = ? WHERE id = ?`, past, sessionId);
+    return { expired: true };
+  }
+
+  async ageStreamEventsForTest(ageMs: number): Promise<{ updated: boolean }> {
+    if (!this.testMode() || !Number.isFinite(ageMs) || ageMs < 0) {
+      return { updated: false };
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE stream_events SET created_at_ms = created_at_ms - ?`,
+      Math.floor(ageMs),
+    );
+    return { updated: true };
+  }
+
+  async triggerStreamHeartbeatForTest(): Promise<{ ran: boolean }> {
+    if (!this.testMode()) {
+      return { ran: false };
+    }
+    const past = Date.now() - 1;
+    for (const socket of this.openStreamSockets()) {
+      const att = readStreamAttachment(socket);
+      if (att) {
+        socket.serializeAttachment({ ...att, nextPingAt: past } satisfies StreamSocketAttachment);
+      }
+    }
+    await this.alarm();
+    return { ran: true };
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     for (const socket of this.ctx.getWebSockets()) {
+      const streamAtt = readStreamAttachment(socket);
+      if (streamAtt) {
+        if (streamAtt.nextPingAt <= now) {
+          const missedPongs = streamAtt.awaitingPong
+            ? streamAtt.missedPongs + 1
+            : streamAtt.missedPongs;
+          if (missedPongs >= STREAM_MAX_MISSED_PONGS) {
+            try {
+              socket.send(
+                JSON.stringify({
+                  v: 1,
+                  type: "error",
+                  data: {
+                    code: "HEARTBEAT_TIMEOUT",
+                    message: "Missed 2 consecutive heartbeat pongs.",
+                  },
+                }),
+              );
+            } catch {
+              // Ignore send error before close.
+            }
+            socket.close(4002, "heartbeat.timeout");
+          } else {
+            try {
+              socket.send(JSON.stringify({ v: 1, type: "ping", data: { ts: now } }));
+              socket.serializeAttachment({
+                ...streamAtt,
+                missedPongs,
+                awaitingPong: true,
+                nextPingAt: now + STREAM_HEARTBEAT_INTERVAL_MS,
+              } satisfies StreamSocketAttachment);
+            } catch {
+              socket.close(1011, "heartbeat.send_failed");
+            }
+          }
+        }
+        continue;
+      }
       const attachment = readSocketAttachment(socket);
       if (attachment && !attachment.authenticated && attachment.authDeadlineAt <= now) {
         this.send(
@@ -741,6 +1111,11 @@ export class AgentDO extends DurableObject<AgentEnv> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const streamAtt = readStreamAttachment(ws);
+    if (streamAtt) {
+      await this.handleStreamMessage(ws, streamAtt, message);
+      return;
+    }
     if (typeof message !== "string") {
       this.send(
         ws,
@@ -811,12 +1186,69 @@ export class AgentDO extends DurableObject<AgentEnv> {
     await this.acknowledge(ws, inboxId);
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
-    if (!readAttachment(ws)) {
+  private async handleStreamMessage(
+    ws: WebSocket,
+    streamAtt: StreamSocketAttachment,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    if (typeof message !== "string") {
+      return;
+    }
+    const trimmed = message.trim();
+    let msgType: string | null = null;
+    if (trimmed === "pong" || trimmed === "ping") {
+      msgType = trimmed;
+    } else {
+      try {
+        const parsed = JSON.parse(trimmed) as { type?: unknown };
+        if (typeof parsed?.type === "string") {
+          msgType = parsed.type;
+        }
+      } catch {
+        return;
+      }
+    }
+    const bound = this.bound();
+    if (!bound) {
+      return;
+    }
+    const live = await this.sessionOpen({
+      ...bound,
+      sessionId: streamAtt.sessionId,
+      scope: "",
+    });
+    if (live.decision === "DENY") {
+      this.closeSockets(live.reason);
+      return;
+    }
+    const now = Date.now();
+    if (msgType === "pong" || msgType === "heartbeat") {
+      ws.serializeAttachment({
+        ...streamAtt,
+        missedPongs: 0,
+        awaitingPong: false,
+        nextPingAt: now + STREAM_HEARTBEAT_INTERVAL_MS,
+      } satisfies StreamSocketAttachment);
+      const seen = new Date(now).toISOString();
+      this.ctx.storage.sql.exec(`UPDATE meta SET last_seen = ?, last_heartbeat = ?`, seen, seen);
       await this.refreshAlarm();
       return;
     }
-    if (this.openSockets().some((socket) => socket !== ws)) {
+    if (msgType === "ping") {
+      ws.send(JSON.stringify({ v: 1, type: "pong", data: { ts: now } }));
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    const isStream = !!readStreamAttachment(ws);
+    const isInbox = !!readAttachment(ws);
+    await this.refreshAlarm();
+    if (!isStream && !isInbox) {
+      return;
+    }
+    const remainingInbox = this.openSockets().some((socket) => socket !== ws);
+    const remainingStream = this.openStreamSockets().some((socket) => socket !== ws);
+    if (remainingInbox || remainingStream) {
       return;
     }
     this.ctx.storage.sql.exec(
@@ -1165,20 +1597,29 @@ export class AgentDO extends DurableObject<AgentEnv> {
   }
 
   private async refreshAlarm(): Promise<void> {
-    const socketDeadlines = this.ctx
-      .getWebSockets()
+    const allSockets = this.ctx.getWebSockets();
+    const socketDeadlines = allSockets
       .map(readSocketAttachment)
       .filter(
         (attachment): attachment is SocketAttachment => !!attachment && !attachment.authenticated,
       )
       .map((attachment) => attachment.authDeadlineAt);
+    const streamPingDeadlines = allSockets
+      .filter((socket) => socket.readyState === WebSocket.OPEN)
+      .map(readStreamAttachment)
+      .filter((attachment): attachment is StreamSocketAttachment => !!attachment)
+      .map((attachment) => attachment.nextPingAt);
     const pending = this.ctx.storage.sql
       .exec<{ next_attempt_at: string | null }>(
         `SELECT MIN(next_attempt_at) AS next_attempt_at FROM work_ack_retries`,
       )
       .toArray()[0]?.next_attempt_at;
     const pendingAt = pending ? Date.parse(pending) : Number.NaN;
-    const deadlines = [...socketDeadlines, ...(Number.isFinite(pendingAt) ? [pendingAt] : [])];
+    const deadlines = [
+      ...socketDeadlines,
+      ...streamPingDeadlines,
+      ...(Number.isFinite(pendingAt) ? [pendingAt] : []),
+    ];
     if (deadlines.length === 0) {
       await this.ctx.storage.deleteAlarm();
       return;
@@ -1456,6 +1897,18 @@ export class AgentDO extends DurableObject<AgentEnv> {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         remaining INTEGER NOT NULL CHECK (remaining >= 0)
       )`,
+      `CREATE TABLE IF NOT EXISTS stream_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        latest_seq INTEGER NOT NULL DEFAULT 0,
+        pruned_before_seq INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE TABLE IF NOT EXISTS stream_events (
+        seq INTEGER PRIMARY KEY,
+        event_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
@@ -1564,10 +2017,76 @@ export class AgentDO extends DurableObject<AgentEnv> {
     return row?.n ?? 0;
   }
 
+  private ensureStreamMeta(): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO stream_meta (id, latest_seq, pruned_before_seq) VALUES (1, 0, 0)`,
+    );
+  }
+
+  private readStreamMeta(): { latest_seq: number; pruned_before_seq: number } {
+    this.ensureStreamMeta();
+    const row = this.ctx.storage.sql
+      .exec<{ latest_seq: number; pruned_before_seq: number }>(
+        `SELECT latest_seq, pruned_before_seq FROM stream_meta WHERE id = 1`,
+      )
+      .toArray()[0];
+    return row ?? { latest_seq: 0, pruned_before_seq: 0 };
+  }
+
+  private oldestStreamSeq(): number | null {
+    const row = this.ctx.storage.sql
+      .exec<{ min_seq: number | null }>(`SELECT MIN(seq) AS min_seq FROM stream_events`)
+      .toArray()[0];
+    return row?.min_seq ?? null;
+  }
+
+  private pruneStreamEvents(nowMs: number): void {
+    const cutoff = nowMs - STREAM_RETENTION_MS;
+    const expiredMax = this.ctx.storage.sql
+      .exec<{ max_seq: number | null }>(
+        `SELECT MAX(seq) AS max_seq FROM stream_events WHERE created_at_ms < ?`,
+        cutoff,
+      )
+      .toArray()[0]?.max_seq;
+    if (expiredMax !== null && expiredMax !== undefined) {
+      this.ctx.storage.sql.exec(`DELETE FROM stream_events WHERE created_at_ms < ?`, cutoff);
+      this.ctx.storage.sql.exec(
+        `UPDATE stream_meta SET pruned_before_seq = MAX(pruned_before_seq, ?) WHERE id = 1`,
+        expiredMax,
+      );
+    }
+    const count =
+      this.ctx.storage.sql
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM stream_events`)
+        .toArray()[0]?.n ?? 0;
+    if (count > STREAM_MAX_EVENTS) {
+      const excess = count - STREAM_MAX_EVENTS;
+      const evictedMax = this.ctx.storage.sql
+        .exec<{ max_seq: number | null }>(
+          `SELECT MAX(seq) AS max_seq FROM (SELECT seq FROM stream_events ORDER BY seq ASC LIMIT ?)`,
+          excess,
+        )
+        .toArray()[0]?.max_seq;
+      if (evictedMax !== null && evictedMax !== undefined) {
+        this.ctx.storage.sql.exec(`DELETE FROM stream_events WHERE seq <= ?`, evictedMax);
+        this.ctx.storage.sql.exec(
+          `UPDATE stream_meta SET pruned_before_seq = MAX(pruned_before_seq, ?) WHERE id = 1`,
+          evictedMax,
+        );
+      }
+    }
+  }
+
   private openSockets(): WebSocket[] {
     return this.ctx
       .getWebSockets()
       .filter((socket) => socket.readyState === WebSocket.OPEN && !!readAttachment(socket));
+  }
+
+  private openStreamSockets(): WebSocket[] {
+    return this.ctx
+      .getWebSockets()
+      .filter((socket) => socket.readyState === WebSocket.OPEN && !!readStreamAttachment(socket));
   }
 
   private closeSockets(reason: string): void {
@@ -1681,6 +2200,32 @@ function packetRoom(value: string): string | null | undefined {
   return value;
 }
 
+function formatStreamEventFrame(row: {
+  seq: number;
+  event_id: string;
+  type: string;
+  data_json: string;
+  created_at_ms: number;
+}): string {
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(row.data_json);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    }
+  } catch {
+    data = {};
+  }
+  return JSON.stringify({
+    v: 1,
+    seq: row.seq,
+    event_id: row.event_id,
+    type: row.type,
+    created_at: new Date(row.created_at_ms).toISOString(),
+    data,
+  });
+}
+
 function readSocketAttachment(ws: WebSocket): SocketAttachment | null {
   const value: unknown = ws.deserializeAttachment();
   if (!value || typeof value !== "object") {
@@ -1695,9 +2240,41 @@ function readSocketAttachment(ws: WebSocket): SocketAttachment | null {
     return null;
   }
   return {
+    ...(record.kind === "stream" || record.kind === "inbox" ? { kind: record.kind } : {}),
     authenticated: record.authenticated,
     authDeadlineAt: record.authDeadlineAt,
     ...(typeof record.sessionId === "string" ? { sessionId: record.sessionId } : {}),
+    ...(typeof record.connectedAt === "number" ? { connectedAt: record.connectedAt } : {}),
+    ...(typeof record.missedPongs === "number" ? { missedPongs: record.missedPongs } : {}),
+    ...(typeof record.awaitingPong === "boolean" ? { awaitingPong: record.awaitingPong } : {}),
+    ...(typeof record.nextPingAt === "number" ? { nextPingAt: record.nextPingAt } : {}),
+  };
+}
+
+function readStreamAttachment(ws: WebSocket): StreamSocketAttachment | null {
+  const attachment = readSocketAttachment(ws);
+  if (
+    !attachment ||
+    attachment.kind !== "stream" ||
+    !attachment.authenticated ||
+    typeof attachment.sessionId !== "string" ||
+    !isId(attachment.sessionId, "ses") ||
+    typeof attachment.connectedAt !== "number" ||
+    typeof attachment.missedPongs !== "number" ||
+    typeof attachment.awaitingPong !== "boolean" ||
+    typeof attachment.nextPingAt !== "number"
+  ) {
+    return null;
+  }
+  return {
+    kind: "stream",
+    authenticated: true,
+    authDeadlineAt: attachment.authDeadlineAt,
+    sessionId: attachment.sessionId,
+    connectedAt: attachment.connectedAt,
+    missedPongs: attachment.missedPongs,
+    awaitingPong: attachment.awaitingPong,
+    nextPingAt: attachment.nextPingAt,
   };
 }
 
@@ -1705,6 +2282,7 @@ function readAttachment(ws: WebSocket): AuthenticatedSocketAttachment | null {
   const attachment = readSocketAttachment(ws);
   if (
     !attachment ||
+    attachment.kind === "stream" ||
     !attachment.authenticated ||
     typeof attachment.sessionId !== "string" ||
     !isId(attachment.sessionId, "ses")
@@ -1712,6 +2290,7 @@ function readAttachment(ws: WebSocket): AuthenticatedSocketAttachment | null {
     return null;
   }
   return {
+    kind: "inbox",
     authenticated: true,
     authDeadlineAt: attachment.authDeadlineAt,
     sessionId: attachment.sessionId,

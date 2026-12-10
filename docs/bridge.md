@@ -2,13 +2,14 @@
 
 `roomagent-bridge` is a local daemon/CLI (`@ai-company/bridge`, Node 20+, ESM) that connects an employee identity on your developer machine to a RoomAgent MCP gateway. When the owner assigns tasks in the Console, the bridge automatically:
 
-1. Claims each assigned task (`task_claim`) and acquires file leases (`lease_acquire`).
-2. Creates an isolated `git worktree` (`agent/<taskId>`) branched from `origin/<default_branch>`.
-3. Writes `.roomagent/prompt.md` (excluded via `.git/info/exclude`) and spawns your configured AI CLI (`gemini`, `claude`, or `codex`) without a shell (`shell: false`).
-4. Renews leases periodically while the agent runs, logs redacted output to `.roomagent/agent.log`, and posts concise progress updates via `room_say`.
-5. Verifies `git diff --name-only` against the leased paths before pushing. Out-of-lease changes are blocked locally (`task_update(fail)` + `room_say`) and never pushed.
-6. Pushes `agent/<taskId>`, opens a GitHub PR using your personal `GITHUB_TOKEN` (or `gh` CLI), and submits `artifact_submit` (`kind: "github_pr"`).
-7. Watches `artifact.merged` / `artifact_status` / cancellation events and cleans up the worktree, local branch, and lease once merged or cancelled.
+1. Connects to the real-time WebSocket stream (`GET /orgs/:orgId/agents/:employeeId/stream?resume_from=<seq>`) as its primary notification path so assigned tasks, cancellations, lease warnings, and artifact merge events arrive in under 2 seconds. If the WebSocket errors or disconnects, the bridge automatically falls back to `room_wait` long-polling and reconnects the WebSocket with exponential backoff (1 s → 30 s with jitter).
+2. Claims each assigned task (`task_claim`) and acquires file leases (`lease_acquire`).
+3. Creates an isolated `git worktree` (`agent/<taskId>`) branched from `origin/<default_branch>`.
+4. Writes `.roomagent/prompt.md` (excluded via `.git/info/exclude`) and spawns your configured AI CLI (`gemini`, `claude`, or `codex`) without a shell (`shell: false`).
+5. Renews leases periodically (and proactively on `lease.expiring` push events) while the agent runs, logs redacted output to `.roomagent/agent.log`, and posts concise progress updates via `room_say`.
+6. Verifies `git diff --name-status -M` against the leased paths before pushing. Out-of-lease changes are blocked locally (`task_update(fail)` + `room_say`) and never pushed.
+7. Pushes `agent/<taskId>`, opens a GitHub PR using your personal `GITHUB_TOKEN` (or `gh` CLI), and submits `artifact_submit` (`kind: "github_pr"`).
+8. Watches `artifact.status` / `artifact.merged` / `artifact_status` / cancellation events and cleans up the worktree, local branch, and lease once merged or cancelled.
 
 ---
 

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { RoomAgentBridge } from "../src/bridge.js";
 import type { BridgeConfig } from "../src/config.js";
 import { saveState, type BridgeSession } from "../src/session.js";
+import type { AgentStreamSocket } from "../src/stream-client.js";
 import { createTaskWorktree, runGit } from "../src/worktree.js";
 import { createTempGitRepoFixture, type TempGitRepoFixture } from "./git-fixture.js";
 import { MockMcpServerClient } from "./mock-mcp.js";
@@ -300,5 +301,140 @@ describe("roomagent-bridge integration", () => {
     expect(existsSync(crashedWt.worktreePath)).toBe(false);
     expect(mock.tasks.get(crashedTaskId)?.state).toBe("FAILED");
     expect(mock.leases.get(lease.lease_id)?.status).toBe("released");
+  });
+
+  it("receives pushed task via WebSocket stream in < 2s without room_wait and falls back to room_wait on WS error", async () => {
+    const fixture = await createTempGitRepoFixture();
+    tempRoots.push(fixture.rootDir);
+
+    const mock = new MockMcpServerClient();
+    let roomWaitCalls = 0;
+    const origRoomWait = mock.roomWait.bind(mock);
+    mock.roomWait = async (params) => {
+      roomWaitCalls += 1;
+      return origRoomWait(params);
+    };
+
+    const createdSockets: Array<{
+      url: string;
+      headers: Record<string, string>;
+      sent: string[];
+      emitOpen: () => void;
+      emitMessage: (payload: unknown) => void;
+      emitError: () => void;
+      emitClose: (code?: number) => void;
+    }> = [];
+
+    const socketFactory = (url: string, headers: Record<string, string>): AgentStreamSocket => {
+      const listeners = new Map<string, Array<(ev?: unknown) => void>>();
+      const sent: string[] = [];
+      const ctrl = {
+        url,
+        headers,
+        sent,
+        emitOpen: () => {
+          for (const fn of listeners.get("open") ?? []) fn();
+        },
+        emitMessage: (payload: unknown) => {
+          const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+          for (const fn of listeners.get("message") ?? []) fn({ data });
+        },
+        emitError: () => {
+          for (const fn of listeners.get("error") ?? []) fn(new Error("ws_err"));
+        },
+        emitClose: (code = 1006) => {
+          for (const fn of listeners.get("close") ?? []) fn({ code });
+        },
+      };
+      createdSockets.push(ctrl);
+      if (createdSockets.length === 1) {
+        queueMicrotask(() => ctrl.emitOpen());
+      } else {
+        // Subsequent reconnect attempts fail immediately to exercise room_wait fallback
+        queueMicrotask(() => {
+          ctrl.emitError();
+          ctrl.emitClose(1006);
+        });
+      }
+      return {
+        send: (data: string) => {
+          sent.push(data);
+        },
+        close: (code?: number) => {
+          ctrl.emitClose(code ?? 1000);
+        },
+        addEventListener: (type: string, listener: (ev?: unknown) => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(listener);
+          listeners.set(type, list);
+        },
+      } as AgentStreamSocket;
+    };
+
+    let prNum = 500;
+    const bridge = new RoomAgentBridge({
+      config: makeConfig(fixture, "ok"),
+      session: makeSession(mock),
+      client: mock,
+      logger: silentLogger,
+      streamSocketFactory: socketFactory,
+      streamReconnectDelayFn: () => 200,
+      createPullRequest: async (input) => {
+        prNum += 1;
+        return {
+          prNumber: prNum,
+          prUrl: `https://github.com/${input.repoFullName}/pull/${prNum}`,
+          repoFullName: input.repoFullName,
+        };
+      },
+    });
+
+    await bridge.start();
+    try {
+      await waitFor(() => createdSockets.length >= 1);
+      const firstSocket = createdSockets[0]!;
+      expect(firstSocket.url).toContain(`/orgs/${mock.orgId}/agents/${mock.employeeId}/stream`);
+      expect(firstSocket.headers["x-employee-id"]).toBe(mock.employeeId);
+      expect(firstSocket.headers.Authorization).toBe(`Bearer ${"b".repeat(64)}`);
+
+      // Heartbeat ping -> bridge responds with pong
+      firstSocket.emitMessage({ v: 1, type: "ping", data: { ts: Date.now() } });
+      expect(firstSocket.sent.some((s) => s.includes('"type":"pong"'))).toBe(true);
+
+      // Push task.assigned via WS stream -> bridge picks it up in < 2s without room_wait
+      const pushedTaskId = "tsk_" + "9".repeat(32);
+      mock.addAssignedTask({
+        taskId: pushedTaskId,
+        title: "Pushed via WS",
+        objective: "paths: src/alpha/**",
+      });
+      const pushStart = Date.now();
+      firstSocket.emitMessage({
+        v: 1,
+        type: "task.assigned",
+        seq: 1,
+        data: { task_id: pushedTaskId, room_id: mock.roomId, state: "QUEUED" },
+      });
+
+      await waitFor(() => mock.artifacts.size === 1, 2_000);
+      expect(Date.now() - pushStart).toBeLessThan(2_000);
+      expect(roomWaitCalls).toBe(0);
+
+      // Disconnect WS -> bridge falls back to room_wait and processes a second task
+      firstSocket.emitError();
+      firstSocket.emitClose(1006);
+
+      const fallbackTaskId = "tsk_" + "8".repeat(32);
+      mock.addAssignedTask({
+        taskId: fallbackTaskId,
+        title: "Fallback via room_wait",
+        objective: "paths: src/beta/**",
+      });
+
+      await waitFor(() => mock.artifacts.size === 2 && roomWaitCalls > 0);
+      expect(roomWaitCalls).toBeGreaterThan(0);
+    } finally {
+      await bridge.stop();
+    }
   });
 });

@@ -2,9 +2,12 @@ export { AgentDO } from "./agent-do";
 export { BrowserAgentAdapter } from "./browser-adapter";
 export type {
   AgentSnapshot,
+  AgentStreamEventType,
   ApplyCanonicalTaskAckCommand,
   InboxCommand,
   InboxResult,
+  PushStreamEventCommand,
+  PushStreamEventResult,
   RedeemCommand,
   RedeemResult,
   RevokeSessionCommand,

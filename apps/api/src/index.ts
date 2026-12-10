@@ -11,6 +11,7 @@ import { registerMcpRoutes } from "./mcp-route";
 import { registerWorkflowStartRoutes } from "./workflow-start-route";
 import { registerGitHubWebhookRoutes } from "./github-webhook";
 import { registerGitHubMergeRoutes } from "./github-merge-route";
+import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 
 export { AgentDO } from "@ai-company/agent";
@@ -460,6 +461,7 @@ registerStagingBootstrapRoutes(app);
 registerControlPlaneRoutes(app);
 registerGitHubWebhookRoutes(app);
 registerGitHubMergeRoutes(app);
+registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
 
 app.notFound((c) =>

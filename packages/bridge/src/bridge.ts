@@ -21,6 +21,15 @@ import {
   type PersistedTaskRecord,
 } from "./session.js";
 import {
+  buildAgentStreamUrl,
+  defaultWebSocketFactory,
+  parseAgentStreamFrame,
+  streamReconnectDelayMs,
+  type AgentStreamFrame,
+  type AgentStreamSocket,
+  type AgentStreamSocketFactory,
+} from "./stream-client.js";
+import {
   cleanupTaskWorktree,
   createTaskWorktree,
   detectDefaultBranch,
@@ -148,6 +157,9 @@ export interface RoomAgentBridgeOptions {
   client?: BridgeMcpClient;
   logger?: BridgeLogger;
   createPullRequest?: typeof openPullRequest;
+  streamSocketFactory?: AgentStreamSocketFactory;
+  enableStream?: boolean;
+  streamReconnectDelayFn?: (attempt: number) => number;
 }
 
 interface QueuedTask {
@@ -161,6 +173,9 @@ export class RoomAgentBridge {
   private readonly client: BridgeMcpClient;
   private readonly logger: BridgeLogger;
   private readonly createPullRequest: typeof openPullRequest;
+  private readonly streamSocketFactory: AgentStreamSocketFactory;
+  private readonly enableStream: boolean;
+  private readonly streamReconnectDelayFn: (attempt: number) => number;
   private readonly secrets: string[];
 
   private state: BridgeState;
@@ -178,6 +193,11 @@ export class RoomAgentBridge {
   private stopController: AbortController | null = null;
   private loopPromises: Promise<void>[] = [];
   private stopping = false;
+  private streamConnected = false;
+  private activeStreamSocket: AgentStreamSocket | null = null;
+  private streamDisconnectWaiters: Array<() => void> = [];
+  private initialStreamAttemptDone: Promise<void> = Promise.resolve();
+  private resolveInitialStreamAttempt: (() => void) | null = null;
 
   constructor(options: RoomAgentBridgeOptions) {
     this.config = options.config;
@@ -199,6 +219,9 @@ export class RoomAgentBridge {
       error: (msg) => console.error(redactSecrets(`[bridge] ERROR: ${msg}`, this.secrets)),
     };
     this.createPullRequest = options.createPullRequest ?? openPullRequest;
+    this.streamSocketFactory = options.streamSocketFactory ?? defaultWebSocketFactory;
+    this.enableStream = options.enableStream ?? true;
+    this.streamReconnectDelayFn = options.streamReconnectDelayFn ?? streamReconnectDelayMs;
     this.state = loadState(this.config.statePath);
   }
 
@@ -396,13 +419,56 @@ export class RoomAgentBridge {
     }
   }
 
+  private setStreamConnected(connected: boolean): void {
+    this.streamConnected = connected;
+    if (!connected && this.streamDisconnectWaiters.length > 0) {
+      const waiters = this.streamDisconnectWaiters;
+      this.streamDisconnectWaiters = [];
+      for (const resolveWaiter of waiters) {
+        resolveWaiter();
+      }
+    }
+  }
+
+  private settleInitialStreamAttempt(): void {
+    if (this.resolveInitialStreamAttempt) {
+      const resolveFn = this.resolveInitialStreamAttempt;
+      this.resolveInitialStreamAttempt = null;
+      resolveFn();
+    }
+  }
+
+  private waitForStreamDisconnect(signal: AbortSignal): Promise<void> {
+    if (!this.streamConnected || signal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolvePromise) => {
+      const onDone = () => {
+        signal.removeEventListener("abort", onDone);
+        resolvePromise();
+      };
+      this.streamDisconnectWaiters.push(onDone);
+      signal.addEventListener("abort", onDone, { once: true });
+    });
+  }
+
   async start(): Promise<void> {
     this.stopping = false;
     this.stopController = new AbortController();
     await this.initialize();
     await this.reconcileOnStartup();
 
+    if (this.enableStream) {
+      this.initialStreamAttemptDone = new Promise<void>((resolvePromise) => {
+        this.resolveInitialStreamAttempt = resolvePromise;
+      });
+    } else {
+      this.initialStreamAttemptDone = Promise.resolve();
+      this.resolveInitialStreamAttempt = null;
+    }
+
     this.loopPromises = [
+      ...(this.enableStream ? [this.runStreamLoop(this.stopController.signal)] : []),
       ...this.roomIds.map((roomId) => this.runRoomWaitLoop(roomId, this.stopController!.signal)),
       this.runArtifactMonitorLoop(this.stopController.signal),
     ];
@@ -423,6 +489,14 @@ export class RoomAgentBridge {
     this.logger.info("Stopping bridge: no longer accepting new tasks...");
     this.pendingQueue.length = 0;
     this.stopController?.abort();
+    try {
+      this.activeStreamSocket?.close(1000, "bridge_stopping");
+    } catch {
+      // Ignore close errors during shutdown.
+    }
+    this.activeStreamSocket = null;
+    this.setStreamConnected(false);
+    this.settleInitialStreamAttempt();
 
     // Give running agents up to shutdownGraceMs to finish, then abort them.
     if (this.activeTasks.size > 0) {
@@ -501,11 +575,252 @@ export class RoomAgentBridge {
     }
   }
 
+  private async handleStreamEvent(frame: AgentStreamFrame): Promise<void> {
+    const data = frame.data;
+    const taskId = typeof data.task_id === "string" ? data.task_id : null;
+
+    if (frame.type === "task.cancelled" && taskId) {
+      const active = this.activeTasks.get(taskId);
+      if (active) {
+        active.controller.abort();
+      }
+      const record = this.state.tasks[taskId];
+      if (record) {
+        await this.cleanupRecord(record, "cancelled", true);
+      }
+      return;
+    }
+
+    if (frame.type === "artifact.status" && taskId) {
+      const record = this.state.tasks[taskId];
+      if (!record) {
+        return;
+      }
+      const reviewState = typeof data.review_state === "string" ? data.review_state : "";
+      const taskState = typeof data.task_state === "string" ? data.task_state.toUpperCase() : "";
+      if (reviewState === "merged" || taskState === "COMPLETED") {
+        await this.cleanupRecord(record, "merged", true);
+      } else if (taskState === "CANCELLED" || taskState === "FAILED") {
+        await this.cleanupRecord(record, taskState.toLowerCase(), true);
+      } else {
+        await this.checkSubmittedArtifact(record);
+      }
+      return;
+    }
+
+    if (frame.type === "lease.expiring") {
+      const leaseId = typeof data.lease_id === "string" ? data.lease_id : null;
+      if (leaseId && taskId) {
+        const active = this.activeTasks.get(taskId);
+        if (active && active.leaseId === leaseId) {
+          try {
+            await this.client.leaseRenew({
+              lease_id: leaseId,
+              ttl_s: this.config.leaseTtlS,
+              idempotency_key: makeIdempotencyKey(`rnw_push_${taskId}`),
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.warn(`Proactive lease renew on lease.expiring failed: ${msg}`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (frame.type === "task.assigned" || frame.type === "task.updated") {
+      if (!taskId) {
+        return;
+      }
+      const state = typeof data.state === "string" ? data.state.toUpperCase() : "";
+      if (TERMINAL_TASK_STATES.has(state)) {
+        const record = this.state.tasks[taskId];
+        if (record) {
+          await this.cleanupRecord(record, state.toLowerCase(), true);
+        }
+        return;
+      }
+      if (this.stopping) {
+        return;
+      }
+      const targetRoomIds =
+        typeof data.room_id === "string" && data.room_id.length > 0 ? [data.room_id] : this.roomIds;
+      for (const roomId of targetRoomIds) {
+        const { tasks } = await this.client.taskList({ room_id: roomId, limit: 50 });
+        const task = tasks.find((t) => t.task_id === taskId);
+        if (task) {
+          if (TERMINAL_TASK_STATES.has(task.state.toUpperCase())) {
+            const record = this.state.tasks[taskId];
+            if (record) {
+              await this.cleanupRecord(record, task.state.toLowerCase(), true);
+            }
+          } else if (
+            task.assignee_id === this.session.employee_id &&
+            CLAIMABLE_TASK_STATES.has(task.state.toUpperCase())
+          ) {
+            this.enqueueTask(roomId, task);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  private async runStreamLoop(signal: AbortSignal): Promise<void> {
+    let attempt = 0;
+
+    while (!signal.aborted) {
+      const url = buildAgentStreamUrl(
+        this.config.url || this.session.url,
+        this.session.org_id,
+        this.session.employee_id,
+        this.state.streamSeq,
+      );
+      const headers: Record<string, string> = {
+        ...this.config.extraHeaders,
+        Authorization: `Bearer ${this.session.bearer}`,
+        "x-employee-id": this.session.employee_id,
+      };
+
+      let opened = false;
+      try {
+        await new Promise<void>((resolveClosed) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", onAbort);
+            this.activeStreamSocket = null;
+            this.setStreamConnected(false);
+            this.settleInitialStreamAttempt();
+            resolveClosed();
+          };
+
+          let socket: AgentStreamSocket;
+          try {
+            socket = this.streamSocketFactory(url, headers);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.warn(`Agent stream socket creation failed: ${msg}`);
+            finish();
+            return;
+          }
+          this.activeStreamSocket = socket;
+
+          const onAbort = () => {
+            try {
+              socket.close(1000, "bridge_stopping");
+            } catch {
+              // ignore
+            }
+            finish();
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+
+          socket.addEventListener("open", () => {
+            opened = true;
+            attempt = 0;
+            this.setStreamConnected(true);
+            this.settleInitialStreamAttempt();
+            this.logger.info(`Connected to real-time agent stream (${this.session.employee_id}).`);
+          });
+
+          let chain = Promise.resolve();
+          socket.addEventListener("message", (event) => {
+            const frame = parseAgentStreamFrame(event.data);
+            if (!frame) {
+              return;
+            }
+            if (frame.type === "ping") {
+              try {
+                socket.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            if (frame.type === "stream.ready") {
+              if (typeof frame.data.latest_seq === "number" && this.state.streamSeq === undefined) {
+                this.state.streamSeq = frame.data.latest_seq;
+                this.persistState();
+              }
+              return;
+            }
+            if (frame.type === "resync_required") {
+              if (typeof frame.data.latest_seq === "number") {
+                this.state.streamSeq = frame.data.latest_seq;
+                this.persistState();
+              }
+              this.logger.warn("Agent stream requested resync; reconciling tasks via task_list.");
+              chain = chain
+                .then(() => this.reconcileOnStartup())
+                .catch((err: unknown) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  this.logger.warn(`Stream resync reconcile failed: ${msg}`);
+                });
+              return;
+            }
+            if (typeof frame.seq === "number") {
+              if (this.state.streamSeq === undefined || frame.seq > this.state.streamSeq) {
+                this.state.streamSeq = frame.seq;
+                this.persistState();
+              }
+            }
+            chain = chain
+              .then(() => this.handleStreamEvent(frame))
+              .catch((err: unknown) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.logger.warn(`Stream event handler error (${frame.type}): ${msg}`);
+              });
+          });
+
+          socket.addEventListener("error", () => {
+            if (!opened) {
+              this.logger.warn("Agent stream connection error; falling back to room_wait.");
+            }
+          });
+
+          socket.addEventListener("close", (ev) => {
+            if (opened && !signal.aborted) {
+              this.logger.warn(
+                `Agent stream disconnected (code=${String(ev.code ?? "unknown")}); falling back to room_wait while reconnecting.`,
+              );
+            }
+            finish();
+          });
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`Agent stream loop error: ${msg}`);
+        this.setStreamConnected(false);
+        this.settleInitialStreamAttempt();
+      }
+
+      if (signal.aborted) {
+        break;
+      }
+      attempt += 1;
+      const delayMs = this.streamReconnectDelayFn(attempt);
+      await abortableSleep(delayMs, signal);
+    }
+  }
+
   private async runRoomWaitLoop(roomId: string, signal: AbortSignal): Promise<void> {
     let attempt = 0;
     let lastPollAt = 0;
 
+    // Give primary WebSocket stream a brief chance to establish before initial fallback poll.
+    if (this.enableStream) {
+      await Promise.race([this.initialStreamAttemptDone, abortableSleep(1_500, signal)]);
+    }
+
     while (!signal.aborted) {
+      // Pause room_wait fallback while the real-time WebSocket stream is connected.
+      if (this.enableStream && this.streamConnected) {
+        await this.waitForStreamDisconnect(signal);
+        continue;
+      }
+
       // Enforce server poll floor so we never spin.
       const elapsed = Date.now() - lastPollAt;
       if (lastPollAt > 0 && elapsed < this.config.pollFloorMs) {
