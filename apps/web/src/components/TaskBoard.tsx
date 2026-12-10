@@ -1,577 +1,522 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import {
-  approveArtifact,
-  approveAndMergeArtifact,
-  createTask,
-  fetchArtifactContent,
-  getTask,
-  listTasks,
-  sendTaskCommand,
-  type EmployeeSummary,
-  type TaskDetailResponse,
-} from "../api";
-import { TASK_VIEWS, type TaskViewId } from "../task-views";
+import { Folder, FolderLock, Kanban, Plus, UserRound, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { createTask, listLeases, listTasks, type EmployeeSummary, type TaskListItem } from "../api";
+import { getAgentColor } from "../lib/agent-colors";
+import { KANBAN_COLUMNS, mapTaskStateToColumn, type KanbanColumnId } from "../lib/kanban";
+import { useToast } from "../lib/toast";
+import { FileLeaseTree } from "./FileLeaseTree";
+import { PrReviewPanel } from "./PrReviewPanel";
+import { AgentAvatar, EmptyState, ErrorBanner, StatusPill } from "./ui/Primitives";
 
 interface TaskBoardProps {
   orgId: string;
   roomId: string;
   employees: EmployeeSummary[];
   canApproveArtifacts: boolean;
+  currentUserId?: string | null;
+  showRightPanel: boolean;
+  onToggleRightPanel: () => void;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string | null) => void;
+  createDialogOpen: boolean;
+  onCreateDialogOpenChange: (open: boolean) => void;
 }
 
-export function TaskBoard({ orgId, roomId, employees, canApproveArtifacts }: TaskBoardProps) {
+export function TaskBoard({
+  orgId,
+  roomId,
+  employees,
+  canApproveArtifacts,
+  currentUserId,
+  showRightPanel,
+  onToggleRightPanel,
+  selectedTaskId,
+  onSelectTask,
+  createDialogOpen,
+  onCreateDialogOpenChange,
+}: TaskBoardProps) {
   const queryClient = useQueryClient();
-  const [view, setView] = useState<TaskViewId | "all">("all");
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const { pushToast } = useToast();
   const [title, setTitle] = useState("");
   const [objective, setObjective] = useState("");
-  const [assigneeId, setAssigneeId] = useState<string>("");
-  const [artifactPreview, setArtifactPreview] = useState<{
-    artifactId: string;
-    version: number;
-    filename: string;
-    contentType: string;
-    text: string;
-  } | null>(null);
-  const [mergeTarget, setMergeTarget] = useState<{ artifactId: string; headSha: string } | null>(
-    null,
-  );
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [pathsText, setPathsText] = useState("");
+  const [assigneeId, setAssigneeId] = useState("");
 
   const tasksQuery = useQuery({
-    queryKey: ["tasks", orgId, roomId, view],
-    queryFn: () =>
-      listTasks(orgId, {
-        roomId,
-        ...(view === "all" ? {} : { view }),
-      }),
+    queryKey: ["tasks", orgId, roomId, "all"],
+    queryFn: () => listTasks(orgId, { roomId }),
     refetchInterval: 8_000,
   });
 
-  const detailQuery = useQuery({
-    queryKey: ["task", orgId, selectedTaskId],
-    queryFn: () => getTask(orgId, selectedTaskId ?? ""),
-    enabled: Boolean(selectedTaskId),
+  const leasesQuery = useQuery({
+    queryKey: ["leases", orgId, roomId],
+    queryFn: () => listLeases(orgId, roomId),
     refetchInterval: 8_000,
   });
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      createTask(orgId, {
+    mutationFn: () => {
+      const normalizedPaths = pathsText
+        .split(/[,\n]+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const composedObjective =
+        normalizedPaths.length > 0
+          ? `${objective.trim()}\n\nTarget paths: ${normalizedPaths.join(", ")}`
+          : objective.trim();
+      return createTask(orgId, {
         title: title.trim(),
-        objective: objective.trim(),
+        objective: composedObjective,
         roomId,
         assigneeId: assigneeId || null,
-      }),
+      });
+    },
     onSuccess: (created) => {
       setTitle("");
       setObjective("");
-      setSelectedTaskId(created.task_id);
+      setPathsText("");
+      setAssigneeId("");
+      onCreateDialogOpenChange(false);
+      onSelectTask(created.task_id);
+      pushToast({ tone: "success", title: "Task created" });
       void queryClient.invalidateQueries({ queryKey: ["tasks", orgId, roomId] });
     },
-  });
-
-  const mergeMutation = useMutation({
-    mutationFn: (input: { artifactId: string; headSha: string }) =>
-      approveAndMergeArtifact(orgId, input.artifactId, input.headSha),
-    onSuccess: async (result) => {
-      setMergeTarget(null);
-      setActionError(
-        result.task_completed
-          ? null
-          : "GitHub merged the PR; task completion is still being finalized.",
-      );
-      await queryClient.invalidateQueries({ queryKey: ["task", orgId, selectedTaskId] });
-      await queryClient.invalidateQueries({ queryKey: ["tasks", orgId, roomId] });
-    },
-    onError: async (err) => {
-      setActionError(err instanceof Error ? err.message : "Approve & Merge failed.");
-      await queryClient.invalidateQueries({ queryKey: ["task", orgId, selectedTaskId] });
-    },
-  });
-
-  async function handleFinalApprove() {
-    const detail = detailQuery.data;
-    if (!detail) {
-      return;
-    }
-    setActionError(null);
-    try {
-      for (const art of detail.artifacts) {
-        const alreadyApproved = detail.approvals.some(
-          (a) =>
-            a.artifact_id === art.id &&
-            a.artifact_version === art.canonical_version &&
-            a.kind === "final",
-        );
-        if (!alreadyApproved) {
-          await approveArtifact(orgId, art.id, art.canonical_version);
-        }
-      }
-      if (detail.task.state === "REVIEW" || detail.task.state === "SUBMITTED") {
-        await sendTaskCommand(orgId, detail.task.id, "approve", null);
-      }
-      await queryClient.invalidateQueries({ queryKey: ["task", orgId, detail.task.id] });
-      await queryClient.invalidateQueries({ queryKey: ["tasks", orgId, roomId] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Approval failed.");
-    }
-  }
-
-  async function handleCompleteTask() {
-    const detail = detailQuery.data;
-    if (!detail) {
-      return;
-    }
-    setActionError(null);
-    try {
-      await sendTaskCommand(orgId, detail.task.id, "complete", null);
-      await queryClient.invalidateQueries({ queryKey: ["task", orgId, detail.task.id] });
-      await queryClient.invalidateQueries({ queryKey: ["tasks", orgId, roomId] });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not complete task.");
-    }
-  }
-
-  async function openArtifact(artifactId: string, version: number, filename: string) {
-    setActionError(null);
-    try {
-      const data = await fetchArtifactContent(orgId, artifactId, version);
-      setArtifactPreview({
-        artifactId,
-        version,
-        filename,
-        contentType: data.contentType,
-        text: data.text,
+    onError: (err) => {
+      pushToast({
+        tone: "error",
+        title: "Could not create task",
+        description: err instanceof Error ? err.message : "Request failed.",
       });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to load artifact.");
+    },
+  });
+
+  const employeeById = useMemo(() => {
+    const map = new Map<string, EmployeeSummary>();
+    for (const emp of employees) {
+      map.set(emp.id, emp);
     }
-  }
+    return map;
+  }, [employees]);
+
+  const leasePathsByTask = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const lease of leasesQuery.data?.leases ?? []) {
+      if (lease.status.toLowerCase() === "released") continue;
+      const existing = map.get(lease.task_id) ?? [];
+      for (const p of lease.paths) {
+        if (!existing.includes(p)) existing.push(p);
+      }
+      map.set(lease.task_id, existing);
+    }
+    return map;
+  }, [leasesQuery.data?.leases]);
 
   const tasks = tasksQuery.data?.items ?? [];
-  const detail = detailQuery.data;
+
+  const tasksByColumn = useMemo(() => {
+    const grouped: Record<KanbanColumnId, Array<{ task: TaskListItem; note: string | null }>> = {
+      todo: [],
+      in_progress: [],
+      awaiting_review: [],
+      done: [],
+    };
+    for (const task of tasks) {
+      const placement = mapTaskStateToColumn(task.state);
+      grouped[placement.column].push({ task, note: placement.stateNote });
+    }
+    return grouped;
+  }, [tasks]);
+
+  // If a task is selected, show the dedicated D5 PR / Artifact Review panel
+  if (selectedTaskId) {
+    return (
+      <PrReviewPanel
+        orgId={orgId}
+        roomId={roomId}
+        taskId={selectedTaskId}
+        employees={employees}
+        canApproveArtifacts={canApproveArtifacts}
+        currentUserId={currentUserId}
+        onClose={() => onSelectTask(null)}
+      />
+    );
+  }
 
   return (
-    <div className="stack">
-      <div className="row">
-        <button
-          type="button"
-          className={`tab-btn ${view === "all" ? "active" : ""}`}
-          onClick={() => setView("all")}
-        >
-          All
-        </button>
-        {TASK_VIEWS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={`tab-btn ${view === item.id ? "active" : ""}`}
-            onClick={() => setView(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
+    <div className="flex h-full min-h-0 flex-1 flex-col lg:flex-row">
+      {/* Main Kanban Board */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-3">
+          <div className="flex items-center gap-2.5">
+            <h2 className="m-0 text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">
+              Engineering Tasks
+            </h2>
+            <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
+              {tasks.length}
+            </span>
+          </div>
 
-      <div className="task-layout">
-        <div className="stack">
-          <form
-            className="card stack"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (title.trim() && objective.trim()) {
-                createMutation.mutate();
-              }
-            }}
-          >
-            <h3>New Task</h3>
-            <input
-              type="text"
-              placeholder="Task title"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              aria-label="Task title"
-            />
-            <textarea
-              rows={2}
-              placeholder="Objective / acceptance criteria"
-              value={objective}
-              onChange={(e) => setObjective(e.target.value)}
-              aria-label="Task objective"
-            />
-            <div className="row">
-              <select
-                value={assigneeId}
-                onChange={(e) => setAssigneeId(e.target.value)}
-                aria-label="Task assignee"
-              >
-                <option value="">Unassigned</option>
-                {employees.map((emp) => (
-                  <option key={emp.id} value={emp.id}>
-                    {emp.display_name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="submit"
-                className="primary"
-                disabled={createMutation.isPending || !title.trim() || !objective.trim()}
-              >
-                Create task
-              </button>
-            </div>
-            {createMutation.error && (
-              <div className="error-banner">
-                {createMutation.error instanceof Error
-                  ? createMutation.error.message
-                  : "Could not create task."}
-              </div>
-            )}
-          </form>
-
-          <div className="card">
-            <h3>Tasks ({tasks.length})</h3>
-            {tasks.length === 0 ? (
-              <div className="meta-text">No tasks in this view.</div>
-            ) : (
-              tasks.map((task) => (
-                <div
-                  key={task.id}
-                  className={`task-row ${selectedTaskId === task.id ? "selected" : ""}`}
-                  onClick={() => setSelectedTaskId(task.id)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      setSelectedTaskId(task.id);
-                    }
-                  }}
-                >
-                  <div className="row" style={{ justifyContent: "space-between" }}>
-                    <strong>{task.title}</strong>
-                    <span className="badge">{task.state}</span>
-                  </div>
-                  <div className="meta-text" style={{ marginTop: 4 }}>
-                    {task.id.slice(0, 12)} · Handoffs: {task.handoff_count}
-                    {task.pause_reason ? ` · Paused: ${task.pause_reason}` : ""}
-                  </div>
-                </div>
-              ))
-            )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleRightPanel}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <FolderLock className="h-3.5 w-3.5 text-[var(--accent)]" />
+              File Leases ({leasesQuery.data?.leases.length ?? 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => onCreateDialogOpenChange(true)}
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+              className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] font-semibold hover:opacity-90"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New task
+            </button>
           </div>
         </div>
 
-        <div className="card stack">
-          <h3>Task Detail & Human Approval</h3>
-          {!selectedTaskId ? (
-            <div className="meta-text">
-              Select a task to inspect artifacts, reviews, and approve.
+        {tasksQuery.error && (
+          <div className="px-5 pt-3">
+            <ErrorBanner
+              message={
+                tasksQuery.error instanceof Error
+                  ? tasksQuery.error.message
+                  : "Could not load tasks."
+              }
+              onRetry={() => void tasksQuery.refetch()}
+            />
+          </div>
+        )}
+
+        <div className="flex-1 overflow-x-auto overflow-y-auto p-5">
+          {tasksQuery.isLoading ? (
+            <div className="grid min-w-[760px] grid-cols-4 gap-3.5">
+              {KANBAN_COLUMNS.map((col) => (
+                <div key={col.id} className="space-y-2.5">
+                  <div className="skeleton h-5 w-28" />
+                  <div className="skeleton h-28 w-full rounded-lg" />
+                  <div className="skeleton h-28 w-full rounded-lg" />
+                </div>
+              ))}
             </div>
-          ) : !detail ? (
-            <div className="meta-text">Loading task...</div>
+          ) : tasks.length === 0 ? (
+            <EmptyState
+              icon={<Kanban className="h-5 w-5" />}
+              title="No tasks in this room yet"
+              description="Create a task with acceptance criteria and optional target file paths so agents can claim it, acquire file leases, and open a PR."
+              action={
+                <button
+                  type="button"
+                  onClick={() => onCreateDialogOpenChange(true)}
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                  className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-[13px] font-medium hover:opacity-90"
+                >
+                  <Plus className="h-4 w-4" />
+                  Create task
+                </button>
+              }
+            />
           ) : (
-            <div className="stack">
-              <div className="row" style={{ justifyContent: "space-between" }}>
-                <strong>{detail.task.title}</strong>
-                <span className="badge" data-testid="task-detail-state">
-                  {detail.task.state}
-                </span>
-              </div>
-              <div>{detail.task.objective}</div>
-              <div className="meta-text">
-                Policy: {detail.task.completion_policy} · Handoffs: {detail.task.handoff_count}
-              </div>
-
-              {actionError && <div className="error-banner">{actionError}</div>}
-
-              <div className="row">
-                {(detail.task.state === "REVIEW" || detail.task.state === "SUBMITTED") && (
-                  <button
-                    type="button"
-                    className="success"
-                    onClick={() => void handleFinalApprove()}
+            <div className="grid min-w-[820px] grid-cols-4 gap-3.5" data-testid="kanban-board">
+              {KANBAN_COLUMNS.map((column) => {
+                const entries = tasksByColumn[column.id];
+                return (
+                  <div
+                    key={column.id}
+                    data-testid={`kanban-col-${column.id}`}
+                    className="flex min-w-0 flex-col gap-2.5"
                   >
-                    Approve
-                  </button>
-                )}
-                {detail.task.state === "APPROVED" && (
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => void handleCompleteTask()}
-                  >
-                    Mark Completed
-                  </button>
-                )}
-              </div>
-
-              <div className="stack">
-                <strong>Artifacts ({detail.artifacts.length})</strong>
-                {detail.artifacts.length === 0 ? (
-                  <div className="meta-text">No artifacts submitted yet.</div>
-                ) : (
-                  detail.artifacts.map((art) => (
-                    <div
-                      key={art.id}
-                      className="event-row row"
-                      style={{ justifyContent: "space-between" }}
-                    >
-                      <div>
-                        <div>{art.filename ?? art.id}</div>
-                        <div className="meta-text">
-                          v{art.canonical_version} · {art.media_type} · {art.size} bytes
-                        </div>
-                        {art.github_repo_full_name && (
-                          <GitHubArtifactGate
-                            artifact={art}
-                            canApprove={canApproveArtifacts}
-                            taskState={detail.task.state}
-                            onMerge={() => {
-                              if (art.github_head_sha) {
-                                setActionError(null);
-                                setMergeTarget({
-                                  artifactId: art.id,
-                                  headSha: art.github_head_sha,
-                                });
-                              }
-                            }}
-                          />
-                        )}
+                    <div className="flex items-center justify-between px-1 py-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                          {column.label}
+                        </span>
+                        <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                          {entries.length}
+                        </span>
                       </div>
                       <button
                         type="button"
-                        onClick={() =>
-                          void openArtifact(art.id, art.canonical_version, art.filename ?? art.id)
-                        }
+                        aria-label={`Create task in ${column.label}`}
+                        onClick={() => onCreateDialogOpenChange(true)}
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        Open
+                        <Plus className="h-3.5 w-3.5" />
                       </button>
                     </div>
-                  ))
-                )}
-              </div>
 
-              <div className="stack">
-                <strong>Reviews ({detail.reviews.length})</strong>
-                {detail.reviews.length === 0 ? (
-                  <div className="meta-text">No peer reviews yet.</div>
-                ) : (
-                  detail.reviews.map((rev) => (
-                    <div key={rev.id} className="event-row">
-                      <div className="event-head">
-                        <span>{rev.reviewer_id.slice(0, 12)}</span>
-                        <span className="badge">{rev.result}</span>
-                      </div>
-                      <div className="meta-text">
-                        Artifact {rev.artifact_id.slice(0, 12)} v{rev.artifact_version}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
+                    <div className="flex flex-col gap-2.5">
+                      {entries.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-6 text-center text-[11.5px] text-[var(--text-subtle)]">
+                          No tasks
+                        </div>
+                      ) : (
+                        entries.map(({ task, note }) => {
+                          const assignee = task.assignee_id
+                            ? employeeById.get(task.assignee_id)
+                            : null;
+                          const leasedPaths = leasePathsByTask.get(task.id) ?? [];
+                          const statusDotColor =
+                            column.id === "done"
+                              ? "var(--status-success)"
+                              : column.id === "awaiting_review"
+                                ? "var(--status-warning)"
+                                : task.assignee_id
+                                  ? getAgentColor(task.assignee_id).solidVar
+                                  : "var(--status-idle)";
 
-              <div className="stack">
-                <strong>Approvals ({detail.approvals.length})</strong>
-                {detail.approvals.length === 0 ? (
-                  <div className="meta-text">No human approvals recorded yet.</div>
-                ) : (
-                  detail.approvals.map((app) => (
-                    <div key={app.id} className="event-row">
-                      <div className="event-head">
-                        <span>
-                          {app.kind} · {app.actor_type}
-                        </span>
-                        <span className="badge online">{app.decision}</span>
-                      </div>
+                          return (
+                            <button
+                              key={task.id}
+                              type="button"
+                              onClick={() => onSelectTask(task.id)}
+                              className="group flex w-full flex-col gap-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-[11.5px] text-[var(--text-muted)]">
+                                  {task.id.slice(0, 10)}
+                                </span>
+                                <span
+                                  aria-label={`Status: ${task.state}`}
+                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: statusDotColor }}
+                                />
+                              </div>
+
+                              <div className="text-[13.5px] font-medium leading-snug text-[var(--text-primary)] group-hover:text-[var(--text-primary)]">
+                                {task.title}
+                              </div>
+
+                              <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                                {assignee ? (
+                                  <>
+                                    <AgentAvatar
+                                      employeeId={assignee.id}
+                                      name={assignee.display_name}
+                                      size="xs"
+                                    />
+                                    <span className="truncate">{assignee.display_name}</span>
+                                  </>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1.5 text-[var(--text-subtle)]">
+                                    <UserRound className="h-3.5 w-3.5" />
+                                    Unassigned
+                                  </span>
+                                )}
+                              </div>
+
+                              {leasedPaths.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                  {leasedPaths.slice(0, 2).map((path) => (
+                                    <span
+                                      key={path}
+                                      className="inline-flex max-w-full items-center gap-1 truncate rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]"
+                                    >
+                                      <Folder className="h-3 w-3 shrink-0" />
+                                      <span className="truncate">{path}</span>
+                                    </span>
+                                  ))}
+                                  {leasedPaths.length > 2 && (
+                                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-subtle)]">
+                                      +{leasedPaths.length - 2}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                                <span className="font-mono text-[11px] text-[var(--text-subtle)]">
+                                  {task.state}
+                                </span>
+                                {note && (
+                                  <StatusPill
+                                    tone={
+                                      task.state === "FAILED" || task.state === "CANCELLED"
+                                        ? "danger"
+                                        : "warning"
+                                    }
+                                  >
+                                    {note}
+                                  </StatusPill>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
                     </div>
-                  ))
-                )}
-              </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
       </div>
 
-      {artifactPreview && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={artifactPreview.filename}
+      {/* Right Panel: File Leases Tree (matching Mockup #4) */}
+      {showRightPanel && (
+        <aside
+          aria-label="File leases panel"
+          className="flex w-full shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] lg:w-[310px] lg:border-t-0 lg:border-l"
         >
-          <div className="modal stack">
-            <div className="row" style={{ justifyContent: "space-between" }}>
-              <h3 style={{ margin: 0 }}>
-                {artifactPreview.filename} (v{artifactPreview.version})
-              </h3>
-              <button type="button" onClick={() => setArtifactPreview(null)}>
-                Close
-              </button>
-            </div>
-            <ArtifactPreviewBody
-              contentType={artifactPreview.contentType}
-              text={artifactPreview.text}
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+            <h3 className="m-0 text-[14px] font-semibold text-[var(--text-primary)]">
+              File Leases
+            </h3>
+            <button
+              type="button"
+              onClick={onToggleRightPanel}
+              aria-label="Close File Leases panel"
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto p-3.5">
+            <FileLeaseTree
+              leases={leasesQuery.data?.leases ?? []}
+              loading={leasesQuery.isLoading}
+              onSelectTask={(taskId) => onSelectTask(taskId)}
             />
           </div>
-        </div>
+        </aside>
       )}
 
-      {mergeTarget && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirm GitHub merge"
-        >
-          <div className="modal stack">
-            <h3>Approve & Merge GitHub PR?</h3>
-            <div>
-              This approves the artifact and asks GitHub to squash-merge the pull request at the
-              verified head SHA below. The server rechecks lease coverage, CI, mergeability and SHA
-              immediately before merging.
+      {/* Create Task Dialog */}
+      <Dialog.Root open={createDialogOpen} onOpenChange={onCreateDialogOpenChange}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]" />
+          <Dialog.Content
+            style={{ boxShadow: "var(--shadow-modal)" }}
+            className="fixed top-1/2 left-1/2 z-50 w-[min(92vw,520px)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5"
+          >
+            <div className="flex items-center justify-between">
+              <Dialog.Title className="m-0 text-[16px] font-semibold text-[var(--text-primary)]">
+                Create Task
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="Close create task dialog"
+                  className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </Dialog.Close>
             </div>
-            <code className="badge">{mergeTarget.headSha}</code>
-            {mergeMutation.error && (
-              <div className="error-banner">
-                {mergeMutation.error instanceof Error
-                  ? mergeMutation.error.message
-                  : "Merge failed."}
+            <Dialog.Description className="mt-1 text-[12.5px] text-[var(--text-muted)]">
+              Define the task objective and assign an agent or leave unassigned for agents to claim.
+            </Dialog.Description>
+
+            <form
+              className="mt-4 space-y-3.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (title.trim() && objective.trim()) {
+                  createMutation.mutate();
+                }
+              }}
+            >
+              <label className="block space-y-1">
+                <span className="text-[12px] font-medium text-[var(--text-secondary)]">Title</span>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Fix API bottleneck in room polling"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  aria-label="Task title"
+                  className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)]"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                  Objective / Acceptance criteria
+                </span>
+                <textarea
+                  rows={3}
+                  required
+                  placeholder="Describe expected behavior, tests, and constraints..."
+                  value={objective}
+                  onChange={(e) => setObjective(e.target.value)}
+                  aria-label="Task objective"
+                  className="w-full resize-y rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)]"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="flex items-center justify-between text-[12px] font-medium text-[var(--text-secondary)]">
+                  <span>Target file paths (optional)</span>
+                  <span className="text-[11px] font-normal text-[var(--text-subtle)]">
+                    Appended to objective
+                  </span>
+                </span>
+                <input
+                  type="text"
+                  placeholder="apps/api/src/mcp-route.ts, packages/bridge/*"
+                  value={pathsText}
+                  onChange={(e) => setPathsText(e.target.value)}
+                  aria-label="Target file paths"
+                  className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)]"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                  Assignee
+                </span>
+                <select
+                  value={assigneeId}
+                  onChange={(e) => setAssigneeId(e.target.value)}
+                  aria-label="Task assignee"
+                  className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px] text-[var(--text-primary)]"
+                >
+                  <option value="">Unassigned</option>
+                  {employees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.display_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {createMutation.error && (
+                <ErrorBanner
+                  message={
+                    createMutation.error instanceof Error
+                      ? createMutation.error.message
+                      : "Could not create task."
+                  }
+                />
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    className="rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    Cancel
+                  </button>
+                </Dialog.Close>
+                <button
+                  type="submit"
+                  disabled={createMutation.isPending || !title.trim() || !objective.trim()}
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                  className="rounded-md px-3.5 py-1.5 text-[13px] font-semibold hover:opacity-90 disabled:opacity-50"
+                >
+                  {createMutation.isPending ? "Creating…" : "Create task"}
+                </button>
               </div>
-            )}
-            <div className="row" style={{ justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                disabled={mergeMutation.isPending}
-                onClick={() => setMergeTarget(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="success"
-                disabled={mergeMutation.isPending}
-                onClick={() => mergeMutation.mutate(mergeTarget)}
-              >
-                {mergeMutation.isPending ? "Merging…" : "Confirm squash merge"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
-}
-
-function GitHubArtifactGate({
-  artifact,
-  canApprove,
-  taskState,
-  onMerge,
-}: {
-  artifact: TaskDetailResponse["artifacts"][number];
-  canApprove: boolean;
-  taskState: string;
-  onMerge: () => void;
-}) {
-  const violations = parseViolationSummary(artifact.github_violation_paths_json);
-  const canMerge =
-    canApprove &&
-    (taskState === "REVIEW" || taskState === "APPROVED") &&
-    artifact.github_ci_state === "success" &&
-    artifact.github_lease_check === "ok" &&
-    artifact.github_mergeable === 1 &&
-    Boolean(artifact.github_head_sha) &&
-    artifact.github_review_state !== "merged";
-
-  return (
-    <div
-      className="stack"
-      style={{ marginTop: 8, gap: 4 }}
-      data-testid={`github-gate-${artifact.id}`}
-    >
-      <div className="meta-text">
-        GitHub PR: {artifact.github_repo_full_name}#{artifact.github_pr_number} · CI:{" "}
-        {artifact.github_ci_state ?? "unknown"} · Review:{" "}
-        {artifact.github_review_state ?? "unknown"} · Lease:{" "}
-        {artifact.github_lease_check ?? "unchecked"} · Mergeable:{" "}
-        {artifact.github_mergeable === 1
-          ? "yes"
-          : artifact.github_mergeable === 0
-            ? "no"
-            : "unknown"}
-      </div>
-      {artifact.github_head_sha && (
-        <code className="meta-text">Head {artifact.github_head_sha.slice(0, 12)}</code>
-      )}
-      {violations.total > 0 && (
-        <div className="error-banner">
-          Lease violations ({violations.total}): {violations.paths.join(", ")}
-          {violations.total > violations.paths.length ? " …" : ""}
-        </div>
-      )}
-      {canApprove && artifact.github_review_state !== "merged" && (
-        <button type="button" className="success" disabled={!canMerge} onClick={onMerge}>
-          Approve & Merge
-        </button>
-      )}
-      {artifact.github_review_state === "merged" && <span className="badge online">Merged</span>}
-    </div>
-  );
-}
-
-function parseViolationSummary(raw: string | null): { paths: string[]; total: number } {
-  if (!raw) return { paths: [], total: 0 };
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (Array.isArray(value))
-      return {
-        paths: value.filter((item): item is string => typeof item === "string"),
-        total: value.length,
-      };
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-      const record = value as Record<string, unknown>;
-      const paths = Array.isArray(record.paths)
-        ? record.paths.filter((item): item is string => typeof item === "string")
-        : [];
-      return { paths, total: typeof record.total === "number" ? record.total : paths.length };
-    }
-  } catch {
-    return { paths: [], total: 0 };
-  }
-  return { paths: [], total: 0 };
-}
-
-function ArtifactPreviewBody({ contentType, text }: { contentType: string; text: string }) {
-  if (contentType.includes("application/json")) {
-    try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      if (parsed.kind === "github_pr" && typeof parsed.pr_url === "string") {
-        const paths = Array.isArray(parsed.changed_paths) ? parsed.changed_paths : [];
-        return (
-          <div className="stack">
-            <div>
-              <strong>GitHub PR: </strong>
-              <a href={parsed.pr_url} target="_blank" rel="noreferrer">
-                {parsed.pr_url}
-              </a>
-            </div>
-            {typeof parsed.summary === "string" && <div>{parsed.summary}</div>}
-            <div className="pill-row">
-              {paths.map((p) => (
-                <code key={String(p)} className="badge">
-                  {String(p)}
-                </code>
-              ))}
-            </div>
-            <pre className="code-block">{JSON.stringify(parsed, null, 2)}</pre>
-          </div>
-        );
-      }
-    } catch {
-      // fall through to raw text
-    }
-  }
-  return <pre className="code-block">{text}</pre>;
 }

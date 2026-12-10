@@ -1,0 +1,184 @@
+/*
+ * roomAgent Design Tokens — Single Source of Truth
+ * Dark mode is default; Light mode is activated via [data-theme="light"] on <html>.
+ * Documented in docs/design/tokens.md.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Core surfaces */
+  --bg-canvas: #0f1117;
+  --bg-sidebar: #141720;
+  --bg-surface: #181c26;
+  --bg-elevated: #1f2431;
+  --bg-hover: #252b3b;
+  --bg-active: #2a3144;
+  --bg-code: #0b0d12;
+
+  /* Borders */
+  --border-subtle: #232836;
+  --border-default: #2d3344;
+  --border-strong: #3d455c;
+
+  /* Typography */
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #8b95a7;
+  --text-subtle: #647084;
+
+  /* Single Brand Accent (Violet) */
+  --accent: #7c5cff;
+  --accent-hover: #6d4aff;
+  --accent-soft: rgba(124, 92, 255, 0.14);
+  --accent-border: rgba(124, 92, 255, 0.42);
+  --accent-fg: #ffffff;
+
+  /* Semantic Status Colors */
+  --status-success: #22c55e;
+  --status-success-fg: #4ade80;
+  --status-success-bg: rgba(34, 197, 94, 0.14);
+  --status-success-border: rgba(34, 197, 94, 0.35);
+
+  --status-warning: #f59e0b;
+  --status-warning-fg: #fbbf24;
+  --status-warning-bg: rgba(245, 158, 11, 0.14);
+  --status-warning-border: rgba(245, 158, 11, 0.36);
+
+  --status-danger: #ef4444;
+  --status-danger-fg: #f87171;
+  --status-danger-bg: rgba(239, 68, 68, 0.14);
+  --status-danger-border: rgba(239, 68, 68, 0.36);
+
+  --status-idle: #71717a;
+  --status-idle-fg: #a1a1aa;
+  --status-idle-bg: rgba(113, 113, 122, 0.16);
+  --status-idle-border: rgba(113, 113, 122, 0.34);
+
+  /* Deterministic 8-Color Agent Palette (Dark optimized) */
+  --agent-0-solid: #d97745;
+  --agent-0-soft: rgba(217, 119, 69, 0.18);
+  --agent-0-fg: #fb923c;
+
+  --agent-1-solid: #14b8a6;
+  --agent-1-soft: rgba(20, 184, 166, 0.18);
+  --agent-1-fg: #2dd4bf;
+
+  --agent-2-solid: #3b82f6;
+  --agent-2-soft: rgba(59, 130, 246, 0.18);
+  --agent-2-fg: #60a5fa;
+
+  --agent-3-solid: #8b5cf6;
+  --agent-3-soft: rgba(139, 92, 246, 0.18);
+  --agent-3-fg: #a78bfa;
+
+  --agent-4-solid: #eab308;
+  --agent-4-soft: rgba(234, 179, 8, 0.18);
+  --agent-4-fg: #facc15;
+
+  --agent-5-solid: #ec4899;
+  --agent-5-soft: rgba(236, 72, 153, 0.18);
+  --agent-5-fg: #f472b6;
+
+  --agent-6-solid: #10b981;
+  --agent-6-soft: rgba(16, 185, 129, 0.18);
+  --agent-6-fg: #34d399;
+
+  --agent-7-solid: #6366f1;
+  --agent-7-soft: rgba(99, 102, 241, 0.18);
+  --agent-7-fg: #818cf8;
+
+  /* Typography Families (Self-hosted via @fontsource) */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii & Shadows */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.55);
+  --shadow-dropdown: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #f5f7fb;
+  --bg-sidebar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f8fafc;
+  --bg-hover: #f1f5f9;
+  --bg-active: #ebe9fe;
+  --bg-code: #0f131a;
+
+  --border-subtle: #e5e9f2;
+  --border-default: #d5dce8;
+  --border-strong: #bac4d6;
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #5b667a;
+  --text-subtle: #78849a;
+
+  --accent: #6d4aff;
+  --accent-hover: #5b38eb;
+  --accent-soft: rgba(109, 74, 255, 0.1);
+  --accent-border: rgba(109, 74, 255, 0.35);
+  --accent-fg: #ffffff;
+
+  --status-success: #16a34a;
+  --status-success-fg: #15803d;
+  --status-success-bg: #ecfdf3;
+  --status-success-border: #bbf7d0;
+
+  --status-warning: #d97706;
+  --status-warning-fg: #92400e;
+  --status-warning-bg: #fef3c7;
+  --status-warning-border: #fde68a;
+
+  --status-danger: #dc2626;
+  --status-danger-fg: #b91c1c;
+  --status-danger-bg: #fef2f2;
+  --status-danger-border: #fecaca;
+
+  --status-idle: #64748b;
+  --status-idle-fg: #475569;
+  --status-idle-bg: #f1f5f9;
+  --status-idle-border: #cbd5e1;
+
+  --agent-0-solid: #c25926;
+  --agent-0-soft: rgba(194, 89, 38, 0.14);
+  --agent-0-fg: #9a3412;
+
+  --agent-1-solid: #0f766e;
+  --agent-1-soft: rgba(15, 118, 110, 0.14);
+  --agent-1-fg: #115e59;
+
+  --agent-2-solid: #2563eb;
+  --agent-2-soft: rgba(37, 99, 235, 0.14);
+  --agent-2-fg: #1d4ed8;
+
+  --agent-3-solid: #7c3aed;
+  --agent-3-soft: rgba(124, 58, 237, 0.14);
+  --agent-3-fg: #6d28d9;
+
+  --agent-4-solid: #b45309;
+  --agent-4-soft: rgba(180, 83, 9, 0.14);
+  --agent-4-fg: #92400e;
+
+  --agent-5-solid: #be185d;
+  --agent-5-soft: rgba(190, 24, 93, 0.14);
+  --agent-5-fg: #9d174d;
+
+  --agent-6-solid: #047857;
+  --agent-6-soft: rgba(4, 120, 87, 0.14);
+  --agent-6-fg: #065f46;
+
+  --agent-7-solid: #4338ca;
+  --agent-7-soft: rgba(67, 56, 202, 0.14);
+  --agent-7-fg: #3730a3;
+
+  --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.22);
+  --shadow-dropdown: 0 12px 28px rgba(15, 23, 42, 0.14);
+}

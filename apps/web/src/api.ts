@@ -62,12 +62,16 @@ async function requestJson<T>(
   if (!response.ok) {
     const errObj =
       parsed && typeof parsed === "object" && "error" in parsed
-        ? (parsed as { error?: { code?: string; message?: string } }).error
+        ? (parsed as { error?: { code?: string; message?: string; reasons?: unknown } }).error
+        : undefined;
+    const reasonsText =
+      Array.isArray(errObj?.reasons) && errObj.reasons.length > 0
+        ? errObj.reasons.filter((item): item is string => typeof item === "string").join(", ")
         : undefined;
     throw new ApiError(
       response.status,
       errObj?.code ?? "REQUEST_FAILED",
-      errObj?.message ?? `Request failed (${response.status})`,
+      errObj?.message ?? reasonsText ?? `Request failed (${response.status})`,
     );
   }
   return parsed as T;
@@ -333,7 +337,7 @@ export function createTask(
         room_id: input.roomId,
         assignee_id: input.assigneeId,
         depends_on: [],
-        completion_policy: "review_required",
+        completion_policy: "ARTIFACT_APPROVED",
       },
       idempotencyKey: makeIdempotencyKey("task"),
     },
