@@ -782,8 +782,56 @@ export class RoomDO extends DurableObject<RoomEnv> {
       } else {
         this.resetTurnCap();
       }
+      await this.pushRoomMessageToMembers(
+        command.orgId,
+        command.roomId,
+        command.actorType,
+        command.actorId,
+        published.event,
+      );
     }
     return published;
+  }
+
+  private async pushRoomMessageToMembers(
+    orgId: string,
+    roomId: string,
+    actorType: RoomActorType,
+    actorId: string,
+    event: RoomEnvelope | null,
+  ): Promise<void> {
+    if (!event) {
+      return;
+    }
+    await this.ensureMembersHydrated(orgId, roomId);
+    const members = this.ctx.storage.sql
+      .exec<{ employee_id: string }>(`SELECT employee_id FROM members WHERE status = 'active'`)
+      .toArray();
+    const targets = members
+      .map((m) => m.employee_id)
+      .filter((empId) => !(actorType === "employee" && empId === actorId));
+    if (targets.length === 0) {
+      return;
+    }
+    const payload: Record<string, string | number | boolean | null> = {
+      room_id: roomId,
+      room_seq: event.seq,
+      actor_type: actorType,
+      actor_id: actorId,
+      body: typeof event.data.body === "string" ? event.data.body : "",
+      task_id: typeof event.data.task_id === "string" ? event.data.task_id : null,
+      at: typeof event.data.at === "string" ? event.data.at : new Date().toISOString(),
+    };
+    await Promise.allSettled(
+      targets.map((employeeId) =>
+        this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
+          orgId,
+          employeeId,
+          type: "room.message",
+          data: payload,
+        }),
+      ),
+    );
   }
 
   async publishTask(command: RoomTaskCommand): Promise<RoomMutation> {

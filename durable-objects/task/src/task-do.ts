@@ -967,7 +967,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     };
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `UPDATE leases SET expires_at_ms = ? WHERE id = ?`,
+        `UPDATE leases SET expires_at_ms = ?, expiring_notified_at_ms = NULL WHERE id = ?`,
         requestedExpiresAtMs,
         lease.id,
       );
@@ -1178,6 +1178,15 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (completed.decision === "ALLOW") {
       await this.publishStaged(command);
       await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
+      if (current.assignee_id) {
+        await this.notifyAgentStream(input.orgId, current.assignee_id, "task.updated", {
+          task_id: current.id,
+          room_id: current.room_id,
+          assignee_id: current.assignee_id,
+          title: current.title,
+          state: completed.state ?? "COMPLETED",
+        });
+      }
     }
     return completed;
   }
@@ -1386,6 +1395,24 @@ export class TaskDO extends DurableObject<TaskEnv> {
       leaseId,
     );
     return { updated: true };
+  }
+
+  async expireLeaseSoonForTest(
+    leaseId: string,
+    remainingMs = 30_000,
+  ): Promise<{ notified: number }> {
+    if (!this.testMode() || !isId(leaseId, "lse")) {
+      return { notified: 0 };
+    }
+    const now = Date.now();
+    const clamped = Math.max(5_000, Math.min(60_000, Math.floor(remainingMs)));
+    this.ctx.storage.sql.exec(
+      `UPDATE leases SET expires_at_ms = ?, expiring_notified_at_ms = NULL WHERE id = ? AND status = 'active'`,
+      now + clamped,
+      leaseId,
+    );
+    const notified = await this.notifyExpiringLeases(now);
+    return { notified };
   }
 
   private async create(command: TaskCommand): Promise<TaskResult> {
@@ -1616,8 +1643,42 @@ export class TaskDO extends DurableObject<TaskEnv> {
           });
         }
       }
+      const streamTarget = command.command === "assign" ? command.assigneeId : current.assignee_id;
+      if (streamTarget && result.state) {
+        const streamType =
+          command.command === "assign" && result.state === "QUEUED"
+            ? "task.assigned"
+            : command.command === "cancel" && result.state === "CANCELLED"
+              ? "task.cancelled"
+              : "task.updated";
+        await this.notifyAgentStream(command.orgId, streamTarget, streamType, {
+          task_id: current.id,
+          room_id: current.room_id,
+          assignee_id: streamTarget,
+          title: current.title,
+          state: result.state,
+        });
+      }
     }
     return result;
+  }
+
+  private async notifyAgentStream(
+    orgId: string,
+    employeeId: string,
+    type: "task.assigned" | "task.updated" | "task.cancelled" | "lease.expiring",
+    data: Record<string, string | number | boolean | null>,
+  ): Promise<void> {
+    try {
+      await this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
+        orgId,
+        employeeId,
+        type,
+        data,
+      });
+    } catch {
+      // Push notification is best-effort; canonical task state is already persisted.
+    }
   }
 
   private async notifyRoomTaskEvent(
@@ -1759,6 +1820,15 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return denied(inbox.reason, current);
     }
     await this.publishStaged(command);
+    if (current.assignee_id && result.state) {
+      await this.notifyAgentStream(command.orgId, current.assignee_id, "task.updated", {
+        task_id: current.id,
+        room_id: current.room_id,
+        assignee_id: current.assignee_id,
+        title: current.title,
+        state: result.state,
+      });
+    }
     return result;
   }
 
@@ -2460,6 +2530,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    await this.notifyExpiringLeases(now);
     await this.expireDueLeases(now);
     const events = this.ctx.storage.sql
       .exec<OutboxRow>(
@@ -2667,6 +2738,44 @@ export class TaskDO extends DurableObject<TaskEnv> {
       .run();
   }
 
+  private async notifyExpiringLeases(nowMs: number): Promise<number> {
+    const orgId = this.bound()?.orgId;
+    if (!orgId) {
+      return 0;
+    }
+    const windowEnd = nowMs + 60_000;
+    const expiring = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases
+         WHERE status = 'active'
+           AND expiring_notified_at_ms IS NULL
+           AND expires_at_ms > ?
+           AND expires_at_ms <= ?`,
+        nowMs,
+        windowEnd,
+      )
+      .toArray();
+    for (const row of expiring) {
+      this.ctx.storage.sql.exec(
+        `UPDATE leases SET expiring_notified_at_ms = ? WHERE id = ? AND status = 'active'`,
+        nowMs,
+        row.id,
+      );
+      const remainingS = Math.max(0, Math.ceil((row.expires_at_ms - nowMs) / 1000));
+      await this.notifyAgentStream(orgId, row.employee_id, "lease.expiring", {
+        lease_id: row.id,
+        task_id: row.task_id,
+        room_id: row.room_id,
+        repo: normalizeRepoSlug(row.repo),
+        expires_at: new Date(row.expires_at_ms).toISOString(),
+        remaining_s: remainingS,
+      });
+    }
+    return expiring.length;
+  }
+
   private async expireDueLeases(nowMs: number): Promise<void> {
     const orgId = this.bound()?.orgId;
     if (!orgId) {
@@ -2718,6 +2827,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
           SELECT next_attempt_at AS next_at FROM ack_projection_outbox WHERE status = 'pending'
           UNION ALL
           SELECT expires_at_ms AS next_at FROM leases WHERE status = 'active'
+          UNION ALL
+          SELECT expires_at_ms - 60000 AS next_at FROM leases
+           WHERE status = 'active' AND expiring_notified_at_ms IS NULL
         )`,
       )
       .toArray()[0]?.next_at;
@@ -2864,6 +2976,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       "created_at",
       "TEXT NOT NULL DEFAULT '1970-01-01T00:00:00.000Z'",
     );
+    this.addColumnIfMissing("leases", "expiring_notified_at_ms", "INTEGER");
     const missingCorrelation = this.ctx.storage.sql
       .exec<{ id: string }>(`SELECT id FROM tasks WHERE correlation_id = ''`)
       .toArray();

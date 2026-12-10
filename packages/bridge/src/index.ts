@@ -53,6 +53,20 @@ export {
 } from "./session.js";
 export type { BridgeSession, BridgeState, PersistedTaskRecord } from "./session.js";
 export {
+  STREAM_RECONNECT_MAX_MS,
+  STREAM_RECONNECT_MIN_MS,
+  buildAgentStreamUrl,
+  defaultWebSocketFactory,
+  parseAgentStreamFrame,
+  streamReconnectDelayMs,
+} from "./stream-client.js";
+export type {
+  AgentStreamEventType,
+  AgentStreamFrame,
+  AgentStreamSocket,
+  AgentStreamSocketFactory,
+} from "./stream-client.js";
+export {
   cleanupTaskWorktree,
   createTaskWorktree,
   detectDefaultBranch,

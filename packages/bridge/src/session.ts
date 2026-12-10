@@ -43,6 +43,7 @@ export type PersistedTaskRecord = z.infer<typeof PersistedTaskSchema>;
 
 const BridgeStateSchema = z.object({
   cursorByRoom: z.record(z.string(), z.number().int().min(0)),
+  streamSeq: z.number().int().min(0).optional(),
   tasks: z.record(z.string(), PersistedTaskSchema),
 });
 

@@ -499,6 +499,29 @@ async function markMerged(c: Ctx, artifact: GitHubArtifactRow, headSha: string, 
       },
     });
     if (emitted.decision !== "ALLOW") throw new Error("Room rejected GitHub merge event");
+    if (artifact.creator_type === "employee" && artifact.creator_id) {
+      try {
+        await c.env.AGENT.getByName(
+          `agent:${artifact.org_id}:${artifact.creator_id}`,
+        ).pushStreamEvent({
+          orgId: artifact.org_id,
+          employeeId: artifact.creator_id,
+          type: "artifact.status",
+          data: {
+            artifact_id: artifact.artifact_id,
+            task_id: artifact.task_id,
+            room_id: artifact.room_id,
+            pr_number: artifact.pr_number,
+            head_sha: headSha,
+            ci_state: "success",
+            review_state: "merged",
+            event: "artifact.merged",
+          },
+        });
+      } catch {
+        // Best-effort stream push.
+      }
+    }
   }
 
   const taskResult = await c.env.TASK.getByName(

@@ -474,7 +474,8 @@ async function findTrackedByHead(
 
 async function emitRoomEvent(
   c: Ctx,
-  item: Pick<TrackedArtifact, "org_id" | "room_id">,
+  item: Pick<TrackedArtifact, "org_id" | "room_id"> &
+    Partial<Pick<TrackedArtifact, "task_id" | "creator_type" | "creator_id">>,
   type: string,
   data: RoomData,
 ): Promise<void> {
@@ -488,6 +489,41 @@ async function emitRoomEvent(
     data,
   });
   if (result.decision !== "ALLOW") throw new Error("Room rejected webhook event");
+  await pushArtifactStatusToAgent(c, item, type, data);
+}
+
+async function pushArtifactStatusToAgent(
+  c: Ctx,
+  item: Pick<TrackedArtifact, "org_id" | "room_id"> &
+    Partial<Pick<TrackedArtifact, "task_id" | "creator_type" | "creator_id">>,
+  eventKind: string,
+  data: RoomData,
+): Promise<void> {
+  try {
+    let employeeId: string | null =
+      item.creator_type === "employee" && item.creator_id ? item.creator_id : null;
+    if (!employeeId && item.task_id) {
+      const taskRow = await c.env.DB.prepare(
+        `SELECT assignee_id FROM tasks WHERE org_id = ? AND id = ?`,
+      )
+        .bind(item.org_id, item.task_id)
+        .first<{ assignee_id: string | null }>();
+      employeeId = taskRow?.assignee_id ?? null;
+    }
+    if (!employeeId) return;
+    await c.env.AGENT.getByName(`agent:${item.org_id}:${employeeId}`).pushStreamEvent({
+      orgId: item.org_id,
+      employeeId,
+      type: "artifact.status",
+      data: {
+        ...data,
+        room_id: item.room_id,
+        event: eventKind,
+      },
+    });
+  } catch {
+    // Best-effort agent stream push; room event is already persisted.
+  }
 }
 
 function readRepoName(value: unknown): string | null {
