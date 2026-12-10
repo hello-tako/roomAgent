@@ -58,6 +58,7 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
   task_handoff: { kind: "all", permissions: ["task.assign"] },
   artifact_upload: { kind: "any", permissions: ["artifact.create", "artifact.modify"] },
   artifact_download: { kind: "all", permissions: ["artifact.read"] },
+  artifact_status: { kind: "all", permissions: ["artifact.read"] },
   artifact_submit: { kind: "all", permissions: ["task.accept", "artifact.create"] },
   review_submit: { kind: "all", permissions: ["artifact.review"] },
   lease_acquire: { kind: "all", permissions: ["task.accept"] },
@@ -1928,13 +1929,111 @@ function buildMcpServer(
     );
   }
 
+  if (ALL_MCP_TOOLS.has("artifact_status")) {
+    server.registerTool(
+      "artifact_status",
+      {
+        description: describeToolAccess(
+          "artifact_status",
+          "Read GitHub CI, review, mergeability, lease, and violation-path status for an artifact on a task assigned to you. Other tasks and artifacts are not disclosed.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          task_id: z.string().min(1),
+          artifact_id: z.string().min(1),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (!isId(args.task_id, "task")) {
+          return toolErr("VALIDATION", "task_id is not valid.");
+        }
+        if (!isId(args.artifact_id, "art")) {
+          return toolErr("VALIDATION", "artifact_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "artifact.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const status = await env.DB.prepare(
+          `SELECT s.artifact_id, a.task_id, t.state AS task_state,
+                  s.repo_full_name, s.pr_number, s.head_sha, s.ci_state, s.review_state,
+                  s.mergeable, s.lease_check, s.violation_paths_json, s.updated_at
+           FROM artifact_github_state s
+           JOIN artifacts a ON a.id = s.artifact_id AND a.org_id = ?
+           JOIN tasks t ON t.id = a.task_id AND t.org_id = a.org_id
+           WHERE s.artifact_id = ? AND a.task_id = ? AND t.assignee_id = ?`,
+        )
+          .bind(employee.orgId, args.artifact_id, args.task_id, employee.employeeId)
+          .first<{
+            artifact_id: string;
+            task_id: string;
+            task_state: string;
+            repo_full_name: string;
+            pr_number: number;
+            head_sha: string;
+            ci_state: string;
+            review_state: string;
+            mergeable: number | null;
+            lease_check: string;
+            violation_paths_json: string;
+            updated_at: string;
+          }>();
+        if (!status) {
+          return toolErr(
+            "NOT_FOUND",
+            "GitHub artifact status was not found for your assigned task.",
+          );
+        }
+        let violationPaths: string[] = [];
+        let totalViolationPaths = 0;
+        try {
+          const parsed = JSON.parse(status.violation_paths_json) as
+            string[] | { paths?: unknown; total?: unknown };
+          if (Array.isArray(parsed)) {
+            violationPaths = parsed.filter((path): path is string => typeof path === "string");
+            totalViolationPaths = violationPaths.length;
+          } else if (parsed && typeof parsed === "object") {
+            violationPaths = Array.isArray(parsed.paths)
+              ? parsed.paths.filter((path): path is string => typeof path === "string")
+              : [];
+            totalViolationPaths =
+              typeof parsed.total === "number" && Number.isFinite(parsed.total)
+                ? parsed.total
+                : violationPaths.length;
+          }
+        } catch {
+          // A malformed projection should not prevent the rest of the status from being read.
+        }
+        return toolOk({
+          task_id: status.task_id,
+          task_state: status.task_state,
+          artifact_id: status.artifact_id,
+          repo: status.repo_full_name,
+          pr_number: status.pr_number,
+          pr_url: `https://github.com/${status.repo_full_name}/pull/${status.pr_number}`,
+          head_sha: status.head_sha,
+          ci_state: status.ci_state,
+          review_state: status.review_state,
+          mergeable: status.mergeable === null ? null : status.mergeable === 1,
+          lease_check: status.lease_check,
+          violation_paths: violationPaths,
+          total_violation_paths: totalViolationPaths,
+          updated_at: status.updated_at,
+        });
+      },
+    );
+  }
+
   if (ALL_MCP_TOOLS.has("artifact_submit")) {
     server.registerTool(
       "artifact_submit",
       {
         description: describeToolAccess(
           "artifact_submit",
-          "Submit a file artifact or GitHub PR. GitHub PR files are read from GitHub; changed_paths is informational only. GitHub submissions require a linked repo and lease coverage for this task.",
+          "Submit a file artifact or GitHub PR using task_id, kind='github_pr', pr_url, summary, and idempotency_key. The server reads the real GitHub diff and checks the task lease; changed_paths is informational only. GitHub errors include GITHUB_NOT_CONFIGURED, GITHUB_INVALID_INPUT, GITHUB_APP_KEY_INVALID, GITHUB_APP_AUTH_FAILED, GITHUB_API_ERROR, GITHUB_RATE_LIMITED, GITHUB_TIMEOUT, GITHUB_NETWORK_ERROR, REPO_NOT_LINKED, PR_TOO_LARGE, PR_EMPTY, FORK_PR_UNSUPPORTED, LEASE_SCOPE_VIOLATION, and PR_ALREADY_TRACKED.",
         ),
         inputSchema: {
           ...sessionArgSchema,

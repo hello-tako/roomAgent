@@ -645,6 +645,21 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     const blockedArtifactId = unleasedPr.json.result?.structuredContent?.artifact_id as string;
     expect(blockedArtifactId).toMatch(/^art_/);
 
+    const violationStatus = await mcpCallOn(
+      githubMcpApp,
+      githubBindings,
+      "artifact_status",
+      { task_id: taskId, artifact_id: blockedArtifactId },
+      headersA,
+    );
+    expect(violationStatus.json.result?.isError).toBeUndefined();
+    expect(violationStatus.json.result?.structuredContent).toMatchObject({
+      artifact_id: blockedArtifactId,
+      lease_check: "violation",
+      violation_paths: ["README.md"],
+      total_violation_paths: 1,
+    });
+
     prFiles = [{ filename: "src/x/y.ts" }];
     const goodPr = await mcpCallOn(
       githubMcpApp,
@@ -668,6 +683,28 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     expect(artifactId).toBe(blockedArtifactId);
     expect(version).toBe(2);
 
+    const statusSessionA = await openBrowserSession(org, agentA.id, ["artifact.read"]);
+    const statusA = await mcpCallOn(
+      githubMcpApp,
+      githubBindings,
+      "artifact_status",
+      { task_id: taskId, artifact_id: artifactId },
+      authHeaders(statusSessionA.token, agentA.id),
+    );
+    expect(statusA.json.result?.isError).toBeUndefined();
+    expect(statusA.json.result?.structuredContent).toMatchObject({
+      task_id: taskId,
+      artifact_id: artifactId,
+      repo: "example/demo",
+      pr_number: 42,
+      head_sha: "a".repeat(40),
+      ci_state: "pending",
+      review_state: "unknown",
+      lease_check: "ok",
+      violation_paths: [],
+      total_violation_paths: 0,
+    });
+
     const reviewB = await mcpCall(
       "review_submit",
       {
@@ -681,6 +718,17 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     );
     expect(reviewB.json.result?.isError).toBeUndefined();
     expect(reviewB.json.result?.structuredContent?.result).toBe("PASS");
+
+    const statusSessionB = await openBrowserSession(org, agentB.id, ["artifact.read"]);
+    const otherAgentStatus = await mcpCallOn(
+      githubMcpApp,
+      githubBindings,
+      "artifact_status",
+      { task_id: taskId, artifact_id: artifactId },
+      authHeaders(statusSessionB.token, agentB.id),
+    );
+    expect(otherAgentStatus.json.result?.isError).toBe(true);
+    expect(otherAgentStatus.json.result?.structuredContent?.code).toBe("NOT_FOUND");
 
     const finalized = await artifactStub(org.id).finalize({
       orgId: org.id,

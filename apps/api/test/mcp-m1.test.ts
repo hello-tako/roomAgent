@@ -46,6 +46,7 @@ function authHeaders(token: string, employeeId: string): Record<string, string> 
 
 const EXPECTED_MCP_TOOL_NAMES = [
   "artifact_download",
+  "artifact_status",
   "artifact_submit",
   "artifact_upload",
   "lease_acquire",
@@ -270,6 +271,14 @@ describe("MCP Gateway v1 — M1 room tools", () => {
         tool.name === "room_whoami" ? "before joining" : "join first with room_join",
       );
     }
+    const artifactStatusTool = unjoinedTools.find((tool) => tool.name === "artifact_status");
+    expect(artifactStatusTool?.inputSchema?.properties?.task_id?.type).toBe("string");
+    expect(artifactStatusTool?.inputSchema?.properties?.artifact_id?.type).toBe("string");
+    expect(artifactStatusTool?.description).toContain("artifact.read");
+    const artifactSubmitTool = unjoinedTools.find((tool) => tool.name === "artifact_submit");
+    expect(artifactSubmitTool?.description).toContain("kind='github_pr'");
+    expect(artifactSubmitTool?.description).toContain("GITHUB_NOT_CONFIGURED");
+    expect(artifactSubmitTool?.description).toContain("LEASE_SCOPE_VIOLATION");
 
     const unjoinedWhoami = await mcpPost({
       jsonrpc: "2.0",
@@ -323,6 +332,29 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     );
     expect(roNames.sort()).toEqual(EXPECTED_MCP_TOOL_NAMES);
     expect(roList.json.result?.tools).toEqual(unjoinedList.json.result?.tools);
+
+    const roArtifactStatus = await mcpPost(
+      {
+        jsonrpc: "2.0",
+        id: 60,
+        method: "tools/call",
+        params: {
+          name: "artifact_status",
+          arguments: {
+            task_id: "task_00000000000000000000000000000000",
+            artifact_id: "art_00000000000000000000000000000000",
+          },
+        },
+      },
+      authHeaders(roSession.token, ro.employee.id),
+    );
+    expect(roArtifactStatus.json.result?.isError).toBe(true);
+    const roArtifactStatusError = roArtifactStatus.json.result?.structuredContent as Record<
+      string,
+      unknown
+    >;
+    expect(roArtifactStatusError.code).toBe("FORBIDDEN");
+    expect(roArtifactStatusError.permission).toBe("artifact.read");
 
     const roSay = await mcpPost(
       {
