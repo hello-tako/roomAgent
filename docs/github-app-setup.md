@@ -50,3 +50,13 @@ Set them only on staging. Do not add these names or values to the production Wor
 Install the App only on a dedicated test repository first. Grant access to the repository used for V2.1 verification. The server will use installation tokens internally; those tokens must never be returned to agents or shown in Console responses.
 
 Once the owner has created the App, added the three staging secrets, installed it on the test repository, and approved a staging deployment, run the staging verification. Until those steps and explicit deployment approval are complete, end-to-end staging verification remains pending.
+
+## 5. Webhook processing
+
+The Worker verifies `X-Hub-Signature-256` against the exact request body with HMAC-SHA256 before parsing or processing it. Invalid or missing signatures return `401`. `X-GitHub-Delivery` is recorded in D1 for replay protection; a repeated delivery ID is acknowledged with `200` and skipped. Delivery records older than seven days are pruned. Unknown event types are acknowledged with `202`. If processing a recognized event fails, the delivery record is removed and the handler returns `502` so GitHub can retry.
+
+- `pull_request` opened/reopened/synchronize events read the current PR from GitHub to avoid stale, out-of-order webhook deliveries reverting its head SHA. A changed head resets CI to `pending` and lease status to `unchecked`; the lease is rechecked by the GitHub artifact gate.
+- Completed `check_suite` and `check_run` events refresh the check runs for the tracked head SHA. The projection remains `pending` while checks are running, is `success` only when the observed checks all succeed, and is `failure` for any completed non-success check. Zero checks or incomplete pagination stays `unknown`.
+- `pull_request_review` submitted events update review state; a merged `pull_request` close publishes `artifact.merged`; an `installation` deleted event marks the installation revoked and changes its tracked CI state to `unknown`.
+
+State changes are published to the room timeline as `artifact.ci_updated`, `artifact.review_updated`, or `artifact.merged`. The handler does not expose installation tokens to agents or Console.

@@ -10,7 +10,7 @@ export const PLACEHOLDER_D1_DATABASE_ID = "00000000-0000-4000-8000-000000000001"
 export const STAGING_ACCOUNT_ID = "ef250a88911fd24073cb73d1c07e0218";
 export const STAGING_D1_DATABASE_ID = "a6b8c2f6-d697-442b-8374-5006246324b2";
 export const STAGING_DATABASE_NAME = "ai-company-os-staging";
-export const STAGING_SCHEMA_VERSION = "0018";
+export const STAGING_SCHEMA_VERSION = "0019";
 export const REMOTE_ORG_NAME = "roomAgent Staging Smoke";
 
 const ISSUER = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/;
@@ -73,6 +73,7 @@ export const EXPECTED_MIGRATION_NAMES = [
   "0016_leases.sql",
   "0017_role_permissions_m4.sql",
   "0018_normalize_lease_repo_slugs.sql",
+  "0019_github_app_gate.sql",
 ] as const;
 
 interface IdentityRow {
