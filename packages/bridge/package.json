@@ -1,0 +1,29 @@
+{
+  "name": "@ai-company/bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "roomagent-bridge": "./bin/roomagent-bridge.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --external:@modelcontextprotocol/sdk --external:zod --outfile=dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ai-company/agent-client": "workspace:*",
+    "@ai-company/domain": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "esbuild": "0.28.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11"
+  }
+}

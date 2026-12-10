@@ -1,0 +1,61 @@
+export { RoomAgentBridge, filterBridgeEvents } from "./bridge.js";
+export type { BridgeLogger, FilteredBridgeEvents, RoomAgentBridgeOptions } from "./bridge.js";
+export { runCli } from "./cli.js";
+export type { CliIo } from "./cli.js";
+export {
+  DEFAULT_AGENTS,
+  defaultConfigDir,
+  defaultConfigPath,
+  defaultSessionPath,
+  defaultStatePath,
+  extractSecretValues,
+  loadConfig,
+} from "./config.js";
+export type { BridgeConfig, BridgeConfigFile, LoadConfigOptions } from "./config.js";
+export { openPullRequest } from "./github-pr.js";
+export type { OpenPullRequestInput, PullRequestResult } from "./github-pr.js";
+export {
+  checkDiffAgainstLease,
+  extractLeasePathsFromTask,
+  normalizeRepoRelativePath,
+} from "./lease-guard.js";
+export type { LeaseCheckResult } from "./lease-guard.js";
+export { BridgeMcpClient, McpToolError } from "./mcp-client.js";
+export type {
+  ArtifactStatusResult,
+  ArtifactSubmitResult,
+  BridgeMcpClientOptions,
+  LeaseItem,
+  McpRoomEvent,
+  McpSessionAuth,
+  McpTaskItem,
+  RepoListItem,
+  RoomJoinResult,
+  RoomWaitResult,
+  RoomWhoamiResult,
+} from "./mcp-client.js";
+export { createRedactingTransform, redactSecrets } from "./redact.js";
+export { buildAgentArgv, runAgentProcess, tokenizeCommandTemplate } from "./runner.js";
+export type { RunAgentOptions, RunAgentResult } from "./runner.js";
+export {
+  deleteSession,
+  emptyBridgeState,
+  loadSession,
+  loadState,
+  saveSession,
+  saveState,
+} from "./session.js";
+export type { BridgeSession, BridgeState, PersistedTaskRecord } from "./session.js";
+export {
+  cleanupTaskWorktree,
+  createTaskWorktree,
+  detectDefaultBranch,
+  getChangedFiles,
+  inferRepoFromOrigin,
+  listWorktrees,
+  parseRepoSlugFromRemoteUrl,
+  pushBranch,
+  validateSafeTaskId,
+  writePromptFile,
+} from "./worktree.js";
+export type { ChangedFilesResult, GitWorktreeEntry, WorktreeHandle } from "./worktree.js";
