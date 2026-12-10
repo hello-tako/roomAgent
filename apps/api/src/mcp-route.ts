@@ -6,7 +6,6 @@ import {
   canonicalMediaType,
   githubPrRepo,
   isArtifactFilename,
-  isChangedPath,
   isGithubPrUrl,
   isId,
   isLeaseGlob,
@@ -20,8 +19,11 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { RoomEnvelope } from "@ai-company/room";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { GitHubClient, GitHubClientError, isGitHubConfigured } from "./github-client";
+import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
+type GitHubClientFactory = (env: Env) => GitHubClient;
 
 const MAX_BODY_BYTES = 65_536;
 const MAX_WAITERS_PER_ROOM = 50;
@@ -171,7 +173,21 @@ type McpErrorCode =
   | "HANDOFF_CAP"
   | "SELF_APPROVAL"
   | "RATE_LIMITED"
-  | "CONFLICT_IDEMPOTENCY";
+  | "CONFLICT_IDEMPOTENCY"
+  | "GITHUB_NOT_CONFIGURED"
+  | "GITHUB_INVALID_INPUT"
+  | "GITHUB_APP_KEY_INVALID"
+  | "GITHUB_APP_AUTH_FAILED"
+  | "GITHUB_API_ERROR"
+  | "GITHUB_RATE_LIMITED"
+  | "GITHUB_TIMEOUT"
+  | "GITHUB_NETWORK_ERROR"
+  | "REPO_NOT_LINKED"
+  | "PR_TOO_LARGE"
+  | "PR_EMPTY"
+  | "FORK_PR_UNSUPPORTED"
+  | "LEASE_SCOPE_VIOLATION"
+  | "PR_ALREADY_TRACKED";
 
 interface AuthenticatedEmployee {
   orgId: string;
@@ -755,6 +771,7 @@ function buildMcpServer(
   env: Env,
   employeeContext: AuthenticatedEmployee | null,
   requestUrl: string,
+  githubClientFactory: GitHubClientFactory,
 ): McpServer {
   // Tool definitions are static; tools/call authorization runs before this server handles a request.
   const employee = isAuthenticatedEmployee(employeeContext) ? employeeContext : null;
@@ -1917,7 +1934,7 @@ function buildMcpServer(
       {
         description: describeToolAccess(
           "artifact_submit",
-          "Submit a committed file artifact or GitHub PR for a task, moving the task into REVIEW via TaskDO.",
+          "Submit a file artifact or GitHub PR. GitHub PR files are read from GitHub; changed_paths is informational only. GitHub submissions require a linked repo and lease coverage for this task.",
         ),
         inputSchema: {
           ...sessionArgSchema,
@@ -1926,7 +1943,13 @@ function buildMcpServer(
           artifact_id: z.string().min(1).optional(),
           version: z.number().int().min(1).optional(),
           pr_url: z.string().min(1).optional(),
-          changed_paths: z.array(z.string().min(1).max(200)).max(200).optional(),
+          changed_paths: z
+            .array(z.string().min(1).max(200))
+            .max(200)
+            .optional()
+            .describe(
+              "Agent-reported paths for reference only; the server verifies the GitHub diff.",
+            ),
           summary: z.string().trim().min(1).max(1000),
           idempotency_key: z.string().regex(IDEMPOTENCY_RE),
         },
@@ -1954,41 +1977,15 @@ function buildMcpServer(
           if (!repo) {
             return toolErr("VALIDATION", "Could not parse owner/repo from pr_url.");
           }
-          if (
-            !args.changed_paths ||
-            args.changed_paths.length < 1 ||
-            !args.changed_paths.every((p) => isChangedPath(p))
-          ) {
-            return toolErr(
-              "VALIDATION",
-              "changed_paths must be a non-empty list of repo-relative file paths.",
-            );
-          }
           if (args.artifact_id !== undefined && !isId(args.artifact_id, "art")) {
             return toolErr("VALIDATION", "artifact_id is not valid.");
           }
-          const coverage = await env.TASK.getByName(
-            `tasks:${employee.orgId}`,
-          ).checkPathsCoveredByLease({
-            orgId: employee.orgId,
-            employeeId: employee.employeeId,
-            repo,
-            changedPaths: args.changed_paths,
-          });
-          if (coverage.decision !== "ALLOW") {
-            if (coverage.reason === "LEASE_CONFLICT") {
-              return toolErr(
-                "LEASE_CONFLICT",
-                "All changed_paths must be covered by a live or recently expired (<= 30m) lease held by the submitter.",
-                undefined,
-                {
-                  holders: coverage.holders,
-                  uncovered_paths: coverage.uncoveredPaths,
-                },
-              );
-            }
-            const mapped = mapTaskDeny(coverage.reason);
-            return toolErr(mapped.code, mapped.message);
+          if (!isGitHubConfigured(env)) {
+            return toolErr("GITHUB_NOT_CONFIGURED", "GitHub App features are not configured.");
+          }
+          const pullRequestNumber = Number(/\/pull\/(\d+)$/.exec(args.pr_url)?.[1]);
+          if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1) {
+            return toolErr("VALIDATION", "Pull request number is not valid.");
           }
           const taskRow = await env.DB.prepare(
             `SELECT room_id FROM tasks WHERE org_id = ? AND id = ?`,
@@ -1998,11 +1995,109 @@ function buildMcpServer(
           if (!taskRow || !taskRow.room_id) {
             return toolErr("NOT_FOUND", "Task was not found or has no room.");
           }
+          const linkedRepo = await env.DB.prepare(
+            `SELECT r.installation_id
+             FROM org_repos r
+             JOIN github_installations i
+               ON i.org_id = r.org_id AND i.installation_id = r.installation_id
+             WHERE r.org_id = ? AND r.repo_full_name = ? AND i.revoked_at IS NULL`,
+          )
+            .bind(employee.orgId, repo)
+            .first<{ installation_id: string }>();
+          if (!linkedRepo) {
+            return toolErr("REPO_NOT_LINKED", "Repository is not linked to this organization.");
+          }
+
+          let diff;
+          try {
+            diff = await fetchGitHubPullRequestDiff(
+              githubClientFactory(env),
+              linkedRepo.installation_id,
+              repo,
+              pullRequestNumber,
+            );
+          } catch (error) {
+            if (error instanceof GitHubClientError || error instanceof GitHubPullRequestError) {
+              return toolErr(error.code, error.message);
+            }
+            return toolErr("GITHUB_API_ERROR", "GitHub pull request could not be verified.");
+          }
+          if (diff.fileCount === 0 || diff.changedPaths.length === 0) {
+            return toolErr("PR_EMPTY", "Pull request has no changed files.");
+          }
+
+          const coverage = await env.TASK.getByName(
+            `tasks:${employee.orgId}`,
+          ).checkPathsCoveredByLease({
+            orgId: employee.orgId,
+            employeeId: employee.employeeId,
+            taskId: args.task_id,
+            repo,
+            changedPaths: diff.changedPaths,
+          });
+          if (coverage.decision !== "ALLOW" && coverage.reason !== "LEASE_CONFLICT") {
+            const mapped = mapTaskDeny(coverage.reason);
+            return toolErr(mapped.code, mapped.message);
+          }
+          const leaseCheck = coverage.decision === "ALLOW" ? "ok" : "violation";
+          const violationPaths = coverage.decision === "ALLOW" ? [] : coverage.uncoveredPaths;
+          const violationPathSummary = {
+            paths: violationPaths.slice(0, 50),
+            total: violationPaths.length,
+          };
+          const existingTracked = await env.DB.prepare(
+            `SELECT s.artifact_id, a.task_id, a.creator_type, a.creator_id
+             FROM artifact_github_state s
+             JOIN artifacts a ON a.id = s.artifact_id
+             WHERE a.org_id = ? AND s.repo_full_name = ? AND s.pr_number = ?`,
+          )
+            .bind(employee.orgId, repo, pullRequestNumber)
+            .first<{
+              artifact_id: string;
+              task_id: string | null;
+              creator_type: string;
+              creator_id: string;
+            }>();
+          if (
+            existingTracked &&
+            (existingTracked.task_id !== args.task_id ||
+              existingTracked.creator_type !== "employee" ||
+              existingTracked.creator_id !== employee.employeeId ||
+              (args.artifact_id !== undefined && args.artifact_id !== existingTracked.artifact_id))
+          ) {
+            return toolErr(
+              "PR_ALREADY_TRACKED",
+              "Pull request is already tracked by another artifact.",
+            );
+          }
+          const targetArtifactId = existingTracked?.artifact_id ?? args.artifact_id ?? null;
+          if (targetArtifactId && !existingTracked) {
+            const targetArtifact = await env.DB.prepare(
+              `SELECT task_id, creator_type, creator_id FROM artifacts WHERE org_id = ? AND id = ?`,
+            )
+              .bind(employee.orgId, targetArtifactId)
+              .first<{ task_id: string | null; creator_type: string; creator_id: string }>();
+            if (
+              !targetArtifact ||
+              targetArtifact.task_id !== args.task_id ||
+              targetArtifact.creator_type !== "employee" ||
+              targetArtifact.creator_id !== employee.employeeId
+            ) {
+              return toolErr(
+                "PR_ALREADY_TRACKED",
+                "Artifact does not belong to this task submission.",
+              );
+            }
+          }
           const prPayload = JSON.stringify({
             kind: "github_pr",
             pr_url: args.pr_url,
             repo,
-            changed_paths: args.changed_paths,
+            pr_number: pullRequestNumber,
+            head_sha: diff.headSha,
+            changed_paths: diff.changedPaths,
+            claimed_changed_paths: args.changed_paths ?? [],
+            file_count: diff.fileCount,
             summary: args.summary,
           });
           const prBytes = new TextEncoder().encode(prPayload);
@@ -2017,8 +2112,8 @@ function buildMcpServer(
             actorType: "employee",
             actorId: employee.employeeId,
             idempotencyKey: `${args.idempotency_key.slice(0, 74)}_pr`,
-            roomId: args.artifact_id ? null : taskRow.room_id,
-            artifactId: args.artifact_id ?? null,
+            roomId: targetArtifactId ? null : taskRow.room_id,
+            artifactId: targetArtifactId,
             taskId: args.task_id,
             mediaType: "application/json",
             filename: "github-pr.json",
@@ -2028,6 +2123,55 @@ function buildMcpServer(
           if (stored.decision !== "ALLOW" || !stored.artifactId || stored.version === null) {
             const mapped = mapArtifactDeny(stored.reason);
             return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
+          }
+          await env.DB.prepare(
+            `INSERT INTO artifact_github_state
+               (artifact_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
+                mergeable, lease_check, violation_paths_json, updated_at)
+             VALUES (?, ?, ?, ?, 'pending', 'unknown', ?, ?, ?, ?)
+             ON CONFLICT(repo_full_name, pr_number) DO UPDATE SET
+               head_sha = excluded.head_sha,
+               ci_state = 'pending',
+               mergeable = excluded.mergeable,
+               lease_check = excluded.lease_check,
+               violation_paths_json = excluded.violation_paths_json,
+               updated_at = excluded.updated_at
+             WHERE artifact_github_state.artifact_id = excluded.artifact_id`,
+          )
+            .bind(
+              stored.artifactId,
+              repo,
+              pullRequestNumber,
+              diff.headSha,
+              diff.mergeable === null ? null : Number(diff.mergeable),
+              leaseCheck,
+              JSON.stringify(violationPathSummary),
+              new Date().toISOString(),
+            )
+            .run();
+          const trackedAfter = await env.DB.prepare(
+            `SELECT artifact_id FROM artifact_github_state WHERE repo_full_name = ? AND pr_number = ?`,
+          )
+            .bind(repo, pullRequestNumber)
+            .first<{ artifact_id: string }>();
+          if (!trackedAfter || trackedAfter.artifact_id !== stored.artifactId) {
+            return toolErr(
+              "PR_ALREADY_TRACKED",
+              "Pull request is already tracked by another artifact.",
+            );
+          }
+          if (leaseCheck === "violation") {
+            return toolErr(
+              "LEASE_SCOPE_VIOLATION",
+              "Pull request changes files outside the submitter's lease for this task.",
+              undefined,
+              {
+                artifact_id: stored.artifactId,
+                head_sha: diff.headSha,
+                violation_paths: violationPathSummary.paths,
+                total_violation_paths: violationPathSummary.total,
+              },
+            );
           }
           const submitted = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
             orgId: employee.orgId,
@@ -2054,7 +2198,11 @@ function buildMcpServer(
             version: stored.version,
             pr_url: args.pr_url,
             repo,
-            changed_paths: args.changed_paths,
+            pr_number: pullRequestNumber,
+            head_sha: diff.headSha,
+            changed_paths: diff.changedPaths,
+            claimed_changed_paths: args.changed_paths ?? [],
+            file_count: diff.fileCount,
             summary: args.summary,
             duplicate: submitted.duplicate,
           });
@@ -2482,7 +2630,10 @@ function buildMcpServer(
   return server;
 }
 
-export function registerMcpRoutes(app: ApiApp): void {
+export function registerMcpRoutes(
+  app: ApiApp,
+  githubClientFactory: GitHubClientFactory = (githubEnv) => new GitHubClient(githubEnv),
+): void {
   app.all("/mcp", async (c) => {
     if (c.req.method !== "POST") {
       c.header("allow", "POST, OPTIONS");
@@ -2610,7 +2761,7 @@ export function registerMcpRoutes(app: ApiApp): void {
       headers: forwardHeaders,
     });
 
-    const server = buildMcpServer(c.env, employee, c.req.url);
+    const server = buildMcpServer(c.env, employee, c.req.url, githubClientFactory);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

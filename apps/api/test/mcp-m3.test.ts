@@ -2,6 +2,9 @@ import { globsOverlap, pathCoveredByGlob, sha256Hex } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import { GitHubClient } from "../src/github-client";
+import { registerMcpRoutes } from "../src/mcp-route";
 import {
   artifactStub,
   createStudio,
@@ -21,6 +24,58 @@ interface RpcResponse {
     structuredContent?: Record<string, unknown>;
   };
   error?: { code: number; message: string; data?: Record<string, unknown> };
+}
+type TestMcpApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
+
+async function mcpCallOn(
+  app: TestMcpApp,
+  bindings: Env,
+  name: string,
+  args: Record<string, unknown>,
+  headers: Record<string, string>,
+  id = 1,
+): Promise<{ status: number; json: RpcResponse }> {
+  const response = await app.fetch(
+    new Request("https://example.test/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...headers,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    }),
+    bindings,
+  );
+  return { status: response.status, json: (await response.json()) as RpcResponse };
+}
+
+async function generatedPrivateKey(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: Uint8Array.from([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const der = new Uint8Array(
+    (await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer,
+  );
+  let binary = "";
+  for (const byte of der) binary += String.fromCharCode(byte);
+  const encoded =
+    btoa(binary)
+      .match(/.{1,64}/g)
+      ?.join("\n") ?? btoa(binary);
+  return `-----BEGIN PRIVATE KEY-----\n${encoded}\n-----END PRIVATE KEY-----`;
 }
 
 async function mcpCall(
@@ -411,7 +466,7 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     expect(Array.isArray(expEv?.data.paths)).toBe(true);
   });
 
-  it("completes full github_pr flow with lease coverage check, peer review, and human approval", async () => {
+  it("verifies the real GitHub PR diff against the exact task lease before review", async () => {
     const { store, org } = await createStudio("MCP M3 GitHub PR");
     const room = await store.createRoom(org.id, { name: "pr-room", departmentId: null });
     const manager = await hire(store, org.id, "PR Manager");
@@ -425,6 +480,58 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     const sessionB = await openRoleSession(org, agentB.id);
     const headersA = authHeaders(sessionA.token, agentA.id);
     const headersB = authHeaders(sessionB.token, agentB.id);
+
+    const installationId = `${Date.now()}${crypto.getRandomValues(new Uint16Array(1))[0]!.toString().padStart(5, "0")}`;
+    const appId = "31415926";
+    const githubToken = `ghs_${crypto.randomUUID()}`;
+    let prFiles: Array<Record<string, string>> = [
+      { filename: "src/x/y.ts" },
+      { filename: "README.md" },
+    ];
+    const githubFetcher: typeof fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/access_tokens")) {
+        return Response.json({
+          token: githubToken,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      if (url.includes("/pulls/42/files")) return Response.json(prFiles);
+      if (url.endsWith("/pulls/42")) {
+        return Response.json({
+          number: 42,
+          base: { repo: { full_name: "example/demo" } },
+          head: { sha: "a".repeat(40), repo: { full_name: "example/demo", fork: false } },
+          changed_files: prFiles.length,
+          mergeable: true,
+        });
+      }
+      throw new Error(`Unexpected mocked GitHub request: ${init?.method ?? "GET"} ${url}`);
+    };
+    const githubMcpApp = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
+    githubMcpApp.use("*", async (c, next) => {
+      c.set("requestId", "mcp_github_pr_test");
+      await next();
+    });
+    registerMcpRoutes(githubMcpApp, (githubEnv) => new GitHubClient(githubEnv, githubFetcher));
+    const githubBindings = Object.assign(Object.create(env) as Env, {
+      GITHUB_APP_ID: appId,
+      GITHUB_APP_PRIVATE_KEY: await generatedPrivateKey(),
+      GITHUB_WEBHOOK_SECRET: crypto.randomUUID(),
+    });
+    const linkedAt = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+       VALUES (?, ?, 'hello-tako', ?, NULL)`,
+    )
+      .bind(org.id, installationId, linkedAt)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO org_repos (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+       VALUES (?, 'example/demo', ?, 'main', ?, ?)`,
+    )
+      .bind(org.id, installationId, agentA.id, linkedAt)
+      .run();
 
     const created = await taskStub(org.id).execute({
       orgId: org.id,
@@ -466,6 +573,31 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     );
     expect(leaseA.json.result?.isError).toBeUndefined();
 
+    const taskOtherLease = await taskStub(org.id).execute({
+      orgId: org.id,
+      actorType: "employee",
+      actorId: manager.id,
+      idempotencyKey: "m3_pr_task_other_lease",
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Separate README task",
+      objective: "A separate task lease must not authorize this PR",
+      roomId: room.id,
+      dependsOn: [],
+    });
+    const otherLease = await mcpCall(
+      "lease_acquire",
+      {
+        task_id: taskOtherLease.taskId!,
+        repo: "example/demo",
+        paths: ["README.md"],
+        idempotency_key: "m3_pr_other_task_lease",
+      },
+      headersA,
+    );
+    expect(otherLease.json.result?.isError).toBeUndefined();
+
     const taskB = await taskStub(org.id).execute({
       orgId: org.id,
       actorType: "employee",
@@ -492,28 +624,38 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     expect(conflictB.json.result?.isError).toBe(true);
     expect(conflictB.json.result?.structuredContent?.code).toBe("LEASE_CONFLICT");
 
-    const unleasedPr = await mcpCall(
-      "artifact_submit",
-      {
-        task_id: taskId,
-        kind: "github_pr",
-        pr_url: "https://github.com/example/demo/pull/42",
-        changed_paths: ["src/x/y.ts", "README.md"],
-        summary: "Touched unleased README",
-        idempotency_key: "m3_pr_bad_path_1",
-      },
-      headersA,
-    );
-    expect(unleasedPr.json.result?.isError).toBe(true);
-    expect(unleasedPr.json.result?.structuredContent?.code).toBe("LEASE_CONFLICT");
-
-    const goodPr = await mcpCall(
+    const unleasedPr = await mcpCallOn(
+      githubMcpApp,
+      githubBindings,
       "artifact_submit",
       {
         task_id: taskId,
         kind: "github_pr",
         pr_url: "https://github.com/example/demo/pull/42",
         changed_paths: ["src/x/y.ts"],
+        summary: "Touched unleased README",
+        idempotency_key: "m3_pr_bad_path_1",
+      },
+      headersA,
+    );
+    expect(unleasedPr.json.result?.isError).toBe(true);
+    expect(unleasedPr.json.result?.structuredContent?.code).toBe("LEASE_SCOPE_VIOLATION");
+    expect(unleasedPr.json.result?.structuredContent?.violation_paths).toEqual(["README.md"]);
+    expect(unleasedPr.json.result?.structuredContent?.total_violation_paths).toBe(1);
+    const blockedArtifactId = unleasedPr.json.result?.structuredContent?.artifact_id as string;
+    expect(blockedArtifactId).toMatch(/^art_/);
+
+    prFiles = [{ filename: "src/x/y.ts" }];
+    const goodPr = await mcpCallOn(
+      githubMcpApp,
+      githubBindings,
+      "artifact_submit",
+      {
+        task_id: taskId,
+        kind: "github_pr",
+        pr_url: "https://github.com/example/demo/pull/42",
+        artifact_id: blockedArtifactId,
+        changed_paths: ["README.md"],
         summary: "Implemented feature X",
         idempotency_key: "m3_pr_good_sub_1",
       },
@@ -523,8 +665,8 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     expect(goodPr.json.result?.structuredContent?.state).toBe("REVIEW");
     const artifactId = goodPr.json.result?.structuredContent?.artifact_id as string;
     const version = goodPr.json.result?.structuredContent?.version as number;
-    expect(artifactId).toMatch(/^art_/);
-    expect(version).toBe(1);
+    expect(artifactId).toBe(blockedArtifactId);
+    expect(version).toBe(2);
 
     const reviewB = await mcpCall(
       "review_submit",

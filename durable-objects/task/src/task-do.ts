@@ -1134,11 +1134,17 @@ export class TaskDO extends DurableObject<TaskEnv> {
   async checkPathsCoveredByLease(input: {
     orgId: string;
     employeeId: string;
+    taskId: string;
     repo: string;
     changedPaths: string[];
   }): Promise<LeaseCoverageResult> {
     const bound = this.bound();
-    if (!bound || input.orgId !== bound.orgId || !isId(input.employeeId, "emp")) {
+    if (
+      !bound ||
+      input.orgId !== bound.orgId ||
+      !isId(input.employeeId, "emp") ||
+      !isId(input.taskId, "task")
+    ) {
       return { decision: "DENY", reason: "TENANT_BOUNDARY", uncoveredPaths: [], holders: [] };
     }
     const repo = normalizeRepoSlug(input.repo);
@@ -1157,11 +1163,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
         `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
                 acquired_at_ms, expires_at_ms, released_at_ms
          FROM leases
-         WHERE employee_id = ? AND LOWER(repo) = ?
+         WHERE employee_id = ? AND LOWER(repo) = ? AND task_id = ?
            AND status IN ('active', 'expired')
            AND expires_at_ms >= ?`,
         input.employeeId,
         repo,
+        input.taskId,
         graceCutoffMs,
       )
       .toArray();

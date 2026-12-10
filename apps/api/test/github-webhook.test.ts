@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { FoundationStore } from "@ai-company/db";
 import type { GitHubClient } from "../src/github-client";
 import { registerGitHubWebhookRoutes, verifyGitHubWebhookSignature } from "../src/github-webhook";
+import { organizationStub, taskStub } from "./helpers";
 
 type TestApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 interface Fixture {
@@ -23,7 +24,13 @@ const REPO = "hello-tako/webhook-test";
 const OLD_SHA = "a".repeat(40);
 const NEW_SHA = "b".repeat(40);
 
-function testApp(options: { ciConclusion?: string; ciConclusions?: string[] } = {}): {
+function testApp(
+  options: {
+    ciConclusion?: string;
+    ciConclusions?: string[];
+    pullFiles?: Array<Record<string, string>>;
+  } = {},
+): {
   app: TestApp;
   bindings: Env;
   events: EmittedRoomEvent[];
@@ -53,8 +60,17 @@ function testApp(options: { ciConclusion?: string; ciConclusions?: string[] } = 
   let conclusionIndex = 0;
   const fakeClient = {
     request: async (_installationId: string, path: string) => {
+      if (path.includes("/pulls/") && path.includes("/files")) {
+        return Response.json(options.pullFiles ?? []);
+      }
       if (path.includes("/pulls/")) {
-        return Response.json({ number: 1, head: { sha: NEW_SHA }, mergeable: true });
+        return Response.json({
+          number: 1,
+          base: { repo: { full_name: REPO } },
+          head: { sha: NEW_SHA, repo: { full_name: REPO, fork: false } },
+          changed_files: options.pullFiles?.length ?? 0,
+          mergeable: true,
+        });
       }
       const conclusions = options.ciConclusions ?? [options.ciConclusion ?? "success"];
       const conclusion = conclusions[Math.min(conclusionIndex++, conclusions.length - 1)];
@@ -65,11 +81,18 @@ function testApp(options: { ciConclusion?: string; ciConclusions?: string[] } = 
     },
   } as unknown as GitHubClient;
   registerGitHubWebhookRoutes(app, () => fakeClient);
-  const bindings = Object.assign(Object.create(env) as Env, {
+  const overrides = {
     GITHUB_APP_ID: APP_ID,
     GITHUB_APP_PRIVATE_KEY: "not-used-by-mock-client",
     GITHUB_WEBHOOK_SECRET: secret,
     ROOM: fakeRoomNamespace,
+  };
+  const bindings = new Proxy(env, {
+    get(target, property) {
+      return Reflect.has(overrides, property)
+        ? Reflect.get(overrides, property)
+        : Reflect.get(target, property, target);
+    },
   });
   return { app, bindings, events, secret };
 }
@@ -133,6 +156,7 @@ async function provision(key: string): Promise<Fixture> {
 async function seedTrackedPr(
   fixture: Fixture,
   suffix: string,
+  submitter?: { employeeId: string; taskId: string },
 ): Promise<{
   artifactId: string;
   taskId: string;
@@ -144,26 +168,30 @@ async function seedTrackedPr(
   const roomId = fixture.rooms[0]?.id;
   const actorId = fixture.human.user_id;
   if (!roomId) throw new Error("Fixture room missing");
-  const taskId = `task_${crypto.randomUUID().replaceAll("-", "")}`;
+  const taskId = submitter?.taskId ?? `task_${crypto.randomUUID().replaceAll("-", "")}`;
   const artifactId = `artifact_${crypto.randomUUID().replaceAll("-", "")}`;
+  const artifactCreatorId = submitter?.employeeId ?? actorId;
+  const artifactCreatorType = submitter ? "employee" : "human";
   const installationId = `${Date.now()}${suffix}`;
   const prNumber = Number(suffix);
   const now = new Date().toISOString();
 
-  await env.DB.prepare(
-    `INSERT INTO tasks (
-       id, org_id, title, objective, state, creator_type, creator_id, assignee_id, room_id,
-       handoff_count, human_review_required, pause_reason, version, created_at, updated_at
-     ) VALUES (?, ?, 'Webhook task', 'Test webhook state projection', 'SUBMITTED', 'human', ?, NULL, ?, 0, 1, NULL, 1, ?, ?)`,
-  )
-    .bind(taskId, orgId, actorId, roomId, now, now)
-    .run();
+  if (!submitter) {
+    await env.DB.prepare(
+      `INSERT INTO tasks (
+         id, org_id, title, objective, state, creator_type, creator_id, assignee_id, room_id,
+         handoff_count, human_review_required, pause_reason, version, created_at, updated_at
+       ) VALUES (?, ?, 'Webhook task', 'Test webhook state projection', 'SUBMITTED', 'human', ?, NULL, ?, 0, 1, NULL, 1, ?, ?)`,
+    )
+      .bind(taskId, orgId, actorId, roomId, now, now)
+      .run();
+  }
   await env.DB.prepare(
     `INSERT INTO artifacts (
        id, org_id, room_id, task_id, creator_type, creator_id, canonical_version, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, 'human', ?, 1, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
   )
-    .bind(artifactId, orgId, roomId, taskId, actorId, now, now)
+    .bind(artifactId, orgId, roomId, taskId, artifactCreatorType, artifactCreatorId, now, now)
     .run();
   await env.DB.prepare(
     `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
@@ -186,6 +214,91 @@ async function seedTrackedPr(
     .bind(artifactId, REPO, prNumber, OLD_SHA, now)
     .run();
   return { artifactId, taskId, installationId, roomId, prNumber };
+}
+
+async function createEmployeeTaskWithLease(fixture: Fixture): Promise<{
+  employeeId: string;
+  taskId: string;
+}> {
+  const orgId = fixture.organization.id;
+  const roomId = fixture.rooms[0]?.id;
+  if (!roomId) throw new Error("Fixture room missing");
+  const store = new FoundationStore(env.DB);
+  const employee = await store.createEmployee(orgId, { displayName: "Webhook PR author" });
+  const role = await store.getRoleByCode(orgId, "employee");
+  if (!role) throw new Error("Employee role missing");
+  const assigned = await organizationStub(orgId).assignRole({
+    orgId,
+    actorType: "human",
+    actorId: fixture.human.user_id,
+    employeeId: employee.id,
+    roleId: role.id,
+  });
+  if (assigned.decision !== "ALLOW") throw new Error(assigned.reason);
+  await env.DB.prepare(
+    `INSERT INTO room_memberships (id, org_id, room_id, employee_id, status, joined_at, left_at)
+     VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
+  )
+    .bind(
+      `rmem_${crypto.randomUUID().replaceAll("-", "")}`,
+      orgId,
+      roomId,
+      employee.id,
+      new Date().toISOString(),
+    )
+    .run();
+
+  const tag = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+  const created = await taskStub(orgId).execute({
+    orgId,
+    actorType: "human",
+    actorId: fixture.human.user_id,
+    idempotencyKey: `wh_task_${tag}`,
+    command: "create",
+    taskId: null,
+    assigneeId: null,
+    title: "Webhook lease task",
+    objective: "Verify synchronized pull request files",
+    roomId,
+    dependsOn: [],
+  });
+  if (created.decision !== "ALLOW" || !created.taskId) throw new Error(created.reason);
+  const claimed = await taskStub(orgId).claim({
+    orgId,
+    employeeId: employee.id,
+    taskId: created.taskId,
+    idempotencyKey: `wh_claim_${tag}`,
+  });
+  if (claimed.decision !== "ALLOW") throw new Error(claimed.reason);
+  for (const [command, suffix] of [
+    ["ack", "ack"],
+    ["start", "start"],
+  ] as const) {
+    const result = await taskStub(orgId).execute({
+      orgId,
+      actorType: "employee",
+      actorId: employee.id,
+      idempotencyKey: `wh_${suffix}_${tag}`,
+      command,
+      taskId: created.taskId,
+      assigneeId: null,
+      title: null,
+      objective: null,
+      roomId: null,
+      dependsOn: [],
+    });
+    if (result.decision !== "ALLOW") throw new Error(result.reason);
+  }
+  const lease = await taskStub(orgId).acquireLease({
+    orgId,
+    employeeId: employee.id,
+    taskId: created.taskId,
+    repo: REPO,
+    paths: ["src/owned/**"],
+    idempotencyKey: `wh_lease_${tag}`,
+  });
+  if (lease.decision !== "ALLOW") throw new Error(lease.reason);
+  return { employeeId: employee.id, taskId: created.taskId };
 }
 
 function payloadForPr(installationId: string, action: string, prNumber = 7, headSha = NEW_SHA) {
@@ -273,7 +386,7 @@ describe("GitHub webhook authentication and projection", () => {
       head_sha: NEW_SHA,
       ci_state: "pending",
       lease_check: "unchecked",
-      violation_paths_json: "[]",
+      violation_paths_json: JSON.stringify({ paths: [], total: 0 }),
     });
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
@@ -288,6 +401,63 @@ describe("GitHub webhook authentication and projection", () => {
         lease_check: "unchecked",
       },
     });
+  });
+
+  it("rechecks a real task lease on synchronize and records renamed paths outside its scope", async () => {
+    const fixture = await provision(`github-webhook-lease-${crypto.randomUUID().slice(0, 12)}`);
+    const owner = await createEmployeeTaskWithLease(fixture);
+    const seeded = await seedTrackedPr(fixture, "204", owner);
+    const renamedPath = "src/outside.ts";
+    const { app, bindings, secret, events } = testApp({
+      pullFiles: [
+        {
+          filename: renamedPath,
+          previous_filename: "src/owned/original.ts",
+          status: "renamed",
+        },
+      ],
+    });
+    const rawBody = payloadForPr(seeded.installationId, "synchronize", seeded.prNumber, OLD_SHA);
+    const response = await deliver(
+      app,
+      bindings,
+      rawBody,
+      "pull_request",
+      crypto.randomUUID(),
+      await sign(secret, rawBody),
+    );
+    expect(response.status).toBe(202);
+
+    const state = await env.DB.prepare(
+      "SELECT head_sha, ci_state, lease_check, violation_paths_json FROM artifact_github_state WHERE artifact_id = ?",
+    )
+      .bind(seeded.artifactId)
+      .first<{
+        head_sha: string;
+        ci_state: string;
+        lease_check: string;
+        violation_paths_json: string;
+      }>();
+    expect(state).toEqual({
+      head_sha: NEW_SHA,
+      ci_state: "pending",
+      lease_check: "violation",
+      violation_paths_json: JSON.stringify({ paths: [renamedPath], total: 1 }),
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "artifact.ci_updated",
+        data: expect.objectContaining({
+          artifact_id: seeded.artifactId,
+          task_id: seeded.taskId,
+          head_sha: NEW_SHA,
+          ci_state: "pending",
+          lease_check: "violation",
+          violation_paths_json: JSON.stringify([renamedPath]),
+          total_violation_paths: 1,
+        }),
+      }),
+    );
   });
 
   it("projects pending, failing and successful checks and publishes review updates", async () => {

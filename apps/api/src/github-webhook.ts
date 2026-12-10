@@ -1,7 +1,8 @@
 import type { Context, Hono } from "hono";
 import type { RoomDO } from "@ai-company/room";
 import type { GitHubAppEnvironment } from "./github-client";
-import { GitHubClient, isGitHubConfigured } from "./github-client";
+import { GitHubClient, GitHubClientError, isGitHubConfigured } from "./github-client";
+import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -28,6 +29,8 @@ interface TrackedArtifact {
   mergeable: number | null;
   lease_check: "ok" | "violation" | "unchecked";
   installation_id: string;
+  creator_type?: string;
+  creator_id?: string;
 }
 
 interface CheckRun {
@@ -196,23 +199,67 @@ async function processPullRequest(
       typeof currentPullRequest.mergeable === "boolean"
         ? Number(currentPullRequest.mergeable)
         : null;
+    let diff: Awaited<ReturnType<typeof fetchGitHubPullRequestDiff>> | null = null;
+    try {
+      diff = await fetchGitHubPullRequestDiff(
+        githubClientFactory(c.env),
+        installationId,
+        repository,
+        number,
+      );
+    } catch (error) {
+      if (!(error instanceof GitHubPullRequestError) && !(error instanceof GitHubClientError)) {
+        throw error;
+      }
+    }
+    const latestSha = diff?.headSha ?? currentSha;
+    const latestMergeable =
+      diff?.mergeable ?? (currentMergeable === null ? null : currentMergeable === 1);
     for (const item of tracked) {
-      const changedHead = item.head_sha.toLowerCase() !== currentSha.toLowerCase();
+      const changedHead = item.head_sha.toLowerCase() !== latestSha.toLowerCase();
       if (action === "synchronize" && !changedHead) continue;
+      let leaseCheck = item.lease_check;
+      let violationPaths: string[] = [];
+      if (changedHead) {
+        leaseCheck = "unchecked";
+        if (diff && item.task_id && item.creator_type === "employee" && item.creator_id) {
+          const coverage = await c.env.TASK.getByName(
+            `tasks:${item.org_id}`,
+          ).checkPathsCoveredByLease({
+            orgId: item.org_id,
+            employeeId: item.creator_id,
+            taskId: item.task_id,
+            repo: item.repo_full_name,
+            changedPaths: diff.changedPaths,
+          });
+          if (coverage.decision === "ALLOW") {
+            leaseCheck = "ok";
+          } else if (coverage.reason === "LEASE_CONFLICT") {
+            leaseCheck = "violation";
+            violationPaths = coverage.uncoveredPaths;
+          }
+        }
+      }
       const recheckLease = changedHead;
+      const violationPathSummary = {
+        paths: violationPaths.slice(0, 50),
+        total: violationPaths.length,
+      };
       await c.env.DB.prepare(
         `UPDATE artifact_github_state
          SET head_sha = ?, ci_state = 'pending', mergeable = ?,
-             lease_check = CASE WHEN ? = 1 THEN 'unchecked' ELSE lease_check END,
-             violation_paths_json = CASE WHEN ? = 1 THEN '[]' ELSE violation_paths_json END,
+             lease_check = CASE WHEN ? = 1 THEN ? ELSE lease_check END,
+             violation_paths_json = CASE WHEN ? = 1 THEN ? ELSE violation_paths_json END,
              updated_at = ?
          WHERE artifact_id = ?`,
       )
         .bind(
-          currentSha,
-          currentMergeable,
+          latestSha,
+          latestMergeable === null ? null : Number(latestMergeable),
           Number(recheckLease),
+          leaseCheck,
           Number(recheckLease),
+          JSON.stringify(violationPathSummary),
           now,
           item.artifact_id,
         )
@@ -221,9 +268,15 @@ async function processPullRequest(
         artifact_id: item.artifact_id,
         task_id: item.task_id,
         pr_number: number,
-        head_sha: currentSha,
+        head_sha: latestSha,
         ci_state: "pending",
-        lease_check: recheckLease ? "unchecked" : item.lease_check,
+        lease_check: changedHead ? leaseCheck : item.lease_check,
+        ...(changedHead
+          ? {
+              violation_paths_json: JSON.stringify(violationPathSummary.paths),
+              total_violation_paths: violationPathSummary.total,
+            }
+          : {}),
         reason: action,
       });
     }
@@ -406,7 +459,8 @@ async function findTrackedByPullRequest(
   prNumber: number,
 ): Promise<TrackedArtifact[]> {
   const result = await c.env.DB.prepare(
-    `SELECT s.artifact_id, a.org_id, a.room_id, a.task_id, s.repo_full_name,
+    `SELECT s.artifact_id, a.org_id, a.room_id, a.task_id, a.creator_type, a.creator_id,
+            s.repo_full_name,
             s.pr_number, s.head_sha, s.ci_state, s.review_state, s.mergeable,
             s.lease_check, r.installation_id
      FROM artifact_github_state s
