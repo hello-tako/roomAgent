@@ -59,6 +59,7 @@ const EXPECTED_MCP_TOOL_NAMES = [
   "room_history",
   "room_join",
   "room_leave",
+  "room_note",
   "room_say",
   "room_wait",
   "room_whoami",

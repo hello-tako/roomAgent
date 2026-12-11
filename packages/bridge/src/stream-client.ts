@@ -1,5 +1,6 @@
 export type AgentStreamEventType =
   | "task.assigned"
+  | "memory.summary_due"
   | "task.updated"
   | "task.cancelled"
   | "room.message"

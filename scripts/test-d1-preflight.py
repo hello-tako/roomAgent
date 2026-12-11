@@ -133,6 +133,7 @@ class D1PreflightTests(unittest.TestCase):
                 "0019_github_app_gate.sql",
                 "0020_task_plans.sql",
                 "0021_agent_recovery.sql",
+                "0022_room_memory.sql",
             ],
         )
         for path in FILES[15:]:

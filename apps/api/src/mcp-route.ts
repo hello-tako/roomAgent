@@ -28,7 +28,7 @@ type GitHubClientFactory = (env: Env) => GitHubClient;
 const MAX_BODY_BYTES = 65_536;
 const MAX_WAITERS_PER_ROOM = 50;
 const MAX_MCP_ARTIFACT_BYTES = 25 * 1_048_576;
-const MAX_ROOM_CONTEXT_BYTES = 8_192;
+const MAX_ROOM_CONTEXT_BYTES = 16_384;
 export const MIN_POLL_INTERVAL_MS = 250;
 
 const MCP_INSTRUCTIONS =
@@ -47,6 +47,7 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
   room_history: { kind: "all", permissions: ["room.read"] },
   room_leave: { kind: "all", permissions: ["room.read"] },
   session_end: { kind: "none", permissions: [] },
+  room_note: { kind: "all", permissions: ["room.message.send"] },
   room_context: { kind: "all", permissions: ["room.read"] },
   task_plan: { kind: "all", permissions: ["task.create"] },
   task_create: { kind: "all", permissions: ["task.create"] },
@@ -158,6 +159,7 @@ const sessionArgSchema = {
 };
 
 type McpErrorCode =
+  | "SECRET_DETECTED"
   | "AGENT_COOLDOWN"
   | "DAG_INVALID"
   | "DAG_CYCLE"
@@ -724,6 +726,9 @@ function utf8Bytes(text: string): number {
 }
 
 function boundRoomContextPayload(payload: {
+  summary: Record<string, unknown> | null;
+  memory: Array<Record<string, unknown>>;
+  recent_messages: Array<Record<string, unknown>>;
   room: Record<string, unknown>;
   members: Array<Record<string, unknown>>;
   my_tasks: Array<Record<string, unknown>>;
@@ -732,6 +737,9 @@ function boundRoomContextPayload(payload: {
   active_artifacts: Array<Record<string, unknown>>;
 }): Record<string, unknown> {
   const result = {
+    summary: payload.summary,
+    memory: [...payload.memory],
+    recent_messages: [...payload.recent_messages],
     room: payload.room,
     members: [...payload.members],
     my_tasks: [...payload.my_tasks],
@@ -747,6 +755,11 @@ function boundRoomContextPayload(payload: {
     result.recent_events.shift();
   }
   while (
+    result.recent_messages.length &&
+    utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES
+  )
+    result.recent_messages.shift();
+  while (
     utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES &&
     result.active_artifacts.length > 0
   ) {
@@ -758,6 +771,12 @@ function boundRoomContextPayload(payload: {
   while (utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES && result.members.length > 0) {
     result.members.pop();
   }
+  for (const rows of [result.recent_messages, result.my_leases])
+    while (rows.length && utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES) rows.shift();
+  while (result.memory.length && utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES)
+    result.memory.pop();
+  if (utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES)
+    return { ...result, room: { id: result.room.id }, summary: null };
   return result;
 }
 
@@ -1261,13 +1280,57 @@ function buildMcpServer(
     );
   }
 
+  server.registerTool(
+    "room_note",
+    {
+      description: describeToolAccess(
+        "room_note",
+        "Record or supersede room memory; never include secrets.",
+      ),
+      inputSchema: {
+        ...sessionArgSchema,
+        room_id: z.string(),
+        kind: z.enum(["summary", "decision", "fact"]),
+        body: z.string().min(1),
+        supersedes: z.string().optional(),
+        idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+      },
+    },
+    async (args) => {
+      if (!isAuthenticatedEmployee(employee))
+        return toolErr("NOT_AUTHENTICATED", "A session is required.");
+      if (!isId(args.room_id, "room")) return toolErr("VALIDATION", "Invalid room.");
+      const scope = await verifyEmployeeScope(env, employee, "room.message.send");
+      if (!scope.ok) return toolErr(scope.code, scope.message);
+      const result = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).note({
+        orgId: employee.orgId,
+        roomId: args.room_id,
+        actorType: "employee",
+        actorId: employee.employeeId,
+        body: args.body,
+        kind: args.kind,
+        ...(args.supersedes ? { supersedes: args.supersedes } : {}),
+        idempotencyKey: args.idempotency_key,
+      });
+      if (result.decision !== "ALLOW")
+        return toolErr(
+          result.reason === "SECRET_DETECTED"
+            ? "SECRET_DETECTED"
+            : result.reason === "INVALID_SUPERSESSION"
+              ? "VALIDATION"
+              : mapRoomDeny(result.reason).code,
+          "Room note rejected: " + result.reason,
+        );
+      return toolOk({ id: result.id });
+    },
+  );
   if (ALL_MCP_TOOLS.has("room_context")) {
     server.registerTool(
       "room_context",
       {
         description: describeToolAccess(
           "room_context",
-          "Return a deterministic, bounded (<= 8 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
+          "Return a deterministic, bounded (<= 16 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
         ),
         inputSchema: {
           ...sessionArgSchema,
@@ -1406,7 +1469,17 @@ function buildMcpServer(
               }))
             : [];
 
+        const memory = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).memory({
+          orgId: employee.orgId,
+          roomId: args.room_id,
+          actorType: "employee",
+          actorId: employee.employeeId,
+        });
+        if (memory.decision !== "ALLOW") return toolErr("FORBIDDEN", "Room memory unavailable.");
         const bounded = boundRoomContextPayload({
+          summary: memory.notes.find((n) => n.kind === "summary") ?? null,
+          memory: memory.notes.filter((n) => n.kind !== "summary"),
+          recent_messages: memory.messages,
           room: { id: roomRow.id, name: roomRow.name, status: roomRow.status },
           members: memberRows.map((m) => ({
             employee_id: m.employee_id,
