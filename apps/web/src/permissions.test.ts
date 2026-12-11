@@ -26,3 +26,17 @@ describe("permission gating", () => {
     ).toHaveLength(8);
   });
 });
+import { actionRights } from "./permissions";
+it("hides recovery mutations without their specific permission", () => {
+  expect(actionRights(["room.read"], false)).toEqual({
+    unblock: false,
+    cancel: false,
+    reset: false,
+  });
+  expect(actionRights(["task.assign"], false)).toEqual({
+    unblock: true,
+    cancel: false,
+    reset: false,
+  });
+  expect(actionRights([], true)).toEqual({ unblock: true, cancel: true, reset: true });
+});

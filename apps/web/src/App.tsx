@@ -29,6 +29,7 @@ import {
   useParams,
 } from "react-router-dom";
 import {
+  ApiError,
   createRoom,
   fetchMe,
   listEmployees,
@@ -179,9 +180,16 @@ function ConsoleShell({ session }: { session: HumanSession }) {
     refetchInterval: 10_000,
   });
 
+  const activeRoomMatch = location.pathname.match(/^\/rooms\/([^/]+)/);
+  const currentRoomId = activeRoomMatch?.[1] ?? null;
+  const leaseRoom = meQuery.data?.owner ? undefined : (currentRoomId ?? undefined);
   const orgLeasesQuery = useQuery({
-    queryKey: ["leases", session.orgId, "org"],
-    queryFn: () => listLeases(session.orgId),
+    queryKey: ["leases", session.orgId, leaseRoom ?? "org"],
+    enabled: Boolean(
+      meQuery.data && (meQuery.data.owner || leaseRoom || location.pathname === "/admin"),
+    ),
+    retry: false,
+    queryFn: () => listLeases(session.orgId, leaseRoom),
     refetchInterval: 10_000,
   });
 
@@ -220,8 +228,6 @@ function ConsoleShell({ session }: { session: HumanSession }) {
     return map;
   }, [orgLeasesQuery.data?.leases]);
 
-  const activeRoomMatch = location.pathname.match(/^\/rooms\/([^/]+)/);
-  const currentRoomId = activeRoomMatch?.[1] ?? null;
   const currentRoomName = rooms.find((r) => r.id === currentRoomId)?.name;
   const isRoomRoute = Boolean(currentRoomId);
 
@@ -738,6 +744,16 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                     me={meQuery.data}
                     rooms={rooms}
                     employees={employees}
+                    leaseStatus={
+                      orgLeasesQuery.isError
+                        ? orgLeasesQuery.error instanceof ApiError &&
+                          orgLeasesQuery.error.status === 403
+                          ? "forbidden"
+                          : "error"
+                        : orgLeasesQuery.isPending
+                          ? "loading"
+                          : "ready"
+                    }
                     leases={orgLeasesQuery.data?.leases ?? []}
                     onOpenJoinWithPreset={(preset, empId) => openJoinWithPreset(preset, empId)}
                   />

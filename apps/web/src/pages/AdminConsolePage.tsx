@@ -41,6 +41,7 @@ interface AdminConsolePageProps {
   rooms: readonly RoomSummary[];
   employees: readonly EmployeeSummary[];
   leases: readonly LeaseItem[];
+  leaseStatus: "forbidden" | "error" | "loading" | "ready";
   onOpenJoinWithPreset: (preset: AgentBrandId, employeeId?: string) => void;
 }
 
@@ -50,6 +51,7 @@ export function AdminConsolePage({
   rooms,
   employees,
   leases,
+  leaseStatus,
   onOpenJoinWithPreset,
 }: AdminConsolePageProps) {
   const navigate = useNavigate();
@@ -578,7 +580,15 @@ export function AdminConsolePage({
               </div>
             </div>
 
-            {filteredLeases.length === 0 ? (
+            {leaseStatus !== "ready" ? (
+              <p role="status">
+                {leaseStatus === "forbidden"
+                  ? "Organization-wide lease access is not granted to this account."
+                  : leaseStatus === "loading"
+                    ? "Loading lease registry…"
+                    : "Could not load the lease registry."}
+              </p>
+            ) : filteredLeases.length === 0 ? (
               <div className="rounded-xl border border-dashed border-[var(--border-default)] p-8 text-center text-[13px] text-[var(--text-muted)]">
                 No active file leases match your filter.
               </div>
