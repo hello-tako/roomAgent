@@ -3,6 +3,7 @@ import {
   bootstrapPlanDigest,
   FoundationStore,
   STAGING_ACCOUNT_ID,
+  STAGING_SCHEMA_VERSION,
   type BootstrapPlan,
 } from "@ai-company/db";
 import type { Organization } from "@ai-company/domain";
@@ -28,7 +29,7 @@ function plan(name: string, subject: string, email: string): BootstrapPlan {
     accountId: STAGING_ACCOUNT_ID,
     databaseId: "11111111-2222-4333-8444-555555555555",
     databaseName: "local-simulator",
-    schemaVersion: "0019",
+    schemaVersion: STAGING_SCHEMA_VERSION,
     repositorySha: SHA,
     orgName: name,
     ownerDisplayName: `${name} owner`,

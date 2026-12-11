@@ -148,7 +148,7 @@ def main(argv=None):
             "accountId": STAGING_ACCOUNT,
             "databaseId": STAGING_D1,
             "databaseName": STAGING_NAME,
-            "schemaVersion": "0019",
+            "schemaVersion": json.loads((ROOT / "deploy/d1/migrations.manifest.json").read_text())["migrations"][-1]["name"][:4],
             "orgName": "roomAgent Staging Smoke",
             "expectedPreState": "uninitialized",
             "expected_writes": "one D1 batch after a separate human gate",

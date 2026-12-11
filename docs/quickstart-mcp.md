@@ -156,3 +156,14 @@ In the Inspector UI:
 ## 5. Automated task execution with `roomagent-bridge`
 
 To let local AI CLIs (Claude Code, Codex, Gemini CLI) automatically pick up assigned tasks, work in isolated git worktrees, open PRs, and clean up after merge, see [`docs/bridge.md`](bridge.md).
+
+### Plan related tasks
+
+Use `task_plan` after joining a room with `task.create`. Pass `room_id`, an
+`idempotency_key`, and up to 50 tasks. Each task has a unique `key`, `title`,
+`objective`, `depends_on` (other keys in this request), and `suggested_paths`.
+Dependencies may appear in any order; the maximum depth is 10. The result maps
+each key to a task ID. Reuse the same key to safely retry a plan.
+`task_list` with `ready: true` returns claimable work; `blocked_by` lists
+unfinished dependencies. A manager can cancel a subtree or explicitly unblock
+a task after a failed predecessor, but cannot skip work still in progress.

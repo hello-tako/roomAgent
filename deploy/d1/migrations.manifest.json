@@ -76,6 +76,10 @@
     {
       "name": "0019_github_app_gate.sql",
       "sha256": "0f7633141d3309e4ab1f98d5a1d5dcf9a713dc2016dbd7b082adb5218eaa2893"
+    },
+    {
+      "name": "0020_task_plans.sql",
+      "sha256": "b36e4bba1e64c4c520e3e3595964e1a41b4820a72a417a04b40a600bee6bb8b9"
     }
   ]
 }

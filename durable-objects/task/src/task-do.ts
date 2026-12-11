@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
+  validateTaskPlan,
+  type PlanNode,
   DEFAULT_LEASE_TTL_S,
   DEFAULT_TASK_BUDGETS,
   MAX_HANDOFFS,
@@ -137,6 +139,7 @@ export interface TaskCommand {
 }
 
 export interface TaskResult {
+  blockedBy?: string[];
   decision: "ALLOW" | "DENY";
   reason: string;
   taskId: string | null;
@@ -311,6 +314,310 @@ export class TaskDO extends DurableObject<TaskEnv> {
     });
   }
 
+  async plan(input: {
+    orgId: string;
+    employeeId: string;
+    roomId: string;
+    idempotencyKey: string;
+    tasks: PlanNode[];
+  }): Promise<{
+    reason: string;
+    tasks?: { id: string; key: string; state: string }[];
+    keys?: string[];
+  }> {
+    if (
+      this.bound()?.orgId !== input.orgId ||
+      !isId(input.employeeId, "emp") ||
+      !isId(input.roomId, "room") ||
+      !idempotencyKey(input.idempotencyKey)
+    )
+      return { reason: "INVALID_INPUT" };
+    const auth = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      action: "task.create",
+      resourceType: "room",
+      resourceId: input.roomId,
+    });
+    if (auth.decision !== "ALLOW") return { reason: auth.reason };
+    const membership = await this.checkRoomAuthority(input.orgId, input.roomId, input.employeeId);
+    if (!membership.isMember || membership.roomState === "paused")
+      return { reason: membership.isMember ? "ROOM_PAUSED" : "NOT_MEMBER" };
+    const plan = validateTaskPlan(input.tasks);
+    if (!plan.ok) return { reason: plan.reason, keys: plan.keys };
+    const baseCommand: TaskCommand = {
+      orgId: input.orgId,
+      actorType: "employee",
+      actorId: input.employeeId,
+      idempotencyKey: input.idempotencyKey,
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: null,
+      objective: null,
+      roomId: input.roomId,
+      dependsOn: [],
+    };
+    type Saved = { row: TaskRow; key: string; deps: string[]; paths: string[] };
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const sql = this.ctx.storage.sql;
+      const key = JSON.stringify([input.employeeId, input.roomId, input.idempotencyKey]);
+      const prev = sql
+        .exec<{ body: string; projected: number }>(
+          "SELECT body,projected FROM dag_requests WHERE id=?",
+          key,
+        )
+        .toArray()[0];
+      let created: Saved[];
+      if (prev) {
+        created = JSON.parse(prev.body) as Saved[];
+      } else {
+        const at = new Date().toISOString();
+        if (await this.budgetExceeded(baseCommand, null, null, plan.sorted.length - 1))
+          return { reason: "BUDGET_GUARD" };
+        const ids = new Map(plan.sorted.map((n) => [n.key, createId("task")]));
+        created = plan.sorted.map((n) => ({
+          key: n.key,
+          paths: n.suggested_paths,
+          deps: n.depends_on.map((k) => ids.get(k)!),
+          row: {
+            id: ids.get(n.key)!,
+            title: n.title,
+            objective: n.objective,
+            creator_type: "employee",
+            creator_id: input.employeeId,
+            room_id: input.roomId,
+            assignee_id: null,
+            state: n.depends_on.length ? "BLOCKED" : "QUEUED",
+            handoff_count: 0,
+            human_review_required: 0,
+            pause_reason: n.depends_on.length ? "DEPENDENCY_PENDING" : null,
+            version: 1,
+            created_at: at,
+            updated_at: at,
+            correlation_id: createId("corr"),
+            completion_policy: "NONE",
+          },
+        }));
+        this.ctx.storage.transactionSync(() => {
+          for (const n of created) {
+            this.insertTask(n.row);
+            const cmd = { ...baseCommand, idempotencyKey: "dag_" + n.row.id, taskId: n.row.id };
+            this.remember(cmd, n.row, "ALLOWED");
+            this.stageEvent(cmd, null, n.row);
+            sql.exec(
+              "INSERT INTO dag_nodes (task_id,plan_id,node_key) VALUES(?,?,?)",
+              n.row.id,
+              created[0]!.row.id,
+              n.key,
+            );
+            for (const dep of n.deps)
+              sql.exec(
+                "INSERT INTO task_dependencies(task_id,depends_on) VALUES(?,?)",
+                n.row.id,
+                dep,
+              );
+          }
+          sql.exec(
+            "INSERT INTO dag_requests(id,body,projected) VALUES(?,?,0)",
+            key,
+            JSON.stringify(created),
+          );
+        });
+      }
+      if (!prev?.projected) {
+        const db = this.env.DB;
+        const statements: D1PreparedStatement[] = [];
+        for (const n of created) {
+          const r = n.row;
+          statements.push(
+            db
+              .prepare(
+                "INSERT INTO tasks(id,org_id,title,objective,state,creator_type,creator_id,assignee_id,room_id,completion_policy,correlation_id,handoff_count,human_review_required,pause_reason,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+              )
+              .bind(
+                r.id,
+                input.orgId,
+                r.title,
+                r.objective,
+                r.state,
+                r.creator_type,
+                r.creator_id,
+                null,
+                r.room_id,
+                r.completion_policy,
+                r.correlation_id,
+                0,
+                0,
+                r.pause_reason,
+                1,
+                r.created_at,
+                r.updated_at,
+              ),
+          );
+        }
+        const flat = JSON.stringify(created.flatMap((n) => n.deps.map((d) => [n.row.id, d])));
+        statements.push(
+          db
+            .prepare(
+              "INSERT OR IGNORE INTO task_dependencies(org_id,task_id,depends_on) SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)",
+            )
+            .bind(input.orgId, flat),
+        );
+        const metadata = JSON.stringify(created.map((n) => [n.row.id, n.key, n.paths]));
+        statements.push(
+          db
+            .prepare(
+              "INSERT OR IGNORE INTO task_plan_nodes(org_id,room_id,plan_id,task_id,node_key,suggested_paths_json) SELECT ?,?,?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)",
+            )
+            .bind(input.orgId, input.roomId, created[0]!.row.id, metadata),
+        );
+        await db.batch(statements);
+        await this.ensureOutboxAlarm();
+        sql.exec("UPDATE dag_requests SET projected=1 WHERE id=?", key);
+      }
+      return {
+        reason: "ALLOWED",
+        tasks: created.map((n) => ({ id: n.row.id, key: n.key, state: n.row.state })),
+      };
+    });
+  }
+
+  private pendingParents(id: string): string[] {
+    return this.ctx.storage.sql
+      .exec<{ id: string }>(
+        "SELECT t.id FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on WHERE d.task_id=? AND t.state!='COMPLETED' AND NOT EXISTS (SELECT 1 FROM dag_waivers w WHERE w.task_id=d.task_id AND w.parent_id=t.id) ORDER BY t.id",
+        id,
+      )
+      .toArray()
+      .map((t) => t.id);
+  }
+
+  private isDagNode(id: string): boolean {
+    return (
+      this.ctx.storage.sql.exec("SELECT 1 FROM dag_nodes WHERE task_id=?", id).toArray().length > 0
+    );
+  }
+
+  private async setGraphState(
+    orgId: string,
+    row: TaskRow,
+    state: TaskState,
+    reason: string | null,
+  ): Promise<void> {
+    if (row.state === state && row.pause_reason === reason) return;
+    const next = {
+      ...row,
+      state,
+      pause_reason: reason,
+      version: row.version + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.writeRow(next);
+    try {
+      await this.projectUpdate(orgId, next);
+    } catch (e) {
+      this.writeRow(row);
+      throw e;
+    }
+    const data = {
+      task_id: row.id,
+      room_id: row.room_id,
+      assignee_id: row.assignee_id,
+      title: row.title,
+      state,
+      reason,
+    };
+    if (row.room_id)
+      await this.notifyRoomTaskEvent(orgId, row.room_id, "task.updated", {
+        ...data,
+        dag_update: true,
+      });
+    if (row.assignee_id)
+      await this.notifyAgentStream(
+        orgId,
+        row.assignee_id,
+        state === "CANCELLED" ? "task.cancelled" : "task.updated",
+        data,
+      );
+  }
+
+  private async propagateDag(orgId: string, id: string, state: string): Promise<void> {
+    if (!this.isDagNode(id) || !["COMPLETED", "FAILED", "CANCELLED"].includes(state)) return;
+    const children = this.ctx.storage.sql
+      .exec<{ task_id: string }>("SELECT task_id FROM task_dependencies WHERE depends_on=?", id)
+      .toArray();
+    for (const { task_id } of children) {
+      const row = this.taskById(task_id);
+      if (!row || row.state !== "BLOCKED") continue;
+      if (state !== "COMPLETED") await this.setGraphState(orgId, row, "BLOCKED", "UPSTREAM_FAILED");
+      else if (!this.pendingParents(row.id).length)
+        await this.setGraphState(orgId, row, "QUEUED", null);
+    }
+  }
+
+  async manageDag(input: {
+    orgId: string;
+    userId: string;
+    taskId: string;
+    action: "unblock" | "cancel-subtree";
+    idempotencyKey: string;
+  }): Promise<{ reason: string; affected?: string[]; blocked_by?: string[] }> {
+    const row = this.taskById(input.taskId);
+    if (this.bound()?.orgId !== input.orgId || !row || !this.isDagNode(row.id))
+      return { reason: "NOT_FOUND" };
+    if (!idempotencyKey(input.idempotencyKey)) return { reason: "INVALID_INPUT" };
+    const auth = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({
+      orgId: input.orgId,
+      actorType: "human",
+      actorId: input.userId,
+      action: input.action === "unblock" ? "task.assign" : "task.cancel",
+      resourceType: "task",
+      resourceId: row.id,
+    });
+    if (auth.decision !== "ALLOW") return { reason: auth.reason };
+    if (input.action === "unblock") {
+      if (row.state === "QUEUED") return { reason: "ALLOWED", affected: [row.id] };
+      if (row.state !== "BLOCKED") return { reason: "INVALID_TRANSITION" };
+      const blockers = this.pendingParents(row.id);
+      // A manager may explicitly waive terminal failed/cancelled parents, but never unfinished work.
+      const remaining = blockers.filter(
+        (id) => !["FAILED", "CANCELLED"].includes(this.taskById(id)?.state ?? ""),
+      );
+      if (remaining.length) return { reason: "DEPENDENCY_PENDING", blocked_by: remaining };
+      if (blockers.length)
+        await this.env.DB.batch(
+          blockers.map((id) =>
+            this.env.DB.prepare(
+              "INSERT OR IGNORE INTO task_dependency_waivers(org_id,task_id,parent_id) VALUES(?,?,?)",
+            ).bind(input.orgId, row.id, id),
+          ),
+        );
+      for (const id of blockers)
+        this.ctx.storage.sql.exec(
+          "INSERT OR IGNORE INTO dag_waivers(task_id,parent_id) VALUES(?,?)",
+          row.id,
+          id,
+        );
+      await this.setGraphState(input.orgId, row, "QUEUED", null);
+      return { reason: "ALLOWED", affected: [row.id] };
+    }
+    const ids = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        "WITH RECURSIVE subtree(id) AS (SELECT ? UNION SELECT d.task_id FROM task_dependencies d JOIN subtree s ON s.id=d.depends_on JOIN dag_nodes n ON n.task_id=d.task_id) SELECT id FROM subtree",
+        row.id,
+      )
+      .toArray()
+      .map((x) => x.id);
+    for (const id of ids) {
+      const t = this.taskById(id);
+      if (t && !["FAILED", "CANCELLED", "COMPLETED"].includes(t.state))
+        await this.setGraphState(input.orgId, t, "CANCELLED", "SUBTREE_CANCELLED");
+    }
+    return { reason: "ALLOWED", affected: ids };
+  }
+
   async execute(command: TaskCommand): Promise<TaskResult> {
     const bound = this.bound();
     if (!bound || command.orgId !== bound.orgId) {
@@ -409,10 +716,18 @@ export class TaskDO extends DurableObject<TaskEnv> {
       }
       return replay;
     }
-    if (current.state !== "CREATED" || current.assignee_id !== null) {
+    const dag = this.isDagNode(current.id);
+    if (dag) {
+      const pending = this.pendingParents(current.id);
+      if (pending.length) return { ...denied("DEPENDENCY_PENDING", current), blockedBy: pending };
+    }
+    if (
+      (current.state !== "CREATED" && !(dag && current.state === "QUEUED")) ||
+      current.assignee_id !== null
+    ) {
       return denied("INVALID_TRANSITION", current);
     }
-    const dependency = this.dependencyBlock(current.id);
+    const dependency = dag ? null : this.dependencyBlock(current.id);
     if (dependency) {
       return denied(dependency, current);
     }
@@ -1599,7 +1914,11 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return denied("NOT_ASSIGNEE", current);
     }
     if (DEPENDENCY_COMMANDS.has(command.command)) {
-      const dependency = this.dependencyBlock(current.id);
+      const dependency = this.isDagNode(current.id)
+        ? this.pendingParents(current.id).length
+          ? "DEPENDENCY_PENDING"
+          : null
+        : this.dependencyBlock(current.id);
       if (dependency) {
         return denied(dependency, current);
       }
@@ -1670,6 +1989,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
           reason: "REASSIGNED",
         });
       }
+      if (result.state) await this.propagateDag(command.orgId, current.id, result.state);
       const streamTarget = command.command === "assign" ? command.assigneeId : current.assignee_id;
       if (streamTarget && result.state) {
         const streamType =
@@ -2074,6 +2394,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     command: TaskCommand,
     task: TaskRow | null,
     assigneeId: string | null,
+    additionalActions = 0,
   ): Promise<boolean> {
     // D1 events are org-wide; local TaskDO rows include actions not yet projected.
     const budgets = this.budgets();
@@ -2138,11 +2459,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     return (
       taskBudgetExceeded(
-        Math.max(localTaskActions, projected?.n ?? 0) + localAgentMessages,
+        Math.max(localTaskActions, projected?.n ?? 0) + localAgentMessages + additionalActions,
         budgets.orgDailyActionBudget,
       ) ||
       taskBudgetExceeded(
-        Math.max(localTaskActorActions, projectedActor?.n ?? 0) + localAgentActorMessages,
+        Math.max(localTaskActorActions, projectedActor?.n ?? 0) +
+          localAgentActorMessages +
+          additionalActions,
         budgets.agentActionBudget,
       ) ||
       (assigneeId !== null && (await this.activeTaskBudgetExceeded(command, task, assigneeId)))
@@ -2892,6 +3215,15 @@ export class TaskDO extends DurableObject<TaskEnv> {
   }
 
   private ensureSchema(): void {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS dag_requests(id TEXT PRIMARY KEY,body TEXT NOT NULL,projected INTEGER NOT NULL)",
+    );
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS dag_nodes(task_id TEXT PRIMARY KEY,plan_id TEXT NOT NULL,node_key TEXT NOT NULL)",
+    );
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS dag_waivers(task_id TEXT NOT NULL,parent_id TEXT NOT NULL,PRIMARY KEY(task_id,parent_id))",
+    );
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,

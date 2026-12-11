@@ -1,3 +1,4 @@
+import migrationManifest from "../../../deploy/d1/migrations.manifest.json";
 import { DomainError, sha256Hex, systemClock, type Clock, createId } from "@ai-company/domain";
 import { ROLE_TEMPLATES } from "@ai-company/policy";
 import { createHumanUserSchema, createOrganizationSchema } from "@ai-company/schemas";
@@ -10,7 +11,7 @@ export const PLACEHOLDER_D1_DATABASE_ID = "00000000-0000-4000-8000-000000000001"
 export const STAGING_ACCOUNT_ID = "ef250a88911fd24073cb73d1c07e0218";
 export const STAGING_D1_DATABASE_ID = "a6b8c2f6-d697-442b-8374-5006246324b2";
 export const STAGING_DATABASE_NAME = "ai-company-os-staging";
-export const STAGING_SCHEMA_VERSION = "0019";
+export const STAGING_SCHEMA_VERSION = migrationManifest.migrations.at(-1)!.name.slice(0, 4);
 export const REMOTE_ORG_NAME = "roomAgent Staging Smoke";
 
 const ISSUER = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/;
@@ -54,27 +55,7 @@ export interface BootstrapApplyOptions {
   approvedReleaseSha?: string | null;
 }
 
-export const EXPECTED_MIGRATION_NAMES = [
-  "0001_phase1_schema.sql",
-  "0002_phase1_permission_catalog.sql",
-  "0003_phase2_authority.sql",
-  "0004_phase3_room_sequence.sql",
-  "0005_phase4_agent_join.sql",
-  "0006_phase5_tasks.sql",
-  "0007_phase6_events.sql",
-  "0008_phase7_artifacts.sql",
-  "0009_phase8_governance.sql",
-  "0010_phase9_workflows.sql",
-  "0011_architecture_integrity_and_human_sessions.sql",
-  "0012_task_completion_and_trace.sql",
-  "0013_direct_artifact_size.sql",
-  "0014_workflow_completed_version.sql",
-  "0015_workflow_start_claims_and_human_identities.sql",
-  "0016_leases.sql",
-  "0017_role_permissions_m4.sql",
-  "0018_normalize_lease_repo_slugs.sql",
-  "0019_github_app_gate.sql",
-] as const;
+export const EXPECTED_MIGRATION_NAMES = migrationManifest.migrations.map((m) => m.name);
 
 interface IdentityRow {
   id: string;
