@@ -677,6 +677,8 @@ function isRelevantEvent(
   assignedTaskIds: ReadonlySet<string>,
 ): boolean {
   const type = event.type;
+  if (type === "memory.summary_due") return true;
+  if (type === "AGENT_COOLDOWN") return event.data.employee_id === employeeId;
   if (type === "room.paused" || type === "room.resumed") {
     return true;
   }
@@ -689,7 +691,12 @@ function isRelevantEvent(
     if (taskId && assignedTaskIds.has(taskId)) {
       return true;
     }
-    return event.data.assignee_id === employeeId;
+    return (
+      event.data.assignee_id === employeeId ||
+      (event.data.dag_update === true &&
+        event.data.state === "QUEUED" &&
+        event.data.assignee_id === null)
+    );
   }
   if (type.startsWith("artifact.")) {
     const taskId = typeof event.data.task_id === "string" ? event.data.task_id : null;
@@ -1720,7 +1727,9 @@ function buildMcpServer(
 
         const rows = (
           await env.DB.prepare(
-            `SELECT (SELECT json_group_array(id) FROM (${blocking})) AS blocked_by_json, id, title, objective, state, assignee_id, handoff_count, human_review_required,
+            `SELECT (SELECT json_group_array(id) FROM (${blocking})) AS blocked_by_json,
+                    (SELECT n.plan_id FROM task_plan_nodes n WHERE n.org_id=tasks.org_id AND n.room_id=tasks.room_id AND n.task_id=tasks.id) AS plan_id,
+                    (SELECT n.suggested_paths_json FROM task_plan_nodes n WHERE n.org_id=tasks.org_id AND n.room_id=tasks.room_id AND n.task_id=tasks.id) AS plan_paths, id, title, objective, state, assignee_id, handoff_count, human_review_required,
                     pause_reason, created_at, updated_at
              FROM tasks
              WHERE ${conditions.join(" AND ")}
@@ -1730,6 +1739,8 @@ function buildMcpServer(
             .bind(...bindings)
             .all<{
               blocked_by_json: string;
+              plan_id: string | null;
+              plan_paths: string | null;
               id: string;
               title: string;
               objective: string;
@@ -1746,6 +1757,9 @@ function buildMcpServer(
         return toolOk({
           tasks: rows.map((row) => ({
             task_id: row.id,
+            ...(row.plan_id
+              ? { plan_id: row.plan_id, paths: JSON.parse(row.plan_paths ?? "[]") as string[] }
+              : {}),
             blocked_by: JSON.parse(row.blocked_by_json) as string[],
             title: row.title,
             objective: row.objective,

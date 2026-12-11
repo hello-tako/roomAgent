@@ -76,6 +76,10 @@ export function filterBridgeEvents(
       continue;
     }
 
+    if (event.type === "task.cancelled") {
+      cleanupMap.set(taskId, "cancelled");
+      continue;
+    }
     if (event.type === "task.assigned") {
       const assignee = typeof event.data.assignee_id === "string" ? event.data.assignee_id : null;
       if (assignee === employeeId) {
@@ -111,7 +115,10 @@ export function filterBridgeEvents(
         }
         continue;
       }
-      if (assignee === employeeId && (!state || CLAIMABLE_TASK_STATES.has(state))) {
+      if (
+        (assignee === employeeId || (!assignee && event.data.dag_update === true)) &&
+        (!state || CLAIMABLE_TASK_STATES.has(state))
+      ) {
         assignedSet.add(taskId);
       }
     }
@@ -152,6 +159,7 @@ export interface BridgeLogger {
 }
 
 export interface RoomAgentBridgeOptions {
+  summarizeRoom?: (context: Record<string, unknown>) => Promise<string>;
   config: BridgeConfig;
   session: BridgeSession;
   client?: BridgeMcpClient;
@@ -168,6 +176,9 @@ interface QueuedTask {
 }
 
 export class RoomAgentBridge {
+  private readonly summarizeRoom: RoomAgentBridgeOptions["summarizeRoom"];
+  private cooldownUntil = 0;
+  private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly config: BridgeConfig;
   private readonly session: BridgeSession;
   private readonly client: BridgeMcpClient;
@@ -200,6 +211,7 @@ export class RoomAgentBridge {
   private resolveInitialStreamAttempt: (() => void) | null = null;
 
   constructor(options: RoomAgentBridgeOptions) {
+    this.summarizeRoom = options.summarizeRoom;
     this.config = options.config;
     this.session = options.session;
     this.secrets = extractSecretValues(options.config, options.session);
@@ -406,7 +418,7 @@ export class RoomAgentBridge {
 
     // 3. Enqueue missed tasks assigned to this employee (or unassigned if explicitly assigned to me).
     for (const { roomId, task } of serverTasksById.values()) {
-      if (task.assignee_id !== this.session.employee_id) {
+      if (!this.eligible(roomId, task)) {
         continue;
       }
       if (!CLAIMABLE_TASK_STATES.has(task.state.toUpperCase())) {
@@ -486,6 +498,7 @@ export class RoomAgentBridge {
       return;
     }
     this.stopping = true;
+    if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
     this.logger.info("Stopping bridge: no longer accepting new tasks...");
     this.pendingQueue.length = 0;
     this.stopController?.abort();
@@ -529,10 +542,23 @@ export class RoomAgentBridge {
     this.logger.info("Bridge stopped.");
   }
 
+  private eligible(roomId: string, task: McpTaskItem): boolean {
+    return (
+      this.roomIds.includes(roomId) &&
+      !task.blocked_by?.length &&
+      CLAIMABLE_TASK_STATES.has(task.state.toUpperCase()) &&
+      (task.assignee_id === this.session.employee_id ||
+        (task.assignee_id === null &&
+          task.state === "QUEUED" &&
+          Boolean(task.plan_id) &&
+          Boolean(this.config.dagClaimRooms?.includes(roomId))))
+    );
+  }
   private enqueueTask(roomId: string, task: McpTaskItem): void {
     if (this.stopping) {
       return;
     }
+    if (!this.eligible(roomId, task)) return;
     if (this.queuedOrActiveIds.has(task.task_id)) {
       return;
     }
@@ -548,6 +574,7 @@ export class RoomAgentBridge {
     if (this.stopping) {
       return;
     }
+    if (Date.now() < this.cooldownUntil) return;
     while (this.activeTasks.size < this.config.maxConcurrent && this.pendingQueue.length > 0) {
       const next = this.pendingQueue.shift();
       if (!next) {
@@ -563,6 +590,11 @@ export class RoomAgentBridge {
         entry.leaseId = leaseId;
       })
         .catch((err: unknown) => {
+          if (err instanceof McpToolError && err.code === "AGENT_COOLDOWN") {
+            this.pauseClaims(Date.now() + (err.retryAfterMs ?? 60000));
+            this.pendingQueue.push(next);
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           this.logger.error(`Unhandled error on task ${next.task.task_id}: ${msg}`);
         })
@@ -575,14 +607,51 @@ export class RoomAgentBridge {
     }
   }
 
+  private pauseClaims(until: number) {
+    if (!Number.isFinite(until) || until <= Date.now()) return;
+    this.cooldownUntil = Math.max(until, this.cooldownUntil);
+    if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
+    this.cooldownTimer = setTimeout(
+      () => this.pumpQueue(),
+      Math.min(this.cooldownUntil - Date.now() + 1, 2147483647),
+    );
+    this.cooldownTimer.unref();
+  }
   private async handleStreamEvent(frame: AgentStreamFrame): Promise<void> {
     const data = frame.data;
     const taskId = typeof data.task_id === "string" ? data.task_id : null;
 
+    if (frame.type === "AGENT_COOLDOWN") {
+      this.pauseClaims(Date.parse(String(data.cooldown_until)));
+      return;
+    }
+    if (frame.type === "memory.summary_due") {
+      const room = typeof data.room_id === "string" ? data.room_id : null;
+      if (!this.summarizeRoom || !room || !this.roomIds.includes(room)) return;
+      const text = await this.summarizeRoom(await this.client.roomContext(room));
+      if (
+        !text.trim() ||
+        Buffer.byteLength(text) > 4096 ||
+        redactSecrets(text, this.secrets) !== text
+      )
+        return;
+      await this.client.roomNote(
+        room,
+        text,
+        ("summary_" + String(frame.event_id ?? data.source_event_from)).slice(0, 80),
+      );
+      return;
+    }
     if (frame.type === "task.cancelled" && taskId) {
+      const idx = this.pendingQueue.findIndex((n) => n.task.task_id === taskId);
+      if (idx !== -1) {
+        this.pendingQueue.splice(idx, 1);
+        this.queuedOrActiveIds.delete(taskId);
+      }
       const active = this.activeTasks.get(taskId);
       if (active) {
         active.controller.abort();
+        await active.promise;
       }
       const record = this.state.tasks[taskId];
       if (record) {
@@ -646,6 +715,7 @@ export class RoomAgentBridge {
       const targetRoomIds =
         typeof data.room_id === "string" && data.room_id.length > 0 ? [data.room_id] : this.roomIds;
       for (const roomId of targetRoomIds) {
+        if (!this.roomIds.includes(roomId)) continue;
         const { tasks } = await this.client.taskList({ room_id: roomId, limit: 50 });
         const task = tasks.find((t) => t.task_id === taskId);
         if (task) {
@@ -655,7 +725,8 @@ export class RoomAgentBridge {
               await this.cleanupRecord(record, task.state.toLowerCase(), true);
             }
           } else if (
-            task.assignee_id === this.session.employee_id &&
+            (task.assignee_id === this.session.employee_id ||
+              (!task.assignee_id && data.dag_update === true)) &&
             CLAIMABLE_TASK_STATES.has(task.state.toUpperCase())
           ) {
             this.enqueueTask(roomId, task);
@@ -848,7 +919,17 @@ export class RoomAgentBridge {
         const trackedIds = new Set(Object.keys(this.state.tasks));
         const filtered = filterBridgeEvents(waited.events, this.session.employee_id, trackedIds);
 
+        for (const event of waited.events)
+          if (event.type === "memory.summary_due" || event.type === "AGENT_COOLDOWN")
+            await this.handleStreamEvent(event);
         for (const cleanup of filtered.cleanupTaskIds) {
+          if (cleanup.reason === "cancelled") {
+            await this.handleStreamEvent({
+              type: "task.cancelled",
+              data: { task_id: cleanup.taskId },
+            });
+            continue;
+          }
           const record = this.state.tasks[cleanup.taskId];
           if (record) {
             await this.cleanupRecord(record, cleanup.reason, true);
@@ -947,7 +1028,7 @@ export class RoomAgentBridge {
   private async transitionTaskToWorking(task: McpTaskItem): Promise<boolean> {
     let state = task.state.toUpperCase();
 
-    if (state === "CREATED") {
+    if (state === "CREATED" || (state === "QUEUED" && !task.assignee_id)) {
       try {
         const claimed = await this.client.taskClaim({
           task_id: task.task_id,
@@ -957,7 +1038,9 @@ export class RoomAgentBridge {
       } catch (err) {
         if (
           err instanceof McpToolError &&
-          (err.code === "TASK_STATE" || err.code === "FORBIDDEN")
+          (err.code === "TASK_STATE" ||
+            err.code === "FORBIDDEN" ||
+            err.code === "DEPENDENCY_PENDING")
         ) {
           this.logger.info(`Skipping task ${task.task_id}: already claimed or not claimable.`);
           return false;
@@ -1014,8 +1097,9 @@ export class RoomAgentBridge {
     const taskId = task.task_id;
     this.logger.info(`Starting pipeline for task ${taskId}: ${task.title}`);
 
+    if (signal.aborted || task.blocked_by?.length) return;
     const ready = await this.transitionTaskToWorking(task);
-    if (!ready) {
+    if (!ready || signal.aborted) {
       return;
     }
 
@@ -1095,6 +1179,7 @@ export class RoomAgentBridge {
         roomContext = null;
       }
 
+      if (signal.aborted) return;
       const promptFilePath = writePromptFile({
         worktreePath: worktree.worktreePath,
         task,
@@ -1135,7 +1220,7 @@ export class RoomAgentBridge {
         abortSignal: signal,
       });
 
-      if (runResult.aborted) {
+      if (runResult.aborted || signal.aborted) {
         this.logger.warn(`Task ${taskId} aborted during bridge shutdown.`);
         return;
       }

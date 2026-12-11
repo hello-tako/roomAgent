@@ -38,6 +38,7 @@ const ConfigFileSchema = z
     pollTimeoutMs: z.number().int().min(1000).max(25_000).optional(),
     pollFloorMs: z.number().int().min(250).max(60_000).optional(),
     artifactPollIntervalMs: z.number().int().min(1000).max(300_000).optional(),
+    dagClaimRooms: z.array(z.string().min(1)).max(32).optional(),
     roomIds: z.array(z.string().min(1)).optional(),
     sessionPath: z.string().min(1).optional(),
     statePath: z.string().min(1).optional(),
@@ -67,6 +68,8 @@ export interface BridgeConfig {
   pollTimeoutMs: number;
   pollFloorMs: number;
   artifactPollIntervalMs: number;
+  /** Explicit opt-in by room; no unassigned tasks by default. */
+  dagClaimRooms?: string[];
   roomIds: string[];
   sessionPath: string;
   statePath: string;
@@ -346,6 +349,7 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     pollFloorMs,
     artifactPollIntervalMs,
     roomIds,
+    dagClaimRooms: fileData.dagClaimRooms ?? [],
     sessionPath,
     statePath,
     githubToken,
