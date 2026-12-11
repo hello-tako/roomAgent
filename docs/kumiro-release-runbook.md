@@ -32,21 +32,21 @@ Instead, perform these reads in order:
    returned database ID, name, state, and size.
 2. Read the SQLite catalog only:
 
-```sh
-wrangler d1 execute DB --remote --json --command \
-  "SELECT type, name, tbl_name, sql FROM sqlite_master \
-   WHERE type IN ('table','index','trigger','view') \
-   ORDER BY type, name"
-```
+   ```sh
+   wrangler d1 execute DB --remote --json --command \
+     "SELECT type, name, tbl_name, sql FROM sqlite_master \
+      WHERE type IN ('table','index','trigger','view') \
+      ORDER BY type, name"
+   ```
 
 3. Confirm that the catalog is empty apart from system entries before any
    application migration. If a `d1_migrations` table is present, query it
    directly as a read-only catalog check:
 
-```sh
-wrangler d1 execute DB --remote --json --command \
-  "SELECT name, applied_at FROM d1_migrations ORDER BY id"
-```
+   ```sh
+   wrangler d1 execute DB --remote --json --command \
+     "SELECT name, applied_at FROM d1_migrations ORDER BY id"
+   ```
 
    Never create that table merely to inspect it. If it is absent, record
    `ledger: absent`.
