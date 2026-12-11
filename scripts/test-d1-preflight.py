@@ -119,7 +119,7 @@ class D1PreflightTests(unittest.TestCase):
         self.assertEqual(report["result"], "PASS", report["gates"])
         self.assertEqual(report["pending"], [])
 
-    def test_0015_staging_upgrade_applies_0016_through_0019(self):
+    def test_0015_staging_upgrade_applies_every_remaining_migration(self):
         db = database(15)
         report = verify(evidence(db))
         self.assertEqual(report["result"], "PASS", report["gates"])
@@ -131,6 +131,7 @@ class D1PreflightTests(unittest.TestCase):
                 "0017_role_permissions_m4.sql",
                 "0018_normalize_lease_repo_slugs.sql",
                 "0019_github_app_gate.sql",
+                "0020_task_plans.sql",
             ],
         )
         for path in FILES[15:]:

@@ -677,7 +677,35 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     await this.project(input.orgId, input.roomId, applied);
     this.broadcast(applied.envelope);
+    if (
+      input.type === "task.updated" &&
+      input.data.dag_update === true &&
+      !input.data.assignee_id
+    ) {
+      this.ctx.waitUntil(
+        this.pushDagUpdate(input.orgId, input.roomId, input.data).catch(() =>
+          console.warn("task update delivery failed"),
+        ),
+      );
+    }
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  private async pushDagUpdate(orgId: string, roomId: string, data: RoomData): Promise<void> {
+    await this.ensureMembersHydrated(orgId, roomId);
+    const members = this.ctx.storage.sql
+      .exec<{ employee_id: string }>("SELECT employee_id FROM members WHERE status='active'")
+      .toArray();
+    await Promise.allSettled(
+      members.map(({ employee_id: employeeId }) =>
+        this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
+          orgId,
+          employeeId,
+          type: "task.updated",
+          data,
+        }),
+      ),
+    );
   }
 
   async postMessage(command: RoomMessageCommand): Promise<RoomMutation> {

@@ -123,6 +123,9 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/rooms/:roomId/events", (c) => roomEvents(c));
   app.get("/orgs/:orgId/tasks", (c) => tasks(c));
   app.post("/orgs/:orgId/tasks", (c) => createTask(c));
+  app.get("/orgs/:orgId/tasks/:taskId/graph", (c) => dagGraph(c));
+  app.post("/orgs/:orgId/tasks/:taskId/unblock", (c) => dagCommand(c, "unblock"));
+  app.post("/orgs/:orgId/tasks/:taskId/cancel-subtree", (c) => dagCommand(c, "cancel-subtree"));
   app.get("/orgs/:orgId/tasks/:taskId", (c) => task(c));
   app.post("/orgs/:orgId/tasks/:taskId/commands", (c) => taskCommand(c));
   app.get("/orgs/:orgId/leases", (c) => leases(c));
@@ -1314,6 +1317,60 @@ async function task(c: Ctx): Promise<Response> {
   });
 }
 
+async function dagGraph(c: Ctx): Promise<Response> {
+  const actor = await requireHuman(c, "task.read");
+  if (!actor.ok) return actor.response;
+  const org = actor.orgId,
+    id = c.req.param("taskId");
+  const node = await c.env.DB.prepare(
+    "SELECT plan_id,room_id FROM task_plan_nodes WHERE org_id=? AND task_id=?",
+  )
+    .bind(org, id)
+    .first<{ plan_id: string; room_id: string }>();
+  if (!node) return jsonError(c, 404, "NOT_FOUND", "Task plan was not found.");
+  const nodes = (
+    await c.env.DB.prepare(
+      "SELECT t.id,n.node_key AS key,t.title,t.state,t.assignee_id AS assignee FROM task_plan_nodes n JOIN tasks t ON t.org_id=n.org_id AND t.id=n.task_id WHERE n.org_id=? AND n.room_id=? AND n.plan_id=? ORDER BY n.node_key",
+    )
+      .bind(org, node.room_id, node.plan_id)
+      .all()
+  ).results;
+  const edges = (
+    await c.env.DB.prepare(
+      'SELECT d.depends_on AS "from",d.task_id AS "to" FROM task_dependencies d JOIN task_plan_nodes n ON n.org_id=d.org_id AND n.task_id=d.task_id JOIN task_plan_nodes p ON p.org_id=n.org_id AND p.task_id=d.depends_on AND p.plan_id=n.plan_id WHERE n.org_id=? AND n.room_id=? AND n.plan_id=? ORDER BY 1,2',
+    )
+      .bind(org, node.room_id, node.plan_id)
+      .all()
+  ).results;
+  return c.json({ nodes, edges });
+}
+async function dagCommand(c: Ctx, action: "unblock" | "cancel-subtree"): Promise<Response> {
+  const actor = await requireHuman(c, action === "unblock" ? "task.assign" : "task.cancel");
+  if (!actor.ok) return actor.response;
+  const id = c.req.param("taskId");
+  if (!isId(id, "task")) return jsonError(c, 404, "NOT_FOUND", "Task was not found.");
+  return mutate(c, actor.human.userId, `dag:${id}:${action}`, async () => {
+    const result = await c.env.TASK.getByName(`tasks:${actor.orgId}`).manageDag({
+      orgId: actor.orgId,
+      userId: actor.human.userId,
+      taskId: id,
+      action,
+      idempotencyKey: c.req.header("x-idempotency-key") ?? "",
+    });
+    if (result.reason === "ALLOWED") return { status: 200, body: { affected: result.affected } };
+    return {
+      status: result.reason === "NOT_FOUND" ? 404 : result.reason === "NO_PERMISSION" ? 403 : 409,
+      body: {
+        error: {
+          code: result.reason,
+          message: "Task graph change rejected.",
+          request_id: c.get("requestId"),
+        },
+        blocked_by: result.blocked_by ?? [],
+      },
+    };
+  });
+}
 async function leases(c: Ctx): Promise<Response> {
   const orgId = c.req.param("orgId");
   if (!isId(orgId, "org")) {

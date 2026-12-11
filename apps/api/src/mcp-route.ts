@@ -48,6 +48,7 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
   room_leave: { kind: "all", permissions: ["room.read"] },
   session_end: { kind: "none", permissions: [] },
   room_context: { kind: "all", permissions: ["room.read"] },
+  task_plan: { kind: "all", permissions: ["task.create"] },
   task_create: { kind: "all", permissions: ["task.create"] },
   task_list: { kind: "all", permissions: ["task.read"] },
   task_claim: { kind: "all", permissions: ["task.accept"] },
@@ -157,6 +158,9 @@ const sessionArgSchema = {
 };
 
 type McpErrorCode =
+  | "DAG_INVALID"
+  | "DAG_CYCLE"
+  | "DEPENDENCY_PENDING"
   | "NOT_AUTHENTICATED"
   | "NOT_JOINED"
   | "FORBIDDEN"
@@ -1424,6 +1428,54 @@ function buildMcpServer(
     );
   }
 
+  server.registerTool(
+    "task_plan",
+    {
+      description: describeToolAccess(
+        "task_plan",
+        "Create a room-scoped dependency plan atomically, with up to 50 nodes and depth 10.",
+      ),
+      inputSchema: {
+        ...sessionArgSchema,
+        room_id: z.string(),
+        idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        tasks: z.array(
+          z.object({
+            key: z.string(),
+            title: z.string(),
+            objective: z.string(),
+            depends_on: z.array(z.string()),
+            suggested_paths: z.array(z.string()).default([]),
+          }),
+        ),
+      },
+    },
+    async (args) => {
+      if (!isAuthenticatedEmployee(employee))
+        return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+      const scope = await verifyEmployeeScope(env, employee, "task.create");
+      if (!scope.ok) return toolErr(scope.code, scope.message);
+      const result = await env.TASK.getByName(`tasks:${employee.orgId}`).plan({
+        orgId: employee.orgId,
+        employeeId: employee.employeeId,
+        roomId: args.room_id,
+        idempotencyKey: args.idempotency_key,
+        tasks: args.tasks,
+      });
+      if (result.reason !== "ALLOWED") {
+        const code =
+          result.reason === "DAG_CYCLE" || result.reason === "DAG_INVALID"
+            ? result.reason
+            : mapTaskDeny(result.reason).code;
+        return toolErr(code, "Task plan was rejected.", undefined, {
+          reason: result.reason,
+          keys: result.keys ?? [],
+        });
+      }
+      return toolOk({ tasks: result.tasks });
+    },
+  );
+
   if (ALL_MCP_TOOLS.has("task_create")) {
     server.registerTool(
       "task_create",
@@ -1517,6 +1569,7 @@ function buildMcpServer(
         inputSchema: {
           ...sessionArgSchema,
           room_id: z.string().min(1),
+          ready: z.boolean().optional(),
           state: z.string().min(1).max(40).optional(),
           assignee: z.string().min(1).max(80).optional(),
           limit: z.number().int().min(1).max(50).optional().default(20),
@@ -1573,6 +1626,12 @@ function buildMcpServer(
 
         const conditions = ["org_id = ?", "room_id = ?"];
         const bindings: Array<string | number> = [employee.orgId, args.room_id];
+        const blocking =
+          "SELECT p.id FROM task_dependencies d JOIN tasks p ON p.org_id=d.org_id AND p.id=d.depends_on WHERE d.org_id=tasks.org_id AND d.task_id=tasks.id AND p.room_id=tasks.room_id AND p.state!='COMPLETED' AND NOT EXISTS (SELECT 1 FROM task_dependency_waivers w WHERE w.org_id=d.org_id AND w.task_id=d.task_id AND w.parent_id=p.id)";
+        if (args.ready)
+          conditions.push(
+            `state IN ('CREATED','QUEUED') AND assignee_id IS NULL AND NOT EXISTS (${blocking})`,
+          );
         if (args.state) {
           conditions.push("state = ?");
           bindings.push(args.state.toUpperCase());
@@ -1585,7 +1644,7 @@ function buildMcpServer(
 
         const rows = (
           await env.DB.prepare(
-            `SELECT id, title, objective, state, assignee_id, handoff_count, human_review_required,
+            `SELECT (SELECT json_group_array(id) FROM (${blocking})) AS blocked_by_json, id, title, objective, state, assignee_id, handoff_count, human_review_required,
                     pause_reason, created_at, updated_at
              FROM tasks
              WHERE ${conditions.join(" AND ")}
@@ -1594,6 +1653,7 @@ function buildMcpServer(
           )
             .bind(...bindings)
             .all<{
+              blocked_by_json: string;
               id: string;
               title: string;
               objective: string;
@@ -1610,6 +1670,7 @@ function buildMcpServer(
         return toolOk({
           tasks: rows.map((row) => ({
             task_id: row.id,
+            blocked_by: JSON.parse(row.blocked_by_json) as string[],
             title: row.title,
             objective: row.objective,
             state: row.state,
@@ -1657,6 +1718,11 @@ function buildMcpServer(
           idempotencyKey: args.idempotency_key,
         });
         if (claimed.decision !== "ALLOW") {
+          if (claimed.reason === "DEPENDENCY_PENDING")
+            return toolErr("DEPENDENCY_PENDING", "Complete upstream tasks first.", undefined, {
+              reason: claimed.reason,
+              blocked_by: claimed.blockedBy ?? [],
+            });
           const mapped = mapTaskDeny(claimed.reason);
           return toolErr(mapped.code, mapped.message);
         }
