@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import type { MeResponse } from "../api";
+import { RepoConnection } from "../components/RepoConnection";
 import { StatusPill } from "../components/ui/Primitives";
 import { AGENT_BRAND_LIST } from "../lib/agent-brands";
 import { useTheme } from "../lib/theme";
@@ -223,6 +224,7 @@ export function SettingsPage({ orgId, me, sessionExpiresAt, onOpenFleetDeck }: S
 
             {section === "github-policy" && (
               <section className="space-y-4 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6">
+                <RepoConnection orgId={orgId} canLink={Boolean(me?.owner)} />
                 <div>
                   <h2 className="m-0 text-[16px] font-semibold text-[var(--text-primary)]">
                     GitHub Merge Gate &amp; Lease Enforcement

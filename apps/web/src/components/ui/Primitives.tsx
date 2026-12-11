@@ -5,9 +5,7 @@ import { resolveAgentBrand, type AgentBrandSpec } from "../../lib/agent-brands";
 import { getInitials } from "../../lib/agent-colors";
 import { AgentBrandLogo } from "./AgentLogos";
 
-export function BrandMark({ size = 26 }: { size?: number }) {
-  return <img src="/brand/icon.svg" width={size} height={size} alt="Kumiro" />;
-}
+export { BrandMark } from "../../../../../packages/ui/src/BrandMark";
 
 /**
  * Rich Agent Avatar that automatically detects known agent identities

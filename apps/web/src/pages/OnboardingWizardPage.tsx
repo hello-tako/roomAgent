@@ -1,528 +1,439 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { Check } from "lucide-react";
 import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Cpu,
-  FileLock2,
-  GitMerge,
-  Hash,
-  Rocket,
-  ShieldCheck,
-  Sparkles,
-  UserPlus,
-} from "lucide-react";
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { createRoom, type EmployeeSummary, type MeResponse, type RoomSummary } from "../api";
-import { AgentBrandLogo } from "../components/ui/AgentLogos";
-import { RuntimeBadge } from "../components/ui/Primitives";
-import { AGENT_BRAND_LIST, type AgentBrandId } from "../lib/agent-brands";
-import { useToast } from "../lib/toast";
+  addRoomMember,
+  createRoom,
+  getEmployee,
+  issueJoinCode,
+  prepareOnboardingAgent,
+  type EmployeeSummary,
+  type MeResponse,
+  type RoomSummary,
+} from "../api";
+import { RepoConnection } from "../components/RepoConnection";
+import { apiHref } from "../lib/api-origin";
+import type { AgentBrandId } from "../lib/agent-brands";
+import { joinScopes } from "../permissions";
 
-interface OnboardingWizardPageProps {
+type Props = {
   orgId: string;
   me: MeResponse | undefined;
   rooms: readonly RoomSummary[];
   employees: readonly EmployeeSummary[];
   onOpenJoinWithPreset: (preset: AgentBrandId, employeeId?: string) => void;
+};
+const steps = ["Organization", "GitHub repository", "Room", "Join code", "Connect agent"];
+const panel =
+  "space-y-4 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 sm:p-7";
+const field =
+  "mt-1 block w-full max-w-md rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-2 text-[var(--text-primary)]";
+const primary =
+  "inline-block rounded-lg bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--accent-fg)] no-underline disabled:opacity-50";
+const secondary =
+  "rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3 py-2 font-medium disabled:opacity-50";
+const muted = "text-sm text-[var(--text-muted)]";
+export function OnboardingWizardPage(props: Props) {
+  return <WorkspaceWizard key={props.orgId} {...props} />;
 }
-
-const STEPS = [
-  { id: 1, title: "Workspace & RBAC", subtitle: "Verify org identity" },
-  { id: 2, title: "Control Room", subtitle: "Create or pick a channel" },
-  { id: 3, title: "Connect Agents", subtitle: "Coding CLIs & adapters" },
-  { id: 4, title: "Merge Gate", subtitle: "Confirm governance rules" },
-] as const;
-
-export function OnboardingWizardPage({
-  orgId,
-  me,
-  rooms,
-  employees,
-  onOpenJoinWithPreset,
-}: OnboardingWizardPageProps) {
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  const { pushToast } = useToast();
-
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
-  const [roomName, setRoomName] = useState("engineering-core");
-  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(rooms[0]?.id ?? null);
-  const [selectedPreset, setSelectedPreset] = useState<AgentBrandId>("claude");
-  const [policyChecks, setPolicyChecks] = useState({
-    ciRequired: true,
-    leaseStrict: true,
-    shaPinned: true,
-    noSelfApproval: true,
-  });
-
-  const createRoomMutation = useMutation({
-    mutationFn: (name: string) => createRoom(orgId, name, null),
-    onSuccess: (created) => {
-      setSelectedRoomId(created.id);
-      pushToast({ tone: "success", title: `Created #${created.name}` });
-      void queryClient.invalidateQueries({ queryKey: ["rooms", orgId] });
-      setStep(3);
-    },
-    onError: (err) => {
-      pushToast({
-        tone: "error",
-        title: "Could not create room",
-        description: err instanceof Error ? err.message : "Request failed.",
-      });
-    },
-  });
-
-  const targetRoomId = selectedRoomId ?? rooms[0]?.id;
-
+function WorkspaceWizard({ orgId, me, rooms, employees }: Props) {
+  const qc = useQueryClient(),
+    [step, setStep] = useState(1),
+    [repo, setRepo] = useState(""),
+    [room, setRoom] = useState<{ id: string; name: string } | null>(null);
+  const [roomName, setRoomName] = useState(""),
+    [busy, setBusy] = useState(false),
+    [problem, setProblem] = useState("");
+  function go(n: number) {
+    setProblem("");
+    setStep(n);
+  }
+  async function newRoom() {
+    if (!roomName.trim() || busy || !me?.owner) return;
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await createRoom(orgId, roomName.trim(), null);
+      setRoom(result);
+      void qc.invalidateQueries({ queryKey: ["rooms", orgId] });
+      go(4);
+    } catch {
+      setProblem("Room was not confirmed. Check your permissions and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <div
       data-testid="onboarding-wizard"
-      className="flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-8 sm:px-8"
+      className="flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-7 text-[var(--text-primary)] sm:px-8"
     >
-      <div className="mx-auto max-w-4xl">
-        {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent)]">
-              <Sparkles className="h-3 w-3" />
-              WORKSPACE ONBOARDING
-            </div>
-            <h1 className="mt-2 mb-0 text-[24px] font-bold tracking-tight text-[var(--text-primary)]">
-              Set up {me?.organization.name ?? "your Kumiro workspace"}
-            </h1>
-            <p className="mt-1 mb-0 text-[13.5px] text-[var(--text-muted)]">
-              Complete four quick steps to launch your first multi-agent engineering room with
-              conflict-free file leases.
-            </p>
-          </div>
-          {targetRoomId && (
-            <button
-              type="button"
-              onClick={() => void navigate(`/rooms/${targetRoomId}`)}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      <main className="mx-auto max-w-4xl space-y-5">
+        <header>
+          <span className="font-mono text-xs tracking-widest text-[var(--accent)]">
+            KUMIRO / FIRST ROOM
+          </span>
+          <h1 className="mt-2 text-3xl font-bold">Set up your invited workspace</h1>
+          <p className={muted}>
+            Connect a repository, create a room and give one agent a scoped invitation.
+          </p>
+        </header>
+        <ol aria-label="Setup progress" className="grid list-none gap-2 p-0 sm:grid-cols-5">
+          {steps.map((name, i) => (
+            <li
+              key={name}
+              aria-current={i + 1 === step ? "step" : undefined}
+              className={
+                "rounded-lg border p-2 text-sm " +
+                (i + 1 === step
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                  : "border-[var(--border-default)]")
+              }
             >
-              Skip to Console
-            </button>
-          )}
-        </div>
-
-        {/* 4-Step Progress Stepper */}
-        <ol className="mt-7 grid list-none grid-cols-2 gap-2.5 p-0 sm:grid-cols-4">
-          {STEPS.map((item) => {
-            const done = step > item.id;
-            const active = step === item.id;
-            return (
-              <li key={item.id}>
-                <button
-                  type="button"
-                  onClick={() => setStep(item.id)}
-                  className={`flex w-full items-center gap-2.5 rounded-xl border p-3 text-left transition-all ${
-                    active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                      : done
-                        ? "border-[var(--status-success-border)] bg-[var(--bg-surface)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
-                  }`}
-                >
-                  <span
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-mono text-[12px] font-bold ${
-                      done
-                        ? "bg-[var(--status-success)] text-white"
-                        : active
-                          ? "bg-[var(--accent)] text-white"
-                          : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
-                    }`}
-                  >
-                    {done ? <Check className="h-3.5 w-3.5" /> : item.id}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      {item.title}
-                    </div>
-                    <div className="truncate text-[11px] text-[var(--text-muted)]">
-                      {item.subtitle}
-                    </div>
-                  </div>
-                </button>
-              </li>
-            );
-          })}
+              <span className="inline-flex items-center gap-2">
+                {i + 1 < step ? <Check size={14} aria-hidden /> : <span>{i + 1}.</span>}
+                {name}
+              </span>
+            </li>
+          ))}
         </ol>
-
-        {/* Active Step Card */}
-        <div className="animate-enter mt-6 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 sm:p-7">
+        <div className={panel}>
+          <p aria-live="polite" className="font-mono text-xs text-[var(--text-muted)]">
+            STEP {step} / 5
+          </p>
+          <h2 className="text-xl font-semibold">{steps[step - 1]}</h2>
           {step === 1 && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="m-0 text-[18px] font-bold text-[var(--text-primary)]">
-                  1. Verify Workspace Identity &amp; Operator Authority
-                </h2>
-                <p className="mt-1 mb-0 text-[13.5px] text-[var(--text-muted)]">
-                  Your operator session is authenticated directly against the organization Durable
-                  Object authority plane.
-                </p>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
-                    Organization
-                  </div>
-                  <div className="mt-1 text-[15px] font-semibold text-[var(--text-primary)]">
-                    {me?.organization.name ?? "Loading…"}
-                  </div>
-                  <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{orgId}</div>
-                </div>
-
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
-                    Operator Role
-                  </div>
-                  <div className="mt-1 text-[15px] font-semibold text-[var(--text-primary)]">
-                    {me?.display_name ?? "Operator"}
-                  </div>
-                  <div className="mt-1 font-mono text-[11px] text-[var(--status-success)]">
-                    {me?.owner
-                      ? "Owner · Full Governance"
-                      : `${me?.permissions.length ?? 0} scopes`}
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
-                    Active Footprint
-                  </div>
-                  <div className="mt-1 text-[15px] font-semibold text-[var(--text-primary)]">
-                    {rooms.length} rooms · {employees.length} agents
-                  </div>
-                  <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
-                    Tenant-isolated storage
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setStep(2)}
-                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                  className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold hover:opacity-90"
-                >
-                  Continue to Room Setup
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
+            <>
+              <p>
+                {me?.organization.id === orgId ? (
+                  <>
+                    <strong>{me.organization.name}</strong> is the organization verified for your
+                    current operator session.
+                  </>
+                ) : (
+                  "Loading verified organization…"
+                )}
+              </p>
+              <p className={muted}>
+                Workspace creation is available only for an invited Access identity without an
+                organization. Existing members use the workspace they signed in to.
+              </p>
+              <button
+                type="button"
+                className={primary}
+                disabled={!me || me.organization.id !== orgId}
+                onClick={() => go(2)}
+              >
+                Continue to repository
+              </button>
+            </>
           )}
-
           {step === 2 && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="m-0 text-[18px] font-bold text-[var(--text-primary)]">
-                  2. Create or Select Your First Control Room
-                </h2>
-                <p className="mt-1 mb-0 text-[13.5px] text-[var(--text-muted)]">
-                  Each room coordinates a focused codebase surface (such as{" "}
-                  <code className="font-mono text-[12px]">#backend</code> or{" "}
-                  <code className="font-mono text-[12px]">#release</code>) with its own ordered
-                  timeline and Kanban board.
-                </p>
-              </div>
-
-              <div className="grid gap-4 md:grid-cols-2">
-                {/* Create new room */}
+            <RepoConnection
+              orgId={orgId}
+              canLink={Boolean(me?.owner)}
+              onSelect={(name) => {
+                setRepo(name);
+                go(3);
+              }}
+            />
+          )}
+          {step === 3 && (
+            <>
+              <p className={muted}>
+                Workspace repository: <strong className="break-all">{repo}</strong>. Choose a room
+                for your agent. This does not change repository permissions.
+              </p>
+              {rooms.length > 0 && (
+                <ul className="space-y-2">
+                  {rooms
+                    .filter((r) => r.status !== "archived")
+                    .map((r) => (
+                      <li key={r.id}>
+                        <button
+                          className={secondary}
+                          onClick={() => {
+                            setRoom(r);
+                            go(4);
+                          }}
+                        >
+                          Use #{r.name}
+                        </button>
+                      </li>
+                    ))}
+                </ul>
+              )}
+              {me?.owner ? (
                 <form
+                  className="space-y-2"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (roomName.trim()) {
-                      createRoomMutation.mutate(roomName.trim());
-                    }
+                    void newRoom();
                   }}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] p-4"
                 >
-                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    Create a dedicated room
-                  </div>
-                  <p className="mt-1 text-[12px] text-[var(--text-muted)]">
-                    Calls <code className="font-mono">POST /orgs/:orgId/rooms</code> immediately.
-                  </p>
-                  <div className="mt-3 flex items-center gap-2">
-                    <div className="relative flex-1">
-                      <Hash className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-subtle)]" />
-                      <input
-                        type="text"
-                        aria-label="Onboarding room name"
-                        value={roomName}
-                        onChange={(e) => setRoomName(e.target.value)}
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] py-2 pr-3 pl-8 text-[13px] text-[var(--text-primary)]"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={createRoomMutation.isPending || !roomName.trim()}
-                      style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                      className="rounded-lg px-3.5 py-2 text-[12.5px] font-semibold hover:opacity-90 disabled:opacity-50"
-                    >
-                      {createRoomMutation.isPending ? "Creating…" : "Create"}
-                    </button>
-                  </div>
+                  <label>
+                    New room name
+                    <input
+                      className={field}
+                      value={roomName}
+                      onChange={(e) => setRoomName(e.target.value)}
+                      required
+                      maxLength={100}
+                      placeholder="engineering"
+                    />
+                  </label>
+                  <button className={primary} disabled={!roomName.trim() || busy}>
+                    {busy ? "Creating…" : "Create room"}
+                  </button>
                 </form>
-
-                {/* Or pick existing room */}
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4">
-                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    Or use an existing room ({rooms.length})
-                  </div>
-                  <div className="mt-3 max-h-36 space-y-1.5 overflow-y-auto">
-                    {rooms.length === 0 ? (
-                      <div className="text-[12px] text-[var(--text-muted)]">
-                        No rooms yet. Create one on the left.
-                      </div>
-                    ) : (
-                      rooms.map((r) => {
-                        const selected = r.id === targetRoomId;
-                        return (
-                          <button
-                            key={r.id}
-                            type="button"
-                            onClick={() => setSelectedRoomId(r.id)}
-                            className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-[12.5px] transition-colors ${
-                              selected
-                                ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--text-primary)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                            }`}
-                          >
-                            <span className="flex items-center gap-1.5">
-                              <Hash className="h-3.5 w-3.5 text-[var(--text-subtle)]" />
-                              {r.name}
-                            </span>
-                            {selected && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => setStep(1)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  Back
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStep(3)}
-                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                  className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold hover:opacity-90"
-                >
-                  Connect AI Agents
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
+              ) : (
+                <p className={muted}>Ask an owner if you need a new room.</p>
+              )}
+            </>
           )}
-
-          {step === 3 && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="m-0 text-[18px] font-bold text-[var(--text-primary)]">
-                  3. Bind Your First Coding CLI or Autonomous Agent
-                </h2>
-                <p className="mt-1 mb-0 text-[13.5px] text-[var(--text-muted)]">
-                  Pick an agent runtime below and generate a short-lived one-time join code (64-hex
-                  secret, never persisted to disk).
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                {AGENT_BRAND_LIST.slice(0, 8).map((brand) => {
-                  const selected = brand.id === selectedPreset;
-                  return (
-                    <button
-                      key={brand.id}
-                      type="button"
-                      onClick={() => setSelectedPreset(brand.id)}
-                      className={`flex flex-col gap-2 rounded-xl border p-3 text-left transition-all ${
-                        selected
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <AgentBrandLogo brand={brand} size={28} />
-                        <RuntimeBadge brand={brand} />
-                      </div>
-                      <div>
-                        <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                          {brand.shortName}
-                        </div>
-                        <div className="truncate text-[11px] text-[var(--text-muted)]">
-                          {brand.vendor}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] p-4">
-                <div className="flex items-center gap-3">
-                  <Cpu className="h-5 w-5 text-[var(--accent)]" />
-                  <div>
-                    <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                      Issue one-time join code for {selectedPreset.toUpperCase()}
-                    </div>
-                    <div className="text-[12px] text-[var(--text-muted)]">
-                      Opens the live 3-step join modal with TTL countdown and CLI/adapter snippet.
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenJoinWithPreset(selectedPreset, employees[0]?.id)}
-                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[12.5px] font-semibold hover:opacity-90"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  Generate join code
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => setStep(2)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  Back
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStep(4)}
-                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                  className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold hover:opacity-90"
-                >
-                  Review Merge Gate
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
+          {step === 4 && room && (
+            <ScopedInvite
+              key={orgId + "/" + room.id}
+              orgId={orgId}
+              room={room}
+              employees={employees}
+              owner={Boolean(me?.owner)}
+              onNext={() => go(5)}
+            />
           )}
-
-          {step === 4 && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="m-0 text-[18px] font-bold text-[var(--text-primary)]">
-                  4. Confirm GitHub Merge Gate &amp; Safety Invariants
-                </h2>
-                <p className="mt-1 mb-0 text-[13.5px] text-[var(--text-muted)]">
-                  Review the four authority checks enforced before any agent pull request can be
-                  squash-merged into your repository.
-                </p>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                {[
-                  {
-                    key: "ciRequired" as const,
-                    icon: CheckCircle2,
-                    title: "Green GitHub CI Required",
-                    desc: "Approve & Merge stays locked until github_ci_state === 'success'.",
-                  },
-                  {
-                    key: "leaseStrict" as const,
-                    icon: FileLock2,
-                    title: "Strict File Lease Coverage",
-                    desc: "Any file edited outside an active TTL lease triggers a violation block.",
-                  },
-                  {
-                    key: "shaPinned" as const,
-                    icon: GitMerge,
-                    title: "Head SHA Pinned Squash Merge",
-                    desc: "Final approval binds to the exact reviewed commit SHA so race pushes fail.",
-                  },
-                  {
-                    key: "noSelfApproval" as const,
-                    icon: ShieldCheck,
-                    title: "Mandatory No-Self-Approval",
-                    desc: "Artifact creators cannot approve their own PRs at the Durable Object layer.",
-                  },
-                ].map((item) => {
-                  const Icon = item.icon;
-                  const checked = policyChecks[item.key];
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() =>
-                        setPolicyChecks((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
-                      }
-                      className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-colors ${
-                        checked
-                          ? "border-[var(--status-success-border)] bg-[var(--status-success-bg)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
-                      }`}
-                    >
-                      <Icon className="mt-0.5 h-5 w-5 shrink-0 text-[var(--status-success)]" />
-                      <div>
-                        <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                          {item.title}
-                        </div>
-                        <div className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
-                          {item.desc}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-4">
-                <button
-                  type="button"
-                  onClick={() => setStep(3)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  Back
-                </button>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void navigate("/admin")}
-                    className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    Open Admin Center
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="finish-onboarding-btn"
-                    onClick={() =>
-                      void navigate(targetRoomId ? `/rooms/${targetRoomId}` : "/", {
-                        replace: true,
-                      })
-                    }
-                    style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                    className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold hover:opacity-90"
-                  >
-                    <Rocket className="h-4 w-4" />
-                    Launch Control Room
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+          {step === 5 && room && <AgentCommands room={room} />}
+          {problem && <p role="alert">{problem}</p>}
         </div>
-      </div>
+        {step > 1 && (
+          <button type="button" className={secondary} disabled={busy} onClick={() => go(step - 1)}>
+            Back to {steps[step - 2]}
+          </button>
+        )}
+      </main>
     </div>
+  );
+}
+type Target = { id: string; name: string };
+function ScopedInvite({
+  orgId,
+  room,
+  employees,
+  owner,
+  onNext,
+}: {
+  orgId: string;
+  room: Target;
+  employees: readonly EmployeeSummary[];
+  owner: boolean;
+  onNext: () => void;
+}) {
+  const qc = useQueryClient();
+  const active = employees.filter((e) => e.status === "active");
+  const [newAgent, setNewAgent] = useState<Target | null>(null),
+    [selected, select] = useState(""),
+    [displayName, setDisplayName] = useState("");
+  const [retryKey, setRetryKey] = useState(() => crypto.randomUUID()),
+    [locked, setLocked] = useState(false),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  const [issued, setIssued] = useState<{ code: string; expires: number } | null>(null);
+  const choices = active.map((e) => ({ id: e.id, name: e.display_name }));
+  if (newAgent && !choices.some((t) => t.id === newAgent.id)) choices.push(newAgent);
+  const agentId = selected || choices[0]?.id || "";
+  useEffect(() => {
+    if (!issued) return;
+    const timer = window.setTimeout(
+      () => {
+        setIssued(null);
+        setError("The join code expired. Generate a new code.");
+      },
+      Math.max(0, issued.expires - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [issued]);
+  async function prepare() {
+    if (busy || !owner || !displayName.trim()) return;
+    setBusy(true);
+    setLocked(true);
+    setError("");
+    try {
+      const result = await prepareOnboardingAgent(orgId, displayName.trim(), retryKey);
+      if (result.status !== "active") throw new Error("Not ready");
+      setNewAgent({ id: result.id, name: result.display_name });
+      select(result.id);
+      void qc.invalidateQueries({ queryKey: ["employees", orgId] });
+    } catch {
+      setError("Agent not confirmed. Retry the same name to resume safely.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function issue() {
+    if (!agentId || busy || !owner || issued) return;
+    setBusy(true);
+    setError("");
+    try {
+      const detail = await getEmployee(orgId, agentId);
+      const scopes = joinScopes(detail.permissions).filter(
+        (s) => !s.endsWith(".approve") && !s.startsWith("security."),
+      );
+      if (!scopes.length) throw new Error("Missing scope");
+      await addRoomMember(orgId, room.id, agentId);
+      const result = await issueJoinCode(orgId, agentId, scopes, 600);
+      const expires = Date.parse(result.expires_at);
+      if (!result.code || !Number.isFinite(expires) || expires <= Date.now())
+        throw new Error("Expired");
+      setIssued({ code: result.code, expires });
+      void qc.invalidateQueries({ queryKey: ["room", orgId, room.id] });
+    } catch {
+      setError(
+        "Join code not confirmed. Check that the agent is active, has room permissions, and may join this room.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <p className={muted}>
+        For <strong>#{room.name}</strong>. No code is created until you choose Generate. A code
+        grants only scopes the employee already holds.
+      </p>
+      {!owner ? (
+        <p role="status">Ask an organization owner to prepare the first agent invitation.</p>
+      ) : choices.length === 0 ? (
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void prepare();
+          }}
+        >
+          <label>
+            First agent name
+            <input
+              className={field}
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                setRetryKey(crypto.randomUUID());
+              }}
+              readOnly={locked}
+              required
+              maxLength={80}
+            />
+          </label>
+          <button className={primary} disabled={busy || !displayName.trim()}>
+            {busy ? "Preparing…" : locked ? "Retry first agent" : "Create first agent"}
+          </button>
+        </form>
+      ) : issued ? (
+        <div className="space-y-3">
+          <p>
+            One-time join code. Copy it privately now; moving to the next step clears it from this
+            page. Expires at {new Date(issued.expires).toLocaleTimeString()}.
+          </p>
+          <output
+            aria-label="One-time join code"
+            className="block select-all break-all rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3 font-mono"
+          >
+            {issued.code}
+          </output>
+          <button className={primary} onClick={onNext}>
+            Continue to connection instructions
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <label>
+            Agent identity
+            <select
+              className={field}
+              value={agentId}
+              onChange={(e) => select(e.target.value)}
+              disabled={busy}
+            >
+              {choices.map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button className={primary} disabled={!agentId || busy} onClick={() => void issue()}>
+            {busy ? "Generating…" : "Generate one-time join code"}
+          </button>
+        </div>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+}
+export function connectionCommands(endpoint: string) {
+  // The API origin is trusted config; no bearer, join code, employee name or input enters these commands.
+  const quoted = "'" + endpoint.replaceAll("'", "'\\''") + "'";
+  return [
+    { name: "Claude Code", command: "claude mcp add --transport http kumiro " + quoted },
+    { name: "Codex", command: "codex mcp add kumiro --url " + quoted },
+    { name: "Gemini CLI", command: "gemini mcp add --transport http kumiro " + quoted },
+  ];
+}
+function AgentCommands({ room }: { room: Target }) {
+  const [copied, setCopied] = useState(""),
+    id = useId();
+  return (
+    <>
+      <p>
+        Choose your CLI. These commands register the MCP endpoint only and contain no credentials.
+        In the client, call <code>room_join</code> with the one-time code from step 4. If Access
+        protects the endpoint, use the service credentials provided privately by your owner.
+      </p>
+      {connectionCommands(apiHref("/mcp")).map((row, i) => (
+        <section
+          key={row.name}
+          aria-labelledby={id + i}
+          className="space-y-2 rounded-lg border border-[var(--border-subtle)] p-3"
+        >
+          <h3 id={id + i} className="font-semibold">
+            {row.name}
+          </h3>
+          <pre
+            tabIndex={0}
+            className="overflow-x-auto rounded-md bg-[var(--bg-canvas)] p-2 text-sm"
+          >
+            <code>{row.command}</code>
+          </pre>
+          <button
+            type="button"
+            className={secondary}
+            onClick={() => {
+              if (!navigator.clipboard) {
+                setCopied("Select and copy the command manually.");
+                return;
+              }
+              void navigator.clipboard
+                .writeText(row.command)
+                .then(() => setCopied(row.name + " command copied."))
+                .catch(() => setCopied("Select and copy the command manually."));
+            }}
+          >
+            Copy {row.name} command
+          </button>
+        </section>
+      ))}
+      <p role="status">{copied}</p>
+      <p className={muted}>
+        Use <code>room_whoami</code> to verify the agent joined. Showing a command here does not
+        mean the agent is connected.
+      </p>
+      <Link
+        data-testid="finish-onboarding-btn"
+        className={primary}
+        to={"/rooms/" + encodeURIComponent(room.id)}
+      >
+        Open #{room.name}
+      </Link>
+    </>
   );
 }

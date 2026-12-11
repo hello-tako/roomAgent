@@ -723,6 +723,74 @@ export class RoomDO extends DurableObject<RoomEnv> {
     );
   }
 
+  /** One audited, short-lived request for a maximum of three redacted message excerpts. */
+  async readPlatformIncident(input: {
+    orgId: string;
+    roomId: string;
+    adminEmail: string;
+    auditId: string;
+  }) {
+    const b = this.bound();
+    const denied = { reason: "FORBIDDEN" as const, items: [] };
+    if (
+      !b ||
+      b.orgId !== input.orgId ||
+      b.roomId !== input.roomId ||
+      (this.env as unknown as { PLATFORM_BREAK_GLASS?: string }).PLATFORM_BREAK_GLASS !== "enabled"
+    )
+      return denied;
+    const now = new Date();
+    const authorized = await this.env.DB.prepare(
+      "SELECT e.id FROM platform_audit e JOIN platform_admins a ON a.email=e.actor WHERE e.id=? AND e.actor=? AND e.org_id=? AND e.target=? AND e.action='room.break_glass' AND e.created_at>=? AND e.created_at<=? AND length(e.reason)>=8",
+    )
+      .bind(
+        input.auditId,
+        input.adminEmail,
+        input.orgId,
+        input.roomId,
+        new Date(+now - 60000).toISOString(),
+        now.toISOString(),
+      )
+      .first();
+    if (!authorized) return denied;
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS incident_reads(id TEXT PRIMARY KEY,at INTEGER NOT NULL)",
+      );
+      this.ctx.storage.sql.exec("DELETE FROM incident_reads WHERE at<?", +now - 300000);
+      if (
+        !this.ctx.storage.sql.exec(
+          "INSERT OR IGNORE INTO incident_reads(id,at) VALUES(?,?)",
+          input.auditId,
+          +now,
+        ).rowsWritten
+      )
+        return denied;
+      const rows = this.ctx.storage.sql
+        .exec<{ seq: number; body: string; created_at: string }>(
+          "SELECT seq,body,created_at FROM events WHERE type='message.created' ORDER BY seq DESC LIMIT 3",
+        )
+        .toArray();
+      return {
+        reason: "ALLOWED" as const,
+        items: rows.map((r) => {
+          const data = JSON.parse(r.body) as Record<string, unknown>;
+          const raw = typeof data.body === "string" ? data.body : "";
+          // Withhold suspicious excerpts entirely; never partially expose credentials.
+          const sensitive =
+            /(?:bearer\s|[a-z0-9_-]{28,}|-----BEGIN|password|api.?key|token|join.?code|client.?secret|[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})/i.test(
+              raw,
+            );
+          return {
+            seq: r.seq,
+            at: r.created_at,
+            body: sensitive ? "[redacted]" : redactSecrets(raw).slice(0, 512),
+          };
+        }),
+      };
+    });
+  }
+
   async memory(command: ActorCommand, includeHistory = false) {
     const opened = await this.open(command, "room.read");
     const access = opened.decision === "DENY" ? opened : await this.requireMember(command);
@@ -836,6 +904,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   private async maybeSummaryDue(orgId: string, roomId: string) {
+    const controls = await this.env.DB.prepare(
+      "SELECT locked,memory FROM platform_org_controls WHERE org_id=?",
+    )
+      .bind(orgId)
+      .first<{ locked: number; memory: number }>();
+    if (controls && (controls.locked || !controls.memory)) return;
     const boundary = this.ctx.storage.sql
       .exec<{ seq: number }>(
         "SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE type='memory.summary'",

@@ -1,3 +1,4 @@
+import { controls } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
   MAX_LEASE_PATHS,
@@ -849,6 +850,9 @@ function buildMcpServer(
         if (!join) {
           return toolErr("JOIN_CODE_INVALID", "Join code is not valid.");
         }
+        const joinPolicy = await controls(env.DB, join.org_id);
+        if (joinPolicy.locked || !joinPolicy.signup)
+          return toolErr("FORBIDDEN", "New agent invitations are disabled.");
         const redeemed = await env.AGENT.getByName(
           `agent:${join.org_id}:${join.employee_id}`,
         ).redeem({
@@ -3009,6 +3013,23 @@ export function registerMcpRoutes(
           ? (rpc.params as Record<string, unknown>)
           : null;
       const toolName = typeof params?.name === "string" ? params.name : null;
+      if (employee) {
+        const flags = await controls(c.env.DB, employee.orgId);
+        if (
+          flags.locked ||
+          (!flags.memory && ["room_note", "room_context"].includes(toolName ?? "")) ||
+          (!flags.dag && toolName === "task_plan")
+        ) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: toolErr("FORBIDDEN", "This operation is unavailable."),
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+      }
       const allowed = permittedToolsFor(employee);
       if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
         const denial = employee

@@ -88,6 +88,10 @@
     {
       "name": "0022_room_memory.sql",
       "sha256": "84ab660f5ba1d68eb7a6315607e01f34e796256d7d02e14bca1e0792a6787f9f"
+    },
+    {
+      "name": "0023_kumiro_platform.sql",
+      "sha256": "d5de6eb9e82d028757f3d499f377a0a4a5944b95dfcc4c95600e2a1e6ae68ead"
     }
   ]
 }

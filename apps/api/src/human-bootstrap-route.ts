@@ -1,3 +1,5 @@
+import { FoundationStore } from "@ai-company/db";
+import { limitedBody } from "./platform-control";
 import { isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { accessConfig, verifyAccessJwt } from "./access-jwt";
@@ -17,11 +19,59 @@ interface IdentityRow {
 }
 
 export function registerHumanBootstrapRoutes(app: App): void {
+  app.post("/access/organizations", (c) => createWorkspace(c));
   app.get("/access/organizations", (c) => organizations(c));
   app.post("/orgs/:orgId/human-sessions", (c) => issue(c));
   app.delete("/orgs/:orgId/human-sessions/current", (c) => revoke(c));
 }
 
+/** Invite-only first workspace: never creates an identity or accepts a submitted email/user id. */
+async function createWorkspace(c: BootstrapContext) {
+  const reqId = c.get("requestId"),
+    cfg = accessConfig(c.env);
+  if (!cfg)
+    return c.json(errorBody(reqId, "NOT_CONFIGURED", "Identity provider unavailable."), 503);
+  const assertion = c.req.header(ACCESS_HEADER);
+  const identity = assertion ? await verifyAccessJwt(assertion, cfg) : null;
+  if (!identity) return c.json(errorBody(reqId, "INVALID_ACCESS", "Identity required."), 401);
+  const mapped = await resolveIdentity(c.env, identity.issuer, identity.email, identity.subject);
+  if (!mapped.ok) return c.json(errorBody(reqId, "NOT_INVITED", "An invitation is required."), 403);
+  const read = () =>
+    c.env.DB.prepare(
+      "SELECT id,name,status FROM organizations WHERE created_by_user_id=? ORDER BY created_at,id LIMIT 1",
+    )
+      .bind(mapped.row.user_id)
+      .first<{ id: string; name: string; status: string }>();
+  const existing = await read();
+  if (existing) return c.json(existing);
+  const raw = await limitedBody(c.req.raw, 512);
+  let value: unknown;
+  try {
+    value = raw === null ? null : JSON.parse(raw);
+  } catch {
+    value = null; // malformed JSON is rejected below
+  }
+  const name =
+    value && typeof value === "object" && "name" in value && typeof value.name === "string"
+      ? value.name.trim()
+      : "";
+  if (!name || name.length > 80)
+    return c.json(
+      errorBody(reqId, "INVALID_INPUT", "Enter a workspace name (1–80 characters)."),
+      400,
+    );
+  try {
+    const org = await new FoundationStore(c.env.DB).createOrganization(
+      { name, createdByUserId: mapped.row.user_id },
+      true,
+    );
+    return c.json({ id: org.id, name: org.name, status: org.status }, 201);
+  } catch (e) {
+    const winner = await read();
+    if (winner) return c.json(winner);
+    throw e;
+  }
+}
 async function organizations(c: BootstrapContext): Promise<Response> {
   const requestId = c.get("requestId");
   const config = accessConfig(c.env);

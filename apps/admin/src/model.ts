@@ -1,0 +1,105 @@
+import {
+  Blocks,
+  Building2,
+  ClipboardList,
+  Flag,
+  GitFork,
+  Hourglass,
+  Inbox,
+  LayoutDashboard,
+  Radio,
+} from "lucide-react";
+export const sections = [
+  {
+    id: "overview",
+    label: "Overview",
+    title: "Fleet overview",
+    hint: "A snapshot of organizations, agents and work across the platform.",
+    group: "Workspace",
+    icon: LayoutDashboard,
+  },
+  {
+    id: "orgs",
+    label: "Organizations",
+    title: "Organizations",
+    hint: "Inspect access and account state across organizations.",
+    group: "Workspace",
+    icon: Building2,
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    title: "Agent fleet",
+    hint: "Inspect agent availability, cooldowns and circuit breakers.",
+    group: "Workspace",
+    icon: Radio,
+  },
+  {
+    id: "tasks",
+    label: "Task exceptions",
+    title: "Task exceptions",
+    hint: "Work stalled, blocked upstream or approaching its handoff limit.",
+    group: "Workspace",
+    icon: Blocks,
+  },
+  {
+    id: "leases",
+    label: "Leases",
+    title: "Expiring leases",
+    hint: "Review leases approaching expiration and their current owners.",
+    group: "Workspace",
+    icon: Hourglass,
+  },
+  {
+    id: "github",
+    label: "GitHub",
+    title: "GitHub connections",
+    hint: "Review repository installations, deliveries and reported signature errors.",
+    group: "Platform",
+    icon: GitFork,
+  },
+  {
+    id: "waitlist",
+    label: "Waitlist",
+    title: "Access requests",
+    hint: "Review requests, manage decisions and export the waitlist.",
+    group: "Platform",
+    icon: Inbox,
+  },
+  {
+    id: "audit",
+    label: "Audit log",
+    title: "Audit log",
+    hint: "Inspect recorded operational actions. Room messages are not included.",
+    group: "Platform",
+    icon: ClipboardList,
+  },
+  {
+    id: "flags",
+    label: "Feature flags",
+    title: "Feature flags",
+    hint: "Manage organization-level access to signup, memory and DAG features.",
+    group: "Platform",
+    icon: Flag,
+  },
+] as const;
+export type Section = (typeof sections)[number]["id"];
+export type Route = { section: Section; org?: string } | null;
+export function parseRoute(path: string): Route {
+  const parts = path.replace(/^\/+|\/+$/g, "").split("/");
+  if (!parts[0]) return { section: "overview" };
+  const section = sections.find((s) => s.id === parts[0])?.id;
+  if (!section) return null;
+  if (section === "orgs" && parts.length === 2 && parts[1]) {
+    try {
+      const org = decodeURIComponent(parts[1]);
+      return !Array.from(org).some((char) => char.charCodeAt(0) < 32 || char === "/") &&
+        ![".", ".."].includes(org)
+        ? { section, org }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return parts.length === 1 ? { section } : null;
+}

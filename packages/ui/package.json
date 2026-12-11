@@ -1,0 +1,15 @@
+{
+  "name": "@ai-company/ui",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    "./BrandMark": "./src/BrandMark.tsx"
+  },
+  "dependencies": {
+    "react": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.2"
+  }
+}
