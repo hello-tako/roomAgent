@@ -50,6 +50,7 @@ Instead, perform these reads in order:
 
    Never create that table merely to inspect it. If it is absent, record
    `ledger: absent`.
+
 4. Compare the observed schema and optional ledger rows with the frozen local
    manifest. A mismatch is a stop condition, not a reason to repair remotely.
 
