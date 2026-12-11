@@ -364,6 +364,20 @@ async function processChecks(
     )
       .bind(ciState, now, item.artifact_id, headSha)
       .run();
+    if (ciState === "failure" || ciState === "success") {
+      const author = await c.env.DB.prepare(
+        "SELECT creator_id FROM artifacts WHERE org_id=? AND id=? AND creator_type='employee'",
+      )
+        .bind(item.org_id, item.artifact_id)
+        .first<{ creator_id: string }>();
+      if (author)
+        await c.env.AGENT.getByName(`agent:${item.org_id}:${author.creator_id}`).recordOutcome({
+          orgId: item.org_id,
+          employeeId: author.creator_id,
+          eventKey: `ci:${item.artifact_id}:${headSha}:${ciState}`,
+          outcome: ciState,
+        });
+    }
     await emitRoomEvent(c, item, "artifact.ci_updated", {
       artifact_id: item.artifact_id,
       task_id: item.task_id,

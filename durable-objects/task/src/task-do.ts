@@ -1,3 +1,4 @@
+import { RECOVERY, recoverStalled } from "@ai-company/policy";
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
@@ -312,6 +313,78 @@ export class TaskDO extends DurableObject<TaskEnv> {
     void ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
     });
+  }
+
+  async recoverCandidate(input: {
+    orgId: string;
+    kind: "lease" | "task";
+    id: string;
+    now: number;
+  }): Promise<{ changed: boolean }> {
+    if (this.bound()?.orgId !== input.orgId || !Number.isSafeInteger(input.now))
+      return { changed: false };
+    if (input.kind === "lease")
+      return { changed: (await this.expireDueLeases(input.now, input.id)) > 0 };
+    const task = this.taskById(input.id);
+    if (!task?.assignee_id || !["WORKING", "ACKNOWLEDGED"].includes(task.state))
+      return { changed: false };
+    const agent = this.env.AGENT.getByName(`agent:${input.orgId}:${task.assignee_id}`);
+    const activity = await agent.recoveryState({
+      orgId: input.orgId,
+      employeeId: task.assignee_id,
+    });
+    if (activity.reason !== "ALLOWED") return { changed: false };
+    const change = recoverStalled(
+      task.state,
+      task.handoff_count,
+      Date.parse(task.updated_at),
+      activity.lastActivity,
+      input.now,
+    );
+    const fresh = this.taskById(input.id);
+    if (!change || fresh?.version !== task.version || fresh.assignee_id !== task.assignee_id)
+      return { changed: false };
+    const next: TaskRow = {
+      ...task,
+      state: change.state,
+      handoff_count: change.count,
+      pause_reason: change.reason,
+      assignee_id: null,
+      version: task.version + 1,
+      updated_at: new Date(input.now).toISOString(),
+    };
+    this.writeRow(next);
+    try {
+      await this.projectUpdate(input.orgId, next);
+    } catch (e) {
+      if (this.taskById(next.id)?.version === next.version) this.writeRow(task);
+      throw e;
+    }
+    const data = {
+      task_id: task.id,
+      room_id: task.room_id,
+      title: task.title,
+      state: next.state,
+      reason: change.reason,
+      assignee_id: null,
+      handoff_count: change.count,
+    };
+    if (task.room_id)
+      await this.notifyRoomTaskEvent(input.orgId, task.room_id, "task.updated", {
+        ...data,
+        dag_update: true,
+      });
+    await this.notifyAgentStream(input.orgId, task.assignee_id, "task.cancelled", data);
+    if (change.state === "FAILED") {
+      await agent.recordOutcome({
+        orgId: input.orgId,
+        employeeId: task.assignee_id,
+        eventKey: `task:${task.id}:${next.version}`,
+        outcome: "failure",
+      });
+      await this.propagateDag(input.orgId, task.id, next.state);
+    }
+    return { changed: true };
   }
 
   async plan(input: {
@@ -722,7 +795,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
       if (pending.length) return { ...denied("DEPENDENCY_PENDING", current), blockedBy: pending };
     }
     if (
-      (current.state !== "CREATED" && !(dag && current.state === "QUEUED")) ||
+      (current.state !== "CREATED" &&
+        !((dag || current.pause_reason === "STALLED") && current.state === "QUEUED")) ||
       current.assignee_id !== null
     ) {
       return denied("INVALID_TRANSITION", current);
@@ -1989,6 +2063,16 @@ export class TaskDO extends DurableObject<TaskEnv> {
           reason: "REASSIGNED",
         });
       }
+      if (current.assignee_id && (result.state === "FAILED" || result.state === "COMPLETED")) {
+        await this.env.AGENT.getByName(
+          `agent:${command.orgId}:${current.assignee_id}`,
+        ).recordOutcome({
+          orgId: command.orgId,
+          employeeId: current.assignee_id,
+          eventKey: `task:${current.id}:${current.version + 1}`,
+          outcome: result.state === "FAILED" ? "failure" : "success",
+        });
+      }
       if (result.state) await this.propagateDag(command.orgId, current.id, result.state);
       const streamTarget = command.command === "assign" ? command.assigneeId : current.assignee_id;
       if (streamTarget && result.state) {
@@ -2013,7 +2097,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
   private async notifyAgentStream(
     orgId: string,
     employeeId: string,
-    type: "task.assigned" | "task.updated" | "task.cancelled" | "lease.expiring",
+    type: "task.assigned" | "task.updated" | "task.cancelled" | "lease.expiring" | "lease.expired",
     data: Record<string, string | number | boolean | null>,
   ): Promise<void> {
     try {
@@ -2059,6 +2143,10 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (!status) {
       return denied("TENANT_BOUNDARY", current);
     }
+    const breaker = await this.env.AGENT.getByName(
+      `agent:${command.orgId}:${command.assigneeId}`,
+    ).recoveryState({ orgId: command.orgId, employeeId: command.assigneeId });
+    if (breaker.cooldownUntil > Date.now()) return denied("AGENT_COOLDOWN", current);
     if (status === "suspended") {
       return denied("SUSPENDED_AGENT_DENY", current);
     }
@@ -3126,27 +3214,39 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return expiring.length;
   }
 
-  private async expireDueLeases(nowMs: number): Promise<void> {
+  private async expireDueLeases(nowMs: number, leaseId: string | null = null): Promise<number> {
     const orgId = this.bound()?.orgId;
     if (!orgId) {
-      return;
+      return 0;
     }
     const due = this.ctx.storage.sql
       .exec<LeaseRow>(
         `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
                 acquired_at_ms, expires_at_ms, released_at_ms
-         FROM leases WHERE status = 'active' AND expires_at_ms <= ?`,
+         FROM leases WHERE status = 'active' AND expires_at_ms <= ? AND (? IS NULL OR id=?) ORDER BY expires_at_ms,id LIMIT ?`,
         nowMs,
+        leaseId,
+        leaseId,
+        RECOVERY.batchSize,
       )
       .toArray();
+    let count = 0;
     for (const row of due) {
-      this.ctx.storage.sql.exec(
+      const updated = this.ctx.storage.sql.exec(
         `UPDATE leases SET status = 'expired' WHERE id = ? AND status = 'active'`,
         row.id,
       );
+      if (!updated.rowsWritten) continue;
+      count++;
       await this.env.DB.prepare(`UPDATE leases SET status = 'expired' WHERE org_id = ? AND id = ?`)
         .bind(orgId, row.id)
         .run();
+      await this.notifyAgentStream(orgId, row.employee_id, "lease.expired", {
+        lease_id: row.id,
+        room_id: row.room_id,
+        task_id: row.task_id,
+        repo: row.repo,
+      });
       if (row.room_id && this.env.ROOM) {
         const stub = this.env.ROOM.getByName(
           `room:${orgId}:${row.room_id}`,
@@ -3166,6 +3266,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         });
       }
     }
+    return count;
   }
 
   private async ensureOutboxAlarm(): Promise<void> {

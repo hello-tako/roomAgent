@@ -97,6 +97,7 @@ export function registerControlPlaneRoutes(
   app.post("/orgs/:orgId/profile", (c) => renameOrg(c));
   app.get("/orgs/:orgId/employees", (c) => employees(c));
   app.post("/orgs/:orgId/employees", (c) => createEmployee(c));
+  app.post("/orgs/:orgId/employees/:employeeId/reset-breaker", (c) => resetBreaker(c));
   app.get("/orgs/:orgId/employees/:employeeId", (c) => employee(c));
   app.post("/orgs/:orgId/employees/:employeeId/suspension", (c) => suspend(c));
   app.post("/orgs/:orgId/employees/:employeeId/roles", (c) => assignRole(c));
@@ -321,6 +322,35 @@ async function employees(c: Ctx): Promise<Response> {
   );
 }
 
+async function resetBreaker(c: Ctx): Promise<Response> {
+  const actor = await requireHuman(c, "organization.policy.manage");
+  if (!actor.ok) return actor.response;
+  const id = c.req.param("employeeId");
+  if (!isId(id, "emp")) return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
+  const exists = await c.env.DB.prepare("SELECT id FROM employees WHERE org_id=? AND id=?")
+    .bind(actor.orgId, id)
+    .first();
+  if (!exists) return jsonError(c, 404, "NOT_FOUND", "Employee was not found.");
+  return mutate(c, actor.human.userId, `reset-breaker:${id}`, async () => {
+    const result = await c.env.AGENT.getByName(`agent:${actor.orgId}:${id}`).resetRecovery({
+      orgId: actor.orgId,
+      employeeId: id,
+      userId: actor.human.userId,
+    });
+    return result.reason === "ALLOWED"
+      ? { status: 200, body: { reset: true } }
+      : {
+          status: 403,
+          body: {
+            error: {
+              code: result.reason,
+              message: "Reset denied.",
+              request_id: c.get("requestId"),
+            },
+          },
+        };
+  });
+}
 async function employee(c: Ctx): Promise<Response> {
   const actor = await requireHuman(c, "task.read");
   if (!actor.ok) {
@@ -345,8 +375,15 @@ async function employee(c: Ctx): Promise<Response> {
     .all<{ id: string; code: string; name: string }>();
   const permissions = await store.listEmployeePermissionCodes(actor.orgId, employeeId);
   const bindings = await store.listRuntimeBindings(actor.orgId, employeeId);
+  const recovery = await c.env.AGENT.getByName(`agent:${actor.orgId}:${employeeId}`).recoveryState({
+    orgId: actor.orgId,
+    employeeId,
+  });
   return c.json({
     id: record.id,
+    cooldown_until:
+      recovery.cooldownUntil > Date.now() ? new Date(recovery.cooldownUntil).toISOString() : null,
+    failure_count: recovery.failureCount,
     display_name: record.displayName,
     status: record.status,
     created_at: record.createdAt,
