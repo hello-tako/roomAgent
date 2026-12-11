@@ -27,6 +27,8 @@ import { BrandMark, ErrorBanner } from "../components/ui/Primitives";
 import { AGENT_BRAND_LIST, type AgentBrandId } from "../lib/agent-brands";
 import { clearHuman, setHuman } from "../session";
 
+const SIGNUP_ENABLED = import.meta.env.VITE_ENABLE_SIGNUP === "true";
+
 const LOCAL_FIXTURE = import.meta.env.VITE_LOCAL_FIXTURE === "true";
 
 export type AuthView = "login" | "signup" | "forgot-password";
@@ -37,7 +39,19 @@ interface AuthShellProps {
   onSignedIn: () => void;
 }
 
-export function AuthPages({ view, sessionExpired, onSignedIn }: AuthShellProps) {
+export function AuthPages(props: AuthShellProps) {
+  if (props.view !== "login" && !SIGNUP_ENABLED) {
+    return (
+      <main className="p-8 text-center">
+        <h1>Hiện chỉ dùng theo lời mời</h1>
+        <Link to="/login">Đăng nhập</Link>
+      </main>
+    );
+  }
+  return <AuthFlow {...props} />;
+}
+
+function AuthFlow({ view, sessionExpired, onSignedIn }: AuthShellProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const [busy, setBusy] = useState(false);
@@ -231,28 +245,32 @@ export function AuthPages({ view, sessionExpired, onSignedIn }: AuthShellProps) 
             >
               Sign in
             </Link>
-            <Link
-              to="/signup"
-              data-testid="auth-nav-signup"
-              className={`rounded-md px-2.5 py-1 font-medium no-underline transition-colors ${
-                view === "signup"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Create workspace
-            </Link>
-            <Link
-              to="/forgot-password"
-              data-testid="auth-nav-forgot"
-              className={`rounded-md px-2.5 py-1 font-medium no-underline transition-colors ${
-                view === "forgot-password"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Recovery
-            </Link>
+            {SIGNUP_ENABLED && (
+              <Link
+                to="/signup"
+                data-testid="auth-nav-signup"
+                className={`rounded-md px-2.5 py-1 font-medium no-underline transition-colors ${
+                  view === "signup"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                Create workspace
+              </Link>
+            )}
+            {SIGNUP_ENABLED && (
+              <Link
+                to="/forgot-password"
+                data-testid="auth-nav-forgot"
+                className={`rounded-md px-2.5 py-1 font-medium no-underline transition-colors ${
+                  view === "forgot-password"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                Recovery
+              </Link>
+            )}
           </nav>
         </div>
 
@@ -432,7 +450,7 @@ function LoginCard({
                 id="login-email"
                 type="email"
                 autoComplete="email"
-                placeholder="you@company.dev"
+                placeholder="you@example.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] py-2 pr-3 pl-9 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)]"
@@ -448,12 +466,14 @@ function LoginCard({
               >
                 Password
               </label>
-              <Link
-                to="/forgot-password"
-                className="text-[12px] font-medium text-[var(--accent)] no-underline hover:underline"
-              >
-                Forgot password?
-              </Link>
+              {SIGNUP_ENABLED && (
+                <Link
+                  to="/forgot-password"
+                  className="text-[12px] font-medium text-[var(--accent)] no-underline hover:underline"
+                >
+                  Forgot password?
+                </Link>
+              )}
             </div>
             <div className="relative">
               <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--text-subtle)]" />
@@ -508,13 +528,15 @@ function LoginCard({
       )}
 
       <div className="mt-6 border-t border-[var(--border-subtle)] pt-4 text-center text-[12.5px] text-[var(--text-muted)]">
-        New engineering team?{" "}
-        <Link
-          to="/signup"
-          className="font-semibold text-[var(--accent)] no-underline hover:underline"
-        >
-          Create a workspace
-        </Link>
+        {SIGNUP_ENABLED && "New engineering team? "}
+        {SIGNUP_ENABLED && (
+          <Link
+            to="/signup"
+            className="font-semibold text-[var(--accent)] no-underline hover:underline"
+          >
+            Create a workspace
+          </Link>
+        )}
       </div>
     </div>
   );
@@ -704,7 +726,7 @@ function SignupCard({
               <input
                 id="signup-email"
                 type="email"
-                placeholder="lead@acme.dev"
+                placeholder="lead@example.com"
                 value={workEmail}
                 onChange={(e) => setWorkEmail(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] py-2 pr-3 pl-9 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)]"
@@ -932,7 +954,7 @@ function ForgotPasswordCard({ onBackToLogin }: { onBackToLogin: () => void }) {
               <input
                 id="forgot-email"
                 type="email"
-                placeholder="you@company.dev"
+                placeholder="you@example.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] py-2 pr-3 pl-9 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-subtle)]"

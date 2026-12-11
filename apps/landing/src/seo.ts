@@ -1,7 +1,8 @@
 import { LANDING_AGENTS } from "./AgentLogos";
 import type { Locale } from "./i18n";
 
-export const SITE_ORIGIN = "https://roomagent.dev";
+import { resolveSiteUrl } from "./site-url";
+export const SITE_URL = resolveSiteUrl(import.meta.env.VITE_SITE_URL);
 
 export interface RouteSeoMeta {
   path: string;
@@ -290,7 +291,7 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
           name: "roomAgent",
           applicationCategory: "DeveloperApplication",
           operatingSystem: "macOS, Linux, Windows, Web",
-          url: SITE_ORIGIN,
+          url: SITE_URL,
           description,
           offers: {
             "@type": "Offer",
@@ -316,16 +317,16 @@ function buildTechArticleJsonLd(title: string, description: string, path: string
     "@type": "TechArticle",
     headline: title,
     description,
-    url: `${SITE_ORIGIN}${path}`,
+    url: `${SITE_URL}${path}`,
     author: {
       "@type": "Organization",
       name: "roomAgent",
-      url: SITE_ORIGIN,
+      url: SITE_URL,
     },
     publisher: {
       "@type": "Organization",
       name: "roomAgent",
-      url: SITE_ORIGIN,
+      url: SITE_URL,
     },
   };
 }
@@ -336,7 +337,7 @@ function buildCollectionJsonLd(title: string, description: string, path: string)
     "@type": "CollectionPage",
     name: title,
     description,
-    url: `${SITE_ORIGIN}${path}`,
+    url: `${SITE_URL}${path}`,
   };
 }
 
@@ -371,10 +372,10 @@ export function applyRouteSeo(pathname: string, locale: Locale): RouteSeoMeta {
   upsertMeta("property", "og:title", meta.title);
   upsertMeta("property", "og:description", meta.description);
   upsertMeta("property", "og:type", meta.ogType);
-  upsertMeta("property", "og:url", `${SITE_ORIGIN}${meta.path}`);
+  upsertMeta("property", "og:url", `${SITE_URL}${meta.path}`);
   upsertMeta("name", "twitter:title", meta.title);
   upsertMeta("name", "twitter:description", meta.description);
-  upsertLink("canonical", `${SITE_ORIGIN}${meta.path}`);
+  upsertLink("canonical", `${SITE_URL}${meta.path}`);
 
   // Update structured JSON-LD safely via textContent (never dangerouslySetInnerHTML)
   const breadcrumbList = {
@@ -384,7 +385,7 @@ export function applyRouteSeo(pathname: string, locale: Locale): RouteSeoMeta {
       "@type": "ListItem",
       position: idx + 1,
       name: b.name,
-      item: `${SITE_ORIGIN}${b.path}`,
+      item: `${SITE_URL}${b.path}`,
     })),
   };
 

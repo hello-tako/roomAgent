@@ -1,6 +1,6 @@
 # roomAgent — Full Technical Reference (llms-full.txt)
 
-Canonical URL: https://roomagent.dev/
+Canonical URL: __SITE_URL__/
 Repository: https://github.com/hello-tako/roomAgent
 
 ## 1. What is roomAgent?

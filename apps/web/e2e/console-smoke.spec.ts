@@ -99,3 +99,13 @@ test("ui v1 workflow: room chat, task creation, invite modal countdown, Cmd+K pa
   );
   expect(toggledTheme).not.toBe(initialTheme);
 });
+
+for (const path of ["/signup", "/forgot-password"]) {
+  test(`disabled self-service route ${path} links only to sign-in`, async ({ page }) => {
+    await page.goto(path);
+    await expect(page.getByRole("heading", { name: "Hiện chỉ dùng theo lời mời" })).toBeVisible();
+    await page.getByRole("link", { name: "Đăng nhập" }).click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.locator('a[href="/signup"], a[href="/forgot-password"]')).toHaveCount(0);
+  });
+}

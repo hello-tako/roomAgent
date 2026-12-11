@@ -232,11 +232,11 @@ const ERROR_MESSAGES: Readonly<Record<string, string>> = {
   NO_PERMISSION: "You do not have permission to approve and merge this artifact.",
   SECURITY_BLOCK: "An active security block prevents merging this artifact.",
   SESSION_INVALID: "Your session expired. Please sign in again.",
-  NO_JWT: "Missing authentication session. Please sign in again.",
 };
 
 export function formatMergeServerError(err: unknown): string {
   if (err instanceof ApiError) {
+    if (err.status === 401) return "Your session expired. Please sign in again.";
     if (ERROR_MESSAGES[err.code]) {
       return ERROR_MESSAGES[err.code]!;
     }

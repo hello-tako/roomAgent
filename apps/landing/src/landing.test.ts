@@ -64,3 +64,10 @@ describe("landing page i18n and content integrity", () => {
     expect(CHANGELOG_RELEASES.length).toBeGreaterThanOrEqual(3);
   });
 });
+
+it("uses the configured origin in canonical data, not the retired domain", async () => {
+  const { SITE_URL } = await import("./seo");
+  const meta = resolveRouteSeo("/agents/codex", "en");
+  expect(String(meta.jsonLd.url)).toBe(SITE_URL + "/agents/codex");
+  expect(JSON.stringify(meta)).not.toContain(["roomagent", "dev"].join("."));
+});

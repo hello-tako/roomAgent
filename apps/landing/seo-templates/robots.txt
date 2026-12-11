@@ -24,4 +24,4 @@ Allow: /
 User-agent: Google-Extended
 Allow: /
 
-Sitemap: https://roomagent.dev/sitemap.xml
+Sitemap: __SITE_URL__/sitemap.xml
