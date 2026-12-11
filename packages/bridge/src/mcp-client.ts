@@ -62,6 +62,8 @@ export interface RoomWaitResult {
 }
 
 export interface McpTaskItem {
+  plan_id?: string | null;
+  blocked_by?: string[];
   task_id: string;
   title: string;
   objective: string;
@@ -244,6 +246,14 @@ export class BridgeMcpClient {
     });
   }
 
+  async roomNote(room_id: string, body: string, idempotency_key: string) {
+    return this.callTool<{ id: string }>("room_note", {
+      room_id,
+      kind: "summary",
+      body,
+      idempotency_key,
+    });
+  }
   async roomContext(room_id: string): Promise<Record<string, unknown>> {
     return this.callTool<Record<string, unknown>>("room_context", { room_id });
   }

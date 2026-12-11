@@ -549,6 +549,14 @@ export class TaskDO extends DurableObject<TaskEnv> {
         await db.batch(statements);
         await this.ensureOutboxAlarm();
         sql.exec("UPDATE dag_requests SET projected=1 WHERE id=?", key);
+        for (const { row } of created.filter((n) => n.deps.length === 0))
+          await this.notifyRoomTaskEvent(input.orgId, input.roomId, "task.updated", {
+            task_id: row.id,
+            room_id: input.roomId,
+            state: "QUEUED",
+            assignee_id: null,
+            dag_update: true,
+          });
       }
       return {
         reason: "ALLOWED",
@@ -2038,7 +2046,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
             title: current.title,
             state: result.state,
           });
-        } else if (command.command === "cancel" && result.state === "CANCELLED") {
+        } else if (result.state && ["CANCELLED", "COMPLETED", "FAILED"].includes(result.state)) {
           await this.notifyRoomTaskEvent(command.orgId, current.room_id, "task.updated", {
             task_id: current.id,
             assignee_id: current.assignee_id,

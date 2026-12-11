@@ -14,7 +14,8 @@ if (mode === "sleep") {
   execFileSync("git", ["commit", "-m", "out of lease edit"]);
 } else {
   const prompt = promptPath ? readFileSync(promptPath, "utf8") : "";
-  const target = prompt.includes("src/alpha/**") ? "src/alpha/a.ts" : "src/beta/b.ts";
+  const scope = prompt.split("## Leased Paths (STRICT BOUNDARY)")[1]?.split("\n##")[0] ?? "";
+  const target = scope.includes("src/alpha/**") ? "src/alpha/a.ts" : "src/beta/b.ts";
   writeFileSync(target, "export const updated = true;\n", "utf8");
   execFileSync("git", ["add", target]);
   execFileSync("git", ["commit", "-m", "mock agent update"]);

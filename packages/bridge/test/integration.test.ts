@@ -87,6 +87,70 @@ describe("roomagent-bridge integration", () => {
     }
   });
 
+  it("consumes a three-node local task_plan, respects cooldown and runs only dependency-ready nodes", async () => {
+    const fixture = await createTempGitRepoFixture();
+    tempRoots.push(fixture.rootDir);
+    const mock = new MockMcpServerClient();
+    const ids = ["a", "b", "c"].map((c) => "tsk_" + c.repeat(32));
+    // Local MCP contract fixture, real child process, local Git remote and disposable worktrees.
+    const plan = (tasks: Array<{ key: string; depends_on: string[] }>) =>
+      tasks.map((n) => {
+        mock.addAssignedTask({
+          taskId: n.key,
+          title: n.key,
+          objective: "Update module.\npaths: src/alpha/**",
+        });
+        mock.tasks.get(n.key)!.blocked_by = n.depends_on;
+        return n.key;
+      });
+    const [a, b, c] = ids as [string, string, string];
+    plan([
+      { key: a, depends_on: [] },
+      { key: b, depends_on: [a] },
+      { key: c, depends_on: [b] },
+    ]);
+    mock.tasks.get(a)!.blocked_by = ["pending"];
+    const bridge = new RoomAgentBridge({
+      config: makeConfig(fixture, "ok"),
+      session: makeSession(mock),
+      client: mock,
+      enableStream: false,
+      logger: silentLogger,
+      createPullRequest: async (i) => ({
+        prNumber: 42,
+        prUrl: "https://github.com/example/demo/pull/42",
+        repoFullName: i.repoFullName,
+      }),
+    });
+    await bridge.start();
+    try {
+      mock.pushEvent("AGENT_COOLDOWN", {
+        cooldown_until: new Date(Date.now() + 500).toISOString(),
+      });
+      await waitFor(
+        () => (bridge as unknown as { cooldownUntil: number }).cooldownUntil > Date.now(),
+      );
+      for (const [i, id] of ids.entries()) {
+        if (i > 0) mock.markArtifactMerged(ids[i - 1]!);
+        mock.tasks.get(id)!.blocked_by = [];
+        mock.pushEvent("task.updated", {
+          task_id: id,
+          state: "QUEUED",
+          room_id: mock.roomId,
+          assignee_id: mock.employeeId,
+        });
+        if (!i) {
+          await new Promise((r) => setTimeout(r, 80));
+          expect(mock.leases.size).toBe(0);
+        }
+        await waitFor(() => mock.artifacts.size === i + 1);
+        expect([...mock.artifacts.values()].map((x) => x.taskId)).toEqual(ids.slice(0, i + 1));
+      }
+    } finally {
+      await bridge.stop();
+    }
+  }, 30000);
+
   it("runs 2 concurrent tasks in separate worktrees, submits 2 PRs, and cleans up after merge", async () => {
     const fixture = await createTempGitRepoFixture();
     tempRoots.push(fixture.rootDir);

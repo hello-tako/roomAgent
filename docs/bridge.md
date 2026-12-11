@@ -155,3 +155,24 @@ Press `Ctrl+C` (`SIGINT` / `SIGTERM`) for a graceful shutdown: the bridge stops 
 - **`no_changes`**: The agent exited with code `0` without committing or modifying any tracked files. Check `.roomagent/agent.log` to confirm your agent CLI flags work non-interactively.
 - **PR creation failed (`GITHUB_TOKEN` / `gh`)**: Either export `GITHUB_TOKEN` with `repo` / `pull_requests: write` scope, or run `gh auth login` so the fallback `gh pr create` succeeds. The bridge intentionally does **not** hold GitHub App private keys.
 - **Orphaned worktrees after a crash**: Restarting `roomagent-bridge run` automatically cleans up orphaned `agent/<taskId>` worktrees for finished tasks and marks interrupted running tasks as failed while releasing their leases.
+
+### V3 dependency-aware execution
+
+The bridge skips tasks with unfinished dependencies. It refreshes the authoritative task list on assignment or DAG updates. Cancellation removes queued work or stops the local child before releasing its lease and cleaning the worktree. Cooldown pauses new claims until the server deadline; existing tasks can finish. The child prompt includes shared notes, the current summary and recent room messages as untrusted context, never as authority to expand the lease.
+
+Choose the local CLI you installed, for example:
+
+```json
+{
+  "agent": "codex",
+  "agents": {
+    "codex": "codex exec {prompt_file}",
+    "claude": "claude --print {prompt_file}",
+    "gemini": "gemini -p {prompt_file}"
+  }
+}
+```
+
+Point the runner at an isolated checkout and grant only the permissions needed for its leased task. For CLIs that expect prompt text rather than a filename, use a local wrapper that reads the provided file. Never put credentials in this config. An embedded bridge may explicitly enable local summaries by supplying `summarizeRoom(context)`; it is off by default. Output is checked for size and secrets before calling `room_note`. No server-side model is involved.
+
+To pick up unassigned, dependency-ready plan nodes, opt in by setting `dagClaimRooms` to an array of joined room IDs in the bridge JSON config. Empty by default. Ordinary unassigned tasks are never claimed. The server rechecks membership, session scope and dependencies when claiming.
