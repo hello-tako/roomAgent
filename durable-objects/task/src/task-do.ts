@@ -3,6 +3,9 @@ import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
 import {
   validateTaskPlan,
+  isHandoffRef,
+  type HandoffRef,
+  type WorkKind,
   type PlanNode,
   DEFAULT_LEASE_TTL_S,
   DEFAULT_TASK_BUDGETS,
@@ -137,6 +140,8 @@ export interface TaskCommand {
   dependsOn: string[];
   expectedRoomId?: string | null;
   completionPolicy?: TaskCompletionPolicy;
+  submittedHandoff?: HandoffRef & { kind: "file" | "github_pr"; prHead?: string };
+  expectedHandoff?: HandoffRef;
 }
 
 export interface TaskResult {
@@ -432,7 +437,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
       roomId: input.roomId,
       dependsOn: [],
     };
-    type Saved = { row: TaskRow; key: string; deps: string[]; paths: string[] };
+    type Saved = {
+      row: TaskRow;
+      key: string;
+      deps: string[];
+      paths: string[];
+      workKind?: WorkKind;
+    };
     return this.ctx.blockConcurrencyWhile(async () => {
       const sql = this.ctx.storage.sql;
       const key = JSON.stringify([input.employeeId, input.roomId, input.idempotencyKey]);
@@ -445,6 +456,27 @@ export class TaskDO extends DurableObject<TaskEnv> {
       let created: Saved[];
       if (prev) {
         created = JSON.parse(prev.body) as Saved[];
+        const keyById = new Map(created.map((n) => [n.row.id, n.key]));
+        const equal = (a: string[], b: string[]) =>
+          JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+        if (
+          created.length !== plan.sorted.length ||
+          created.some((old) => {
+            const wanted = plan.sorted.find((n) => n.key === old.key);
+            return (
+              !wanted ||
+              wanted.work_kind !== old.workKind ||
+              wanted.title !== old.row.title ||
+              wanted.objective !== old.row.objective ||
+              !equal(wanted.suggested_paths, old.paths) ||
+              !equal(
+                wanted.depends_on,
+                old.deps.map((id) => keyById.get(id) ?? ""),
+              )
+            );
+          })
+        )
+          return { reason: "IDEMPOTENCY_MISMATCH" };
       } else {
         const at = new Date().toISOString();
         if (await this.budgetExceeded(baseCommand, null, null, plan.sorted.length - 1))
@@ -452,6 +484,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         const ids = new Map(plan.sorted.map((n) => [n.key, createId("task")]));
         created = plan.sorted.map((n) => ({
           key: n.key,
+          ...(n.work_kind ? { workKind: n.work_kind } : {}),
           paths: n.suggested_paths,
           deps: n.depends_on.map((k) => ids.get(k)!),
           row: {
@@ -480,10 +513,11 @@ export class TaskDO extends DurableObject<TaskEnv> {
             this.remember(cmd, n.row, "ALLOWED");
             this.stageEvent(cmd, null, n.row);
             sql.exec(
-              "INSERT INTO dag_nodes (task_id,plan_id,node_key) VALUES(?,?,?)",
+              "INSERT INTO dag_nodes (task_id,plan_id,node_key,work_kind) VALUES(?,?,?,?)",
               n.row.id,
               created[0]!.row.id,
               n.key,
+              n.workKind ?? null,
             );
             for (const dep of n.deps)
               sql.exec(
@@ -538,11 +572,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
             )
             .bind(input.orgId, flat),
         );
-        const metadata = JSON.stringify(created.map((n) => [n.row.id, n.key, n.paths]));
+        const metadata = JSON.stringify(
+          created.map((n) => [n.row.id, n.key, n.paths, n.workKind ?? null]),
+        );
         statements.push(
           db
             .prepare(
-              "INSERT OR IGNORE INTO task_plan_nodes(org_id,room_id,plan_id,task_id,node_key,suggested_paths_json) SELECT ?,?,?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)",
+              "INSERT OR IGNORE INTO task_plan_nodes(org_id,room_id,plan_id,task_id,node_key,suggested_paths_json,work_kind) SELECT ?,?,?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?)",
             )
             .bind(input.orgId, input.roomId, created[0]!.row.id, metadata),
         );
@@ -1953,15 +1989,34 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (decision.decision === "DENY") {
       return denied(decision.reason, current);
     }
+    const typed = this.ctx.storage.sql
+      .exec<{ work_kind: string | null }>(
+        "SELECT work_kind FROM dag_nodes WHERE task_id=?",
+        current.id,
+      )
+      .toArray()[0]?.work_kind;
     if (command.actorType === "employee" && current.room_id) {
       const roomCheck = await this.checkRoomAuthority(
         command.orgId,
         current.room_id,
         command.actorId,
       );
+      if (typed && !roomCheck.isMember) return denied("NOT_MEMBER", current);
       if (roomCheck.roomState === "paused") {
         return denied("ROOM_PAUSED", current);
       }
+    }
+    if (typed && ["submit", "approve", "complete"].includes(command.command)) {
+      if (
+        command.command === "submit" &&
+        (!isHandoffRef(command.submittedHandoff) ||
+          !(["file", "github_pr"] as const).includes(command.submittedHandoff.kind))
+      )
+        return denied("HANDOFF_REQUIRED", current);
+      if (command.command !== "submit" && command.actorType !== "human")
+        return denied("NO_PERMISSION", current);
+      if (command.command === "approve" && !isHandoffRef(command.expectedHandoff))
+        return denied("HANDOFF_REQUIRED", current);
     }
     if (command.command === "approve" || command.command === "complete") {
       const evidenceFailure = await this.completionEvidenceFailure(command, current);
@@ -1971,6 +2026,26 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     const replay = this.replay(command);
     if (replay) {
+      if (replay.taskId !== current.id) return denied("IDEMPOTENCY_MISMATCH", current);
+      if (typed && (command.command === "approve" || command.command === "submit")) {
+        const ref =
+          command.command === "approve" ? command.expectedHandoff : command.submittedHandoff;
+        const receipt = await this.env.DB.prepare(
+          "SELECT artifact_id,artifact_version AS version,sha256,kind FROM typed_task_handoffs WHERE org_id=? AND task_id=? AND " +
+            (command.command === "approve" ? "approve_key=?" : "submit_key=?"),
+        )
+          .bind(command.orgId, current.id, command.idempotencyKey)
+          .first<HandoffRef & { kind: string }>();
+        if (
+          !ref ||
+          !receipt ||
+          receipt.artifact_id !== ref.artifact_id ||
+          receipt.version !== ref.version ||
+          receipt.sha256 !== ref.sha256 ||
+          (command.submittedHandoff && receipt.kind !== command.submittedHandoff.kind)
+        )
+          return denied("IDEMPOTENCY_MISMATCH", current);
+      }
       if (replay.decision === "ALLOW") {
         await this.publishStaged(command);
         if (command.command === "ack" && replay.state === "ACKNOWLEDGED") {
@@ -2317,11 +2392,17 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     try {
       await this.ensureOutboxAlarm();
-      await this.projectUpdate(command.orgId, row);
+      await this.projectUpdate(
+        command.orgId,
+        row,
+        change.reason === "ALLOWED" ? command : undefined,
+      );
     } catch (error) {
       this.ctx.storage.transactionSync(() => {
         applied.undo?.();
       });
+      if (storageText(error).includes("HANDOFF_EVIDENCE_INVALID"))
+        return denied("HANDOFF_EVIDENCE_INVALID", before);
       if (storageText(error).includes("TENANT_MISMATCH")) {
         return denied("TENANT_BOUNDARY", before);
       }
@@ -2772,13 +2853,76 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
   }
 
-  private async projectUpdate(orgId: string, row: TaskRow): Promise<void> {
-    const result = await this.env.DB.prepare(
-      `UPDATE tasks
+  private async projectUpdate(orgId: string, row: TaskRow, command?: TaskCommand): Promise<void> {
+    const db = this.env.DB;
+    const steps: D1PreparedStatement[] = [];
+    const typed =
+      command &&
+      this.ctx.storage.sql
+        .exec<{ work_kind: string | null }>(
+          "SELECT work_kind FROM dag_nodes WHERE task_id=?",
+          row.id,
+        )
+        .toArray()[0]?.work_kind;
+    if (
+      typed &&
+      command?.command === "submit" &&
+      command.submittedHandoff &&
+      row.state === "REVIEW"
+    ) {
+      const h = command.submittedHandoff;
+      steps.push(
+        db
+          .prepare(
+            "INSERT INTO typed_task_handoffs(org_id,room_id,task_id,task_version,artifact_id,artifact_version,sha256,kind,submitter,pr_head,submit_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+          )
+          .bind(
+            orgId,
+            row.room_id,
+            row.id,
+            row.version,
+            h.artifact_id,
+            h.version,
+            h.sha256,
+            h.kind,
+            command.actorId,
+            h.prHead ?? null,
+            command.idempotencyKey,
+          ),
+      );
+    } else if (
+      typed &&
+      command?.command === "approve" &&
+      command.expectedHandoff &&
+      row.state === "APPROVED"
+    ) {
+      const h = command.expectedHandoff;
+      steps.push(
+        db
+          .prepare(
+            "UPDATE typed_task_handoffs SET approved_by=?,approved_at=?,approve_key=? WHERE org_id=? AND task_id=? AND artifact_id=? AND artifact_version=? AND sha256=? AND approved_by IS NULL AND task_version=(SELECT MAX(task_version) FROM typed_task_handoffs WHERE org_id=? AND task_id=?)",
+          )
+          .bind(
+            command.actorId,
+            row.updated_at,
+            command.idempotencyKey,
+            orgId,
+            row.id,
+            h.artifact_id,
+            h.version,
+            h.sha256,
+            orgId,
+            row.id,
+          ),
+      );
+    }
+    const update = db
+      .prepare(
+        `UPDATE tasks
        SET state = ?, assignee_id = ?, handoff_count = ?, human_review_required = ?,
            pause_reason = ?, completion_policy = ?, correlation_id = ?, version = ?, updated_at = ?
        WHERE org_id = ? AND id = ?`,
-    )
+      )
       .bind(
         row.state,
         row.assignee_id,
@@ -2791,8 +2935,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
         row.updated_at,
         orgId,
         row.id,
-      )
-      .run();
+      );
+    const results = await db.batch([...steps, update]);
+    const result = results[results.length - 1]!;
     if (result.meta.changes !== 1) {
       throw new Error("TASK_PROJECTION_MISMATCH");
     }
@@ -3434,6 +3579,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       response_json TEXT NOT NULL,
       PRIMARY KEY (actor_id, idempotency_key)
     )`);
+    this.addColumnIfMissing("dag_nodes", "work_kind", "TEXT");
     this.addColumnIfMissing("tasks", "completion_policy", "TEXT NOT NULL DEFAULT 'NONE'");
     this.addColumnIfMissing("tasks", "correlation_id", "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing("event_outbox", "attempts", "INTEGER NOT NULL DEFAULT 0");

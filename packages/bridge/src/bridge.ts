@@ -544,6 +544,7 @@ export class RoomAgentBridge {
 
   private eligible(roomId: string, task: McpTaskItem): boolean {
     return (
+      (task.work_kind === undefined || task.work_kind === "coding") &&
       this.roomIds.includes(roomId) &&
       !task.blocked_by?.length &&
       CLAIMABLE_TASK_STATES.has(task.state.toUpperCase()) &&

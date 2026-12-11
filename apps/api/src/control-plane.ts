@@ -1,3 +1,4 @@
+import { isHandoffRef, artifactExpectations, type WorkKind } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import {
   createId,
@@ -1195,82 +1196,104 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
-  return mutate(c, actor.actorId, `task:${taskId ?? "create"}`, async () => {
-    const body = await readBody(
-      c,
-      taskId
-        ? ["command", "assignee_id"]
-        : ["title", "objective", "room_id", "assignee_id", "depends_on", "completion_policy"],
-    );
-    if (!body.ok) {
-      return body.failure;
-    }
-    const command = taskId ? body.value.command : "create";
-    if (typeof command !== "string" || !TASK_COMMANDS.has(command)) {
-      return failure(400, "INVALID_INPUT", "Task command is not valid.");
-    }
-    const policy = body.value.completion_policy;
-    if (
-      policy !== undefined &&
-      policy !== null &&
-      (typeof policy !== "string" || !isTaskCompletionPolicy(policy))
-    ) {
-      return failure(400, "INVALID_INPUT", "Completion policy is not valid.");
-    }
-    const depends = body.value.depends_on;
-    const dependsOn = Array.isArray(depends)
-      ? depends.filter((item): item is string => typeof item === "string")
-      : [];
-    if (Array.isArray(depends) && dependsOn.length !== depends.length) {
-      return failure(400, "INVALID_INPUT", "Dependencies are not valid.");
-    }
-    if (actor.actorType === "employee") {
-      const scope = TASK_SCOPE[command] ?? "";
-      const checked = await c.env.AGENT.getByName(`agent:${actor.orgId}:${actor.actorId}`).verify({
-        orgId: actor.orgId,
-        employeeId: actor.actorId,
-        token: actor.token,
-        scope,
-      });
-      if (checked.decision !== "ALLOW") {
-        return failure(403, checked.reason, "Task command was rejected.");
+  const body = await readBody(
+    c,
+    taskId
+      ? ["command"]
+      : ["title", "objective", "room_id", "assignee_id", "depends_on", "completion_policy"],
+    taskId ? ["assignee_id", "expected_handoff"] : [],
+  );
+  if (!body.ok) {
+    return c.json(body.failure.body, body.failure.status as 400);
+  }
+  return mutate(
+    c,
+    actor.actorId,
+    `task:${taskId ?? "create"}`,
+    async () => {
+      const command = taskId ? body.value.command : "create";
+      if (typeof command !== "string" || !TASK_COMMANDS.has(command)) {
+        return failure(400, "INVALID_INPUT", "Task command is not valid.");
       }
-    }
-    const result = await c.env.TASK.getByName(`tasks:${actor.orgId}`).execute({
-      orgId: actor.orgId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      idempotencyKey: c.req.header("x-idempotency-key") ?? "",
-      command: command as "create",
-      taskId,
-      assigneeId: typeof body.value.assignee_id === "string" ? body.value.assignee_id : null,
-      title: typeof body.value.title === "string" ? body.value.title : null,
-      objective: typeof body.value.objective === "string" ? body.value.objective : null,
-      roomId: typeof body.value.room_id === "string" ? body.value.room_id : null,
-      dependsOn,
-      ...(typeof policy === "string" ? { completionPolicy: policy as TaskCompletionPolicy } : {}),
-    });
-    if (result.decision !== "ALLOW") {
-      const status =
-        result.reason === "TENANT_BOUNDARY"
-          ? 404
-          : result.reason === "INVALID_INPUT" || result.reason === "INVALID_TRANSITION"
-            ? 400
-            : 403;
-      return failure(status, result.reason, "Task command was rejected.");
-    }
-    return {
-      status: result.duplicate ? 200 : 201,
-      body: {
-        task_id: result.taskId,
-        state: result.state,
-        duplicate: result.duplicate,
-        handoff_count: result.handoffCount,
-        human_review_required: result.humanReviewRequired,
-        pause_reason: result.pauseReason,
-      },
-    };
-  });
+      const expectedHandoff = body.value.expected_handoff;
+      if (expectedHandoff !== undefined && actor.actorType !== "human")
+        return failure(403, "FORBIDDEN", "Only a human may approve this handoff.");
+      if (
+        expectedHandoff !== undefined &&
+        (command !== "approve" || !isHandoffRef(expectedHandoff) || actor.actorType !== "human")
+      )
+        return failure(
+          400,
+          "INVALID_INPUT",
+          "An exact artifact handoff is only accepted for human approval.",
+        );
+      const policy = body.value.completion_policy;
+      if (
+        policy !== undefined &&
+        policy !== null &&
+        (typeof policy !== "string" || !isTaskCompletionPolicy(policy))
+      ) {
+        return failure(400, "INVALID_INPUT", "Completion policy is not valid.");
+      }
+      const depends = body.value.depends_on;
+      const dependsOn = Array.isArray(depends)
+        ? depends.filter((item): item is string => typeof item === "string")
+        : [];
+      if (Array.isArray(depends) && dependsOn.length !== depends.length) {
+        return failure(400, "INVALID_INPUT", "Dependencies are not valid.");
+      }
+      if (actor.actorType === "employee") {
+        const scope = TASK_SCOPE[command] ?? "";
+        const checked = await c.env.AGENT.getByName(`agent:${actor.orgId}:${actor.actorId}`).verify(
+          {
+            orgId: actor.orgId,
+            employeeId: actor.actorId,
+            token: actor.token,
+            scope,
+          },
+        );
+        if (checked.decision !== "ALLOW") {
+          return failure(403, checked.reason, "Task command was rejected.");
+        }
+      }
+      const result = await c.env.TASK.getByName(`tasks:${actor.orgId}`).execute({
+        orgId: actor.orgId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        idempotencyKey: c.req.header("x-idempotency-key") ?? "",
+        command: command as "create",
+        taskId,
+        assigneeId: typeof body.value.assignee_id === "string" ? body.value.assignee_id : null,
+        title: typeof body.value.title === "string" ? body.value.title : null,
+        objective: typeof body.value.objective === "string" ? body.value.objective : null,
+        roomId: typeof body.value.room_id === "string" ? body.value.room_id : null,
+        dependsOn,
+        ...(isHandoffRef(expectedHandoff) ? { expectedHandoff } : {}),
+        ...(typeof policy === "string" ? { completionPolicy: policy as TaskCompletionPolicy } : {}),
+      });
+      if (result.decision !== "ALLOW") {
+        const status =
+          result.reason === "TENANT_BOUNDARY"
+            ? 404
+            : result.reason === "INVALID_INPUT" || result.reason === "INVALID_TRANSITION"
+              ? 400
+              : 403;
+        return failure(status, result.reason, "Task command was rejected.");
+      }
+      return {
+        status: result.duplicate ? 200 : 201,
+        body: {
+          task_id: result.taskId,
+          state: result.state,
+          duplicate: result.duplicate,
+          handoff_count: result.handoffCount,
+          human_review_required: result.humanReviewRequired,
+          pause_reason: result.pauseReason,
+        },
+      };
+    },
+    !!taskId && body.value.command === "approve",
+  );
 }
 
 async function task(c: Ctx): Promise<Response> {
@@ -1348,8 +1371,30 @@ async function task(c: Ctx): Promise<Response> {
       occurred_at: string;
       body: string;
     }>();
+  const planned = await c.env.DB.prepare(
+    "SELECT work_kind FROM task_plan_nodes WHERE org_id=? AND task_id=? AND room_id=?",
+  )
+    .bind(actor.orgId, taskId, row.room_id)
+    .first<{ work_kind: WorkKind | null }>();
+  const handoff = planned?.work_kind
+    ? await c.env.DB.prepare(
+        "SELECT artifact_id,artifact_version AS version,sha256,kind,CASE WHEN approved_by IS NULL THEN 'pending' ELSE 'approved' END AS approval FROM typed_task_handoffs WHERE org_id=? AND task_id=? AND room_id=? ORDER BY task_version DESC LIMIT 1",
+      )
+        .bind(actor.orgId, taskId, row.room_id)
+        .first()
+    : null;
   return c.json({
-    task: row,
+    task: {
+      ...row,
+      ...(planned
+        ? {
+            work_kind: planned.work_kind ?? "coding",
+            artifact_expectation: artifactExpectations[planned.work_kind ?? "coding"],
+            typed_handoff_required: planned.work_kind !== null,
+            artifact_handoff: handoff,
+          }
+        : {}),
+    },
     dependencies: dependencies.results.map((item) => item.depends_on),
     artifacts: artifactsForTask.results,
     reviews: reviews.results,
@@ -1993,6 +2038,7 @@ async function mutate(
   actorId: string,
   scope: string,
   run: () => Promise<{ status: number; body: unknown }>,
+  useTaskApprovalReplay = false,
 ): Promise<Response> {
   const orgId = c.req.param("orgId");
   const key = c.req.header("x-idempotency-key") ?? "";
@@ -2004,6 +2050,11 @@ async function mutate(
   if (charged.decision === "DENY") {
     const status = charged.reason === "THROTTLED" ? 429 : 404;
     return jsonError(c, status, charged.reason, "Request was rejected.");
+  }
+  // Do not replay an approval before TaskDO checks the exact artifact and current authority.
+  if (useTaskApprovalReplay) {
+    const result = await run();
+    return c.json(result.body, result.status as 200);
   }
   const claim = await stub.claimControlReplay({ orgId, actorId, key, scope });
   if (claim.state === "replay" && claim.body) {
@@ -2041,6 +2092,7 @@ async function mutate(
 async function readBody(
   c: Ctx,
   keys: string[],
+  optionalKeys: string[] = [],
 ): Promise<
   | { ok: true; value: Record<string, unknown> }
   | { ok: false; failure: { status: number; body: unknown } }
@@ -2071,7 +2123,10 @@ async function readBody(
   }
   const record = value as Record<string, unknown>;
   const present = Object.keys(record);
-  if (present.length !== keys.length || keys.some((key) => !present.includes(key))) {
+  if (
+    present.some((k) => !keys.includes(k) && !optionalKeys.includes(k)) ||
+    keys.some((key) => !present.includes(key))
+  ) {
     return { ok: false, failure: failure(400, "INVALID_INPUT", "Request body is not valid.") };
   }
   return { ok: true, value: record };

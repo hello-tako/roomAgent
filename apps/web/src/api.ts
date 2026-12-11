@@ -349,6 +349,16 @@ export function createTask(
 
 export interface TaskDetailResponse {
   task: {
+    work_kind?: "coding" | "media" | "support";
+    typed_handoff_required?: boolean;
+    artifact_expectation?: "reviewed_code" | "approved_media_file" | "support_draft_only";
+    artifact_handoff?: {
+      artifact_id: string;
+      version: number;
+      sha256: string;
+      kind: "file" | "github_pr";
+      approval: "pending" | "approved";
+    } | null;
     id: string;
     title: string;
     objective: string;
@@ -416,12 +426,25 @@ export function sendTaskCommand(
   taskId: string,
   command: string,
   assigneeId: string | null = null,
+  expected?: { artifact_id: string; version: number; sha256: string },
 ) {
   return requestJson<{ task_id: string; state: string; duplicate: boolean }>(
     `/orgs/${encodeURIComponent(orgId)}/tasks/${encodeURIComponent(taskId)}/commands`,
     {
       method: "POST",
-      body: { command, assignee_id: assigneeId },
+      body: {
+        command,
+        assignee_id: assigneeId,
+        ...(expected
+          ? {
+              expected_handoff: {
+                artifact_id: expected.artifact_id,
+                version: expected.version,
+                sha256: expected.sha256,
+              },
+            }
+          : {}),
+      },
       idempotencyKey: makeIdempotencyKey("tcmd"),
     },
   );

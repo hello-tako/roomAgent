@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { validateTaskPlan } from "../src/task-plan";
+import { validateTaskPlan, isHandoffRef, artifactExpectations } from "../src/task-plan";
 const n = (key: string, ...depends_on: string[]) => ({
   key,
   title: key,
@@ -8,6 +8,24 @@ const n = (key: string, ...depends_on: string[]) => ({
   suggested_paths: [],
 });
 describe("task plans", () => {
+  it("validates explicit role labels and exact artifact references without granting authority", () => {
+    expect(
+      validateTaskPlan([
+        { ...n("media"), work_kind: "media" },
+        { ...n("support", "media"), work_kind: "support" },
+      ]).ok,
+    ).toBe(true);
+    expect(validateTaskPlan([{ ...n("x"), work_kind: "admin" as "support" }]).ok).toBe(false);
+    expect(artifactExpectations.support).toBe("support_draft_only");
+    const h = { artifact_id: "art_" + "1".repeat(32), version: 1, sha256: "a".repeat(64) };
+    expect(isHandoffRef(h)).toBe(true);
+    for (const bad of [
+      { ...h, version: 0 },
+      { ...h, sha256: "invalid" },
+      { ...h, artifact_id: "actor" },
+    ])
+      expect(isHandoffRef(bad)).toBe(false);
+  });
   it("sorts an unordered diamond", () => {
     const p = validateTaskPlan([n("d", "b", "c"), n("b", "a"), n("c", "a"), n("a")]);
     expect(p.ok && p.sorted.map((x) => x.key)).toEqual(["a", "b", "c", "d"]);

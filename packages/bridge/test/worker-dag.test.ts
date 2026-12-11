@@ -211,6 +211,18 @@ describe("local Worker → MCP → bridge → real disposable runner", () => {
         objective: "Do not claim",
         idempotency_key: idem(),
       });
+      const mixed = await client.callTool<{ tasks: { id: string }[] }>("task_plan", {
+        room_id: room,
+        idempotency_key: idem(),
+        tasks: ["media", "support"].map((work_kind) => ({
+          key: work_kind,
+          title: "Do not execute with the coding bridge",
+          objective: "Non-coding handoff",
+          depends_on: [],
+          suggested_paths: [],
+          work_kind,
+        })),
+      });
       await bridge.start();
       const tasks = ["one", "two", "three"].map((key, i, a) => ({
         key,
@@ -230,6 +242,8 @@ describe("local Worker → MCP → bridge → real disposable runner", () => {
         expect(order, errors.slice(-3).join(" ")).toEqual(ids.slice(0, index + 1));
         const observed = await client.taskList({ room_id: room });
         expect(observed.tasks.find((t) => t.task_id === ordinary.task_id)?.assignee_id).toBeNull();
+        for (const { id } of mixed.tasks)
+          expect(observed.tasks.find((t) => t.task_id === id)?.assignee_id).toBeNull();
         for (const later of ids.slice(index + 1))
           expect(observed.tasks.find((t) => t.task_id === later)?.state).toBe("BLOCKED");
         // Explicit human review advances the server; no fabricated ready events.

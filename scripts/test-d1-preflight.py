@@ -135,6 +135,7 @@ class D1PreflightTests(unittest.TestCase):
                 "0021_agent_recovery.sql",
                 "0022_room_memory.sql",
                 "0023_kumiro_platform.sql",
+                "0024_typed_task_handoffs.sql",
             ],
         )
         for path in FILES[15:]:
