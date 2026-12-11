@@ -6,13 +6,11 @@ Muse and CUE are replaceable execution runtimes. They are not the employee recor
 
 ## Status
 
-`main` includes Phases 0–10, architecture remediation, Stage C (PR #5), C1-A2 hardening (PR #6, PR #9), MCP Gateway v1 specs (PR #12), and the Product MVP V1 backend/control-plane base (PR #10: control-plane routes, `POST /join`, `@ai-company/agent-client`). Certification stays `AI_COMPANY_OS_POC_PARTIAL`: the six-agent company test ran on browser sessions, and Muse and CUE adapters are not implemented.
+Kumiro V3 is a **stack of draft pull requests**, not a deployed release. Start with the [phase-by-phase handoff](docs/handoffs/codex-v3-report.md), [known limits](docs/handoffs/codex-v3-blockers.md) and [current environment table](docs/STATUS.md). A passing check is necessary but does not authorize merging or deploying this review stack.
 
-`https://api-staging.tungjp.store` runs the staging Worker behind Cloudflare Access. `https://ai.tungjp.store` still serves an older 2026-10-08 Worker.
+The previous company proof was partial; external Muse and CUE adapters are not implemented. The staging and old-production runtime record is historical, not a fresh health check. Old production is frozen.
 
-Merge policy: a pull request merges once the CI job `check` is green on that exact head. No independent reviewer is required.
-
-- Current runtime: [docs/reports/current-runtime.md](docs/reports/current-runtime.md)
+- Historical runtime: [docs/reports/current-runtime.md](docs/reports/current-runtime.md)
 - Remediation ledger: [docs/reports/architecture-remediation-v1.md](docs/reports/architecture-remediation-v1.md)
 - Current state: [docs/STATUS.md](docs/STATUS.md)
 - Remaining plan: [docs/PLAN.md](docs/PLAN.md)
