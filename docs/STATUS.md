@@ -1,10 +1,21 @@
 # Status
 
-## Merge policy
+## Kumiro V3 release candidate
+
+Reviewed in December 2026. The V3 branches are stacked **drafts for owner review**, not an applied release. Do not merge from an old auto-merge statement. [Phase evidence](handoffs/codex-v3-report.md), [known limits](handoffs/codex-v3-blockers.md), [owner deployment and rollback runbook](deploy/kumiro-dev-runbook.md).
+
+| Environment            | Surface/endpoint                                                                                    | Verified by this stack                                                                                                                    |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Local                  | Separate loopback API, landing, Console and internal app; see `packages/domain/src/brand.ts`        | Synthetic workerd/MCP, git worktrees, browser captures, mobile Lighthouse and dry-runs; no external service used for execution.           |
+| Staging (tungjp.store) | Existing staging API/Console/landing and isolated staging resources                                 | Existing config bundled locally. No live health, Access policy, D1 version, credentials or remote smoke asserted here.                    |
+| prod-kumiro            | Proposed `kumiro.dev`, `www.kumiro.dev`, `console.kumiro.dev`, `admin.kumiro.dev`, `api.kumiro.dev` | New names/configs only. D1 UUID is a placeholder; DNS, certificates, Access, secrets and data must be independently provisioned/verified. |
+| Legacy production      | `ai.tungjp.store` and its existing resources                                                        | **Frozen.** No changes, probes, migrations, data transfers or cleanup in this effort.                                                     |
+
+## Archived merge policy (earlier work; not authorization for this stack)
 
 Decided by the repository owner on 2026-12-09. A pull request merges itself once the CI job `check` is green on that exact head. No independent reviewer (Muse or anyone else) is required, and source changes need no separate human mutation approval. Technical safety rules at the end of this file still apply.
 
-## Current state
+## Previously recorded repository state (not a current verification)
 
 Recorded: 2026-12-09.
 
@@ -14,7 +25,7 @@ Recorded: 2026-12-09.
 - PR [#10](https://github.com/hello-tako/roomAgent/pull/10) (Product MVP V1, P11–P16) is a draft work in progress.
 - Live C1 bootstrap, C2 smoke and production certification have not been run. Certification stays `AI_COMPANY_OS_POC_PARTIAL`. Muse and CUE adapters are not implemented.
 
-## Current runtime
+## Previously recorded runtime (not a new live check)
 
 Last observed: 2026-10-10. Re-observe before any deploy. Detail: [current-runtime.md](reports/current-runtime.md).
 

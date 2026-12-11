@@ -2,7 +2,7 @@
 
 `kumiro-bridge` is a local daemon/CLI (`@ai-company/bridge`, Node 20+, ESM) that connects an employee identity on your developer machine to a Kumiro MCP gateway. When the owner assigns tasks in the Console, the bridge automatically:
 
-1. Connects to the real-time WebSocket stream (`GET /orgs/:orgId/agents/:employeeId/stream?resume_from=<seq>`) as its primary notification path so assigned tasks, cancellations, lease warnings, and artifact merge events arrive in under 2 seconds. If the WebSocket errors or disconnects, the bridge automatically falls back to `room_wait` long-polling and reconnects the WebSocket with exponential backoff (1 s → 30 s with jitter).
+1. Connects to the real-time WebSocket stream (`GET /orgs/:orgId/agents/:employeeId/stream?resume_from=<seq>`) as its primary notification path so assigned tasks, cancellations, lease warnings, and artifact merge events can arrive without waiting for the next poll; this is not a hosted latency guarantee. If the WebSocket errors or disconnects, the bridge automatically falls back to `room_wait` long-polling and reconnects the WebSocket with exponential backoff (1 s → 30 s with jitter).
 2. Claims each assigned task (`task_claim`) and acquires file leases (`lease_acquire`).
 3. Creates an isolated `git worktree` (`agent/<taskId>`) branched from `origin/<default_branch>`.
 4. Writes `.roomagent/prompt.md` (excluded via `.git/info/exclude`) and spawns your configured AI CLI (`gemini`, `claude`, or `codex`) without a shell (`shell: false`).
@@ -27,7 +27,7 @@ Run directly via pnpm or the package binary:
 ```bash
 pnpm --filter @ai-company/bridge exec kumiro-bridge --help
 # or directly:
-node packages/bridge/bin/kumiro-bridge.mjs --help
+node packages/bridge/bin/roomagent-bridge.mjs --help
 ```
 
 ---
@@ -81,9 +81,9 @@ Example `~/.config/roomagent/bridge.config.json`:
   "maxConcurrent": 2,
   "agent": "gemini",
   "agents": {
-    "gemini": "gemini -y -p {prompt_file}",
-    "claude": "claude --dangerously-skip-permissions -p {prompt_file}",
-    "codex": "codex exec --full-auto -f {prompt_file}"
+    "gemini": ["./bin/gemini-task", "{prompt_file}"],
+    "claude": ["./bin/claude-task", "{prompt_file}"],
+    "codex": ["./bin/codex-task", "{prompt_file}"]
   },
   "agentTimeoutMs": 2700000,
   "agentEnvDenylist": ["AWS_*"],
@@ -93,6 +93,8 @@ Example `~/.config/roomagent/bridge.config.json`:
   }
 }
 ```
+
+The three runner paths above are examples of operator-provided wrappers, not files shipped by this repository. Configure an absolute path to an audited local wrapper if your runner does not resolve a relative path from its task worktree. Pass the prompt file as an argument; use your CLI’s least-privilege approval/sandbox settings and do not forward secrets into agent subprocesses.
 
 ### Supported environment variables
 
