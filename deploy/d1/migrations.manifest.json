@@ -84,6 +84,10 @@
     {
       "name": "0021_agent_recovery.sql",
       "sha256": "dc3024ba24e52e72c17a2cbe8148f64f9a4518a51a818de27bda6e7a120216bf"
+    },
+    {
+      "name": "0022_room_memory.sql",
+      "sha256": "84ab660f5ba1d68eb7a6315607e01f34e796256d7d02e14bca1e0792a6787f9f"
     }
   ]
 }

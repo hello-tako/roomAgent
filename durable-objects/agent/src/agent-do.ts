@@ -112,6 +112,7 @@ export interface SweepResult {
 
 export type AgentStreamEventType =
   | "task.assigned"
+  | "memory.summary_due"
   | "task.updated"
   | "task.cancelled"
   | "room.message"
@@ -261,6 +262,7 @@ const STREAM_MAX_MISSED_PONGS = 2;
 const STREAM_MAX_CONNECTIONS = 3;
 const STREAM_EVENT_TYPES = new Set<AgentStreamEventType>([
   "task.assigned",
+  "memory.summary_due",
   "task.updated",
   "task.cancelled",
   "room.message",

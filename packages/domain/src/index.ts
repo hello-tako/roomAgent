@@ -111,3 +111,4 @@ export {
   pathCoveredByGlobs,
 } from "./lease";
 export { validateTaskPlan, type PlanNode, type PlanValidation } from "./task-plan";
+export { redactSecrets } from "./redact";

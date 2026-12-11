@@ -121,6 +121,18 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/rooms/:roomId", (c) => room(c));
   app.post("/orgs/:orgId/rooms/:roomId/members", (c) => addMember(c));
   app.post("/orgs/:orgId/rooms/:roomId/messages", (c) => postMessage(c));
+  app.get("/orgs/:orgId/rooms/:roomId/memory", async (c) => {
+    const actor = await requireHuman(c, "room.read");
+    if (!actor.ok) return actor.response;
+    const roomId = c.req.param("roomId");
+    if (!isId(roomId, "room")) return jsonError(c, 404, "NOT_FOUND", "Room not found.");
+    const memory = await c.env.ROOM.getByName(`room:${actor.orgId}:${roomId}`).memory(
+      { orgId: actor.orgId, roomId, actorType: "human", actorId: actor.human.userId },
+      true,
+    );
+    if (memory.decision !== "ALLOW") return jsonError(c, 403, memory.reason, "Memory unavailable.");
+    return c.json({ notes: memory.notes });
+  });
   app.get("/orgs/:orgId/rooms/:roomId/events", (c) => roomEvents(c));
   app.get("/orgs/:orgId/tasks", (c) => tasks(c));
   app.post("/orgs/:orgId/tasks", (c) => createTask(c));
