@@ -834,6 +834,32 @@ export class AgentDO extends DurableObject<AgentEnv> {
       });
     return { reason: "ALLOWED", duplicate: !changed.added };
   }
+  /** Trusted server-only RPC. Both the platform allowlist and audited receipt must still exist. */
+  async resetPlatformRecovery(input: {
+    orgId: string;
+    employeeId: string;
+    adminEmail: string;
+    idempotencyKey: string;
+  }) {
+    if (!this.same(input.orgId, input.employeeId)) return { reason: "TENANT_BOUNDARY" };
+    const auth = await this.env.DB.prepare(
+      "SELECT 1 AS ok FROM platform_admins a JOIN platform_audit e ON e.actor=a.email WHERE a.email=? AND e.idem=? AND e.org_id=? AND e.target=? AND e.action='agent.reset.requested'",
+    )
+      .bind(input.adminEmail, input.idempotencyKey, input.orgId, input.employeeId)
+      .first();
+    if (!auth) return { reason: "FORBIDDEN" };
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS platform_resets(id TEXT PRIMARY KEY)");
+      const changed = this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO platform_resets(id) VALUES(?)",
+        JSON.stringify([input.adminEmail, input.idempotencyKey]),
+      );
+      if (changed.rowsWritten)
+        this.ctx.storage.sql.exec("UPDATE recovery SET failures='[]',cooldown_until=0 WHERE id=1");
+    });
+    await this.projectRecovery(input.orgId, input.employeeId);
+    return { reason: "ALLOWED" };
+  }
   async resetRecovery(input: { orgId: string; employeeId: string; userId: string }) {
     if (!this.same(input.orgId, input.employeeId)) return { reason: "TENANT_BOUNDARY" };
     const auth = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({

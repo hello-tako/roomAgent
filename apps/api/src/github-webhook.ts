@@ -1,3 +1,4 @@
+import { recordHealth } from "./platform-control";
 import type { Context, Hono } from "hono";
 import type { RoomDO } from "@ai-company/room";
 import type { GitHubAppEnvironment } from "./github-client";
@@ -86,6 +87,7 @@ async function handleGitHubWebhook(
       c.req.header("x-hub-signature-256") ?? null,
     ))
   ) {
+    await recordHealth(c.env.DB, "signature_errors");
     return c.json({ error: { code: "WEBHOOK_SIGNATURE_INVALID" } }, 401);
   }
 

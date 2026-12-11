@@ -1,3 +1,4 @@
+import { socketHref } from "../lib/api-origin";
 import { MemoryPanel } from "./RecoveryPanels";
 import { RoomConnection, type RoomEvent, type RoomSnapshot } from "@ai-company/agent-client";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -213,8 +214,9 @@ export function RoomTimeline({
   useEffect(() => {
     const human = getHuman();
     if (!human) return;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket`;
+    const wsUrl = socketHref(
+      `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket`,
+    );
 
     const conn = new RoomConnection({
       url: wsUrl,

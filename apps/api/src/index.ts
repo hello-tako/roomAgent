@@ -1,3 +1,6 @@
+import { registerWaitlist } from "./public-waitlist";
+import { registerPlatformAdmin } from "./platform-admin";
+import { controls, recordHealth } from "./platform-control";
 import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono } from "hono";
@@ -53,6 +56,29 @@ app.use("*", async (c, next) => {
       },
       403,
     );
+  }
+  const identityPath = /^\/orgs\/(org_[a-f0-9]{32})(?:\/|$)/.exec(c.req.path);
+  if (identityPath?.[1]) {
+    const flags = await controls(c.env.DB, identityPath[1]);
+    const path = c.req.path,
+      method = c.req.method;
+    if (
+      flags.locked ||
+      (!flags.signup && method === "POST" && /\/join-codes$/.test(path)) ||
+      (!flags.memory && /\/memory(?:\/|$)/.test(path)) ||
+      (!flags.dag && /\/(graph|unblock|cancel-subtree)$/.test(path))
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "PLATFORM_POLICY",
+            message: "This operation is unavailable.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
   }
   await next();
   if (c.res.status !== 101) {
@@ -454,6 +480,8 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
   return stub.fetch(c.req.raw);
 });
 
+registerWaitlist(app);
+registerPlatformAdmin(app);
 registerArtifactRoutes(app);
 registerGovernanceRoutes(app);
 registerHumanBootstrapRoutes(app);
@@ -479,6 +507,7 @@ app.notFound((c) =>
 );
 
 app.onError((error, c) => {
+  c.executionCtx.waitUntil(recordHealth(c.env.DB, "api_errors").catch(() => {}));
   const requestId = c.get("requestId") ?? requestIdFrom(undefined);
   console.log(
     JSON.stringify({
