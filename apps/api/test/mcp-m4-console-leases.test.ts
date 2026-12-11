@@ -153,10 +153,87 @@ describe("M4 console leases endpoint", () => {
     expect(nonmemberRes.status).toBe(403);
     expect(await nonmemberRes.json()).toMatchObject({ error: { code: "FORBIDDEN" } });
 
+    // Seed a real peer-room lease via its member before checking the aggregate.
+    const peerRoom = fixture.rooms[1]!;
+    const peer = fixture.employees.find((person) => peerRoom.member_ids.includes(person.id))!;
+    const peerDetail = await SELF.fetch(`https://example.test/orgs/${orgId}/employees/${peer.id}`, {
+      headers: humanHeaders,
+    });
+    const peerPerms = ((await peerDetail.json()) as { permissions: string[] }).permissions;
+    const peerJoin = await SELF.fetch(
+      `https://example.test/orgs/${orgId}/employees/${peer.id}/join-codes`,
+      {
+        method: "POST",
+        headers: {
+          ...humanHeaders,
+          "content-type": "application/json",
+          "x-idempotency-key": "m4_peer_room_code",
+        },
+        body: JSON.stringify({
+          scopes: ["room.read", "task.read", "task.accept", "task.create"].filter((x) =>
+            peerPerms.includes(x),
+          ),
+          ttl_seconds: 600,
+        }),
+      },
+    );
+    const peerCode = ((await peerJoin.json()) as { code: string }).code;
+    const peerAuth = (
+      await mcpCall(
+        "room_join",
+        {
+          join_code: peerCode,
+          display_name: peer.display_name,
+          client: { name: "vitest", version: "1.0.0" },
+        },
+        {},
+      )
+    ).json.result!.structuredContent!;
+    const peerHeaders = {
+      authorization: "Bearer " + String(peerAuth.bearer),
+      "x-employee-id": peer.id,
+    };
+    const peerTask = (
+      await mcpCall(
+        "task_create",
+        {
+          room_id: peerRoom.id,
+          title: "Peer lease",
+          objective: "Aggregate isolation",
+          idempotency_key: "m4_peer_task",
+        },
+        peerHeaders,
+      )
+    ).json.result!.structuredContent!;
+    const peerLease = (
+      await mcpCall(
+        "lease_acquire",
+        {
+          task_id: peerTask.task_id,
+          repo: "acme/demoapp",
+          paths: ["other/**"],
+          ttl_s: 300,
+          idempotency_key: "m4_peer_lease",
+        },
+        peerHeaders,
+      )
+    ).json.result!.structuredContent!;
+    expect(peerLease.lease_id).toMatch(/^lse_/);
+    const orgList = await SELF.fetch(`https://example.test/orgs/${orgId}/leases`, {
+      headers: humanHeaders,
+    });
+    expect(
+      ((await orgList.json()) as { leases: Array<{ lease_id: string }> }).leases.map(
+        (l) => l.lease_id,
+      ),
+    ).toEqual(expect.arrayContaining([leaseId, peerLease.lease_id]));
     const unscopedRes = await SELF.fetch(`https://example.test/orgs/${orgId}/leases`, {
       headers: agentHeaders,
     });
-    expect(unscopedRes.status).toBe(403);
-    expect(await unscopedRes.json()).toMatchObject({ error: { code: "ROOM_SCOPE_REQUIRED" } });
+    expect(unscopedRes.status).toBe(200);
+    const available = (await unscopedRes.json()) as {
+      leases: Array<{ lease_id: string; room_id: string }>;
+    };
+    expect(available.leases.map((l) => [l.lease_id, l.room_id])).toEqual([[leaseId, roomId]]);
   });
 });

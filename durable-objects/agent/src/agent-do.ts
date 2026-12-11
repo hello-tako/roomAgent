@@ -1082,7 +1082,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     )
       .bind(at, command.orgId, command.sessionId)
       .run();
-    this.closeSockets("SESSION_REVOKED");
+    this.closeSockets("SESSION_REVOKED", command.sessionId);
     return { decision: "ALLOW", reason: "ALLOWED", sessionId: command.sessionId };
   }
 
@@ -1168,7 +1168,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
       scope: "",
     });
     if (live.decision === "DENY") {
-      this.closeSockets(live.reason);
+      this.closeSocket(ws, live.reason);
       return;
     }
     if (parsed.type === "heartbeat") {
@@ -1218,7 +1218,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
       scope: "",
     });
     if (live.decision === "DENY") {
-      this.closeSockets(live.reason);
+      this.closeSocket(ws, live.reason);
       return;
     }
     const now = Date.now();
@@ -2089,10 +2089,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
       .filter((socket) => socket.readyState === WebSocket.OPEN && !!readStreamAttachment(socket));
   }
 
-  private closeSockets(reason: string): void {
+  private closeSocket(socket: WebSocket, reason: string): void {
+    this.send(socket, agentEnvelope("session.revoked", { reason }));
+    socket.close(4001, "session.revoked");
+  }
+
+  private closeSockets(reason: string, sessionId?: string): void {
     for (const socket of this.ctx.getWebSockets()) {
-      this.send(socket, agentEnvelope("session.revoked", { reason }));
-      socket.close(4001, "session.revoked");
+      const session = readStreamAttachment(socket) ?? readAttachment(socket);
+      if (!sessionId || session?.sessionId === sessionId) this.closeSocket(socket, reason);
     }
   }
 

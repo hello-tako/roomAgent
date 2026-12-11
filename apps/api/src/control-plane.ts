@@ -1340,9 +1340,6 @@ async function leases(c: Ctx): Promise<Response> {
     return jsonError(c, 400, "INVALID_INPUT", "Repository is not valid.");
   }
   if (principal.actorType === "employee") {
-    if (!roomId) {
-      return jsonError(c, 403, "ROOM_SCOPE_REQUIRED", "A room filter is required.");
-    }
     const result = await c.env.TASK.getByName(`tasks:${orgId}`).listLeases({
       orgId,
       employeeId: principal.actorId,

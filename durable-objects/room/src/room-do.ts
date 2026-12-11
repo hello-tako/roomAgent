@@ -782,12 +782,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
       } else {
         this.resetTurnCap();
       }
-      await this.pushRoomMessageToMembers(
-        command.orgId,
-        command.roomId,
-        command.actorType,
-        command.actorId,
-        published.event,
+      this.ctx.waitUntil(
+        this.pushRoomMessageToMembers(
+          command.orgId,
+          command.roomId,
+          command.actorType,
+          command.actorId,
+          published.event,
+        ).catch(() => {
+          console.warn("room.message notification fanout failed");
+        }),
       );
     }
     return published;
@@ -822,7 +826,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       task_id: typeof event.data.task_id === "string" ? event.data.task_id : null,
       at: typeof event.data.at === "string" ? event.data.at : new Date().toISOString(),
     };
-    await Promise.allSettled(
+    const deliveries = await Promise.allSettled(
       targets.map((employeeId) =>
         this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
           orgId,
@@ -832,6 +836,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }),
       ),
     );
+    if (deliveries.some((result) => result.status === "rejected"))
+      console.warn("room.message notification delivery failed");
   }
 
   async publishTask(command: RoomTaskCommand): Promise<RoomMutation> {
