@@ -80,6 +80,10 @@
     {
       "name": "0020_task_plans.sql",
       "sha256": "b36e4bba1e64c4c520e3e3595964e1a41b4820a72a417a04b40a600bee6bb8b9"
+    },
+    {
+      "name": "0021_agent_recovery.sql",
+      "sha256": "dc3024ba24e52e72c17a2cbe8148f64f9a4518a51a818de27bda6e7a120216bf"
     }
   ]
 }

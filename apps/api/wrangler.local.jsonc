@@ -2,6 +2,7 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "ai-company-os-api-local",
   "main": "src/index.ts",
+  "triggers": { "crons": ["* * * * *"] },
   "compatibility_date": "2026-10-08",
   // Local product fixture only. Do not deploy this config.
   "vars": {

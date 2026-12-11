@@ -194,6 +194,9 @@ importers:
       '@ai-company/organization':
         specifier: workspace:*
         version: link:../organization
+      '@ai-company/policy':
+        specifier: workspace:*
+        version: link:../../packages/policy
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20261008.1
@@ -267,6 +270,9 @@ importers:
       '@ai-company/organization':
         specifier: workspace:*
         version: link:../organization
+      '@ai-company/policy':
+        specifier: workspace:*
+        version: link:../../packages/policy
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20261008.1

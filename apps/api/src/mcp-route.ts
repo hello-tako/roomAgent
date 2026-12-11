@@ -158,6 +158,7 @@ const sessionArgSchema = {
 };
 
 type McpErrorCode =
+  | "AGENT_COOLDOWN"
   | "DAG_INVALID"
   | "DAG_CYCLE"
   | "DEPENDENCY_PENDING"
@@ -318,6 +319,8 @@ function mapRoomDeny(reason: string): { code: McpErrorCode; message: string } {
 
 function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
   switch (reason) {
+    case "AGENT_COOLDOWN":
+      return { code: "AGENT_COOLDOWN", message: "Employee is temporarily unavailable." };
     case "ROOM_PAUSED":
       return { code: "ROOM_PAUSED", message: "Room is paused." };
     case "LEASE_CONFLICT":
@@ -1718,6 +1721,10 @@ function buildMcpServer(
           idempotencyKey: args.idempotency_key,
         });
         if (claimed.decision !== "ALLOW") {
+          if (claimed.reason === "AGENT_COOLDOWN")
+            return toolErr("AGENT_COOLDOWN", "Employee is temporarily on cooldown.", undefined, {
+              reason: "AGENT_COOLDOWN",
+            });
           if (claimed.reason === "DEPENDENCY_PENDING")
             return toolErr("DEPENDENCY_PENDING", "Complete upstream tasks first.", undefined, {
               reason: claimed.reason,
@@ -2333,6 +2340,14 @@ function buildMcpServer(
             );
           }
           if (leaseCheck === "violation") {
+            await env.AGENT.getByName(
+              `agent:${employee.orgId}:${employee.employeeId}`,
+            ).recordOutcome({
+              orgId: employee.orgId,
+              employeeId: employee.employeeId,
+              outcome: "failure",
+              eventKey: `lease:${stored.artifactId}:${diff.headSha}`,
+            });
             return toolErr(
               "LEASE_SCOPE_VIOLATION",
               "Pull request changes files outside the submitter's lease for this task.",
@@ -2896,6 +2911,10 @@ export function registerMcpRoutes(
     }
 
     const employee = auth.state === "joined" ? auth.employee : null;
+    if (employee)
+      await c.env.AGENT.getByName(`agent:${employee.orgId}:${employee.employeeId}`).observeActivity(
+        { orgId: employee.orgId, employeeId: employee.employeeId },
+      );
 
     if (rpcMethod === "tools/call") {
       const params =

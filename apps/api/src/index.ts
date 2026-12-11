@@ -1,3 +1,4 @@
+import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono } from "hono";
 import { registerArtifactRoutes } from "./artifacts-route";
@@ -607,6 +608,9 @@ async function redeemJoin(
 }
 
 export default {
+  scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(sweepRecovery(env, event.scheduledTime));
+  },
   fetch: app.fetch.bind(app),
   queue: handleQueue,
 };

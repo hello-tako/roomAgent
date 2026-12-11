@@ -9,7 +9,8 @@
   "dependencies": {
     "@ai-company/agent": "workspace:*",
     "@ai-company/domain": "workspace:*",
-    "@ai-company/organization": "workspace:*"
+    "@ai-company/organization": "workspace:*",
+    "@ai-company/policy": "workspace:*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
