@@ -1276,10 +1276,21 @@ export class TaskDO extends DurableObject<TaskEnv> {
       if (input.onlyMine && row.employee_id !== input.employeeId) return false;
       return true;
     });
+    // An omitted room filter never grants organization-wide visibility to an employee.
+    // Check canonical membership once per room rather than trusting a stale projection.
+    const visibleRooms = new Set<string>();
+    if (!input.roomId) {
+      for (const room of new Set(filtered.map((row) => row.room_id))) {
+        if (room && (await this.checkRoomAuthority(input.orgId, room, input.employeeId)).isMember)
+          visibleRooms.add(room);
+      }
+    }
     return {
       decision: "ALLOW",
       reason: "ALLOWED",
-      leases: filtered.map(leaseRowToRecord),
+      leases: filtered
+        .filter((row) => input.roomId || (row.room_id && visibleRooms.has(row.room_id)))
+        .map(leaseRowToRecord),
     };
   }
 
@@ -1642,6 +1653,22 @@ export class TaskDO extends DurableObject<TaskEnv> {
             state: result.state,
           });
         }
+      }
+      if (
+        command.command === "assign" &&
+        result.state === "QUEUED" &&
+        current.assignee_id &&
+        command.assigneeId &&
+        current.assignee_id !== command.assigneeId
+      ) {
+        await this.notifyAgentStream(command.orgId, current.assignee_id, "task.cancelled", {
+          task_id: current.id,
+          room_id: current.room_id,
+          assignee_id: command.assigneeId,
+          title: current.title,
+          state: result.state,
+          reason: "REASSIGNED",
+        });
       }
       const streamTarget = command.command === "assign" ? command.assigneeId : current.assignee_id;
       if (streamTarget && result.state) {

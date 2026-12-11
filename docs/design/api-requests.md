@@ -31,3 +31,7 @@ The following additive API enhancements are requested for follow-up backend cycl
 7. **Editable Org Merge-Gate Policies & Subscription Billing (`/admin` Billing & `/settings` GitHub Policy)**
    - _Current behavior_: Hardened merge-gate defaults are displayed read-only and live quota counts are computed from active rooms/employees/leases.
    - _Requested_: `GET/PATCH /orgs/:orgId/policy` and `GET /orgs/:orgId/billing` + `POST /orgs/:orgId/billing/portal` for Stripe checkout & invoice history.
+
+For UI-only changes, classify all changed paths (including task, room, and agent Durable Objects) with
+`git diff --name-only -z BASE...HEAD | xargs -0 node scripts/check-backend-scope.mjs`.
+A nonzero exit indicates a backend path. Check the frontend allowlist separately.
