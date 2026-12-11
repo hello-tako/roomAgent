@@ -1,4 +1,4 @@
-# roomAgent robots.txt — Search & AI Generative Engine (GEO) friendly
+# Kumiro robots.txt — Search & AI Generative Engine (GEO) friendly
 User-agent: *
 Allow: /
 

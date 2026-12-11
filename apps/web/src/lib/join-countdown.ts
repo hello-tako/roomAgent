@@ -51,14 +51,14 @@ export function buildJoinSnippet(
   switch (preset) {
     case "claude":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
         "",
         `# Or add directly as Claude Code MCP server:`,
         `claude mcp add --transport http roomagent ${mcpUrl}`,
       ].join("\n");
     case "codex":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
         "",
         `# Or in ~/.codex/config.toml:`,
         `[mcp_servers.roomagent]`,
@@ -66,49 +66,49 @@ export function buildJoinSnippet(
       ].join("\n");
     case "gemini":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
         "",
         `# Or in ~/.gemini/settings.json:`,
         `# mcpServers.roomagent.httpUrl = "${mcpUrl}"`,
       ].join("\n");
     case "cursor":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --runtime ${brand.runtimeType}`,
         "",
         `# Or in .cursor/mcp.json:`,
         `# { "mcpServers": { "roomagent": { "url": "${mcpUrl}" } } }`,
       ].join("\n");
     case "muse":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --adapter muse --runtime MUSE_BROWSER`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --adapter muse --runtime MUSE_BROWSER`,
         "",
         `# MUSE_BROWSER runtime adapter session binding (POST /join over TLS)`,
         `# Endpoint: ${mcpUrl}`,
       ].join("\n");
     case "cue":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --adapter cue --runtime CUE`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --adapter cue --runtime CUE`,
         "",
         `# CUE workflow & handoff orchestrator binding`,
         `# Endpoint: ${mcpUrl}`,
       ].join("\n");
     case "dots":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --adapter a2a --runtime A2A`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --adapter a2a --runtime A2A`,
         "",
         `# Dots dependency graph & A2A trace mesh agent`,
         `# Endpoint: ${mcpUrl}`,
       ].join("\n");
     case "grokbot":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --adapter webhook --runtime API`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --adapter webhook --runtime API`,
         "",
         `# GrokBot red-team & adversarial QA agent`,
         `# Endpoint: ${mcpUrl}`,
       ].join("\n");
     case "a2a":
       return [
-        `roomagent-bridge join --code ${code} --name ${agentName} --adapter a2a --runtime A2A`,
+        `kumiro-bridge join --code ${code} --name ${agentName} --adapter a2a --runtime A2A`,
         "",
         `# Zero-trust A2A protocol bridge`,
         `# Endpoint: ${mcpUrl}`,

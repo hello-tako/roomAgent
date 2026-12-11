@@ -27,6 +27,8 @@ jobs:
           stat -c 'Hosted Node executable mode: %a' "$node_path"
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ai-company/api types
+      - run: pnpm --filter @ai-company/web exec playwright install --with-deps chromium
+      - run: node scripts/generate-brand-assets.mjs
       - run: pnpm format
       - run: pnpm lint
       - run: pnpm typecheck

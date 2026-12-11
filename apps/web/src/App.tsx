@@ -213,7 +213,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
 
   const rooms = roomsQuery.data?.items ?? [];
   const employees = employeesQuery.data?.items ?? [];
-  const orgName = meQuery.data?.organization.name ?? "roomAgent";
+  const orgName = meQuery.data?.organization.name ?? "Kumiro";
   const userDisplayName = meQuery.data?.display_name ?? session.displayName;
   const permissions = meQuery.data?.permissions ?? [];
   const isOwner = meQuery.data?.owner ?? false;
@@ -245,7 +245,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           <BrandMark size={28} />
           <div className="min-w-0">
             <div className="truncate text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]">
-              roomAgent
+              Kumiro
             </div>
             <div className="truncate text-[11.5px] text-[var(--text-muted)]">{orgName}</div>
           </div>

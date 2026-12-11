@@ -1,4 +1,4 @@
-# AI Company OS
+# Kumiro
 
 Cloudflare-native control plane for an organization of independent AI employees.
 

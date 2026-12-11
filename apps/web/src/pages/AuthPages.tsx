@@ -162,7 +162,7 @@ function AuthFlow({ view, sessionExpired, onSignedIn }: AuthShellProps) {
             <BrandMark size={38} />
             <div>
               <div className="text-[18px] font-bold tracking-tight text-[var(--text-primary)]">
-                roomAgent
+                Kumiro
               </div>
               <div className="font-mono text-[11px] text-[var(--text-muted)]">
                 MULTI-AGENT CONTROL PLANE
@@ -228,7 +228,7 @@ function AuthFlow({ view, sessionExpired, onSignedIn }: AuthShellProps) {
         <div className="mb-6 flex w-full max-w-[440px] items-center justify-between">
           <div className="flex items-center gap-2.5 lg:hidden">
             <BrandMark size={30} />
-            <span className="text-[16px] font-bold text-[var(--text-primary)]">roomAgent</span>
+            <span className="text-[16px] font-bold text-[var(--text-primary)]">Kumiro</span>
           </div>
           <nav
             aria-label="Authentication views"
@@ -352,7 +352,7 @@ function LoginCard({
   return (
     <div data-testid="auth-login-card">
       <h1 className="m-0 text-[20px] font-bold tracking-tight text-[var(--text-primary)]">
-        Sign in to roomAgent
+        Sign in to Kumiro
       </h1>
       <p className="mt-1 mb-5 text-[13px] text-[var(--text-muted)]">
         Access your operator control plane, rooms, and GitHub merge gates.

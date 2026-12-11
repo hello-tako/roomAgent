@@ -2,14 +2,14 @@
 
 :root {
   color-scheme: dark;
-  --landing-bg: #090b11;
+  --landing-bg: var(--k-ink);
   --landing-surface: #111520;
   --landing-surface-2: #161b29;
   --landing-border: #232a3d;
-  --landing-text: #f8fafc;
+  --landing-text: var(--k-cream);
   --landing-muted: #9aa5b8;
-  --landing-accent: #7c5cff;
-  --landing-accent-hover: #6d4aff;
+  --landing-accent: var(--k-indigo-400);
+  --landing-accent-hover: var(--k-indigo-300);
   --landing-cyan: #2dd4bf;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;

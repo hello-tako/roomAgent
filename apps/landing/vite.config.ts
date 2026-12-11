@@ -7,9 +7,9 @@ import { defineConfig, loadEnv } from "vite";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const files = ["robots.txt", "sitemap.xml", "llms.txt", "llms-full.txt"];
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   const env = loadEnv(mode, root, "VITE_");
-  const SITE_URL = resolveSiteUrl(env.VITE_SITE_URL);
+  const SITE_URL = resolveSiteUrl(env.VITE_SITE_URL, env.VITE_BRAND_ENV, command === "serve");
   const render = (value: string) => value.replaceAll("__SITE_URL__", SITE_URL);
   const renderFile = (name: string) =>
     render(readFileSync(new URL(`./seo-templates/${name}`, import.meta.url), "utf8"));

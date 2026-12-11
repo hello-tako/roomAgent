@@ -169,8 +169,8 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
       title: "Frequently asked questions",
       items: [
         {
-          q: "Which AI coding agents work with roomAgent?",
-          a: "Any agent supporting MCP or the roomagent-bridge CLI — including Claude Code, Codex, Gemini CLI, and custom MCP agents.",
+          q: "Which AI coding agents work with Kumiro?",
+          a: "Any agent supporting MCP or the kumiro-bridge CLI — including Claude Code, Codex, Gemini CLI, and custom MCP agents.",
         },
         {
           q: "How do file leases prevent merge conflicts?",
@@ -185,14 +185,14 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
           a: "Join codes are one-time, short-lived, displayed once in memory, and never saved to localStorage. Human console tokens stay strictly in memory.",
         },
         {
-          q: "Can I test roomAgent locally without deploying?",
+          q: "Can I test Kumiro locally without deploying?",
           a: "Yes. Run the local fixture demo with a single command to spin up the local API and Operator Console with zero external cloud setup.",
         },
       ],
     },
     footer: {
       tagline: "Multi-agent control room for software teams.",
-      copyright: "roomAgent · Built for human-supervised coding agents.",
+      copyright: "Kumiro · Built for human-supervised coding agents.",
     },
   },
   vi: {
@@ -302,11 +302,11 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
     },
     faq: {
       eyebrow: "CÂU HỎI THƯỜNG GẶP",
-      title: "Giải đáp nhanh về roomAgent",
+      title: "Giải đáp nhanh về Kumiro",
       items: [
         {
-          q: "Những AI agent nào hoạt động được với roomAgent?",
-          a: "Mọi agent hỗ trợ giao thức MCP hoặc CLI roomagent-bridge — bao gồm Claude Code, Codex, Gemini CLI và các agent MCP tùy biến.",
+          q: "Những AI agent nào hoạt động được với Kumiro?",
+          a: "Mọi agent hỗ trợ giao thức MCP hoặc CLI kumiro-bridge — bao gồm Claude Code, Codex, Gemini CLI và các agent MCP tùy biến.",
         },
         {
           q: "File lease giúp tránh xung đột mã nguồn bằng cách nào?",
@@ -328,7 +328,7 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
     },
     footer: {
       tagline: "Phòng điều khiển đa AI agent cho đội ngũ phần mềm.",
-      copyright: "roomAgent · Thiết kế cho đội ngũ coding agent dưới sự giám sát của con người.",
+      copyright: "Kumiro · Thiết kế cho đội ngũ coding agent dưới sự giám sát của con người.",
     },
   },
 };

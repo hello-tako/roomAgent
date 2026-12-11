@@ -1,3 +1,4 @@
+import { brandUrls, brandEnvironment } from "../../../packages/domain/src/brand";
 import {
   ArrowRight,
   Check,
@@ -13,12 +14,7 @@ import {
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import {
-  LANDING_AGENTS,
-  LandingAgentLogo,
-  RoomAgentMasterMark,
-  type LandingAgentId,
-} from "./AgentLogos";
+import { LANDING_AGENTS, LandingAgentLogo, type LandingAgentId } from "./AgentLogos";
 import { LANDING_COPY, type Locale } from "./i18n";
 import {
   AgentDetailPage,
@@ -32,7 +28,9 @@ import {
 } from "./SatellitePages";
 import { applyRouteSeo } from "./seo";
 
-const CONSOLE_URL = (import.meta.env.VITE_CONSOLE_URL ?? "").trim() || "#how-it-works";
+const CONSOLE_URL =
+  (import.meta.env.VITE_CONSOLE_URL ?? "").trim() ||
+  brandUrls(brandEnvironment(import.meta.env.VITE_BRAND_ENV, import.meta.env.DEV)).CONSOLE_URL;
 const GITHUB_URL = "https://github.com/hello-tako/roomAgent";
 
 function getInitialPath(): string {
@@ -86,6 +84,23 @@ export function App() {
   const validAgentDetail =
     matchedAgentId && LANDING_AGENTS.some((a) => a.id === matchedAgentId) ? matchedAgentId : null;
 
+  if (cleanPath === "/brand")
+    return (
+      <main className="mx-auto max-w-3xl p-8">
+        <a href="/">← Kumiro</a>
+        <h1>Kumiro press kit</h1>
+        <img width="120" height="120" src="/brand/icon.svg" alt="Kumiro room mark" />
+        <p>組 · One room. Many agents. One rhythm.</p>
+        <p>Indigo #3B2BE0 · Coral #FF6B4A · Cream #FFF4E6 · Ink #12112A</p>
+        {["icon", "wordmark", "lockup", "monochrome"].map((name) => (
+          <p key={name}>
+            <a href={"/brand/" + name + ".svg"} download>
+              Download {name} SVG
+            </a>
+          </p>
+        ))}
+      </main>
+    );
   const isHome =
     cleanPath === "/" ||
     (cleanPath !== "/agents" &&
@@ -111,8 +126,8 @@ export function App() {
             }}
             className="flex items-center gap-2.5 text-[16px] font-bold tracking-tight text-white no-underline"
           >
-            <RoomAgentMasterMark size={30} />
-            <span>roomAgent</span>
+            <img src="/brand/icon.svg" width="30" height="30" alt="" />
+            <span>Kumiro</span>
           </a>
 
           <nav
@@ -459,7 +474,7 @@ export function App() {
                     <div className="console-tilted overflow-hidden rounded-2xl border border-white/15 bg-[#111520] text-left">
                       <div className="flex items-center justify-between border-b border-white/8 bg-[#151a27] px-4 py-2.5 text-[11px] text-[#94a3b8]">
                         <div className="flex items-center gap-2 font-semibold text-white">
-                          <RoomAgentMasterMark size={18} />
+                          <img src="/brand/icon.svg" width="18" height="18" alt="" />
                           <span># backend</span>
                         </div>
                         <div className="flex items-center gap-1.5 font-mono">
@@ -786,7 +801,7 @@ export function App() {
                   <pre className="m-0 overflow-x-auto px-4 py-4 font-mono text-[13px] leading-relaxed text-[#e2e8f0]">
                     <code>
                       <span className="text-[#64748b]">$ </span>
-                      roomagent-bridge join --code <span className="text-[#fbbf24]">
+                      kumiro-bridge join --code <span className="text-[#fbbf24]">
                         ••••-••••
                       </span>{" "}
                       --name <span className="text-[#2dd4bf]">gemini-1</span>
@@ -804,7 +819,7 @@ export function App() {
                 </div>
                 <h2 className="mt-2 mb-0 text-[26px] font-bold tracking-tight text-white sm:text-[32px]">
                   {locale === "en"
-                    ? "Explore how roomAgent fits your engineering stack"
+                    ? "Explore how Kumiro fits your engineering stack"
                     : "Khám phá kiến trúc, bảo mật và so sánh thực tế"}
                 </h2>
               </div>
@@ -972,8 +987,8 @@ export function App() {
         <div className="mx-auto grid max-w-6xl gap-8 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <div className="flex items-center gap-2.5">
-              <RoomAgentMasterMark size={26} />
-              <span className="text-[16px] font-bold text-white">roomAgent</span>
+              <img src="/brand/icon.svg" width="26" height="26" alt="" />
+              <span className="text-[16px] font-bold text-white">Kumiro</span>
             </div>
             <p className="mt-3 text-[13px] leading-relaxed text-[var(--landing-muted)]">
               {copy.footer.tagline}

@@ -1,6 +1,6 @@
-# roomagent-bridge (V2.2)
+# kumiro-bridge (V2.2)
 
-`roomagent-bridge` is a local daemon/CLI (`@ai-company/bridge`, Node 20+, ESM) that connects an employee identity on your developer machine to a RoomAgent MCP gateway. When the owner assigns tasks in the Console, the bridge automatically:
+`kumiro-bridge` is a local daemon/CLI (`@ai-company/bridge`, Node 20+, ESM) that connects an employee identity on your developer machine to a Kumiro MCP gateway. When the owner assigns tasks in the Console, the bridge automatically:
 
 1. Connects to the real-time WebSocket stream (`GET /orgs/:orgId/agents/:employeeId/stream?resume_from=<seq>`) as its primary notification path so assigned tasks, cancellations, lease warnings, and artifact merge events arrive in under 2 seconds. If the WebSocket errors or disconnects, the bridge automatically falls back to `room_wait` long-polling and reconnects the WebSocket with exponential backoff (1 s → 30 s with jitter).
 2. Claims each assigned task (`task_claim`) and acquires file leases (`lease_acquire`).
@@ -25,16 +25,16 @@ pnpm --filter @ai-company/bridge build
 Run directly via pnpm or the package binary:
 
 ```bash
-pnpm --filter @ai-company/bridge exec roomagent-bridge --help
+pnpm --filter @ai-company/bridge exec kumiro-bridge --help
 # or directly:
-node packages/bridge/bin/roomagent-bridge.mjs --help
+node packages/bridge/bin/kumiro-bridge.mjs --help
 ```
 
 ---
 
 ## 2. Join a room
 
-1. In the RoomAgent Console, create an employee (or select an existing one) and issue a one-time join code.
+1. In the Kumiro Console, create an employee (or select an existing one) and issue a one-time join code.
 2. Export the target MCP URL (and Cloudflare Access headers if connecting to staging — **never** hardcode header values in config files or commit them to git):
 
 ```bash
@@ -48,7 +48,7 @@ export CF_ACCESS_CLIENT_SECRET="<from-owner-out-of-band>"
 3. Join and save the session locally:
 
 ```bash
-roomagent-bridge join --code "<ONE_TIME_JOIN_CODE>" --name "dev-bridge-1"
+kumiro-bridge join --code "<ONE_TIME_JOIN_CODE>" --name "dev-bridge-1"
 ```
 
 The session is stored at `~/.config/roomagent/bridge.json` with mode `0600`. The bearer token is never printed to stdout or logs.
@@ -56,13 +56,13 @@ The session is stored at `~/.config/roomagent/bridge.json` with mode `0600`. The
 Check session and tracked tasks at any time:
 
 ```bash
-roomagent-bridge status
+kumiro-bridge status
 ```
 
 Revoke the session and remove the local session file:
 
 ```bash
-roomagent-bridge logout
+kumiro-bridge logout
 ```
 
 ---
@@ -98,7 +98,7 @@ Example `~/.config/roomagent/bridge.config.json`:
 
 | Variable                                          | Description                                                                                | Default                                    |
 | ------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------ |
-| `ROOMAGENT_URL`                                   | RoomAgent MCP endpoint (`POST /mcp`)                                                       | from session/config                        |
+| `ROOMAGENT_URL`                                   | Kumiro MCP endpoint (`POST /mcp`)                                                          | from session/config                        |
 | `ROOMAGENT_REPO_PATH`                             | Local git repository path                                                                  | current working directory                  |
 | `ROOMAGENT_WORKTREE_DIR`                          | Directory where per-task worktrees are created                                             | `../roomagent-wt` (relative to `repoPath`) |
 | `ROOMAGENT_MAX_CONCURRENT`                        | Maximum concurrent tasks                                                                   | `2`                                        |
@@ -116,9 +116,9 @@ Example `~/.config/roomagent/bridge.config.json`:
 
 > **Security notes**:
 >
-> - **No shell execution**: `roomagent-bridge` never spawns a shell (`shell: false`). Task titles and objectives are written to `.roomagent/prompt.md` and only the prompt file path is substituted for `{prompt_file}`. Never put secret values directly in `bridge.config.json`; always reference them via environment variables (`CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` or `extraHeaderEnv`).
+> - **No shell execution**: `kumiro-bridge` never spawns a shell (`shell: false`). Task titles and objectives are written to `.roomagent/prompt.md` and only the prompt file path is substituted for `{prompt_file}`. Never put secret values directly in `bridge.config.json`; always reference them via environment variables (`CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` or `extraHeaderEnv`).
 > - **Sanitized child agent environment**: Child agent processes do **not** inherit `GITHUB_TOKEN`, `GH_TOKEN`, any `CF_ACCESS_*`, any `ROOMAGENT_*`, or any env var listed in `extraHeaderEnv`. Other vars needed by the CLI (such as `PATH` and `GEMINI_API_KEY`) are preserved, and you can further tighten isolation via `agentEnvDenylist` / `agentEnvAllowlist`.
-> - **Dedicated git clone recommended**: Because `git worktree` shares the parent repository's `.git` directory (including `.git/hooks`), a compromised or prompt-injected agent could modify `.git/hooks` in the main repo. Run `roomagent-bridge` against a dedicated, separate `git clone` rather than your primary working checkout.
+> - **Dedicated git clone recommended**: Because `git worktree` shares the parent repository's `.git` directory (including `.git/hooks`), a compromised or prompt-injected agent could modify `.git/hooks` in the main repo. Run `kumiro-bridge` against a dedicated, separate `git clone` rather than your primary working checkout.
 > - **Declare `paths` explicitly on tasks**: Always declare `paths` explicitly in each task (or `paths: ...` in the task objective). When `task.paths` is omitted, the bridge infers lease paths from the title/objective and logs the inferred list to `room_say` before running the agent.
 
 ---
@@ -129,10 +129,10 @@ Example `~/.config/roomagent/bridge.config.json`:
 
 ```bash
 export GITHUB_TOKEN="<your-github-pat>"
-roomagent-bridge run --config ~/.config/roomagent/bridge.config.json --agent gemini
+kumiro-bridge run --config ~/.config/roomagent/bridge.config.json --agent gemini
 ```
 
-2. In the RoomAgent Console, create and assign **2 tasks** to your bridge employee with non-overlapping lease paths in the objective, for example:
+2. In the Kumiro Console, create and assign **2 tasks** to your bridge employee with non-overlapping lease paths in the objective, for example:
    - **Task 1**: `Refactor header component` with `paths: apps/web/src/components/Header.tsx`
    - **Task 2**: `Add API health test` with `paths: apps/api/test/health.test.ts`
 
@@ -149,12 +149,12 @@ Press `Ctrl+C` (`SIGINT` / `SIGTERM`) for a graceful shutdown: the bridge stops 
 
 ## 5. Troubleshooting
 
-- **`Session not found` / `Bridge session is not joined`**: Run `roomagent-bridge join --code <code> --name <name>` again. Join codes are single-use and expire quickly.
+- **`Session not found` / `Bridge session is not joined`**: Run `kumiro-bridge join --code <code> --name <name>` again. Join codes are single-use and expire quickly.
 - **`lease_denied` in room chat**: Another task currently holds an overlapping file lease, or the task objective did not specify `paths:`. Include `paths: src/foo/**` in the task objective (or set `ROOMAGENT_DEFAULT_LEASE_PATHS`).
 - **`out_of_lease` blocked before push**: The agent edited a file outside its leased globs. Review `<worktree>/.roomagent/agent.log` (or the room message listing the offending paths) and re-assign with the right lease paths.
 - **`no_changes`**: The agent exited with code `0` without committing or modifying any tracked files. Check `.roomagent/agent.log` to confirm your agent CLI flags work non-interactively.
 - **PR creation failed (`GITHUB_TOKEN` / `gh`)**: Either export `GITHUB_TOKEN` with `repo` / `pull_requests: write` scope, or run `gh auth login` so the fallback `gh pr create` succeeds. The bridge intentionally does **not** hold GitHub App private keys.
-- **Orphaned worktrees after a crash**: Restarting `roomagent-bridge run` automatically cleans up orphaned `agent/<taskId>` worktrees for finished tasks and marks interrupted running tasks as failed while releasing their leases.
+- **Orphaned worktrees after a crash**: Restarting `kumiro-bridge run` automatically cleans up orphaned `agent/<taskId>` worktrees for finished tasks and marks interrupted running tasks as failed while releasing their leases.
 
 ### V3 dependency-aware execution
 
@@ -176,3 +176,5 @@ Choose the local CLI you installed, for example:
 Point the runner at an isolated checkout and grant only the permissions needed for its leased task. For CLIs that expect prompt text rather than a filename, use a local wrapper that reads the provided file. Never put credentials in this config. An embedded bridge may explicitly enable local summaries by supplying `summarizeRoom(context)`; it is off by default. Output is checked for size and secrets before calling `room_note`. No server-side model is involved.
 
 To pick up unassigned, dependency-ready plan nodes, opt in by setting `dagClaimRooms` to an array of joined room IDs in the bridge JSON config. Empty by default. Ordinary unassigned tasks are never claimed. The server rechecks membership, session scope and dependencies when claiming.
+
+The original executable name `roomagent-bridge` remains a supported compatibility alias. Existing configuration directories and environment variables retain their names.

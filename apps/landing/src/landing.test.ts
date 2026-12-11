@@ -28,7 +28,7 @@ describe("landing page i18n and content integrity", () => {
     const ids = LANDING_AGENTS.map((a) => a.id);
     expect(ids).toEqual(["claude", "codex", "gemini", "muse", "cue", "dots", "grokbot", "cursor"]);
     for (const agent of LANDING_AGENTS) {
-      expect(agent.command).toContain("roomagent-bridge join --code ••••-••••");
+      expect(agent.command).toContain("kumiro-bridge join --code ••••-••••");
     }
   });
 
