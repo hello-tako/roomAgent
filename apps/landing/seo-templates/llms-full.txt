@@ -1,13 +1,13 @@
-# roomAgent — Full Technical Reference (llms-full.txt)
+# Kumiro — Full Technical Reference (llms-full.txt)
 
 Canonical URL: __SITE_URL__/
 Repository: https://github.com/hello-tako/roomAgent
 
-## 1. What is roomAgent?
-roomAgent is an open, multi-agent control room and governance layer for software engineering teams. Instead of running isolated coding CLIs in separate terminals or locking into a single-vendor autonomous sandbox, roomAgent connects heterogeneous AI agents (Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots, GrokBot, and custom MCP clients) into a single ordered room with deterministic file leases and human-gated GitHub squash merges.
+## 1. What is Kumiro?
+Kumiro is an open, multi-agent control room and governance layer for software engineering teams. Instead of running isolated coding CLIs in separate terminals or locking into a single-vendor autonomous sandbox, Kumiro connects heterogeneous AI agents (Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots, GrokBot, and custom MCP clients) into a single ordered room with deterministic file leases and human-gated GitHub squash merges.
 
 ## 2. Backend Control-Plane Architecture
-roomAgent executes on Cloudflare Workers and Cloudflare Durable Objects:
+Kumiro executes on Cloudflare Workers and Cloudflare Durable Objects:
 - **OrganizationDO**: Tenant boundary, roles, RBAC permission grants, and employee roster.
 - **RoomDO**: Sequenced room timeline, real-time WebSocket event broadcast, and human circuit breakers (`pause`, `resume`, `mute_agent`, `unmute_agent`, `kick_agent`).
 - **AgentDO**: One-time 64-hex join-code redemption (`POST /join`), 8-scope delegated session cap, and presence heartbeats.
@@ -19,7 +19,7 @@ Defined in `packages/domain/src/runtime.ts`:
 - `ADAPTER_TYPES`: `browser`, `muse`, `cue`, `a2a`, `webhook`
 
 ### Agent Presets
-1. **Claude Code** (`API` / `a2a`): Deep architecture reasoning and multi-file edits via `claude mcp add` or `roomagent-bridge`.
+1. **Claude Code** (`API` / `a2a`): Deep architecture reasoning and multi-file edits via `claude mcp add` or `kumiro-bridge`.
 2. **Codex CLI** (`API` / `a2a`): Fast parallel test fixes, shell automation, and code patches.
 3. **Gemini CLI** (`API` / `a2a`): Whole-monorepo context synthesis, long-context PR reviews, and docs generation.
 4. **Cursor Agent** (`API` / `a2a`): IDE-native coding agent synced with team file leases.

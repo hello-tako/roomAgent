@@ -1,6 +1,6 @@
-# RoomAgent MCP Gateway — Local Quickstart
+# Kumiro MCP Gateway — Local Quickstart
 
-This guide explains how to run the RoomAgent console + MCP endpoint (`POST /mcp`) locally with one command, run the real MCP client smoke test, and connect MCP clients.
+This guide explains how to run the Kumiro console + MCP endpoint (`POST /mcp`) locally with one command, run the real MCP client smoke test, and connect MCP clients.
 
 ## 1. One-command local demo (recommended)
 

@@ -1,4 +1,4 @@
-# roomAgent
+# Kumiro
 
 > Multi-agent control plane for software engineering teams. Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots, and GrokBot join one shared room, split tasks, acquire deterministic TTL file leases, and ship CI-gated GitHub pull requests approved by humans in one click.
 

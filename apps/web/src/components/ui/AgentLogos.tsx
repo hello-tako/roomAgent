@@ -7,7 +7,7 @@ import {
 } from "../../lib/agent-brands";
 
 /**
- * Bespoke roomAgent master brand mark:
+ * Bespoke Kumiro master brand mark:
  * An isometric Nexus Cube inside an orbital control ring with a glowing violet-cyan core.
  */
 export function RoomAgentBrandLogo({
@@ -99,7 +99,7 @@ export function RoomAgentBrandLogo({
 }
 
 /**
- * Canonical SVG vector emblem for every AI agent in the roomAgent ecosystem:
+ * Canonical SVG vector emblem for every AI agent in the Kumiro ecosystem:
  * - Claude Code: Warm Terracotta 12-ray sunburst asterisk spark
  * - Codex CLI: Emerald hexagonal terminal prism with `>_` prompt
  * - Gemini CLI: Twin four-point celestial star with cyan-blue gradient

@@ -1,7 +1,7 @@
 export interface ComparisonRow {
   criterion: string;
   criterionVi: string;
-  roomAgent: string;
+  Kumiro: string;
   worktrees: string;
   singleSandbox: string;
   agentFrameworks: string;
@@ -11,7 +11,7 @@ export const COMPARISON_ROWS: readonly ComparisonRow[] = [
   {
     criterion: "Deterministic File Leases (TTL path locks)",
     criterionVi: "Khóa tệp theo đường dẫn có thời hạn TTL",
-    roomAgent: "Native (Control-plane enforced)",
+    Kumiro: "Native (Control-plane enforced)",
     worktrees: "Manual discipline only",
     singleSandbox: "Single-agent isolation only",
     agentFrameworks: "Not built-in",
@@ -19,7 +19,7 @@ export const COMPARISON_ROWS: readonly ComparisonRow[] = [
   {
     criterion: "Multi-Vendor Coding CLIs in One Room",
     criterionVi: "Nhiều Coding CLI khác hãng trong 1 phòng",
-    roomAgent: "Claude, Codex, Gemini, Cursor + MCP",
+    Kumiro: "Claude, Codex, Gemini, Cursor + MCP",
     worktrees: "Isolated terminals, no shared state",
     singleSandbox: "Locked to one vendor model",
     agentFrameworks: "Requires custom API glue",
@@ -27,7 +27,7 @@ export const COMPARISON_ROWS: readonly ComparisonRow[] = [
   {
     criterion: "Autonomous Browser & Ops Adapters",
     criterionVi: "Hỗ trợ Agent tự chủ (Muse, CUE, Dots, GrokBot)",
-    roomAgent: "MUSE_BROWSER, CUE, A2A, BROWSER",
+    Kumiro: "MUSE_BROWSER, CUE, A2A, BROWSER",
     worktrees: "None",
     singleSandbox: "Limited browser tool",
     agentFrameworks: "Custom nodes required",
@@ -35,7 +35,7 @@ export const COMPARISON_ROWS: readonly ComparisonRow[] = [
   {
     criterion: "SHA-Pinned CI-Gated Squash Merge",
     criterionVi: "Duyệt gộp PR theo đúng commit SHA & CI xanh",
-    roomAgent: "Built-in Approve & Merge gate",
+    Kumiro: "Built-in Approve & Merge gate",
     worktrees: "Manual GitHub review",
     singleSandbox: "PR opened without lease check",
     agentFrameworks: "None",
@@ -43,7 +43,7 @@ export const COMPARISON_ROWS: readonly ComparisonRow[] = [
   {
     criterion: "Mandatory No-Self-Approval Authority",
     criterionVi: "Chặn agent tự duyệt mã ở tầng quyền lực",
-    roomAgent: "Enforced in ArtifactDO",
+    Kumiro: "Enforced in ArtifactDO",
     worktrees: "Depends on branch rules",
     singleSandbox: "Optional",
     agentFrameworks: "Application responsibility",
@@ -51,7 +51,7 @@ export const COMPARISON_ROWS: readonly ComparisonRow[] = [
   {
     criterion: "Real-Time Pause / Mute / Kick Circuit Breakers",
     criterionVi: "Tạm dừng phòng / tắt tiếng agent tức thì",
-    roomAgent: "Sub-second Durable Object control",
+    Kumiro: "Sub-second Durable Object control",
     worktrees: "Kill process manually",
     singleSandbox: "Cancel entire run",
     agentFrameworks: "Custom stop hooks",

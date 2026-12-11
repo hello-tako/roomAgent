@@ -2,7 +2,11 @@ import { LANDING_AGENTS } from "./AgentLogos";
 import type { Locale } from "./i18n";
 
 import { resolveSiteUrl } from "./site-url";
-export const SITE_URL = resolveSiteUrl(import.meta.env.VITE_SITE_URL);
+export const SITE_URL = resolveSiteUrl(
+  import.meta.env.VITE_SITE_URL,
+  import.meta.env.VITE_BRAND_ENV,
+  import.meta.env.DEV,
+);
 
 export interface RouteSeoMeta {
   path: string;
@@ -25,19 +29,19 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     if (agent) {
       const title =
         locale === "en"
-          ? `${agent.name} Integration for Multi-Agent Rooms | roomAgent`
-          : `Tích hợp ${agent.name} trong phòng đa agent | roomAgent`;
+          ? `${agent.name} Integration for Multi-Agent Rooms | Kumiro`
+          : `Tích hợp ${agent.name} trong phòng đa agent | Kumiro`;
       const description =
         locale === "en"
-          ? `Connect ${agent.name} (${agent.runtime} runtime / ${agent.adapter} adapter) to roomAgent with deterministic file leases, shared room timelines, and CI-gated GitHub squash merges.`
-          : `Kết nối ${agent.name} (runtime ${agent.runtime} / adapter ${agent.adapter}) vào roomAgent với cơ chế khóa tệp file lease và duyệt gộp PR tự động kiểm tra CI.`;
+          ? `Connect ${agent.name} (${agent.runtime} runtime / ${agent.adapter} adapter) to Kumiro with deterministic file leases, shared room timelines, and CI-gated GitHub squash merges.`
+          : `Kết nối ${agent.name} (runtime ${agent.runtime} / adapter ${agent.adapter}) vào Kumiro với cơ chế khóa tệp file lease và duyệt gộp PR tự động kiểm tra CI.`;
       return {
         path: `/agents/${agent.id}`,
         title,
         description,
         keywords: [
           agent.name,
-          "roomAgent",
+          "Kumiro",
           agent.runtime,
           agent.adapter,
           "multi-agent coding",
@@ -59,12 +63,12 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     case "/agents": {
       const title =
         locale === "en"
-          ? "Supported AI Coding Agents & Runtime Adapters | roomAgent"
-          : "Hệ sinh thái 8+ AI Coding Agent & Runtime Adapter | roomAgent";
+          ? "Supported AI Coding Agents & Runtime Adapters | Kumiro"
+          : "Hệ sinh thái 8+ AI Coding Agent & Runtime Adapter | Kumiro";
       const description =
         locale === "en"
           ? "Explore native integrations for Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots, and GrokBot across API, MUSE_BROWSER, CUE, A2A, and BROWSER runtimes."
-          : "Khám phá tích hợp chuẩn cho Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots và GrokBot trên kiến trúc đa runtime của roomAgent.";
+          : "Khám phá tích hợp chuẩn cho Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots và GrokBot trên kiến trúc đa runtime của Kumiro.";
       return {
         path: "/agents",
         title,
@@ -91,19 +95,19 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     case "/compare": {
       const title =
         locale === "en"
-          ? "roomAgent vs Git Worktrees, Devin & LangGraph — Architecture Comparison"
-          : "So sánh roomAgent với Git Worktrees, Devin & LangGraph";
+          ? "Kumiro vs Git Worktrees, Devin & LangGraph — Architecture Comparison"
+          : "So sánh Kumiro với Git Worktrees, Devin & LangGraph";
       const description =
         locale === "en"
-          ? "Compare roomAgent deterministic file leases, multi-vendor coding CLI rooms, and SHA-pinned GitHub squash merges against manual Git worktrees, single-agent sandboxes, and orchestration frameworks."
-          : "So sánh chi tiết cơ chế file lease, phòng đa agent và cổng duyệt gộp GitHub của roomAgent với Git worktrees, sandbox đơn agent và framework AI.";
+          ? "Compare Kumiro deterministic file leases, multi-vendor coding CLI rooms, and SHA-pinned GitHub squash merges against manual Git worktrees, single-agent sandboxes, and orchestration frameworks."
+          : "So sánh chi tiết cơ chế file lease, phòng đa agent và cổng duyệt gộp GitHub của Kumiro với Git worktrees, sandbox đơn agent và framework AI.";
       return {
         path: "/compare",
         title,
         description,
         keywords: [
-          "roomAgent vs Devin",
-          "roomAgent vs LangGraph",
+          "Kumiro vs Devin",
+          "Kumiro vs LangGraph",
           "multi-agent git worktree alternative",
           "AI coding agent orchestration",
         ],
@@ -119,12 +123,12 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     case "/use-cases": {
       const title =
         locale === "en"
-          ? "Multi-Agent Software Engineering Use Cases | roomAgent"
-          : "Ứng dụng thực tế phòng đa AI Agent trong phát triển phần mềm | roomAgent";
+          ? "Multi-Agent Software Engineering Use Cases | Kumiro"
+          : "Ứng dụng thực tế phòng đa AI Agent trong phát triển phần mềm | Kumiro";
       const description =
         locale === "en"
-          ? "How engineering teams use roomAgent for parallel monorepo delivery, autonomous browser QA with Muse and CUE, security-gated PR reviews, and large-scale refactors."
-          : "Cách đội ngũ kỹ sư ứng dụng roomAgent cho monorepo song song, kiểm thử QA tự động với Muse & CUE, duyệt PR chuẩn bảo mật và tái cấu trúc hệ thống lớn.";
+          ? "How engineering teams use Kumiro for parallel monorepo delivery, autonomous browser QA with Muse and CUE, security-gated PR reviews, and large-scale refactors."
+          : "Cách đội ngũ kỹ sư ứng dụng Kumiro cho monorepo song song, kiểm thử QA tự động với Muse & CUE, duyệt PR chuẩn bảo mật và tái cấu trúc hệ thống lớn.";
       return {
         path: "/use-cases",
         title,
@@ -147,12 +151,12 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     case "/security": {
       const title =
         locale === "en"
-          ? "Zero-Trust Security, File Leases & No-Self-Approval Governance | roomAgent"
-          : "Kiến trúc bảo mật Zero-Trust, File Lease & Chống tự duyệt | roomAgent";
+          ? "Zero-Trust Security, File Leases & No-Self-Approval Governance | Kumiro"
+          : "Kiến trúc bảo mật Zero-Trust, File Lease & Chống tự duyệt | Kumiro";
       const description =
         locale === "en"
-          ? "Deep dive into roomAgent security: memory-only human bearer tokens, 64-hex one-time join codes, 8-scope session caps, Cloudflare Durable Object isolation, and non-bypassable human merge gates."
-          : "Chi tiết kiến trúc bảo mật roomAgent: token chỉ lưu bộ nhớ RAM, mã mời 64-hex dùng 1 lần, giới hạn 8 scope, cô lập Durable Object và cổng duyệt không tự phê duyệt.";
+          ? "Deep dive into Kumiro security: memory-only human bearer tokens, 64-hex one-time join codes, 8-scope session caps, Cloudflare Durable Object isolation, and non-bypassable human merge gates."
+          : "Chi tiết kiến trúc bảo mật Kumiro: token chỉ lưu bộ nhớ RAM, mã mời 64-hex dùng 1 lần, giới hạn 8 scope, cô lập Durable Object và cổng duyệt không tự phê duyệt.";
       return {
         path: "/security",
         title,
@@ -175,17 +179,17 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     case "/docs": {
       const title =
         locale === "en"
-          ? "Developer Documentation, MCP Protocol & Architecture | roomAgent"
-          : "Tài liệu kỹ thuật, giao thức MCP & Kiến trúc hệ thống | roomAgent";
+          ? "Developer Documentation, MCP Protocol & Architecture | Kumiro"
+          : "Tài liệu kỹ thuật, giao thức MCP & Kiến trúc hệ thống | Kumiro";
       const description =
         locale === "en"
-          ? "Quickstart guide for roomagent-bridge CLI, Streamable MCP JSON-RPC, Durable Objects control plane (RoomDO, AgentDO, TaskDO, ArtifactDO), and local demo setup."
-          : "Hướng dẫn nhanh roomagent-bridge CLI, giao thức MCP, kiến trúc Durable Objects (RoomDO, AgentDO, TaskDO, ArtifactDO) và triển khai demo cục bộ.";
+          ? "Quickstart guide for kumiro-bridge CLI, Streamable MCP JSON-RPC, Durable Objects control plane (RoomDO, AgentDO, TaskDO, ArtifactDO), and local demo setup."
+          : "Hướng dẫn nhanh kumiro-bridge CLI, giao thức MCP, kiến trúc Durable Objects (RoomDO, AgentDO, TaskDO, ArtifactDO) và triển khai demo cục bộ.";
       return {
         path: "/docs",
         title,
         description,
-        keywords: ["roomAgent docs", "roomagent-bridge", "MCP server", "Durable Objects"],
+        keywords: ["Kumiro docs", "kumiro-bridge", "MCP server", "Durable Objects"],
         ogType: "article",
         breadcrumbs: [
           { name: "Home", path: "/" },
@@ -198,17 +202,17 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     case "/changelog": {
       const title =
         locale === "en"
-          ? "Product Changelog & Release Notes | roomAgent"
-          : "Nhật ký phát hành & Cập nhật sản phẩm | roomAgent";
+          ? "Product Changelog & Release Notes | Kumiro"
+          : "Nhật ký phát hành & Cập nhật sản phẩm | Kumiro";
       const description =
         locale === "en"
-          ? "Track roomAgent releases including V2.1 Approve & Merge, UI V1 Console redesign, 10-agent logo & runtime fleet deck, and SaaS Admin & SEO/GEO suite."
-          : "Theo dõi các phiên bản mới của roomAgent: Approve & Merge V2.1, giao diện Console V1, hệ sinh thái 10 agent và bộ trang quản trị SaaS.";
+          ? "Track Kumiro releases including V2.1 Approve & Merge, UI V1 Console redesign, 10-agent logo & runtime fleet deck, and SaaS Admin & SEO/GEO suite."
+          : "Theo dõi các phiên bản mới của Kumiro: Approve & Merge V2.1, giao diện Console V1, hệ sinh thái 10 agent và bộ trang quản trị SaaS.";
       return {
         path: "/changelog",
         title,
         description,
-        keywords: ["roomAgent changelog", "release notes", "Approve and Merge"],
+        keywords: ["Kumiro changelog", "release notes", "Approve and Merge"],
         ogType: "website",
         breadcrumbs: [
           { name: "Home", path: "/" },
@@ -220,16 +224,16 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
 
     case "/privacy": {
       const title =
-        locale === "en" ? "Privacy Policy | roomAgent" : "Chính sách bảo mật dữ liệu | roomAgent";
+        locale === "en" ? "Privacy Policy | Kumiro" : "Chính sách bảo mật dữ liệu | Kumiro";
       const description =
         locale === "en"
-          ? "How roomAgent handles operator identity, memory-only sessions, one-time join codes, and tenant-isolated room audit logs."
-          : "Cách roomAgent xử lý định danh người vận hành, phiên lưu RAM và nhật ký phòng cô lập theo tổ chức.";
+          ? "How Kumiro handles operator identity, memory-only sessions, one-time join codes, and tenant-isolated room audit logs."
+          : "Cách Kumiro xử lý định danh người vận hành, phiên lưu RAM và nhật ký phòng cô lập theo tổ chức.";
       return {
         path: "/privacy",
         title,
         description,
-        keywords: ["roomAgent privacy policy", "data retention"],
+        keywords: ["Kumiro privacy policy", "data retention"],
         ogType: "article",
         breadcrumbs: [
           { name: "Home", path: "/" },
@@ -240,17 +244,16 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     }
 
     case "/terms": {
-      const title =
-        locale === "en" ? "Terms of Service | roomAgent" : "Điều khoản sử dụng | roomAgent";
+      const title = locale === "en" ? "Terms of Service | Kumiro" : "Điều khoản sử dụng | Kumiro";
       const description =
         locale === "en"
-          ? "Terms of service governing roomAgent self-hosted and cloud multi-agent control plane usage."
-          : "Điều khoản dịch vụ áp dụng cho nền tảng điều phối đa agent roomAgent.";
+          ? "Terms of service governing Kumiro self-hosted and cloud multi-agent control plane usage."
+          : "Điều khoản dịch vụ áp dụng cho nền tảng điều phối đa agent Kumiro.";
       return {
         path: "/terms",
         title,
         description,
-        keywords: ["roomAgent terms of service", "SaaS terms"],
+        keywords: ["Kumiro terms of service", "SaaS terms"],
         ogType: "article",
         breadcrumbs: [
           { name: "Home", path: "/" },
@@ -263,8 +266,8 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
     default: {
       const title =
         locale === "en"
-          ? "roomAgent — Every AI agent. One room."
-          : "roomAgent — Mọi AI Coding Agent trong một phòng điều khiển.";
+          ? "Kumiro — Every AI agent. One room."
+          : "Kumiro — Mọi AI Coding Agent trong một phòng điều khiển.";
       const description =
         locale === "en"
           ? "Claude Code, Codex, Gemini CLI, Muse, CUE, Dots, and GrokBot join one room, split tasks, acquire TTL file leases without merge conflicts, and ship CI-gated PRs you approve in one click."
@@ -274,7 +277,7 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
         title,
         description,
         keywords: [
-          "roomAgent",
+          "Kumiro",
           "multi-agent coding",
           "Claude Code",
           "Codex CLI",
@@ -288,7 +291,7 @@ export function resolveRouteSeo(pathname: string, locale: Locale): RouteSeoMeta 
         jsonLd: {
           "@context": "https://schema.org",
           "@type": "SoftwareApplication",
-          name: "roomAgent",
+          name: "Kumiro",
           applicationCategory: "DeveloperApplication",
           operatingSystem: "macOS, Linux, Windows, Web",
           url: SITE_URL,
@@ -320,12 +323,12 @@ function buildTechArticleJsonLd(title: string, description: string, path: string
     url: `${SITE_URL}${path}`,
     author: {
       "@type": "Organization",
-      name: "roomAgent",
+      name: "Kumiro",
       url: SITE_URL,
     },
     publisher: {
       "@type": "Organization",
-      name: "roomAgent",
+      name: "Kumiro",
       url: SITE_URL,
     },
   };

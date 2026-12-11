@@ -143,7 +143,7 @@ export class BridgeMcpClient {
     this.url = new URL(options.url);
     this.session = options.session ?? null;
     this.extraHeaders = { ...(options.extraHeaders ?? {}) };
-    this.clientName = options.clientName ?? "roomagent-bridge";
+    this.clientName = options.clientName ?? "kumiro-bridge";
     this.clientVersion = options.clientVersion ?? "0.1.0";
   }
 

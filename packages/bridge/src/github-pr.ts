@@ -40,7 +40,7 @@ async function openPullRequestViaRest(
     Accept: "application/vnd.github+json",
     "Content-Type": "application/json",
     "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "roomagent-bridge/0.1.0",
+    "User-Agent": "kumiro-bridge/0.1.0",
   };
 
   const res = await fetch(baseUrl, {

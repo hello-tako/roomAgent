@@ -85,7 +85,7 @@ test("ui v1 workflow: room chat, task creation, invite modal countdown, Cmd+K pa
   await page.getByRole("button", { name: "Generate join code" }).click();
   await page.getByRole("button", { name: "Gemini CLI" }).click();
   await page.getByRole("button", { name: "Create one-time join code" }).click();
-  await expect(page.getByTestId("mcp-config-snippet")).toContainText("roomagent-bridge join");
+  await expect(page.getByTestId("mcp-config-snippet")).toContainText("kumiro-bridge join");
   await expect(page.getByTestId("join-code-countdown")).toContainText("Code expires in");
   await page.getByRole("button", { name: "Done" }).click();
 

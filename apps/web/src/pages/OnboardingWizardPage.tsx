@@ -91,7 +91,7 @@ export function OnboardingWizardPage({
               WORKSPACE ONBOARDING
             </div>
             <h1 className="mt-2 mb-0 text-[24px] font-bold tracking-tight text-[var(--text-primary)]">
-              Set up {me?.organization.name ?? "your roomAgent workspace"}
+              Set up {me?.organization.name ?? "your Kumiro workspace"}
             </h1>
             <p className="mt-1 mb-0 text-[13.5px] text-[var(--text-muted)]">
               Complete four quick steps to launch your first multi-agent engineering room with

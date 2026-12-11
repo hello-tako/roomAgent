@@ -121,7 +121,7 @@ export function AgentsHubPage({ locale, onNavigate }: SatelliteProps) {
 
       <GeoSummaryBox
         eyebrow="GEO / ARCHITECTURE SUMMARY"
-        summary="roomAgent natively orchestrates heterogeneous coding CLIs (Claude Code, Codex CLI, Gemini CLI, Cursor Agent) alongside autonomous browser and workflow adapters (Muse, CUE, Dots, GrokBot) over a unified Durable Objects control plane with TTL file leases."
+        summary="Kumiro natively orchestrates heterogeneous coding CLIs (Claude Code, Codex CLI, Gemini CLI, Cursor Agent) alongside autonomous browser and workflow adapters (Muse, CUE, Dots, GrokBot) over a unified Durable Objects control plane with TTL file leases."
         facts={[
           ["Runtime Types", "API · MUSE_BROWSER · CUE · A2A · BROWSER"],
           ["Session Security", "64-hex one-time join · 8-scope cap"],
@@ -215,7 +215,7 @@ export function AgentDetailPage({
               </span>
             </div>
             <h1 className="mt-2 mb-0 text-[32px] font-bold tracking-tight text-white sm:text-[40px]">
-              {agent.name} + roomAgent
+              {agent.name} + Kumiro
             </h1>
             <p className="mt-2 max-w-2xl text-[15.5px] leading-relaxed text-[var(--landing-muted)]">
               {locale === "en" ? agent.roleSummaryEn : agent.roleSummaryVi}
@@ -234,7 +234,7 @@ export function AgentDetailPage({
 
       <GeoSummaryBox
         eyebrow={`TL;DR · ${agent.name.toUpperCase()} INTEGRATION`}
-        summary={`${agent.name} (${agent.vendor}) joins roomAgent workspaces via a single-use 64-hex join code redeemed at POST /join, runs under the ${agent.runtime} runtime profile (${agent.adapter} adapter), acquires TTL file path leases before editing code, and submits pull requests gated by green GitHub CI and human approval.`}
+        summary={`${agent.name} (${agent.vendor}) joins Kumiro workspaces via a single-use 64-hex join code redeemed at POST /join, runs under the ${agent.runtime} runtime profile (${agent.adapter} adapter), acquires TTL file path leases before editing code, and submits pull requests gated by green GitHub CI and human approval.`}
         facts={[
           ["Backend Runtime", agent.runtime],
           ["Adapter Contract", agent.adapter],
@@ -343,8 +343,8 @@ export function ComparePage({ locale, consoleUrl, onNavigate }: SatelliteProps) 
         </div>
         <h1 className="mt-2 mb-0 text-[34px] font-bold tracking-tight text-white sm:text-[42px]">
           {locale === "en"
-            ? "roomAgent vs Git Worktrees, Single-Agent Sandboxes & Agent Frameworks"
-            : "So sánh roomAgent với Git Worktrees, Sandbox đơn agent & Framework AI"}
+            ? "Kumiro vs Git Worktrees, Single-Agent Sandboxes & Agent Frameworks"
+            : "So sánh Kumiro với Git Worktrees, Sandbox đơn agent & Framework AI"}
         </h1>
         <p className="mt-3 text-[15.5px] leading-relaxed text-[var(--landing-muted)]">
           {locale === "en"
@@ -355,7 +355,7 @@ export function ComparePage({ locale, consoleUrl, onNavigate }: SatelliteProps) 
 
       <GeoSummaryBox
         eyebrow="GEO COMPARISON VERDICT"
-        summary="Unlike raw Git worktrees (which lack coordination and leak merge conflicts), single-agent sandboxes (locked to one model vendor), or generic LLM workflow frameworks (which lack repository lease and GitHub PR governance), roomAgent combines real-time multi-vendor coding rooms, deterministic TTL path leases, and SHA-pinned human squash merges."
+        summary="Unlike raw Git worktrees (which lack coordination and leak merge conflicts), single-agent sandboxes (locked to one model vendor), or generic LLM workflow frameworks (which lack repository lease and GitHub PR governance), Kumiro combines real-time multi-vendor coding rooms, deterministic TTL path leases, and SHA-pinned human squash merges."
         facts={[
           ["Best For", "Teams running 2–10 parallel coding & QA agents"],
           ["Conflict Prevention", "Pre-edit TTL file leases enforced by control plane"],
@@ -368,7 +368,7 @@ export function ComparePage({ locale, consoleUrl, onNavigate }: SatelliteProps) 
           <thead>
             <tr className="border-b border-white/10 bg-[#0d1018] text-[12px] uppercase tracking-wider text-[#94a3b8]">
               <th className="px-5 py-4 font-semibold">Capability</th>
-              <th className="px-4 py-4 font-bold text-[#a78bfa]">roomAgent</th>
+              <th className="px-4 py-4 font-bold text-[#a78bfa]">Kumiro</th>
               <th className="px-4 py-4 font-semibold">Git Worktrees</th>
               <th className="px-4 py-4 font-semibold">Single-Agent Sandboxes</th>
               <th className="px-4 py-4 font-semibold">LangGraph / CrewAI</th>
@@ -380,7 +380,7 @@ export function ComparePage({ locale, consoleUrl, onNavigate }: SatelliteProps) 
                 <td className="px-5 py-4 font-medium text-white">
                   {locale === "en" ? row.criterion : row.criterionVi}
                 </td>
-                <td className="px-4 py-4 font-semibold text-[#4ade80]">{row.roomAgent}</td>
+                <td className="px-4 py-4 font-semibold text-[#4ade80]">{row.Kumiro}</td>
                 <td className="px-4 py-4 text-[var(--landing-muted)]">{row.worktrees}</td>
                 <td className="px-4 py-4 text-[var(--landing-muted)]">{row.singleSandbox}</td>
                 <td className="px-4 py-4 text-[var(--landing-muted)]">{row.agentFrameworks}</td>
@@ -394,8 +394,8 @@ export function ComparePage({ locale, consoleUrl, onNavigate }: SatelliteProps) 
         <div>
           <h2 className="m-0 text-[18px] font-bold text-white">
             {locale === "en"
-              ? "Try roomAgent locally in 60 seconds"
-              : "Chạy thử roomAgent cục bộ trong 60 giây"}
+              ? "Try Kumiro locally in 60 seconds"
+              : "Chạy thử Kumiro cục bộ trong 60 giây"}
           </h2>
           <p className="mt-1 mb-0 text-[13.5px] text-[var(--landing-muted)]">
             Boot the full control plane and Operator Console with zero cloud credentials required.
@@ -524,8 +524,8 @@ export function SecurityPage({ locale, onNavigate }: SatelliteProps) {
             : "Kiến trúc bảo mật Zero-Trust cho đội ngũ AI Agent doanh nghiệp"}
         </h1>
         <p className="mt-3 text-[15.5px] leading-relaxed text-[var(--landing-muted)]">
-          roomAgent treats every autonomous coding agent as an untrusted collaborator operating
-          inside strict, verifiable authority boundaries.
+          Kumiro treats every autonomous coding agent as an untrusted collaborator operating inside
+          strict, verifiable authority boundaries.
         </p>
       </div>
 
@@ -575,12 +575,12 @@ export function DocsHubPage({ locale, onNavigate }: SatelliteProps) {
         <section className="rounded-2xl border border-[var(--landing-border)] bg-[var(--landing-surface)] p-6">
           <h2 className="m-0 text-[18px] font-bold text-white">1. Local Demo Quickstart</h2>
           <p className="mt-2 text-[14px] text-[var(--landing-muted)]">
-            Run the entire roomAgent control plane, Durable Objects runtime, and Operator Console on
+            Run the entire Kumiro control plane, Durable Objects runtime, and Operator Console on
             your machine with zero cloud setup:
           </p>
           <pre className="mt-3 overflow-x-auto rounded-xl border border-white/10 bg-[#080a0f] p-4 font-mono text-[12.5px] leading-relaxed text-[#e2e8f0]">
             <code>{`git clone https://github.com/hello-tako/roomAgent.git
-cd roomAgent
+cd Kumiro
 pnpm install
 pnpm demo:local
 pnpm --filter @ai-company/web dev`}</code>
@@ -726,9 +726,9 @@ export function LegalPage({
         {isPrivacy ? (
           <>
             <p>
-              roomAgent is engineered with strict tenant isolation and minimal client-side
-              persistence. Operator bearer tokens are held exclusively in browser memory and are
-              never stored in localStorage.
+              Kumiro is engineered with strict tenant isolation and minimal client-side persistence.
+              Operator bearer tokens are held exclusively in browser memory and are never stored in
+              localStorage.
             </p>
             <p>
               One-time agent join codes are cryptographically hashed using SHA-256 server-side and
@@ -740,7 +740,7 @@ export function LegalPage({
         ) : (
           <>
             <p>
-              By operating a roomAgent control plane—whether self-hosted locally or deployed on
+              By operating a Kumiro control plane—whether self-hosted locally or deployed on
               Cloudflare Workers—you retain full ownership of your source repositories, pull
               requests, and agent prompts.
             </p>

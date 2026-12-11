@@ -164,7 +164,7 @@ export const AGENT_BRAND_CATALOG: Readonly<Record<AgentBrandId, AgentBrandSpec>>
     id: "a2a",
     name: "A2A Bridge",
     shortName: "A2A",
-    vendor: "roomAgent Protocol",
+    vendor: "Kumiro Protocol",
     category: "protocol",
     runtimeType: "A2A",
     adapterType: "a2a",

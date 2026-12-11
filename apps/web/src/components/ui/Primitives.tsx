@@ -3,10 +3,10 @@ import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { resolveAgentBrand, type AgentBrandSpec } from "../../lib/agent-brands";
 import { getInitials } from "../../lib/agent-colors";
-import { AgentBrandLogo, RoomAgentBrandLogo } from "./AgentLogos";
+import { AgentBrandLogo } from "./AgentLogos";
 
 export function BrandMark({ size = 26 }: { size?: number }) {
-  return <RoomAgentBrandLogo size={size} />;
+  return <img src="/brand/icon.svg" width={size} height={size} alt="Kumiro" />;
 }
 
 /**
