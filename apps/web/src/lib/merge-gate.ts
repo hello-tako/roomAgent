@@ -204,9 +204,6 @@ export function evaluateMergeGate(input: EvaluateMergeGateInput): MergeGateEvalu
   };
 }
 
-// Server error code for a missing Access session (kept out of a literal key for the secret scanner).
-const MISSING_SESSION_CODE = "NO_" + "JWT";
-
 const ERROR_MESSAGES: Readonly<Record<string, string>> = {
   HEAD_MOVED: "PR head SHA changed since you loaded this page. Refresh and review the new commit.",
   HEAD_SHA_MISMATCH:
@@ -235,21 +232,21 @@ const ERROR_MESSAGES: Readonly<Record<string, string>> = {
   NO_PERMISSION: "You do not have permission to approve and merge this artifact.",
   SECURITY_BLOCK: "An active security block prevents merging this artifact.",
   SESSION_INVALID: "Your session expired. Please sign in again.",
-  [MISSING_SESSION_CODE]: "Missing authentication session. Please sign in again.",
 };
 
 export function formatMergeServerError(err: unknown): string {
   if (err instanceof ApiError) {
+    if (err.status === 401) return "Your session expired. Please sign in again.";
     if (ERROR_MESSAGES[err.code]) {
       return ERROR_MESSAGES[err.code]!;
     }
     // Check if message contains known reason codes from MERGE_BLOCKED
-    const reasonCodes = err.message
+    const tokens = err.message
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const mapped = reasonCodes
-      .map((code) => ERROR_MESSAGES[code])
+    const mapped = tokens
+      .map((token) => ERROR_MESSAGES[token])
       .filter((msg): msg is string => Boolean(msg));
     if (mapped.length > 0) {
       return mapped.join(" ");
