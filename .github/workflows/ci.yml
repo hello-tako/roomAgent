@@ -45,3 +45,23 @@ jobs:
       - run: pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config wrangler.staging.jsonc --outdir "$RUNNER_TEMP/staging-dry-run"
         env:
           WRANGLER_SEND_METRICS: "false"
+
+      - name: Test offline Kumiro publication and smoke tools
+        run: |
+          node --test scripts/test-gen-inline-worker.mjs scripts/test-smoke-kumiro.mjs
+          node scripts/smoke-kumiro.mjs --offline
+          python3 scripts/test-kumiro-bootstrap.py
+      - name: Build stamped Kumiro surfaces and dry-run four Workers (never deploy)
+        env:
+          VITE_BRAND_ENV: prod-kumiro
+          VITE_ENABLE_SIGNUP: "false"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          for app in landing web admin; do
+            pnpm --filter @ai-company/$app build
+          done
+          for app in api landing web admin; do
+            pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config "../$app/wrangler.kumiro.jsonc" --outdir "$RUNNER_TEMP/kumiro-$app"
+          done
+      - name: Admin keyboard, denial and responsive tests (local fixtures)
+        run: pnpm --filter @ai-company/admin test:e2e

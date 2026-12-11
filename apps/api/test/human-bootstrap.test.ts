@@ -374,3 +374,18 @@ it("creates exactly one first workspace only for a verified, provisioned Access 
     )?.n,
   ).toBe(1);
 });
+
+it("accepts a correctly signed application token for the API gate without turning a service token into a human", async () => {
+  const { accessConfig, verifyApplicationAccess, verifyAccessJwt } =
+    await import("../src/access-jwt");
+  const cfg = accessConfig(env)!;
+  const token = await accessToken({ common_name: "synthetic-service", sub: "service-identity" });
+  expect(await verifyApplicationAccess(token, cfg)).toBe(true);
+  expect(await verifyAccessJwt(token, cfg)).toBeNull();
+  expect(
+    await verifyApplicationAccess(
+      await accessToken({ sub: "service-identity", aud: ["e".repeat(64)] }),
+      cfg,
+    ),
+  ).toBe(false);
+});
