@@ -1,3 +1,4 @@
+import { CooldownPanel } from "./RecoveryPanels";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -47,6 +48,7 @@ export function AgentFleetDeck({
     queryKey: ["employee-detail", orgId, inspectedEmployeeId],
     queryFn: () => getEmployee(orgId, inspectedEmployeeId!),
     enabled: Boolean(open && inspectedEmployeeId),
+    refetchInterval: open ? 5000 : false,
   });
 
   const activeLeases = leases.filter((l) => l.status.toLowerCase() !== "released");
@@ -294,6 +296,7 @@ export function AgentFleetDeck({
                           Assigned Roles
                         </div>
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          <CooldownPanel org={orgId} employee={employeeDetailQuery.data} />
                           {employeeDetailQuery.data.roles.length === 0 ? (
                             <span className="text-[11.5px] text-[var(--text-subtle)]">
                               No roles assigned

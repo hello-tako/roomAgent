@@ -1,3 +1,4 @@
+import { DagPanel } from "./RecoveryPanels";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -416,6 +417,7 @@ export function PrReviewPanel({
               <span>{detail.task.title}</span>
             </h2>
 
+            <DagPanel org={orgId} id={taskId} />
             <div className="mt-2 flex flex-wrap items-center gap-3 text-[12.5px] text-[var(--text-muted)]">
               <div className="flex items-center gap-2">
                 <AgentAvatar employeeId={authorId} name={authorName} size="sm" />

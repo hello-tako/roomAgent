@@ -264,6 +264,7 @@ export function listEmployees(orgId: string) {
 }
 
 export interface EmployeeDetail {
+  cooldown_until?: string | null;
   id: string;
   display_name: string;
   status: string;
@@ -483,3 +484,30 @@ export async function fetchArtifactContent(
   const text = await response.text();
   return { contentType, sha256, text };
 }
+const entityPath = (org: string, type: string, id: string) =>
+  `/orgs/${encodeURIComponent(org)}/${type}/${encodeURIComponent(id)}`;
+export interface MemoryNote {
+  id: string;
+  kind: "summary" | "decision" | "fact";
+  body: string;
+  superseded_by: string | null;
+}
+export const getMemory = (org: string, id: string) =>
+  requestJson<{ notes: MemoryNote[] }>(entityPath(org, "rooms", id) + "/memory");
+export const getGraph = (org: string, id: string) =>
+  requestJson<{
+    nodes: Array<{ id: string; key: string; title: string; state: string }>;
+    edges: Array<{ from: string; to: string }>;
+  }>(entityPath(org, "tasks", id) + "/graph");
+export const updateGraph = (org: string, id: string, action: "unblock" | "cancel-subtree") =>
+  requestJson(entityPath(org, "tasks", id) + "/" + action, {
+    method: "POST",
+    body: {},
+    idempotencyKey: makeIdempotencyKey(action.replace("-", "_")),
+  });
+export const resetBreaker = (org: string, id: string) =>
+  requestJson(entityPath(org, "employees", id) + "/reset-breaker", {
+    method: "POST",
+    body: {},
+    idempotencyKey: makeIdempotencyKey("breaker"),
+  });
