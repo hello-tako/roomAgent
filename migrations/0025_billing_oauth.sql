@@ -20,8 +20,7 @@ CREATE TABLE oauth_identities (
   profile_name TEXT,
   created_at TEXT NOT NULL,
   last_login_at TEXT NOT NULL,
-  UNIQUE(provider, provider_subject),
-  UNIQUE(provider, user_id)
+  UNIQUE(provider, provider_subject)
 );
 CREATE INDEX oauth_identities_user ON oauth_identities(user_id);
 
