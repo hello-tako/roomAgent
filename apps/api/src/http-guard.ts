@@ -38,6 +38,10 @@ export function originDecision(c: GuardContext): OriginDecision {
 
 export function securityHeaders(c: GuardContext): void {
   c.header("x-content-type-options", "nosniff");
+  if ((c.env as Env & { ENV?: string }).ENV === "prod-kumiro") {
+    c.header("strict-transport-security", "max-age=63072000; includeSubDomains; preload");
+    c.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
+  }
   c.header("referrer-policy", "no-referrer");
   c.header("x-frame-options", "DENY");
   c.header("content-security-policy", "default-src 'none'; frame-ancestors 'none'");

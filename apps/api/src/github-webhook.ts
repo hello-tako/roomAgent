@@ -1,4 +1,4 @@
-import { recordHealth } from "./platform-control";
+import { bumped, digest, limitedBody, recordHealth } from "./platform-control";
 import type { Context, Hono } from "hono";
 import type { RoomDO } from "@ai-company/room";
 import type { GitHubAppEnvironment } from "./github-client";
@@ -76,7 +76,17 @@ async function handleGitHubWebhook(
   if (Number.isFinite(contentLength) && contentLength > MAX_WEBHOOK_BODY_BYTES) {
     return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   }
-  const rawBody = await c.req.text();
+  const env = c.env as Env & { ENV?: string; WAITLIST_RATE_SALT?: string };
+  if (env.ENV === "prod-kumiro") {
+    if (!env.WAITLIST_RATE_SALT) return c.json({ error: { code: "WEBHOOK_NOT_CONFIGURED" } }, 503);
+    const key = await digest(
+      env.WAITLIST_RATE_SALT + ":" + (c.req.header("cf-connecting-ip") ?? "unknown"),
+    );
+    if ((await bumped(env.DB, "webhook:all", 600)) || (await bumped(env.DB, "webhook:" + key, 100)))
+      return c.json({ error: { code: "RATE_LIMITED" } }, 429);
+  }
+  const rawBody = await limitedBody(c.req.raw, MAX_WEBHOOK_BODY_BYTES);
+  if (rawBody === null) return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   if (new TextEncoder().encode(rawBody).byteLength > MAX_WEBHOOK_BODY_BYTES) {
     return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   }
