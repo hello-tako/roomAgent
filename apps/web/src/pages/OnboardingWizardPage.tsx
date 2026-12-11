@@ -26,7 +26,11 @@ interface OnboardingWizardPageProps {
   me: MeResponse | undefined;
   rooms: readonly RoomSummary[];
   employees: readonly EmployeeSummary[];
-  onOpenJoinWithPreset: (preset: AgentBrandId, employeeId?: string) => void;
+  onOpenJoinWithPreset: (
+    preset: AgentBrandId,
+    employeeId: string | undefined,
+    roomId: string,
+  ) => void;
 }
 
 const STEPS = [
@@ -320,8 +324,9 @@ export function OnboardingWizardPage({
                 <button
                   type="button"
                   onClick={() => setStep(3)}
+                  disabled={!targetRoomId || createRoomMutation.isPending}
                   style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                  className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold hover:opacity-90"
+                  className="inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold hover:opacity-90 disabled:opacity-50"
                 >
                   Connect AI Agents
                   <ArrowRight className="h-4 w-4" />
@@ -387,9 +392,12 @@ export function OnboardingWizardPage({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onOpenJoinWithPreset(selectedPreset, employees[0]?.id)}
+                  disabled={!targetRoomId}
+                  onClick={() => {
+                    if (targetRoomId) onOpenJoinWithPreset(selectedPreset, undefined, targetRoomId);
+                  }}
                   style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[12.5px] font-semibold hover:opacity-90"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[12.5px] font-semibold hover:opacity-90 disabled:opacity-50"
                 >
                   <UserPlus className="h-3.5 w-3.5" />
                   Generate join code

@@ -4,9 +4,7 @@
 
 ### Operator Console (`apps/web`, marked `noindex, nofollow`)
 
-- `/login` — Split-screen Enterprise Sign In (Cloudflare Access SSO, Local Fixture Demo, Work Email tab)
-- `/signup` — 2-step Workspace Provisioning flow (Org/Operator + Primary Repo & 8-Agent Stack Picker)
-- `/forgot-password` — Access & Password Recovery flow + Cloudflare Access IdP guidance
+- `/login` — Console sign-in through Cloudflare Access SSO or the local fixture demo. Legacy `/signup` leads to onboarding after sign-in. `/forgot-password` redirects to sign-in.
 - `/onboarding` — Interactive 4-step Workspace Onboarding Wizard connected to live org/room/join-code APIs
 - `/rooms/:roomId` — Primary Control Room Timeline, Kanban Task Board, File Lease Map & PR Review Gate
 - `/admin` — Admin Control Center (Overview KPIs, Members & live RBAC Inspector, Room Circuit Breakers, Organization File Leases, Audit Event Stream, Plan & Quotas)

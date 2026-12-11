@@ -182,7 +182,6 @@ export function JoinCodeModal({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[1px]" />
         <Dialog.Content
-          aria-label="Generate join code"
           style={{ boxShadow: "var(--shadow-modal)" }}
           className="fixed top-1/2 left-1/2 z-50 max-h-[92vh] w-[min(94vw,680px)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6"
         >

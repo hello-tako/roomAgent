@@ -96,41 +96,12 @@ export function App() {
   if (!session) {
     return (
       <Routes>
-        <Route
-          path="/login"
-          element={
-            <AuthPages
-              view="login"
-              sessionExpired={sessionExpiredNotice}
-              onSignedIn={() => setSessionExpiredNotice(false)}
-            />
-          }
-        />
-        <Route
-          path="/signup"
-          element={
-            <AuthPages
-              view="signup"
-              sessionExpired={sessionExpiredNotice}
-              onSignedIn={() => setSessionExpiredNotice(false)}
-            />
-          }
-        />
-        <Route
-          path="/forgot-password"
-          element={
-            <AuthPages
-              view="forgot-password"
-              sessionExpired={sessionExpiredNotice}
-              onSignedIn={() => setSessionExpiredNotice(false)}
-            />
-          }
-        />
+        <Route path="/signup" element={<Navigate to="/login?next=onboarding" replace />} />
+        <Route path="/forgot-password" element={<Navigate to="/login" replace />} />
         <Route
           path="*"
           element={
             <AuthPages
-              view="login"
               sessionExpired={sessionExpiredNotice}
               onSignedIn={() => setSessionExpiredNotice(false)}
             />
@@ -151,9 +122,11 @@ function ConsoleShell({ session }: { session: HumanSession }) {
   const { pushToast } = useToast();
 
   const [newRoomName, setNewRoomName] = useState("");
-  const [joinOpen, setJoinOpen] = useState(false);
-  const [joinInitialPreset, setJoinInitialPreset] = useState<AgentBrandId>("claude");
-  const [joinInitialEmployeeId, setJoinInitialEmployeeId] = useState<string | undefined>(undefined);
+  const [joinTarget, setJoinTarget] = useState<{
+    preset: AgentBrandId;
+    employeeId?: string;
+    roomId: string | null;
+  } | null>(null);
   const [fleetDeckOpen, setFleetDeckOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -222,13 +195,14 @@ function ConsoleShell({ session }: { session: HumanSession }) {
 
   const activeRoomMatch = location.pathname.match(/^\/rooms\/([^/]+)/);
   const currentRoomId = activeRoomMatch?.[1] ?? null;
-  const currentRoomName = rooms.find((r) => r.id === currentRoomId)?.name;
   const isRoomRoute = Boolean(currentRoomId);
 
-  function openJoinWithPreset(preset: AgentBrandId = "claude", empId?: string) {
-    setJoinInitialPreset(preset);
-    setJoinInitialEmployeeId(empId);
-    setJoinOpen(true);
+  function openJoinWithPreset(
+    preset: AgentBrandId = "claude",
+    employeeId?: string,
+    roomId = currentRoomId,
+  ) {
+    setJoinTarget({ preset, employeeId, roomId });
   }
 
   const sidebarContent = (
@@ -709,6 +683,15 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                 }
               />
               <Route
+                path="/login"
+                element={
+                  <Navigate
+                    to={location.search === "?next=onboarding" ? "/onboarding" : "/"}
+                    replace
+                  />
+                }
+              />
+              <Route
                 path="/rooms/:roomId"
                 element={
                   <RoomWorkspace
@@ -762,7 +745,7 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                     me={meQuery.data}
                     rooms={rooms}
                     employees={employees}
-                    onOpenJoinWithPreset={(preset, empId) => openJoinWithPreset(preset, empId)}
+                    onOpenJoinWithPreset={openJoinWithPreset}
                   />
                 }
               />
@@ -773,15 +756,15 @@ function ConsoleShell({ session }: { session: HumanSession }) {
       </div>
 
       {/* Invite Agent Modal (D6) */}
-      {joinOpen && (
+      {joinTarget && (
         <JoinCodeModal
           orgId={session.orgId}
-          roomId={currentRoomId}
-          roomName={currentRoomName}
+          roomId={joinTarget.roomId}
+          roomName={rooms.find((room) => room.id === joinTarget.roomId)?.name}
           employees={employees}
-          initialPreset={joinInitialPreset}
-          initialEmployeeId={joinInitialEmployeeId}
-          onClose={() => setJoinOpen(false)}
+          initialPreset={joinTarget.preset}
+          initialEmployeeId={joinTarget.employeeId}
+          onClose={() => setJoinTarget(null)}
           onMemberAdded={() => {
             void queryClient.invalidateQueries({ queryKey: ["room", session.orgId] });
             void queryClient.invalidateQueries({ queryKey: ["employees", session.orgId] });

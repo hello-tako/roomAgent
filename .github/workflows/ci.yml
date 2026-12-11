@@ -43,3 +43,13 @@ jobs:
       - run: pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config wrangler.staging.jsonc --outdir "$RUNNER_TEMP/staging-dry-run"
         env:
           WRANGLER_SEND_METRICS: "false"
+      - name: Build Console and landing
+        run: pnpm --filter @ai-company/web --filter @ai-company/landing -r build
+      - name: Validate Console staging Worker
+        run: pnpm --filter @ai-company/web exec wrangler deploy --dry-run --config wrangler.staging.jsonc --outdir "$RUNNER_TEMP/console-staging-dry-run"
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: Install Chromium for Console smoke tests
+        run: pnpm --filter @ai-company/web exec playwright install --with-deps chromium
+      - name: Run Console smoke tests
+        run: pnpm --filter @ai-company/web test:e2e --timeout=45000

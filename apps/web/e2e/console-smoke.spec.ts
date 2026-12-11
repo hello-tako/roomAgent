@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("operator console smoke: create room, join code, realtime message, approve, pause", async ({
+test("operator console smoke: room creation, join code, messages, pause and resume, tasks", async ({
   page,
 }) => {
   await page.goto("/");
@@ -20,10 +20,9 @@ test("operator console smoke: create room, join code, realtime message, approve,
 
   // 2. Create a one-time join code and verify snippets + TTL countdown appear
   await page.getByRole("button", { name: "Generate join code" }).click();
-  await expect(page.getByRole("dialog", { name: "Generate join code" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: /Invite an agent/ })).toBeVisible();
   await page.getByRole("button", { name: "Create one-time join code" }).click();
-  const codeText = await page.getByTestId("join-code-value").textContent();
-  expect(codeText?.trim()).toMatch(/^[0-9a-f]{64}$/);
+  await expect(page.getByTestId("join-code-value")).toHaveText(/^[0-9a-f]{64}$/);
   await expect(page.getByTestId("mcp-config-snippet")).toContainText("claude mcp add");
   await expect(page.getByTestId("join-code-countdown")).toContainText("Code expires in");
   await page.getByRole("button", { name: "Done" }).click();
@@ -51,7 +50,7 @@ test("operator console smoke: create room, join code, realtime message, approve,
   await page.getByRole("button", { name: "New task" }).click();
   await page.getByLabel("Task title").fill("Smoke verification task");
   await page.getByLabel("Task objective").fill("Verify task board and approval panel.");
-  await page.getByRole("button", { name: "Create task" }).click();
+  await page.getByRole("button", { name: "Create task", exact: true }).click();
   await expect(page.getByTestId("task-detail-state")).toBeVisible();
 });
 
@@ -78,7 +77,7 @@ test("ui v1 workflow: room chat, task creation, invite modal countdown, Cmd+K pa
   await page.getByRole("button", { name: "New task" }).click();
   await page.getByLabel("Task title").fill("UI V1 Kanban task");
   await page.getByLabel("Task objective").fill("Verify Kanban and File Leases map.");
-  await page.getByRole("button", { name: "Create task" }).click();
+  await page.getByRole("button", { name: "Create task", exact: true }).click();
   await expect(page.getByTestId("task-detail-state")).toBeVisible();
 
   // 4. Open Invite Agent modal and verify bridge command + TTL countdown
@@ -98,4 +97,46 @@ test("ui v1 workflow: room chat, task creation, invite modal countdown, Cmd+K pa
     document.documentElement.getAttribute("data-theme"),
   );
   expect(toggledTheme).not.toBe(initialTheme);
+});
+
+test("onboarding invites an agent into the room it creates", async ({ page }) => {
+  await page.goto("/signup");
+  await expect(page).toHaveURL(/\/login\?next=onboarding$/);
+  await page.getByRole("button", { name: "Enter local demo" }).click();
+  await expect(page).toHaveURL(/\/onboarding$/);
+  await page.getByRole("button", { name: "Continue to Room Setup" }).click();
+
+  const roomName = `Onboarding ${Date.now().toString(36)}`;
+  await page.getByLabel("Onboarding room name").fill(roomName);
+  const roomCreated = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      /\/orgs\/[^/]+\/rooms$/.test(new URL(response.url()).pathname),
+  );
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  const roomResponse = await roomCreated;
+  expect(roomResponse.ok()).toBe(true);
+  const room: { id: string } = await roomResponse.json();
+
+  await page
+    .getByTestId("onboarding-wizard")
+    .getByRole("button", { name: "Generate join code" })
+    .click();
+  const dialog = page.getByRole("dialog", { name: `Invite an agent to #${roomName}` });
+  await expect(dialog.getByRole("checkbox", { name: "Add agent to current room" })).toBeChecked();
+  const membershipAdded = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith(`/rooms/${room.id}/members`),
+  );
+  await dialog.getByRole("button", { name: "Create one-time join code" }).click();
+  expect((await membershipAdded).ok()).toBe(true);
+  await expect(dialog.getByTestId("join-code-value")).toHaveText(/^[0-9a-f]{64}$/);
+});
+
+test("legacy password recovery URL leads to sign-in", async ({ page }) => {
+  await page.goto("/forgot-password");
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole("heading", { name: "Sign in to roomAgent" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Enter local demo" })).toBeEnabled();
 });

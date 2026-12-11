@@ -143,13 +143,13 @@ export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
     titleEn: "Complete SaaS Console Suite, Onboarding, Admin Center & SEO/GEO Hub",
     titleVi: "Hoàn thiện bộ trang SaaS: Auth, Onboarding, Admin Center & Hệ thống vệ tinh SEO/GEO",
     highlightsEn: [
-      "Dedicated /login, /signup, and /forgot-password screens with Cloudflare Access SSO & Local Demo bridge",
+      "Console sign-in with Cloudflare Access SSO and a local demo",
       "Full /admin Control Center (Overview, Members & RBAC, Room Circuit Breakers, Active Leases, Audit Stream, Quotas)",
       "Detailed /settings workspace configuration and 4-step /onboarding wizard",
       "Multi-page satellite ecosystem (/agents/:slug, /compare, /use-cases, /security, /docs, /changelog) with llms.txt, sitemap.xml, and JSON-LD",
     ],
     highlightsVi: [
-      "Bộ trang xác thực /login, /signup, /forgot-password tích hợp Cloudflare Access SSO & Local Demo",
+      "Trang đăng nhập Console qua Cloudflare Access SSO và bản demo cục bộ",
       "Trung tâm quản trị /admin với giám sát RBAC, ngắt mạch phòng, sổ lease và luồng audit",
       "Trang thiết lập chi tiết /settings và trình hướng dẫn /onboarding 4 bước",
       "Hệ thống trang vệ tinh tối ưu SEO/GEO kèm llms.txt, sitemap.xml và JSON-LD chuẩn hóa",
