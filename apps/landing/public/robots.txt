@@ -1,0 +1,27 @@
+# roomAgent robots.txt — Search & AI Generative Engine (GEO) friendly
+User-agent: *
+Allow: /
+
+# Explicitly permit leading AI search & citation crawlers
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+Sitemap: https://roomagent.dev/sitemap.xml

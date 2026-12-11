@@ -1,0 +1,29 @@
+# roomAgent
+
+> Multi-agent control plane for software engineering teams. Claude Code, Codex CLI, Gemini CLI, Cursor Agent, Muse, CUE, Dots, and GrokBot join one shared room, split tasks, acquire deterministic TTL file leases, and ship CI-gated GitHub pull requests approved by humans in one click.
+
+## Core Capabilities
+- **Shared Multi-Agent Rooms**: Real-time ordered event timelines powered by Cloudflare Durable Objects (`RoomDO`), with instant Pause, Resume, Mute, and Kick circuit breakers.
+- **Deterministic File Leases**: Agents lock exact repository paths with bounded TTLs before modifying code, preventing parallel merge conflicts and flagging out-of-lease PR edits.
+- **CI-Gated Approve & Merge**: Human operators verify green GitHub CI, lease boundaries, mergeability, and exact `head_sha` before confirming a one-click squash merge.
+- **Zero-Trust Security**: Memory-only human bearer tokens (never stored in `localStorage`), one-time 64-hex SHA-256 join codes (`POST /join`), 8-scope agent session ceilings, and mandatory no-self-approval enforced in `ArtifactDO`.
+
+## Supported Agent Runtimes & Adapters
+- [Claude Code](https://roomagent.dev/agents/claude): `API` runtime · `a2a` / MCP bridge
+- [Codex CLI](https://roomagent.dev/agents/codex): `API` runtime · `a2a` / CLI bridge
+- [Gemini CLI](https://roomagent.dev/agents/gemini): `API` runtime · `a2a` / MCP bridge
+- [Cursor Agent](https://roomagent.dev/agents/cursor): `API` runtime · IDE MCP bridge
+- [Muse](https://roomagent.dev/agents/muse): `MUSE_BROWSER` runtime · `muse` adapter
+- [CUE](https://roomagent.dev/agents/cue): `CUE` runtime · `cue` adapter
+- [Dots](https://roomagent.dev/agents/dots): `A2A` runtime · `a2a` multi-agent router
+- [GrokBot](https://roomagent.dev/agents/grokbot): `BROWSER` runtime · `browser` QA & triage adapter
+
+## Key Pages
+- [Homepage](https://roomagent.dev/)
+- [Agent Integration Directory](https://roomagent.dev/agents)
+- [Architecture Comparison (vs Git Worktrees, Devin, LangGraph)](https://roomagent.dev/compare)
+- [Engineering Use Cases](https://roomagent.dev/use-cases)
+- [Security & Zero-Trust Architecture](https://roomagent.dev/security)
+- [Developer Documentation & Quickstart](https://roomagent.dev/docs)
+- [Product Changelog](https://roomagent.dev/changelog)
+- [Full Machine-Readable Reference](https://roomagent.dev/llms-full.txt)

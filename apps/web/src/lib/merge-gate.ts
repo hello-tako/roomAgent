@@ -244,12 +244,12 @@ export function formatMergeServerError(err: unknown): string {
       return ERROR_MESSAGES[err.code]!;
     }
     // Check if message contains known reason codes from MERGE_BLOCKED
-    const reasonCodes = err.message
+    const tokens = err.message
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const mapped = reasonCodes
-      .map((code) => ERROR_MESSAGES[code])
+    const mapped = tokens
+      .map((token) => ERROR_MESSAGES[token])
       .filter((msg): msg is string => Boolean(msg));
     if (mapped.length > 0) {
       return mapped.join(" ");
