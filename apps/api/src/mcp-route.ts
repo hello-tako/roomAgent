@@ -1,3 +1,5 @@
+import { gateModernMcpRequest } from "./mcp-current-compat";
+import { originDecision } from "./http-guard";
 import { controls } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
@@ -3006,6 +3008,47 @@ export function registerMcpRoutes(
     const rpc = parsedBody as Record<string, unknown>;
     const rpcId = typeof rpc.id === "string" || typeof rpc.id === "number" ? rpc.id : null;
     const rpcMethod = typeof rpc.method === "string" ? rpc.method : null;
+
+    // Classify before legacy fallback can consume a body credential, dispatch a tool,
+    // or observe activity. An unmistakably modern request is never silently downgraded.
+    const boundary = {
+      enabled: true,
+      rpc,
+      headers: c.req.raw.headers,
+      originAllowed: originDecision(c) !== "reject",
+    };
+    const unsignedModern = gateModernMcpRequest({ ...boundary, authorized: false });
+    if (unsignedModern) {
+      if (!boundary.originAllowed) return unsignedModern;
+      // The existing host must already have passed its origin / production Access layer.
+      const auth = await resolveMcpEmployee(
+        c.env,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        { present: false, value: null },
+      );
+      if (auth.state !== "joined") return unsignedModern;
+      const actor = auth.employee;
+      if (
+        !actor.permissions.has("room.read") ||
+        !(await verifyEmployeeScope(c.env, actor, "room.read")).ok
+      )
+        return unsignedModern;
+      const active = await c.env.DB.prepare(
+        "SELECT 1 AS ok FROM employees e JOIN organizations o ON o.id=e.org_id WHERE e.id=? AND e.org_id=? AND e.status='active' AND o.status='active' AND NOT EXISTS(SELECT 1 FROM platform_org_controls c WHERE c.org_id=o.id AND c.locked=1)",
+      )
+        .bind(actor.employeeId, actor.orgId)
+        .first();
+      if (!active) return unsignedModern;
+      const on = (c.env as Env & { MCP_2026_READONLY?: string }).MCP_2026_READONLY === "enabled";
+      return (
+        gateModernMcpRequest({
+          ...boundary,
+          authorized: true,
+          ...(on ? { readOnlyIdentity: { orgId: actor.orgId, employeeId: actor.employeeId } } : {}),
+        }) ?? unsignedModern
+      );
+    }
 
     const headerMethod = c.req.header("mcp-method");
     if (headerMethod !== undefined && headerMethod !== "" && headerMethod !== rpcMethod) {
