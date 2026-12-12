@@ -1,0 +1,16 @@
+{
+  "$schema": "../api/node_modules/wrangler/config-schema.json",
+  "name": "kumiro-landing-staging",
+  "main": "worker.kumiro.staging.ts",
+  "compatibility_date": "2026-10-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "staging.kumiro.dev", "custom_domain": true }],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": true,
+  },
+}

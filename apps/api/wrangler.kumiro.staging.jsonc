@@ -4,11 +4,16 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-10-08",
   "workers_dev": true,
+  "routes": [{ "pattern": "api-staging.kumiro.dev", "custom_domain": true }],
   "vars": {
     "ENV": "staging-kumiro",
     "OAUTH_ENABLED": "0",
     "BILLING_ENABLED": "0",
-    "OAUTH_REDIRECT_BASE": "https://api.kumiro.dev",
+    "OAUTH_REDIRECT_BASE": "https://api-staging.kumiro.dev",
+    "WEB_ORIGIN": "https://console-staging.kumiro.dev",
+    "ADMIN_ORIGIN": "https://admin-staging.kumiro.dev",
+    "LANDING_ORIGIN": "https://staging.kumiro.dev",
+    "CORS_ORIGINS": "https://console-staging.kumiro.dev,https://admin-staging.kumiro.dev",
     "OBSERVABILITY_LOGS": "enabled",
   },
   "d1_databases": [

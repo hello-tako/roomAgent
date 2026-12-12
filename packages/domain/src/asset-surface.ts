@@ -1,8 +1,8 @@
-import { brandUrls } from "./brand";
+import { brandUrls, type BrandEnvironment } from "./brand";
 type Surface = "landing" | "console" | "admin";
 type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
-export function assetSurface(surface: Surface) {
-  const urls = brandUrls("prod-kumiro"),
+export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kumiro") {
+  const urls = brandUrls(env),
     site = new URL(urls.SITE_URL),
     expected =
       surface === "landing"
