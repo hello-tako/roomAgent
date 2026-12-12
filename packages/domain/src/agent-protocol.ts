@@ -109,7 +109,7 @@ export function parseAgentEnvelope(value: unknown): AgentEnvelope | null {
   ) {
     return null;
   }
-  return value as AgentEnvelope;
+  return value as unknown as AgentEnvelope;
 }
 
 function validArtifactRef(value: unknown): value is AgentArtifactRef {
@@ -131,6 +131,6 @@ function validArtifactRef(value: unknown): value is AgentArtifactRef {
   );
 }
 
-function record(value: unknown): value is Record<string, any> {
+function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
