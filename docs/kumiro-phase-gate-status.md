@@ -12,7 +12,7 @@ Recorded 2026-12-12 from `main`, local HEAD `5dc780a`.
 
 ## Staging evidence
 
-- Cloudflare account `ef250a88911fd24073cb73d1c07e0218` authenticated as `tungbipdz@gmail.com`.
+- Cloudflare account authenticated through the approved connection.
 - D1 `kumiro-db`, ID `013c1306-80ae-4de4-a6bd-3891916f41a8`, APAC.
 - Remote D1 migrations `0001` through `0027` applied. Ledger count 27, max ID 27. Latest entries are `0025_billing_oauth.sql`, `0026_oauth_workspace_links.sql`, and `0027_billing_runtime.sql`.
 - Worker `kumiro-staging` deployed at version `2aac80ba-ba76-4648-abc4-a8a2f177ba90`.
@@ -39,7 +39,7 @@ Recorded 2026-12-12 from `main`, local HEAD `5dc780a`.
 | P8 observability, security, DR | PARTIAL             | Request IDs, redaction, tenant hash, telemetry config, and runbooks exist. Alerts plus remote backup/restore and rollback drills remain.                                                                           |
 | P9 full staging E2E            | BLOCKED             | OAuth, billing, mixed-agent workflow, chaos, mobile/accessibility/performance evidence remain.                                                                                                                     |
 | P10 commercial readiness       | BLOCKED             | Legal, pricing, refunds, support, escalation, KPI drafts exist. Product, Finance, Security, and Support sign-off remains.                                                                                          |
-| P11 canary and GA              | BLOCKED             | Production resources, provider apps, secrets, staged flags, rollback, hypercare, and GA approval remain.                                                                                                           |
+| P11 canary and GA             | BLOCKED             | Production resources, provider apps, secrets, staged flags, rollback, hypercare, and GA approval remain.                                                                                                           |
 
 ## Release decision
 
