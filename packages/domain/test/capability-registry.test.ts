@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  CAPABILITY_REGISTRY,
-  getCapability,
-  supportsCapability,
-} from "../src/capability-registry";
+import { CAPABILITY_REGISTRY, getCapability, supportsCapability } from "../src/capability-registry";
 
 describe("capability registry", () => {
   it("registers the coding, video, and support reference capabilities", () => {
