@@ -67,17 +67,14 @@ export function registerOAuthRoutes(app: App): void {
   app.post("/oauth/:provider/session", (c) => session(c));
 }
 
-async function start(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
-) {
+async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
   const config = PROVIDERS[provider];
   const clientId = config.clientId(c.env);
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
   const redirectUri = redirectUriFor(c.env, provider);
-  if (!clientId || !secret || !redirectUri)
-    return error(c, "OAUTH_NOT_CONFIGURED", 503);
+  if (!clientId || !secret || !redirectUri) return error(c, "OAUTH_NOT_CONFIGURED", 503);
 
   const state = randomToken(32);
   const verifier = randomToken(32);
@@ -124,9 +121,7 @@ async function start(
   return c.redirect(url.toString(), 302);
 }
 
-async function callback(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
-) {
+async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
   const code = c.req.query("code");
@@ -137,12 +132,7 @@ async function callback(
   const config = PROVIDERS[provider];
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
   const redirectUri = redirectUriFor(c.env, provider);
-  if (
-    !config.clientId(c.env) ||
-    !config.clientSecret(c.env) ||
-    !secret ||
-    !redirectUri
-  ) {
+  if (!config.clientId(c.env) || !config.clientSecret(c.env) || !secret || !redirectUri) {
     return error(c, "OAUTH_NOT_CONFIGURED", 503);
   }
 
@@ -174,8 +164,7 @@ async function callback(
   )
     .bind(new Date().toISOString(), stateDigest, new Date().toISOString())
     .run();
-  if ((consumed.meta?.changes ?? 0) !== 1)
-    return error(c, "OAUTH_STATE_REPLAY", 400);
+  if ((consumed.meta?.changes ?? 0) !== 1) return error(c, "OAUTH_STATE_REPLAY", 400);
 
   const token = await exchangeCode(
     provider,
@@ -205,14 +194,11 @@ async function callback(
   return c.redirect(destination, 302);
 }
 
-async function workspaces(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
-) {
+async function workspaces(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
   const pending = await pendingCookie(c);
-  if (!pending || pending.provider !== provider)
-    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  if (!pending || pending.provider !== provider) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   const rows = await c.env.DB.prepare(
     `SELECT id, name, status FROM organizations
      WHERE created_by_user_id = ? AND status = 'active' ORDER BY id LIMIT 20`,
@@ -222,14 +208,11 @@ async function workspaces(
   return c.json({ workspaces: rows.results });
 }
 
-async function session(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
-) {
+async function session(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
   const pending = await pendingCookie(c);
-  if (!pending || pending.provider !== provider)
-    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  if (!pending || pending.provider !== provider) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   let body: unknown;
   try {
     body = await c.req.json();
@@ -240,10 +223,7 @@ async function session(
     body && typeof body === "object" && !Array.isArray(body)
       ? (body as Record<string, unknown>).workspace_id
       : undefined;
-  if (
-    typeof workspaceId !== "string" ||
-    !/^org_[a-f0-9]{32}$/.test(workspaceId)
-  ) {
+  if (typeof workspaceId !== "string" || !/^org_[a-f0-9]{32}$/.test(workspaceId)) {
     return error(c, "INVALID_INPUT", 400);
   }
   const owner = await c.env.DB.prepare(
@@ -262,9 +242,7 @@ async function session(
     .bind(pending.identityId, pending.userId, workspaceId, linkedAt)
     .run();
 
-  const stub = c.env.ORGANIZATION.getByName(
-    `org:${workspaceId}`,
-  ) as unknown as {
+  const stub = c.env.ORGANIZATION.getByName(`org:${workspaceId}`) as unknown as {
     issueOAuthHumanSession: (command: {
       orgId: string;
       userId: string;
@@ -309,12 +287,8 @@ function asProvider(value: string): Provider | null {
 }
 
 function redirectUriFor(env: Bindings, provider: Provider): string | null {
-  const base = (env.OAUTH_REDIRECT_BASE || "https://api.kumiro.dev").replace(
-    /\/$/,
-    "",
-  );
-  if (base !== "https://api.kumiro.dev" && base !== "http://127.0.0.1:8787")
-    return null;
+  const base = (env.OAUTH_REDIRECT_BASE || "https://api.kumiro.dev").replace(/\/$/, "");
+  if (base !== "https://api.kumiro.dev" && base !== "http://127.0.0.1:8787") return null;
   return `${base}/oauth/${provider}/callback`;
 }
 
@@ -358,17 +332,13 @@ async function exchangeCode(
   const body = (await response.json().catch(() => null)) as {
     access_token?: unknown;
   } | null;
-  return typeof body?.access_token === "string" &&
-    body.access_token.length <= 4096
+  return typeof body?.access_token === "string" && body.access_token.length <= 4096
     ? body.access_token
     : null;
 }
 
 type Profile = { subject: string; email: string; name: string | null };
-async function profileFor(
-  provider: Provider,
-  token: string,
-): Promise<Profile | null> {
+async function profileFor(provider: Provider, token: string): Promise<Profile | null> {
   const headers = {
     accept: "application/json",
     authorization: `Bearer ${token}`,
@@ -431,17 +401,12 @@ async function upsertIdentity(
   db: D1Database,
   provider: Provider,
   profile: Profile,
-): Promise<
-  { ok: true; identityId: string; userId: string } | { ok: false; code: string }
-> {
+): Promise<{ ok: true; identityId: string; userId: string } | { ok: false; code: string }> {
   const existing = await db
-    .prepare(
-      `SELECT id, user_id FROM oauth_identities WHERE provider = ? AND provider_subject = ?`,
-    )
+    .prepare(`SELECT id, user_id FROM oauth_identities WHERE provider = ? AND provider_subject = ?`)
     .bind(provider, profile.subject)
     .first<{ id: string; user_id: string }>();
-  if (existing)
-    return { ok: true, identityId: existing.id, userId: existing.user_id };
+  if (existing) return { ok: true, identityId: existing.id, userId: existing.user_id };
   const conflict = await db
     .prepare(`SELECT id FROM human_identities WHERE lower(email) = lower(?)`)
     .bind(profile.email)
@@ -452,9 +417,7 @@ async function upsertIdentity(
   const now = new Date().toISOString();
   await db.batch([
     db
-      .prepare(
-        "INSERT INTO human_users(id, display_name, created_at) VALUES (?, ?, ?)",
-      )
+      .prepare("INSERT INTO human_users(id, display_name, created_at) VALUES (?, ?, ?)")
       .bind(userId, profile.name || profile.email, now),
     db
       .prepare(
@@ -462,16 +425,7 @@ async function upsertIdentity(
       (id, provider, provider_subject, user_id, email, profile_name, created_at, last_login_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(
-        identityId,
-        provider,
-        profile.subject,
-        userId,
-        profile.email,
-        profile.name,
-        now,
-        now,
-      ),
+      .bind(identityId, provider, profile.subject, userId, profile.email, profile.name, now, now),
   ]);
   return { ok: true, identityId, userId };
 }
@@ -488,9 +442,7 @@ async function pendingCookie(
   const payload = raw.slice(0, split);
   if (!(await verifyCookie(secret, payload, raw.slice(split + 1)))) return null;
   const pending = decodeJson(payload) as Pending | null;
-  return pending && pending.expiresAt > Math.floor(Date.now() / 1000)
-    ? pending
-    : null;
+  return pending && pending.expiresAt > Math.floor(Date.now() / 1000) ? pending : null;
 }
 
 async function verifyTransaction(
@@ -517,17 +469,11 @@ async function signCookie(secret: string, value: string): Promise<string> {
     ["sign", "verify"],
   );
   return base64Url(
-    new Uint8Array(
-      await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)),
-    ),
+    new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value))),
   );
 }
 
-async function verifyCookie(
-  secret: string,
-  value: string,
-  signature: string,
-): Promise<boolean> {
+async function verifyCookie(secret: string, value: string, signature: string): Promise<boolean> {
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -565,8 +511,7 @@ function base64Url(data: Uint8Array): string {
 }
 function fromBase64Url(value: string): Uint8Array {
   const padded =
-    value.replaceAll("-", "+").replaceAll("_", "/") +
-    "=".repeat((4 - (value.length % 4)) % 4);
+    value.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (value.length % 4)) % 4);
   return Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
 }
 function parseCookie(header: string | undefined, name: string): string | null {
