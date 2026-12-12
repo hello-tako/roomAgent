@@ -163,7 +163,7 @@ function validTimestamp(value: string): boolean {
 async function verifySignature(raw: string, id: string, timestamp: string, header: string, secret?: string): Promise<boolean> {
   if (!secret) return false;
   const expected = await hmac(secret, `${id}.${timestamp}.${raw}`);
-  return header.split(/\s+/).some((part) => {
+  return header.split(/[\s,]+/).some((part) => {
     const encoded = part.replace(/^v1[=:]/, "");
     try { return timingSafeEqual(expected, fromBase64(encoded)) || timingSafeEqual(expected, fromHex(encoded)); } catch { return false; }
   });
