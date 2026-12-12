@@ -37,14 +37,7 @@ export default tseslint.config(
     files: ["**/*.ts", "**/*.tsx"],
     languageOptions: {
       parserOptions: {
-        projectService: {
-          // Hark-owned staging entry points (PR #51) sit outside the app tsconfigs.
-          allowDefaultProject: [
-            "apps/admin/worker.kumiro.staging.ts",
-            "apps/landing/worker.kumiro.staging.ts",
-            "apps/web/worker.kumiro.staging.ts",
-          ],
-        },
+        projectService: true,
       },
     },
     rules: {

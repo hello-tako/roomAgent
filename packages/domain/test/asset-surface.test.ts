@@ -42,4 +42,30 @@ describe("native asset Workers", () => {
       (await worker.fetch(new Request(urls.CONSOLE_URL + "/", { method: "POST" }), fixture)).status,
     ).toBe(405);
   });
+  it("hands the console its own Access token only, never on other surfaces", async () => {
+    const jwt = "aaa.bbb.ccc";
+    const console = assetSurface("console");
+    const ok = await console.fetch(
+      new Request(urls.CONSOLE_URL + "/__access/assertion", {
+        headers: { "cf-access-jwt-assertion": jwt },
+      }),
+      fixture,
+    );
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ assertion: jwt });
+    expect(ok.headers.get("cache-control")).toBe("private, no-store");
+    expect(ok.headers.get("access-control-allow-origin")).toBeNull();
+    const none = await console.fetch(
+      new Request(urls.CONSOLE_URL + "/__access/assertion"),
+      fixture,
+    );
+    expect(none.status).toBe(404);
+    const landing = await assetSurface("landing").fetch(
+      new Request(urls.SITE_URL + "/__access/assertion", {
+        headers: { "cf-access-jwt-assertion": jwt },
+      }),
+      fixture,
+    );
+    expect(await landing.text()).toBe("fixture");
+  });
 });

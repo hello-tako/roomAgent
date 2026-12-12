@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CreditCard, ExternalLink, Loader2, Users } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useLocation } from "react-router-dom";
 import {
   ApiError,
   getOrgBilling,
@@ -44,6 +45,19 @@ const COPY = {
     "決済ページを開いています…",
   ],
   seatsSaved: ["Seats updated.", "Đã cập nhật số ghế.", "シート数を更新しました。"],
+  confirming: [
+    "Checkout finished. Waiting for the payment provider to confirm your plan…",
+    "Đã thanh toán xong. Đang chờ nhà cung cấp xác nhận gói…",
+    "決済が完了しました。プランの確認を待っています…",
+  ],
+  confirmed: [
+    "Your plan is active.",
+    "Gói của bạn đã được kích hoạt.",
+    "プランが有効になりました。",
+  ],
+  cancelled: ["Checkout was cancelled.", "Đã huỷ thanh toán.", "決済はキャンセルされました。"],
+  trial: ["-day free trial", " ngày dùng thử miễn phí", "日間の無料トライアル"],
+  notAvailable: ["Not available yet", "Chưa mở", "まだ利用できません"],
 } as const;
 function lang(): Lang {
   const l = (typeof navigator !== "undefined" ? navigator.language : "en").slice(0, 2);
@@ -69,13 +83,27 @@ export function BillingPage({ orgId, isOwner }: { orgId: string; isOwner: boolea
   });
   const [seats, setSeats] = useState<string>("");
   const [notice, setNotice] = useState<string | null>(null);
+  const location = useLocation();
+  const checkoutState = new URLSearchParams(location.search).get("checkout");
+  // The return page never grants access: poll the API until the webhook has moved the plan.
+  const [polls, setPolls] = useState(0);
+  const awaitingWebhook =
+    checkoutState === "complete" && billingQuery.data?.plan_code === "free" && polls < 20;
+  useEffect(() => {
+    if (!awaitingWebhook) return;
+    const timer = setTimeout(() => {
+      setPolls((n) => n + 1);
+      void billingQuery.refetch();
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [awaitingWebhook, polls, billingQuery]);
 
   const checkout = useMutation({
     mutationFn: (plan: BillingPlan) =>
       startBillingCheckout(
         orgId,
         plan.code,
-        plan.seat_based ? Number(seats) || undefined : undefined,
+        plan.seat_based ? Number(seats) || plan.min_seats : undefined,
       ),
     onSuccess: (url) => {
       setNotice(t("redirecting"));
@@ -97,7 +125,15 @@ export function BillingPage({ orgId, isOwner }: { orgId: string; isOwner: boolea
   const billing = billingQuery.data;
   const plans = plansQuery.data ?? [];
   const currentPlan = plans.find((p) => p.code === billing?.plan_code);
-  const disabled = !isOwner || billing?.can_manage === false;
+  const disabled = !isOwner || billing?.can_manage !== true;
+  const statusNotice =
+    checkoutState === "complete"
+      ? billing && billing.plan_code !== "free"
+        ? t("confirmed")
+        : t("confirming")
+      : checkoutState === "cancelled"
+        ? t("cancelled")
+        : null;
   const error = checkout.error ?? portal.error ?? seatMutation.error;
 
   return (
@@ -121,6 +157,14 @@ export function BillingPage({ orgId, isOwner }: { orgId: string; isOwner: boolea
           />
         )}
         {error && <ErrorBanner message={message(error, l)} />}
+        {billing && !billing.billing_enabled && (
+          <p className="text-[12.5px] text-[var(--text-muted)]">{t("unavailable")}</p>
+        )}
+        {statusNotice && (
+          <p role="status" data-testid="billing-checkout-status" className="text-[13px]">
+            {statusNotice}
+          </p>
+        )}
         {notice && (
           <p role="status" className="text-[13px] text-[var(--status-success-fg)]">
             {notice}
@@ -138,7 +182,13 @@ export function BillingPage({ orgId, isOwner }: { orgId: string; isOwner: boolea
                 <span className="text-[20px] font-semibold">
                   {currentPlan?.name ?? billing.plan_code}
                 </span>
-                <StatusPill tone={billing.status === "active" ? "success" : "warning"}>
+                <StatusPill
+                  tone={
+                    billing.status === "active" || billing.status === "trialing"
+                      ? "success"
+                      : "warning"
+                  }
+                >
                   {billing.status}
                 </StatusPill>
               </div>
@@ -177,10 +227,10 @@ export function BillingPage({ orgId, isOwner }: { orgId: string; isOwner: boolea
                 >
                   <input
                     type="number"
-                    min={1}
-                    max={500}
+                    min={currentPlan.min_seats}
+                    max={currentPlan.max_seats}
                     value={seats}
-                    placeholder={String(billing.seats ?? 1)}
+                    placeholder={String(billing.seats ?? currentPlan.min_seats)}
                     onChange={(e) => setSeats(e.target.value)}
                     aria-label={t("seats")}
                     className="w-20 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-2 text-[13px]"
@@ -228,24 +278,34 @@ export function BillingPage({ orgId, isOwner }: { orgId: string; isOwner: boolea
                         {plan.price_label}
                       </div>
                     )}
+                    {plan.trial_days > 0 && plan.code !== "free" && (
+                      <div className="text-[12px] text-[var(--text-muted)]">
+                        {plan.trial_days}
+                        {t("trial")}
+                      </div>
+                    )}
                     <ul className="m-0 flex-1 list-none space-y-1 p-0 text-[12.5px] text-[var(--text-muted)]">
                       {Object.entries(plan.limits).map(([k, v]) => (
                         <li key={k}>
-                          {k.replaceAll("_", " ")}: <strong>{String(v)}</strong>
+                          {k.replaceAll("_", " ")}:{" "}
+                          <strong>
+                            {v === null ? "∞" : Array.isArray(v) ? v.join(", ") || "—" : String(v)}
+                          </strong>
                         </li>
                       ))}
                     </ul>
                     {!isCurrent && plan.code !== "free" && (
                       <button
                         type="button"
-                        disabled={disabled || checkout.isPending}
+                        disabled={disabled || !plan.available || checkout.isPending}
+                        data-testid={`billing-choose-${plan.code}`}
                         onClick={() => checkout.mutate(plan)}
                         className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--accent-fg)] hover:opacity-90 disabled:opacity-50"
                       >
                         {checkout.isPending && checkout.variables?.code === plan.code && (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         )}
-                        {t("choose")} {plan.name}
+                        {plan.available ? `${t("choose")} ${plan.name}` : t("notAvailable")}
                       </button>
                     )}
                   </article>

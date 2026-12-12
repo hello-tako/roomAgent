@@ -47,7 +47,7 @@ import { AgentAvatar, BrandMark } from "./components/ui/Primitives";
 import { resolveAgentBrand, type AgentBrandId } from "./lib/agent-brands";
 import { useTheme } from "./lib/theme";
 import { useToast } from "./lib/toast";
-import { AuthPages } from "./pages/AuthPages";
+import { AuthPages, OAuthCallback } from "./pages/AuthPages";
 import {
   clearHuman,
   getHuman,
@@ -101,6 +101,10 @@ export function App() {
   if (!session) {
     return (
       <Routes>
+        <Route
+          path="/auth/callback"
+          element={<OAuthCallback onSignedIn={() => setSessionExpiredNotice(false)} />}
+        />
         <Route
           path="/login"
           element={
