@@ -31,7 +31,6 @@ import { applyRouteSeo } from "./seo";
 const CONSOLE_URL =
   (import.meta.env.VITE_CONSOLE_URL ?? "").trim() ||
   brandUrls(brandEnvironment(import.meta.env.VITE_BRAND_ENV, import.meta.env.DEV)).CONSOLE_URL;
-const GITHUB_URL = "https://github.com/hello-tako/roomAgent";
 
 function getInitialPath(): string {
   if (typeof window === "undefined") return "/";
@@ -1138,16 +1137,6 @@ export function App() {
                   className="text-inherit no-underline hover:text-white"
                 >
                   Terms of Service
-                </a>
-              </li>
-              <li>
-                <a
-                  href={GITHUB_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-inherit no-underline hover:text-white"
-                >
-                  GitHub Repository
                 </a>
               </li>
             </ul>
