@@ -49,11 +49,11 @@ Register exact callback URLs, never wildcards. If api.kumiro.dev is not publishe
 
 ### Start
 
-GET /oauth/:provider/start validates the provider, creates random state, stores only a digest with a five-minute expiry, and redirects to the provider. Include state, redirect_uri, client_id, response_type=code, and minimal scopes: openid email profile for Google; read:user user:email for GitHub. Use PKCE S256 for both. Bind state to provider, redirect URI, verifier, and a fixed post-login path.
+GET /oauth/:provider/start validates the provider, creates random state, stores only a digest with a five-minute expiry, and redirects to the provider. Retain the original PKCE verifier, not just its digest, in either a same-browser transaction cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, short-lived and path-scoped) or an encrypted server-side transaction record keyed by the state digest. Bind that retained verifier to the state, provider, redirect URI, and fixed post-login path. The digest alone cannot reconstruct the verifier. Include state, redirect_uri, client_id, response_type=code, and minimal scopes: openid email profile for Google; read:user user:email for GitHub. Use PKCE S256 for both.
 
 ### Callback
 
-GET /oauth/:provider/callback rejects missing, expired, reused, mismatched, or wrong-provider state. Exchange the code server-side, fetch the profile, and use provider plus provider subject as the stable identity key. Create a human user only when no identity exists. Never trust submitted email or display name. Issue the existing short-lived human session and redirect to a fixed allowlist.
+GET /oauth/:provider/callback rejects missing, expired, reused, mismatched, or wrong-provider state. Atomically retrieve the original verifier from the bound transaction and delete/consume that transaction on first callback use, before exchanging the code; never try to use the digest as the verifier. Exchange the code server-side, fetch the profile, and use provider plus provider subject as the stable identity key. Create a human user only when no identity exists. Never trust submitted email or display name. Issue the existing short-lived human session and redirect to a fixed allowlist.
 
 GitHub may return no public email. Fetch the authenticated email endpoint and require a verified address before account creation. Do not request repository write scopes for sign-in; repository integration remains a separate GitHub App.
 
