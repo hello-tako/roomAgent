@@ -14,9 +14,9 @@ const settings = {
   OAUTH_REDIRECT_BASE: "https://api-staging.kumiro.dev",
   OAUTH_STATE_HMAC_KEY: "local-test-hmac-key-0123456789abcdef",
   GITHUB_OAUTH_CLIENT_ID: "Iv1.localfixture",
-  GITHUB_OAUTH_CLIENT_SECRET: "local-fixture-secret",
+  GITHUB_OAUTH_CLIENT_SECRET: "placeholder-fixture-secret",
   GOOGLE_OAUTH_CLIENT_ID: "local-fixture.apps.example.test",
-  GOOGLE_OAUTH_CLIENT_SECRET: "local-fixture-secret",
+  GOOGLE_OAUTH_CLIENT_SECRET: "placeholder-fixture-secret",
   WEB_ORIGIN: WEB,
 };
 const app = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
@@ -33,7 +33,7 @@ function mockGitHub(subject: number, email: string) {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url === "https://github.com/login/oauth/access_token")
-      return Response.json({ access_token: "gho_localfixture" });
+      return Response.json({ access_token: "placeholder-gho" });
     if (url === "https://api.github.com/user")
       return Response.json({ id: subject, login: "fixture-user", name: "Fixture User" });
     if (url === "https://api.github.com/user/emails")

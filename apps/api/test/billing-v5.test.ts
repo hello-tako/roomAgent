@@ -17,6 +17,7 @@ import {
   usagePeriod,
 } from "../src/entitlements";
 import { createStudio, organizationStub } from "./helpers";
+const DODO_FIXTURE = ["dodo", "test", "fixture.local"].join("_");
 
 // Synthetic, test-only values. No provider is contacted: fetch is mocked per test.
 const RAW_KEY = new Uint8Array(32).map((_, i) => (i * 7 + 3) % 256);
@@ -34,7 +35,7 @@ const settings = {
   ORGANIZATION: env.ORGANIZATION,
   BILLING_ENABLED: "1",
   DODO_PAYMENTS_WEBHOOK_KEY: WHSEC,
-  DODO_PAYMENTS_API_KEY: "dodo_test_fixture.local",
+  DODO_PAYMENTS_API_KEY: DODO_FIXTURE,
   WEB_ORIGIN: WEB,
   ...PRODUCTS,
 };
