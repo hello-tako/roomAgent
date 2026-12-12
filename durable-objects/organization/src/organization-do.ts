@@ -174,6 +174,37 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     );
   }
 
+  // OAuth sessions require an explicit owner-created workspace link.
+  async issueOAuthHumanSession(command: {
+    orgId: string;
+    userId: string;
+    oauthIdentityId: string;
+    ttlSeconds: number;
+  }) {
+    if (!/^oauth_[0-9a-f]{32}$/.test(command.oauthIdentityId)) {
+      return { decision: "DENY" as const, reason: "INVALID_INPUT", token: null, sessionId: null };
+    }
+    const link = await this.env.DB.prepare(
+      `SELECT 1 AS ok
+       FROM oauth_workspace_links l
+       JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+       JOIN organizations o ON o.id = l.org_id
+       WHERE l.org_id = ? AND l.oauth_identity_id = ? AND oi.user_id = ?
+         AND o.created_by_user_id = ? AND o.status = 'active'`,
+    ).bind(command.orgId, command.oauthIdentityId, command.userId, command.userId).first();
+    if (!link) {
+      return { decision: "DENY" as const, reason: "OAUTH_LINK_REQUIRED", token: null, sessionId: null };
+    }
+    return this.issueSession(
+      { orgId: command.orgId, actorType: "human", actorId: command.userId },
+      command.ttlSeconds,
+      HUMAN_ACCESS_SESSION_MAX_SECONDS,
+      null,
+      "trusted_rpc",
+      command.oauthIdentityId,
+    );
+  }
+
   async verifyHumanSession(command: { orgId: string; token: string }) {
     if (this.boundary(command.orgId) || !/^hum_[0-9a-f]{64}$/.test(command.token)) {
       return {
@@ -188,7 +219,13 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))`,
+         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+         AND (s.oauth_identity_id IS NULL OR EXISTS (
+           SELECT 1 FROM oauth_workspace_links l
+           JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+           WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
+             AND oi.user_id = s.user_id
+         ))`,
     )
       .bind(command.orgId, await sha256Hex(command.token), this.now())
       .first<{ id: string; user_id: string }>();
@@ -229,7 +266,13 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))`,
+         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+         AND (s.oauth_identity_id IS NULL OR EXISTS (
+           SELECT 1 FROM oauth_workspace_links l
+           JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+           WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
+             AND oi.user_id = s.user_id
+         ))`,
     )
       .bind(command.orgId, command.sessionId, command.userId, this.now())
       .first<{ user_id: string }>();
@@ -483,6 +526,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     maxTtlSeconds: number,
     identityId: string | null,
     method: "trusted_rpc" | "cloudflare_access",
+    oauthIdentityId: string | null = null,
   ) {
     const gate = await this.gate(actor, "runtime.bind");
     if (gate.decision === "DENY" || actor.actorType !== "human") {
@@ -514,8 +558,8 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     await this.env.DB.batch([
       this.env.DB.prepare(
         `INSERT INTO human_sessions
-           (id, org_id, user_id, token_hash, expires_at, revoked_at, created_at, identity_id)
-         VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+           (id, org_id, user_id, token_hash, expires_at, revoked_at, created_at, identity_id, oauth_identity_id, auth_source)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       ).bind(
         sessionId,
         actor.orgId,
@@ -524,12 +568,23 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         expiresAt,
         createdAt,
         identityId,
+        oauthIdentityId,
+        oauthIdentityId ? "oauth" : method,
       ),
       this.env.DB.prepare(
         `INSERT INTO human_session_audit
-           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at)
-         VALUES (?, ?, ?, ?, ?, 'issued', ?, ?)`,
-      ).bind(createId("evt"), actor.orgId, sessionId, actor.actorId, identityId, method, createdAt),
+           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
+         VALUES (?, ?, ?, ?, ?, 'issued', ?, ?, ?)`,
+      ).bind(
+        createId("evt"),
+        actor.orgId,
+        sessionId,
+        actor.actorId,
+        identityId,
+        method,
+        createdAt,
+        oauthIdentityId ? "oauth" : method,
+      ),
     ]);
     return { decision: "ALLOW" as const, reason: "ALLOWED", token, sessionId, expiresAt };
   }
@@ -544,9 +599,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       ).bind(at, orgId, sessionId, userId),
       this.env.DB.prepare(
         `INSERT INTO human_session_audit
-           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at)
+           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
          SELECT ?, org_id, id, user_id, identity_id, 'revoked',
-                CASE WHEN identity_id IS NULL THEN 'trusted_rpc' ELSE 'cloudflare_access' END, ?
+                CASE WHEN identity_id IS NULL THEN 'trusted_rpc' ELSE 'cloudflare_access' END, ?,
+                auth_source
          FROM human_sessions
          WHERE org_id = ? AND id = ? AND user_id = ? AND revoked_at = ?
            AND NOT EXISTS (
