@@ -1,5 +1,6 @@
 import type { Context, Hono } from "hono";
 import { createId, sha256Hex } from "@ai-company/domain";
+import { bumped, digest } from "./platform-control";
 
 type Bindings = Env & {
   OAUTH_ENABLED?: string;
@@ -70,6 +71,10 @@ export function registerOAuthRoutes(app: App): void {
 async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "start", 10)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
   const config = PROVIDERS[provider];
   const clientId = config.clientId(c.env);
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
@@ -124,6 +129,10 @@ async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: st
 async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "callback", 20)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
   const code = c.req.query("code");
   const state = c.req.query("state");
   if (!code || !state || code.length > 4096 || state.length > 512) {
@@ -282,6 +291,19 @@ async function session(c: Context<{ Bindings: Bindings; Variables: { requestId: 
     },
     201,
   );
+}
+
+async function overRateLimit(
+  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
+  provider: Provider,
+  phase: "start" | "callback",
+  cap: number,
+): Promise<boolean> {
+  const forwarded =
+    c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
+  const ip = forwarded.split(",", 1)[0]?.trim() || "unknown";
+  const key = await digest(`oauth:${phase}:${provider}:${ip}`);
+  return bumped(c.env.DB, `oauth:${phase}:${provider}:${key}`, cap);
 }
 
 function enabled(env: Bindings): boolean {
@@ -533,7 +555,7 @@ function clearCookie(name: string): string {
 function error(
   c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
   code: string,
-  status: 400 | 401 | 403 | 404 | 409 | 502 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 429 | 502 | 503,
 ) {
   return c.json(
     {

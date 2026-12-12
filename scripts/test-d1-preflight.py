@@ -137,6 +137,8 @@ class D1PreflightTests(unittest.TestCase):
                 "0023_kumiro_platform.sql",
                 "0024_typed_task_handoffs.sql",
                 "0025_billing_oauth.sql",
+                "0026_oauth_workspace_links.sql",
+                "0027_billing_runtime.sql",
             ],
         )
         for path in FILES[15:]:

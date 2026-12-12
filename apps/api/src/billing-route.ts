@@ -60,10 +60,11 @@ async function checkout(c: Ctx): Promise<Response> {
     .first<{ code: string; dodo_product_id: string }>();
   if (!plan) return c.json(errorBody(requestId, "PLAN_UNAVAILABLE", "Plan is unavailable."), 400);
   const existing = await c.env.DB.prepare(
-    "SELECT plan_code,status,checkout_url,provider_checkout_id,error_code FROM billing_checkout_requests WHERE user_id=? AND idempotency_key=?",
+    "SELECT org_id,plan_code,status,checkout_url,provider_checkout_id,error_code FROM billing_checkout_requests WHERE user_id=? AND idempotency_key=?",
   )
     .bind(principal.actorId, key)
     .first<{
+      org_id: string;
       plan_code: string;
       status: string;
       checkout_url: string | null;
@@ -71,7 +72,7 @@ async function checkout(c: Ctx): Promise<Response> {
       error_code: string | null;
     }>();
   if (existing) {
-    if (existing.plan_code !== planCode)
+    if (existing.org_id !== orgId || existing.plan_code !== planCode)
       return c.json(
         errorBody(
           requestId,
@@ -139,7 +140,7 @@ async function checkout(c: Ctx): Promise<Response> {
       : typeof payload.id === "string"
         ? payload.id
         : null;
-  if (!response.ok || !url) {
+  if (!response.ok || !url || !isDodoCheckoutUrl(url)) {
     await markCheckout(
       c,
       principal.actorId,
@@ -259,6 +260,15 @@ async function webhook(c: Ctx): Promise<Response> {
     ).bind(now, eventId),
   ]);
   return c.json({ ok: true });
+}
+
+function isDodoCheckoutUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname === "checkout.dodopayments.com";
+  } catch {
+    return false;
+  }
 }
 
 function entitlementFor(type: string, status: string): "active" | "grace" | "revoked" {
