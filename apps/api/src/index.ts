@@ -20,6 +20,7 @@ import { registerGitHubMergeRoutes } from "./github-merge-route";
 import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
+import { registerOAuthRoutes } from "./oauth-route";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -516,6 +517,7 @@ registerGitHubMergeRoutes(app);
 registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
 registerBillingRoutes(app);
+registerOAuthRoutes(app);
 
 app.notFound((c) =>
   c.json(
