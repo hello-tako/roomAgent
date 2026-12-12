@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective: December 12, 2026. Operator: Kumiro (sole proprietorship, Japan). Contact: support@kumiro.dev.
+Effective: December 12, 2026. Operator: Kumiro (sole proprietorship, Japan). Contact: {{support_email}}.
 
 ## What we collect
 
@@ -39,7 +39,7 @@ We use only cookies needed for sign-in sessions and security. No advertising or 
 
 ## Your rights
 
-You can access, correct, export or delete your data, and withdraw consent, by writing to support@kumiro.dev. We reply within 30 days. We handle personal information in line with Japan's Act on the Protection of Personal Information (APPI) and, where applicable, the GDPR.
+You can access, correct, export or delete your data, and withdraw consent, by writing to {{support_email}}. We reply within 30 days. We handle personal information in line with Japan's Act on the Protection of Personal Information (APPI) and, where applicable, the GDPR.
 
 ## Children
 

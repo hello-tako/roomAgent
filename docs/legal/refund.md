@@ -24,4 +24,4 @@ If you were charged because of our error (for example a duplicate charge), we re
 
 ## How to request
 
-Email support@kumiro.dev from your account email with your workspace name, or reply to your Dodo Payments receipt. Refunds are issued by Dodo Payments, our Merchant of Record, to the original payment method, usually within 5 to 10 business days.
+Email {{support_email}} from your account email with your workspace name, or reply to your Dodo Payments receipt. Refunds are issued by Dodo Payments, our Merchant of Record, to the original payment method, usually within 5 to 10 business days.

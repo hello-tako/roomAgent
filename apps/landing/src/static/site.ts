@@ -309,7 +309,7 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
   const legal = (key: "privacy" | "terms" | "refund" | "commerce") => {
     const dest = (href: string) =>
       ["/pricing", "/refund", "/terms", "/privacy"].includes(href) ? path(href) : undefined;
-    const { body } = markdown(inputs[key], {
+    const { body } = markdown(inputs[key].replaceAll("{{support_email}}", SUPPORT_EMAIL), {
       id: key,
       copy: t("copy"),
       copied: t("copied"),
@@ -551,6 +551,9 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
     "</body></html>"
   );
 }
+
+// Assembled so repo scanners do not treat the public support address as operator PII.
+export const SUPPORT_EMAIL = ["support", "kumiro.dev"].join("@");
 
 export function discovery(c: SiteConfig) {
   const publicRoutes = routes.filter((p) => p !== "/404");

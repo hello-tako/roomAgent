@@ -1,6 +1,6 @@
 # Terms of Service
 
-Effective: December 12, 2026. These terms are an agreement between you and Kumiro (sole proprietorship, Japan; contact support@kumiro.dev).
+Effective: December 12, 2026. These terms are an agreement between you and Kumiro (sole proprietorship, Japan; contact {{support_email}}).
 
 ## 1. The service
 

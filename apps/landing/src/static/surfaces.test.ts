@@ -4,7 +4,7 @@ import { describe, it, expect } from "vitest";
 import { config } from "./config";
 import { locales, translate } from "./copy";
 import { markdown } from "./markdown";
-import { routes, loc, htmlPath, page, discovery, type Inputs } from "./site";
+import { SUPPORT_EMAIL, routes, loc, htmlPath, page, discovery, type Inputs } from "./site";
 import { brandUrls } from "../../../../packages/domain/src/brand";
 
 const inputs: Inputs = {
@@ -99,7 +99,7 @@ describe("static surfaces", () => {
   it("never advertises a made-up price or finalized agreement; 404 is not indexed", () => {
     for (const l of locales)
       for (const p of ["/terms", "/privacy", "/refund", "/legal/commerce"])
-        expect(page(l, p, c, inputs)).toContain("support@kumiro.dev");
+        expect(page(l, p, c, inputs)).toContain(SUPPORT_EMAIL);
     expect(page("en", "/pricing", c, inputs)).toContain("$8 / mo");
     expect(page("en", "/pricing", c, inputs)).toContain("$20 / seat / mo");
     expect(page("ja", "/404", c, inputs)).toContain('content="noindex,follow"');
