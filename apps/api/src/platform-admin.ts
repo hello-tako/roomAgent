@@ -49,7 +49,9 @@ async function identity(c: Ctx): Promise<Actor | null> {
     ACCESS_AUD: env.ADMIN_ACCESS_AUD,
   });
   const token = c.req.header("cf-access-jwt-assertion");
-  if (!conf || !env.ACCESS_AUD || env.ADMIN_ACCESS_AUD === env.ACCESS_AUD || !token) return null;
+  // A13: ACCESS_AUD (console Access app) is optional; prod has none. When both exist they must
+  // differ so a console token can never open /admin.
+  if (!conf || !token || (env.ACCESS_AUD && env.ADMIN_ACCESS_AUD === env.ACCESS_AUD)) return null;
   const actor = await verifyAccessJwt(token, conf);
   if (!actor) return null;
   const row = await env.DB.prepare(

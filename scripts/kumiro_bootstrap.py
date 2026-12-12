@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET_KEYS = {"environment", "worker", "accountId", "databaseId", "databaseName", "zoneId"}
 PLAN_KEYS = TARGET_KEYS | {"repositorySha", "schemaDigest", "orgName", "ownerDisplayName",
                            "issuer", "subject", "email", "adminAudience", "approvalRef", "expiresAt"}
-QUEUES = {"kumiro-domain-events", "kumiro-agent-delivery", "kumiro-dead-letter"}
+QUEUES = {"kumiro-prod-domain-events", "kumiro-prod-agent-delivery", "kumiro-prod-dead-letter"}
 
 
 def require(ok, label):
@@ -47,14 +47,14 @@ def names_from_brand():
 
 def check_target(t, cfg, facts):
     require(isinstance(t, dict) and set(t) == TARGET_KEYS and all(isinstance(v, str) for v in t.values()), "TARGET_SHAPE")
-    require((t["environment"], t["worker"], t["databaseName"]) == ("prod-kumiro", "kumiro-api", "kumiro-db"), "TARGET_NAME")
+    require((t["environment"], t["worker"], t["databaseName"]) == ("prod-kumiro", "kumiro-api", "kumiro-prod-db"), "TARGET_NAME")
     require(ishex(t["accountId"], 32) and ishex(t["zoneId"], 32) and t["accountId"] != t["zoneId"], "TARGET_IDS")
     dbid = t["databaseId"]
     require(re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", dbid)
             and not dbid.startswith("00000000") and dbid not in (d1.PINNED_STAGING_D1, d1.PINNED_PUBLIC_D1), "PROTECTED_DATABASE")
     zone, api = names_from_brand()
     expected = {"accountId": t["accountId"], "zoneId": t["zoneId"], "zoneName": zone,
-                "databaseId": dbid, "databaseName": "kumiro-db", "worker": "kumiro-api"}
+                "databaseId": dbid, "databaseName": "kumiro-prod-db", "worker": "kumiro-api"}
     require(facts == expected, "INDEPENDENT_TARGET_EVIDENCE")
     require(cfg.get("name") == t["worker"] and cfg.get("workers_dev") is False and
             cfg.get("preview_urls") is False and cfg.get("vars", {}).get("ENV") == "prod-kumiro", "CONFIG_SCOPE")
@@ -70,19 +70,19 @@ def check_target(t, cfg, facts):
         for r in routes), "CONFIG_ROUTES")
     buckets = cfg.get("r2_buckets", [])
     require(len(buckets) == 1 and buckets[0].get("binding") == "ARTIFACTS" and
-            buckets[0].get("bucket_name") == "kumiro-artifacts" and not buckets[0].get("preview_bucket_name"), "CONFIG_R2")
+            buckets[0].get("bucket_name") == "kumiro-prod-artifacts" and not buckets[0].get("preview_bucket_name"), "CONFIG_R2")
     for kind in ("producers", "consumers"):
         group = cfg.get("queues", {}).get(kind, [])
         require(len(group) == len(QUEUES) and {b.get("queue") for b in group} == QUEUES and
-                all(b.get("dead_letter_queue", "kumiro-dead-letter") == "kumiro-dead-letter" for b in group), "CONFIG_QUEUES")
-    expected_producers = {"DOMAIN_EVENTS":"kumiro-domain-events","AGENT_DELIVERY":"kumiro-agent-delivery","DEAD_LETTER":"kumiro-dead-letter"}
+                all(b.get("dead_letter_queue", "kumiro-prod-dead-letter") == "kumiro-prod-dead-letter" for b in group), "CONFIG_QUEUES")
+    expected_producers = {"DOMAIN_EVENTS":"kumiro-prod-domain-events","AGENT_DELIVERY":"kumiro-prod-agent-delivery","DEAD_LETTER":"kumiro-prod-dead-letter"}
     require({b.get("binding"):b.get("queue") for b in cfg["queues"]["producers"]} == expected_producers, "CONFIG_QUEUE_BINDINGS")
     do = cfg.get("durable_objects", {}).get("bindings", [])
     require({b.get("class_name") for b in do} == {"OrganizationDO", "RoomDO", "AgentDO", "TaskDO", "ArtifactDO"}
             and all(b.get("script_name", "kumiro-api") == "kumiro-api" and not b.get("environment") for b in do), "CONFIG_DO")
     require(len(do) == 5 and all(b.get("name") == b["class_name"][:-2].upper() for b in do), "CONFIG_DO_BINDINGS")
     workflows = cfg.get("workflows", [])
-    require(len(workflows) == 1 and workflows[0].get("name") == "kumiro-production-task"
+    require(len(workflows) == 1 and workflows[0].get("name") == "kumiro-prod-production-task"
             and workflows[0].get("binding") == "PRODUCTION_TASK"
             and workflows[0].get("script_name", "kumiro-api") == "kumiro-api", "CONFIG_WORKFLOW")
     require(not any(k.startswith("STAGING_") or k in ("LOCAL_PRODUCT_FIXTURE", "BOOTSTRAP_LOCAL_HARNESS",

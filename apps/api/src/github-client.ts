@@ -248,7 +248,9 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function importPrivateKey(pem: string): Promise<CryptoKey> {
+export async function importPrivateKey(input: string): Promise<CryptoKey> {
+  // Secrets pasted into a dashboard sometimes keep literal "\n" escapes or CRLF line ends.
+  const pem = input.replace(/\\n/g, "\n").replace(/\r/g, "");
   const match =
     /^\s*-----BEGIN (RSA )?PRIVATE KEY-----([\s\S]*?)-----END (?:RSA )?PRIVATE KEY-----\s*$/.exec(
       pem,

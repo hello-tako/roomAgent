@@ -6,7 +6,7 @@ Evidence level: NOT_TESTED on remote staging. Local smoke is LOCALLY_TESTED in `
 
 ```text
 ACTION = ROOMAGENT_STAGE_C1_SYNTHETIC_BOOTSTRAP
-account_id = ef250a88911fd24073cb73d1c07e0218
+account_id = <cloudflare-account-id>
 database_id = a6b8c2f6-d697-442b-8374-5006246324b2
 database_name = ai-company-os-staging
 deployment_sha = certified staging Worker SHA, not deployed

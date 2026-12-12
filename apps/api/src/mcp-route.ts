@@ -1,3 +1,4 @@
+import { checkFeature, meterToolCall } from "./entitlements";
 import { gateModernMcpRequest } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
 import { controls } from "./platform-control";
@@ -3129,6 +3130,32 @@ export function registerMcpRoutes(
           status: 200,
           headers: { "content-type": "application/json" },
         });
+      }
+      if (employee && toolName && ALL_MCP_TOOLS.has(toolName)) {
+        if (["room_note", "room_context"].includes(toolName)) {
+          const locked = await checkFeature(c.env, employee.orgId, "room_memory");
+          if (locked) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpcId,
+                result: toolErr("FORBIDDEN", "Room memory is not included in the workspace plan."),
+              }),
+              { headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+        // B3: every authorised tool call is metered per workspace and period.
+        const metered = await meterToolCall(c.env, employee.orgId);
+        if (!metered.ok) {
+          return jsonRpcError(rpcId, -32029, "quota_exceeded", 200, {
+            code: "quota_exceeded",
+            plan: metered.plan_code,
+            limit: metered.limit,
+            used: metered.used,
+            reset_at: metered.reset_at,
+          });
+        }
       }
     }
 

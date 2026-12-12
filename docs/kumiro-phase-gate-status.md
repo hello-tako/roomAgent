@@ -11,11 +11,11 @@ Recorded 2026-12-12 from branch `codex/phase1-5-implementation`, commit `de7cad0
 
 ## Staging evidence
 
-- Cloudflare account `ef250a88911fd24073cb73d1c07e0218` verified.
+- Cloudflare account `<cloudflare-account-id>` verified.
 - D1 `kumiro-db`, ID `013c1306-80ae-4de4-a6bd-3891916f41a8`, APAC.
 - Migrations `0001` through `0027` applied remotely. The ledger contains 27 rows and no pending migration.
 - Worker `kumiro-staging` deployed at version `37f29ba5-bdf2-4a2a-8128-682fefb97c38`.
-- Staging URL `https://kumiro-staging.tungbipdz.workers.dev`.
+- Staging URL `https://kumiro-staging.<account-subdomain>.workers.dev`.
 - `/health` and `/healthz` returned HTTP 200.
 - `/mcp` rejects GET with HTTP 405 and requires POST. Invalid unauthenticated `room_join` returns `JOIN_CODE_INVALID` without creating a session.
 - R2 `kumiro-artifacts` exists.

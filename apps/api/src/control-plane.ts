@@ -1,3 +1,4 @@
+import { checkResourceLimit, denialBody } from "./entitlements";
 import { isHandoffRef, artifactExpectations, type WorkKind } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import {
@@ -944,6 +945,8 @@ async function createRoom(c: Ctx): Promise<Response> {
     if (!body.ok) {
       return body.failure;
     }
+    const roomLimit = await checkResourceLimit(c.env, actor.orgId, "rooms");
+    if (roomLimit) return { status: 402, body: denialBody(c.get("requestId"), roomLimit) };
     try {
       const store = new FoundationStore(c.env.DB);
       const created = await store.createRoom(actor.orgId, {
@@ -1642,6 +1645,13 @@ async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory):
   }
 
   return mutate(c, actor.actorId, `github.repo.link:${repoFullName}`, async () => {
+    const already = await c.env.DB.prepare(
+      "SELECT 1 AS ok FROM org_repos WHERE org_id = ? AND repo_full_name = ?",
+    )
+      .bind(actor.orgId, repoFullName)
+      .first();
+    const repoLimit = already ? null : await checkResourceLimit(c.env, actor.orgId, "repos");
+    if (repoLimit) return { status: 402, body: denialBody(c.get("requestId"), repoLimit) };
     const installation = await c.env.DB.prepare(
       `SELECT revoked_at FROM github_installations WHERE org_id = ? AND installation_id = ?`,
     )

@@ -1,6 +1,23 @@
+// Google / GitHub sign-in for the Kumiro console.
+//
+// Contract (console = WEB_ORIGIN, api = OAUTH_REDIRECT_BASE):
+//   1. Browser navigates to  GET  /oauth/{provider}/start?return_to=<console url>
+//   2. Provider returns to   GET  /oauth/{provider}/callback  (registered redirect URI)
+//      -> 302 to return_to with ?oauth=ready|link_required|error&provider=..[&code=..]
+//         and an HttpOnly single-use `oauth_pending` cookie (Path=/oauth).
+//   3. Console (fetch, credentials: "include"):
+//        GET  /oauth/{provider}/workspaces            -> owned workspaces, can_create
+//        POST /oauth/{provider}/session   {workspace_id}  -> session for an owned workspace
+//        POST /oauth/{provider}/workspace {name}          -> onboarding: first workspace + session
+//        POST /oauth/{provider}/link {workspace_id} + Authorization: Bearer <existing session>
+//             -> explicit link of this provider identity to the signed-in user, then session
+//      Each POST consumes the pending sign-in exactly once.
 import type { Context, Hono } from "hono";
-import { createId, sha256Hex } from "@ai-company/domain";
+import { createId, isId, sha256Hex } from "@ai-company/domain";
+import { FoundationStore } from "@ai-company/db";
 import { bumped, digest } from "./platform-control";
+import { configuredOrigin } from "./http-guard";
+import { flagOn } from "./billing-plans";
 
 type Bindings = Env & {
   OAUTH_ENABLED?: string;
@@ -12,28 +29,34 @@ type Bindings = Env & {
   GITHUB_OAUTH_CLIENT_SECRET?: string;
 };
 
-type App = Hono<{ Bindings: Bindings; Variables: { requestId: string } }>;
+type Vars = { Bindings: Bindings; Variables: { requestId: string } };
+type App = Hono<Vars>;
+type Ctx = Context<Vars>;
 type Provider = "google" | "github";
-type OAuthState = {
-  stateDigest: string;
+type PendingRow = {
+  token_digest: string;
   provider: Provider;
-  redirectUri: string;
-  verifierDigest: string;
-  returnPath: string;
-  createdAt: string;
-  expiresAt: string;
-};
-type Pending = {
-  provider: Provider;
-  identityId: string;
-  userId: string;
-  expiresAt: number;
+  provider_subject: string;
+  email: string;
+  profile_name: string | null;
+  oauth_identity_id: string | null;
+  user_id: string | null;
+  link_required: number;
 };
 
 const STATE_TTL_SECONDS = 300;
+const PENDING_TTL_SECONDS = 600;
+export const OAUTH_SESSION_TTL_SECONDS = 8 * 3600;
 const COOKIE_PATH = "/oauth";
-const RETURN_PATH = "/oauth/select-workspace";
+const DEFAULT_RETURN_PATH = "/auth/callback";
 const HEX_64 = /^[a-f0-9]{64}$/;
+
+/** A9: the only API hosts allowed to receive provider callbacks. */
+export const OAUTH_REDIRECT_BASES = new Set([
+  "https://api.kumiro.dev",
+  "https://api-staging.kumiro.dev",
+  "http://127.0.0.1:8787",
+]);
 
 const PROVIDERS: Record<
   Provider,
@@ -66,11 +89,40 @@ export function registerOAuthRoutes(app: App): void {
   app.get("/oauth/:provider/callback", (c) => callback(c));
   app.get("/oauth/:provider/workspaces", (c) => workspaces(c));
   app.post("/oauth/:provider/session", (c) => session(c));
+  app.post("/oauth/:provider/workspace", (c) => onboard(c));
+  app.post("/oauth/:provider/link", (c) => link(c));
 }
 
-async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
+/** A8: flags are on only for the exact string "1". */
+export function oauthEnabled(env: Bindings): boolean {
+  return flagOn(env.OAUTH_ENABLED);
+}
+
+export function redirectUriFor(env: Bindings, provider: Provider): string | null {
+  const base = (env.OAUTH_REDIRECT_BASE || "https://api.kumiro.dev").trim().replace(/\/+$/, "");
+  if (!OAUTH_REDIRECT_BASES.has(base)) return null;
+  return `${base}/oauth/${provider}/callback`;
+}
+
+/** A9: return_to must be on the configured console origin; defaults to its callback page. */
+export function returnToFor(env: Bindings, requested: string | undefined): string | null {
+  const origin = configuredOrigin(env);
+  if (!origin) return null;
+  if (!requested) return `${origin}${DEFAULT_RETURN_PATH}`;
+  if (requested.length > 512) return null;
+  try {
+    const url = new URL(requested);
+    if (url.origin !== origin || url.username || url.password) return null;
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function start(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
-  if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
   if (await overRateLimit(c, provider, "start", 10)) {
     c.header("retry-after", "60");
     return error(c, "RATE_LIMITED", 429);
@@ -80,41 +132,36 @@ async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: st
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
   const redirectUri = redirectUriFor(c.env, provider);
   if (!clientId || !secret || !redirectUri) return error(c, "OAUTH_NOT_CONFIGURED", 503);
+  const returnTo = returnToFor(c.env, c.req.query("return_to"));
+  if (!returnTo) return error(c, "OAUTH_RETURN_INVALID", 400);
 
   const state = randomToken(32);
   const verifier = randomToken(32);
   const stateDigest = await sha256Hex(state);
-  const verifierDigest = await sha256Hex(verifier);
   const now = new Date();
-  const expires = new Date(now.getTime() + STATE_TTL_SECONDS * 1000);
-  const stateRow: OAuthState = {
-    stateDigest,
-    provider,
-    redirectUri,
-    verifierDigest,
-    returnPath: RETURN_PATH,
-    createdAt: now.toISOString(),
-    expiresAt: expires.toISOString(),
-  };
   await c.env.DB.prepare(
     `INSERT INTO oauth_login_states
-      (state_digest, provider, redirect_uri, verifier_digest, return_path, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      (state_digest, provider, redirect_uri, verifier_digest, return_path, return_to, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
-      stateRow.stateDigest,
-      stateRow.provider,
-      stateRow.redirectUri,
-      stateRow.verifierDigest,
-      stateRow.returnPath,
-      stateRow.createdAt,
-      stateRow.expiresAt,
+      stateDigest,
+      provider,
+      redirectUri,
+      await sha256Hex(verifier),
+      new URL(returnTo).pathname,
+      returnTo,
+      now.toISOString(),
+      new Date(now.getTime() + STATE_TTL_SECONDS * 1000).toISOString(),
     )
     .run();
 
   const signed = await signCookie(secret, `${stateDigest}.${verifier}`);
-  const cookie = `oauth_tx=${encodeURIComponent(`${stateDigest}.${verifier}.${signed}`)}; Path=${COOKIE_PATH}; Max-Age=${STATE_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`;
-  c.header("set-cookie", cookie);
+  c.header(
+    "set-cookie",
+    cookie("oauth_tx", `${stateDigest}.${verifier}.${signed}`, STATE_TTL_SECONDS),
+    { append: true },
+  );
   const url = new URL(config.authorizationUrl);
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
@@ -123,21 +170,20 @@ async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: st
   url.searchParams.set("state", state);
   url.searchParams.set("code_challenge", await verifierChallenge(verifier));
   url.searchParams.set("code_challenge_method", "S256");
+  if (provider === "google") url.searchParams.set("prompt", "select_account");
   return c.redirect(url.toString(), 302);
 }
 
-async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
+async function callback(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
-  if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
   if (await overRateLimit(c, provider, "callback", 20)) {
     c.header("retry-after", "60");
     return error(c, "RATE_LIMITED", 429);
   }
   const code = c.req.query("code");
   const state = c.req.query("state");
-  if (!code || !state || code.length > 4096 || state.length > 512) {
-    return error(c, "OAUTH_CALLBACK_INVALID", 400);
-  }
+  if (!state || state.length > 512) return error(c, "OAUTH_CALLBACK_INVALID", 400);
   const config = PROVIDERS[provider];
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
   const redirectUri = redirectUriFor(c.env, provider);
@@ -152,7 +198,7 @@ async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId:
     return error(c, "OAUTH_STATE_INVALID", 400);
   }
   const row = await c.env.DB.prepare(
-    `SELECT state_digest, provider, redirect_uri, verifier_digest, return_path, expires_at, consumed_at
+    `SELECT provider, redirect_uri, verifier_digest, return_to, expires_at, consumed_at
      FROM oauth_login_states WHERE state_digest = ?`,
   )
     .bind(stateDigest)
@@ -160,15 +206,17 @@ async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId:
       provider: Provider;
       redirect_uri: string;
       verifier_digest: string;
+      return_to: string | null;
       expires_at: string;
       consumed_at: string | null;
     }>();
+  const nowIso = new Date().toISOString();
   if (
     !row ||
     row.provider !== provider ||
     row.redirect_uri !== redirectUri ||
     row.consumed_at ||
-    row.expires_at <= new Date().toISOString() ||
+    row.expires_at <= nowIso ||
     (await sha256Hex(transaction.verifier)) !== row.verifier_digest
   ) {
     return error(c, "OAUTH_STATE_INVALID", 400);
@@ -177,124 +225,269 @@ async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId:
     `UPDATE oauth_login_states SET consumed_at = ?
      WHERE state_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
   )
-    .bind(new Date().toISOString(), stateDigest, new Date().toISOString())
+    .bind(nowIso, stateDigest, nowIso)
     .run();
   if ((consumed.meta?.changes ?? 0) !== 1) return error(c, "OAUTH_STATE_REPLAY", 400);
-
-  const token = await exchangeCode(
-    provider,
-    config,
-    c.env,
-    code,
-    redirectUri,
-    transaction.verifier,
-  );
-  if (!token) return error(c, "OAUTH_PROVIDER_ERROR", 502);
-  const profile = await profileFor(provider, token);
-  if (!profile) return error(c, "OAUTH_PROFILE_INVALID", 502);
-  const identity = await upsertIdentity(c.env.DB, provider, profile);
-  if (!identity.ok) return error(c, identity.code, 409);
-
-  const pending: Pending = {
-    provider,
-    identityId: identity.identityId,
-    userId: identity.userId,
-    expiresAt: Math.floor(Date.now() / 1000) + STATE_TTL_SECONDS,
+  c.header("set-cookie", clearCookie("oauth_tx"), { append: true });
+  // Re-validate the stored destination against today's allowlist.
+  const returnTo = returnToFor(c.env, row.return_to ?? undefined);
+  if (!returnTo) return error(c, "OAUTH_RETURN_INVALID", 400);
+  const back = (outcome: "ready" | "link_required" | "error", errorCode?: string) => {
+    const url = new URL(returnTo);
+    url.searchParams.set("oauth", outcome);
+    url.searchParams.set("provider", provider);
+    if (errorCode) url.searchParams.set("code", errorCode);
+    return c.redirect(url.toString(), 302);
   };
-  const pendingPayload = encodeJson(pending);
-  const pendingSig = await signCookie(secret, pendingPayload);
-  const pendingCookie = `oauth_pending=${encodeURIComponent(`${pendingPayload}.${pendingSig}`)}; Path=${COOKIE_PATH}; Max-Age=${STATE_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`;
-  c.header("set-cookie", [clearCookie("oauth_tx"), pendingCookie].join(", "));
-  const destination = new URL(RETURN_PATH, redirectUri).toString();
-  return c.redirect(destination, 302);
+  if (!code || code.length > 4096) return back("error", "OAUTH_DENIED");
+
+  const token = await exchangeCode(config, c.env, code, redirectUri, transaction.verifier);
+  if (!token) return back("error", "OAUTH_PROVIDER_ERROR");
+  const profile = await profileFor(provider, token);
+  if (!profile) return back("error", "OAUTH_PROFILE_INVALID");
+  const identity = await resolveIdentity(c.env.DB, provider, profile);
+
+  const pendingToken = randomToken(32);
+  const now = new Date();
+  await c.env.DB.prepare(
+    `INSERT INTO oauth_pending_logins
+      (token_digest, provider, provider_subject, email, profile_name, oauth_identity_id, user_id,
+       link_required, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      await sha256Hex(pendingToken),
+      provider,
+      profile.subject,
+      profile.email,
+      profile.name,
+      identity.kind === "linked" ? identity.identityId : null,
+      identity.kind === "linked" ? identity.userId : null,
+      identity.kind === "link_required" ? 1 : 0,
+      now.toISOString(),
+      new Date(now.getTime() + PENDING_TTL_SECONDS * 1000).toISOString(),
+    )
+    .run();
+  c.header("set-cookie", cookie("oauth_pending", pendingToken, PENDING_TTL_SECONDS), {
+    append: true,
+  });
+  return back(identity.kind === "link_required" ? "link_required" : "ready");
 }
 
-async function workspaces(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
-  const provider = asProvider(c.req.param("provider"));
-  if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
-  const pending = await pendingCookie(c);
-  if (!pending || pending.provider !== provider) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+async function readPending(c: Ctx, provider: Provider): Promise<PendingRow | null> {
+  const raw = parseCookie(c.req.header("cookie"), "oauth_pending");
+  if (!raw || !/^[A-Za-z0-9_-]{43}$/.test(raw)) return null;
+  const row = await c.env.DB.prepare(
+    `SELECT token_digest, provider, provider_subject, email, profile_name, oauth_identity_id,
+            user_id, link_required
+     FROM oauth_pending_logins
+     WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
+  )
+    .bind(await sha256Hex(raw), new Date().toISOString())
+    .first<PendingRow>();
+  return row && row.provider === provider ? row : null;
+}
+
+/** Single use: exactly one request can consume a pending sign-in. */
+async function consumePending(c: Ctx, row: PendingRow): Promise<boolean> {
+  const now = new Date().toISOString();
+  const result = await c.env.DB.prepare(
+    `UPDATE oauth_pending_logins SET consumed_at = ?
+     WHERE token_digest = ? AND consumed_at IS NULL AND expires_at > ?`,
+  )
+    .bind(now, row.token_digest, now)
+    .run();
+  c.header("set-cookie", clearCookie("oauth_pending"), { append: true });
+  return (result.meta?.changes ?? 0) === 1;
+}
+
+async function ownedWorkspaces(c: Ctx, userId: string) {
   const rows = await c.env.DB.prepare(
     `SELECT id, name, status FROM organizations
-     WHERE created_by_user_id = ? AND status = 'active' ORDER BY id LIMIT 20`,
+     WHERE created_by_user_id = ? AND status = 'active' ORDER BY created_at, id LIMIT 20`,
   )
-    .bind(pending.userId)
+    .bind(userId)
     .all<{ id: string; name: string; status: string }>();
-  return c.json({ workspaces: rows.results });
+  return rows.results ?? [];
 }
 
-async function session(c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>) {
+async function workspaces(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
-  if (!provider || !enabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
-  const pending = await pendingCookie(c);
-  if (!pending || pending.provider !== provider) return error(c, "OAUTH_SESSION_REQUIRED", 401);
-  let body: unknown;
-  try {
-    body = await c.req.json();
-  } catch {
-    return error(c, "INVALID_INPUT", 400);
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  const pending = await readPending(c, provider);
+  if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  c.header("cache-control", "no-store");
+  if (pending.link_required || !pending.user_id) {
+    return c.json({ link_required: true, workspaces: [], can_create: false });
   }
-  const workspaceId =
-    body && typeof body === "object" && !Array.isArray(body)
-      ? (body as Record<string, unknown>).workspace_id
-      : undefined;
-  if (typeof workspaceId !== "string" || !/^org_[a-f0-9]{32}$/.test(workspaceId)) {
-    return error(c, "INVALID_INPUT", 400);
-  }
-  const owner = await c.env.DB.prepare(
-    `SELECT id FROM organizations WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
-  )
-    .bind(workspaceId, pending.userId)
-    .first<{ id: string }>();
-  if (!owner) return error(c, "WORKSPACE_FORBIDDEN", 403);
-  const linkedAt = new Date().toISOString();
-  await c.env.DB.prepare(
-    `INSERT INTO oauth_workspace_links
-      (oauth_identity_id, linked_by_user_id, org_id, created_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(oauth_identity_id, org_id) DO NOTHING`,
-  )
-    .bind(pending.identityId, pending.userId, workspaceId, linkedAt)
-    .run();
+  const list = await ownedWorkspaces(c, pending.user_id);
+  return c.json({
+    link_required: false,
+    display_name: pending.profile_name,
+    workspaces: list,
+    can_create: list.length === 0,
+  });
+}
 
-  const stub = c.env.ORGANIZATION.getByName(`org:${workspaceId}`) as unknown as {
-    issueOAuthHumanSession: (command: {
-      orgId: string;
-      userId: string;
-      oauthIdentityId: string;
-      ttlSeconds: number;
-    }) => Promise<{
-      decision: "ALLOW" | "DENY";
-      reason: string;
-      token?: string;
-      sessionId?: string;
-      expiresAt?: string;
-    }>;
-  };
-  const issued = await stub.issueOAuthHumanSession({
+async function readBodyObject(c: Ctx): Promise<Record<string, unknown> | null> {
+  const length = c.req.header("content-length");
+  if (length && (!/^\d+$/.test(length) || Number(length) > 2048)) return null;
+  try {
+    const body = await c.req.json();
+    return body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function linkAndIssue(
+  c: Ctx,
+  identityId: string,
+  userId: string,
+  workspaceId: string,
+  status: 200 | 201 = 201,
+  extra: Record<string, unknown> = {},
+) {
+  await c.env.DB.prepare(
+    `INSERT INTO oauth_workspace_links (oauth_identity_id, linked_by_user_id, org_id, created_at)
+     VALUES (?, ?, ?, ?) ON CONFLICT(oauth_identity_id, org_id) DO NOTHING`,
+  )
+    .bind(identityId, userId, workspaceId, new Date().toISOString())
+    .run();
+  await c.env.DB.prepare("UPDATE oauth_identities SET last_login_at = ? WHERE id = ?")
+    .bind(new Date().toISOString(), identityId)
+    .run();
+  const issued = await c.env.ORGANIZATION.getByName(`org:${workspaceId}`).issueOAuthHumanSession({
     orgId: workspaceId,
-    userId: pending.userId,
-    oauthIdentityId: pending.identityId,
-    ttlSeconds: 900,
+    userId,
+    oauthIdentityId: identityId,
+    ttlSeconds: OAUTH_SESSION_TTL_SECONDS,
   });
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
-  c.header("set-cookie", clearCookie("oauth_pending"));
   c.header("cache-control", "no-store");
   return c.json(
     {
+      ...extra,
+      workspace_id: workspaceId,
       session_id: issued.sessionId,
       token: issued.token,
       expires_at: issued.expiresAt,
       token_type: "Bearer",
     },
-    201,
+    status,
   );
 }
 
+async function session(c: Ctx) {
+  const provider = asProvider(c.req.param("provider"));
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  const pending = await readPending(c, provider);
+  if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  if (pending.link_required || !pending.user_id || !pending.oauth_identity_id)
+    return error(c, "LINK_REQUIRED", 409);
+  const body = await readBodyObject(c);
+  const workspaceId = body?.workspace_id;
+  if (typeof workspaceId !== "string" || !isId(workspaceId, "org"))
+    return error(c, "INVALID_INPUT", 400);
+  const owner = await c.env.DB.prepare(
+    `SELECT id FROM organizations WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
+  )
+    .bind(workspaceId, pending.user_id)
+    .first<{ id: string }>();
+  if (!owner) return error(c, "WORKSPACE_FORBIDDEN", 403);
+  if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  return linkAndIssue(c, pending.oauth_identity_id, pending.user_id, workspaceId);
+}
+
+async function onboard(c: Ctx) {
+  const provider = asProvider(c.req.param("provider"));
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  const pending = await readPending(c, provider);
+  if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  if (pending.link_required || !pending.user_id || !pending.oauth_identity_id)
+    return error(c, "LINK_REQUIRED", 409);
+  const body = await readBodyObject(c);
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  if (!name || name.length > 80) return error(c, "INVALID_INPUT", 400);
+  // Free plan: one workspace per person. Existing owners pick it via /session instead.
+  if ((await ownedWorkspaces(c, pending.user_id)).length > 0)
+    return error(c, "WORKSPACE_EXISTS", 409);
+  if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  let orgId: string;
+  try {
+    const org = await new FoundationStore(c.env.DB).createOrganization(
+      { name, createdByUserId: pending.user_id },
+      true,
+    );
+    orgId = org.id;
+  } catch {
+    return error(c, "WORKSPACE_EXISTS", 409);
+  }
+  return linkAndIssue(c, pending.oauth_identity_id, pending.user_id, orgId, 201, {
+    workspace: { id: orgId, name },
+  });
+}
+
+async function link(c: Ctx) {
+  const provider = asProvider(c.req.param("provider"));
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  const pending = await readPending(c, provider);
+  if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  const body = await readBodyObject(c);
+  const workspaceId = body?.workspace_id;
+  if (typeof workspaceId !== "string" || !isId(workspaceId, "org"))
+    return error(c, "INVALID_INPUT", 400);
+  const auth = c.req.header("authorization") ?? "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!/^hum_[0-9a-f]{64}$/.test(bearer)) return error(c, "SESSION_REQUIRED", 401);
+  const verified = await c.env.ORGANIZATION.getByName(`org:${workspaceId}`).verifyHumanSession({
+    orgId: workspaceId,
+    token: bearer,
+  });
+  if (verified.decision !== "ALLOW" || !verified.userId) return error(c, "SESSION_REQUIRED", 401);
+  const userId = verified.userId;
+  if (pending.user_id && pending.user_id !== userId) return error(c, "IDENTITY_CONFLICT", 409);
+  const owner = await c.env.DB.prepare(
+    `SELECT id FROM organizations WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
+  )
+    .bind(workspaceId, userId)
+    .first();
+  if (!owner) return error(c, "WORKSPACE_FORBIDDEN", 403);
+  if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  let identityId = pending.oauth_identity_id;
+  if (!identityId) {
+    identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
+    const now = new Date().toISOString();
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO oauth_identities
+          (id, provider, provider_subject, user_id, email, profile_name, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          identityId,
+          provider,
+          pending.provider_subject,
+          userId,
+          pending.email,
+          pending.profile_name,
+          now,
+          now,
+        )
+        .run();
+    } catch {
+      return error(c, "IDENTITY_CONFLICT", 409);
+    }
+  }
+  return linkAndIssue(c, identityId, userId, workspaceId, 201, { linked: true });
+}
+
 async function overRateLimit(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
+  c: Ctx,
   provider: Provider,
   phase: "start" | "callback",
   cap: number,
@@ -306,18 +499,8 @@ async function overRateLimit(
   return bumped(c.env.DB, `oauth:${phase}:${provider}:${key}`, cap);
 }
 
-function enabled(env: Bindings): boolean {
-  return env.OAUTH_ENABLED === "enabled";
-}
-
 function asProvider(value: string): Provider | null {
   return value === "google" || value === "github" ? value : null;
-}
-
-function redirectUriFor(env: Bindings, provider: Provider): string | null {
-  const base = (env.OAUTH_REDIRECT_BASE || "https://api.kumiro.dev").replace(/\/$/, "");
-  if (base !== "https://api.kumiro.dev" && base !== "http://127.0.0.1:8787") return null;
-  return `${base}/oauth/${provider}/callback`;
 }
 
 function randomToken(bytes: number): string {
@@ -327,14 +510,13 @@ function randomToken(bytes: number): string {
 }
 
 async function verifierChallenge(verifier: string): Promise<string> {
-  const digest = new Uint8Array(
+  const value = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)),
   );
-  return base64Url(digest);
+  return base64Url(value);
 }
 
 async function exchangeCode(
-  provider: Provider,
   config: (typeof PROVIDERS)[Provider],
   env: Bindings,
   code: string,
@@ -355,11 +537,9 @@ async function exchangeCode(
       grant_type: "authorization_code",
       code_verifier: verifier,
     }),
-  });
-  if (!response.ok) return null;
-  const body = (await response.json().catch(() => null)) as {
-    access_token?: unknown;
-  } | null;
+  }).catch(() => null);
+  if (!response?.ok) return null;
+  const body = (await response.json().catch(() => null)) as { access_token?: unknown } | null;
   return typeof body?.access_token === "string" && body.access_token.length <= 4096
     ? body.access_token
     : null;
@@ -377,8 +557,8 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
       ? "https://openidconnect.googleapis.com/v1/userinfo"
       : "https://api.github.com/user",
     { headers },
-  );
-  if (!profileResponse.ok) return null;
+  ).catch(() => null);
+  if (!profileResponse?.ok) return null;
   const profile = (await profileResponse.json().catch(() => null)) as Record<
     string,
     unknown
@@ -394,7 +574,7 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
     return {
       subject: profile.sub,
       email: profile.email.toLowerCase(),
-      name: typeof profile.name === "string" ? profile.name : null,
+      name: typeof profile.name === "string" ? profile.name.slice(0, 80) : null,
     };
   }
   const subject =
@@ -404,49 +584,59 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
         ? profile.id
         : "";
   if (!subject) return null;
-  const emailsResponse = await fetch("https://api.github.com/user/emails", {
-    headers,
-  });
-  if (!emailsResponse.ok) return null;
+  const emailsResponse = await fetch("https://api.github.com/user/emails", { headers }).catch(
+    () => null,
+  );
+  if (!emailsResponse?.ok) return null;
   const emails = (await emailsResponse.json().catch(() => null)) as unknown;
   if (!Array.isArray(emails)) return null;
-  const verified = emails.find(
+  const verifiedEmails = emails.filter(
     (entry) =>
       entry &&
       typeof entry === "object" &&
       (entry as Record<string, unknown>).verified === true &&
       typeof (entry as Record<string, unknown>).email === "string",
-  ) as Record<string, unknown> | undefined;
-  if (!verified) return null;
+  ) as Record<string, unknown>[];
+  const chosen = verifiedEmails.find((e) => e.primary === true) ?? verifiedEmails[0];
+  if (!chosen) return null;
+  const display =
+    typeof profile.name === "string"
+      ? profile.name
+      : typeof profile.login === "string"
+        ? profile.login
+        : null;
   return {
     subject,
-    email: String(verified.email).toLowerCase(),
-    name: typeof profile.name === "string" ? profile.name : null,
+    email: String(chosen.email).toLowerCase(),
+    name: display ? display.slice(0, 80) : null,
   };
 }
 
-async function upsertIdentity(
+type Resolved = { kind: "linked"; identityId: string; userId: string } | { kind: "link_required" };
+
+/** Never links by email: a matching Access identity requires the explicit /link flow. */
+async function resolveIdentity(
   db: D1Database,
   provider: Provider,
   profile: Profile,
-): Promise<{ ok: true; identityId: string; userId: string } | { ok: false; code: string }> {
+): Promise<Resolved> {
   const existing = await db
     .prepare(`SELECT id, user_id FROM oauth_identities WHERE provider = ? AND provider_subject = ?`)
     .bind(provider, profile.subject)
     .first<{ id: string; user_id: string }>();
-  if (existing) return { ok: true, identityId: existing.id, userId: existing.user_id };
+  if (existing) return { kind: "linked", identityId: existing.id, userId: existing.user_id };
   const conflict = await db
     .prepare(`SELECT id FROM human_identities WHERE lower(email) = lower(?)`)
     .bind(profile.email)
     .first<{ id: string }>();
-  if (conflict) return { ok: false, code: "LINK_REQUIRED" };
+  if (conflict) return { kind: "link_required" };
   const userId = createId("usr");
   const identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
   const now = new Date().toISOString();
   await db.batch([
     db
       .prepare("INSERT INTO human_users(id, display_name, created_at) VALUES (?, ?, ?)")
-      .bind(userId, profile.name || profile.email, now),
+      .bind(userId, profile.name || profile.email.split("@")[0] || "Kumiro user", now),
     db
       .prepare(
         `INSERT INTO oauth_identities
@@ -455,22 +645,7 @@ async function upsertIdentity(
       )
       .bind(identityId, provider, profile.subject, userId, profile.email, profile.name, now, now),
   ]);
-  return { ok: true, identityId, userId };
-}
-
-async function pendingCookie(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
-): Promise<Pending | null> {
-  const secret = c.env.OAUTH_STATE_HMAC_KEY;
-  if (!secret) return null;
-  const raw = parseCookie(c.req.header("cookie"), "oauth_pending");
-  if (!raw) return null;
-  const split = raw.lastIndexOf(".");
-  if (split <= 0) return null;
-  const payload = raw.slice(0, split);
-  if (!(await verifyCookie(secret, payload, raw.slice(split + 1)))) return null;
-  const pending = decodeJson(payload) as Pending | null;
-  return pending && pending.expiresAt > Math.floor(Date.now() / 1000) ? pending : null;
+  return { kind: "linked", identityId, userId };
 }
 
 async function verifyTransaction(
@@ -488,31 +663,29 @@ async function verifyTransaction(
   return { stateDigest: parts[0] as string, verifier: parts[1] as string };
 }
 
-async function signCookie(secret: string, value: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
+async function hmacKey(secret: string) {
+  return crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
   );
+}
+
+async function signCookie(secret: string, value: string): Promise<string> {
   return base64Url(
-    new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value))),
+    new Uint8Array(
+      await crypto.subtle.sign("HMAC", await hmacKey(secret), new TextEncoder().encode(value)),
+    ),
   );
 }
 
 async function verifyCookie(secret: string, value: string, signature: string): Promise<boolean> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign", "verify"],
-  );
   try {
     return await crypto.subtle.verify(
       "HMAC",
-      key,
+      await hmacKey(secret),
       fromBase64Url(signature),
       new TextEncoder().encode(value),
     );
@@ -521,16 +694,6 @@ async function verifyCookie(secret: string, value: string, signature: string): P
   }
 }
 
-function encodeJson(value: unknown): string {
-  return base64Url(new TextEncoder().encode(JSON.stringify(value)));
-}
-function decodeJson(value: string): unknown | null {
-  try {
-    return JSON.parse(new TextDecoder().decode(fromBase64Url(value)));
-  } catch {
-    return null;
-  }
-}
 function base64Url(data: Uint8Array): string {
   return btoa(String.fromCharCode(...data))
     .replaceAll("+", "-")
@@ -547,24 +710,22 @@ function parseCookie(header: string | undefined, name: string): string | null {
     ?.split(";")
     .map((part) => part.trim())
     .find((part) => part.startsWith(name + "="));
-  return value ? decodeURIComponent(value.slice(name.length + 1)) : null;
+  if (!value) return null;
+  try {
+    return decodeURIComponent(value.slice(name.length + 1));
+  } catch {
+    return null;
+  }
+}
+function cookie(name: string, value: string, maxAge: number): string {
+  return `${name}=${encodeURIComponent(value)}; Path=${COOKIE_PATH}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 }
 function clearCookie(name: string): string {
   return `${name}=; Path=${COOKIE_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 }
-function error(
-  c: Context<{ Bindings: Bindings; Variables: { requestId: string } }>,
-  code: string,
-  status: 400 | 401 | 403 | 404 | 409 | 429 | 502 | 503,
-) {
+function error(c: Ctx, code: string, status: 400 | 401 | 403 | 404 | 409 | 429 | 502 | 503) {
   return c.json(
-    {
-      error: {
-        code,
-        message: "OAuth request rejected.",
-        request_id: c.get("requestId"),
-      },
-    },
+    { error: { code, message: "OAuth request rejected.", request_id: c.get("requestId") } },
     status,
   );
 }
