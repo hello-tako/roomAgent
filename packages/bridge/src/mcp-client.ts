@@ -63,6 +63,7 @@ export interface RoomWaitResult {
 
 export interface McpTaskItem {
   plan_id?: string | null;
+  work_kind?: string;
   blocked_by?: string[];
   task_id: string;
   title: string;

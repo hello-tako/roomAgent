@@ -1,6 +1,11 @@
+import { gateModernMcpRequest } from "./mcp-current-compat";
+import { originDecision } from "./http-guard";
 import { controls } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
+  artifactExpectations,
+  workKinds,
+  type WorkKind,
   MAX_LEASE_PATHS,
   MAX_LEASE_TTL_S,
   MIN_LEASE_TTL_S,
@@ -344,6 +349,13 @@ function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
       return { code: "TASK_STATE", message: "Task has unfinished dependencies." };
     case "DEPENDENCY_CYCLE":
       return { code: "TASK_STATE", message: "Task dependencies contain a cycle." };
+    case "HANDOFF_REQUIRED":
+    case "HANDOFF_EVIDENCE_INVALID":
+      return {
+        code: "TASK_STATE",
+        message:
+          "The typed handoff must match the current task, artifact, version and human approval.",
+      };
     case "COMPLETION_POLICY_EVIDENCE_REQUIRED":
       return { code: "TASK_STATE", message: "Task completion policy evidence is not satisfied." };
     case "TASK_NOT_ACTIVE":
@@ -1533,6 +1545,7 @@ function buildMcpServer(
             objective: z.string(),
             depends_on: z.array(z.string()),
             suggested_paths: z.array(z.string()).default([]),
+            work_kind: z.enum(workKinds).optional(),
           }),
         ),
       },
@@ -1732,6 +1745,8 @@ function buildMcpServer(
         const rows = (
           await env.DB.prepare(
             `SELECT (SELECT json_group_array(id) FROM (${blocking})) AS blocked_by_json,
+                    (SELECT n.work_kind FROM task_plan_nodes n WHERE (n.org_id,n.room_id,n.task_id)=(tasks.org_id,tasks.room_id,tasks.id)) AS work_kind,
+                    (SELECT json_object('artifact_id',h.artifact_id,'version',h.artifact_version,'sha256',h.sha256,'kind',h.kind,'approval',CASE WHEN h.approved_by IS NULL THEN 'pending' ELSE 'approved' END) FROM typed_task_handoffs h WHERE (h.org_id,h.room_id,h.task_id)=(tasks.org_id,tasks.room_id,tasks.id) ORDER BY h.task_version DESC LIMIT 1) AS handoff,
                     (SELECT n.plan_id FROM task_plan_nodes n WHERE n.org_id=tasks.org_id AND n.room_id=tasks.room_id AND n.task_id=tasks.id) AS plan_id,
                     (SELECT n.suggested_paths_json FROM task_plan_nodes n WHERE n.org_id=tasks.org_id AND n.room_id=tasks.room_id AND n.task_id=tasks.id) AS plan_paths, id, title, objective, state, assignee_id, handoff_count, human_review_required,
                     pause_reason, created_at, updated_at
@@ -1744,6 +1759,8 @@ function buildMcpServer(
             .all<{
               blocked_by_json: string;
               plan_id: string | null;
+              work_kind: WorkKind | null;
+              handoff: string | null;
               plan_paths: string | null;
               id: string;
               title: string;
@@ -1758,11 +1775,23 @@ function buildMcpServer(
             }>()
         ).results;
 
+        const canReadHandoffs =
+          rows.some((r) => !!r.handoff) &&
+          employee.permissions.has("artifact.read") &&
+          (await verifyEmployeeScope(env, employee, "artifact.read")).ok;
         return toolOk({
           tasks: rows.map((row) => ({
             task_id: row.id,
             ...(row.plan_id
-              ? { plan_id: row.plan_id, paths: JSON.parse(row.plan_paths ?? "[]") as string[] }
+              ? {
+                  work_kind: row.work_kind ?? "coding",
+                  artifact_expectation: artifactExpectations[row.work_kind ?? "coding"],
+                  typed_handoff_required: row.work_kind !== null,
+                  artifact_handoff:
+                    row.handoff && canReadHandoffs ? (JSON.parse(row.handoff) as unknown) : null,
+                  plan_id: row.plan_id,
+                  paths: JSON.parse(row.plan_paths ?? "[]") as string[],
+                }
               : {}),
             blocked_by: JSON.parse(row.blocked_by_json) as string[],
             title: row.title,
@@ -2250,6 +2279,13 @@ function buildMcpServer(
           if (args.artifact_id !== undefined && !isId(args.artifact_id, "art")) {
             return toolErr("VALIDATION", "artifact_id is not valid.");
           }
+          const node = await env.DB.prepare(
+            "SELECT work_kind FROM task_plan_nodes WHERE org_id=? AND task_id=?",
+          )
+            .bind(employee.orgId, args.task_id)
+            .first<{ work_kind: WorkKind | null }>();
+          if (node?.work_kind && node.work_kind !== "coding")
+            return toolErr("TASK_STATE", "This task expects a file artifact, not a pull request.");
           if (!isGitHubConfigured(env)) {
             return toolErr("GITHUB_NOT_CONFIGURED", "GitHub App features are not configured.");
           }
@@ -2456,6 +2492,13 @@ function buildMcpServer(
             actorType: "employee",
             actorId: employee.employeeId,
             idempotencyKey: args.idempotency_key,
+            submittedHandoff: {
+              kind: "github_pr",
+              artifact_id: stored.artifactId,
+              version: stored.version,
+              sha256: checksum,
+              prHead: diff.headSha,
+            },
             command: "submit",
             taskId: args.task_id,
             assigneeId: null,
@@ -2506,6 +2549,12 @@ function buildMcpServer(
           actorType: "employee",
           actorId: employee.employeeId,
           idempotencyKey: args.idempotency_key,
+          submittedHandoff: {
+            kind: "file",
+            artifact_id: args.artifact_id,
+            version: args.version,
+            sha256: checked.sha256 ?? "",
+          },
           command: "submit",
           taskId: args.task_id,
           assigneeId: null,
@@ -2959,6 +3008,47 @@ export function registerMcpRoutes(
     const rpc = parsedBody as Record<string, unknown>;
     const rpcId = typeof rpc.id === "string" || typeof rpc.id === "number" ? rpc.id : null;
     const rpcMethod = typeof rpc.method === "string" ? rpc.method : null;
+
+    // Classify before legacy fallback can consume a body credential, dispatch a tool,
+    // or observe activity. An unmistakably modern request is never silently downgraded.
+    const boundary = {
+      enabled: true,
+      rpc,
+      headers: c.req.raw.headers,
+      originAllowed: originDecision(c) !== "reject",
+    };
+    const unsignedModern = gateModernMcpRequest({ ...boundary, authorized: false });
+    if (unsignedModern) {
+      if (!boundary.originAllowed) return unsignedModern;
+      // The existing host must already have passed its origin / production Access layer.
+      const auth = await resolveMcpEmployee(
+        c.env,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        { present: false, value: null },
+      );
+      if (auth.state !== "joined") return unsignedModern;
+      const actor = auth.employee;
+      if (
+        !actor.permissions.has("room.read") ||
+        !(await verifyEmployeeScope(c.env, actor, "room.read")).ok
+      )
+        return unsignedModern;
+      const active = await c.env.DB.prepare(
+        "SELECT 1 AS ok FROM employees e JOIN organizations o ON o.id=e.org_id WHERE e.id=? AND e.org_id=? AND e.status='active' AND o.status='active' AND NOT EXISTS(SELECT 1 FROM platform_org_controls c WHERE c.org_id=o.id AND c.locked=1)",
+      )
+        .bind(actor.employeeId, actor.orgId)
+        .first();
+      if (!active) return unsignedModern;
+      const on = (c.env as Env & { MCP_2026_READONLY?: string }).MCP_2026_READONLY === "enabled";
+      return (
+        gateModernMcpRequest({
+          ...boundary,
+          authorized: true,
+          ...(on ? { readOnlyIdentity: { orgId: actor.orgId, employeeId: actor.employeeId } } : {}),
+        }) ?? unsignedModern
+      );
+    }
 
     const headerMethod = c.req.header("mcp-method");
     if (headerMethod !== undefined && headerMethod !== "" && headerMethod !== rpcMethod) {

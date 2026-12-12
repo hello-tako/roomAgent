@@ -1,4 +1,31 @@
+export const workKinds = ["coding", "media", "support"] as const;
+export type WorkKind = (typeof workKinds)[number];
+export const artifactExpectations = {
+  coding: "reviewed_code",
+  media: "approved_media_file",
+  support: "support_draft_only",
+} as const;
+export interface HandoffRef {
+  artifact_id: string;
+  version: number;
+  sha256: string;
+}
+export function isHandoffRef(value: unknown): value is HandoffRef {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.artifact_id === "string" &&
+    /^art_[a-f0-9]{32}$/.test(v.artifact_id) &&
+    typeof v.version === "number" &&
+    Number.isSafeInteger(v.version) &&
+    v.version > 0 &&
+    v.version <= 1_000_000 &&
+    typeof v.sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(v.sha256)
+  );
+}
 export interface PlanNode {
+  work_kind?: WorkKind;
   key: string;
   title: string;
   objective: string;
@@ -19,6 +46,7 @@ export function validateTaskPlan(nodes: PlanNode[]): PlanValidation {
   for (const n of nodes) {
     if (
       !n ||
+      (n.work_kind !== undefined && !workKinds.includes(n.work_kind)) ||
       !/^[\w.-]{1,60}$/.test(n.key) ||
       byKey.has(n.key) ||
       !n.title?.trim() ||

@@ -6,12 +6,14 @@ import {
   addRoomMember,
   createRoom,
   getEmployee,
+  getRoom,
   issueJoinCode,
   prepareOnboardingAgent,
   type EmployeeSummary,
   type MeResponse,
   type RoomSummary,
 } from "../api";
+import { ConnectionProof, type ConnectionTarget } from "../components/ConnectionProof";
 import { RepoConnection } from "../components/RepoConnection";
 import { apiHref } from "../lib/api-origin";
 import type { AgentBrandId } from "../lib/agent-brands";
@@ -40,6 +42,7 @@ export function OnboardingWizardPage(props: Props) {
 function WorkspaceWizard({ orgId, me, rooms, employees }: Props) {
   const qc = useQueryClient(),
     [step, setStep] = useState(1),
+    [target, setTarget] = useState<ConnectionTarget | null>(null),
     [repo, setRepo] = useState(""),
     [room, setRoom] = useState<{ id: string; name: string } | null>(null);
   const [roomName, setRoomName] = useState(""),
@@ -47,6 +50,7 @@ function WorkspaceWizard({ orgId, me, rooms, employees }: Props) {
     [problem, setProblem] = useState("");
   function go(n: number) {
     setProblem("");
+    if (n !== 5) setTarget(null);
     setStep(n);
   }
   async function newRoom() {
@@ -199,10 +203,15 @@ function WorkspaceWizard({ orgId, me, rooms, employees }: Props) {
               room={room}
               employees={employees}
               owner={Boolean(me?.owner)}
-              onNext={() => go(5)}
+              onNext={(next) => {
+                setTarget(next);
+                go(5);
+              }}
             />
           )}
-          {step === 5 && room && <AgentCommands room={room} />}
+          {step === 5 && room && target && (
+            <AgentCommands orgId={orgId} room={room} target={target} />
+          )}
           {problem && <p role="alert">{problem}</p>}
         </div>
         {step > 1 && (
@@ -226,7 +235,7 @@ function ScopedInvite({
   room: Target;
   employees: readonly EmployeeSummary[];
   owner: boolean;
-  onNext: () => void;
+  onNext: (target: ConnectionTarget) => void;
 }) {
   const qc = useQueryClient();
   const active = employees.filter((e) => e.status === "active");
@@ -237,7 +246,11 @@ function ScopedInvite({
     [locked, setLocked] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const [issued, setIssued] = useState<{ code: string; expires: number } | null>(null);
+  const [issued, setIssued] = useState<{
+    code: string;
+    expires: number;
+    target: ConnectionTarget;
+  } | null>(null);
   const choices = active.map((e) => ({ id: e.id, name: e.display_name }));
   if (newAgent && !choices.some((t) => t.id === newAgent.id)) choices.push(newAgent);
   const agentId = selected || choices[0]?.id || "";
@@ -280,11 +293,34 @@ function ScopedInvite({
       );
       if (!scopes.length) throw new Error("Missing scope");
       await addRoomMember(orgId, room.id, agentId);
+      // Membership alone is not evidence of a CLI joining. Capture a room sequence floor before minting.
+      let startSeq: number | null = null;
+      try {
+        const snapshot = await getRoom(orgId, room.id);
+        if (
+          snapshot.room.id === room.id &&
+          Number.isSafeInteger(snapshot.head_seq) &&
+          snapshot.head_seq >= 0
+        )
+          startSeq = snapshot.head_seq;
+      } catch {
+        /* Optional diagnostic; failure must not invent evidence. */
+      }
       const result = await issueJoinCode(orgId, agentId, scopes, 600);
       const expires = Date.parse(result.expires_at);
       if (!result.code || !Number.isFinite(expires) || expires <= Date.now())
         throw new Error("Expired");
-      setIssued({ code: result.code, expires });
+      setIssued({
+        code: result.code,
+        expires,
+        target: {
+          employeeId: agentId,
+          name: detail.display_name,
+          roomId: room.id,
+          expiresAt: expires,
+          startSeq,
+        },
+      });
       void qc.invalidateQueries({ queryKey: ["room", orgId, room.id] });
     } catch {
       setError(
@@ -340,7 +376,7 @@ function ScopedInvite({
           >
             {issued.code}
           </output>
-          <button className={primary} onClick={onNext}>
+          <button className={primary} onClick={() => onNext(issued.target)}>
             Continue to connection instructions
           </button>
         </div>
@@ -379,7 +415,15 @@ export function connectionCommands(endpoint: string) {
     { name: "Gemini CLI", command: "gemini mcp add --transport http kumiro " + quoted },
   ];
 }
-function AgentCommands({ room }: { room: Target }) {
+function AgentCommands({
+  orgId,
+  room,
+  target,
+}: {
+  orgId: string;
+  room: Target;
+  target: ConnectionTarget;
+}) {
   const [copied, setCopied] = useState(""),
     id = useId();
   return (
@@ -423,10 +467,12 @@ function AgentCommands({ room }: { room: Target }) {
         </section>
       ))}
       <p role="status">{copied}</p>
-      <p className={muted}>
-        Use <code>room_whoami</code> to verify the agent joined. Showing a command here does not
-        mean the agent is connected.
-      </p>
+      <ConnectionProof
+        key={target.employeeId + target.roomId}
+        orgId={orgId}
+        target={target}
+        roomName={room.name}
+      />
       <Link
         data-testid="finish-onboarding-btn"
         className={primary}

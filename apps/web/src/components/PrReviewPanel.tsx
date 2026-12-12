@@ -1,3 +1,4 @@
+import { handoffCanBeApproved } from "../lib/typed-handoff";
 import { DagPanel } from "./RecoveryPanels";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -132,12 +133,23 @@ export function PrReviewPanel({
   });
 
   const detail = detailQuery.data;
+  const receipt = detail?.task.artifact_handoff;
+  const typed = Boolean(detail?.task.typed_handoff_required);
+  const canApproveReceipt = detail
+    ? handoffCanBeApproved(detail.task.state, canApproveArtifacts, receipt, detail.artifacts)
+    : false;
 
   const primaryPrArtifact: ArtifactRow | null = useMemo(() => {
     if (!detail) return null;
     return (
-      detail.artifacts.find((art) => Boolean(art.github_repo_full_name && art.github_pr_number)) ??
-      null
+      detail.artifacts.find(
+        (art) =>
+          Boolean(art.github_repo_full_name && art.github_pr_number) &&
+          (!detail.task.typed_handoff_required ||
+            (detail.task.artifact_handoff?.artifact_id === art.id &&
+              detail.task.artifact_handoff?.version === art.canonical_version &&
+              detail.task.artifact_handoff.sha256 === art.sha256)),
+      ) ?? null
     );
   }, [detail]);
 
@@ -232,6 +244,12 @@ export function PrReviewPanel({
   const approveNonGitHubMutation = useMutation({
     mutationFn: async () => {
       if (!detail) return;
+      if (typed) {
+        if (!receipt || !canApproveReceipt)
+          throw Error("The displayed handoff is stale or cannot be approved.");
+        await sendTaskCommand(orgId, taskId, "approve", null, receipt);
+        return;
+      }
       for (const art of detail.artifacts) {
         const alreadyApproved = detail.approvals.some(
           (a) =>
@@ -660,6 +678,40 @@ export function PrReviewPanel({
 
           {/* RIGHT: Approve & Merge Actions + Activity */}
           <aside className="space-y-4">
+            {typed && (
+              <section
+                aria-label="Version-bound handoff"
+                className="rounded-xl border border-[var(--border-default)] p-4 space-y-2"
+              >
+                <h3 className="font-semibold">Review this {detail.task.work_kind} handoff</h3>
+                <p className="text-sm">
+                  {detail.task.work_kind === "support"
+                    ? "Approval records a draft for this room. It never sends a reply."
+                    : detail.task.work_kind === "media"
+                      ? "Approval records this file version. It does not publish or distribute it."
+                      : "Handoff approval is separate from merging a pull request."}
+                </p>
+                {receipt ? (
+                  <p className="break-all text-xs">
+                    v{receipt.version} · {receipt.approval}
+                    <br />
+                    SHA-256: <code>{receipt.sha256}</code>
+                  </p>
+                ) : (
+                  <p className="text-sm">Waiting for a submitted artifact.</p>
+                )}
+                {detail.task.state === "REVIEW" && (
+                  <button
+                    type="button"
+                    className="rounded border px-3 py-2"
+                    disabled={!canApproveReceipt || approveNonGitHubMutation.isPending}
+                    onClick={() => approveNonGitHubMutation.mutate()}
+                  >
+                    Approve this version
+                  </button>
+                )}
+              </section>
+            )}
             <div
               className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4"
               data-testid={
@@ -736,18 +788,19 @@ export function PrReviewPanel({
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {(detail.task.state === "REVIEW" || detail.task.state === "SUBMITTED") && (
-                    <button
-                      type="button"
-                      disabled={approveNonGitHubMutation.isPending}
-                      onClick={() => approveNonGitHubMutation.mutate()}
-                      style={{ backgroundColor: "var(--status-success)", color: "#ffffff" }}
-                      className="flex w-full items-center justify-center gap-2 rounded-lg px-3.5 py-2.5 text-[13.5px] font-semibold hover:opacity-90 disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      Approve
-                    </button>
-                  )}
+                  {!typed &&
+                    (detail.task.state === "REVIEW" || detail.task.state === "SUBMITTED") && (
+                      <button
+                        type="button"
+                        disabled={approveNonGitHubMutation.isPending}
+                        onClick={() => approveNonGitHubMutation.mutate()}
+                        style={{ backgroundColor: "var(--status-success)", color: "#ffffff" }}
+                        className="flex w-full items-center justify-center gap-2 rounded-lg px-3.5 py-2.5 text-[13.5px] font-semibold hover:opacity-90 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-4 w-4" />
+                        Approve
+                      </button>
+                    )}
                   {detail.task.state === "APPROVED" && (
                     <button
                       type="button"

@@ -110,7 +110,16 @@ export {
   pathCoveredByGlob,
   pathCoveredByGlobs,
 } from "./lease";
-export { validateTaskPlan, type PlanNode, type PlanValidation } from "./task-plan";
+export {
+  validateTaskPlan,
+  workKinds,
+  artifactExpectations,
+  isHandoffRef,
+  type HandoffRef,
+  type WorkKind,
+  type PlanNode,
+  type PlanValidation,
+} from "./task-plan";
 export { redactSecrets } from "./redact";
 
 export { BRAND, brandUrls, origins, type BrandEnvironment } from "./brand";
