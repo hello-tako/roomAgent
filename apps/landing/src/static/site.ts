@@ -14,6 +14,8 @@ export const routes = [
   "/security",
   "/privacy",
   "/terms",
+  "/refund",
+  "/legal/commerce",
   "/brand",
   "/agents",
   "/compare",
@@ -28,6 +30,10 @@ export type Inputs = {
   quick: string;
   bridge: string;
   changelog: string;
+  privacy: string;
+  terms: string;
+  refund: string;
+  commerce: string;
   css: string;
   mark: string;
 };
@@ -40,6 +46,8 @@ const pages: Record<string, [Label, Label]> = {
   "/security": ["security", "secureIntro"],
   "/privacy": ["privacy", "privacyDesc"],
   "/terms": ["terms", "termsDesc"],
+  "/refund": ["refund", "refundDesc"],
+  "/legal/commerce": ["commerce", "commerceDesc"],
   "/brand": ["brand", "pressDesc"],
   "/404": ["notFound", "notFoundDesc"],
   "/agents": ["agents", "agentDesc"],
@@ -148,6 +156,8 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
       ["/security", "security"],
       ["/privacy", "privacy"],
       ["/terms", "terms"],
+      ["/refund", "refund"],
+      ["/legal/commerce", "commerce"],
       ["/brand", "brand"],
       ["/agents", "agents"],
       ["/compare", "compare"],
@@ -296,6 +306,23 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
       "</div></article>"
     );
   };
+  const legal = (key: "privacy" | "terms" | "refund" | "commerce") => {
+    const dest = (href: string) =>
+      ["/pricing", "/refund", "/terms", "/privacy"].includes(href) ? path(href) : undefined;
+    const { body } = markdown(inputs[key], {
+      id: key,
+      copy: t("copy"),
+      copied: t("copied"),
+      link: dest,
+    });
+    return (
+      '<article class="prose legal"><div lang="' +
+      (key === "commerce" ? "ja" : "en") +
+      '">' +
+      body +
+      "</div></article>"
+    );
+  };
   const docCards =
     '<div class="cards">' +
     [
@@ -363,19 +390,29 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
           .map((k) => '<th scope="col">' + t(k as Label) + "</th>")
           .join("") +
         "</tr></thead><tbody>" +
-        ["individual", "team", "org"]
+        (
+          [
+            ["Free", "$0", "planFree"],
+            ["Pro", "$8 / mo · $80 / yr", "planPro"],
+            ["Team", "$20 / seat / mo · $200 / seat / yr", "planTeam"],
+          ] as const
+        )
           .map(
-            (k) =>
+            ([n, pr, k]) =>
               '<tr><th scope="row">' +
-              t(k as Label) +
+              n +
               "</th><td>" +
-              t("tbd") +
+              esc(pr) +
               "</td><td>" +
-              t("tbd") +
+              t(k) +
               "</td></tr>",
           )
           .join("") +
-        "</tbody></table></div>" +
+        '</tbody></table></div><p class="prose">' +
+        t("priceNote") +
+        " " +
+        link("/refund", "refund") +
+        "</p>" +
         a(path("/") + "#access", t("access"), "btn");
     else if (p === "/brand")
       body =
@@ -406,7 +443,10 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
           )
           .join("") +
         "</ul>";
-    else if (p === "/privacy" || p === "/terms") body = '<p class="draft">' + t("pending") + "</p>";
+    else if (p === "/privacy" || p === "/terms" || p === "/refund" || p === "/legal/commerce")
+      body = legal(
+        p === "/legal/commerce" ? "commerce" : (p.slice(1) as "privacy" | "terms" | "refund"),
+      );
     else if (p === "/security")
       body = '<p class="prose">' + t("noteSecurity") + "</p>" + link("/docs", "docs", "btn");
     else if (p === "/404") body = link("/", "home", "btn") + " " + link("/docs", "docs", "subtle");

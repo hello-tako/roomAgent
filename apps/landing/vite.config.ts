@@ -40,6 +40,10 @@ export default defineConfig(({ mode }) => {
     quick: file("../../docs/quickstart-mcp.md"),
     bridge: file("../../docs/bridge.md"),
     changelog: file("../../CHANGELOG.md"),
+    privacy: file("../../docs/legal/privacy.md"),
+    terms: file("../../docs/legal/terms.md"),
+    refund: file("../../docs/legal/refund.md"),
+    commerce: file("../../docs/legal/commerce.md"),
     css,
     mark: renderToStaticMarkup(createElement(BrandMark, { size: 33 })),
   });
