@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
-import { DomainError, createId, isId, randomSecret, sha256Hex } from "@ai-company/domain";
+import {
+  DomainError,
+  createId,
+  isId,
+  randomSecret,
+  sha256Hex,
+} from "@ai-company/domain";
 import {
   actorPermissions,
   decideAuthorization,
@@ -118,12 +124,19 @@ type FailureRow = {
 
 type ClaimKind = "active" | "expired" | "revoked" | "consumed" | "missing";
 
-function deny(reason: AuthorityDecision["reason"], policyVersion: number): AuthorityDecision {
+function deny(
+  reason: AuthorityDecision["reason"],
+  policyVersion: number,
+): AuthorityDecision {
   return { decision: "DENY", reason, policy_version: policyVersion };
 }
 
 function allow(policyVersion: number): AuthorityDecision {
-  return { decision: "ALLOW", reason: "ALLOWED", policy_version: policyVersion };
+  return {
+    decision: "ALLOW",
+    reason: "ALLOWED",
+    policy_version: policyVersion,
+  };
 }
 
 export class OrganizationDO extends DurableObject<OrganizationEnv> {
@@ -142,16 +155,25 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!(await this.ensureHydrated(command.orgId))) {
       return deny("TENANT_BOUNDARY", 0);
     }
-    const ctl = await this.env.DB.prepare("SELECT locked FROM platform_org_controls WHERE org_id=?")
+    const ctl = await this.env.DB.prepare(
+      "SELECT locked FROM platform_org_controls WHERE org_id=?",
+    )
       .bind(command.orgId)
       .first<{ locked: number }>();
-    if (ctl?.locked) return deny("NO_PERMISSION", this.snapshot().policyVersion);
+    if (ctl?.locked)
+      return deny("NO_PERMISSION", this.snapshot().policyVersion);
     return decideAuthorization(this.snapshot(), command);
   }
 
   // Trusted RPC bootstrap only; HTTP never accepts a claimed human identity.
   async issueHumanSession(command: ActorCommand & { ttlSeconds: number }) {
-    return this.issueSession(command, command.ttlSeconds, 3600, null, "trusted_rpc");
+    return this.issueSession(
+      command,
+      command.ttlSeconds,
+      3600,
+      null,
+      "trusted_rpc",
+    );
   }
 
   // Called only after the Worker verified a Cloudflare Access JWT and resolved the
@@ -163,7 +185,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     ttlSeconds: number;
   }) {
     if (!/^hid_[0-9a-f]{32}$/.test(command.identityId)) {
-      return { decision: "DENY" as const, reason: "INVALID_INPUT", token: null, sessionId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "INVALID_INPUT",
+        token: null,
+        sessionId: null,
+      };
     }
     return this.issueSession(
       { orgId: command.orgId, actorType: "human", actorId: command.userId },
@@ -182,7 +209,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     ttlSeconds: number;
   }) {
     if (!/^oauth_[0-9a-f]{32}$/.test(command.oauthIdentityId)) {
-      return { decision: "DENY" as const, reason: "INVALID_INPUT", token: null, sessionId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "INVALID_INPUT",
+        token: null,
+        sessionId: null,
+      };
     }
     const link = await this.env.DB.prepare(
       `SELECT 1 AS ok
@@ -191,9 +223,21 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
        JOIN organizations o ON o.id = l.org_id
        WHERE l.org_id = ? AND l.oauth_identity_id = ? AND oi.user_id = ?
          AND o.created_by_user_id = ? AND o.status = 'active'`,
-    ).bind(command.orgId, command.oauthIdentityId, command.userId, command.userId).first();
+    )
+      .bind(
+        command.orgId,
+        command.oauthIdentityId,
+        command.userId,
+        command.userId,
+      )
+      .first();
     if (!link) {
-      return { decision: "DENY" as const, reason: "OAUTH_LINK_REQUIRED", token: null, sessionId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "OAUTH_LINK_REQUIRED",
+        token: null,
+        sessionId: null,
+      };
     }
     return this.issueSession(
       { orgId: command.orgId, actorType: "human", actorId: command.userId },
@@ -206,7 +250,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   }
 
   async verifyHumanSession(command: { orgId: string; token: string }) {
-    if (this.boundary(command.orgId) || !/^hum_[0-9a-f]{64}$/.test(command.token)) {
+    if (
+      this.boundary(command.orgId) ||
+      !/^hum_[0-9a-f]{64}$/.test(command.token)
+    ) {
       return {
         decision: "DENY" as const,
         reason: "SESSION_INVALID",
@@ -230,14 +277,25 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       .bind(command.orgId, await sha256Hex(command.token), this.now())
       .first<{ id: string; user_id: string }>();
     return row
-      ? { decision: "ALLOW" as const, reason: "ALLOWED", userId: row.user_id, sessionId: row.id }
-      : { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null, sessionId: null };
+      ? {
+          decision: "ALLOW" as const,
+          reason: "ALLOWED",
+          userId: row.user_id,
+          sessionId: row.id,
+        }
+      : {
+          decision: "DENY" as const,
+          reason: "SESSION_INVALID",
+          userId: null,
+          sessionId: null,
+        };
   }
 
   async revokeHumanSession(command: ActorCommand & { sessionId: string }) {
     const gate = await this.gate(command, "runtime.bind");
     if (gate.decision === "DENY") return gate;
-    if (command.actorType !== "human") return deny("NO_PERMISSION", gate.policy_version);
+    if (command.actorType !== "human")
+      return deny("NO_PERMISSION", gate.policy_version);
     await this.revokeSession(command.orgId, command.sessionId, command.actorId);
     return gate;
   }
@@ -245,21 +303,45 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   // Self-revocation by bearer token; a session can always end itself.
   async revokeHumanSessionToken(command: { orgId: string; token: string }) {
     const verified = await this.verifyHumanSession(command);
-    if (verified.decision === "DENY" || !verified.sessionId || !verified.userId) {
-      return { decision: "DENY" as const, reason: "SESSION_INVALID", sessionId: null };
+    if (
+      verified.decision === "DENY" ||
+      !verified.sessionId ||
+      !verified.userId
+    ) {
+      return {
+        decision: "DENY" as const,
+        reason: "SESSION_INVALID",
+        sessionId: null,
+      };
     }
-    await this.revokeSession(command.orgId, verified.sessionId, verified.userId);
-    return { decision: "ALLOW" as const, reason: "ALLOWED", sessionId: verified.sessionId };
+    await this.revokeSession(
+      command.orgId,
+      verified.sessionId,
+      verified.userId,
+    );
+    return {
+      decision: "ALLOW" as const,
+      reason: "ALLOWED",
+      sessionId: verified.sessionId,
+    };
   }
 
   // Socket revalidation after hello. The raw bearer is not stored on the socket.
-  async humanSessionOpen(command: { orgId: string; sessionId: string; userId: string }) {
+  async humanSessionOpen(command: {
+    orgId: string;
+    sessionId: string;
+    userId: string;
+  }) {
     if (
       this.boundary(command.orgId) ||
       !isId(command.sessionId, "ses") ||
       !isId(command.userId, "usr")
     ) {
-      return { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "SESSION_INVALID",
+        userId: null,
+      };
     }
     const row = await this.env.DB.prepare(
       `SELECT s.user_id FROM human_sessions s
@@ -289,7 +371,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     permissions: string[];
     roles: string[];
   }> {
-    if (this.boundary(command.orgId) || !(await this.ensureHydrated(command.orgId))) {
+    if (
+      this.boundary(command.orgId) ||
+      !(await this.ensureHydrated(command.orgId))
+    ) {
       return {
         decision: "DENY",
         reason: "TENANT_BOUNDARY",
@@ -308,8 +393,15 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       };
     }
     const snapshot = this.snapshot();
-    const permissions = actorPermissions(snapshot, command.actorType, command.actorId);
-    if (command.actorType === "employee" && !snapshot.employees.has(command.actorId)) {
+    const permissions = actorPermissions(
+      snapshot,
+      command.actorType,
+      command.actorId,
+    );
+    if (
+      command.actorType === "employee" &&
+      !snapshot.employees.has(command.actorId)
+    ) {
       return {
         decision: "DENY",
         reason: "TENANT_BOUNDARY",
@@ -321,17 +413,28 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return {
       decision: "ALLOW",
       reason: "ALLOWED",
-      owner: command.actorType === "human" && command.actorId === snapshot.ownerHumanId,
+      owner:
+        command.actorType === "human" &&
+        command.actorId === snapshot.ownerHumanId,
       permissions: [...(permissions ?? [])].sort(),
-      roles: command.actorType === "employee" ? this.roleCodes(command.actorId).sort() : [],
+      roles:
+        command.actorType === "employee"
+          ? this.roleCodes(command.actorId).sort()
+          : [],
     };
   }
 
   async employeeStatus(command: {
     orgId: string;
     employeeId: string;
-  }): Promise<{ decision: "ALLOW" | "DENY"; status: "active" | "suspended" | null }> {
-    if (this.boundary(command.orgId) || !(await this.ensureHydrated(command.orgId))) {
+  }): Promise<{
+    decision: "ALLOW" | "DENY";
+    status: "active" | "suspended" | null;
+  }> {
+    if (
+      this.boundary(command.orgId) ||
+      !(await this.ensureHydrated(command.orgId))
+    ) {
       return { decision: "DENY", status: null };
     }
     if (!isId(command.employeeId, "emp")) {
@@ -342,7 +445,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   }
 
   // D1 is the employee record. Authority sqlite hydrates once, so a later hire must be adopted.
-  async adoptEmployee(command: SuspendEmployeeCommand): Promise<AuthorityDecision> {
+  async adoptEmployee(
+    command: SuspendEmployeeCommand,
+  ): Promise<AuthorityDecision> {
     const gate = await this.gate(command, "agent.invite");
     if (gate.decision === "DENY") {
       return gate;
@@ -369,7 +474,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   }
 
   // A role created after hydration is invisible until its D1 row is copied into authority sqlite.
-  async adoptRole(command: ActorCommand & { roleId: string }): Promise<AuthorityDecision> {
+  async adoptRole(
+    command: ActorCommand & { roleId: string },
+  ): Promise<AuthorityDecision> {
     const gate = await this.gate(command, "organization.policy.manage");
     if (gate.decision === "DENY") {
       return gate;
@@ -392,7 +499,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       .all<{ permission_code: string }>();
     this.ctx.storage.transactionSync(() => {
       if (!this.roleRow(role.id)) {
-        this.ctx.storage.sql.exec(`INSERT INTO roles (id, code) VALUES (?, ?)`, role.id, role.code);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO roles (id, code) VALUES (?, ?)`,
+          role.id,
+          role.code,
+        );
       }
       for (const permission of permissions.results) {
         this.ctx.storage.sql.exec(
@@ -409,7 +520,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     orgId: string;
     actorId: string;
   }): Promise<{ decision: "ALLOW" | "DENY"; reason: string }> {
-    if (this.boundary(command.orgId) || command.actorId.length < 4 || command.actorId.length > 80) {
+    if (
+      this.boundary(command.orgId) ||
+      command.actorId.length < 4 ||
+      command.actorId.length > 80
+    ) {
       return { decision: "DENY", reason: "TENANT_BOUNDARY" };
     }
     const now = Date.now();
@@ -445,7 +560,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     actorId: string;
     key: string;
     scope: string;
-  }): Promise<{ state: "new" | "replay" | "conflict" | "pending"; body: string | null }> {
+  }): Promise<{
+    state: "new" | "replay" | "conflict" | "pending";
+    body: string | null;
+  }> {
     if (
       this.boundary(command.orgId) ||
       !/^[A-Za-z0-9_-]{8,80}$/.test(command.key) ||
@@ -537,10 +655,21 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         sessionId: null,
       };
     }
-    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > maxTtlSeconds) {
-      return { decision: "DENY" as const, reason: "INVALID_INPUT", token: null, sessionId: null };
+    if (
+      !Number.isInteger(ttlSeconds) ||
+      ttlSeconds < 1 ||
+      ttlSeconds > maxTtlSeconds
+    ) {
+      return {
+        decision: "DENY" as const,
+        reason: "INVALID_INPUT",
+        token: null,
+        sessionId: null,
+      };
     }
-    const organization = await this.env.DB.prepare(`SELECT status FROM organizations WHERE id = ?`)
+    const organization = await this.env.DB.prepare(
+      `SELECT status FROM organizations WHERE id = ?`,
+    )
       .bind(actor.orgId)
       .first<{ status: string }>();
     if (organization?.status !== "active") {
@@ -586,10 +715,20 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         oauthIdentityId ? "oauth" : method,
       ),
     ]);
-    return { decision: "ALLOW" as const, reason: "ALLOWED", token, sessionId, expiresAt };
+    return {
+      decision: "ALLOW" as const,
+      reason: "ALLOWED",
+      token,
+      sessionId,
+      expiresAt,
+    };
   }
 
-  private async revokeSession(orgId: string, sessionId: string, userId: string): Promise<void> {
+  private async revokeSession(
+    orgId: string,
+    sessionId: string,
+    userId: string,
+  ): Promise<void> {
     const at = this.now();
     // The audit row is written only when this batch performed the revocation.
     await this.env.DB.batch([
@@ -625,7 +764,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     let conflict = false;
     let missing = false;
     const applied = this.apply(() => {
-      if (!this.employeeRow(command.employeeId) || !this.roleRow(command.roleId)) {
+      if (
+        !this.employeeRow(command.employeeId) ||
+        !this.roleRow(command.roleId)
+      ) {
         missing = true;
         return null;
       }
@@ -634,7 +776,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       }
       const codes = this.roleCodes(command.employeeId);
       const role = this.roleRow(command.roleId);
-      if (!role || rolesConflict([...codes, role.code], this.permissionsByRoleCode())) {
+      if (
+        !role ||
+        rolesConflict([...codes, role.code], this.permissionsByRoleCode())
+      ) {
         conflict = true;
         return null;
       }
@@ -708,7 +853,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return allow(applied.version);
   }
 
-  async suspendEmployee(command: SuspendEmployeeCommand): Promise<AuthorityDecision> {
+  async suspendEmployee(
+    command: SuspendEmployeeCommand,
+  ): Promise<AuthorityDecision> {
     const gate = await this.gate(command, "agent.remove");
     if (gate.decision === "DENY") {
       return gate;
@@ -781,7 +928,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           at,
         );
         return () => {
-          this.ctx.storage.sql.exec(`DELETE FROM security_blocks WHERE id = ?`, blockId);
+          this.ctx.storage.sql.exec(
+            `DELETE FROM security_blocks WHERE id = ?`,
+            blockId,
+          );
         };
       }),
     );
@@ -814,7 +964,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (gate.decision === "DENY") {
       return gate;
     }
-    const permissions = this.snapshotPermissions(command.actorType, command.actorId);
+    const permissions = this.snapshotPermissions(
+      command.actorType,
+      command.actorId,
+    );
     let missing = false;
     let forbidden = false;
     const at = this.now();
@@ -827,7 +980,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       if (block.state === "cleared") {
         return null;
       }
-      if (block.created_by !== command.actorId && !permissions.has("security.approve")) {
+      if (
+        block.created_by !== command.actorId &&
+        !permissions.has("security.approve")
+      ) {
         forbidden = true;
         return null;
       }
@@ -867,7 +1023,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return allow(applied.version);
   }
 
-  async overrideSecurityBlock(command: BlockCommand): Promise<AuthorityDecision> {
+  async overrideSecurityBlock(
+    command: BlockCommand,
+  ): Promise<AuthorityDecision> {
     const reason = command.reason?.trim() ?? "";
     if (reason.length < 1 || reason.length > 500) {
       throw new DomainError("INVALID_INPUT", "Override reason is required.");
@@ -906,7 +1064,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           at,
         );
         return () => {
-          this.ctx.storage.sql.exec(`DELETE FROM security_overrides WHERE id = ?`, overrideId);
+          this.ctx.storage.sql.exec(
+            `DELETE FROM security_overrides WHERE id = ?`,
+            overrideId,
+          );
         };
       });
     });
@@ -934,7 +1095,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return allow(applied.version);
   }
 
-  async issueJoinCode(command: IssueJoinCodeCommand): Promise<IssueJoinCodeResult> {
+  async issueJoinCode(
+    command: IssueJoinCodeCommand,
+  ): Promise<IssueJoinCodeResult> {
     const gate = await this.gate(command, "runtime.bind");
     if (gate.decision === "DENY") {
       return issueDeny(gate.reason);
@@ -960,7 +1123,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     const code = randomSecret();
     const codeHash = await sha256Hex(code);
     const createdAt = this.now();
-    const expiresAt = new Date(Date.now() + command.ttlSeconds * 1000).toISOString();
+    const expiresAt = new Date(
+      Date.now() + command.ttlSeconds * 1000,
+    ).toISOString();
     const scopeText = JSON.stringify(scopes);
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
@@ -981,7 +1146,15 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           id, org_id, employee_id, code_hash, status, expires_at, max_uses, used_at, scopes, created_at, revoked_at
         ) VALUES (?, ?, ?, ?, 'active', ?, 1, NULL, ?, ?, NULL)`,
       )
-        .bind(joinId, command.orgId, command.employeeId, codeHash, expiresAt, scopeText, createdAt)
+        .bind(
+          joinId,
+          command.orgId,
+          command.employeeId,
+          codeHash,
+          expiresAt,
+          scopeText,
+          createdAt,
+        )
         .run();
       if (inserted.meta.changes !== 1) {
         this.deleteJoin(joinId);
@@ -1005,7 +1178,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     };
   }
 
-  async revokeJoinCode(command: RevokeJoinCodeCommand): Promise<RevokeJoinCodeResult> {
+  async revokeJoinCode(
+    command: RevokeJoinCodeCommand,
+  ): Promise<RevokeJoinCodeResult> {
     const gate = await this.gate(command, "runtime.revoke");
     if (gate.decision === "DENY") {
       return { decision: "DENY", reason: gate.reason, joinId: null };
@@ -1054,7 +1229,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return { decision: "ALLOW", reason: "ALLOWED", joinId: command.joinId };
   }
 
-  async consumeJoinCode(command: ConsumeJoinCodeCommand): Promise<JoinConsumeResult> {
+  async consumeJoinCode(
+    command: ConsumeJoinCodeCommand,
+  ): Promise<JoinConsumeResult> {
     const boundary = this.boundary(command.orgId);
     if (boundary) {
       return consumeDeny(boundary.reason);
@@ -1076,11 +1253,17 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     const hash = await sha256Hex(command.code);
     const local = this.joinByHash(hash);
     if (!local) {
-      const remote = await this.env.DB.prepare(`SELECT org_id FROM join_codes WHERE code_hash = ?`)
+      const remote = await this.env.DB.prepare(
+        `SELECT org_id FROM join_codes WHERE code_hash = ?`,
+      )
         .bind(hash)
         .first<{ org_id: string }>();
       this.noteFailure(command.employeeId);
-      return consumeDeny(remote && remote.org_id !== command.orgId ? "WRONG_ORG" : "INVALID_CODE");
+      return consumeDeny(
+        remote && remote.org_id !== command.orgId
+          ? "WRONG_ORG"
+          : "INVALID_CODE",
+      );
     }
     if (local.employee_id !== command.employeeId) {
       this.noteFailure(command.employeeId);
@@ -1256,7 +1439,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return isId(orgId, "org") ? orgId : null;
   }
 
-  private async gate(command: ActorCommand, action: string): Promise<AuthorityDecision> {
+  private async gate(
+    command: ActorCommand,
+    action: string,
+  ): Promise<AuthorityDecision> {
     const boundary = this.boundary(command.orgId);
     if (boundary) {
       return boundary;
@@ -1284,10 +1470,14 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!organization) {
       return false;
     }
-    const employees = await this.env.DB.prepare(`SELECT id, status FROM employees WHERE org_id = ?`)
+    const employees = await this.env.DB.prepare(
+      `SELECT id, status FROM employees WHERE org_id = ?`,
+    )
       .bind(orgId)
       .all<{ id: string; status: string }>();
-    const roles = await this.env.DB.prepare(`SELECT id, code FROM roles WHERE org_id = ?`)
+    const roles = await this.env.DB.prepare(
+      `SELECT id, code FROM roles WHERE org_id = ?`,
+    )
       .bind(orgId)
       .all<{ id: string; code: string }>();
     const permissions = await this.env.DB.prepare(
@@ -1355,7 +1545,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         );
       }
       for (const role of roles.results) {
-        this.ctx.storage.sql.exec(`INSERT INTO roles (id, code) VALUES (?, ?)`, role.id, role.code);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO roles (id, code) VALUES (?, ?)`,
+          role.id,
+          role.code,
+        );
       }
       for (const permission of permissions.results) {
         this.ctx.storage.sql.exec(
@@ -1417,7 +1611,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       .exec<MetaRow>(`SELECT org_id, owner_human_id, policy_version FROM meta`)
       .toArray()[0];
     if (!row) {
-      throw new DomainError("NOT_FOUND", "Organization authority is not hydrated.");
+      throw new DomainError(
+        "NOT_FOUND",
+        "Organization authority is not hydrated.",
+      );
     }
     return row;
   }
@@ -1453,9 +1650,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       });
     }
     const blocks: AuthorityBlock[] = this.ctx.storage.sql
-      .exec<{ id: string; resource_type: string; resource_id: string; state: string }>(
-        `SELECT id, resource_type, resource_id, state FROM security_blocks`,
-      )
+      .exec<{
+        id: string;
+        resource_type: string;
+        resource_id: string;
+        state: string;
+      }>(`SELECT id, resource_type, resource_id, state FROM security_blocks`)
       .toArray()
       .flatMap((block) =>
         block.state === "active" || block.state === "cleared"
@@ -1485,7 +1685,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     };
   }
 
-  private snapshotPermissions(actorType: ActorType, actorId: string): ReadonlySet<string> {
+  private snapshotPermissions(
+    actorType: ActorType,
+    actorId: string,
+  ): ReadonlySet<string> {
     return actorPermissions(this.snapshot(), actorType, actorId) ?? new Set();
   }
 
@@ -1534,7 +1737,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       .map((row) => row.code);
   }
 
-  private employeeRow(employeeId: string): { id: string; status: string } | null {
+  private employeeRow(
+    employeeId: string,
+  ): { id: string; status: string } | null {
     return (
       this.ctx.storage.sql
         .exec<{ id: string; status: string }>(
@@ -1548,12 +1753,17 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   private roleRow(roleId: string): { id: string; code: string } | null {
     return (
       this.ctx.storage.sql
-        .exec<{ id: string; code: string }>(`SELECT id, code FROM roles WHERE id = ?`, roleId)
+        .exec<{ id: string; code: string }>(
+          `SELECT id, code FROM roles WHERE id = ?`,
+          roleId,
+        )
         .toArray()[0] ?? null
     );
   }
 
-  private blockRow(blockId: string): { id: string; created_by: string; state: string } | null {
+  private blockRow(
+    blockId: string,
+  ): { id: string; created_by: string; state: string } | null {
     return (
       this.ctx.storage.sql
         .exec<{ id: string; created_by: string; state: string }>(
@@ -1585,7 +1795,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       version: next,
       undo: () => {
         undoChange();
-        this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, previous);
+        this.ctx.storage.sql.exec(
+          `UPDATE meta SET policy_version = ?`,
+          previous,
+        );
       },
     };
   }
@@ -1612,7 +1825,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     }
   }
 
-  private policyProjection(orgId: string, version: number): D1PreparedStatement {
+  private policyProjection(
+    orgId: string,
+    version: number,
+  ): D1PreparedStatement {
     return this.env.DB.prepare(
       `INSERT INTO organization_policy (org_id, version, updated_at)
        VALUES (?, ?, ?)
@@ -1627,14 +1843,27 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
 
   private assertBlockShape(command: SecurityBlockCommand): void {
     const reason = command.reason.trim();
-    if (!SEVERITIES.has(command.severity) || reason.length < 1 || reason.length > 500) {
+    if (
+      !SEVERITIES.has(command.severity) ||
+      reason.length < 1 ||
+      reason.length > 500
+    ) {
       throw new DomainError("INVALID_INPUT", "Security block is not valid.");
     }
-    if (command.resourceType.trim().length < 1 || command.resourceId.trim().length < 1) {
-      throw new DomainError("INVALID_INPUT", "Security block resource is not valid.");
+    if (
+      command.resourceType.trim().length < 1 ||
+      command.resourceId.trim().length < 1
+    ) {
+      throw new DomainError(
+        "INVALID_INPUT",
+        "Security block resource is not valid.",
+      );
     }
     if ((command.evidence ?? "").length > 2000) {
-      throw new DomainError("INVALID_INPUT", "Security block evidence is too large.");
+      throw new DomainError(
+        "INVALID_INPUT",
+        "Security block evidence is too large.",
+      );
     }
   }
 
@@ -1733,7 +1962,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     });
   }
 
-  private claimJoin(id: string, nowIso: string): { kind: ClaimKind; undo: () => void } {
+  private claimJoin(
+    id: string,
+    nowIso: string,
+  ): { kind: ClaimKind; undo: () => void } {
     let kind: ClaimKind = "missing";
     let undo = (): void => {};
     this.ctx.storage.transactionSync(() => {
@@ -1755,10 +1987,16 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         return;
       }
       if (row.expires_at <= nowIso) {
-        this.ctx.storage.sql.exec(`UPDATE join_codes SET status = 'expired' WHERE id = ?`, id);
+        this.ctx.storage.sql.exec(
+          `UPDATE join_codes SET status = 'expired' WHERE id = ?`,
+          id,
+        );
         kind = "expired";
         undo = () => {
-          this.ctx.storage.sql.exec(`UPDATE join_codes SET status = 'active' WHERE id = ?`, id);
+          this.ctx.storage.sql.exec(
+            `UPDATE join_codes SET status = 'active' WHERE id = ?`,
+            id,
+          );
         };
         return;
       }
@@ -1780,11 +2018,23 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
 }
 
 function issueDeny(reason: string): IssueJoinCodeResult {
-  return { decision: "DENY", reason, joinId: null, code: null, expiresAt: null };
+  return {
+    decision: "DENY",
+    reason,
+    joinId: null,
+    code: null,
+    expiresAt: null,
+  };
 }
 
 function consumeDeny(reason: string): JoinConsumeResult {
-  return { decision: "DENY", reason, joinId: null, employeeId: null, scopes: [] };
+  return {
+    decision: "DENY",
+    reason,
+    joinId: null,
+    employeeId: null,
+    scopes: [],
+  };
 }
 
 function normalizeScopes(scopes: string[]): string[] | null {
@@ -1792,7 +2042,10 @@ function normalizeScopes(scopes: string[]): string[] | null {
     return null;
   }
   const unique = [...new Set(scopes)];
-  if (unique.length !== scopes.length || !unique.every((scope) => isPermissionCode(scope))) {
+  if (
+    unique.length !== scopes.length ||
+    !unique.every((scope) => isPermissionCode(scope))
+  ) {
     return null;
   }
   return unique;
@@ -1801,7 +2054,10 @@ function normalizeScopes(scopes: string[]): string[] | null {
 function parseScopes(value: string): string[] {
   try {
     const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
+    if (
+      !Array.isArray(parsed) ||
+      !parsed.every((item) => typeof item === "string")
+    ) {
       return [];
     }
     return parsed;
