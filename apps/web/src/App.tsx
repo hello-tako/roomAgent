@@ -1,6 +1,7 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CreditCard,
   Cpu,
   Hash,
   Kanban,
@@ -61,6 +62,9 @@ const AdminConsolePage = lazy(() =>
 );
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const BillingPage = lazy(() =>
+  import("./pages/BillingPage").then((m) => ({ default: m.BillingPage })),
 );
 const OnboardingWizardPage = lazy(() =>
   import("./pages/OnboardingWizardPage").then((m) => ({ default: m.OnboardingWizardPage })),
@@ -371,6 +375,23 @@ function ConsoleShell({ session }: { session: HumanSession }) {
             </li>
             <li>
               <NavLink
+                to="/billing"
+                data-testid="nav-billing"
+                onClick={() => setMobileNavOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[13px] no-underline transition-colors ${
+                    isActive
+                      ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`
+                }
+              >
+                <CreditCard className="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]" />
+                <span>Billing</span>
+              </NavLink>
+            </li>
+            <li>
+              <NavLink
                 to="/onboarding"
                 data-testid="nav-onboarding"
                 onClick={() => setMobileNavOpen(false)}
@@ -555,7 +576,9 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                   ? "Admin Control Center"
                   : location.pathname.startsWith("/settings")
                     ? "Console Settings"
-                    : "Workspace Onboarding"}
+                    : location.pathname.startsWith("/billing")
+                      ? "Billing"
+                      : "Workspace Onboarding"}
               </div>
             )}
           </div>
@@ -761,6 +784,10 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                     onOpenFleetDeck={() => setFleetDeckOpen(true)}
                   />
                 }
+              />
+              <Route
+                path="/billing"
+                element={<BillingPage orgId={session.orgId} isOwner={isOwner} />}
               />
               <Route
                 path="/onboarding"

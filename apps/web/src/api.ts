@@ -584,3 +584,106 @@ export async function prepareOnboardingAgent(orgId: string, displayName: string,
   });
   return person;
 }
+
+/* ---------- Billing (PR #53 contract; shapes read defensively) ---------- */
+
+export interface BillingPlan {
+  code: string;
+  name: string;
+  price_label: string | null;
+  seat_based: boolean;
+  limits: Record<string, unknown>;
+}
+
+export interface OrgBilling {
+  plan_code: string;
+  status: string;
+  seats: number | null;
+  current_period_end: string | null;
+  can_manage: boolean;
+}
+
+const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+export function normalizePlan(raw: unknown): BillingPlan | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const code = str(r.plan_code) ?? str(r.code);
+  if (!code) return null;
+  const amount = num(r.price_cents) ?? num(r.amount);
+  const currency = str(r.currency) ?? "USD";
+  const interval = str(r.interval) ?? str(r.billing_interval);
+  const label =
+    str(r.price_label) ??
+    (amount !== null
+      ? `${(amount / 100).toLocaleString(undefined, { style: "currency", currency })}${interval ? ` / ${interval}` : ""}`
+      : null);
+  return {
+    code,
+    name: str(r.name) ?? str(r.display_name) ?? code.charAt(0).toUpperCase() + code.slice(1),
+    price_label: label,
+    seat_based: r.seat_based === true || r.per_seat === true || code === "team",
+    limits: r.limits && typeof r.limits === "object" ? (r.limits as Record<string, unknown>) : {},
+  };
+}
+
+export async function listBillingPlans(): Promise<BillingPlan[]> {
+  const res = await requestJson<Record<string, unknown>>("/billing/plans", { auth: false });
+  const list = Array.isArray(res.plans) ? res.plans : Array.isArray(res.items) ? res.items : [];
+  return list.map(normalizePlan).filter((p): p is BillingPlan => p !== null);
+}
+
+export async function getOrgBilling(orgId: string): Promise<OrgBilling> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/billing`,
+  );
+  const sub =
+    res.subscription && typeof res.subscription === "object"
+      ? (res.subscription as Record<string, unknown>)
+      : res;
+  return {
+    plan_code: str(sub.plan_code) ?? str(res.plan_code) ?? "free",
+    status: str(sub.entitlement_status) ?? str(sub.status) ?? str(res.status) ?? "active",
+    seats: num(sub.seats) ?? num(res.seats),
+    current_period_end: str(sub.current_period_end) ?? str(res.current_period_end),
+    can_manage: res.can_manage !== false,
+  };
+}
+
+/** Only an https URL returned by the API is followed; a return page never grants access. */
+function safeRedirect(raw: unknown): string {
+  const url = str(raw);
+  if (!url) throw new ApiError(502, "BILLING_URL_MISSING", "Billing did not return a link.");
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:")
+    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an unsafe link.");
+  return parsed.href;
+}
+
+export async function startBillingCheckout(orgId: string, planCode: string, seats?: number) {
+  const res = await requestJson<Record<string, unknown>>("/billing/checkout", {
+    method: "POST",
+    body: seats
+      ? { org_id: orgId, plan_code: planCode, seats }
+      : { org_id: orgId, plan_code: planCode },
+    idempotencyKey: makeIdempotencyKey("checkout"),
+  });
+  return safeRedirect(res.checkout_url);
+}
+
+export async function openBillingPortal(orgId: string) {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/billing/portal`,
+    { method: "POST", idempotencyKey: makeIdempotencyKey("portal") },
+  );
+  return safeRedirect(res.portal_url ?? res.url);
+}
+
+export function updateBillingSeats(orgId: string, seats: number) {
+  return requestJson<Record<string, unknown>>(`/orgs/${encodeURIComponent(orgId)}/billing/seats`, {
+    method: "POST",
+    body: { seats },
+    idempotencyKey: makeIdempotencyKey("seats"),
+  });
+}
