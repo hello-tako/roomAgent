@@ -1,0 +1,138 @@
+// Configuration proposal only. Uses the approved empty non-production D1 binding. No account IDs or live publication resources.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "kumiro-api",
+  "main": "src/index.ts",
+  "triggers": {
+    "crons": ["* * * * *"],
+  },
+  "compatibility_date": "2026-10-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kumiro-db",
+      "database_id": "013c1306-80ae-4de4-a6bd-3891916f41a8",
+      "migrations_dir": "../../migrations",
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORGANIZATION",
+        "class_name": "OrganizationDO",
+      },
+      {
+        "name": "ROOM",
+        "class_name": "RoomDO",
+      },
+      {
+        "name": "AGENT",
+        "class_name": "AgentDO",
+      },
+      {
+        "name": "TASK",
+        "class_name": "TaskDO",
+      },
+      {
+        "name": "ARTIFACT",
+        "class_name": "ArtifactDO",
+      },
+    ],
+  },
+  "exports": {
+    "OrganizationDO": {
+      "type": "durable-object",
+      "storage": "sqlite",
+    },
+    "RoomDO": {
+      "type": "durable-object",
+      "storage": "sqlite",
+    },
+    "AgentDO": {
+      "type": "durable-object",
+      "storage": "sqlite",
+    },
+    "TaskDO": {
+      "type": "durable-object",
+      "storage": "sqlite",
+    },
+    "ArtifactDO": {
+      "type": "durable-object",
+      "storage": "sqlite",
+    },
+  },
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACTS",
+      "bucket_name": "kumiro-artifacts",
+    },
+  ],
+  "workflows": [
+    {
+      "binding": "PRODUCTION_TASK",
+      "name": "kumiro-production-task",
+      "class_name": "ProductionTaskWorkflow",
+    },
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "DOMAIN_EVENTS",
+        "queue": "kumiro-domain-events",
+      },
+      {
+        "binding": "AGENT_DELIVERY",
+        "queue": "kumiro-agent-delivery",
+      },
+      {
+        "binding": "DEAD_LETTER",
+        "queue": "kumiro-dead-letter",
+      },
+    ],
+    "consumers": [
+      {
+        "queue": "kumiro-domain-events",
+        "max_batch_size": 10,
+        "max_batch_timeout": 0,
+        "max_retries": 2,
+        "retry_delay": 30,
+        "dead_letter_queue": "kumiro-dead-letter",
+      },
+      {
+        "queue": "kumiro-agent-delivery",
+        "max_batch_size": 10,
+        "max_batch_timeout": 0,
+        "max_retries": 2,
+        "retry_delay": 30,
+        "dead_letter_queue": "kumiro-dead-letter",
+      },
+      {
+        "queue": "kumiro-dead-letter",
+        "max_batch_size": 10,
+        "max_batch_timeout": 0,
+        "max_retries": 0,
+      },
+    ],
+  },
+  "vars": {
+    "ENV": "prod-kumiro",
+    "WEB_ORIGIN": "https://console.kumiro.dev",
+    "ADMIN_ORIGIN": "https://admin.kumiro.dev",
+    "LANDING_ORIGIN": "https://kumiro.dev",
+    "CORS_ORIGINS": "https://console.kumiro.dev,https://admin.kumiro.dev",
+    "KUMIRO_FIRST_OWNER": "disabled",
+    "PLATFORM_BREAK_GLASS": "disabled",
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+  },
+  "routes": [
+    {
+      "pattern": "api.kumiro.dev",
+      "custom_domain": true,
+    },
+  ],
+}

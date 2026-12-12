@@ -600,7 +600,7 @@ describe("MCP Gateway v1 — M2 tasks, context, artifacts, and reviews", () => {
     expect(prSubmit.json.result?.structuredContent?.code).toBe("GITHUB_NOT_CONFIGURED");
   });
 
-  it("bounds room_context to <= 8 KiB deterministically and exposes only caller-visible data", async () => {
+  it("bounds room_context to <= 16 KiB deterministically and exposes only caller-visible data", async () => {
     const orgA = await createStudio("MCP M2 Context A");
     const orgB = await createStudio("MCP M2 Context B");
 
@@ -676,7 +676,7 @@ describe("MCP Gateway v1 — M2 tasks, context, artifacts, and reviews", () => {
       dependsOn: [],
     });
 
-    // Flood roomA with 40 large @all messages (> 8 KiB total if unbounded)
+    // Flood roomA with 40 large @all messages (> 16 KiB total if unbounded)
     const stub = roomStub(orgA.org.id, roomA.id);
     for (let i = 0; i < 40; i += 1) {
       const res = await stub.postMessage({
@@ -697,10 +697,10 @@ describe("MCP Gateway v1 — M2 tasks, context, artifacts, and reviews", () => {
     const payload1 = ctx1.json.result?.structuredContent as Record<string, unknown>;
     const payload2 = ctx2.json.result?.structuredContent as Record<string, unknown>;
 
-    // Deterministic across calls and strictly <= 8192 UTF-8 bytes
+    // Deterministic across calls and strictly <= 16384 UTF-8 bytes
     expect(payload1).toEqual(payload2);
     const encodedSize = new TextEncoder().encode(JSON.stringify(payload1)).byteLength;
-    expect(encodedSize).toBeLessThanOrEqual(8192);
+    expect(encodedSize).toBeLessThanOrEqual(16384);
 
     // Caller-visible only: my_tasks includes myTask, NOT otherTask
     const myTaskIds = (payload1.my_tasks as Array<{ task_id: string }>).map((t) => t.task_id);

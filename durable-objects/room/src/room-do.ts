@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
-import { createId, isId, type TaskCommandName } from "@ai-company/domain";
+import { redactSecrets, createId, isId, type TaskCommandName } from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
 import type { TaskDO } from "@ai-company/task";
 import {
@@ -22,6 +22,16 @@ import {
   type RoomEnvelope,
 } from "./protocol";
 
+interface MemoryRow {
+  id: string;
+  kind: string;
+  body: string;
+  source_event_from: number;
+  source_event_to: number;
+  created_by: string;
+  created_at: string;
+  superseded_by: string | null;
+}
 interface RoomEnv {
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
@@ -677,7 +687,253 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     await this.project(input.orgId, input.roomId, applied);
     this.broadcast(applied.envelope);
+    if (
+      input.type === "task.updated" &&
+      input.data.dag_update === true &&
+      !input.data.assignee_id
+    ) {
+      this.ctx.waitUntil(
+        this.pushDagUpdate(input.orgId, input.roomId, input.data).catch(() =>
+          console.warn("task update delivery failed"),
+        ),
+      );
+    }
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  private async pushDagUpdate(
+    orgId: string,
+    roomId: string,
+    data: RoomData,
+    type: "task.updated" | "memory.summary_due" = "task.updated",
+  ): Promise<void> {
+    await this.ensureMembersHydrated(orgId, roomId);
+    const members = this.ctx.storage.sql
+      .exec<{ employee_id: string }>("SELECT employee_id FROM members WHERE status='active'")
+      .toArray();
+    await Promise.allSettled(
+      members.map(({ employee_id: employeeId }) =>
+        this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
+          orgId,
+          employeeId,
+          type,
+          data,
+        }),
+      ),
+    );
+  }
+
+  /** One audited, short-lived request for a maximum of three redacted message excerpts. */
+  async readPlatformIncident(input: {
+    orgId: string;
+    roomId: string;
+    adminEmail: string;
+    auditId: string;
+  }) {
+    const b = this.bound();
+    const denied = { reason: "FORBIDDEN" as const, items: [] };
+    if (
+      !b ||
+      b.orgId !== input.orgId ||
+      b.roomId !== input.roomId ||
+      (this.env as unknown as { PLATFORM_BREAK_GLASS?: string }).PLATFORM_BREAK_GLASS !== "enabled"
+    )
+      return denied;
+    const now = new Date();
+    const authorized = await this.env.DB.prepare(
+      "SELECT e.id FROM platform_audit e JOIN platform_admins a ON a.email=e.actor WHERE e.id=? AND e.actor=? AND e.org_id=? AND e.target=? AND e.action='room.break_glass' AND e.created_at>=? AND e.created_at<=? AND length(e.reason)>=8",
+    )
+      .bind(
+        input.auditId,
+        input.adminEmail,
+        input.orgId,
+        input.roomId,
+        new Date(+now - 60000).toISOString(),
+        now.toISOString(),
+      )
+      .first();
+    if (!authorized) return denied;
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS incident_reads(id TEXT PRIMARY KEY,at INTEGER NOT NULL)",
+      );
+      this.ctx.storage.sql.exec("DELETE FROM incident_reads WHERE at<?", +now - 300000);
+      if (
+        !this.ctx.storage.sql.exec(
+          "INSERT OR IGNORE INTO incident_reads(id,at) VALUES(?,?)",
+          input.auditId,
+          +now,
+        ).rowsWritten
+      )
+        return denied;
+      const rows = this.ctx.storage.sql
+        .exec<{ seq: number; body: string; created_at: string }>(
+          "SELECT seq,body,created_at FROM events WHERE type='message.created' ORDER BY seq DESC LIMIT 3",
+        )
+        .toArray();
+      return {
+        reason: "ALLOWED" as const,
+        items: rows.map((r) => {
+          const data = JSON.parse(r.body) as Record<string, unknown>;
+          const raw = typeof data.body === "string" ? data.body : "";
+          // Withhold suspicious excerpts entirely; never partially expose credentials.
+          const sensitive =
+            /(?:bearer\s|[a-z0-9_-]{28,}|-----BEGIN|password|api.?key|token|join.?code|client.?secret|[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})/i.test(
+              raw,
+            );
+          return {
+            seq: r.seq,
+            at: r.created_at,
+            body: sensitive ? "[redacted]" : redactSecrets(raw).slice(0, 512),
+          };
+        }),
+      };
+    });
+  }
+
+  async memory(command: ActorCommand, includeHistory = false) {
+    const opened = await this.open(command, "room.read");
+    const access = opened.decision === "DENY" ? opened : await this.requireMember(command);
+    if (access) return { ...access, notes: [], messages: [] };
+    const history = includeHistory && command.actorType === "human";
+    const notes = (
+      await this.env.DB.prepare(
+        `SELECT id,kind,body,source_event_from,source_event_to,created_by,created_at,superseded_by FROM room_memory WHERE org_id=? AND room_id=? ${history ? "" : "AND superseded_by IS NULL AND kind != 'summary'"} ORDER BY created_at DESC,rowid DESC LIMIT ${history ? 100 : 20}`,
+      )
+        .bind(command.orgId, command.roomId)
+        .all<MemoryRow>()
+    ).results;
+    if (!history) {
+      const latest = await this.env.DB.prepare(
+        "SELECT id,kind,body,source_event_from,source_event_to,created_by,created_at,superseded_by FROM room_memory WHERE org_id=? AND room_id=? AND kind='summary' AND superseded_by IS NULL ORDER BY created_at DESC,rowid DESC LIMIT 1",
+      )
+        .bind(command.orgId, command.roomId)
+        .first<MemoryRow>();
+      if (latest) notes.unshift(latest);
+    }
+    const messages = this.ctx.storage.sql
+      .exec<{ seq: number; body: string }>(
+        "SELECT seq,body FROM events WHERE type='message.created' ORDER BY seq DESC LIMIT 30",
+      )
+      .toArray()
+      .reverse()
+      .map((row) => ({ seq: row.seq, ...(JSON.parse(row.body) as RoomData) }));
+    return { ...opened, notes, messages };
+  }
+
+  async note(
+    command: ActorCommand & {
+      kind: "summary" | "decision" | "fact";
+      body: string;
+      supersedes?: string;
+      idempotencyKey: string;
+    },
+  ) {
+    const opened = await this.open(command, "room.message.send");
+    const access = opened.decision === "DENY" ? opened : await this.requireMember(command);
+    if (access) return { ...access, id: null };
+    const reject = (reason: string) => ({ ...deny(reason, this.seq()), id: null });
+    const key = idempotencyKey(command.idempotencyKey);
+    if (
+      !key ||
+      !["summary", "decision", "fact"].includes(command.kind) ||
+      !command.body.trim() ||
+      new TextEncoder().encode(command.body).length > 4096
+    )
+      return reject("INVALID_INPUT");
+    if (redactSecrets(command.body) !== command.body) return reject("SECRET_DETECTED");
+    const db = this.env.DB,
+      args = [command.orgId, command.roomId];
+    const from = this.ctx.storage.sql
+      .exec<{ seq: number }>(
+        "SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE type='memory.summary'",
+      )
+      .one().seq;
+    const to = this.seq(),
+      id = crypto.randomUUID(),
+      target = command.supersedes ?? null;
+    const writes = [
+      db
+        .prepare(
+          `INSERT INTO room_memory(id,org_id,room_id,kind,body,source_event_from,source_event_to,created_by,created_at,superseded_by,command_key,supersedes)
+      SELECT ?,?,?,?,?,?,?,?,?,NULL,?,? WHERE ? IS NULL OR EXISTS (SELECT 1 FROM room_memory WHERE org_id=? AND room_id=? AND id=? AND kind=? AND superseded_by IS NULL)
+      ON CONFLICT(org_id,room_id,created_by,command_key) DO NOTHING`,
+        )
+        .bind(
+          id,
+          ...args,
+          command.kind,
+          command.body,
+          from,
+          to,
+          command.actorId,
+          new Date().toISOString(),
+          key,
+          target,
+          target,
+          ...args,
+          target,
+          command.kind,
+        ),
+    ];
+    if (target)
+      writes.push(
+        db
+          .prepare(
+            "UPDATE room_memory SET superseded_by=? WHERE org_id=? AND room_id=? AND id=? AND superseded_by IS NULL AND EXISTS(SELECT 1 FROM room_memory WHERE id=?)",
+          )
+          .bind(id, ...args, target, id),
+      );
+    await db.batch(writes);
+    const row = await db
+      .prepare(
+        "SELECT id,kind,body,supersedes FROM room_memory WHERE org_id=? AND room_id=? AND created_by=? AND command_key=?",
+      )
+      .bind(...args, command.actorId, key)
+      .first<{ id: string; kind: string; body: string; supersedes: string | null }>();
+    if (!row) return reject("INVALID_SUPERSESSION");
+    if (row.kind !== command.kind || row.body !== command.body || row.supersedes !== target)
+      return reject("IDEMPOTENCY_MISMATCH");
+    await this.publish({
+      ...command,
+      idempotencyKey: "note:" + row.id,
+      type: "memory." + row.kind,
+      data: { note_id: row.id, room_id: command.roomId },
+    });
+    return { ...allow(this.seq()), id: row.id };
+  }
+
+  private async maybeSummaryDue(orgId: string, roomId: string) {
+    const controls = await this.env.DB.prepare(
+      "SELECT locked,memory FROM platform_org_controls WHERE org_id=?",
+    )
+      .bind(orgId)
+      .first<{ locked: number; memory: number }>();
+    if (controls && (controls.locked || !controls.memory)) return;
+    const boundary = this.ctx.storage.sql
+      .exec<{ seq: number }>(
+        "SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE type='memory.summary'",
+      )
+      .one().seq;
+    const count = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM (SELECT 1 FROM events WHERE type='message.created' AND seq>? LIMIT 201)",
+        boundary,
+      )
+      .one().n;
+    if (count <= 200) return;
+    const data = { room_id: roomId, source_event_from: boundary, source_event_to: this.seq() };
+    const applied = this.append({
+      type: "memory.summary_due",
+      actorType: "system",
+      actorId: "system",
+      idempotencyKey: "summary-due:" + boundary,
+      data,
+    });
+    if (!applied) return;
+    await this.project(orgId, roomId, applied);
+    this.broadcast(applied.envelope);
+    await this.pushDagUpdate(orgId, roomId, data, "memory.summary_due");
   }
 
   async postMessage(command: RoomMessageCommand): Promise<RoomMutation> {
@@ -782,12 +1038,17 @@ export class RoomDO extends DurableObject<RoomEnv> {
       } else {
         this.resetTurnCap();
       }
-      await this.pushRoomMessageToMembers(
-        command.orgId,
-        command.roomId,
-        command.actorType,
-        command.actorId,
-        published.event,
+      await this.maybeSummaryDue(command.orgId, command.roomId);
+      this.ctx.waitUntil(
+        this.pushRoomMessageToMembers(
+          command.orgId,
+          command.roomId,
+          command.actorType,
+          command.actorId,
+          published.event,
+        ).catch(() => {
+          console.warn("room.message notification fanout failed");
+        }),
       );
     }
     return published;
@@ -822,7 +1083,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       task_id: typeof event.data.task_id === "string" ? event.data.task_id : null,
       at: typeof event.data.at === "string" ? event.data.at : new Date().toISOString(),
     };
-    await Promise.allSettled(
+    const deliveries = await Promise.allSettled(
       targets.map((employeeId) =>
         this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
           orgId,
@@ -832,6 +1093,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }),
       ),
     );
+    if (deliveries.some((result) => result.status === "rejected"))
+      console.warn("room.message notification delivery failed");
   }
 
   async publishTask(command: RoomTaskCommand): Promise<RoomMutation> {

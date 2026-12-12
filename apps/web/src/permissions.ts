@@ -23,3 +23,11 @@ export function joinScopes(held: readonly string[]): string[] {
   const allowed = new Set(held);
   return PREFERRED_JOIN_SCOPES.filter((scope) => allowed.has(scope)).slice(0, 8);
 }
+export function actionRights(permissions: readonly string[], owner: boolean) {
+  const has = (code: string) => owner || permissions.includes(code);
+  return {
+    unblock: has("task.assign"),
+    cancel: has("task.cancel"),
+    reset: has("organization.policy.manage"),
+  };
+}

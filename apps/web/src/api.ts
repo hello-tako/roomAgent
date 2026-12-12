@@ -1,3 +1,4 @@
+import { apiHref } from "./lib/api-origin";
 import type { RoomEvent } from "@ai-company/agent-client";
 import { getHuman, notifyUnauthorized } from "./session";
 
@@ -42,7 +43,8 @@ async function requestJson<T>(
     headers["content-type"] = "application/json";
     payload = JSON.stringify(options.body);
   }
-  const response = await fetch(path, {
+  const response = await fetch(apiHref(path), {
+    credentials: "include",
     method: options.method ?? "GET",
     headers,
     body: payload,
@@ -264,6 +266,7 @@ export function listEmployees(orgId: string) {
 }
 
 export interface EmployeeDetail {
+  cooldown_until?: string | null;
   id: string;
   display_name: string;
   status: string;
@@ -346,6 +349,16 @@ export function createTask(
 
 export interface TaskDetailResponse {
   task: {
+    work_kind?: "coding" | "media" | "support";
+    typed_handoff_required?: boolean;
+    artifact_expectation?: "reviewed_code" | "approved_media_file" | "support_draft_only";
+    artifact_handoff?: {
+      artifact_id: string;
+      version: number;
+      sha256: string;
+      kind: "file" | "github_pr";
+      approval: "pending" | "approved";
+    } | null;
     id: string;
     title: string;
     objective: string;
@@ -413,12 +426,25 @@ export function sendTaskCommand(
   taskId: string,
   command: string,
   assigneeId: string | null = null,
+  expected?: { artifact_id: string; version: number; sha256: string },
 ) {
   return requestJson<{ task_id: string; state: string; duplicate: boolean }>(
     `/orgs/${encodeURIComponent(orgId)}/tasks/${encodeURIComponent(taskId)}/commands`,
     {
       method: "POST",
-      body: { command, assignee_id: assigneeId },
+      body: {
+        command,
+        assignee_id: assigneeId,
+        ...(expected
+          ? {
+              expected_handoff: {
+                artifact_id: expected.artifact_id,
+                version: expected.version,
+                sha256: expected.sha256,
+              },
+            }
+          : {}),
+      },
       idempotencyKey: makeIdempotencyKey("tcmd"),
     },
   );
@@ -469,8 +495,8 @@ export async function fetchArtifactContent(
   }
   const qs = version ? `?version=${version}` : "";
   const response = await fetch(
-    `/orgs/${encodeURIComponent(orgId)}/artifacts/${encodeURIComponent(artifactId)}${qs}`,
-    { headers: { authorization: `Bearer ${human.token}` } },
+    apiHref(`/orgs/${encodeURIComponent(orgId)}/artifacts/${encodeURIComponent(artifactId)}${qs}`),
+    { credentials: "include", headers: { authorization: `Bearer ${human.token}` } },
   );
   if (response.status === 401) {
     notifyUnauthorized();
@@ -482,4 +508,79 @@ export async function fetchArtifactContent(
   const sha256 = response.headers.get("x-checksum-sha256") ?? "";
   const text = await response.text();
   return { contentType, sha256, text };
+}
+const entityPath = (org: string, type: string, id: string) =>
+  `/orgs/${encodeURIComponent(org)}/${type}/${encodeURIComponent(id)}`;
+export interface MemoryNote {
+  id: string;
+  kind: "summary" | "decision" | "fact";
+  body: string;
+  superseded_by: string | null;
+}
+export const getMemory = (org: string, id: string) =>
+  requestJson<{ notes: MemoryNote[] }>(entityPath(org, "rooms", id) + "/memory");
+export const getGraph = (org: string, id: string) =>
+  requestJson<{
+    nodes: Array<{ id: string; key: string; title: string; state: string }>;
+    edges: Array<{ from: string; to: string }>;
+  }>(entityPath(org, "tasks", id) + "/graph");
+export const updateGraph = (org: string, id: string, action: "unblock" | "cancel-subtree") =>
+  requestJson(entityPath(org, "tasks", id) + "/" + action, {
+    method: "POST",
+    body: {},
+    idempotencyKey: makeIdempotencyKey(action.replace("-", "_")),
+  });
+export const resetBreaker = (org: string, id: string) =>
+  requestJson(entityPath(org, "employees", id) + "/reset-breaker", {
+    method: "POST",
+    body: {},
+    idempotencyKey: makeIdempotencyKey("breaker"),
+  });
+
+export function createInvitedWorkspace(name: string) {
+  return requestJson<{ id: string; name: string; status: string }>("/access/organizations", {
+    method: "POST",
+    auth: false,
+    body: { name },
+    idempotencyKey: makeIdempotencyKey("workspace"),
+  });
+}
+export function listLinkedRepos(orgId: string) {
+  return requestJson<{
+    repositories: Array<{
+      repo_full_name: string;
+      installation_id: string;
+      default_branch: string;
+      installation_revoked: number;
+    }>;
+  }>(`/orgs/${encodeURIComponent(orgId)}/github/repos`);
+}
+export function linkRepo(orgId: string, installationId: string, repoFullName: string) {
+  return requestJson(`/orgs/${encodeURIComponent(orgId)}/github/repos`, {
+    method: "POST",
+    body: { installation_id: installationId, repo_full_name: repoFullName },
+    idempotencyKey: makeIdempotencyKey("repo"),
+  });
+}
+/** Owner-triggered, retryable preparation; no join code is issued by this helper. */
+export async function prepareOnboardingAgent(orgId: string, displayName: string, retryKey: string) {
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(retryKey)) throw new Error("Invalid retry key");
+  const root = `/orgs/${encodeURIComponent(orgId)}/employees`;
+  const person = await requestJson<{ id: string; display_name: string; status: string }>(root, {
+    method: "POST",
+    body: { display_name: displayName },
+    idempotencyKey: retryKey + "_agent",
+  });
+  const path = root + "/" + encodeURIComponent(person.id);
+  await requestJson(path + "/roles", {
+    method: "POST",
+    body: { role_code: "employee" },
+    idempotencyKey: retryKey + "_role",
+  });
+  await requestJson(path + "/runtime-bindings", {
+    method: "POST",
+    body: { runtime_type: "API", adapter_type: "webhook", external_ref: null },
+    idempotencyKey: retryKey + "_binding",
+  });
+  return person;
 }

@@ -1,5 +1,11 @@
+import { gateModernMcpRequest } from "./mcp-current-compat";
+import { originDecision } from "./http-guard";
+import { controls } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
+  artifactExpectations,
+  workKinds,
+  type WorkKind,
   MAX_LEASE_PATHS,
   MAX_LEASE_TTL_S,
   MIN_LEASE_TTL_S,
@@ -28,7 +34,7 @@ type GitHubClientFactory = (env: Env) => GitHubClient;
 const MAX_BODY_BYTES = 65_536;
 const MAX_WAITERS_PER_ROOM = 50;
 const MAX_MCP_ARTIFACT_BYTES = 25 * 1_048_576;
-const MAX_ROOM_CONTEXT_BYTES = 8_192;
+const MAX_ROOM_CONTEXT_BYTES = 16_384;
 export const MIN_POLL_INTERVAL_MS = 250;
 
 const MCP_INSTRUCTIONS =
@@ -47,7 +53,9 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
   room_history: { kind: "all", permissions: ["room.read"] },
   room_leave: { kind: "all", permissions: ["room.read"] },
   session_end: { kind: "none", permissions: [] },
+  room_note: { kind: "all", permissions: ["room.message.send"] },
   room_context: { kind: "all", permissions: ["room.read"] },
+  task_plan: { kind: "all", permissions: ["task.create"] },
   task_create: { kind: "all", permissions: ["task.create"] },
   task_list: { kind: "all", permissions: ["task.read"] },
   task_claim: { kind: "all", permissions: ["task.accept"] },
@@ -157,6 +165,11 @@ const sessionArgSchema = {
 };
 
 type McpErrorCode =
+  | "SECRET_DETECTED"
+  | "AGENT_COOLDOWN"
+  | "DAG_INVALID"
+  | "DAG_CYCLE"
+  | "DEPENDENCY_PENDING"
   | "NOT_AUTHENTICATED"
   | "NOT_JOINED"
   | "FORBIDDEN"
@@ -314,6 +327,8 @@ function mapRoomDeny(reason: string): { code: McpErrorCode; message: string } {
 
 function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
   switch (reason) {
+    case "AGENT_COOLDOWN":
+      return { code: "AGENT_COOLDOWN", message: "Employee is temporarily unavailable." };
     case "ROOM_PAUSED":
       return { code: "ROOM_PAUSED", message: "Room is paused." };
     case "LEASE_CONFLICT":
@@ -334,6 +349,13 @@ function mapTaskDeny(reason: string): { code: McpErrorCode; message: string } {
       return { code: "TASK_STATE", message: "Task has unfinished dependencies." };
     case "DEPENDENCY_CYCLE":
       return { code: "TASK_STATE", message: "Task dependencies contain a cycle." };
+    case "HANDOFF_REQUIRED":
+    case "HANDOFF_EVIDENCE_INVALID":
+      return {
+        code: "TASK_STATE",
+        message:
+          "The typed handoff must match the current task, artifact, version and human approval.",
+      };
     case "COMPLETION_POLICY_EVIDENCE_REQUIRED":
       return { code: "TASK_STATE", message: "Task completion policy evidence is not satisfied." };
     case "TASK_NOT_ACTIVE":
@@ -668,6 +690,8 @@ function isRelevantEvent(
   assignedTaskIds: ReadonlySet<string>,
 ): boolean {
   const type = event.type;
+  if (type === "memory.summary_due") return true;
+  if (type === "AGENT_COOLDOWN") return event.data.employee_id === employeeId;
   if (type === "room.paused" || type === "room.resumed") {
     return true;
   }
@@ -680,7 +704,12 @@ function isRelevantEvent(
     if (taskId && assignedTaskIds.has(taskId)) {
       return true;
     }
-    return event.data.assignee_id === employeeId;
+    return (
+      event.data.assignee_id === employeeId ||
+      (event.data.dag_update === true &&
+        event.data.state === "QUEUED" &&
+        event.data.assignee_id === null)
+    );
   }
   if (type.startsWith("artifact.")) {
     const taskId = typeof event.data.task_id === "string" ? event.data.task_id : null;
@@ -717,6 +746,9 @@ function utf8Bytes(text: string): number {
 }
 
 function boundRoomContextPayload(payload: {
+  summary: Record<string, unknown> | null;
+  memory: Array<Record<string, unknown>>;
+  recent_messages: Array<Record<string, unknown>>;
   room: Record<string, unknown>;
   members: Array<Record<string, unknown>>;
   my_tasks: Array<Record<string, unknown>>;
@@ -725,6 +757,9 @@ function boundRoomContextPayload(payload: {
   active_artifacts: Array<Record<string, unknown>>;
 }): Record<string, unknown> {
   const result = {
+    summary: payload.summary,
+    memory: [...payload.memory],
+    recent_messages: [...payload.recent_messages],
     room: payload.room,
     members: [...payload.members],
     my_tasks: [...payload.my_tasks],
@@ -740,6 +775,11 @@ function boundRoomContextPayload(payload: {
     result.recent_events.shift();
   }
   while (
+    result.recent_messages.length &&
+    utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES
+  )
+    result.recent_messages.shift();
+  while (
     utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES &&
     result.active_artifacts.length > 0
   ) {
@@ -751,6 +791,12 @@ function boundRoomContextPayload(payload: {
   while (utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES && result.members.length > 0) {
     result.members.pop();
   }
+  for (const rows of [result.recent_messages, result.my_leases])
+    while (rows.length && utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES) rows.shift();
+  while (result.memory.length && utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES)
+    result.memory.pop();
+  if (utf8Bytes(JSON.stringify(result)) > MAX_ROOM_CONTEXT_BYTES)
+    return { ...result, room: { id: result.room.id }, summary: null };
   return result;
 }
 
@@ -816,6 +862,9 @@ function buildMcpServer(
         if (!join) {
           return toolErr("JOIN_CODE_INVALID", "Join code is not valid.");
         }
+        const joinPolicy = await controls(env.DB, join.org_id);
+        if (joinPolicy.locked || !joinPolicy.signup)
+          return toolErr("FORBIDDEN", "New agent invitations are disabled.");
         const redeemed = await env.AGENT.getByName(
           `agent:${join.org_id}:${join.employee_id}`,
         ).redeem({
@@ -1254,13 +1303,57 @@ function buildMcpServer(
     );
   }
 
+  server.registerTool(
+    "room_note",
+    {
+      description: describeToolAccess(
+        "room_note",
+        "Record or supersede room memory; never include secrets.",
+      ),
+      inputSchema: {
+        ...sessionArgSchema,
+        room_id: z.string(),
+        kind: z.enum(["summary", "decision", "fact"]),
+        body: z.string().min(1),
+        supersedes: z.string().optional(),
+        idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+      },
+    },
+    async (args) => {
+      if (!isAuthenticatedEmployee(employee))
+        return toolErr("NOT_AUTHENTICATED", "A session is required.");
+      if (!isId(args.room_id, "room")) return toolErr("VALIDATION", "Invalid room.");
+      const scope = await verifyEmployeeScope(env, employee, "room.message.send");
+      if (!scope.ok) return toolErr(scope.code, scope.message);
+      const result = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).note({
+        orgId: employee.orgId,
+        roomId: args.room_id,
+        actorType: "employee",
+        actorId: employee.employeeId,
+        body: args.body,
+        kind: args.kind,
+        ...(args.supersedes ? { supersedes: args.supersedes } : {}),
+        idempotencyKey: args.idempotency_key,
+      });
+      if (result.decision !== "ALLOW")
+        return toolErr(
+          result.reason === "SECRET_DETECTED"
+            ? "SECRET_DETECTED"
+            : result.reason === "INVALID_SUPERSESSION"
+              ? "VALIDATION"
+              : mapRoomDeny(result.reason).code,
+          "Room note rejected: " + result.reason,
+        );
+      return toolOk({ id: result.id });
+    },
+  );
   if (ALL_MCP_TOOLS.has("room_context")) {
     server.registerTool(
       "room_context",
       {
         description: describeToolAccess(
           "room_context",
-          "Return a deterministic, bounded (<= 8 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
+          "Return a deterministic, bounded (<= 16 KiB) summary of room state, members, caller's open tasks, leases, recent relevant events, and active artifacts.",
         ),
         inputSchema: {
           ...sessionArgSchema,
@@ -1399,7 +1492,17 @@ function buildMcpServer(
               }))
             : [];
 
+        const memory = await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).memory({
+          orgId: employee.orgId,
+          roomId: args.room_id,
+          actorType: "employee",
+          actorId: employee.employeeId,
+        });
+        if (memory.decision !== "ALLOW") return toolErr("FORBIDDEN", "Room memory unavailable.");
         const bounded = boundRoomContextPayload({
+          summary: memory.notes.find((n) => n.kind === "summary") ?? null,
+          memory: memory.notes.filter((n) => n.kind !== "summary"),
+          recent_messages: memory.messages,
           room: { id: roomRow.id, name: roomRow.name, status: roomRow.status },
           members: memberRows.map((m) => ({
             employee_id: m.employee_id,
@@ -1423,6 +1526,55 @@ function buildMcpServer(
       },
     );
   }
+
+  server.registerTool(
+    "task_plan",
+    {
+      description: describeToolAccess(
+        "task_plan",
+        "Create a room-scoped dependency plan atomically, with up to 50 nodes and depth 10.",
+      ),
+      inputSchema: {
+        ...sessionArgSchema,
+        room_id: z.string(),
+        idempotency_key: z.string().regex(IDEMPOTENCY_RE),
+        tasks: z.array(
+          z.object({
+            key: z.string(),
+            title: z.string(),
+            objective: z.string(),
+            depends_on: z.array(z.string()),
+            suggested_paths: z.array(z.string()).default([]),
+            work_kind: z.enum(workKinds).optional(),
+          }),
+        ),
+      },
+    },
+    async (args) => {
+      if (!isAuthenticatedEmployee(employee))
+        return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+      const scope = await verifyEmployeeScope(env, employee, "task.create");
+      if (!scope.ok) return toolErr(scope.code, scope.message);
+      const result = await env.TASK.getByName(`tasks:${employee.orgId}`).plan({
+        orgId: employee.orgId,
+        employeeId: employee.employeeId,
+        roomId: args.room_id,
+        idempotencyKey: args.idempotency_key,
+        tasks: args.tasks,
+      });
+      if (result.reason !== "ALLOWED") {
+        const code =
+          result.reason === "DAG_CYCLE" || result.reason === "DAG_INVALID"
+            ? result.reason
+            : mapTaskDeny(result.reason).code;
+        return toolErr(code, "Task plan was rejected.", undefined, {
+          reason: result.reason,
+          keys: result.keys ?? [],
+        });
+      }
+      return toolOk({ tasks: result.tasks });
+    },
+  );
 
   if (ALL_MCP_TOOLS.has("task_create")) {
     server.registerTool(
@@ -1517,6 +1669,7 @@ function buildMcpServer(
         inputSchema: {
           ...sessionArgSchema,
           room_id: z.string().min(1),
+          ready: z.boolean().optional(),
           state: z.string().min(1).max(40).optional(),
           assignee: z.string().min(1).max(80).optional(),
           limit: z.number().int().min(1).max(50).optional().default(20),
@@ -1573,6 +1726,12 @@ function buildMcpServer(
 
         const conditions = ["org_id = ?", "room_id = ?"];
         const bindings: Array<string | number> = [employee.orgId, args.room_id];
+        const blocking =
+          "SELECT p.id FROM task_dependencies d JOIN tasks p ON p.org_id=d.org_id AND p.id=d.depends_on WHERE d.org_id=tasks.org_id AND d.task_id=tasks.id AND p.room_id=tasks.room_id AND p.state!='COMPLETED' AND NOT EXISTS (SELECT 1 FROM task_dependency_waivers w WHERE w.org_id=d.org_id AND w.task_id=d.task_id AND w.parent_id=p.id)";
+        if (args.ready)
+          conditions.push(
+            `state IN ('CREATED','QUEUED') AND assignee_id IS NULL AND NOT EXISTS (${blocking})`,
+          );
         if (args.state) {
           conditions.push("state = ?");
           bindings.push(args.state.toUpperCase());
@@ -1585,7 +1744,11 @@ function buildMcpServer(
 
         const rows = (
           await env.DB.prepare(
-            `SELECT id, title, objective, state, assignee_id, handoff_count, human_review_required,
+            `SELECT (SELECT json_group_array(id) FROM (${blocking})) AS blocked_by_json,
+                    (SELECT n.work_kind FROM task_plan_nodes n WHERE (n.org_id,n.room_id,n.task_id)=(tasks.org_id,tasks.room_id,tasks.id)) AS work_kind,
+                    (SELECT json_object('artifact_id',h.artifact_id,'version',h.artifact_version,'sha256',h.sha256,'kind',h.kind,'approval',CASE WHEN h.approved_by IS NULL THEN 'pending' ELSE 'approved' END) FROM typed_task_handoffs h WHERE (h.org_id,h.room_id,h.task_id)=(tasks.org_id,tasks.room_id,tasks.id) ORDER BY h.task_version DESC LIMIT 1) AS handoff,
+                    (SELECT n.plan_id FROM task_plan_nodes n WHERE n.org_id=tasks.org_id AND n.room_id=tasks.room_id AND n.task_id=tasks.id) AS plan_id,
+                    (SELECT n.suggested_paths_json FROM task_plan_nodes n WHERE n.org_id=tasks.org_id AND n.room_id=tasks.room_id AND n.task_id=tasks.id) AS plan_paths, id, title, objective, state, assignee_id, handoff_count, human_review_required,
                     pause_reason, created_at, updated_at
              FROM tasks
              WHERE ${conditions.join(" AND ")}
@@ -1594,6 +1757,11 @@ function buildMcpServer(
           )
             .bind(...bindings)
             .all<{
+              blocked_by_json: string;
+              plan_id: string | null;
+              work_kind: WorkKind | null;
+              handoff: string | null;
+              plan_paths: string | null;
               id: string;
               title: string;
               objective: string;
@@ -1607,9 +1775,25 @@ function buildMcpServer(
             }>()
         ).results;
 
+        const canReadHandoffs =
+          rows.some((r) => !!r.handoff) &&
+          employee.permissions.has("artifact.read") &&
+          (await verifyEmployeeScope(env, employee, "artifact.read")).ok;
         return toolOk({
           tasks: rows.map((row) => ({
             task_id: row.id,
+            ...(row.plan_id
+              ? {
+                  work_kind: row.work_kind ?? "coding",
+                  artifact_expectation: artifactExpectations[row.work_kind ?? "coding"],
+                  typed_handoff_required: row.work_kind !== null,
+                  artifact_handoff:
+                    row.handoff && canReadHandoffs ? (JSON.parse(row.handoff) as unknown) : null,
+                  plan_id: row.plan_id,
+                  paths: JSON.parse(row.plan_paths ?? "[]") as string[],
+                }
+              : {}),
+            blocked_by: JSON.parse(row.blocked_by_json) as string[],
             title: row.title,
             objective: row.objective,
             state: row.state,
@@ -1657,6 +1841,15 @@ function buildMcpServer(
           idempotencyKey: args.idempotency_key,
         });
         if (claimed.decision !== "ALLOW") {
+          if (claimed.reason === "AGENT_COOLDOWN")
+            return toolErr("AGENT_COOLDOWN", "Employee is temporarily on cooldown.", undefined, {
+              reason: "AGENT_COOLDOWN",
+            });
+          if (claimed.reason === "DEPENDENCY_PENDING")
+            return toolErr("DEPENDENCY_PENDING", "Complete upstream tasks first.", undefined, {
+              reason: claimed.reason,
+              blocked_by: claimed.blockedBy ?? [],
+            });
           const mapped = mapTaskDeny(claimed.reason);
           return toolErr(mapped.code, mapped.message);
         }
@@ -2086,6 +2279,13 @@ function buildMcpServer(
           if (args.artifact_id !== undefined && !isId(args.artifact_id, "art")) {
             return toolErr("VALIDATION", "artifact_id is not valid.");
           }
+          const node = await env.DB.prepare(
+            "SELECT work_kind FROM task_plan_nodes WHERE org_id=? AND task_id=?",
+          )
+            .bind(employee.orgId, args.task_id)
+            .first<{ work_kind: WorkKind | null }>();
+          if (node?.work_kind && node.work_kind !== "coding")
+            return toolErr("TASK_STATE", "This task expects a file artifact, not a pull request.");
           if (!isGitHubConfigured(env)) {
             return toolErr("GITHUB_NOT_CONFIGURED", "GitHub App features are not configured.");
           }
@@ -2267,6 +2467,14 @@ function buildMcpServer(
             );
           }
           if (leaseCheck === "violation") {
+            await env.AGENT.getByName(
+              `agent:${employee.orgId}:${employee.employeeId}`,
+            ).recordOutcome({
+              orgId: employee.orgId,
+              employeeId: employee.employeeId,
+              outcome: "failure",
+              eventKey: `lease:${stored.artifactId}:${diff.headSha}`,
+            });
             return toolErr(
               "LEASE_SCOPE_VIOLATION",
               "Pull request changes files outside the submitter's lease for this task.",
@@ -2284,6 +2492,13 @@ function buildMcpServer(
             actorType: "employee",
             actorId: employee.employeeId,
             idempotencyKey: args.idempotency_key,
+            submittedHandoff: {
+              kind: "github_pr",
+              artifact_id: stored.artifactId,
+              version: stored.version,
+              sha256: checksum,
+              prHead: diff.headSha,
+            },
             command: "submit",
             taskId: args.task_id,
             assigneeId: null,
@@ -2334,6 +2549,12 @@ function buildMcpServer(
           actorType: "employee",
           actorId: employee.employeeId,
           idempotencyKey: args.idempotency_key,
+          submittedHandoff: {
+            kind: "file",
+            artifact_id: args.artifact_id,
+            version: args.version,
+            sha256: checked.sha256 ?? "",
+          },
           command: "submit",
           taskId: args.task_id,
           assigneeId: null,
@@ -2788,6 +3009,47 @@ export function registerMcpRoutes(
     const rpcId = typeof rpc.id === "string" || typeof rpc.id === "number" ? rpc.id : null;
     const rpcMethod = typeof rpc.method === "string" ? rpc.method : null;
 
+    // Classify before legacy fallback can consume a body credential, dispatch a tool,
+    // or observe activity. An unmistakably modern request is never silently downgraded.
+    const boundary = {
+      enabled: true,
+      rpc,
+      headers: c.req.raw.headers,
+      originAllowed: originDecision(c) !== "reject",
+    };
+    const unsignedModern = gateModernMcpRequest({ ...boundary, authorized: false });
+    if (unsignedModern) {
+      if (!boundary.originAllowed) return unsignedModern;
+      // The existing host must already have passed its origin / production Access layer.
+      const auth = await resolveMcpEmployee(
+        c.env,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        { present: false, value: null },
+      );
+      if (auth.state !== "joined") return unsignedModern;
+      const actor = auth.employee;
+      if (
+        !actor.permissions.has("room.read") ||
+        !(await verifyEmployeeScope(c.env, actor, "room.read")).ok
+      )
+        return unsignedModern;
+      const active = await c.env.DB.prepare(
+        "SELECT 1 AS ok FROM employees e JOIN organizations o ON o.id=e.org_id WHERE e.id=? AND e.org_id=? AND e.status='active' AND o.status='active' AND NOT EXISTS(SELECT 1 FROM platform_org_controls c WHERE c.org_id=o.id AND c.locked=1)",
+      )
+        .bind(actor.employeeId, actor.orgId)
+        .first();
+      if (!active) return unsignedModern;
+      const on = (c.env as Env & { MCP_2026_READONLY?: string }).MCP_2026_READONLY === "enabled";
+      return (
+        gateModernMcpRequest({
+          ...boundary,
+          authorized: true,
+          ...(on ? { readOnlyIdentity: { orgId: actor.orgId, employeeId: actor.employeeId } } : {}),
+        }) ?? unsignedModern
+      );
+    }
+
     const headerMethod = c.req.header("mcp-method");
     if (headerMethod !== undefined && headerMethod !== "" && headerMethod !== rpcMethod) {
       return jsonRpcError(
@@ -2830,6 +3092,10 @@ export function registerMcpRoutes(
     }
 
     const employee = auth.state === "joined" ? auth.employee : null;
+    if (employee)
+      await c.env.AGENT.getByName(`agent:${employee.orgId}:${employee.employeeId}`).observeActivity(
+        { orgId: employee.orgId, employeeId: employee.employeeId },
+      );
 
     if (rpcMethod === "tools/call") {
       const params =
@@ -2837,6 +3103,23 @@ export function registerMcpRoutes(
           ? (rpc.params as Record<string, unknown>)
           : null;
       const toolName = typeof params?.name === "string" ? params.name : null;
+      if (employee) {
+        const flags = await controls(c.env.DB, employee.orgId);
+        if (
+          flags.locked ||
+          (!flags.memory && ["room_note", "room_context"].includes(toolName ?? "")) ||
+          (!flags.dag && toolName === "task_plan")
+        ) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: toolErr("FORBIDDEN", "This operation is unavailable."),
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+      }
       const allowed = permittedToolsFor(employee);
       if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
         const denial = employee

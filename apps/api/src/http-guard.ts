@@ -25,12 +25,23 @@ export function originDecision(c: GuardContext): OriginDecision {
   if (!origin) {
     return "absent";
   }
-  const allowed = configuredOrigin(c.env);
+  const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
+  const path = c.req.path;
+  const allowed =
+    path === "/public/waitlist"
+      ? vars.LANDING_ORIGIN
+      : path === "/admin" || path.startsWith("/admin/")
+        ? vars.ADMIN_ORIGIN
+        : configuredOrigin(c.env);
   return allowed !== null && origin === allowed ? "match" : "reject";
 }
 
 export function securityHeaders(c: GuardContext): void {
   c.header("x-content-type-options", "nosniff");
+  if ((c.env as Env & { ENV?: string }).ENV === "prod-kumiro") {
+    c.header("strict-transport-security", "max-age=63072000; includeSubDomains; preload");
+    c.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
+  }
   c.header("referrer-policy", "no-referrer");
   c.header("x-frame-options", "DENY");
   c.header("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
@@ -43,6 +54,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   const origin = c.req.header("origin") ?? "";
   c.header("access-control-allow-origin", origin);
   c.header("vary", "origin");
+  if (c.req.path !== "/public/waitlist") c.header("access-control-allow-credentials", "true");
   c.header(
     "access-control-allow-headers",
     "authorization, content-type, x-idempotency-key, x-employee-id, x-request-id, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id",

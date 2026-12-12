@@ -350,6 +350,121 @@ describe("V2.3a agent real-time push stream", () => {
     }
   });
 
+  it("a denied socket cannot close another active session on the same employee", async () => {
+    const studio = await createStudio("Stream isolation");
+    const a = await setupJoinedEmployee(studio, "Recipient");
+    const old = await connectStream(studio.org.id, a.employee.id, a.bearer);
+    const issued = await organizationStub(studio.org.id).issueJoinCode({
+      ...ownerOf(studio.org),
+      employeeId: a.employee.id,
+      scopes: ["room.read"],
+      ttlSeconds: 600,
+    });
+    const agent = agentStub(studio.org.id, a.employee.id);
+    const replacement = await agent.redeem({
+      orgId: studio.org.id,
+      employeeId: a.employee.id,
+      code: issued.code!,
+    });
+    expect(replacement.decision).toBe("ALLOW");
+    const live = await connectStream(studio.org.id, a.employee.id, replacement.token!);
+    try {
+      old.socket.send("pong");
+      expect((await old.closed).code).toBe(4001);
+      live.socket.send(JSON.stringify({ type: "ping" }));
+      await vi.waitFor(() => expect(live.frames.some((frame) => frame.type === "pong")).toBe(true));
+    } finally {
+      live.socket.close();
+    }
+  });
+
+  it("notifies both assignees on reassignment", async () => {
+    const studio = await createStudio("Stream reassign");
+    const old = await setupJoinedEmployee(studio, "Old");
+    const fresh = await setupJoinedEmployee(studio, "New");
+    const tasks = taskStub(studio.org.id);
+    const oldConn = await connectStream(studio.org.id, old.employee.id, old.bearer);
+    const freshConn = await connectStream(studio.org.id, fresh.employee.id, fresh.bearer);
+    const fields = {
+      ...ownerOf(studio.org),
+      roomId: null,
+      dependsOn: [],
+      title: "Transfer",
+      objective: "Transfer ownership",
+    };
+    try {
+      const created = await tasks.execute({
+        ...fields,
+        command: "create",
+        taskId: null,
+        assigneeId: null,
+        idempotencyKey: "stream_transfer_create",
+      });
+      expect(created.decision).toBe("ALLOW");
+      for (const [key, emp] of [
+        ["old", old.employee.id],
+        ["new", fresh.employee.id],
+      ] as const) {
+        expect(
+          (
+            await tasks.execute({
+              ...fields,
+              command: "assign",
+              taskId: created.taskId!,
+              assigneeId: emp,
+              idempotencyKey: "stream_transfer_" + key,
+            })
+          ).decision,
+        ).toBe("ALLOW");
+      }
+      await vi.waitFor(() => {
+        expect(
+          oldConn.frames.some(
+            (f) =>
+              f.type === "task.cancelled" &&
+              f.data.task_id === created.taskId &&
+              f.data.reason === "REASSIGNED",
+          ),
+        ).toBe(true);
+        expect(
+          freshConn.frames.some(
+            (f) => f.type === "task.assigned" && f.data.task_id === created.taskId,
+          ),
+        ).toBe(true);
+      });
+    } finally {
+      oldConn.socket.close();
+      freshConn.socket.close();
+    }
+  });
+
+  it("a failed notification does not fail a committed room message", async () => {
+    const studio = await createStudio("Async fanout");
+    const r = await studio.store.createRoom(studio.org.id, { name: "Async", departmentId: null });
+    const room = roomStub(studio.org.id, r.id);
+    const command = {
+      ...ownerOf(studio.org),
+      roomId: r.id,
+      idempotencyKey: "async_fanout_failure",
+      body: "Test message",
+    };
+    const outcome = await runInDurableObject(room, async (instance) => {
+      const target = instance as unknown as { pushRoomMessageToMembers: () => Promise<void> };
+      const spy = vi
+        .spyOn(target, "pushRoomMessageToMembers")
+        .mockRejectedValue(new Error("fixture delivery unavailable"));
+      try {
+        const result = await instance.postMessage(command);
+        return { decision: result.decision, pushed: spy.mock.calls.length };
+      } finally {
+        spy.mockRestore();
+      }
+    });
+    expect(outcome).toEqual({ decision: "ALLOW", pushed: 1 });
+    const replay = await room.postMessage(command);
+    expect(replay).toMatchObject({ decision: "ALLOW", duplicate: true });
+  });
+
   it("replays exact missed events on resume_from and sends resync_required when outside 500-event or 24h window", async () => {
     const studio = await createStudio("Stream Resume");
     const worker = await setupJoinedEmployee(studio, "Worker");

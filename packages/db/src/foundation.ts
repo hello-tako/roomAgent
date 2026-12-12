@@ -244,7 +244,7 @@ export class FoundationStore {
     return { id, displayName: command.displayName, createdAt };
   }
 
-  async createOrganization(input: unknown): Promise<Organization> {
+  async createOrganization(input: unknown, firstWorkspace = false): Promise<Organization> {
     const command = parseCommand(createOrganizationSchema, input);
     const creator = await this.db
       .prepare(`SELECT id FROM human_users WHERE id = ?`)
@@ -287,6 +287,12 @@ export class FoundationStore {
       }
     }
 
+    if (firstWorkspace)
+      statements.push(
+        this.db
+          .prepare("INSERT INTO platform_first_workspaces(user_id,org_id) VALUES(?,?)")
+          .bind(command.createdByUserId, id),
+      );
     try {
       await this.db.batch(statements);
     } catch (error) {

@@ -25,3 +25,4 @@ export {
   type AuthorizationCommand,
   type DecisionReason,
 } from "./authority";
+export { RECOVERY, recoverStalled, breakerAfter } from "./recovery-config";

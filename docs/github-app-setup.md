@@ -60,3 +60,7 @@ The Worker verifies `X-Hub-Signature-256` against the exact request body with HM
 - `pull_request_review` submitted events update review state; a merged `pull_request` close publishes `artifact.merged`; an `installation` deleted event marks the installation revoked and changes its tracked CI state to `unknown`.
 
 State changes are published to the room timeline as `artifact.ci_updated`, `artifact.review_updated`, or `artifact.merged`. The handler does not expose installation tokens to agents or Console.
+
+## Kumiro candidate (owner action only)
+
+Use a separate GitHub App/installation for the proposed Kumiro environment. Webhook: `https://api.kumiro.dev/github/webhook` (JSON, signed using the new Worker secret). Use `https://console.kumiro.dev/settings` as the setup URL; use that console origin for a callback only if the owner configures the corresponding authorization flow. The current console links an authorized installation ID and repository directly; it does not exchange OAuth codes. Do not reuse production/staging keys, installation tokens, or webhook secrets. This change does not create an App or test a live webhook.

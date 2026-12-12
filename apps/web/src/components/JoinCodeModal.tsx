@@ -1,17 +1,7 @@
+import { apiHref } from "../lib/api-origin";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQuery } from "@tanstack/react-query";
-import {
-  Box,
-  Check,
-  CheckCircle2,
-  Clock,
-  Copy,
-  Loader2,
-  RefreshCw,
-  Sparkles,
-  Terminal,
-  X,
-} from "lucide-react";
+import { Check, CheckCircle2, Clock, Copy, Loader2, RefreshCw, Terminal, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   addRoomMember,
@@ -21,62 +11,26 @@ import {
   listEmployees,
   type EmployeeSummary,
 } from "../api";
+import { AGENT_BRAND_CATALOG, AGENT_BRAND_LIST, type AgentBrandId } from "../lib/agent-brands";
 import { buildJoinSnippet, getJoinCountdown, type AgentPresetId } from "../lib/join-countdown";
 import { useToast } from "../lib/toast";
 import { joinScopes } from "../permissions";
-import { ErrorBanner } from "./ui/Primitives";
+import { AgentBrandLogo } from "./ui/AgentLogos";
+import { ErrorBanner, RuntimeBadge } from "./ui/Primitives";
 
 interface JoinCodeModalProps {
   orgId: string;
   roomId: string | null;
   roomName?: string;
   employees: EmployeeSummary[];
+  initialPreset?: AgentBrandId;
+  initialEmployeeId?: string;
   onClose: () => void;
   onMemberAdded?: () => void;
 }
 
-const AGENT_PRESETS: ReadonlyArray<{
-  id: AgentPresetId;
-  label: string;
-  accent: string;
-  soft: string;
-  badge: string;
-}> = [
-  {
-    id: "claude",
-    label: "Claude Code",
-    accent: "#d97745",
-    soft: "rgba(217, 119, 69, 0.16)",
-    badge: "CL",
-  },
-  {
-    id: "codex",
-    label: "Codex",
-    accent: "#14b8a6",
-    soft: "rgba(20, 184, 166, 0.16)",
-    badge: "CX",
-  },
-  {
-    id: "gemini",
-    label: "Gemini CLI",
-    accent: "#3b82f6",
-    soft: "rgba(59, 130, 246, 0.16)",
-    badge: "GM",
-  },
-  {
-    id: "custom",
-    label: "Custom MCP",
-    accent: "#7c5cff",
-    soft: "rgba(124, 92, 255, 0.16)",
-    badge: "MCP",
-  },
-];
-
 function mcpEndpointUrl(): string {
-  if (window.location.port === "5173") {
-    return "http://127.0.0.1:8787/mcp";
-  }
-  return `${window.location.origin}/mcp`;
+  return apiHref("/mcp");
 }
 
 export function JoinCodeModal({
@@ -84,6 +38,8 @@ export function JoinCodeModal({
   roomId,
   roomName,
   employees,
+  initialPreset = "claude",
+  initialEmployeeId,
   onClose,
   onMemberAdded,
 }: JoinCodeModalProps) {
@@ -92,8 +48,14 @@ export function JoinCodeModal({
     () => employees.filter((emp) => emp.status === "active"),
     [employees],
   );
-  const [preset, setPreset] = useState<AgentPresetId>("claude");
-  const [employeeId, setEmployeeId] = useState(activeEmployees[0]?.id ?? "");
+  const [preset, setPreset] = useState<AgentPresetId>(initialPreset);
+  const [showExtendedAgents, setShowExtendedAgents] = useState(
+    initialPreset !== "claude" &&
+      initialPreset !== "codex" &&
+      initialPreset !== "gemini" &&
+      initialPreset !== "custom",
+  );
+  const [employeeId, setEmployeeId] = useState(initialEmployeeId ?? activeEmployees[0]?.id ?? "");
   const [addToRoom, setAddToRoom] = useState(Boolean(roomId));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -133,11 +95,7 @@ export function JoinCodeModal({
   const agentJoined = useMemo(() => {
     if (!issued) return false;
     const empOnlineNow = (pollEmployeesQuery.data?.items ?? []).some(
-      (emp) =>
-        emp.online &&
-        (emp.id === issued.targetEmployeeId
-          ? !baselineOnlineRef.current.has(emp.id)
-          : !baselineOnlineRef.current.has(emp.id)),
+      (emp) => emp.online && !baselineOnlineRef.current.has(emp.id),
     );
     const roomOnlineNow = (pollRoomQuery.data?.presence ?? []).some(
       (p) => p.state === "online" && !baselineOnlineRef.current.has(p.employee_id),
@@ -150,7 +108,6 @@ export function JoinCodeModal({
     setBusy(true);
     setError(null);
     try {
-      // Snapshot currently online employees before issuing code
       baselineOnlineRef.current = new Set(
         employees.filter((emp) => emp.online).map((emp) => emp.id),
       );
@@ -191,6 +148,18 @@ export function JoinCodeModal({
 
   const mcpUrl = mcpEndpointUrl();
   const countdown = issued ? getJoinCountdown(issued.expiresAt, nowMs) : null;
+  const selectedBrand = AGENT_BRAND_CATALOG[preset];
+
+  const primaryPresets = [
+    AGENT_BRAND_CATALOG.claude,
+    AGENT_BRAND_CATALOG.codex,
+    AGENT_BRAND_CATALOG.gemini,
+    AGENT_BRAND_CATALOG.custom,
+  ];
+  const extendedPresets = AGENT_BRAND_LIST.filter(
+    (b) => b.id !== "claude" && b.id !== "codex" && b.id !== "gemini" && b.id !== "custom",
+  );
+
   const snippet = issued
     ? buildJoinSnippet(preset, mcpUrl, issued.code, issued.displayName)
     : buildJoinSnippet(
@@ -209,11 +178,11 @@ export function JoinCodeModal({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[1px]" />
         <Dialog.Content
           aria-label="Generate join code"
           style={{ boxShadow: "var(--shadow-modal)" }}
-          className="fixed top-1/2 left-1/2 z-50 max-h-[90vh] w-[min(94vw,640px)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6"
+          className="fixed top-1/2 left-1/2 z-50 max-h-[92vh] w-[min(94vw,680px)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6"
         >
           {/* Header */}
           <div className="flex items-start justify-between gap-3">
@@ -279,15 +248,24 @@ export function JoinCodeModal({
             })}
           </ol>
 
-          {/* 4-card agent preset selector */}
+          {/* Primary 4-card agent preset selector with canonical vector logos */}
           <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-            {AGENT_PRESETS.map((item) => {
-              const selected = preset === item.id;
+            {primaryPresets.map((brand) => {
+              const selected = preset === brand.id;
+              // Keep exact button labels expected by tests & Mockup #5
+              const displayLabel =
+                brand.id === "codex"
+                  ? "Codex"
+                  : brand.id === "claude"
+                    ? "Claude Code"
+                    : brand.id === "gemini"
+                      ? "Gemini CLI"
+                      : "Custom MCP";
               return (
                 <button
-                  key={item.id}
+                  key={brand.id}
                   type="button"
-                  onClick={() => setPreset(item.id)}
+                  onClick={() => setPreset(brand.id)}
                   style={
                     selected
                       ? {
@@ -296,31 +274,65 @@ export function JoinCodeModal({
                         }
                       : undefined
                   }
-                  className="flex flex-col items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-3.5 text-center transition-colors hover:bg-[var(--bg-hover)]"
+                  className="flex flex-col items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-3.5 text-center transition-all hover:bg-[var(--bg-hover)]"
                 >
-                  <span
-                    style={{ backgroundColor: item.soft, color: item.accent }}
-                    className="flex h-9 w-9 items-center justify-center rounded-lg font-mono text-[12px] font-bold"
-                  >
-                    {item.id === "gemini" ? (
-                      <Sparkles className="h-4 w-4" />
-                    ) : item.id === "custom" ? (
-                      <Box className="h-4 w-4" />
-                    ) : (
-                      item.badge
-                    )}
-                  </span>
+                  <AgentBrandLogo brand={brand} size={38} />
                   <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                    {item.label}
+                    {displayLabel}
                   </span>
                 </button>
               );
             })}
           </div>
 
+          {/* Expandable Autonomous & Ecosystem Agents row (Muse, CUE, Dots, GrokBot, Cursor, A2A) */}
+          <div className="mt-2.5">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setShowExtendedAgents((prev) => !prev)}
+                className="text-[11.5px] font-medium text-[var(--accent)] hover:underline"
+              >
+                {showExtendedAgents
+                  ? "Hide autonomous & specialized runtimes"
+                  : "+ Show Muse, CUE, Dots, GrokBot, Cursor & A2A adapters"}
+              </button>
+              <RuntimeBadge brand={selectedBrand} />
+            </div>
+
+            {showExtendedAgents && (
+              <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-6">
+                {extendedPresets.map((brand) => {
+                  const selected = preset === brand.id;
+                  return (
+                    <button
+                      key={brand.id}
+                      type="button"
+                      onClick={() => setPreset(brand.id)}
+                      style={
+                        selected
+                          ? {
+                              borderColor: "var(--accent)",
+                              boxShadow: "0 0 0 1px var(--accent)",
+                            }
+                          : undefined
+                      }
+                      className="flex flex-col items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-2.5 text-center transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <AgentBrandLogo brand={brand} size={28} />
+                      <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                        {brand.shortName}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* Step 1: Select employee identity & generate code */}
           {!issued ? (
-            <div className="mt-5 space-y-3.5">
+            <div className="mt-4 space-y-3.5">
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="block space-y-1">
                   <span className="text-[12px] font-medium text-[var(--text-secondary)]">
@@ -360,7 +372,7 @@ export function JoinCodeModal({
                 <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-2 text-[11.5px] text-[#94a3b8]">
                   <span className="inline-flex items-center gap-1.5 font-mono">
                     <Terminal className="h-3.5 w-3.5" />
-                    Preview command
+                    Preview ({selectedBrand.name} · {selectedBrand.runtimeType})
                   </span>
                   <span>Generate code to unlock</span>
                 </div>
@@ -391,7 +403,7 @@ export function JoinCodeModal({
               </div>
             </div>
           ) : (
-            <div className="mt-5 space-y-4">
+            <div className="mt-4 space-y-4">
               {/* One-time code display row */}
               <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3">
                 <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
@@ -428,7 +440,9 @@ export function JoinCodeModal({
                   <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-2 text-[11.5px] text-[#94a3b8]">
                     <span className="inline-flex items-center gap-1.5 font-mono">
                       <Terminal className="h-3.5 w-3.5" />
-                      {preset === "custom" ? "MCP JSON config" : "Terminal"}
+                      {preset === "custom"
+                        ? "MCP JSON config"
+                        : `Terminal · ${selectedBrand.name} (${selectedBrand.runtimeType})`}
                     </span>
                     <button
                       type="button"

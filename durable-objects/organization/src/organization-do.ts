@@ -142,6 +142,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!(await this.ensureHydrated(command.orgId))) {
       return deny("TENANT_BOUNDARY", 0);
     }
+    const ctl = await this.env.DB.prepare("SELECT locked FROM platform_org_controls WHERE org_id=?")
+      .bind(command.orgId)
+      .first<{ locked: number }>();
+    if (ctl?.locked) return deny("NO_PERMISSION", this.snapshot().policyVersion);
     return decideAuthorization(this.snapshot(), command);
   }
 

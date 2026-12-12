@@ -8,7 +8,8 @@
   },
   "dependencies": {
     "@ai-company/domain": "workspace:*",
-    "@ai-company/organization": "workspace:*"
+    "@ai-company/organization": "workspace:*",
+    "@ai-company/policy": "workspace:*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

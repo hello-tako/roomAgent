@@ -1,5 +1,5 @@
 /*
- * roomAgent Design Tokens — Single Source of Truth
+ * Kumiro Design Tokens — Single Source of Truth
  * Dark mode is default; Light mode is activated via [data-theme="light"] on <html>.
  * Documented in docs/design/tokens.md.
  */
@@ -8,7 +8,7 @@
   color-scheme: dark;
 
   /* Core surfaces */
-  --bg-canvas: #0f1117;
+  --bg-canvas: var(--k-ink);
   --bg-sidebar: #141720;
   --bg-surface: #181c26;
   --bg-elevated: #1f2431;
@@ -22,13 +22,13 @@
   --border-strong: #3d455c;
 
   /* Typography */
-  --text-primary: #f1f5f9;
+  --text-primary: var(--k-cream);
   --text-secondary: #cbd5e1;
   --text-muted: #8b95a7;
   --text-subtle: #647084;
 
   /* Single Brand Accent (Violet) */
-  --accent: #7c5cff;
+  --accent: var(--k-indigo-400);
   --accent-hover: #6d4aff;
   --accent-soft: rgba(124, 92, 255, 0.14);
   --accent-border: rgba(124, 92, 255, 0.42);
@@ -104,7 +104,7 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg-canvas: #f5f7fb;
+  --bg-canvas: var(--k-cream);
   --bg-sidebar: #ffffff;
   --bg-surface: #ffffff;
   --bg-elevated: #f8fafc;
@@ -116,13 +116,13 @@
   --border-default: #d5dce8;
   --border-strong: #bac4d6;
 
-  --text-primary: #0f172a;
+  --text-primary: var(--k-ink);
   --text-secondary: #334155;
   --text-muted: #5b667a;
   --text-subtle: #78849a;
 
-  --accent: #6d4aff;
-  --accent-hover: #5b38eb;
+  --accent: var(--k-indigo);
+  --accent-hover: var(--k-indigo-700);
   --accent-soft: rgba(109, 74, 255, 0.1);
   --accent-border: rgba(109, 74, 255, 0.35);
   --accent-fg: #ffffff;

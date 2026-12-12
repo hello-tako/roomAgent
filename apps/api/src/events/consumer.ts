@@ -37,16 +37,16 @@ async function dispatch(
   message: Message<unknown>,
   env: EventBindings,
 ): Promise<void> {
-  if (queue === DOMAIN_EVENTS_QUEUE) {
+  if (queue === DOMAIN_EVENTS_QUEUE || queue === "kumiro-domain-events") {
     await consumeDomain(message, env);
     return;
   }
-  if (queue === AGENT_DELIVERY_QUEUE) {
+  if (queue === AGENT_DELIVERY_QUEUE || queue === "kumiro-agent-delivery") {
     await consumeDelivery(message, env);
     return;
   }
-  if (queue === DEAD_LETTER_QUEUE) {
-    await consumeDeadLetter(message, env);
+  if (queue === DEAD_LETTER_QUEUE || queue === "kumiro-dead-letter") {
+    await consumeDeadLetter(message, env, queue);
     return;
   }
   throw new EventDeliveryError("UNKNOWN_QUEUE");
@@ -164,7 +164,11 @@ async function consumeDelivery(message: Message<unknown>, env: EventBindings): P
   }
 }
 
-async function consumeDeadLetter(message: Message<unknown>, env: EventBindings): Promise<void> {
+async function consumeDeadLetter(
+  message: Message<unknown>,
+  env: EventBindings,
+  queue: string,
+): Promise<void> {
   await bumpEventCounter(env, "dlq");
   const event = parseDomainEvent(message.body);
   const at = new Date().toISOString();
@@ -172,6 +176,7 @@ async function consumeDeadLetter(message: Message<unknown>, env: EventBindings):
   try {
     await insertDeadLetter(
       env,
+      queue,
       message.id,
       event?.event_id ?? null,
       event?.org_id ?? null,
@@ -182,7 +187,7 @@ async function consumeDeadLetter(message: Message<unknown>, env: EventBindings):
     if (!String(error instanceof Error ? error.message : error).includes("TENANT_MISMATCH")) {
       throw error;
     }
-    await insertDeadLetter(env, message.id, event?.event_id ?? null, null, attempts, at);
+    await insertDeadLetter(env, queue, message.id, event?.event_id ?? null, null, attempts, at);
   }
 }
 
@@ -273,6 +278,7 @@ async function insertAudit(env: EventBindings, event: DomainEvent, at: string): 
 
 async function insertDeadLetter(
   env: EventBindings,
+  queue: string,
   messageId: string,
   eventId: string | null,
   orgId: string | null,
@@ -285,7 +291,7 @@ async function insertDeadLetter(
     ) VALUES (?, ?, ?, ?, 'MAX_RETRIES', ?, ?)
     ON CONFLICT(message_id) DO NOTHING`,
   )
-    .bind(messageId, DEAD_LETTER_QUEUE, eventId, orgId, attempts, at)
+    .bind(messageId, queue, eventId, orgId, attempts, at)
     .run();
 }
 
