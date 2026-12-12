@@ -58,7 +58,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   if (c.req.path !== "/public/waitlist") c.header("access-control-allow-credentials", "true");
   c.header(
     "access-control-allow-headers",
-    "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id",
+    "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
   );
   c.header("access-control-allow-methods", "GET, POST, DELETE, PUT, OPTIONS");
   c.header("access-control-max-age", "600");
