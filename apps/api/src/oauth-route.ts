@@ -147,7 +147,13 @@ async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId:
      FROM oauth_login_states WHERE state_digest = ?`,
   )
     .bind(stateDigest)
-    .first<OAuthState & { consumed_at: string | null }>();
+    .first<{
+      provider: Provider;
+      redirect_uri: string;
+      verifier_digest: string;
+      expires_at: string;
+      consumed_at: string | null;
+    }>();
   if (
     !row ||
     row.provider !== provider ||
