@@ -278,11 +278,11 @@ function randomToken(bytes: number): string {
   return base64Url(data);
 }
 
-function verifierChallenge(verifier: string): string {
-  const data = new TextEncoder().encode(verifier);
-  // Web Crypto is async, so this synchronous helper is replaced by a digest-compatible
-  // challenge in start via the deterministic base64url SHA-256 implementation below.
-  return base64Url(data);
+async function verifierChallenge(verifier: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)),
+  );
+  return base64Url(digest);
 }
 
 async function exchangeCode(
