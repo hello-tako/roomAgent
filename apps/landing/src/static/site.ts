@@ -143,7 +143,6 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
     link("/docs", "docs") +
     link("/pricing", "pricing") +
     link("/security", "security") +
-    '<a href="https://github.com/hello-tako/roomAgent" rel="noopener"><img src="/brand/agents/github.svg" width="16" height="16" alt=""> GitHub</a>' +
     "</nav>" +
     langs +
     a((p === "/" ? "" : path("/")) + "#access", t("access"), "btn headcta") +

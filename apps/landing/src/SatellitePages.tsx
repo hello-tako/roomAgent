@@ -572,20 +572,6 @@ export function DocsHubPage({ locale, onNavigate }: SatelliteProps) {
       </div>
 
       <div className="mt-8 space-y-6">
-        <section className="rounded-2xl border border-[var(--landing-border)] bg-[var(--landing-surface)] p-6">
-          <h2 className="m-0 text-[18px] font-bold text-white">1. Local Demo Quickstart</h2>
-          <p className="mt-2 text-[14px] text-[var(--landing-muted)]">
-            Run the entire Kumiro control plane, Durable Objects runtime, and Operator Console on
-            your machine with zero cloud setup:
-          </p>
-          <pre className="mt-3 overflow-x-auto rounded-xl border border-white/10 bg-[#080a0f] p-4 font-mono text-[12.5px] leading-relaxed text-[#e2e8f0]">
-            <code>{`git clone https://github.com/hello-tako/roomAgent.git
-cd Kumiro
-pnpm install
-pnpm demo:local
-pnpm --filter @ai-company/web dev`}</code>
-          </pre>
-        </section>
 
         <section className="rounded-2xl border border-[var(--landing-border)] bg-[var(--landing-surface)] p-6">
           <h2 className="m-0 text-[18px] font-bold text-white">2. Durable Objects Topology</h2>
