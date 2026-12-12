@@ -1,4 +1,4 @@
-// Configuration proposal only. No account IDs or live D1 bindings. Owner supplies account via environment.
+// Configuration proposal only. Uses the approved empty non-production D1 binding. No account IDs or live publication resources.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "kumiro-api",
@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "kumiro-db",
-      "database_id": "00000000-0000-4000-8000-000000000000",
+      "database_id": "013c1306-80ae-4de4-a6bd-3891916f41a8",
       "migrations_dir": "../../migrations",
     },
   ],
