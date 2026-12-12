@@ -13,7 +13,7 @@ const DEFAULT_IO: CliIo = {
   stderr: (line) => console.error(line),
 };
 
-const USAGE = `Usage: roomagent-bridge <command> [options]
+const USAGE = `Usage: kumiro-bridge <command> [options]
 
 Commands:
   join --code <code> --name <name> [--url <url>] [--config <path>]
@@ -183,7 +183,7 @@ export async function runCli(
       const session = loadSession(config.sessionPath);
       if (!session) {
         io.stderr(
-          `Error: No session found at ${config.sessionPath}. Run \`roomagent-bridge join --code <code> --name <name>\` first.`,
+          `Error: No session found at ${config.sessionPath}. Run \`kumiro-bridge join --code <code> --name <name>\` first.`,
         );
         return 1;
       }

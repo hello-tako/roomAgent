@@ -38,8 +38,40 @@ export function accessConfig(env: unknown): AccessConfig | null {
 export async function verifyAccessJwt(
   token: string,
   config: AccessConfig,
-  nowSeconds: number = Math.floor(Date.now() / 1000),
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<AccessIdentity | null> {
+  const p = await verifiedClaims(token, config, nowSeconds);
+  if (!p || typeof p.email !== "string" || typeof p.sub !== "string") return null;
+  const email = p.email.trim().toLowerCase();
+  if (
+    email.length < 3 ||
+    email.length > 254 ||
+    !/^[^@\s]+@[^@\s]+$/.test(email) ||
+    !p.sub ||
+    p.sub.length > 128
+  )
+    return null;
+  return { issuer: config.teamDomain, email, subject: p.sub };
+}
+/** Human and service-token requests still need normal app authorization after Access. */
+export async function verifyApplicationAccess(
+  token: string,
+  config: AccessConfig,
+): Promise<boolean> {
+  const p = await verifiedClaims(token, config, Math.floor(Date.now() / 1000));
+  return Boolean(
+    p &&
+    ((typeof p.sub === "string" && p.sub.length > 0 && p.sub.length <= 256) ||
+      (typeof p.common_name === "string" &&
+        p.common_name.length > 0 &&
+        p.common_name.length <= 256)),
+  );
+}
+async function verifiedClaims(
+  token: string,
+  config: AccessConfig,
+  now: number,
+): Promise<Record<string, unknown> | null> {
   if (token.length === 0 || token.length > MAX_TOKEN_LENGTH) return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -58,14 +90,6 @@ export async function verifyAccessJwt(
   const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signed);
   if (!valid) return null;
 
-  return claimsFrom(payload, config, nowSeconds);
-}
-
-function claimsFrom(
-  payload: Record<string, unknown>,
-  config: AccessConfig,
-  now: number,
-): AccessIdentity | null {
   if (payload.iss !== config.teamDomain) return null;
   const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
   if (!audiences.includes(config.audience)) return null;
@@ -82,13 +106,8 @@ function claimsFrom(
   ) {
     return null;
   }
-  // Service tokens carry no human email and are not operators.
   if (payload.type !== undefined && payload.type !== "app") return null;
-  if (typeof payload.email !== "string" || typeof payload.sub !== "string") return null;
-  const email = payload.email.trim().toLowerCase();
-  if (email.length < 3 || email.length > 254 || !/^[^@\s]+@[^@\s]+$/.test(email)) return null;
-  if (payload.sub.length < 1 || payload.sub.length > 128) return null;
-  return { issuer: config.teamDomain, email, subject: payload.sub };
+  return payload;
 }
 
 async function signingKey(teamDomain: string, kid: string): Promise<CryptoKey | null> {

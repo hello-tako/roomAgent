@@ -1,3 +1,4 @@
+import { RECOVERY, breakerAfter } from "@ai-company/policy";
 import { DurableObject } from "cloudflare:workers";
 import { createId, isId, randomSecret, sameSecret, sha256Hex } from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
@@ -111,9 +112,12 @@ export interface SweepResult {
 
 export type AgentStreamEventType =
   | "task.assigned"
+  | "memory.summary_due"
   | "task.updated"
   | "task.cancelled"
   | "room.message"
+  | "lease.expired"
+  | "AGENT_COOLDOWN"
   | "lease.expiring"
   | "artifact.status";
 
@@ -258,9 +262,12 @@ const STREAM_MAX_MISSED_PONGS = 2;
 const STREAM_MAX_CONNECTIONS = 3;
 const STREAM_EVENT_TYPES = new Set<AgentStreamEventType>([
   "task.assigned",
+  "memory.summary_due",
   "task.updated",
   "task.cancelled",
   "room.message",
+  "lease.expired",
+  "AGENT_COOLDOWN",
   "lease.expiring",
   "artifact.status",
 ]);
@@ -735,6 +742,140 @@ export class AgentDO extends DurableObject<AgentEnv> {
     return this.acceptSession(command.orgId, command.employeeId, row, command.scope);
   }
 
+  async observeActivity(input: { orgId: string; employeeId: string }): Promise<void> {
+    if (!this.same(input.orgId, input.employeeId)) return;
+    const now = Date.now();
+    const prev = this.readRecovery();
+    this.ctx.storage.sql.exec("UPDATE recovery SET last_activity=? WHERE id=1", now);
+    if (now - prev.projected_at < RECOVERY.heartbeatProjectionMs) return;
+    await this.projectRecovery(input.orgId, input.employeeId);
+  }
+
+  private readRecovery() {
+    return this.ctx.storage.sql
+      .exec<{
+        last_activity: number;
+        projected_at: number;
+        failures: string;
+        cooldown_until: number;
+      }>("SELECT last_activity,projected_at,failures,cooldown_until FROM recovery WHERE id=1")
+      .toArray()[0]!;
+  }
+  async recoveryState(input: { orgId: string; employeeId: string }) {
+    if (!this.same(input.orgId, input.employeeId))
+      return { reason: "TENANT_BOUNDARY", lastActivity: 0, cooldownUntil: 0, failureCount: 0 };
+    const s = this.readRecovery();
+    return {
+      reason: "ALLOWED",
+      lastActivity: s.last_activity,
+      cooldownUntil: s.cooldown_until,
+      failureCount: (JSON.parse(s.failures) as number[]).filter(
+        (t) => Date.now() - t <= RECOVERY.failureWindowMs,
+      ).length,
+    };
+  }
+  private async projectRecovery(orgId: string, employeeId: string): Promise<void> {
+    const s = this.readRecovery(),
+      now = Date.now();
+    const at = new Date(now).toISOString();
+    await this.env.DB.prepare(
+      "INSERT INTO agent_recovery(org_id,employee_id,last_activity_at,failure_count,cooldown_until,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(org_id,employee_id) DO UPDATE SET last_activity_at=excluded.last_activity_at,failure_count=excluded.failure_count,cooldown_until=excluded.cooldown_until,updated_at=excluded.updated_at WHERE agent_recovery.updated_at<=excluded.updated_at",
+    )
+      .bind(
+        orgId,
+        employeeId,
+        s.last_activity ? new Date(s.last_activity).toISOString() : null,
+        (JSON.parse(s.failures) as number[]).length,
+        s.cooldown_until ? new Date(s.cooldown_until).toISOString() : null,
+        at,
+      )
+      .run();
+    this.ctx.storage.sql.exec(
+      "UPDATE recovery SET projected_at=MAX(projected_at,?) WHERE id=1",
+      now,
+    );
+  }
+  async recordOutcome(input: {
+    orgId: string;
+    employeeId: string;
+    eventKey: string;
+    outcome: "success" | "failure";
+  }) {
+    if (!this.same(input.orgId, input.employeeId) || !input.eventKey || input.eventKey.length > 256)
+      return { reason: "INVALID_INPUT" };
+    const now = Date.now();
+    const changed = this.ctx.storage.transactionSync(() => {
+      const add = this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO recovery_events(event_key,at) VALUES(?,?)",
+        input.eventKey,
+        now,
+      );
+      if (!add.rowsWritten) return { added: false, tripped: false };
+      const s = this.readRecovery(),
+        next = breakerAfter(
+          JSON.parse(s.failures) as number[],
+          s.cooldown_until,
+          input.outcome,
+          now,
+        );
+      this.ctx.storage.sql.exec(
+        "UPDATE recovery SET failures=?,cooldown_until=? WHERE id=1",
+        JSON.stringify(next.failures),
+        next.cooldownUntil,
+      );
+      return { added: true, tripped: s.cooldown_until <= now && next.cooldownUntil > now };
+    });
+    if (changed.added) await this.projectRecovery(input.orgId, input.employeeId);
+    if (changed.tripped)
+      await this.pushStreamEvent({
+        ...input,
+        type: "AGENT_COOLDOWN",
+        data: { cooldown_until: new Date(this.readRecovery().cooldown_until).toISOString() },
+      });
+    return { reason: "ALLOWED", duplicate: !changed.added };
+  }
+  /** Trusted server-only RPC. Both the platform allowlist and audited receipt must still exist. */
+  async resetPlatformRecovery(input: {
+    orgId: string;
+    employeeId: string;
+    adminEmail: string;
+    idempotencyKey: string;
+  }) {
+    if (!this.same(input.orgId, input.employeeId)) return { reason: "TENANT_BOUNDARY" };
+    const auth = await this.env.DB.prepare(
+      "SELECT 1 AS ok FROM platform_admins a JOIN platform_audit e ON e.actor=a.email WHERE a.email=? AND e.idem=? AND e.org_id=? AND e.target=? AND e.action='agent.reset.requested'",
+    )
+      .bind(input.adminEmail, input.idempotencyKey, input.orgId, input.employeeId)
+      .first();
+    if (!auth) return { reason: "FORBIDDEN" };
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS platform_resets(id TEXT PRIMARY KEY)");
+      const changed = this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO platform_resets(id) VALUES(?)",
+        JSON.stringify([input.adminEmail, input.idempotencyKey]),
+      );
+      if (changed.rowsWritten)
+        this.ctx.storage.sql.exec("UPDATE recovery SET failures='[]',cooldown_until=0 WHERE id=1");
+    });
+    await this.projectRecovery(input.orgId, input.employeeId);
+    return { reason: "ALLOWED" };
+  }
+  async resetRecovery(input: { orgId: string; employeeId: string; userId: string }) {
+    if (!this.same(input.orgId, input.employeeId)) return { reason: "TENANT_BOUNDARY" };
+    const auth = await this.env.ORGANIZATION.getByName(`org:${input.orgId}`).authorize({
+      orgId: input.orgId,
+      actorType: "human",
+      actorId: input.userId,
+      action: "organization.policy.manage",
+      resourceType: "employee",
+      resourceId: input.employeeId,
+    });
+    if (auth.decision !== "ALLOW") return { reason: auth.reason };
+    this.ctx.storage.sql.exec("UPDATE recovery SET failures='[]',cooldown_until=0 WHERE id=1");
+    await this.projectRecovery(input.orgId, input.employeeId);
+    return { reason: "ALLOWED" };
+  }
+
   async snapshot(command: { orgId: string; employeeId: string }): Promise<AgentSnapshot> {
     if (!this.same(command.orgId, command.employeeId)) {
       return emptySnapshot("TENANT_BOUNDARY");
@@ -1082,7 +1223,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     )
       .bind(at, command.orgId, command.sessionId)
       .run();
-    this.closeSockets("SESSION_REVOKED");
+    this.closeSockets("SESSION_REVOKED", command.sessionId);
     return { decision: "ALLOW", reason: "ALLOWED", sessionId: command.sessionId };
   }
 
@@ -1168,11 +1309,12 @@ export class AgentDO extends DurableObject<AgentEnv> {
       scope: "",
     });
     if (live.decision === "DENY") {
-      this.closeSockets(live.reason);
+      this.closeSocket(ws, live.reason);
       return;
     }
     if (parsed.type === "heartbeat") {
       this.heartbeat(ws);
+      await this.observeActivity(bound);
       return;
     }
     const inboxId = inboxIdFrom(parsed.data);
@@ -1218,7 +1360,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
       scope: "",
     });
     if (live.decision === "DENY") {
-      this.closeSockets(live.reason);
+      this.closeSocket(ws, live.reason);
       return;
     }
     const now = Date.now();
@@ -1231,6 +1373,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
       } satisfies StreamSocketAttachment);
       const seen = new Date(now).toISOString();
       this.ctx.storage.sql.exec(`UPDATE meta SET last_seen = ?, last_heartbeat = ?`, seen, seen);
+      await this.observeActivity(bound);
       await this.refreshAlarm();
       return;
     }
@@ -1841,6 +1984,13 @@ export class AgentDO extends DurableObject<AgentEnv> {
   }
 
   private ensureSchema(): void {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS recovery(id INTEGER PRIMARY KEY,last_activity INTEGER NOT NULL,projected_at INTEGER NOT NULL,failures TEXT NOT NULL,cooldown_until INTEGER NOT NULL)",
+    );
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO recovery VALUES(1,0,0,'[]',0)");
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS recovery_events(event_key TEXT PRIMARY KEY,at INTEGER NOT NULL)",
+    );
     const statements = [
       `CREATE TABLE IF NOT EXISTS meta (
         org_id TEXT NOT NULL,
@@ -2089,10 +2239,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
       .filter((socket) => socket.readyState === WebSocket.OPEN && !!readStreamAttachment(socket));
   }
 
-  private closeSockets(reason: string): void {
+  private closeSocket(socket: WebSocket, reason: string): void {
+    this.send(socket, agentEnvelope("session.revoked", { reason }));
+    socket.close(4001, "session.revoked");
+  }
+
+  private closeSockets(reason: string, sessionId?: string): void {
     for (const socket of this.ctx.getWebSockets()) {
-      this.send(socket, agentEnvelope("session.revoked", { reason }));
-      socket.close(4001, "session.revoked");
+      const session = readStreamAttachment(socket) ?? readAttachment(socket);
+      if (!sessionId || session?.sessionId === sessionId) this.closeSocket(socket, reason);
     }
   }
 

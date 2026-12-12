@@ -76,6 +76,38 @@
     {
       "name": "0019_github_app_gate.sql",
       "sha256": "0f7633141d3309e4ab1f98d5a1d5dcf9a713dc2016dbd7b082adb5218eaa2893"
+    },
+    {
+      "name": "0020_task_plans.sql",
+      "sha256": "b36e4bba1e64c4c520e3e3595964e1a41b4820a72a417a04b40a600bee6bb8b9"
+    },
+    {
+      "name": "0021_agent_recovery.sql",
+      "sha256": "dc3024ba24e52e72c17a2cbe8148f64f9a4518a51a818de27bda6e7a120216bf"
+    },
+    {
+      "name": "0022_room_memory.sql",
+      "sha256": "84ab660f5ba1d68eb7a6315607e01f34e796256d7d02e14bca1e0792a6787f9f"
+    },
+    {
+      "name": "0023_kumiro_platform.sql",
+      "sha256": "d5de6eb9e82d028757f3d499f377a0a4a5944b95dfcc4c95600e2a1e6ae68ead"
+    },
+    {
+      "name": "0024_typed_task_handoffs.sql",
+      "sha256": "e8a9a38465df0c84b8fc3f93b207dc57ac3505ba1bb3369e3bd7e8b4923d639b"
+    },
+    {
+      "name": "0025_billing_oauth.sql",
+      "sha256": "2c74f5356e88d271ccb8b0311869a96fbff00cde296634bf641c9bd3e2f117fe"
+    },
+    {
+      "name": "0026_oauth_workspace_links.sql",
+      "sha256": "e58aaf93be3a3e42f2da5c3f1745ef7f60ebe950e5c40200951f59d0a540ddaa"
+    },
+    {
+      "name": "0027_billing_runtime.sql",
+      "sha256": "81d564f61dad241d1d96842bf1e30a16fabb13cb4625854687858f58f8469e30"
     }
   ]
 }

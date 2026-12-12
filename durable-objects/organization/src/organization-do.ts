@@ -123,7 +123,11 @@ function deny(reason: AuthorityDecision["reason"], policyVersion: number): Autho
 }
 
 function allow(policyVersion: number): AuthorityDecision {
-  return { decision: "ALLOW", reason: "ALLOWED", policy_version: policyVersion };
+  return {
+    decision: "ALLOW",
+    reason: "ALLOWED",
+    policy_version: policyVersion,
+  };
 }
 
 export class OrganizationDO extends DurableObject<OrganizationEnv> {
@@ -142,6 +146,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!(await this.ensureHydrated(command.orgId))) {
       return deny("TENANT_BOUNDARY", 0);
     }
+    const ctl = await this.env.DB.prepare("SELECT locked FROM platform_org_controls WHERE org_id=?")
+      .bind(command.orgId)
+      .first<{ locked: number }>();
+    if (ctl?.locked) return deny("NO_PERMISSION", this.snapshot().policyVersion);
     return decideAuthorization(this.snapshot(), command);
   }
 
@@ -159,7 +167,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     ttlSeconds: number;
   }) {
     if (!/^hid_[0-9a-f]{32}$/.test(command.identityId)) {
-      return { decision: "DENY" as const, reason: "INVALID_INPUT", token: null, sessionId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "INVALID_INPUT",
+        token: null,
+        sessionId: null,
+      };
     }
     return this.issueSession(
       { orgId: command.orgId, actorType: "human", actorId: command.userId },
@@ -167,6 +180,49 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       HUMAN_ACCESS_SESSION_MAX_SECONDS,
       command.identityId,
       "cloudflare_access",
+    );
+  }
+
+  // OAuth sessions require an explicit owner-created workspace link.
+  async issueOAuthHumanSession(command: {
+    orgId: string;
+    userId: string;
+    oauthIdentityId: string;
+    ttlSeconds: number;
+  }) {
+    if (!/^oauth_[0-9a-f]{32}$/.test(command.oauthIdentityId)) {
+      return {
+        decision: "DENY" as const,
+        reason: "INVALID_INPUT",
+        token: null,
+        sessionId: null,
+      };
+    }
+    const link = await this.env.DB.prepare(
+      `SELECT 1 AS ok
+       FROM oauth_workspace_links l
+       JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+       JOIN organizations o ON o.id = l.org_id
+       WHERE l.org_id = ? AND l.oauth_identity_id = ? AND oi.user_id = ?
+         AND o.created_by_user_id = ? AND o.status = 'active'`,
+    )
+      .bind(command.orgId, command.oauthIdentityId, command.userId, command.userId)
+      .first();
+    if (!link) {
+      return {
+        decision: "DENY" as const,
+        reason: "OAUTH_LINK_REQUIRED",
+        token: null,
+        sessionId: null,
+      };
+    }
+    return this.issueSession(
+      { orgId: command.orgId, actorType: "human", actorId: command.userId },
+      command.ttlSeconds,
+      HUMAN_ACCESS_SESSION_MAX_SECONDS,
+      null,
+      "trusted_rpc",
+      command.oauthIdentityId,
     );
   }
 
@@ -184,13 +240,29 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))`,
+         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+         AND (s.oauth_identity_id IS NULL OR EXISTS (
+           SELECT 1 FROM oauth_workspace_links l
+           JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+           WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
+             AND oi.user_id = s.user_id
+         ))`,
     )
       .bind(command.orgId, await sha256Hex(command.token), this.now())
       .first<{ id: string; user_id: string }>();
     return row
-      ? { decision: "ALLOW" as const, reason: "ALLOWED", userId: row.user_id, sessionId: row.id }
-      : { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null, sessionId: null };
+      ? {
+          decision: "ALLOW" as const,
+          reason: "ALLOWED",
+          userId: row.user_id,
+          sessionId: row.id,
+        }
+      : {
+          decision: "DENY" as const,
+          reason: "SESSION_INVALID",
+          userId: null,
+          sessionId: null,
+        };
   }
 
   async revokeHumanSession(command: ActorCommand & { sessionId: string }) {
@@ -205,10 +277,18 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   async revokeHumanSessionToken(command: { orgId: string; token: string }) {
     const verified = await this.verifyHumanSession(command);
     if (verified.decision === "DENY" || !verified.sessionId || !verified.userId) {
-      return { decision: "DENY" as const, reason: "SESSION_INVALID", sessionId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "SESSION_INVALID",
+        sessionId: null,
+      };
     }
     await this.revokeSession(command.orgId, verified.sessionId, verified.userId);
-    return { decision: "ALLOW" as const, reason: "ALLOWED", sessionId: verified.sessionId };
+    return {
+      decision: "ALLOW" as const,
+      reason: "ALLOWED",
+      sessionId: verified.sessionId,
+    };
   }
 
   // Socket revalidation after hello. The raw bearer is not stored on the socket.
@@ -218,14 +298,24 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       !isId(command.sessionId, "ses") ||
       !isId(command.userId, "usr")
     ) {
-      return { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "SESSION_INVALID",
+        userId: null,
+      };
     }
     const row = await this.env.DB.prepare(
       `SELECT s.user_id FROM human_sessions s
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))`,
+         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+         AND (s.oauth_identity_id IS NULL OR EXISTS (
+           SELECT 1 FROM oauth_workspace_links l
+           JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+           WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
+             AND oi.user_id = s.user_id
+         ))`,
     )
       .bind(command.orgId, command.sessionId, command.userId, this.now())
       .first<{ user_id: string }>();
@@ -280,10 +370,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     };
   }
 
-  async employeeStatus(command: {
-    orgId: string;
-    employeeId: string;
-  }): Promise<{ decision: "ALLOW" | "DENY"; status: "active" | "suspended" | null }> {
+  async employeeStatus(command: { orgId: string; employeeId: string }): Promise<{
+    decision: "ALLOW" | "DENY";
+    status: "active" | "suspended" | null;
+  }> {
     if (this.boundary(command.orgId) || !(await this.ensureHydrated(command.orgId))) {
       return { decision: "DENY", status: null };
     }
@@ -398,7 +488,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     actorId: string;
     key: string;
     scope: string;
-  }): Promise<{ state: "new" | "replay" | "conflict" | "pending"; body: string | null }> {
+  }): Promise<{
+    state: "new" | "replay" | "conflict" | "pending";
+    body: string | null;
+  }> {
     if (
       this.boundary(command.orgId) ||
       !/^[A-Za-z0-9_-]{8,80}$/.test(command.key) ||
@@ -479,6 +572,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     maxTtlSeconds: number,
     identityId: string | null,
     method: "trusted_rpc" | "cloudflare_access",
+    oauthIdentityId: string | null = null,
   ) {
     const gate = await this.gate(actor, "runtime.bind");
     if (gate.decision === "DENY" || actor.actorType !== "human") {
@@ -490,7 +584,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       };
     }
     if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > maxTtlSeconds) {
-      return { decision: "DENY" as const, reason: "INVALID_INPUT", token: null, sessionId: null };
+      return {
+        decision: "DENY" as const,
+        reason: "INVALID_INPUT",
+        token: null,
+        sessionId: null,
+      };
     }
     const organization = await this.env.DB.prepare(`SELECT status FROM organizations WHERE id = ?`)
       .bind(actor.orgId)
@@ -510,8 +609,8 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     await this.env.DB.batch([
       this.env.DB.prepare(
         `INSERT INTO human_sessions
-           (id, org_id, user_id, token_hash, expires_at, revoked_at, created_at, identity_id)
-         VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+           (id, org_id, user_id, token_hash, expires_at, revoked_at, created_at, identity_id, oauth_identity_id, auth_source)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       ).bind(
         sessionId,
         actor.orgId,
@@ -520,14 +619,31 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         expiresAt,
         createdAt,
         identityId,
+        oauthIdentityId,
+        oauthIdentityId ? "oauth" : method,
       ),
       this.env.DB.prepare(
         `INSERT INTO human_session_audit
-           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at)
-         VALUES (?, ?, ?, ?, ?, 'issued', ?, ?)`,
-      ).bind(createId("evt"), actor.orgId, sessionId, actor.actorId, identityId, method, createdAt),
+           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
+         VALUES (?, ?, ?, ?, ?, 'issued', ?, ?, ?)`,
+      ).bind(
+        createId("evt"),
+        actor.orgId,
+        sessionId,
+        actor.actorId,
+        identityId,
+        method,
+        createdAt,
+        oauthIdentityId ? "oauth" : method,
+      ),
     ]);
-    return { decision: "ALLOW" as const, reason: "ALLOWED", token, sessionId, expiresAt };
+    return {
+      decision: "ALLOW" as const,
+      reason: "ALLOWED",
+      token,
+      sessionId,
+      expiresAt,
+    };
   }
 
   private async revokeSession(orgId: string, sessionId: string, userId: string): Promise<void> {
@@ -540,9 +656,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       ).bind(at, orgId, sessionId, userId),
       this.env.DB.prepare(
         `INSERT INTO human_session_audit
-           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at)
+           (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
          SELECT ?, org_id, id, user_id, identity_id, 'revoked',
-                CASE WHEN identity_id IS NULL THEN 'trusted_rpc' ELSE 'cloudflare_access' END, ?
+                CASE WHEN identity_id IS NULL THEN 'trusted_rpc' ELSE 'cloudflare_access' END, ?,
+                auth_source
          FROM human_sessions
          WHERE org_id = ? AND id = ? AND user_id = ? AND revoked_at = ?
            AND NOT EXISTS (
@@ -1393,9 +1510,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       });
     }
     const blocks: AuthorityBlock[] = this.ctx.storage.sql
-      .exec<{ id: string; resource_type: string; resource_id: string; state: string }>(
-        `SELECT id, resource_type, resource_id, state FROM security_blocks`,
-      )
+      .exec<{
+        id: string;
+        resource_type: string;
+        resource_id: string;
+        state: string;
+      }>(`SELECT id, resource_type, resource_id, state FROM security_blocks`)
       .toArray()
       .flatMap((block) =>
         block.state === "active" || block.state === "cleared"
@@ -1720,11 +1840,23 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
 }
 
 function issueDeny(reason: string): IssueJoinCodeResult {
-  return { decision: "DENY", reason, joinId: null, code: null, expiresAt: null };
+  return {
+    decision: "DENY",
+    reason,
+    joinId: null,
+    code: null,
+    expiresAt: null,
+  };
 }
 
 function consumeDeny(reason: string): JoinConsumeResult {
-  return { decision: "DENY", reason, joinId: null, employeeId: null, scopes: [] };
+  return {
+    decision: "DENY",
+    reason,
+    joinId: null,
+    employeeId: null,
+    scopes: [],
+  };
 }
 
 function normalizeScopes(scopes: string[]): string[] | null {

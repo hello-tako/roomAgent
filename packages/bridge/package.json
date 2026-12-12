@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "roomagent-bridge": "./bin/roomagent-bridge.mjs"
+    "roomagent-bridge": "./bin/roomagent-bridge.mjs",
+    "kumiro-bridge": "./bin/roomagent-bridge.mjs"
   },
   "exports": {
     ".": "./src/index.ts"

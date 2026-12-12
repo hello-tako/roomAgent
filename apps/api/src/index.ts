@@ -1,3 +1,9 @@
+import { registerKumiroBootstrapRoutes } from "./kumiro-bootstrap-route";
+import { accessConfig, verifyApplicationAccess } from "./access-jwt";
+import { registerWaitlist } from "./public-waitlist";
+import { registerPlatformAdmin } from "./platform-admin";
+import { controls, recordHealth } from "./platform-control";
+import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono } from "hono";
 import { registerArtifactRoutes } from "./artifacts-route";
@@ -13,6 +19,9 @@ import { registerGitHubWebhookRoutes } from "./github-webhook";
 import { registerGitHubMergeRoutes } from "./github-merge-route";
 import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
+import { registerBillingRoutes } from "./billing-route";
+import { registerOAuthRoutes } from "./oauth-route";
+import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -53,7 +62,53 @@ app.use("*", async (c, next) => {
       403,
     );
   }
+  if (
+    (c.env as Env & { ENV?: string }).ENV === "prod-kumiro" &&
+    (/^\/orgs(?:\/|$)/.test(c.req.path) ||
+      c.req.path === "/mcp" ||
+      c.req.path === "/access/organizations")
+  ) {
+    const cfg = accessConfig(c.env),
+      assertion = c.req.header("cf-access-jwt-assertion");
+    if (!cfg || !assertion || !(await verifyApplicationAccess(assertion, cfg)))
+      return c.json(
+        { error: { code: "ACCESS_REQUIRED", message: "Valid application access is required." } },
+        401,
+      );
+  }
+  const identityPath = /^\/orgs\/(org_[a-f0-9]{32})(?:\/|$)/.exec(c.req.path);
+  if (identityPath?.[1]) {
+    const flags = await controls(c.env.DB, identityPath[1]);
+    const path = c.req.path,
+      method = c.req.method;
+    if (
+      flags.locked ||
+      (!flags.signup && method === "POST" && /\/join-codes$/.test(path)) ||
+      (!flags.memory && /\/memory(?:\/|$)/.test(path)) ||
+      (!flags.dag && /\/(graph|unblock|cancel-subtree)$/.test(path))
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "PLATFORM_POLICY",
+            message: "This operation is unavailable.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+  }
+  const startedAt = Date.now();
   await next();
+  await recordHttpRequest(c.env, {
+    requestId,
+    correlationId: correlationIdFrom(c.req.header("x-correlation-id"), requestId),
+    method: c.req.method,
+    path: c.req.path,
+    status: c.res.status,
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
   if (c.res.status !== 101) {
     securityHeaders(c);
     c.header("cache-control", "no-store");
@@ -67,6 +122,11 @@ app.use("*", async (c, next) => {
 app.get("/health", async (c) => {
   await c.env.DB.prepare("SELECT 1 AS ok").first();
   return c.json({ status: "ok", service: "ai-company-os-api" });
+});
+
+app.get("/healthz", async (c) => {
+  await c.env.DB.prepare("SELECT 1 AS ok").first();
+  return c.json({ status: "ok", service: "kumiro-api" });
 });
 
 app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
@@ -453,6 +513,9 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
   return stub.fetch(c.req.raw);
 });
 
+registerWaitlist(app);
+registerKumiroBootstrapRoutes(app);
+registerPlatformAdmin(app);
 registerArtifactRoutes(app);
 registerGovernanceRoutes(app);
 registerHumanBootstrapRoutes(app);
@@ -463,6 +526,8 @@ registerGitHubWebhookRoutes(app);
 registerGitHubMergeRoutes(app);
 registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
+registerBillingRoutes(app);
+registerOAuthRoutes(app);
 
 app.notFound((c) =>
   c.json(
@@ -478,6 +543,7 @@ app.notFound((c) =>
 );
 
 app.onError((error, c) => {
+  c.executionCtx.waitUntil(recordHealth(c.env.DB, "api_errors").catch(() => {}));
   const requestId = c.get("requestId") ?? requestIdFrom(undefined);
   console.log(
     JSON.stringify({
@@ -607,6 +673,9 @@ async function redeemJoin(
 }
 
 export default {
+  scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(sweepRecovery(env, event.scheduledTime));
+  },
   fetch: app.fetch.bind(app),
   queue: handleQueue,
 };

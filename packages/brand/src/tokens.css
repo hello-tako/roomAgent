@@ -1,0 +1,66 @@
+@font-face {
+  font-family: "Space Grotesk";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("../fonts/space-grotesk-bold.woff2") format("woff2");
+}
+:root {
+  --k-indigo: #3b2be0;
+  --k-coral: #ff6b4a;
+  --k-cream: #fff4e6;
+  --k-ink: #12112a;
+  --k-indigo-50: #f3f2fd;
+  --k-indigo-100: #e6e3fb;
+  --k-indigo-200: #c8c4f6;
+  --k-indigo-300: #a59df1;
+  --k-indigo-400: #7468e9;
+  --k-indigo-500: #3b2be0;
+  --k-indigo-600: #3426c5;
+  --k-indigo-700: #291e9d;
+  --k-indigo-800: #1f1777;
+  --k-indigo-900: #150f51;
+  --k-indigo-950: #0c092f;
+  --k-coral-50: #fff6f4;
+  --k-coral-100: #ffece7;
+  --k-coral-200: #ffd6cc;
+  --k-coral-300: #ffbbac;
+  --k-coral-400: #ff967e;
+  --k-coral-500: #ff6b4a;
+  --k-coral-600: #e05e41;
+  --k-coral-700: #b24b34;
+  --k-coral-800: #873927;
+  --k-coral-900: #5c271b;
+  --k-coral-950: #361610;
+  --k-radius: 12px;
+  --k-shadow: 0 4px 18px #12112a1a;
+  --k-space: 8px;
+  --k-motion: 160ms;
+  --k-display: "Space Grotesk", system-ui, sans-serif;
+  --k-body: Inter, system-ui, sans-serif;
+  --k-mono: "JetBrains Mono", monospace;
+  --k-bg: #fff4e6;
+  --k-text: #12112a;
+  --k-success: #09633d;
+  --k-warning: #774600;
+  --k-danger: #af2540;
+  --k-info: #283eb3;
+}
+[data-theme="dark"] {
+  --k-bg: #12112a;
+  --k-text: #fff4e6;
+  --k-success: #73dca8;
+  --k-warning: #ffd786;
+  --k-danger: #ff93a6;
+  --k-info: #a7beff;
+}
+h1,
+h2,
+h3 {
+  font-family: var(--k-display);
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --k-motion: 0ms;
+  }
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## V3 — Kumiro (stacked release candidate, not deployed)
+
+- Scope-aware MCP tools and room-limited lease visibility; bounded dependency plans, deterministic unblocking and recovery with cooldowns.
+- Room memory, live task graphs and an opt-in bridge that executes dependency-ready work in isolated worktrees.
+- Shared Kumiro branding, localized static landing, invited customer onboarding, and a separate Access/allowlist-protected operations app. Waitlist verification, error-safe CSV and one-use audited incident access.
+- New migrations `0020`–`0023`; separate configuration proposals for four Kumiro Workers, two static delivery paths, an offline release planner, and gated smoke tests.
+- No infrastructure provisioned, remote migration applied, live PR merged or deployment made by this stack. See [release report](docs/handoffs/codex-v3-report.md) and [remaining gates](docs/handoffs/codex-v3-blockers.md).
+
 ## Unreleased
 
 ### Added

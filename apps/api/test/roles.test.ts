@@ -7,7 +7,9 @@ describe("roles and permissions", () => {
   it("loads the global permission catalog", async () => {
     const studio = await createStudio("Catalog");
     const codes = await studio.store.listPermissionCatalog();
-    expect(codes).toEqual([...PERMISSION_CODES].sort());
+    expect(codes).toEqual([...PERMISSION_CODES, "platform.admin"].sort());
+    // This platform-only permission must never be inherited by tenant owners or roles.
+    expect(roleTemplate("owner").permissions).not.toContain("platform.admin");
   });
 
   it("seeds system roles per organization", async () => {

@@ -346,3 +346,46 @@ describe("human operator bootstrap through Cloudflare Access", () => {
     ).rejects.toThrow(/IDENTITY_IMMUTABLE/);
   });
 });
+
+it("creates exactly one first workspace only for a verified, provisioned Access identity", async () => {
+  const key = "invited-first@example.test",
+    sub = "invited-first-stable";
+  const studio = await createStudio("existing-owner-fixture");
+  const human = await studio.store.createHumanUser({ displayName: "New workspace owner" });
+  const jwt = await accessToken({ email: key, sub });
+  const make = () =>
+    exports.default.fetch("https://company.local/access/organizations", {
+      method: "POST",
+      headers: { "cf-access-jwt-assertion": jwt, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Invited studio" }),
+    });
+  expect((await make()).status).toBe(403);
+  await mapIdentity(human.id, key, sub);
+  const res = await Promise.all([make(), make()]);
+  expect(res.map((r) => r.status).sort()).toEqual([200, 201]);
+  const [a, b] = await Promise.all(res.map((r) => r.json() as Promise<{ id: string }>));
+  expect(a?.id).toBe(b?.id);
+  expect(a?.id).toMatch(/^org_/);
+  expect(
+    (
+      await env.DB.prepare("SELECT COUNT(*) n FROM organizations WHERE created_by_user_id=?")
+        .bind(human.id)
+        .first<{ n: number }>()
+    )?.n,
+  ).toBe(1);
+});
+
+it("accepts a correctly signed application token for the API gate without turning a service token into a human", async () => {
+  const { accessConfig, verifyApplicationAccess, verifyAccessJwt } =
+    await import("../src/access-jwt");
+  const cfg = accessConfig(env)!;
+  const token = await accessToken({ common_name: "synthetic-service", sub: "service-identity" });
+  expect(await verifyApplicationAccess(token, cfg)).toBe(true);
+  expect(await verifyAccessJwt(token, cfg)).toBeNull();
+  expect(
+    await verifyApplicationAccess(
+      await accessToken({ sub: "service-identity", aud: ["e".repeat(64)] }),
+      cfg,
+    ),
+  ).toBe(false);
+});

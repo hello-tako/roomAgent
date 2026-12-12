@@ -1,3 +1,5 @@
+import { socketHref } from "../lib/api-origin";
+import { MemoryPanel } from "./RecoveryPanels";
 import { RoomConnection, type RoomEvent, type RoomSnapshot } from "@ai-company/agent-client";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -181,7 +183,7 @@ export function RoomTimeline({
   const [mutedIds, setMutedIds] = useState<Set<string>>(() => new Set());
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
-  const [rightTab, setRightTab] = useState<"tasks" | "leases" | "agents">("tasks");
+  const [rightTab, setRightTab] = useState<"tasks" | "leases" | "agents" | "memory">("tasks");
   const [kickCandidate, setKickCandidate] = useState<{ id: string; name: string } | null>(null);
   const [preview, setPreview] = useState<{
     title: string;
@@ -212,8 +214,9 @@ export function RoomTimeline({
   useEffect(() => {
     const human = getHuman();
     if (!human) return;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket`;
+    const wsUrl = socketHref(
+      `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket`,
+    );
 
     const conn = new RoomConnection({
       url: wsUrl,
@@ -817,6 +820,7 @@ export function RoomTimeline({
               [
                 ["tasks", `Tasks (${roomTasks.length})`],
                 ["leases", `Leases (${leasesQuery.data?.leases.length ?? 0})`],
+                ["memory", "Memory"],
                 ["agents", `Agents (${members.length})`],
               ] as const
             ).map(([id, label]) => (
@@ -838,6 +842,7 @@ export function RoomTimeline({
           </div>
 
           <div className="flex-1 overflow-y-auto p-3">
+            {rightTab === "memory" && <MemoryPanel org={orgId} id={roomId} />}
             {rightTab === "tasks" && (
               <div className="space-y-4">
                 {roomTasksQuery.isLoading ? (
@@ -905,13 +910,16 @@ export function RoomTimeline({
               </div>
             )}
 
-            {rightTab === "leases" && (
-              <FileLeaseTree
-                leases={leasesQuery.data?.leases ?? []}
-                loading={leasesQuery.isLoading}
-                onSelectTask={onSelectTask}
-              />
-            )}
+            {rightTab === "leases" &&
+              (leasesQuery.isError ? (
+                <p role="status">Room leases are unavailable for this session.</p>
+              ) : (
+                <FileLeaseTree
+                  leases={leasesQuery.data?.leases ?? []}
+                  loading={leasesQuery.isLoading}
+                  onSelectTask={onSelectTask}
+                />
+              ))}
 
             {rightTab === "agents" && (
               <div className="space-y-2">

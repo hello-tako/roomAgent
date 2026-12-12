@@ -1,46 +1,39 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { getAgentColor, getInitials } from "../../lib/agent-colors";
+import { resolveAgentBrand, type AgentBrandSpec } from "../../lib/agent-brands";
+import { getInitials } from "../../lib/agent-colors";
+import { AgentBrandLogo } from "./AgentLogos";
 
-export function BrandMark({ size = 24 }: { size?: number }) {
-  return (
-    <span
-      aria-hidden="true"
-      style={{
-        width: size,
-        height: size,
-        backgroundColor: "var(--accent)",
-      }}
-      className="inline-flex shrink-0 items-center justify-center rounded-md text-[var(--accent-fg)] font-semibold tracking-tight select-none"
-    >
-      <svg width={size * 0.6} height={size * 0.6} viewBox="0 0 16 16" fill="none">
-        <rect x="2" y="2" width="5" height="5" rx="1.2" fill="currentColor" />
-        <rect x="9" y="2" width="5" height="5" rx="1.2" fill="currentColor" fillOpacity="0.65" />
-        <rect x="2" y="9" width="5" height="5" rx="1.2" fill="currentColor" fillOpacity="0.65" />
-        <rect x="9" y="9" width="5" height="5" rx="1.2" fill="currentColor" />
-      </svg>
-    </span>
-  );
-}
+export { BrandMark } from "../../../../../packages/ui/src/BrandMark";
 
+/**
+ * Rich Agent Avatar that automatically detects known agent identities
+ * (Claude Code, Codex, Gemini CLI, Cursor, Muse, CUE, Dots, GrokBot, A2A, Custom MCP)
+ * and renders their bespoke vector logo + signature brand color halo.
+ */
 export function AgentAvatar({
   employeeId,
   name,
   size = "sm",
   isHuman = false,
+  showOnlineRing = false,
 }: {
   employeeId: string;
   name: string;
-  size?: "xs" | "sm" | "md";
+  size?: "xs" | "sm" | "md" | "lg";
   isHuman?: boolean;
+  showOnlineRing?: boolean;
 }) {
+  const pixelSize = size === "xs" ? 20 : size === "md" ? 32 : size === "lg" ? 40 : 24;
   const dims =
     size === "xs"
       ? "h-5 w-5 text-[10px]"
       : size === "md"
         ? "h-8 w-8 text-[12px]"
-        : "h-6 w-6 text-[11px]";
+        : size === "lg"
+          ? "h-10 w-10 text-[13px]"
+          : "h-6 w-6 text-[11px]";
 
   if (isHuman) {
     return (
@@ -53,18 +46,35 @@ export function AgentAvatar({
     );
   }
 
-  const color = getAgentColor(employeeId);
+  const brand = resolveAgentBrand(name, employeeId);
   return (
     <span
-      aria-hidden="true"
-      style={{
-        backgroundColor: color.softVar,
-        color: color.fgVar,
-        borderColor: color.solidVar,
-      }}
-      className={`inline-flex shrink-0 items-center justify-center rounded-full border font-semibold ${dims}`}
+      className="relative inline-flex shrink-0 items-center justify-center"
+      title={`${name} (${brand.name} · ${brand.runtimeType})`}
     >
-      {getInitials(name)}
+      <AgentBrandLogo brand={brand} size={pixelSize} />
+      {showOnlineRing && (
+        <span
+          aria-hidden="true"
+          style={{ backgroundColor: "var(--status-success)" }}
+          className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-sidebar)]"
+        />
+      )}
+    </span>
+  );
+}
+
+export function RuntimeBadge({ brand }: { brand: AgentBrandSpec }) {
+  return (
+    <span
+      style={{
+        backgroundColor: brand.softRgba,
+        borderColor: brand.borderRgba,
+        color: brand.glowHex,
+      }}
+      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-tight uppercase"
+    >
+      {brand.runtimeType}
     </span>
   );
 }
@@ -132,7 +142,7 @@ export function ErrorBanner({ message, onRetry }: { message: string; onRetry?: (
       }}
       className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-[12.5px]"
     >
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex min-w-0 items-center gap-2">
         <AlertTriangle className="h-4 w-4 shrink-0" />
         <span className="break-words">{message}</span>
       </div>
@@ -163,11 +173,13 @@ export function EmptyState({
 }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)]/50 px-6 py-10 text-center">
-      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-muted)]">
+      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-muted)] shadow-xs">
         {icon}
       </div>
-      <h4 className="m-0 text-[14px] font-semibold text-[var(--text-primary)]">{title}</h4>
-      <p className="mt-1 mb-0 max-w-sm text-[12.5px] text-[var(--text-muted)]">{description}</p>
+      <h4 className="m-0 text-[14.5px] font-semibold text-[var(--text-primary)]">{title}</h4>
+      <p className="mt-1.5 mb-0 max-w-sm text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+        {description}
+      </p>
       {action && <div className="mt-4">{action}</div>}
     </div>
   );
@@ -204,7 +216,7 @@ export function ConfirmDialog({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[1px]" />
         <Dialog.Content
           style={{ boxShadow: "var(--shadow-modal)" }}
           className="fixed top-1/2 left-1/2 z-50 w-[min(92vw,460px)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5"

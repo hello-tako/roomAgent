@@ -27,11 +27,11 @@ describe("join code TTL countdown & snippets", () => {
   it("generates preset-specific bridge commands and custom MCP JSON", () => {
     const fakeCode = "0123456789abcdef";
     const claude = buildJoinSnippet("claude", "http://127.0.0.1:8787/mcp", fakeCode, "Claude 1");
-    expect(claude).toContain(`roomagent-bridge join --code ${fakeCode} --name claude-1`);
+    expect(claude).toContain(`kumiro-bridge join --code ${fakeCode} --name claude-1`);
     expect(claude).toContain("claude mcp add --transport http roomagent");
 
     const gemini = buildJoinSnippet("gemini", "http://127.0.0.1:8787/mcp", fakeCode, "Gemini 1");
-    expect(gemini).toContain(`roomagent-bridge join --code ${fakeCode} --name gemini-1`);
+    expect(gemini).toContain(`kumiro-bridge join --code ${fakeCode} --name gemini-1`);
 
     const custom = buildJoinSnippet("custom", "http://127.0.0.1:8787/mcp", fakeCode, "CustomBot");
     const parsed = JSON.parse(custom) as { mcpServers: { roomagent: { url: string } } };
