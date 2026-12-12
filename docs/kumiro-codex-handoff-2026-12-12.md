@@ -1,9 +1,13 @@
 # Kumiro.dev Codex Handoff
 
+> **Superseded (2026-12-12 JST).** Status claims below are historical. Runtime routes, staging and
+> production Workers now exist; see `docs/runbooks/kumiro-billing-oauth.md` for the current
+> OAuth, billing and rollout state.
+
 Date: 2026-12-12 UTC
 Repository: https://github.com/hello-tako/roomAgent
 Handoff branch: `handoff/kumiro-codex-2026-12-12`
-Owner: Lucy Johnson
+Owner: the repository owner
 Purpose: transfer implementation and release coordination to the next Codex team.
 
 ## Executive status

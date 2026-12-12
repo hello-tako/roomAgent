@@ -22,6 +22,7 @@ import { applyCors, originDecision, securityHeaders } from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
+import { checkFeature, checkResourceLimit, denialBody } from "./entitlements";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -68,9 +69,13 @@ app.use("*", async (c, next) => {
       c.req.path === "/mcp" ||
       c.req.path === "/access/organizations")
   ) {
+    // With a console Access application configured, every request needs its JWT. Without one
+    // (prod console is public, OAuth login), routes authenticate their own bearer sessions,
+    // but only once OAuth is switched on; until then the edge stays closed (A13).
     const cfg = accessConfig(c.env),
       assertion = c.req.header("cf-access-jwt-assertion");
-    if (!cfg || !assertion || !(await verifyApplicationAccess(assertion, cfg)))
+    const oauthOnly = !cfg && (c.env as Env & { OAUTH_ENABLED?: string }).OAUTH_ENABLED === "1";
+    if (!oauthOnly && (!cfg || !assertion || !(await verifyApplicationAccess(assertion, cfg))))
       return c.json(
         { error: { code: "ACCESS_REQUIRED", message: "Valid application access is required." } },
         401,
@@ -98,6 +103,15 @@ app.use("*", async (c, next) => {
         403,
       );
     }
+  }
+  if (identityPath?.[1]) {
+    const feature = /\/approve-merge$/.test(c.req.path)
+      ? "approve_merge"
+      : /\/rooms\/[^/]+\/memory(?:\/|$)/.test(c.req.path)
+        ? "room_memory"
+        : null;
+    const denial = feature ? await checkFeature(c.env, identityPath[1], feature) : null;
+    if (denial) return c.json(denialBody(requestId, denial), 402);
   }
   const startedAt = Date.now();
   await next();
@@ -410,6 +424,10 @@ app.post("/orgs/:orgId/join", async (c) => {
   if (typeof code !== "string" || !/^[0-9a-f]{64}$/.test(code)) {
     return c.json(invalidBody(requestId), 400);
   }
+  const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
+    excludeEmployeeId: employeeId,
+  });
+  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
   const result = await c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).redeem({
     orgId,
     employeeId,
@@ -471,6 +489,10 @@ app.post("/j/:token", async (c) => {
     .bind(await sha256Hex(token))
     .first<{ org_id: string; employee_id: string }>();
   if (!join) return c.json(notFoundBody(requestId, "Join was not found."), 404);
+  const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
+    excludeEmployeeId: join.employee_id,
+  });
+  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
   const result = await c.env.AGENT.getByName(`agent:${join.org_id}:${join.employee_id}`).redeem({
     orgId: join.org_id,
     employeeId: join.employee_id,
@@ -651,6 +673,10 @@ async function redeemJoin(
   if (!join) {
     return c.json(notFoundBody(requestId, "Join was not found."), 404);
   }
+  const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
+    excludeEmployeeId: join.employee_id,
+  });
+  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
   const result = await c.env.AGENT.getByName(`agent:${join.org_id}:${join.employee_id}`).redeem({
     orgId: join.org_id,
     employeeId: join.employee_id,

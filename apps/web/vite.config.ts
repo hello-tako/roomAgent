@@ -17,6 +17,7 @@ export default defineConfig({
       "/local": api,
       "/access": api,
       "/mcp": api,
+      "/billing": api,
     },
   },
 });

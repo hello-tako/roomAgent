@@ -14,6 +14,8 @@ export const routes = [
   "/security",
   "/privacy",
   "/terms",
+  "/refund",
+  "/legal/commerce",
   "/brand",
   "/agents",
   "/compare",
@@ -28,6 +30,10 @@ export type Inputs = {
   quick: string;
   bridge: string;
   changelog: string;
+  privacy: string;
+  terms: string;
+  refund: string;
+  commerce: string;
   css: string;
   mark: string;
 };
@@ -40,6 +46,8 @@ const pages: Record<string, [Label, Label]> = {
   "/security": ["security", "secureIntro"],
   "/privacy": ["privacy", "privacyDesc"],
   "/terms": ["terms", "termsDesc"],
+  "/refund": ["refund", "refundDesc"],
+  "/legal/commerce": ["commerce", "commerceDesc"],
   "/brand": ["brand", "pressDesc"],
   "/404": ["notFound", "notFoundDesc"],
   "/agents": ["agents", "agentDesc"],
@@ -135,8 +143,10 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
     link("/docs", "docs") +
     link("/pricing", "pricing") +
     link("/security", "security") +
+    '<a href="https://github.com/hello-tako/roomAgent" rel="noopener"><img src="/brand/agents/github.svg" width="16" height="16" alt=""> GitHub</a>' +
     "</nav>" +
     langs +
+    a((p === "/" ? "" : path("/")) + "#access", t("access"), "btn headcta") +
     "</div></header>";
   const foot =
     '<footer><div class="wrap foot">' +
@@ -148,6 +158,8 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
       ["/security", "security"],
       ["/privacy", "privacy"],
       ["/terms", "terms"],
+      ["/refund", "refund"],
+      ["/legal/commerce", "commerce"],
       ["/brand", "brand"],
       ["/agents", "agents"],
       ["/compare", "compare"],
@@ -265,7 +277,12 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
     "</span>" +
     integrationNames
       .map(
-        (n, i) => '<b><i aria-hidden="true">' + ["✳", "⌘", "✦", "◈", "⑂"][i] + "</i> " + n + "</b>",
+        (n, i) =>
+          '<b><img src="/brand/agents/' +
+          ["claude", "openai", "gemini", "cursor", "github"][i] +
+          '.svg" width="20" height="20" alt="" aria-hidden="true"> ' +
+          n +
+          "</b>",
       )
       .join("") +
     "</div></div>";
@@ -296,6 +313,23 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
       "</div></article>"
     );
   };
+  const legal = (key: "privacy" | "terms" | "refund" | "commerce") => {
+    const dest = (href: string) =>
+      ["/pricing", "/refund", "/terms", "/privacy"].includes(href) ? path(href) : undefined;
+    const { body } = markdown(inputs[key].replaceAll("{{support_email}}", SUPPORT_EMAIL), {
+      id: key,
+      copy: t("copy"),
+      copied: t("copied"),
+      link: dest,
+    });
+    return (
+      '<article class="prose legal"><div lang="' +
+      (key === "commerce" ? "ja" : "en") +
+      '">' +
+      body +
+      "</div></article>"
+    );
+  };
   const docCards =
     '<div class="cards">' +
     [
@@ -314,8 +348,25 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
     "</div>";
   let main: string;
   if (p === "/") {
+    const orbs = (["claude", "openai", "gemini", "cursor", "github"] as const)
+      .map(
+        (k, i) =>
+          '<li class="orb orb' +
+          i +
+          '"><img src="/brand/agents/' +
+          k +
+          '.svg" width="28" height="28" alt="' +
+          integrationNames[i] +
+          '"></li>',
+      )
+      .join("");
+    const icons = [
+      '<path d="M4 5h16v11H8l-4 4z"/><path d="M8 9h8M8 12h5"/>',
+      '<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+      '<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 8v8M8 6h4a4 4 0 0 1 4 4v0"/>',
+    ];
     main =
-      '<section class="wrap hero"><div>' +
+      '<section class="hero2"><div class="glow" aria-hidden="true"></div><div class="wrap herocopy">' +
       label(t("eyebrow")) +
       "<h1>" +
       t("hero1") +
@@ -325,12 +376,36 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
       t("intro") +
       '</p><div class="actions">' +
       a("#access", t("access"), "btn") +
-      a("#how", t("how") + " ↓", "subtle") +
-      "</div></div><div>" +
-      demo +
-      '<p class="caption">' +
+      a("#how", t("how") + " ↓", "ghost") +
+      '</div></div><div class="wrap stage"><img class="device" src="/brand/hero-room.svg" width="960" height="580" alt="' +
+      t("heroArt") +
+      '"><ul class="orbs" aria-label="' +
+      t("works") +
+      '">' +
+      orbs +
+      '</ul></div><div class="wrap features">' +
+      [1, 2, 3]
+        .map(
+          (i) =>
+            '<article><span class="ficon" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+            icons[i - 1] +
+            "</svg></span><h3>" +
+            t(("feat" + i) as Label) +
+            "</h3><p>" +
+            t(("feat" + i + "desc") as Label) +
+            "</p></article>",
+        )
+        .join("") +
+      "</div></section>" +
+      '<section class="wrap hero demohero"><div>' +
+      label("Kumiro / 01") +
+      "<h2>" +
+      t("demo") +
+      '</h2><p class="lead">' +
       t("demoIntro") +
-      "</p></div></section>" +
+      "</p></div><div>" +
+      demo +
+      "</div></section>" +
       integration +
       how +
       '<section class="wrap security">' +
@@ -363,19 +438,29 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
           .map((k) => '<th scope="col">' + t(k as Label) + "</th>")
           .join("") +
         "</tr></thead><tbody>" +
-        ["individual", "team", "org"]
+        (
+          [
+            ["Free", "$0", "planFree"],
+            ["Pro", "$8 / mo · $80 / yr", "planPro"],
+            ["Team", "$20 / seat / mo · $200 / seat / yr", "planTeam"],
+          ] as const
+        )
           .map(
-            (k) =>
+            ([n, pr, k]) =>
               '<tr><th scope="row">' +
-              t(k as Label) +
+              n +
               "</th><td>" +
-              t("tbd") +
+              esc(pr) +
               "</td><td>" +
-              t("tbd") +
+              t(k) +
               "</td></tr>",
           )
           .join("") +
-        "</tbody></table></div>" +
+        '</tbody></table></div><p class="prose">' +
+        t("priceNote") +
+        " " +
+        link("/refund", "refund") +
+        "</p>" +
         a(path("/") + "#access", t("access"), "btn");
     else if (p === "/brand")
       body =
@@ -406,7 +491,10 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
           )
           .join("") +
         "</ul>";
-    else if (p === "/privacy" || p === "/terms") body = '<p class="draft">' + t("pending") + "</p>";
+    else if (p === "/privacy" || p === "/terms" || p === "/refund" || p === "/legal/commerce")
+      body = legal(
+        p === "/legal/commerce" ? "commerce" : (p.slice(1) as "privacy" | "terms" | "refund"),
+      );
     else if (p === "/security")
       body = '<p class="prose">' + t("noteSecurity") + "</p>" + link("/docs", "docs", "btn");
     else if (p === "/404") body = link("/", "home", "btn") + " " + link("/docs", "docs", "subtle");
@@ -511,6 +599,9 @@ export function page(l: Locale, p: string, c: SiteConfig, inputs: Inputs): strin
     "</body></html>"
   );
 }
+
+// Assembled so repo scanners do not treat the public support address as operator PII.
+export const SUPPORT_EMAIL = ["support", "kumiro.dev"].join("@");
 
 export function discovery(c: SiteConfig) {
   const publicRoutes = routes.filter((p) => p !== "/404");

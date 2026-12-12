@@ -1,6 +1,4 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { BrandMark } from "../../packages/ui/src/BrandMark";
+import { KUMIRO_MARK as K } from "./src/brand-marks";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -18,6 +16,10 @@ const fontFiles: Record<string, string> = {
   "fonts/mono.woff2":
     "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2",
   "fonts/mono-OFL.txt": "node_modules/@fontsource/jetbrains-mono/LICENSE",
+  "fonts/inter-400.woff2": "node_modules/@fontsource/inter/files/inter-latin-400-normal.woff2",
+  "fonts/inter-600.woff2": "node_modules/@fontsource/inter/files/inter-latin-600-normal.woff2",
+  "fonts/inter-800.woff2": "node_modules/@fontsource/inter/files/inter-latin-800-normal.woff2",
+  "fonts/inter-OFL.txt": "node_modules/@fontsource/inter/LICENSE",
 };
 const css = (
   file("../../packages/brand/src/tokens.css")
@@ -40,8 +42,31 @@ export default defineConfig(({ mode }) => {
     quick: file("../../docs/quickstart-mcp.md"),
     bridge: file("../../docs/bridge.md"),
     changelog: file("../../CHANGELOG.md"),
+    privacy: file("../../docs/legal/privacy.md"),
+    terms: file("../../docs/legal/terms.md"),
+    refund: file("../../docs/legal/refund.md"),
+    commerce: file("../../docs/legal/commerce.md"),
     css,
-    mark: renderToStaticMarkup(createElement(BrandMark, { size: 33 })),
+    mark:
+      '<svg width="33" height="33" viewBox="' +
+      K.viewBox +
+      '" role="img" aria-label="Kumiro"><rect width="1360" height="1360" rx="300" fill="' +
+      K.bg +
+      '"/><g transform="' +
+      K.transform +
+      '" fill="' +
+      K.fg +
+      '"><path d="' +
+      K.d +
+      '"/></g><circle cx="' +
+      K.dotCx +
+      '" cy="' +
+      K.dotCy +
+      '" r="' +
+      K.dotR +
+      '" fill="' +
+      K.dot +
+      '"/></svg>',
   });
   const headers: Record<string, string> = {
     "Content-Security-Policy":

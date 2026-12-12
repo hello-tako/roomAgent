@@ -12,7 +12,7 @@ This branch adds `POST /operator/staging-bootstrap` and staging vars. The Worker
 ACTION = DEPLOY_ROOMAGENT_STAGE_C_STAGING_WORKER
 repository_id = 1410359112
 deployment_sha = exact certified merge SHA, not known yet
-Cloudflare_account_id = ef250a88911fd24073cb73d1c07e0218
+Cloudflare_account_id = <cloudflare-account-id>
 Worker = ai-company-os-api-staging
 config = apps/api/wrangler.staging.jsonc
 D1_database_id = a6b8c2f6-d697-442b-8374-5006246324b2

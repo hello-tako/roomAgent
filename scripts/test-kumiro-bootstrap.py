@@ -20,18 +20,18 @@ class BootstrapTests(unittest.TestCase):
         self.path = Path(self.tmp.name)
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        self.t = {"environment":"prod-kumiro","worker":"kumiro-api","databaseName":"kumiro-db",
+        self.t = {"environment":"prod-kumiro","worker":"kumiro-api","databaseName":"kumiro-prod-db",
                   "databaseId":"11112222-4444-4666-8888-111122223333","accountId":"12"*16,"zoneId":"21"*16}
         site, api = k.names_from_brand()
         self.cfg = {"name":"kumiro-api","vars":{"ENV":"prod-kumiro"},"workers_dev":False,"preview_urls":False,
-              "d1_databases":[{"binding":"DB","database_id":self.t["databaseId"],"database_name":"kumiro-db"}],
-              "r2_buckets":[{"binding":"ARTIFACTS","bucket_name":"kumiro-artifacts"}],
+              "d1_databases":[{"binding":"DB","database_id":self.t["databaseId"],"database_name":"kumiro-prod-db"}],
+              "r2_buckets":[{"binding":"ARTIFACTS","bucket_name":"kumiro-prod-artifacts"}],
               "queues":{key:[{"queue":q} for q in sorted(k.QUEUES)] for key in ("consumers","producers")},
-              "workflows":[{"binding":"PRODUCTION_TASK","name":"kumiro-production-task"}],
+              "workflows":[{"binding":"PRODUCTION_TASK","name":"kumiro-prod-production-task"}],
               "durable_objects":{"bindings":[{"name":n.upper(),"class_name":n+"DO"} for n in ("Organization","Room","Agent","Task","Artifact")]},
               "routes":[{"pattern":api,"custom_domain":True}]}
         for entry in self.cfg["queues"]["producers"]:
-            entry["binding"] = entry["queue"].removeprefix("kumiro-").upper().replace("-","_")
+            entry["binding"] = entry["queue"].removeprefix("kumiro-prod-").upper().replace("-","_")
         self.ev = {"identity":{key:v for key,v in self.t.items() if key!="environment"} | {"zoneName":site},
                    "schema":[],"foreign_keys":[],"ledger":{"absent":True},
                    "firstState":dict.fromkeys(("human_users","organizations","platform_admins","human_identities"),0)}
@@ -97,10 +97,13 @@ class BootstrapTests(unittest.TestCase):
         cfg=d.load_jsonc(path)
         require_db = cfg["d1_databases"][0]
         self.assertEqual(require_db["binding"],"DB")
-        # The proposal is bound to the exact approved empty non-production D1.
-        # Never accept an arbitrary or live-looking identifier in this fixture.
-        self.assertEqual(require_db["database_id"], "013c1306-80ae-4de4-a6bd-3891916f41a8")
+        # Production binds the dedicated production D1 (PR #51); the staging config keeps the
+        # approved non-production D1. The rest of this test runs on a local synthetic copy.
+        self.assertEqual(require_db["database_name"], "kumiro-prod-db")
+        staging = d.load_jsonc(k.ROOT/"apps/api/wrangler.kumiro.staging.jsonc")["d1_databases"][0]
+        self.assertEqual(staging["database_id"], "013c1306-80ae-4de4-a6bd-3891916f41a8")
         require_db["database_id"]=self.t["databaseId"]
+        require_db["database_name"]=self.t["databaseName"]
         manifest=json.loads(d.MANIFEST.read_text())
         raw=sqlite3.connect(":memory:")
         self.addCleanup(raw.close)

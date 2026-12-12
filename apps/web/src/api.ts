@@ -18,6 +18,48 @@ export function makeIdempotencyKey(prefix = "web"): string {
   return `${prefix}_${id}`.slice(0, 48);
 }
 
+let cachedAssertion: { token: string; until: number } | null = null;
+
+/** Seconds-since-epoch `exp` of a JWT, read without trusting it (the API verifies it). */
+export function jwtExpiry(token: string): number | null {
+  const part = token.split(".")[1];
+  if (!part) return null;
+  try {
+    const json = JSON.parse(atob(part.replaceAll("-", "+").replaceAll("_", "/"))) as {
+      exp?: unknown;
+    };
+    return typeof json.exp === "number" ? json.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The console is behind a Cloudflare Access application but the API host is not, so Access
+ * never adds its token to API requests. The console Worker returns this request's token from
+ * its own origin; null when the console is not behind Access (OAuth-only deployments).
+ */
+export async function accessAssertion(now = Date.now()): Promise<string | null> {
+  if (cachedAssertion && cachedAssertion.until > now) return cachedAssertion.token;
+  cachedAssertion = null;
+  if (typeof window === "undefined") return null;
+  try {
+    const response = await fetch("/__access/assertion", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { assertion?: unknown };
+    if (typeof body.assertion !== "string" || !body.assertion) return null;
+    const exp = jwtExpiry(body.assertion);
+    const until = Math.min(now + 5 * 60_000, exp ? exp * 1000 - 30_000 : now + 60_000);
+    if (until > now) cachedAssertion = { token: body.assertion, until };
+    return body.assertion;
+  } catch {
+    return null;
+  }
+}
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -25,9 +67,17 @@ async function requestJson<T>(
     body?: unknown;
     auth?: boolean;
     idempotencyKey?: string;
+    /** Header name the route reads the idempotency key from (billing uses `idempotency-key`). */
+    idempotencyHeader?: "x-idempotency-key" | "idempotency-key";
+    /** Forward the console's Cloudflare Access application token (invited-identity routes). */
+    access?: boolean;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
+  if (options.access) {
+    const assertion = await accessAssertion();
+    if (assertion) headers["cf-access-jwt-assertion"] = assertion;
+  }
   if (options.auth !== false) {
     const human = getHuman();
     if (!human) {
@@ -36,7 +86,7 @@ async function requestJson<T>(
     headers.authorization = `Bearer ${human.token}`;
   }
   if (options.idempotencyKey) {
-    headers["x-idempotency-key"] = options.idempotencyKey;
+    headers[options.idempotencyHeader ?? "x-idempotency-key"] = options.idempotencyKey;
   }
   let payload: string | undefined;
   if (options.body !== undefined) {
@@ -104,7 +154,7 @@ export function bootstrapLocalFixture(idempotencyKey = makeIdempotencyKey("fixtu
 export function listAccessOrganizations() {
   return requestJson<{
     organizations: Array<{ id: string; name: string; status: string }>;
-  }>("/access/organizations", { auth: false });
+  }>("/access/organizations", { auth: false, access: true });
 }
 
 export function createHumanSession(orgId: string) {
@@ -116,6 +166,7 @@ export function createHumanSession(orgId: string) {
   }>(`/orgs/${encodeURIComponent(orgId)}/human-sessions`, {
     method: "POST",
     auth: false,
+    access: true,
   });
 }
 
@@ -541,6 +592,7 @@ export function createInvitedWorkspace(name: string) {
   return requestJson<{ id: string; name: string; status: string }>("/access/organizations", {
     method: "POST",
     auth: false,
+    access: true,
     body: { name },
     idempotencyKey: makeIdempotencyKey("workspace"),
   });
@@ -583,4 +635,229 @@ export async function prepareOnboardingAgent(orgId: string, displayName: string,
     idempotencyKey: retryKey + "_binding",
   });
   return person;
+}
+
+/* ---------- Billing (apps/api/src/billing-route.ts contract) ---------- */
+
+export interface BillingPlan {
+  code: string;
+  tier: string;
+  name: string;
+  interval: string | null;
+  price_label: string | null;
+  seat_based: boolean;
+  min_seats: number;
+  max_seats: number;
+  trial_days: number;
+  available: boolean;
+  limits: Record<string, unknown>;
+}
+
+export interface OrgBilling {
+  billing_enabled: boolean;
+  plan_code: string;
+  tier: string;
+  status: string;
+  seats: number | null;
+  current_period_end: string | null;
+  grace_until: string | null;
+  can_manage: boolean;
+  usage: Record<string, unknown>;
+}
+
+const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const obj = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+const titleCase = (v: string) => v.charAt(0).toUpperCase() + v.slice(1);
+
+/** One row of `GET /billing/plans`: `{code, tier, interval, seat_based, …, price}`. */
+export function normalizePlan(raw: unknown): BillingPlan | null {
+  const r = obj(raw);
+  if (!r) return null;
+  const code = str(r.code) ?? str(r.plan_code);
+  if (!code) return null;
+  const tier = str(r.tier) ?? code.split("_")[0] ?? code;
+  const interval = str(r.interval) ?? str(r.billing_interval);
+  const shownInterval = interval && interval !== "none" ? interval : null;
+  const seatBased = r.seat_based === true;
+  const price = obj(r.price);
+  const amount = num(price?.amount_cents) ?? num(r.price_cents);
+  const currency = str(price?.currency) ?? str(r.currency) ?? "USD";
+  const label =
+    amount === null
+      ? null
+      : amount === 0
+        ? "$0"
+        : `${(amount / 100).toLocaleString("en-US", { style: "currency", currency })}${
+            seatBased ? " / seat" : ""
+          }${shownInterval ? ` / ${shownInterval}` : ""}`;
+  return {
+    code,
+    tier,
+    name:
+      str(r.name) ??
+      `${titleCase(tier)}${shownInterval ? ` ${shownInterval === "year" ? "yearly" : "monthly"}` : ""}`,
+    interval: shownInterval,
+    price_label: label,
+    seat_based: seatBased,
+    min_seats: num(r.min_seats) ?? 1,
+    max_seats: num(r.max_seats) ?? 1,
+    trial_days: num(r.trial_days) ?? 0,
+    available: r.available !== false,
+    limits: obj(r.limits) ?? {},
+  };
+}
+
+export async function listBillingPlans(): Promise<BillingPlan[]> {
+  const res = await requestJson<Record<string, unknown>>("/billing/plans", { auth: false });
+  const list = Array.isArray(res.plans) ? res.plans : [];
+  return list.map(normalizePlan).filter((p): p is BillingPlan => p !== null);
+}
+
+/** `GET /orgs/{org}/billing` → `{billing_enabled, can_manage, plan: {...}, usage}`. */
+export function normalizeOrgBilling(res: Record<string, unknown>): OrgBilling {
+  const plan = obj(res.plan) ?? {};
+  const code = str(plan.code) ?? "free";
+  return {
+    billing_enabled: res.billing_enabled === true,
+    plan_code: code,
+    tier: str(plan.tier) ?? code.split("_")[0] ?? code,
+    status: str(plan.status) ?? "active",
+    seats: num(plan.seats),
+    current_period_end: str(plan.current_period_end),
+    grace_until: str(plan.grace_until),
+    can_manage: res.can_manage === true,
+    usage: obj(res.usage) ?? {},
+  };
+}
+
+export async function getOrgBilling(orgId: string): Promise<OrgBilling> {
+  return normalizeOrgBilling(
+    await requestJson<Record<string, unknown>>(`/orgs/${encodeURIComponent(orgId)}/billing`),
+  );
+}
+
+/** Only an https URL returned by the API is followed; a return page never grants access. */
+function safeRedirect(raw: unknown): string {
+  const url = str(raw);
+  if (!url) throw new ApiError(502, "BILLING_URL_MISSING", "Billing did not return a link.");
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:")
+    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an unsafe link.");
+  return parsed.href;
+}
+
+export async function startBillingCheckout(orgId: string, planCode: string, seats?: number) {
+  const res = await requestJson<Record<string, unknown>>("/billing/checkout", {
+    method: "POST",
+    body: seats
+      ? { org_id: orgId, plan_code: planCode, seats }
+      : { org_id: orgId, plan_code: planCode },
+    idempotencyKey: makeIdempotencyKey("checkout"),
+    idempotencyHeader: "idempotency-key",
+  });
+  return safeRedirect(res.checkout_url);
+}
+
+export async function openBillingPortal(orgId: string) {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/billing/portal`,
+    { method: "POST" },
+  );
+  return safeRedirect(res.url);
+}
+
+export function updateBillingSeats(orgId: string, seats: number) {
+  return requestJson<Record<string, unknown>>(`/orgs/${encodeURIComponent(orgId)}/billing/seats`, {
+    method: "POST",
+    body: { seats },
+  });
+}
+
+/* ---------- OAuth sign-in (apps/api/src/oauth-route.ts contract) ---------- */
+
+export type OAuthProvider = "google" | "github";
+export const OAUTH_PROVIDERS: OAuthProvider[] = ["google", "github"];
+export const OAUTH_CALLBACK_PATH = "/auth/callback";
+
+export function isOAuthProvider(value: unknown): value is OAuthProvider {
+  return value === "google" || value === "github";
+}
+
+/** Full-page navigation target; the API only accepts a return_to on the console origin. */
+export function oauthStartUrl(provider: OAuthProvider, origin = window.location.origin): string {
+  return apiHref(
+    `/oauth/${provider}/start?return_to=${encodeURIComponent(origin + OAUTH_CALLBACK_PATH)}`,
+  );
+}
+
+/** Routes answer 404 OAUTH_DISABLED while the flag is off; 401 means on, no pending sign-in. */
+export async function oauthEnabled(): Promise<boolean> {
+  try {
+    await requestJson("/oauth/github/workspaces", { auth: false });
+    return true;
+  } catch (error) {
+    return error instanceof ApiError && error.status !== 404 && error.status < 500;
+  }
+}
+
+export interface OAuthWorkspaces {
+  link_required: boolean;
+  display_name?: string | null;
+  workspaces: Array<{ id: string; name: string; status: string }>;
+  can_create: boolean;
+}
+
+export interface OAuthSessionResponse {
+  workspace_id: string;
+  session_id: string;
+  token: string;
+  expires_at: string;
+  token_type: string;
+  workspace?: { id: string; name: string };
+  linked?: boolean;
+}
+
+export function listOAuthWorkspaces(provider: OAuthProvider) {
+  return requestJson<OAuthWorkspaces>(`/oauth/${provider}/workspaces`, { auth: false });
+}
+
+export function createOAuthSession(provider: OAuthProvider, workspaceId: string) {
+  return requestJson<OAuthSessionResponse>(`/oauth/${provider}/session`, {
+    method: "POST",
+    auth: false,
+    body: { workspace_id: workspaceId },
+  });
+}
+
+export function createOAuthWorkspace(provider: OAuthProvider, name: string) {
+  return requestJson<OAuthSessionResponse>(`/oauth/${provider}/workspace`, {
+    method: "POST",
+    auth: false,
+    body: { name },
+  });
+}
+
+/** Explicit link of this provider identity to the already signed-in (Access) user. */
+export async function linkOAuthIdentity(
+  provider: OAuthProvider,
+  workspaceId: string,
+  bearer: string,
+) {
+  const response = await fetch(apiHref(`/oauth/${provider}/link`), {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ workspace_id: workspaceId }),
+  });
+  const body = (await response.json().catch(() => null)) as
+    (OAuthSessionResponse & { error?: { code?: string; message?: string } }) | null;
+  if (!response.ok || !body?.token)
+    throw new ApiError(
+      response.status,
+      body?.error?.code ?? "REQUEST_FAILED",
+      body?.error?.message ?? `Request failed (${response.status})`,
+    );
+  return body;
 }

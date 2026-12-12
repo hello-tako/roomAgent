@@ -108,6 +108,14 @@
     {
       "name": "0027_billing_runtime.sql",
       "sha256": "81d564f61dad241d1d96842bf1e30a16fabb13cb4625854687858f58f8469e30"
+    },
+    {
+      "name": "0028_billing_plans.sql",
+      "sha256": "e8c381c309e680e6c091c0716ed298694f2880573cefbb7bc9a4a4da2144f8e7"
+    },
+    {
+      "name": "0029_oauth_pending_logins.sql",
+      "sha256": "dc98a2b2570fa8c92c52f9254127493667ccc6b3add3b3d80790c5c8bb1f1a26"
     }
   ]
 }

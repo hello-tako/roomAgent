@@ -12,6 +12,12 @@ export const origins = {
     ADMIN_URL: "https://admin-staging.tungjp.store",
     API_URL: "https://api-staging.tungjp.store",
   },
+  "staging-kumiro": {
+    SITE_URL: "https://staging.kumiro.dev",
+    CONSOLE_URL: "https://console-staging.kumiro.dev",
+    ADMIN_URL: "https://admin-staging.kumiro.dev",
+    API_URL: "https://api-staging.kumiro.dev",
+  },
   "prod-kumiro": {
     SITE_URL: "https://kumiro.dev",
     CONSOLE_URL: "https://console.kumiro.dev",
@@ -25,7 +31,13 @@ export function brandUrls(env: BrandEnvironment) {
 }
 
 export function brandEnvironment(value: unknown, development = false): BrandEnvironment {
-  if (value === "local" || value === "staging" || value === "prod-kumiro") return value;
+  if (
+    value === "local" ||
+    value === "staging" ||
+    value === "staging-kumiro" ||
+    value === "prod-kumiro"
+  )
+    return value;
   if (value !== undefined && value !== "") throw new Error("Unknown brand environment");
   return development ? "local" : "staging";
 }

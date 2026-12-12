@@ -1,6 +1,7 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CreditCard,
   Cpu,
   Hash,
   Kanban,
@@ -42,11 +43,11 @@ import { CommandPalette } from "./components/CommandPalette";
 import { JoinCodeModal } from "./components/JoinCodeModal";
 import { RoomTimeline } from "./components/RoomTimeline";
 import { TaskBoard } from "./components/TaskBoard";
-import { AgentAvatar, BrandMark, RuntimeBadge } from "./components/ui/Primitives";
+import { AgentAvatar, BrandMark } from "./components/ui/Primitives";
 import { resolveAgentBrand, type AgentBrandId } from "./lib/agent-brands";
 import { useTheme } from "./lib/theme";
 import { useToast } from "./lib/toast";
-import { AuthPages } from "./pages/AuthPages";
+import { AuthPages, OAuthCallback } from "./pages/AuthPages";
 import {
   clearHuman,
   getHuman,
@@ -61,6 +62,9 @@ const AdminConsolePage = lazy(() =>
 );
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const BillingPage = lazy(() =>
+  import("./pages/BillingPage").then((m) => ({ default: m.BillingPage })),
 );
 const OnboardingWizardPage = lazy(() =>
   import("./pages/OnboardingWizardPage").then((m) => ({ default: m.OnboardingWizardPage })),
@@ -97,6 +101,10 @@ export function App() {
   if (!session) {
     return (
       <Routes>
+        <Route
+          path="/auth/callback"
+          element={<OAuthCallback onSignedIn={() => setSessionExpiredNotice(false)} />}
+        />
         <Route
           path="/login"
           element={
@@ -284,14 +292,14 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                       setMobileNavOpen(false);
                     }}
                     className={({ isActive }) =>
-                      `flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[13.5px] no-underline transition-colors ${
+                      `flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[14px] no-underline transition-colors ${
                         isActive
-                          ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
+                          ? "bg-[var(--accent-soft)] font-semibold text-[var(--text-primary)] shadow-[inset_0_0_0_1px_var(--accent-border)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       }`
                     }
                   >
-                    <Hash className="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]" />
+                    <Hash className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                     <span className="truncate">{room.name}</span>
                   </NavLink>
                 </li>
@@ -371,6 +379,23 @@ function ConsoleShell({ session }: { session: HumanSession }) {
             </li>
             <li>
               <NavLink
+                to="/billing"
+                data-testid="nav-billing"
+                onClick={() => setMobileNavOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[13px] no-underline transition-colors ${
+                    isActive
+                      ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`
+                }
+              >
+                <CreditCard className="h-3.5 w-3.5 shrink-0 text-[var(--text-subtle)]" />
+                <span>Billing</span>
+              </NavLink>
+            </li>
+            <li>
+              <NavLink
                 to="/onboarding"
                 data-testid="nav-onboarding"
                 onClick={() => setMobileNavOpen(false)}
@@ -392,7 +417,9 @@ function ConsoleShell({ session }: { session: HumanSession }) {
         {/* Agents online list with canonical logos & runtime badges */}
         <div>
           <div className="mb-2 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
-            <span>Agents ({employees.length})</span>
+            <span>
+              Agents online ({employees.filter((e) => e.online).length}/{employees.length})
+            </span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -414,52 +441,42 @@ function ConsoleShell({ session }: { session: HumanSession }) {
           </div>
 
           <div className="space-y-1">
-            {employees.map((emp) => {
-              const leasesCount = leaseCountByEmployee.get(emp.id) ?? 0;
-              const brand = resolveAgentBrand(emp.display_name, emp.id);
-              return (
-                <div
-                  key={emp.id}
-                  onClick={() => setFleetDeckOpen(true)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") setFleetDeckOpen(true);
-                  }}
-                  className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-                >
-                  <AgentAvatar
-                    employeeId={emp.id}
-                    name={emp.display_name}
-                    size="sm"
-                    showOnlineRing={emp.online}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+            {[...employees]
+              .sort((a, b) => Number(b.online) - Number(a.online))
+              .map((emp) => {
+                const leasesCount = leaseCountByEmployee.get(emp.id) ?? 0;
+                const brand = resolveAgentBrand(emp.display_name, emp.id);
+                return (
+                  <div
+                    key={emp.id}
+                    onClick={() => setFleetDeckOpen(true)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") setFleetDeckOpen(true);
+                    }}
+                    className="group flex cursor-pointer items-center gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <AgentAvatar
+                      employeeId={emp.id}
+                      name={emp.display_name}
+                      size="md"
+                      showOnlineRing={emp.online}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]">
                         {emp.display_name}
-                      </span>
-                      <RuntimeBadge brand={brand} />
+                      </div>
+                      <div className="truncate text-[11.5px] text-[var(--text-muted)]">
+                        {brand.shortName}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                      <span
-                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: emp.online
-                            ? "var(--status-success)"
-                            : "var(--status-idle)",
-                        }}
-                      />
-                      <span>{brand.shortName}</span>
-                      <span>·</span>
-                      <span>
-                        {leasesCount} {leasesCount === 1 ? "lease" : "leases"}
-                      </span>
-                    </div>
+                    <span className="shrink-0 text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                      {leasesCount} {leasesCount === 1 ? "lease" : "leases"}
+                    </span>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         </div>
       </div>
@@ -563,7 +580,9 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                   ? "Admin Control Center"
                   : location.pathname.startsWith("/settings")
                     ? "Console Settings"
-                    : "Workspace Onboarding"}
+                    : location.pathname.startsWith("/billing")
+                      ? "Billing"
+                      : "Workspace Onboarding"}
               </div>
             )}
           </div>
@@ -769,6 +788,10 @@ function ConsoleShell({ session }: { session: HumanSession }) {
                     onOpenFleetDeck={() => setFleetDeckOpen(true)}
                   />
                 }
+              />
+              <Route
+                path="/billing"
+                element={<BillingPage orgId={session.orgId} isOwner={isOwner} />}
               />
               <Route
                 path="/onboarding"

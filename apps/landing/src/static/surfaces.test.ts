@@ -4,7 +4,7 @@ import { describe, it, expect } from "vitest";
 import { config } from "./config";
 import { locales, translate } from "./copy";
 import { markdown } from "./markdown";
-import { routes, loc, htmlPath, page, discovery, type Inputs } from "./site";
+import { SUPPORT_EMAIL, routes, loc, htmlPath, page, discovery, type Inputs } from "./site";
 import { brandUrls } from "../../../../packages/domain/src/brand";
 
 const inputs: Inputs = {
@@ -13,6 +13,10 @@ const inputs: Inputs = {
   quick: readFileSync(new URL("../../../../docs/quickstart-mcp.md", import.meta.url), "utf8"),
   bridge: readFileSync(new URL("../../../../docs/bridge.md", import.meta.url), "utf8"),
   changelog: readFileSync(new URL("../../../../CHANGELOG.md", import.meta.url), "utf8"),
+  privacy: readFileSync(new URL("../../../../docs/legal/privacy.md", import.meta.url), "utf8"),
+  terms: readFileSync(new URL("../../../../docs/legal/terms.md", import.meta.url), "utf8"),
+  refund: readFileSync(new URL("../../../../docs/legal/refund.md", import.meta.url), "utf8"),
+  commerce: readFileSync(new URL("../../../../docs/legal/commerce.md", import.meta.url), "utf8"),
 };
 const c = config({ VITE_BRAND_ENV: "local" });
 describe("static surfaces", () => {
@@ -94,9 +98,10 @@ describe("static surfaces", () => {
   });
   it("never advertises a made-up price or finalized agreement; 404 is not indexed", () => {
     for (const l of locales)
-      for (const p of ["/terms", "/privacy"])
-        expect(page(l, p, c, inputs)).toContain(translate(l, "pending"));
-    expect(page("en", "/pricing", c, inputs)).not.toMatch(/\$\d+|priceCurrency|"offers"/);
+      for (const p of ["/terms", "/privacy", "/refund", "/legal/commerce"])
+        expect(page(l, p, c, inputs)).toContain(SUPPORT_EMAIL);
+    expect(page("en", "/pricing", c, inputs)).toContain("$8 / mo");
+    expect(page("en", "/pricing", c, inputs)).toContain("$20 / seat / mo");
     expect(page("ja", "/404", c, inputs)).toContain('content="noindex,follow"');
   });
   it("all discovery files use SITE_URL and exclude error pages", () => {

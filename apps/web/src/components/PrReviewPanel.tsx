@@ -29,6 +29,7 @@ import {
 import { evaluateMergeGate, formatMergeServerError, type ArtifactRow } from "../lib/merge-gate";
 import { formatRelativeTime } from "../lib/time";
 import { useToast } from "../lib/toast";
+import { BrandGlyph } from "./ui/BrandGlyph";
 import { AgentAvatar, ConfirmDialog, ErrorBanner, StatusPill } from "./ui/Primitives";
 
 interface PrReviewPanelProps {
@@ -473,6 +474,7 @@ export function PrReviewPanel({
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
+                <BrandGlyph id="github" size={14} />
                 GitHub
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>

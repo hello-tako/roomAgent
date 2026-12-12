@@ -20,7 +20,7 @@ test("operator console smoke: create room, join code, realtime message, approve,
 
   // 2. Create a one-time join code and verify snippets + TTL countdown appear
   await page.getByRole("button", { name: "Generate join code" }).click();
-  await expect(page.getByRole("dialog", { name: "Generate join code" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: /Invite an agent/ })).toBeVisible();
   await page.getByRole("button", { name: "Create one-time join code" }).click();
   const codeText = await page.getByTestId("join-code-value").textContent();
   expect(codeText?.trim()).toMatch(/^[0-9a-f]{64}$/);
@@ -51,7 +51,7 @@ test("operator console smoke: create room, join code, realtime message, approve,
   await page.getByRole("button", { name: "New task" }).click();
   await page.getByLabel("Task title").fill("Smoke verification task");
   await page.getByLabel("Task objective").fill("Verify task board and approval panel.");
-  await page.getByRole("button", { name: "Create task" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Create task", exact: true }).click();
   await expect(page.getByTestId("task-detail-state")).toBeVisible();
 });
 
@@ -78,7 +78,7 @@ test("ui v1 workflow: room chat, task creation, invite modal countdown, Cmd+K pa
   await page.getByRole("button", { name: "New task" }).click();
   await page.getByLabel("Task title").fill("UI V1 Kanban task");
   await page.getByLabel("Task objective").fill("Verify Kanban and File Leases map.");
-  await page.getByRole("button", { name: "Create task" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Create task", exact: true }).click();
   await expect(page.getByTestId("task-detail-state")).toBeVisible();
 
   // 4. Open Invite Agent modal and verify bridge command + TTL countdown

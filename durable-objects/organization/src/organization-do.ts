@@ -102,6 +102,8 @@ const SEVERITIES = new Set(["low", "medium", "high", "critical"]);
 const JOIN_WINDOW_MS = 60_000;
 const JOIN_FAILURE_LIMIT = 5;
 const HUMAN_ACCESS_SESSION_MAX_SECONDS = 900;
+// OAuth console sessions: one sign-in lasts a working day; revocable like every session.
+const HUMAN_OAUTH_SESSION_MAX_SECONDS = 8 * 3600;
 
 type JoinRow = {
   id: string;
@@ -190,6 +192,15 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     oauthIdentityId: string;
     ttlSeconds: number;
   }) {
+    // M5: the explicit tenant boundary check runs before any database read.
+    if (this.boundary(command.orgId)) {
+      return {
+        decision: "DENY" as const,
+        reason: "TENANT_BOUNDARY",
+        token: null,
+        sessionId: null,
+      };
+    }
     if (!/^oauth_[0-9a-f]{32}$/.test(command.oauthIdentityId)) {
       return {
         decision: "DENY" as const,
@@ -219,7 +230,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return this.issueSession(
       { orgId: command.orgId, actorType: "human", actorId: command.userId },
       command.ttlSeconds,
-      HUMAN_ACCESS_SESSION_MAX_SECONDS,
+      HUMAN_OAUTH_SESSION_MAX_SECONDS,
       null,
       "trusted_rpc",
       command.oauthIdentityId,

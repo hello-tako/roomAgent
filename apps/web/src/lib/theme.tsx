@@ -13,11 +13,7 @@ function detectInitialTheme(): ThemeMode {
   } catch {
     // ignore storage errors
   }
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    if (window.matchMedia("(prefers-color-scheme: light)").matches) {
-      return "light";
-    }
-  }
+  // Kumiro's console is designed dark-first; light stays one toggle away.
   return "dark";
 }
 

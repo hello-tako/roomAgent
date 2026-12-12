@@ -1,4 +1,3 @@
-// Configuration proposal only. Uses the approved empty non-production D1 binding. No account IDs or live publication resources.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "kumiro-api",
@@ -12,8 +11,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "kumiro-db",
-      "database_id": "013c1306-80ae-4de4-a6bd-3891916f41a8",
+      "database_name": "kumiro-prod-db",
+      "database_id": "9cb5c312-a968-4843-802e-f3eee6ff9ad6",
       "migrations_dir": "../../migrations",
     },
   ],
@@ -66,13 +65,13 @@
   "r2_buckets": [
     {
       "binding": "ARTIFACTS",
-      "bucket_name": "kumiro-artifacts",
+      "bucket_name": "kumiro-prod-artifacts",
     },
   ],
   "workflows": [
     {
       "binding": "PRODUCTION_TASK",
-      "name": "kumiro-production-task",
+      "name": "kumiro-prod-production-task",
       "class_name": "ProductionTaskWorkflow",
     },
   ],
@@ -80,36 +79,36 @@
     "producers": [
       {
         "binding": "DOMAIN_EVENTS",
-        "queue": "kumiro-domain-events",
+        "queue": "kumiro-prod-domain-events",
       },
       {
         "binding": "AGENT_DELIVERY",
-        "queue": "kumiro-agent-delivery",
+        "queue": "kumiro-prod-agent-delivery",
       },
       {
         "binding": "DEAD_LETTER",
-        "queue": "kumiro-dead-letter",
+        "queue": "kumiro-prod-dead-letter",
       },
     ],
     "consumers": [
       {
-        "queue": "kumiro-domain-events",
+        "queue": "kumiro-prod-domain-events",
         "max_batch_size": 10,
         "max_batch_timeout": 0,
         "max_retries": 2,
         "retry_delay": 30,
-        "dead_letter_queue": "kumiro-dead-letter",
+        "dead_letter_queue": "kumiro-prod-dead-letter",
       },
       {
-        "queue": "kumiro-agent-delivery",
+        "queue": "kumiro-prod-agent-delivery",
         "max_batch_size": 10,
         "max_batch_timeout": 0,
         "max_retries": 2,
         "retry_delay": 30,
-        "dead_letter_queue": "kumiro-dead-letter",
+        "dead_letter_queue": "kumiro-prod-dead-letter",
       },
       {
-        "queue": "kumiro-dead-letter",
+        "queue": "kumiro-prod-dead-letter",
         "max_batch_size": 10,
         "max_batch_timeout": 0,
         "max_retries": 0,
@@ -118,6 +117,9 @@
   },
   "vars": {
     "ENV": "prod-kumiro",
+    "OAUTH_ENABLED": "0",
+    "BILLING_ENABLED": "0",
+    "OAUTH_REDIRECT_BASE": "https://api.kumiro.dev",
     "WEB_ORIGIN": "https://console.kumiro.dev",
     "ADMIN_ORIGIN": "https://admin.kumiro.dev",
     "LANDING_ORIGIN": "https://kumiro.dev",

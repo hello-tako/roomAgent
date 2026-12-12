@@ -140,6 +140,12 @@ describe("platform admin Hono routes on local workerd and D1", () => {
     await env.DB.prepare("DELETE FROM platform_admins WHERE email=?").bind(email).run();
     expect((await call("overview", { jwt: token })).status).toBe(403);
   });
+  it("A13 accepts an unset console ACCESS_AUD (prod) and still rejects console tokens", async () => {
+    await allow();
+    const prod = { ACCESS_AUD: undefined } as Partial<Env>;
+    expect((await call("me", { jwt: token, bindings: prod })).status).toBe(200);
+    expect((await call("me", { jwt: lowToken, bindings: prod })).status).toBe(403);
+  });
   it("returns explicit metadata only; no browsable room-content or emergency GET route", async () => {
     await allow();
     for (const path of [

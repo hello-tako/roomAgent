@@ -11,6 +11,7 @@
     "vite.config.ts",
     "playwright.config.ts",
     "worker.ts",
-    "worker.kumiro.ts"
+    "worker.kumiro.ts",
+    "worker.kumiro.staging.ts"
   ]
 }

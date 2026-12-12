@@ -5,7 +5,7 @@ import { resolveAgentBrand, type AgentBrandSpec } from "../../lib/agent-brands";
 import { getInitials } from "../../lib/agent-colors";
 import { AgentBrandLogo } from "./AgentLogos";
 
-export { BrandMark } from "../../../../../packages/ui/src/BrandMark";
+export { BrandMark } from "./KumiroMark";
 
 /**
  * Rich Agent Avatar that automatically detects known agent identities

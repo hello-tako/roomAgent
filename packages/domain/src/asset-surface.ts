@@ -1,8 +1,11 @@
-import { brandUrls } from "./brand";
+import { brandUrls, type BrandEnvironment } from "./brand";
 type Surface = "landing" | "console" | "admin";
+/** Same-origin console path that returns the Access application token for this request. */
+export const ACCESS_ASSERTION_PATH = "/__access/assertion";
+const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
-export function assetSurface(surface: Surface) {
-  const urls = brandUrls("prod-kumiro"),
+export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kumiro") {
+  const urls = brandUrls(env),
     site = new URL(urls.SITE_URL),
     expected =
       surface === "landing"
@@ -42,6 +45,26 @@ export function assetSurface(surface: Surface) {
           headers: { ...base, location: site.origin + url.pathname + url.search },
         });
       if (url.origin !== expected) return new Response("Not found", { status: 404, headers: base });
+      // The console sits behind a Cloudflare Access application; the API host does not, so the
+      // edge-injected application token is handed to same-origin script, which forwards it to
+      // the API (which verifies signature, audience and the invited identity). No CORS headers:
+      // other origins cannot read it.
+      if (surface === "console" && url.pathname === ACCESS_ASSERTION_PATH) {
+        const assertion = request.headers.get("cf-access-jwt-assertion");
+        const valid = !!assertion && assertion.length <= 8192 && JWT_SHAPE.test(assertion);
+        return new Response(
+          request.method === "GET" ? JSON.stringify({ assertion: valid ? assertion : null }) : null,
+          {
+            status: request.method === "GET" ? (valid ? 200 : 404) : 405,
+            headers: {
+              ...base,
+              "content-type": "application/json",
+              "cache-control": "private, no-store",
+              "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+            },
+          },
+        );
+      }
       if (!["GET", "HEAD"].includes(request.method))
         return new Response(null, { status: 405, headers: { ...base, allow: "GET, HEAD" } });
       const asset = await env.ASSETS.fetch(request),

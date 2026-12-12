@@ -124,23 +124,9 @@ class D1PreflightTests(unittest.TestCase):
         report = verify(evidence(db))
         self.assertEqual(report["result"], "PASS", report["gates"])
         self.assertEqual(report["classification"], "PARTIALLY_MIGRATED_DATABASE")
-        self.assertEqual(
-            report["pending"],
-            [
-                "0016_leases.sql",
-                "0017_role_permissions_m4.sql",
-                "0018_normalize_lease_repo_slugs.sql",
-                "0019_github_app_gate.sql",
-                "0020_task_plans.sql",
-                "0021_agent_recovery.sql",
-                "0022_room_memory.sql",
-                "0023_kumiro_platform.sql",
-                "0024_typed_task_handoffs.sql",
-                "0025_billing_oauth.sql",
-                "0026_oauth_workspace_links.sql",
-                "0027_billing_runtime.sql",
-            ],
-        )
+        # Derived from the migrations directory so new forward migrations never need a test edit.
+        self.assertEqual(report["pending"], NAMES[15:])
+        self.assertEqual(report["pending"][0], "0016_leases.sql")
         for path in FILES[15:]:
             db.executescript(path.read_text())
             db.execute("INSERT INTO d1_migrations (name) VALUES (?)", (path.name,))

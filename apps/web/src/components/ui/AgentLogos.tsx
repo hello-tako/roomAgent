@@ -1,102 +1,21 @@
 import { useId } from "react";
+import { BrandGlyph } from "./BrandGlyph";
+import type { BrandMarkId } from "./brand-marks";
+
+/** Agent ids drawn with their vendor's official mark (see docs/design/brand-logos.md). */
+const OFFICIAL_MARK: Partial<Record<AgentBrandId, BrandMarkId>> = {
+  claude: "claude",
+  codex: "openai",
+  gemini: "gemini",
+  cursor: "cursor",
+  custom: "mcp",
+};
 import {
   AGENT_BRAND_CATALOG,
   resolveAgentBrand,
   type AgentBrandId,
   type AgentBrandSpec,
 } from "../../lib/agent-brands";
-
-/**
- * Bespoke Kumiro master brand mark:
- * An isometric Nexus Cube inside an orbital control ring with a glowing violet-cyan core.
- */
-export function RoomAgentBrandLogo({
-  size = 28,
-  animated = true,
-}: {
-  size?: number;
-  animated?: boolean;
-}) {
-  const uid = useId();
-  return (
-    <span
-      aria-hidden="true"
-      style={{ width: size, height: size }}
-      className="relative inline-flex shrink-0 items-center justify-center select-none"
-    >
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 36 36"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <defs>
-          <linearGradient
-            id={`ra-core-${uid}`}
-            x1="4"
-            y1="4"
-            x2="32"
-            y2="32"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop offset="0%" stopColor="#8B5CF6" />
-            <stop offset="55%" stopColor="#6D4AFF" />
-            <stop offset="100%" stopColor="#14B8A6" />
-          </linearGradient>
-          <linearGradient
-            id={`ra-ring-${uid}`}
-            x1="0"
-            y1="0"
-            x2="36"
-            y2="36"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop offset="0%" stopColor="#A78BFA" stopOpacity="0.95" />
-            <stop offset="100%" stopColor="#2DD4BF" stopOpacity="0.85" />
-          </linearGradient>
-        </defs>
-        {/* Outer precision rounded squircle */}
-        <rect
-          x="2"
-          y="2"
-          width="32"
-          height="32"
-          rx="9"
-          fill={`url(#ra-core-${uid})`}
-          fillOpacity="0.16"
-          stroke={`url(#ra-ring-${uid})`}
-          strokeWidth="1.5"
-        />
-        {/* Isometric control room hexagon */}
-        <path
-          d="M18 7L27.5 12.5V23.5L18 29L8.5 23.5V12.5L18 7Z"
-          fill={`url(#ra-core-${uid})`}
-          fillOpacity="0.88"
-        />
-        {/* Inner room partitions & agent nodes */}
-        <path
-          d="M18 7V18M18 18L27.5 12.5M18 18L8.5 12.5M18 18V29"
-          stroke="#FFFFFF"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeOpacity="0.92"
-        />
-        <circle
-          cx="18"
-          cy="18"
-          r="2.6"
-          fill="#FFFFFF"
-          className={animated ? "animate-pulse" : ""}
-        />
-        <circle cx="18" cy="7.5" r="1.5" fill="#2DD4BF" />
-        <circle cx="27" cy="23" r="1.5" fill="#FBBF24" />
-        <circle cx="9" cy="23" r="1.5" fill="#FB923C" />
-      </svg>
-    </span>
-  );
-}
 
 /**
  * Canonical SVG vector emblem for every AI agent in the Kumiro ecosystem:
@@ -126,13 +45,22 @@ export function AgentBrandLogo({
   const spec = typeof brand === "string" ? AGENT_BRAND_CATALOG[brand] : brand;
   const iconSize = showBadgeBackground ? Math.round(size * 0.64) : size;
 
-  const glyph = renderAgentGlyph(spec.id, iconSize, uid);
+  const official = OFFICIAL_MARK[spec.id];
+  const glyph = official ? (
+    <BrandGlyph id={official} size={Math.round(iconSize * 0.95)} />
+  ) : (
+    renderAgentGlyph(spec.id, iconSize, uid)
+  );
 
   if (!showBadgeBackground) {
     return (
       <span
         aria-hidden="true"
-        style={{ width: size, height: size, color: spec.accentHex }}
+        style={{
+          width: size,
+          height: size,
+          color: official ? "var(--text-primary)" : spec.accentHex,
+        }}
         className={`inline-flex shrink-0 items-center justify-center ${className}`}
       >
         {glyph}
@@ -148,9 +76,9 @@ export function AgentBrandLogo({
         height: size,
         backgroundColor: spec.softRgba,
         borderColor: spec.borderRgba,
-        color: spec.glowHex,
+        color: official ? "var(--text-primary)" : spec.glowHex,
       }}
-      className={`inline-flex shrink-0 items-center justify-center rounded-lg border shadow-xs transition-transform duration-150 ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-full border transition-transform duration-150 ${className}`}
     >
       {glyph}
     </span>

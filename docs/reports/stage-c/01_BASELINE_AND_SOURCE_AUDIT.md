@@ -31,7 +31,7 @@ The public Worker stays protected. This branch does not edit `apps/api/wrangler.
 | `ai-company-os-api`         | `ai.tungjp.store`          | `a7acb953-ebae-46f8-9757-841100e121be` | `ai-company-os` `a4b622e6-978b-4ce2-ad82-cd0eb1cc4387`, migrations 0001–0010         |
 | `ai-company-os-api-staging` | `api-staging.tungjp.store` | `3aeb3cbc-0f44-470c-af2c-30ab64d1bc55` | `ai-company-os-staging` `a6b8c2f6-d697-442b-8374-5006246324b2`, migrations 0001–0015 |
 
-The staging version above was uploaded before this branch. It does not contain the Stage C route. Deploying it is a later human gate. Account `ef250a88911fd24073cb73d1c07e0218` is the pinned staging account. This audit did not mutate Cloudflare.
+The staging version above was uploaded before this branch. It does not contain the Stage C route. Deploying it is a later human gate. Account `<cloudflare-account-id>` is the pinned staging account. This audit did not mutate Cloudflare.
 
 ## What the source already did
 

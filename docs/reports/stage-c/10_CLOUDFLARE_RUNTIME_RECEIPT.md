@@ -6,7 +6,7 @@ This branch did not deploy a Worker, did not apply a migration, did not write D1
 
 | Item                           | Value                                                      | Evidence                       |
 | ------------------------------ | ---------------------------------------------------------- | ------------------------------ |
-| Account                        | `ef250a88911fd24073cb73d1c07e0218`                         | pinned, not re-mutated         |
+| Account                        | `<cloudflare-account-id>`                                  | pinned, not re-mutated         |
 | Public Worker                  | `ai-company-os-api` `a7acb953-ebae-46f8-9757-841100e121be` | untouched                      |
 | Public hostname                | `ai.tungjp.store`                                          | untouched                      |
 | Public D1                      | `a4b622e6-978b-4ce2-ad82-cd0eb1cc4387`                     | rejected by code               |

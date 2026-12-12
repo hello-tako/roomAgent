@@ -274,10 +274,10 @@ export function JoinCodeModal({
                         }
                       : undefined
                   }
-                  className="flex flex-col items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 py-3.5 text-center transition-all hover:bg-[var(--bg-hover)]"
+                  className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] px-3 pt-4 pb-3.5 text-center transition-all hover:bg-[var(--bg-hover)]"
                 >
-                  <AgentBrandLogo brand={brand} size={38} />
-                  <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  <AgentBrandLogo brand={brand} size={46} />
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                     {displayLabel}
                   </span>
                 </button>

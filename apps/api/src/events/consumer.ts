@@ -37,15 +37,27 @@ async function dispatch(
   message: Message<unknown>,
   env: EventBindings,
 ): Promise<void> {
-  if (queue === DOMAIN_EVENTS_QUEUE || queue === "kumiro-domain-events") {
+  if (
+    queue === DOMAIN_EVENTS_QUEUE ||
+    queue === "kumiro-domain-events" ||
+    queue === "kumiro-prod-domain-events"
+  ) {
     await consumeDomain(message, env);
     return;
   }
-  if (queue === AGENT_DELIVERY_QUEUE || queue === "kumiro-agent-delivery") {
+  if (
+    queue === AGENT_DELIVERY_QUEUE ||
+    queue === "kumiro-agent-delivery" ||
+    queue === "kumiro-prod-agent-delivery"
+  ) {
     await consumeDelivery(message, env);
     return;
   }
-  if (queue === DEAD_LETTER_QUEUE || queue === "kumiro-dead-letter") {
+  if (
+    queue === DEAD_LETTER_QUEUE ||
+    queue === "kumiro-dead-letter" ||
+    queue === "kumiro-prod-dead-letter"
+  ) {
     await consumeDeadLetter(message, env, queue);
     return;
   }
