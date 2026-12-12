@@ -19,6 +19,7 @@ import { registerGitHubWebhookRoutes } from "./github-webhook";
 import { registerGitHubMergeRoutes } from "./github-merge-route";
 import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
+import { registerBillingRoutes } from "./billing-route";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -514,6 +515,7 @@ registerGitHubWebhookRoutes(app);
 registerGitHubMergeRoutes(app);
 registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
+registerBillingRoutes(app);
 
 app.notFound((c) =>
   c.json(
