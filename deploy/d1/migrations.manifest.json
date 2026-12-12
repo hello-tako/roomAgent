@@ -100,6 +100,14 @@
     {
       "name": "0025_billing_oauth.sql",
       "sha256": "2c74f5356e88d271ccb8b0311869a96fbff00cde296634bf641c9bd3e2f117fe"
+    },
+    {
+      "name": "0026_oauth_workspace_links.sql",
+      "sha256": "e58aaf93be3a3e42f2da5c3f1745ef7f60ebe950e5c40200951f59d0a540ddaa"
+    },
+    {
+      "name": "0027_billing_runtime.sql",
+      "sha256": "81d564f61dad241d1d96842bf1e30a16fabb13cb4625854687858f58f8469e30"
     }
   ]
 }
