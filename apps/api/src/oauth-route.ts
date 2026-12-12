@@ -224,9 +224,9 @@ async function session(c: Context<{ Bindings: Bindings; Variables: { requestId: 
   const linkedAt = new Date().toISOString();
   await c.env.DB.prepare(
     `INSERT INTO oauth_workspace_links
-      (oauth_identity_id, user_id, org_id, linked_at)
+      (oauth_identity_id, linked_by_user_id, org_id, created_at)
      VALUES (?, ?, ?, ?)
-     ON CONFLICT(oauth_identity_id, org_id) DO UPDATE SET linked_at = excluded.linked_at`,
+     ON CONFLICT(oauth_identity_id, org_id) DO NOTHING`,
   )
     .bind(pending.identityId, pending.userId, workspaceId, linkedAt)
     .run();
@@ -347,7 +347,7 @@ async function upsertIdentity(db: D1Database, provider: Provider, profile: Profi
   ).bind(profile.email).first<{ id: string }>();
   if (conflict) return { ok: false, code: "LINK_REQUIRED" };
   const userId = createId("usr");
-  const identityId = `oid_${crypto.randomUUID().replaceAll("-", "")}`;
+  const identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
   const now = new Date().toISOString();
   await db.batch([
     db.prepare("INSERT INTO human_users(id, display_name, created_at) VALUES (?, ?, ?)").bind(userId, profile.name || profile.email, now),
