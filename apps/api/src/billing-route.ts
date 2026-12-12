@@ -17,35 +17,21 @@ export function registerBillingRoutes(app: App): void {
 async function checkout(c: Ctx): Promise<Response> {
   const requestId = c.get("requestId");
   if ((c.env as Env & { BILLING_ENABLED?: string }).BILLING_ENABLED !== "1") {
-    return c.json(
-      errorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
-      503,
-    );
+    return c.json(errorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."), 503);
   }
   const key = c.req.header("idempotency-key") ?? "";
   if (!/^[A-Za-z0-9_-]{8,80}$/.test(key)) {
     return c.json(
-      errorBody(
-        requestId,
-        "INVALID_IDEMPOTENCY_KEY",
-        "A valid idempotency key is required.",
-      ),
+      errorBody(requestId, "INVALID_IDEMPOTENCY_KEY", "A valid idempotency key is required."),
       400,
     );
   }
   const body = await readJson(c);
-  if (!body)
-    return c.json(
-      errorBody(requestId, "INVALID_INPUT", "Checkout body is invalid."),
-      400,
-    );
+  if (!body) return c.json(errorBody(requestId, "INVALID_INPUT", "Checkout body is invalid."), 400);
   const orgId = typeof body.org_id === "string" ? body.org_id : "";
   const planCode = typeof body.plan_code === "string" ? body.plan_code : "";
   if (!isId(orgId, "org") || !/^[a-z][a-z0-9_.-]{1,31}$/.test(planCode)) {
-    return c.json(
-      errorBody(requestId, "INVALID_INPUT", "Workspace and plan are required."),
-      400,
-    );
+    return c.json(errorBody(requestId, "INVALID_INPUT", "Workspace and plan are required."), 400);
   }
   const principal = await resolveHttpPrincipal(
     c.env,
@@ -54,15 +40,8 @@ async function checkout(c: Ctx): Promise<Response> {
     undefined,
     "billing.manage",
   );
-  if (
-    principal.decision !== "ALLOW" ||
-    principal.actorType !== "human" ||
-    !principal.actorId
-  ) {
-    return c.json(
-      errorBody(requestId, "SESSION_INVALID", "An owner session is required."),
-      401,
-    );
+  if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+    return c.json(errorBody(requestId, "SESSION_INVALID", "An owner session is required."), 401);
   }
   const owner = await c.env.DB.prepare(
     "SELECT 1 AS ok FROM organizations WHERE id=? AND created_by_user_id=? AND status='active'",
@@ -71,11 +50,7 @@ async function checkout(c: Ctx): Promise<Response> {
     .first();
   if (!owner)
     return c.json(
-      errorBody(
-        requestId,
-        "OWNER_REQUIRED",
-        "Only the workspace owner can manage billing.",
-      ),
+      errorBody(requestId, "OWNER_REQUIRED", "Only the workspace owner can manage billing."),
       403,
     );
   const plan = await c.env.DB.prepare(
@@ -83,11 +58,7 @@ async function checkout(c: Ctx): Promise<Response> {
   )
     .bind(planCode)
     .first<{ code: string; dodo_product_id: string }>();
-  if (!plan)
-    return c.json(
-      errorBody(requestId, "PLAN_UNAVAILABLE", "Plan is unavailable."),
-      400,
-    );
+  if (!plan) return c.json(errorBody(requestId, "PLAN_UNAVAILABLE", "Plan is unavailable."), 400);
   const existing = await c.env.DB.prepare(
     "SELECT plan_code,status,checkout_url,provider_checkout_id,error_code FROM billing_checkout_requests WHERE user_id=? AND idempotency_key=?",
   )
@@ -122,24 +93,11 @@ async function checkout(c: Ctx): Promise<Response> {
   )
     .bind(principal.actorId, orgId, key, planCode, now, now)
     .run();
-  const secret = (c.env as Env & { DODO_PAYMENTS_API_KEY?: string })
-    .DODO_PAYMENTS_API_KEY;
+  const secret = (c.env as Env & { DODO_PAYMENTS_API_KEY?: string }).DODO_PAYMENTS_API_KEY;
   if (!secret) {
-    await markCheckout(
-      c,
-      principal.actorId,
-      key,
-      "failed",
-      null,
-      null,
-      "DODO_NOT_CONFIGURED",
-    );
+    await markCheckout(c, principal.actorId, key, "failed", null, null, "DODO_NOT_CONFIGURED");
     return c.json(
-      errorBody(
-        requestId,
-        "DODO_NOT_CONFIGURED",
-        "Billing provider is not configured.",
-      ),
+      errorBody(requestId, "DODO_NOT_CONFIGURED", "Billing provider is not configured."),
       503,
     );
   }
@@ -162,28 +120,13 @@ async function checkout(c: Ctx): Promise<Response> {
       }),
     });
   } catch {
-    await markCheckout(
-      c,
-      principal.actorId,
-      key,
-      "failed",
-      null,
-      null,
-      "DODO_UNREACHABLE",
-    );
+    await markCheckout(c, principal.actorId, key, "failed", null, null, "DODO_UNREACHABLE");
     return c.json(
-      errorBody(
-        requestId,
-        "DODO_UNREACHABLE",
-        "Billing provider is unavailable.",
-      ),
+      errorBody(requestId, "DODO_UNREACHABLE", "Billing provider is unavailable."),
       502,
     );
   }
-  const payload = (await response.json().catch(() => ({}))) as Record<
-    string,
-    unknown
-  >;
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   const url =
     typeof payload.checkout_url === "string"
       ? payload.checkout_url
@@ -207,23 +150,11 @@ async function checkout(c: Ctx): Promise<Response> {
       `DODO_HTTP_${response.status}`,
     );
     return c.json(
-      errorBody(
-        requestId,
-        "DODO_CHECKOUT_FAILED",
-        "Hosted checkout could not be created.",
-      ),
+      errorBody(requestId, "DODO_CHECKOUT_FAILED", "Hosted checkout could not be created."),
       502,
     );
   }
-  await markCheckout(
-    c,
-    principal.actorId,
-    key,
-    "created",
-    url,
-    checkoutId,
-    null,
-  );
+  await markCheckout(c, principal.actorId, key, "created", url, checkoutId, null);
   return c.json({
     status: "created",
     checkout_url: url,
@@ -235,23 +166,13 @@ async function webhook(c: Ctx): Promise<Response> {
   const requestId = c.get("requestId");
   const raw = await c.req.text();
   if (raw.length > MAX_BODY)
-    return c.json(
-      errorBody(
-        requestId,
-        "PAYLOAD_TOO_LARGE",
-        "Webhook payload is too large.",
-      ),
-      413,
-    );
+    return c.json(errorBody(requestId, "PAYLOAD_TOO_LARGE", "Webhook payload is too large."), 413);
   const env = c.env as Env & {
     BILLING_ENABLED?: string;
     DODO_PAYMENTS_WEBHOOK_KEY?: string;
   };
   if (env.BILLING_ENABLED !== "1")
-    return c.json(
-      errorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."),
-      503,
-    );
+    return c.json(errorBody(requestId, "BILLING_DISABLED", "Billing is not enabled."), 503);
   const eventId = c.req.header("webhook-id") ?? "";
   const signature = c.req.header("webhook-signature") ?? "";
   const timestamp = c.req.header("webhook-timestamp") ?? "";
@@ -260,20 +181,10 @@ async function webhook(c: Ctx): Promise<Response> {
     !signature ||
     !timestamp ||
     !validTimestamp(timestamp) ||
-    !(await verifySignature(
-      raw,
-      eventId,
-      timestamp,
-      signature,
-      env.DODO_PAYMENTS_WEBHOOK_KEY,
-    ))
+    !(await verifySignature(raw, eventId, timestamp, signature, env.DODO_PAYMENTS_WEBHOOK_KEY))
   ) {
     return c.json(
-      errorBody(
-        requestId,
-        "WEBHOOK_UNAUTHORIZED",
-        "Webhook signature was rejected.",
-      ),
+      errorBody(requestId, "WEBHOOK_UNAUTHORIZED", "Webhook signature was rejected."),
       401,
     );
   }
@@ -283,17 +194,13 @@ async function webhook(c: Ctx): Promise<Response> {
   )
     .bind(eventId, "unknown", digest, new Date().toISOString())
     .run();
-  if (inserted.meta?.changes === 0)
-    return c.json({ ok: true, duplicate: true });
+  if (inserted.meta?.changes === 0) return c.json({ ok: true, duplicate: true });
   let event: Record<string, unknown>;
   try {
     event = JSON.parse(raw) as Record<string, unknown>;
   } catch {
     await failEvent(c, eventId, "MALFORMED_PAYLOAD");
-    return c.json(
-      errorBody(requestId, "MALFORMED_PAYLOAD", "Webhook payload is invalid."),
-      400,
-    );
+    return c.json(errorBody(requestId, "MALFORMED_PAYLOAD", "Webhook payload is invalid."), 400);
   }
   const type =
     typeof event.type === "string"
@@ -301,14 +208,13 @@ async function webhook(c: Ctx): Promise<Response> {
       : typeof event.event_type === "string"
         ? event.event_type
         : "unknown";
-  await c.env.DB.prepare(
-    "UPDATE billing_webhook_events SET event_type=? WHERE dodo_event_id=?",
-  )
+  await c.env.DB.prepare("UPDATE billing_webhook_events SET event_type=? WHERE dodo_event_id=?")
     .bind(type, eventId)
     .run();
-  const data = (
-    event.data && typeof event.data === "object" ? event.data : event
-  ) as Record<string, unknown>;
+  const data = (event.data && typeof event.data === "object" ? event.data : event) as Record<
+    string,
+    unknown
+  >;
   const subId =
     typeof data.subscription_id === "string"
       ? data.subscription_id
@@ -321,17 +227,12 @@ async function webhook(c: Ctx): Promise<Response> {
       : {};
   const userId = typeof metadata.user_id === "string" ? metadata.user_id : "";
   const orgId = typeof metadata.org_id === "string" ? metadata.org_id : null;
-  const planCode =
-    typeof metadata.plan_code === "string" ? metadata.plan_code : "";
+  const planCode = typeof metadata.plan_code === "string" ? metadata.plan_code : "";
   const providerStatus = typeof data.status === "string" ? data.status : type;
   if (!subId || !userId || !planCode) {
     await failEvent(c, eventId, "MISSING_SUBSCRIPTION_METADATA");
     return c.json(
-      errorBody(
-        requestId,
-        "MALFORMED_PAYLOAD",
-        "Subscription metadata is required.",
-      ),
+      errorBody(requestId, "MALFORMED_PAYLOAD", "Subscription metadata is required."),
       400,
     );
   }
@@ -349,9 +250,7 @@ async function webhook(c: Ctx): Promise<Response> {
       planCode,
       providerStatus,
       entitlement,
-      typeof data.current_period_end === "string"
-        ? data.current_period_end
-        : null,
+      typeof data.current_period_end === "string" ? data.current_period_end : null,
       now,
       now,
     ),
@@ -362,10 +261,7 @@ async function webhook(c: Ctx): Promise<Response> {
   return c.json({ ok: true });
 }
 
-function entitlementFor(
-  type: string,
-  status: string,
-): "active" | "grace" | "revoked" {
+function entitlementFor(type: string, status: string): "active" | "grace" | "revoked" {
   const value = `${type} ${status}`.toLowerCase();
   if (/cancel|expire|fail|revok/.test(value)) return "revoked";
   if (/past.?due|on.?hold|hold/.test(value)) return "grace";
@@ -411,9 +307,7 @@ async function readJson(c: Ctx): Promise<Record<string, unknown> | null> {
 
 function validTimestamp(value: string): boolean {
   const seconds = Number(value);
-  return (
-    Number.isFinite(seconds) && Math.abs(Date.now() / 1000 - seconds) <= 300
-  );
+  return Number.isFinite(seconds) && Math.abs(Date.now() / 1000 - seconds) <= 300;
 }
 
 async function verifySignature(
@@ -446,9 +340,7 @@ async function hmac(secret: string, value: string): Promise<Uint8Array> {
     false,
     ["sign"],
   );
-  return new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)),
-  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)));
 }
 function fromBase64(value: string): Uint8Array {
   const text = atob(value);
@@ -456,9 +348,7 @@ function fromBase64(value: string): Uint8Array {
 }
 function fromHex(value: string): Uint8Array {
   if (!/^[0-9a-f]{64}$/i.test(value)) throw new Error("hex");
-  return Uint8Array.from(
-    value.match(/../g)!.map((part) => Number.parseInt(part, 16)),
-  );
+  return Uint8Array.from(value.match(/../g)!.map((part) => Number.parseInt(part, 16)));
 }
 function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
