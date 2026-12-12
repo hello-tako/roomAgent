@@ -59,20 +59,21 @@ async function checkout(c: Ctx): Promise<Response> {
     .bind(planCode)
     .first<{ code: string; dodo_product_id: string }>();
   if (!plan) return c.json(errorBody(requestId, "PLAN_UNAVAILABLE", "Plan is unavailable."), 400);
-  const existing = await c.env.DB.prepare(
+  type CheckoutRow = {
+    org_id: string;
+    plan_code: string;
+    status: string;
+    checkout_url: string | null;
+    provider_checkout_id: string | null;
+    error_code: string | null;
+  };
+  let existing = await c.env.DB.prepare(
     "SELECT org_id,plan_code,status,checkout_url,provider_checkout_id,error_code FROM billing_checkout_requests WHERE user_id=? AND idempotency_key=?",
   )
     .bind(principal.actorId, key)
-    .first<{
-      org_id: string;
-      plan_code: string;
-      status: string;
-      checkout_url: string | null;
-      provider_checkout_id: string | null;
-      error_code: string | null;
-    }>();
-  if (existing) {
-    if (existing.org_id !== orgId || existing.plan_code !== planCode)
+    .first<CheckoutRow>();
+  const replay = (row: CheckoutRow) => {
+    if (row.org_id !== orgId || row.plan_code !== planCode)
       return c.json(
         errorBody(
           requestId,
@@ -82,18 +83,30 @@ async function checkout(c: Ctx): Promise<Response> {
         409,
       );
     return c.json({
-      status: existing.status,
-      checkout_url: existing.checkout_url,
-      checkout_id: existing.provider_checkout_id,
-      error_code: existing.error_code,
+      status: row.status,
+      checkout_url: row.checkout_url,
+      checkout_id: row.provider_checkout_id,
+      error_code: row.error_code,
     });
-  }
+  };
+  if (existing) return replay(existing);
   const now = new Date().toISOString();
-  await c.env.DB.prepare(
-    "INSERT INTO billing_checkout_requests (user_id,org_id,idempotency_key,plan_code,status,created_at,updated_at) VALUES (?,?,?,?,'pending',?,?)",
-  )
-    .bind(principal.actorId, orgId, key, planCode, now, now)
-    .run();
+  try {
+    await c.env.DB.prepare(
+      "INSERT INTO billing_checkout_requests (user_id,org_id,idempotency_key,plan_code,status,created_at,updated_at) VALUES (?,?,?,?,'pending',?,?)",
+    )
+      .bind(principal.actorId, orgId, key, planCode, now, now)
+      .run();
+  } catch {
+    // Another request may have claimed the key between the read and insert.
+    existing = await c.env.DB.prepare(
+      "SELECT org_id,plan_code,status,checkout_url,provider_checkout_id,error_code FROM billing_checkout_requests WHERE user_id=? AND idempotency_key=?",
+    )
+      .bind(principal.actorId, key)
+      .first<CheckoutRow>();
+    if (!existing) throw new Error("billing idempotency insert failed");
+    return replay(existing);
+  }
   const secret = (c.env as Env & { DODO_PAYMENTS_API_KEY?: string }).DODO_PAYMENTS_API_KEY;
   if (!secret) {
     await markCheckout(c, principal.actorId, key, "failed", null, null, "DODO_NOT_CONFIGURED");

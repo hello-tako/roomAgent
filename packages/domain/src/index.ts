@@ -28,6 +28,18 @@ export {
   type RoomMembership,
   type RuntimeBinding,
 } from "./types";
+export {
+  AGENT_ERROR_CODES,
+  AGENT_PROTOCOL_VERSION,
+  TASK_LIFECYCLE_STATES,
+  parseAgentEnvelope,
+  type AgentArtifactRef,
+  type AgentAuthorization,
+  type AgentEnvelope,
+  type AgentError,
+  type AgentErrorCode,
+  type TaskLifecycleState,
+} from "./agent-protocol";
 export type {
   AgentAdapter,
   AgentDelivery,
