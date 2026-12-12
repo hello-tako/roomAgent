@@ -11,6 +11,7 @@ Purpose: transfer implementation and release coordination to the next Codex team
 Estimated commercial-production completion: ~40%.
 
 The repository foundation is healthy, but this is not production-ready yet:
+
 - Core platform, safety gates, migrations, and offline checks are substantially complete.
 - PR #44 (release-runbook foundation) is draft/open and CI green.
 - PR #46 (Dodo billing + Google/GitHub OAuth design/schema) is draft/open, head `bcacac9b22dc62e2a47a52394ba020ee3697b0e9`, CI run #183 green.
@@ -34,6 +35,7 @@ Zone `kumiro.dev` is active but DNS records are empty. No Kumiro Worker or Acces
 Migration `0025_billing_oauth.sql` adds OAuth/billing tables and the design document is in `docs/kumiro-billing-oauth.md`.
 
 Important unresolved auth bridge:
+
 - `human_sessions.identity_id` currently references Cloudflare Access `human_identities`.
 - New `oauth_identities.id` cannot be used directly as a human session identity.
 - Existing OrganizationDO session issuance only permits existing trusted methods and owner semantics.
@@ -41,6 +43,7 @@ Important unresolved auth bridge:
 - A follow-up migration/contract is required for an explicit OAuth identity source or mapping, owner-only session issuance, verification, audit method, and workspace selection.
 
 PKCE design is now corrected:
+
 - State is single-use, short-lived, provider-bound, and redirect-bound.
 - The original verifier must be retained in a secure same-browser transaction cookie or encrypted server-side record keyed by state digest.
 - Consume/delete the verifier on first callback use.
@@ -48,12 +51,14 @@ PKCE design is now corrected:
 ## Billing/OAuth implementation blockers
 
 No functional routes currently exist for:
+
 - `/oauth/:provider/start`
 - `/oauth/:provider/callback`
 - `/billing/checkout`
 - `/billing/webhook`
 
 Before enabling them, configure through secret bindings only:
+
 - Google OAuth client ID/secret.
 - GitHub OAuth client ID/secret.
 - OAuth state HMAC/encryption key.
