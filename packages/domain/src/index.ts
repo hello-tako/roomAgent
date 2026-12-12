@@ -40,6 +40,13 @@ export {
   type AgentErrorCode,
   type TaskLifecycleState,
 } from "./agent-protocol";
+export {
+  CAPABILITY_REGISTRY,
+  getCapability,
+  supportsCapability,
+  type CapabilityDescriptor,
+  type CapabilityId,
+} from "./capability-registry";
 export type {
   AgentAdapter,
   AgentDelivery,
