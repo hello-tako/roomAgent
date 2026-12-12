@@ -10,11 +10,11 @@ ALTER TABLE human_session_audit ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'le
   CHECK (auth_source IN ('legacy','trusted_rpc','cloudflare_access','oauth'));
 
 CREATE TABLE oauth_workspace_links (
-  oauth_identity_id TEXT PRIMARY KEY REFERENCES oauth_identities(id),
+  oauth_identity_id TEXT NOT NULL REFERENCES oauth_identities(id),
   org_id TEXT NOT NULL REFERENCES organizations(id),
   linked_by_user_id TEXT NOT NULL REFERENCES human_users(id),
   created_at TEXT NOT NULL,
-  UNIQUE (oauth_identity_id, org_id)
+  PRIMARY KEY (oauth_identity_id, org_id)
 );
 
 CREATE TRIGGER oauth_workspace_links_owner
