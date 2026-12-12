@@ -113,7 +113,7 @@ async function start(c: Context<{ Bindings: Bindings; Variables: { requestId: st
   url.searchParams.set("response_type", "code");
   url.searchParams.set("scope", config.scope);
   url.searchParams.set("state", state);
-  url.searchParams.set("code_challenge", verifierChallenge(verifier));
+  url.searchParams.set("code_challenge", await verifierChallenge(verifier));
   url.searchParams.set("code_challenge_method", "S256");
   return c.redirect(url.toString(), 302);
 }
@@ -150,8 +150,8 @@ async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId:
     row.provider !== provider ||
     row.redirect_uri !== redirectUri ||
     row.consumed_at ||
-    row.expiresAt <= new Date().toISOString() ||
-    (await sha256Hex(transaction.verifier)) !== row.verifierDigest
+    row.expires_at <= new Date().toISOString() ||
+    (await sha256Hex(transaction.verifier)) !== row.verifier_digest
   ) {
     return error(c, "OAUTH_STATE_INVALID", 400);
   }
@@ -167,7 +167,7 @@ async function callback(c: Context<{ Bindings: Bindings; Variables: { requestId:
   if (!token) return error(c, "OAUTH_PROVIDER_ERROR", 502);
   const profile = await profileFor(provider, token);
   if (!profile) return error(c, "OAUTH_PROFILE_INVALID", 502);
-  const identity = await upsertIdentity(c.env.DB, profile);
+  const identity = await upsertIdentity(c.env.DB, provider, profile);
   if (!identity.ok) return error(c, identity.code, 409);
 
   const pending: Pending = {
@@ -337,10 +337,10 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
   return { subject, email: String(verified.email).toLowerCase(), name: typeof profile.name === "string" ? profile.name : null };
 }
 
-async function upsertIdentity(db: D1Database, profile: Profile): Promise<{ ok: true; identityId: string; userId: string } | { ok: false; code: string }> {
+async function upsertIdentity(db: D1Database, provider: Provider, profile: Profile): Promise<{ ok: true; identityId: string; userId: string } | { ok: false; code: string }> {
   const existing = await db.prepare(
     `SELECT id, user_id FROM oauth_identities WHERE provider = ? AND provider_subject = ?`,
-  ).bind("google", profile.subject).first<{ id: string; user_id: string }>();
+  ).bind(provider, profile.subject).first<{ id: string; user_id: string }>();
   if (existing) return { ok: true, identityId: existing.id, userId: existing.user_id };
   const conflict = await db.prepare(
     `SELECT id FROM human_identities WHERE lower(email) = lower(?)`,
@@ -353,7 +353,7 @@ async function upsertIdentity(db: D1Database, profile: Profile): Promise<{ ok: t
     db.prepare("INSERT INTO human_users(id, display_name, created_at) VALUES (?, ?, ?)").bind(userId, profile.name || profile.email, now),
     db.prepare(`INSERT INTO oauth_identities
       (id, provider, provider_subject, user_id, email, profile_name, created_at, last_login_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(identityId, "google", profile.subject, userId, profile.email, profile.name, now, now),
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(identityId, provider, profile.subject, userId, profile.email, profile.name, now, now),
   ]);
   return { ok: true, identityId, userId };
 }
