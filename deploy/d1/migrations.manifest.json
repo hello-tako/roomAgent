@@ -96,6 +96,10 @@
     {
       "name": "0024_typed_task_handoffs.sql",
       "sha256": "e8a9a38465df0c84b8fc3f93b207dc57ac3505ba1bb3369e3bd7e8b4923d639b"
+    },
+    {
+      "name": "0025_billing_oauth.sql",
+      "sha256": "2c74f5356e88d271ccb8b0311869a96fbff00cde296634bf641c9bd3e2f117fe"
     }
   ]
 }
