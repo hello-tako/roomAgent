@@ -1,4 +1,22 @@
 @font-face {
+  font-family: "Inter";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/inter-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-weight: 600 700;
+  font-display: swap;
+  src: url("/fonts/inter-600.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-weight: 800 900;
+  font-display: swap;
+  src: url("/fonts/inter-800.woff2") format("woff2");
+}
+@font-face {
   font-family: "JetBrains Mono";
   font-style: normal;
   font-weight: 400;
@@ -6,29 +24,16 @@
   src: url("/fonts/mono.woff2") format("woff2");
 }
 :root {
-  color-scheme: light dark;
-  --bg: var(--k-cream);
-  --ink: var(--k-ink);
-  --paper: #fffbf5;
-  --muted: #51495b;
-  --line: #ded4c8;
-  --accent: var(--k-indigo);
-  --btn: var(--k-indigo);
-  --btntext: white;
-  --dots: #d8d0c9;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #141321;
-    --ink: #fff4e6;
-    --paper: #1d1b2c;
-    --muted: #ccc3ce;
-    --line: #444054;
-    --accent: var(--k-indigo-300);
-    --btn: var(--k-indigo-300);
-    --btntext: var(--k-ink);
-    --dots: #3a3647;
-  }
+  color-scheme: dark;
+  --bg: #0b0b10;
+  --ink: #f4f4f7;
+  --paper: #15151c;
+  --muted: #a3a3ad;
+  --line: #2b2b35;
+  --accent: #8b7bff;
+  --btn: #6e5bf7;
+  --btntext: #ffffff;
+  --dots: #24232e;
 }
 * {
   box-sizing: border-box;
@@ -38,7 +43,8 @@ body {
   background: var(--bg);
   color: var(--ink);
   font:
-    1rem/1.56 system-ui,
+    1rem/1.56 Inter,
+    system-ui,
     -apple-system,
     sans-serif;
   overflow-wrap: break-word;
@@ -763,4 +769,211 @@ summary {
 .arrow {
   vertical-align: middle;
   flex: none;
+}
+/* Kumiro v2 — dark product surface (docs/design/ui-v2.md) */
+header {
+  background: rgba(11, 11, 16, 0.82);
+  border-bottom-color: var(--line);
+}
+.bar nav a {
+  color: #c9c9d2;
+  font-weight: 500;
+}
+.bar nav a img {
+  vertical-align: -3px;
+  margin-right: 0.15rem;
+}
+.headcta {
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+  font-size: 0.92rem;
+}
+.btn {
+  border-radius: 10px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(110, 91, 247, 0.35);
+}
+.ghost {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.72rem 1.2rem;
+  border-radius: 10px;
+  border: 1px solid #3a3a46;
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+  background: rgba(255, 255, 255, 0.03);
+}
+.ghost:hover {
+  border-color: #5a5a68;
+  text-decoration: none;
+}
+.hero2 {
+  position: relative;
+  overflow: hidden;
+  padding: clamp(3.5rem, 8vw, 6.5rem) 0 4rem;
+  text-align: center;
+  isolation: isolate;
+}
+.hero2 .glow {
+  display: none;
+}
+.stage::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 50%;
+  top: -70px;
+  width: 175%;
+  aspect-ratio: 2.3 / 1;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  border-top: 2px solid rgba(206, 196, 255, 0.95);
+  background: radial-gradient(
+    60% 55% at 50% 18%,
+    rgba(110, 91, 247, 0.55),
+    rgba(64, 80, 240, 0.18) 55%,
+    rgba(11, 11, 16, 0) 80%
+  );
+  box-shadow:
+    0 -18px 60px rgba(124, 104, 255, 0.75),
+    0 -50px 140px rgba(80, 70, 255, 0.45);
+  -webkit-mask-image: linear-gradient(180deg, #000 30%, transparent 62%);
+  mask-image: linear-gradient(180deg, #000 30%, transparent 62%);
+}
+.herocopy h1 {
+  font-family: Inter, system-ui, sans-serif;
+  font-size: clamp(2.6rem, 6.2vw, 4.6rem);
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  margin: 1.2rem auto 1rem;
+  line-height: 1.02;
+}
+.herocopy h1 em {
+  font-style: normal;
+  color: var(--ink);
+}
+.herocopy .lead {
+  margin-inline: auto;
+  max-width: 52ch;
+  color: var(--muted);
+}
+.herocopy .actions {
+  display: flex;
+  justify-content: center;
+  gap: 0.8rem;
+}
+.stage {
+  position: relative;
+  margin-top: clamp(2.5rem, 5vw, 3.8rem);
+  max-width: 980px;
+}
+.device {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 18px;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.06),
+    0 40px 90px rgba(0, 0, 0, 0.6),
+    0 0 120px rgba(110, 91, 247, 0.25);
+}
+.orbs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.orb {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: #17171f;
+  border: 1px solid #34343f;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55);
+}
+.orb::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+  border: 1px dashed rgba(139, 123, 255, 0.35);
+}
+.orb0 {
+  left: -36px;
+  top: 16%;
+}
+.orb1 {
+  left: -12px;
+  top: 62%;
+}
+.orb2 {
+  right: -36px;
+  top: 14%;
+}
+.orb3 {
+  right: -14px;
+  top: 58%;
+}
+.orb4 {
+  left: 50%;
+  bottom: -30px;
+  transform: translateX(-50%);
+}
+.features {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 4.2rem;
+  text-align: left;
+}
+.features article {
+  background: linear-gradient(180deg, #17171f, #121218);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 1.4rem 1.4rem 1.2rem;
+}
+.features h3 {
+  font-size: 1.12rem;
+  letter-spacing: -0.02em;
+  margin: 0.9rem 0 0.4rem;
+}
+.features p {
+  margin: 0;
+  font-size: 0.95rem;
+}
+.ficon {
+  display: inline-grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  color: #b9aeff;
+  background: rgba(110, 91, 247, 0.16);
+  border: 1px solid rgba(110, 91, 247, 0.4);
+}
+.demohero {
+  border-top: 1px solid var(--line);
+}
+.integrations b img {
+  vertical-align: -4px;
+  margin-right: 0.3rem;
+}
+.room {
+  background: #14141b;
+  border-color: #2f2f3a;
+  box-shadow: 0 30px 70px rgba(0, 0, 0, 0.5);
+}
+@media (max-width: 760px) {
+  .features {
+    grid-template-columns: 1fr;
+  }
+  .orb {
+    display: none;
+  }
+  .headcta {
+    display: none;
+  }
 }

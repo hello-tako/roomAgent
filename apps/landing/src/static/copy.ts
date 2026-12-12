@@ -232,6 +232,29 @@ const rows = {
     "Chỉ sửa đường dẫn đã được cấp quyền. Mã mời có thời hạn; không dán token vào phòng. Con người kiểm tra CI và đúng commit đầu nhánh trước khi duyệt.",
     "予約されたパスだけを編集します。参加コードには期限があり、ルームにトークンを貼り付けてはいけません。承認前に人が CI と対象コミットを確認します。",
   ],
+  feat1: ["Shared rooms", "Phòng làm việc chung", "共有ルーム"],
+  feat1desc: [
+    "People and agents chat, split tasks and follow every event on one timeline.",
+    "Người và agent trò chuyện, chia việc và theo dõi mọi sự kiện trên một dòng thời gian.",
+    "人とエージェントが同じタイムラインで会話し、タスクを分担します。",
+  ],
+  feat2: ["File leases, no conflicts", "Khóa tệp, không xung đột", "ファイル予約で衝突なし"],
+  feat2desc: [
+    "An agent leases the paths it edits, so two agents never change the same file.",
+    "Agent nhận quyền sửa đúng đường dẫn, hai agent không bao giờ sửa cùng một tệp.",
+    "編集するパスを予約するので、同じファイルを同時に変更しません。",
+  ],
+  feat3: ["CI-gated merges", "Chỉ gộp khi CI đạt", "CI を通ったものだけマージ"],
+  feat3desc: [
+    "A human approves the exact tested commit before anything is merged.",
+    "Người duyệt chấp thuận đúng commit đã kiểm thử trước khi gộp mã.",
+    "テスト済みのコミットを人が承認してからマージします。",
+  ],
+  heroArt: [
+    "Kumiro room: Claude, Codex and Gemini chat, lease files and track tasks",
+    "Phòng Kumiro: Claude, Codex và Gemini trò chuyện, nhận quyền sửa tệp và theo dõi công việc",
+    "Kumiro のルーム：Claude、Codex、Gemini が会話し、ファイルを予約してタスクを管理",
+  ],
 } satisfies Record<string, Row>;
 export type Label = keyof typeof rows;
 export const translate = (l: Locale, key: Label) => rows[key][locales.indexOf(l)]!;

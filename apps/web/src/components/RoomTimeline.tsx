@@ -809,7 +809,7 @@ export function RoomTimeline({
       {showRightPanel && (
         <aside
           aria-label="Room context panel"
-          className="flex w-full shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] lg:w-[300px] lg:border-t-0 lg:border-l"
+          className="flex w-full shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] lg:w-[320px] lg:border-t-0 lg:border-l xl:w-[400px]"
         >
           <div
             role="tablist"
@@ -844,7 +844,7 @@ export function RoomTimeline({
           <div className="flex-1 overflow-y-auto p-3">
             {rightTab === "memory" && <MemoryPanel org={orgId} id={roomId} />}
             {rightTab === "tasks" && (
-              <div className="space-y-4">
+              <div className="space-y-3">
                 {roomTasksQuery.isLoading ? (
                   <div className="space-y-2.5">
                     <div className="skeleton h-14 w-full" />
@@ -856,19 +856,33 @@ export function RoomTimeline({
                     No tasks in this room yet.
                   </div>
                 ) : (
-                  (
-                    [
-                      ["Todo / Active", groupedTasks.todo],
-                      ["Review", groupedTasks.review],
-                      ["Done", groupedTasks.done],
-                    ] as const
-                  ).map(([sectionLabel, list]) =>
-                    list.length === 0 ? null : (
-                      <div key={sectionLabel} className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--text-muted)]">
-                          <span>{sectionLabel}</span>
-                          <span>{list.length}</span>
+                  <div className="space-y-4" data-testid="room-mini-kanban">
+                    {(
+                      [
+                        ["Todo", groupedTasks.todo, "var(--accent)"],
+                        ["Review", groupedTasks.review, "var(--status-warning)"],
+                        ["Done", groupedTasks.done, "var(--status-success)"],
+                      ] as const
+                    ).map(([sectionLabel, list, tone]) => (
+                      <div key={sectionLabel} className="space-y-2">
+                        <div className="flex items-center justify-between px-0.5 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              aria-hidden="true"
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: tone }}
+                            />
+                            {sectionLabel}
+                          </span>
+                          <span className="rounded-full bg-[var(--bg-elevated)] px-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                            {list.length}
+                          </span>
                         </div>
+                        {list.length === 0 && (
+                          <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-2 py-4 text-center text-[11px] text-[var(--text-subtle)]">
+                            —
+                          </div>
+                        )}
                         {list.map((task) => {
                           const assigneeName = task.assignee_id
                             ? (memberNameById.get(task.assignee_id) ?? task.assignee_id.slice(0, 8))
@@ -885,9 +899,9 @@ export function RoomTimeline({
                               type="button"
                               onClick={() => onSelectTask(task.id)}
                               style={{ borderLeftColor: borderAccent }}
-                              className="block w-full rounded-md border border-[var(--border-subtle)] border-l-[3px] bg-[var(--bg-surface)] px-3 py-2 text-left transition-colors hover:border-[var(--border-default)] hover:bg-[var(--bg-elevated)]"
+                              className="block w-full rounded-lg border border-[var(--border-subtle)] border-l-[3px] bg-[var(--bg-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--border-default)] hover:bg-[var(--bg-elevated)]"
                             >
-                              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                              <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
                                 {task.assignee_id && (
                                   <AgentAvatar
                                     employeeId={task.assignee_id}
@@ -897,15 +911,15 @@ export function RoomTimeline({
                                 )}
                                 <span className="truncate">{assigneeName}</span>
                               </div>
-                              <div className="mt-1 line-clamp-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                              <div className="mt-1 line-clamp-2 text-[14px] leading-snug font-semibold text-[var(--text-primary)]">
                                 {task.title}
                               </div>
                             </button>
                           );
                         })}
                       </div>
-                    ),
-                  )
+                    ))}
+                  </div>
                 )}
               </div>
             )}

@@ -9,8 +9,8 @@ export interface KanbanColumnDef {
 
 export const KANBAN_COLUMNS: readonly KanbanColumnDef[] = [
   { id: "todo", label: "Todo" },
-  { id: "in_progress", label: "In progress" },
-  { id: "awaiting_review", label: "Awaiting review" },
+  { id: "in_progress", label: "In Progress" },
+  { id: "awaiting_review", label: "Review" },
   { id: "done", label: "Done" },
 ] as const;
 

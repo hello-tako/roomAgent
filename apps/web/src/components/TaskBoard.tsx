@@ -129,21 +129,6 @@ export function TaskBoard({
     return grouped;
   }, [tasks]);
 
-  // If a task is selected, show the dedicated D5 PR / Artifact Review panel
-  if (selectedTaskId) {
-    return (
-      <PrReviewPanel
-        orgId={orgId}
-        roomId={roomId}
-        taskId={selectedTaskId}
-        employees={employees}
-        canApproveArtifacts={canApproveArtifacts}
-        currentUserId={currentUserId}
-        onClose={() => onSelectTask(null)}
-      />
-    );
-  }
-
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col lg:flex-row">
       {/* Main Kanban Board */}
@@ -221,7 +206,7 @@ export function TaskBoard({
               }
             />
           ) : (
-            <div className="grid min-w-[820px] grid-cols-4 gap-3.5" data-testid="kanban-board">
+            <div className="grid min-w-[680px] grid-cols-4 gap-3" data-testid="kanban-board">
               {KANBAN_COLUMNS.map((column) => {
                 const entries = tasksByColumn[column.id];
                 return (
@@ -274,7 +259,12 @@ export function TaskBoard({
                               key={task.id}
                               type="button"
                               onClick={() => onSelectTask(task.id)}
-                              className="group flex w-full flex-col gap-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]"
+                              style={{
+                                borderLeftColor: task.assignee_id
+                                  ? getAgentColor(task.assignee_id).solidVar
+                                  : "var(--border-strong)",
+                              }}
+                              className="group flex w-full flex-col gap-2.5 rounded-xl border border-l-[3px] border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="font-mono text-[11.5px] text-[var(--text-muted)]">
@@ -385,6 +375,39 @@ export function TaskBoard({
           </div>
         </aside>
       )}
+
+      {/* PR / Artifact review opens as a modal over the board (Mockup #3) */}
+      {/* Non-blocking so the sidebar, header and Cmd+K stay usable; clicking outside closes it. */}
+      <Dialog.Root
+        modal={false}
+        open={Boolean(selectedTaskId)}
+        onOpenChange={(open) => {
+          if (!open) onSelectTask(null);
+        }}
+      >
+        <Dialog.Portal>
+          <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-40 bg-black/55" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            onEscapeKeyDown={(e) => e.preventDefault()}
+            style={{ boxShadow: "var(--shadow-modal)" }}
+            className="fixed top-1/2 left-1/2 z-40 flex h-[min(90vh,860px)] w-[min(96vw,1180px)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-canvas)]"
+          >
+            <Dialog.Title className="sr-only">Pull request review</Dialog.Title>
+            {selectedTaskId && (
+              <PrReviewPanel
+                orgId={orgId}
+                roomId={roomId}
+                taskId={selectedTaskId}
+                employees={employees}
+                canApproveArtifacts={canApproveArtifacts}
+                currentUserId={currentUserId}
+                onClose={() => onSelectTask(null)}
+              />
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Create Task Dialog */}
       <Dialog.Root open={createDialogOpen} onOpenChange={onCreateDialogOpenChange}>

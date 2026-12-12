@@ -8,30 +8,30 @@
   color-scheme: dark;
 
   /* Core surfaces */
-  --bg-canvas: var(--k-ink);
-  --bg-sidebar: #141720;
-  --bg-surface: #181c26;
-  --bg-elevated: #1f2431;
-  --bg-hover: #252b3b;
-  --bg-active: #2a3144;
-  --bg-code: #0b0d12;
+  --bg-canvas: #1b1c20;
+  --bg-sidebar: #222327;
+  --bg-surface: #26272c;
+  --bg-elevated: #2c2d33;
+  --bg-hover: #303137;
+  --bg-active: #36373e;
+  --bg-code: #141518;
 
   /* Borders */
-  --border-subtle: #232836;
-  --border-default: #2d3344;
-  --border-strong: #3d455c;
+  --border-subtle: #2f3036;
+  --border-default: #3a3b42;
+  --border-strong: #4b4c54;
 
   /* Typography */
-  --text-primary: var(--k-cream);
-  --text-secondary: #cbd5e1;
-  --text-muted: #8b95a7;
-  --text-subtle: #647084;
+  --text-primary: #f3f3f5;
+  --text-secondary: #c8c9ce;
+  --text-muted: #9a9ba3;
+  --text-subtle: #74757d;
 
   /* Single Brand Accent (Violet) */
-  --accent: var(--k-indigo-400);
-  --accent-hover: #6d4aff;
-  --accent-soft: rgba(124, 92, 255, 0.14);
-  --accent-border: rgba(124, 92, 255, 0.42);
+  --accent: #6e5bf7;
+  --accent-hover: #7f6eff;
+  --accent-soft: rgba(110, 91, 247, 0.16);
+  --accent-border: rgba(110, 91, 247, 0.5);
   --accent-fg: #ffffff;
 
   /* Semantic Status Colors */
@@ -96,6 +96,7 @@
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
+  --radius-xl: 16px;
   --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.55);
   --shadow-dropdown: 0 12px 32px rgba(0, 0, 0, 0.45);
   --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
