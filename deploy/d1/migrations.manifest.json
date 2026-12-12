@@ -1,105 +1,32 @@
 {
   "format": 1,
   "migrations": [
-    {
-      "name": "0001_phase1_schema.sql",
-      "sha256": "451b3194446917febd50fb1001a21d1c5ddb1b0603a132356eb6f14ede8fdc1a"
-    },
-    {
-      "name": "0002_phase1_permission_catalog.sql",
-      "sha256": "33cdedcabd855dcf216c4196538cf57d1aaf72315b5150b3697a7cca35f54a10"
-    },
-    {
-      "name": "0003_phase2_authority.sql",
-      "sha256": "af922b9b11eed48263ab284dd2d5565804eb2cbf896f0785785500391644a14e"
-    },
-    {
-      "name": "0004_phase3_room_sequence.sql",
-      "sha256": "e500ead11ec73f4b1fafbf7c7092bdf0aca45ff91862a5b25907eeba0ef49d12"
-    },
-    {
-      "name": "0005_phase4_agent_join.sql",
-      "sha256": "404110601a77cf651a557123a3a31ef9d3ae49e51cbd180737001171ea3c7bb9"
-    },
-    {
-      "name": "0006_phase5_tasks.sql",
-      "sha256": "e788bbfa3279cfbed67765cb2d0cbad94f04646f456348694b4628ca4f32a325"
-    },
-    {
-      "name": "0007_phase6_events.sql",
-      "sha256": "ed2e149464a80fb5c35cc59539e469b2081f9661ec64c9b7162511826ea380ba"
-    },
-    {
-      "name": "0008_phase7_artifacts.sql",
-      "sha256": "ceadb301cee1feb2c2d861b1157b4289b42b36cc41af7b606df3dc279f7eba54"
-    },
-    {
-      "name": "0009_phase8_governance.sql",
-      "sha256": "2930cd311630ee7156b05ae30e6f6ab26c5f37d54d83b51237c48ea2b2f2383c"
-    },
-    {
-      "name": "0010_phase9_workflows.sql",
-      "sha256": "3aeaec61d92f461d3b7a537590715adf88b2811e41027d03b319d8f29b4b2487"
-    },
-    {
-      "name": "0011_architecture_integrity_and_human_sessions.sql",
-      "sha256": "4fadc1ebe111b922e73a5eb74b248190e60e5e2d6a6628fafd8e0fed4b6c35a0"
-    },
-    {
-      "name": "0012_task_completion_and_trace.sql",
-      "sha256": "e5593d00226ad0ac21636c26bbb246cb0b04efe489f65ad6eda78feff3af5798"
-    },
-    {
-      "name": "0013_direct_artifact_size.sql",
-      "sha256": "d002a516a75f24600dcd503f109f7f17debc92b3aef09dc43570faa559e4d8d2"
-    },
-    {
-      "name": "0014_workflow_completed_version.sql",
-      "sha256": "dd5c3b5b04614f375d2324855f3c9e23e250a27ac64589a9b2c8dd0bf4803d5d"
-    },
-    {
-      "name": "0015_workflow_start_claims_and_human_identities.sql",
-      "sha256": "8536ff2d19f94f3952f9f17764d68e15fba3b53cd5d15bd3037011d1383a55eb"
-    },
-    {
-      "name": "0016_leases.sql",
-      "sha256": "9ecd2c9d6b01c7f2d037c844eb9b815d7908075ecb080c030e67c582ec4df70f"
-    },
-    {
-      "name": "0017_role_permissions_m4.sql",
-      "sha256": "07d0fe49c41af4803a513b42796bf60bfd83ac4931e00f94d84e6b3b9a3297cd"
-    },
-    {
-      "name": "0018_normalize_lease_repo_slugs.sql",
-      "sha256": "0a1ab8996b446aa5879c77bdda3948b6a229e12b154f091c172a1109a735d8a4"
-    },
-    {
-      "name": "0019_github_app_gate.sql",
-      "sha256": "0f7633141d3309e4ab1f98d5a1d5dcf9a713dc2016dbd7b082adb5218eaa2893"
-    },
-    {
-      "name": "0020_task_plans.sql",
-      "sha256": "b36e4bba1e64c4c520e3e3595964e1a41b4820a72a417a04b40a600bee6bb8b9"
-    },
-    {
-      "name": "0021_agent_recovery.sql",
-      "sha256": "dc3024ba24e52e72c17a2cbe8148f64f9a4518a51a818de27bda6e7a120216bf"
-    },
-    {
-      "name": "0022_room_memory.sql",
-      "sha256": "84ab660f5ba1d68eb7a6315607e01f34e796256d7d02e14bca1e0792a6787f9f"
-    },
-    {
-      "name": "0023_kumiro_platform.sql",
-      "sha256": "d5de6eb9e82d028757f3d499f377a0a4a5944b95dfcc4c95600e2a1e6ae68ead"
-    },
-    {
-      "name": "0024_typed_task_handoffs.sql",
-      "sha256": "e8a9a38465df0c84b8fc3f93b207dc57ac3505ba1bb3369e3bd7e8b4923d639b"
-    },
-    {
-      "name": "0025_billing_oauth.sql",
-      "sha256": "2c74f5356e88d271ccb8b0311869a96fbff00cde296634bf641c9bd3e2f117fe"
-    }
+    {"name":"0001_phase1_schema.sql","sha256":"451b3194446917febd50fb1001a21d1c5ddb1b0603a132356eb6f14ede8fdc1a"},
+    {"name":"0002_phase1_permission_catalog.sql","sha256":"33cdedcabd855dcf216c4196538cf57d1aaf72315b5150b3697a7cca35f54a10"},
+    {"name":"0003_phase2_authority.sql","sha256":"af922b9b11eed48263ab284dd2d5565804eb2cbf896f0785785500391644a14e"},
+    {"name":"0004_phase3_room_sequence.sql","sha256":"e500ead11ec73f4b1fafbf7c7092bdf0aca45ff91862a5b25907eeba0ef49d12"},
+    {"name":"0005_phase4_agent_join.sql","sha256":"404110601a77cf651a557123a3a31ef9d3ae49e51cbd180737001171ea3c7bb9"},
+    {"name":"0006_phase5_tasks.sql","sha256":"e788bbfa3279cfbed67765cb2d0cbad94f04646f456348694b4628ca4f32a325"},
+    {"name":"0007_phase6_events.sql","sha256":"ed2e149464a80fb5c35cc59539e469b2081f9661ec64c9b7162511826ea380ba"},
+    {"name":"0008_phase7_artifacts.sql","sha256":"ceadb301cee1feb2c2d861b1157b4289b42b36cc41af7b606df3dc279f7eba54"},
+    {"name":"0009_phase8_governance.sql","sha256":"2930cd311630ee7156b05ae30e6f6ab26c5f37d54d83b51237c48ea2b2f2383c"},
+    {"name":"0010_phase9_workflows.sql","sha256":"3aeaec61d92f461d3b7a537590715adf88b2811e41027d03b319d8f29b4b2487"},
+    {"name":"0011_architecture_integrity_and_human_sessions.sql","sha256":"4fadc1ebe111b922e73a5eb74b248190e60e5e2d6a6628fafd8e0fed4b6c35a0"},
+    {"name":"0012_task_completion_and_trace.sql","sha256":"e5593d00226ad0ac21636c26bbb246cb0b04efe489f65ad6eda78feff3af5798"},
+    {"name":"0013_direct_artifact_size.sql","sha256":"d002a516a75f24600dcd503f109f7f17debc92b3aef09dc43570faa559e4d8d2"},
+    {"name":"0014_workflow_completed_version.sql","sha256":"dd5c3b5b04614f375d2324855f3c9e23e250a27ac64589a9b2c8dd0bf4803d5d"},
+    {"name":"0015_workflow_start_claims_and_human_identities.sql","sha256":"8536ff2d19f94f3952f9f17764d68e15fba3b53cd5d15bd3037011d1383a55eb"},
+    {"name":"0016_leases.sql","sha256":"9ecd2c9d6b01c7f2d037c844eb9b815d7908075ecb080c030e67c582ec4df70f"},
+    {"name":"0017_role_permissions_m4.sql","sha256":"07d0fe49c41af4803a513b42796bf60bfd83ac4931e00f94d84e6b3b9a3297cd"},
+    {"name":"0018_normalize_lease_repo_slugs.sql","sha256":"0a1ab8996b446aa5879c77bdda3948b6a229e12b154f091c172a1109a735d8a4"},
+    {"name":"0019_github_app_gate.sql","sha256":"0f7633141d3309e4ab1f98d5a1d5dcf9a713dc2016dbd7b082adb5218eaa2893"},
+    {"name":"0020_task_plans.sql","sha256":"b36e4bba1e64c4c520e3e3595964e1a41b4820a72a417a04b40a600bee6bb8b9"},
+    {"name":"0021_agent_recovery.sql","sha256":"dc3024ba24e52e72c17a2cbe8148f64f9a4518a51a818de27bda6e7a120216bf"},
+    {"name":"0022_room_memory.sql","sha256":"84ab660f5ba1d68eb7a6315607e01f34e796256d7d02e14bca1e0792a6787f9f"},
+    {"name":"0023_kumiro_platform.sql","sha256":"d5de6eb9e82d028757f3d499f377a0a4a5944b95dfcc4c95600e2a1e6ae68ead"},
+    {"name":"0024_typed_task_handoffs.sql","sha256":"e8a9a38465df0c84b8fc3f93b207dc57ac3505ba1bb3369e3bd7e8b4923d639b"},
+    {"name":"0025_billing_oauth.sql","sha256":"2c74f5356e88d271ccb8b0311869a96fbff00cde296634bf641c9bd3e2f117fe"},
+    {"name":"0026_oauth_workspace_links.sql","sha256":"e58aaf93be3a3e42f2da5c3f1745ef7f60ebe950e5c40200951f59d0a540ddaa"},
+    {"name":"0027_billing_runtime.sql","sha256":"81d564f61dad241d1d96842bf1e30a16fabb13cb4625854687858f58f8469e30"}
   ]
 }
