@@ -97,8 +97,9 @@ class BootstrapTests(unittest.TestCase):
         cfg=d.load_jsonc(path)
         require_db = cfg["d1_databases"][0]
         self.assertEqual(require_db["binding"],"DB")
-        # Replace only the unprovisioned placeholder in a private temp config.
-        self.assertTrue(require_db["database_id"].startswith("00000000"))
+        # The proposal is bound to the exact approved empty non-production D1.
+        # Never accept an arbitrary or live-looking identifier in this fixture.
+        self.assertEqual(require_db["database_id"], "013c1306-80ae-4de4-a6bd-3891916f41a8")
         require_db["database_id"]=self.t["databaseId"]
         manifest=json.loads(d.MANIFEST.read_text())
         raw=sqlite3.connect(":memory:")
