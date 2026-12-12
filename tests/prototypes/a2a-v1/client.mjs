@@ -1,3 +1,4 @@
+/* global AbortController, AbortSignal, TextDecoder, fetch */
 // Independent wire consumer: no fixture imports, peer URLs, redirects, discovery, or retries.
 import { randomUUID } from "node:crypto";
 export function localClient(port, grant, version = "1.0") {

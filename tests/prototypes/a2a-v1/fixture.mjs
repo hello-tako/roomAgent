@@ -1,3 +1,4 @@
+/* global Buffer */
 // Test-only synthetic peer. No network client, files, model, subprocess or production bindings.
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
