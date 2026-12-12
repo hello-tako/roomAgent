@@ -9,6 +9,7 @@
     "OAUTH_ENABLED": "0",
     "BILLING_ENABLED": "0",
     "OAUTH_REDIRECT_BASE": "https://api.kumiro.dev",
+    "OBSERVABILITY_LOGS": "enabled",
   },
   "d1_databases": [
     {

@@ -21,6 +21,7 @@ import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
+import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -98,7 +99,16 @@ app.use("*", async (c, next) => {
       );
     }
   }
+  const startedAt = Date.now();
   await next();
+  await recordHttpRequest(c.env, {
+    requestId,
+    correlationId: correlationIdFrom(c.req.header("x-correlation-id"), requestId),
+    method: c.req.method,
+    path: c.req.path,
+    status: c.res.status,
+    durationMs: Math.max(0, Date.now() - startedAt),
+  });
   if (c.res.status !== 101) {
     securityHeaders(c);
     c.header("cache-control", "no-store");
