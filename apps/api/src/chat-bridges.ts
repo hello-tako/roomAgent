@@ -1,4 +1,4 @@
-import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { isId, mentionsEmployee, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Hono } from "hono";
 import {
   backoffDelaySeconds,
@@ -479,16 +479,11 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
 
     const digest = await sha256Hex(`${b.id}:${parsed.externalId}`);
     const idempotencyKey = `chb_${digest.slice(0, 40)}`;
-    const lowerText = parsed.text.toLowerCase();
     const activeEmps = await c.env.DB.prepare(SQL.activeRoomEmps)
       .bind(b.org_id, b.room_id)
       .all<{ employee_id: string; display_name: string }>();
     const mentions = (activeEmps.results ?? [])
-      .filter((m) => {
-        if (lowerText.includes(m.employee_id.toLowerCase())) return true;
-        const nm = m.display_name.trim().toLowerCase();
-        return nm.length >= 2 && lowerText.includes(`@${nm}`);
-      })
+      .filter((m) => mentionsEmployee(parsed.text, m.employee_id, m.display_name))
       .map((m) => m.employee_id);
     const stub = c.env.ROOM.getByName(`room:${b.org_id}:${b.room_id}`);
     let posted: Awaited<ReturnType<typeof stub.postExternalBridgeMessage>>;

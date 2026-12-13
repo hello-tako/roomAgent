@@ -14,49 +14,60 @@ export const DANGEROUS_AGENT_FLAGS = new Set<string>([
   "--dangerously-bypass-approvals-and-sandbox",
 ]);
 
-const READONLY_FLAG_ALLOWLIST: Record<string, ReadonlySet<string>> = {
-  "--permission-mode": new Set(["plan"]),
-  "--approval-mode": new Set(["plan", "suggest", "read-only", "default"]),
-  "--sandbox": new Set(["read-only"]),
-  "-a": new Set(["untrusted", "on-request", "on-failure"]),
-  "--ask-for-approval": new Set(["untrusted", "on-request", "on-failure"]),
-};
+// null denotes a switch that takes no value. Match the exact executable passed to spawn.
+const approvalValues = ["untrusted", "on-request", "on-failure"];
+const readonlyFlags = new Map<string, ReadonlyMap<string, readonly string[] | null>>([
+  [
+    "claude",
+    new Map<string, string[] | null>([
+      ["--print", null],
+      ["-p", null],
+      ["--permission-mode", ["plan"]],
+      ["--output-format", ["text", "json"]],
+    ]),
+  ],
+  [
+    "codex",
+    new Map([
+      ["--sandbox", ["read-only"]],
+      ["-s", ["read-only"]],
+      ["--ask-for-approval", approvalValues],
+      ["-a", approvalValues],
+    ]),
+  ],
+  [
+    "gemini",
+    new Map([
+      ["-p", ["-"]],
+      ["--prompt", ["-"]],
+      ["--approval-mode", ["plan"]],
+    ]),
+  ],
+]);
 
 export function assertAgentCommandAllowed(
   argv: readonly string[],
   executionMode: BridgeExecutionMode = "readonly",
 ): void {
-  if (executionMode === "autonomous") {
-    return;
-  }
-  for (let i = 0; i < argv.length; i += 1) {
-    const trimmed = argv[i]!.trim();
-    if (DANGEROUS_AGENT_FLAGS.has(trimmed)) {
-      throw new Error(
-        `Refusing dangerous agent flag "${trimmed}" in readonly mode. Enable autonomous mode (--allow-autonomous or executionMode: "autonomous") explicitly to allow unattended edits.`,
-      );
+  if (executionMode === "autonomous") return;
+  const cli = argv[0] ?? "";
+  const flags = readonlyFlags.get(cli);
+  if (!flags) throw new Error("Only claude, codex and gemini are supported in readonly mode.");
+  const start = cli === "codex" && argv[1] === "exec" ? 2 : 1;
+  for (let i = start; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (cli === "codex" && token === "-" && i === argv.length - 1) continue;
+    const eq = token.indexOf("=");
+    const flag = eq < 0 ? token : token.slice(0, eq);
+    const allowed = flags.get(flag);
+    if (allowed === undefined || (allowed === null && eq >= 0)) {
+      const label = /^-{1,2}[a-zA-Z-]+$/.test(flag) ? flag : `argument ${i}`;
+      throw new Error(`Unsupported ${cli} ${label} in readonly mode.`);
     }
-    const eq = trimmed.indexOf("=");
-    if (eq > 0) {
-      const flag = trimmed.slice(0, eq);
-      const val = trimmed.slice(eq + 1);
-      const allowed = READONLY_FLAG_ALLOWLIST[flag];
-      if (allowed && !allowed.has(val)) {
-        throw new Error(
-          `Refusing non-readonly value "${val}" for "${flag}" in readonly mode (allowed: ${[...allowed].join(", ")}).`,
-        );
-      }
-      continue;
-    }
-    const allowed = READONLY_FLAG_ALLOWLIST[trimmed];
-    if (allowed) {
-      const val = argv[i + 1]?.trim() ?? "";
-      if (!val || !allowed.has(val)) {
-        throw new Error(
-          `Refusing non-readonly value "${val || "(missing)"}" for "${trimmed}" in readonly mode (allowed: ${[...allowed].join(", ")}).`,
-        );
-      }
-      i += 1;
+    if (allowed === null) continue;
+    const value = eq < 0 ? argv[++i] : token.slice(eq + 1);
+    if (!value || !allowed.includes(value)) {
+      throw new Error(`${cli} ${flag} in readonly mode requires one of: ${allowed.join(", ")}.`);
     }
   }
 }

@@ -32,7 +32,8 @@ export function renderLaunchdPlist(i: ServiceTemplateInput): string {
 </dict></plist>\n`;
 }
 
-const q = (s: string) => s.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+const literal = (s: string) => s.replaceAll("%", "%%");
+const q = (s: string) => literal(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 const assertNoControlChars = (label: string, s: string) => {
   if (/[\r\n\0]/.test(s)) throw new Error(`${label} cannot contain control characters.`);
 };
@@ -48,7 +49,11 @@ export function renderSystemdUnit(i: ServiceTemplateInput): string {
     );
   }
   const envs = Object.entries(i.env ?? {})
-    .map(([k, v]) => `\nEnvironment="${k}=${v.replaceAll('"', '\\"')}"`)
+    .map(([k, v]) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error("Invalid Environment name.");
+      assertNoControlChars("Environment value", v);
+      return `\nEnvironment="${k}=${q(v)}"`;
+    })
     .join("");
   return `[Unit]
 Description=Kumiro Bridge V2.2 Agent Daemon
@@ -60,8 +65,8 @@ Type=simple
 ExecStart="${q(i.nodePath)}" "${q(i.cliPath)}" run --config "${q(i.configPath)}"
 Restart=always
 RestartSec=5
-StandardOutput=append:${i.logPath}
-StandardError=append:${i.logPath}${envs}
+StandardOutput=append:${literal(i.logPath)}
+StandardError=append:${literal(i.logPath)}${envs}
 
 [Install]
 WantedBy=default.target\n`;

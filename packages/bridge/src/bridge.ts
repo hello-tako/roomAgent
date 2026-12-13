@@ -341,8 +341,8 @@ export class RoomAgentBridge {
     );
     const tpl = this.config.agents[this.config.agent];
     if (tpl) {
-      const checkArgv = Array.isArray(tpl) ? tpl : tpl.split(/\s+/);
-      assertAgentCommandAllowed(checkArgv, this.config.executionMode ?? "readonly");
+      const { command, args } = buildAgentArgv(tpl, "{prompt_file}");
+      assertAgentCommandAllowed([command, ...args], this.config.executionMode ?? "readonly");
     }
     if ((this.config.executionMode ?? "readonly") === "autonomous") {
       this.logger.warn(
@@ -1308,6 +1308,7 @@ export class RoomAgentBridge {
         throw new Error(`Agent "${this.config.agent}" is not configured.`);
       }
       const { command, args, useStdin } = buildAgentArgv(template, promptFilePath);
+      assertAgentCommandAllowed([command, ...args], this.config.executionMode);
       const stdinContent = useStdin ? readFileSync(promptFilePath, "utf8") : undefined;
       const logFilePath = resolve(worktree.worktreePath, ".roomagent", "agent.log");
 

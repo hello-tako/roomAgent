@@ -257,7 +257,7 @@ describe("G3: Server-side Chat App Bridges Hardening (Telegram, Slack, Discord, 
             id: "dm1",
             channel_id: "dc_ch_1",
             author: { bot: false, username: "bob" },
-            content: "Hello Discord unmentioned",
+            content: `Hello Discord unmentioned @${s.emp.displayName}bot ${s.emp.id}2`,
           },
         )
       ).status,

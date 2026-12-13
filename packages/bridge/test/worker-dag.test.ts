@@ -173,6 +173,7 @@ describe("local Worker → MCP → bridge → real disposable runner", () => {
           pollFloorMs: 250,
           artifactPollIntervalMs: 60_000,
           agent: "fixture",
+          executionMode: "autonomous",
           agents: {
             fixture: [
               process.execPath,

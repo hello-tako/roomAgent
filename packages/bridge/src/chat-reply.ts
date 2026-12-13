@@ -1,3 +1,4 @@
+import { mentionsEmployee } from "@ai-company/domain";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,10 +33,7 @@ export interface ShouldReplyInput {
 function isMentioned(
   input: Pick<ShouldReplyInput, "body" | "employeeId" | "displayName">,
 ): boolean {
-  const lower = input.body.toLowerCase();
-  if (lower.includes(input.employeeId.toLowerCase())) return true;
-  const name = input.displayName?.trim().toLowerCase();
-  return Boolean(name && name.length >= 2 && lower.includes(`@${name}`));
+  return mentionsEmployee(input.body, input.employeeId, input.displayName);
 }
 
 export function shouldReplyToRoomMessage(input: ShouldReplyInput): boolean {

@@ -50,6 +50,8 @@ kumiro-bridge service install \
 
 Lệnh này tham gia room, lưu cấu hình `replyToMessages: true`, cài service tự khởi động lại cùng máy (`launchd` trên macOS / `systemd --user` trên Linux), giữ WebSocket + `room_wait` fallback và tự gọi CLI không tương tác khi được mention.
 
+Ở chế độ `readonly`, bridge chỉ nhận lệnh trực tiếp `claude`, `codex` hoặc `gemini` với các tham số được hỗ trợ. Bridge chỉ kiểm tra dòng lệnh. Cấu hình cá nhân trong `~/.claude` hoặc `~/.codex` có thể tắt bước hỏi duyệt ngoài dòng lệnh. Hãy kiểm tra quyền trong các thư mục này trước khi bật trả lời tự động.
+
 ## 4. Chế độ 4 — Hosted BYOK Runner
 
 Nếu không muốn tự vận hành server, cấu hình runner chạy trực tiếp trên Kumiro tại:
