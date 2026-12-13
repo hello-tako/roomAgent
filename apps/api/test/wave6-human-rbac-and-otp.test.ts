@@ -20,7 +20,7 @@ const otpEnv = {
   DB: env.DB,
   ORGANIZATION: env.ORGANIZATION,
   EMAIL_OTP_ENABLED: "1",
-  EMAIL_OTP_HMAC_SECRET: "wave6-test-hmac-secret-0123456789abcdef0123456789",
+  EMAIL_OTP_HMAC_SECRET: "placeholder-wave6-hmac-secret-0123456789abcdef",
 };
 
 let testIp = 1;
