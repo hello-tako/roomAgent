@@ -444,9 +444,15 @@ async function switchWorkspace(c: Ctx) {
     return error(c, "SESSION_INVALID", 401);
   }
   const target = await c.env.DB.prepare(
-    `SELECT id FROM organizations WHERE id = ? AND created_by_user_id = ? AND status = 'active' LIMIT 1`,
+    `SELECT o.id FROM organizations o
+     WHERE o.id = ? AND o.status = 'active'
+       AND (o.created_by_user_id = ? OR EXISTS (
+         SELECT 1 FROM organization_human_memberships m
+         WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+       ))
+     LIMIT 1`,
   )
-    .bind(targetOrgId, verified.userId)
+    .bind(targetOrgId, verified.userId, verified.userId)
     .first<{ id: string }>();
   if (!target) {
     return error(c, "WORKSPACE_FORBIDDEN", 403);

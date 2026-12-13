@@ -29,10 +29,46 @@ export interface AuthorityBlock {
   state: "active" | "cleared";
 }
 
+export type HumanWorkspaceRole = "owner" | "admin" | "member" | "viewer";
+
+export interface AuthorityHumanMember {
+  role: HumanWorkspaceRole;
+  status: "active" | "suspended" | "removed";
+}
+
+export const HUMAN_ROLE_PERMISSIONS: Readonly<
+  Record<HumanWorkspaceRole, readonly PermissionCode[]>
+> = {
+  owner: PERMISSION_CODES,
+  admin: PERMISSION_CODES.filter(
+    (code) => code !== "override.security" && code !== "organization.policy.manage",
+  ),
+  member: [
+    "room.read",
+    "room.message.send",
+    "task.read",
+    "task.create",
+    "task.assign",
+    "task.cancel",
+    "artifact.read",
+    "artifact.create",
+    "artifact.modify",
+    "artifact.review",
+    "artifact.approve",
+    "workflow.approve",
+  ],
+  viewer: ["room.read", "task.read", "artifact.read"],
+};
+
+export function isHumanWorkspaceRole(value: string): value is HumanWorkspaceRole {
+  return value === "owner" || value === "admin" || value === "member" || value === "viewer";
+}
+
 export interface AuthoritySnapshot {
   orgId: string;
   policyVersion: number;
   ownerHumanId: string;
+  humanMembers?: ReadonlyMap<string, AuthorityHumanMember>;
   employees: ReadonlyMap<string, AuthorityEmployee>;
   blocks: readonly AuthorityBlock[];
   overriddenBlockIds: ReadonlySet<string>;
@@ -83,10 +119,14 @@ export function actorPermissions(
   actorId: string,
 ): ReadonlySet<string> | null {
   if (actorType === "human") {
-    if (actorId !== snapshot.ownerHumanId) {
+    if (actorId === snapshot.ownerHumanId) {
+      return new Set(PERMISSION_CODES);
+    }
+    const member = snapshot.humanMembers?.get(actorId);
+    if (!member || member.status !== "active") {
       return new Set();
     }
-    return new Set(PERMISSION_CODES);
+    return new Set(HUMAN_ROLE_PERMISSIONS[member.role]);
   }
   return snapshot.employees.get(actorId)?.permissions ?? null;
 }

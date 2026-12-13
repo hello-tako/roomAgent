@@ -28,6 +28,8 @@ import { registerV1RestRoutes } from "./v1-rest-route";
 import { registerA2ARoutes } from "./a2a-route";
 import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
+import { registerEmailOtpRoutes } from "./email-otp-route";
+import { registerHumanMemberRoutes } from "./members-route";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
 
@@ -608,6 +610,8 @@ registerV1RestRoutes(app);
 registerA2ARoutes(app);
 registerAcpRoutes(app);
 registerBotAndPlaybookRoutes(app);
+registerEmailOtpRoutes(app);
+registerHumanMemberRoutes(app);
 
 app.notFound((c) =>
   c.json(

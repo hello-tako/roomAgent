@@ -124,6 +124,10 @@
     {
       "name": "0031_universal_gateway_tokens_webhooks_a2a.sql",
       "sha256": "3ef91184350f36db1f3e2ebfa3330d7714269e647955d275c88d215dcc948256"
+    },
+    {
+      "name": "0032_human_memberships_and_email_otp.sql",
+      "sha256": "5f1dcbf746c44d5e3701b5e392f8a71d4f84555ca431e6a9039efe78147d261b"
     }
   ]
 }

@@ -3,13 +3,16 @@ import { DomainError, createId, isId, randomSecret, sha256Hex } from "@ai-compan
 import {
   actorPermissions,
   decideAuthorization,
+  isHumanWorkspaceRole,
   isPermissionCode,
   rolesConflict,
   type ActorType,
   type AuthorityBlock,
   type AuthorityDecision,
   type AuthorityEmployee,
+  type AuthorityHumanMember,
   type AuthoritySnapshot,
+  type HumanWorkspaceRole,
 } from "@ai-company/policy";
 
 interface OrganizationEnv {
@@ -270,6 +273,194 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     );
   }
 
+  async issueOtpHumanSession(command: { orgId: string; userId: string; ttlSeconds: number }) {
+    if (this.boundary(command.orgId) || !isId(command.userId, "usr")) {
+      return {
+        decision: "DENY" as const,
+        reason: "TENANT_BOUNDARY",
+        token: null,
+        sessionId: null,
+      };
+    }
+    return this.issueSession(
+      { orgId: command.orgId, actorType: "human", actorId: command.userId },
+      command.ttlSeconds,
+      HUMAN_OAUTH_SESSION_MAX_SECONDS,
+      null,
+      "trusted_rpc",
+    );
+  }
+
+  async upsertHumanMember(command: {
+    orgId: string;
+    actorType: ActorType;
+    actorId: string;
+    targetUserId: string;
+    role: HumanWorkspaceRole;
+  }): Promise<AuthorityDecision> {
+    const boundary = this.boundary(command.orgId);
+    if (boundary) return boundary;
+    if (!(await this.ensureHydrated(command.orgId))) return deny("TENANT_BOUNDARY", 0);
+    if (
+      command.actorType !== "human" ||
+      !isId(command.targetUserId, "usr") ||
+      !isHumanWorkspaceRole(command.role)
+    ) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const snap = this.snapshot();
+    const callerRole = this.humanRoleOf(snap, command.actorId);
+    if (callerRole !== "owner" && callerRole !== "admin") {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    if (command.targetUserId === snap.ownerHumanId && command.role !== "owner") {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const existingTargetRole = this.humanRoleOf(snap, command.targetUserId);
+    if (callerRole === "admin") {
+      if (
+        command.role === "owner" ||
+        command.role === "admin" ||
+        existingTargetRole === "owner" ||
+        existingTargetRole === "admin"
+      ) {
+        return deny("NO_PERMISSION", this.policyVersion());
+      }
+    }
+    const userExists = await this.env.DB.prepare(`SELECT id FROM human_users WHERE id = ?`)
+      .bind(command.targetUserId)
+      .first<{ id: string }>();
+    if (!userExists) {
+      return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    const prev = this.ctx.storage.sql
+      .exec<{ role: string; status: string }>(
+        `SELECT role, status FROM human_memberships WHERE user_id = ?`,
+        command.targetUserId,
+      )
+      .toArray()[0];
+    const applied = this.apply(() =>
+      this.withVersion(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO human_memberships (user_id, role, status) VALUES (?, ?, 'active')
+           ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = 'active'`,
+          command.targetUserId,
+          command.role,
+        );
+        return () => {
+          if (prev) {
+            this.ctx.storage.sql.exec(
+              `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
+              prev.role,
+              prev.status,
+              command.targetUserId,
+            );
+          } else {
+            this.ctx.storage.sql.exec(
+              `DELETE FROM human_memberships WHERE user_id = ?`,
+              command.targetUserId,
+            );
+          }
+        };
+      }),
+    );
+    if (!applied) return allow(this.policyVersion());
+    const at = this.now();
+    await this.project(applied, [
+      this.env.DB.prepare(
+        `INSERT INTO organization_human_memberships
+           (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           role = excluded.role,
+           status = 'active',
+           updated_at = excluded.updated_at`,
+      ).bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        command.orgId,
+        command.targetUserId,
+        command.role,
+        command.actorId,
+        at,
+        at,
+      ),
+      this.policyProjection(command.orgId, applied.version),
+    ]);
+    return allow(applied.version);
+  }
+
+  async removeHumanMember(command: {
+    orgId: string;
+    actorType: ActorType;
+    actorId: string;
+    targetUserId: string;
+  }): Promise<AuthorityDecision> {
+    const boundary = this.boundary(command.orgId);
+    if (boundary) return boundary;
+    if (!(await this.ensureHydrated(command.orgId))) return deny("TENANT_BOUNDARY", 0);
+    if (command.actorType !== "human" || !isId(command.targetUserId, "usr")) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const snap = this.snapshot();
+    if (command.targetUserId === snap.ownerHumanId) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const callerRole = this.humanRoleOf(snap, command.actorId);
+    const targetRole = this.humanRoleOf(snap, command.targetUserId);
+    if (callerRole !== "owner" && callerRole !== "admin") {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    if (callerRole === "admin" && (targetRole === "owner" || targetRole === "admin")) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const prev = this.ctx.storage.sql
+      .exec<{ role: string; status: string }>(
+        `SELECT role, status FROM human_memberships WHERE user_id = ?`,
+        command.targetUserId,
+      )
+      .toArray()[0];
+    if (!prev || prev.status === "removed") {
+      return allow(this.policyVersion());
+    }
+    const applied = this.apply(() =>
+      this.withVersion(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE human_memberships SET status = 'removed' WHERE user_id = ?`,
+          command.targetUserId,
+        );
+        return () => {
+          this.ctx.storage.sql.exec(
+            `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
+            prev.role,
+            prev.status,
+            command.targetUserId,
+          );
+        };
+      }),
+    );
+    if (!applied) return allow(this.policyVersion());
+    const at = this.now();
+    await this.project(applied, [
+      this.env.DB.prepare(
+        `UPDATE organization_human_memberships
+         SET status = 'removed', updated_at = ?
+         WHERE org_id = ? AND user_id = ?`,
+      ).bind(at, command.orgId, command.targetUserId),
+      this.env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ?
+         WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+      ).bind(at, command.orgId, command.targetUserId),
+      this.policyProjection(command.orgId, applied.version),
+    ]);
+    return allow(applied.version);
+  }
+
+  private humanRoleOf(snapshot: AuthoritySnapshot, userId: string): HumanWorkspaceRole | null {
+    if (userId === snapshot.ownerHumanId) return "owner";
+    const m = snapshot.humanMembers?.get(userId);
+    return m && m.status === "active" ? m.role : null;
+  }
+
   async verifyHumanSession(command: { orgId: string; token: string }) {
     if (this.boundary(command.orgId) || !/^hum_[0-9a-f]{64}$/.test(command.token)) {
       return {
@@ -285,6 +476,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+         AND (o.created_by_user_id = s.user_id OR EXISTS (
+           SELECT 1 FROM organization_human_memberships m
+           WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
+         ))
          AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
          AND (s.oauth_identity_id IS NULL OR EXISTS (
            SELECT 1 FROM oauth_workspace_links l
@@ -356,6 +551,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+         AND (o.created_by_user_id = s.user_id OR EXISTS (
+           SELECT 1 FROM organization_human_memberships m
+           WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
+         ))
          AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
          AND (s.oauth_identity_id IS NULL OR EXISTS (
            SELECT 1 FROM oauth_workspace_links l
@@ -408,12 +607,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         roles: [],
       };
     }
+    const humanRole =
+      command.actorType === "human" ? this.humanRoleOf(snapshot, command.actorId) : null;
     return {
       decision: "ALLOW",
       reason: "ALLOWED",
-      owner: command.actorType === "human" && command.actorId === snapshot.ownerHumanId,
+      owner: humanRole === "owner",
       permissions: [...(permissions ?? [])].sort(),
-      roles: command.actorType === "employee" ? this.roleCodes(command.actorId).sort() : [],
+      roles:
+        command.actorType === "employee"
+          ? this.roleCodes(command.actorId).sort()
+          : humanRole
+            ? [humanRole]
+            : [],
     };
   }
 
@@ -633,8 +839,17 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     method: "trusted_rpc" | "cloudflare_access",
     oauthIdentityId: string | null = null,
   ) {
-    const gate = await this.gate(actor, "runtime.bind");
-    if (gate.decision === "DENY" || actor.actorType !== "human") {
+    if (this.boundary(actor.orgId) || !(await this.ensureHydrated(actor.orgId))) {
+      return {
+        decision: "DENY" as const,
+        reason: "PERMISSION_DENIED",
+        token: null,
+        sessionId: null,
+      };
+    }
+    const snap = this.snapshot();
+    const humanRole = actor.actorType === "human" ? this.humanRoleOf(snap, actor.actorId) : null;
+    if (!humanRole) {
       return {
         decision: "DENY" as const,
         reason: "PERMISSION_DENIED",
@@ -1297,6 +1512,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         owner_human_id TEXT NOT NULL,
         policy_version INTEGER NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS human_memberships (
+        user_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        status TEXT NOT NULL
+      )`,
       `CREATE TABLE IF NOT EXISTS employees (
         id TEXT PRIMARY KEY,
         status TEXT NOT NULL
@@ -1443,6 +1663,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       policyRes,
       blocksRes,
       overridesRes,
+      humanMembersRes,
     ] = await this.env.DB.batch([
       this.env.DB.prepare(
         `SELECT created_by_user_id AS owner_id FROM organizations WHERE id = ?`,
@@ -1463,6 +1684,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       this.env.DB.prepare(
         `SELECT id, block_id, actor_type, actor_id, reason, created_at
          FROM security_overrides WHERE org_id = ?`,
+      ).bind(orgId),
+      this.env.DB.prepare(
+        `SELECT user_id, role, status FROM organization_human_memberships WHERE org_id = ?`,
       ).bind(orgId),
     ]);
 
@@ -1520,6 +1744,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         organization.owner_id,
         policy?.version ?? 1,
       );
+      const humanMembers = (humanMembersRes?.results ?? []) as Array<{
+        user_id: string;
+        role: string;
+        status: string;
+      }>;
+      for (const member of humanMembers) {
+        this.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO human_memberships (user_id, role, status) VALUES (?, ?, ?)`,
+          member.user_id,
+          member.role,
+          member.status,
+        );
+      }
       for (const employee of employees.results) {
         this.ctx.storage.sql.exec(
           `INSERT INTO employees (id, status) VALUES (?, ?)`,
@@ -1655,10 +1892,23 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         .toArray()
         .map((row) => row.block_id),
     );
+    const humanMembers = new Map<string, AuthorityHumanMember>();
+    for (const member of this.ctx.storage.sql
+      .exec<{ user_id: string; role: string; status: string }>(
+        `SELECT user_id, role, status FROM human_memberships`,
+      )
+      .toArray()) {
+      if (isHumanWorkspaceRole(member.role)) {
+        const status =
+          member.status === "suspended" || member.status === "removed" ? member.status : "active";
+        humanMembers.set(member.user_id, { role: member.role, status });
+      }
+    }
     const computed: AuthoritySnapshot = {
       orgId: meta.org_id,
       policyVersion: meta.policy_version,
       ownerHumanId: meta.owner_human_id,
+      humanMembers,
       employees,
       blocks,
       overriddenBlockIds,
