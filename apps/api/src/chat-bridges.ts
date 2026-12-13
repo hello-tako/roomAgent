@@ -28,6 +28,7 @@ const SQL = {
   getHook: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, allow_agent_trigger, status FROM chat_app_bridges WHERE id = ? AND platform = ? AND status = 'active'`,
   listRoom: `SELECT id, room_id, employee_id, platform, external_channel_id, bot_token_hint, allow_agent_trigger, status, created_at, updated_at FROM chat_app_bridges WHERE org_id = ? AND room_id = ? ORDER BY created_at DESC`,
   memOk: `SELECT 1 AS ok FROM room_memberships WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+  activeRoomEmps: `SELECT m.employee_id, e.display_name FROM room_memberships m JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'`,
   delBridge: `DELETE FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND id = ?`,
   upsert: `INSERT INTO chat_app_bridges (id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, bot_token_hint, allow_agent_trigger, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, platform, external_channel_id, employee_id) DO UPDATE SET room_id = excluded.room_id, bot_token_enc = excluded.bot_token_enc, webhook_secret_enc = excluded.webhook_secret_enc, bot_token_hint = excluded.bot_token_hint, allow_agent_trigger = excluded.allow_agent_trigger, status = 'active', updated_at = excluded.updated_at RETURNING id`,
   claimInbound: `INSERT OR IGNORE INTO chat_bridge_inbound_messages (org_id, bridge_id, platform, external_message_id, room_seq, created_at) VALUES (?, ?, ?, ?, NULL, ?)`,
@@ -129,11 +130,13 @@ export async function executeChatBridgeJob(
     return { outcome: "skipped" as const };
 
   const token = await revealSigningSecret(env, b.bot_token_enc);
+  const truncatedBody =
+    job.body.length > 1800 ? `${job.body.slice(0, 1785)}… [truncated]` : job.body;
   const req = buildOutboundRequest(
     b.platform,
     b.external_channel_id,
     token,
-    `[Kumiro #${job.seq}] ${job.body.slice(0, 1800)}`,
+    `[Kumiro #${job.seq}] ${truncatedBody}`,
   );
   let httpStatus: number | null = null,
     errMsg = "CHAT_BRIDGE_FAILED",
@@ -183,7 +186,7 @@ export async function executeChatBridgeJob(
   await ack("failed", redactSecrets(errMsg).slice(0, 200));
   await recordPushDeadLetter(env, {
     orgId: job.org_id,
-    jobKind: "agent_push",
+    jobKind: "chat_bridge",
     targetId: b.id,
     eventId: job.event_id,
     eventType: "room.message.created",
@@ -476,18 +479,39 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
 
     const digest = await sha256Hex(`${b.id}:${parsed.externalId}`);
     const idempotencyKey = `chb_${digest.slice(0, 40)}`;
+    const lowerText = parsed.text.toLowerCase();
+    const activeEmps = await c.env.DB.prepare(SQL.activeRoomEmps)
+      .bind(b.org_id, b.room_id)
+      .all<{ employee_id: string; display_name: string }>();
+    const mentions = (activeEmps.results ?? [])
+      .filter((m) => {
+        if (lowerText.includes(m.employee_id.toLowerCase())) return true;
+        const nm = m.display_name.trim().toLowerCase();
+        return nm.length >= 2 && lowerText.includes(`@${nm}`);
+      })
+      .map((m) => m.employee_id);
     const stub = c.env.ROOM.getByName(`room:${b.org_id}:${b.room_id}`);
-    const posted = await stub.postExternalBridgeMessage({
-      orgId: b.org_id,
-      roomId: b.room_id,
-      bridgeId: b.id,
-      platform,
-      externalSender: parsed.sender,
-      employeeId: b.employee_id,
-      allowAgentTrigger: Boolean(b.allow_agent_trigger),
-      body: `[${platform}/${parsed.sender}]: ${parsed.text}`.slice(0, 1950),
-      idempotencyKey,
-    });
+    let posted: Awaited<ReturnType<typeof stub.postExternalBridgeMessage>>;
+    try {
+      posted = await stub.postExternalBridgeMessage({
+        orgId: b.org_id,
+        roomId: b.room_id,
+        bridgeId: b.id,
+        platform,
+        externalSender: parsed.sender,
+        employeeId: b.employee_id,
+        allowAgentTrigger: Boolean(b.allow_agent_trigger),
+        body: `[${platform}/${parsed.sender}]: ${parsed.text}`.slice(0, 1950),
+        idempotencyKey,
+        ...(mentions.length > 0 ? { mentionsJson: JSON.stringify(mentions) } : {}),
+      });
+    } catch {
+      await c.env.DB.prepare(SQL.releaseInbound)
+        .bind(b.org_id, b.id, parsed.externalId)
+        .run()
+        .catch(() => {});
+      return jsonErr(c, 502, "ROOM_UNAVAILABLE", "Failed to deliver bridge message to room.");
+    }
     if (posted.decision !== "ALLOW") {
       await c.env.DB.prepare(SQL.releaseInbound)
         .bind(b.org_id, b.id, parsed.externalId)

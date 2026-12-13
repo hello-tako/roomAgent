@@ -152,6 +152,10 @@
     {
       "name": "0038_g3_chat_bridge_hardening.sql",
       "sha256": "c0f3ebb29e959e00d4664659e9987e482b73bfbbcb480d5d47f740ad0565da85"
+    },
+    {
+      "name": "0039_g3_dlq_kind_and_sweep_index.sql",
+      "sha256": "e19fa2dfed56144ebb040a6ea20464b17dc20be344fabcb02e23ae2afda3aa75"
     }
   ]
 }

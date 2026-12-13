@@ -33,8 +33,20 @@ export function renderLaunchdPlist(i: ServiceTemplateInput): string {
 }
 
 const q = (s: string) => s.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+const assertNoControlChars = (label: string, s: string) => {
+  if (/[\r\n\0]/.test(s)) throw new Error(`${label} cannot contain control characters.`);
+};
 
 export function renderSystemdUnit(i: ServiceTemplateInput): string {
+  assertNoControlChars("nodePath", i.nodePath);
+  assertNoControlChars("cliPath", i.cliPath);
+  assertNoControlChars("configPath", i.configPath);
+  assertNoControlChars("logPath", i.logPath);
+  if (/\s/.test(i.logPath)) {
+    throw new Error(
+      "Systemd logPath cannot contain whitespace (StandardOutput=append does not support quotes).",
+    );
+  }
   const envs = Object.entries(i.env ?? {})
     .map(([k, v]) => `\nEnvironment="${k}=${v.replaceAll('"', '\\"')}"`)
     .join("");
@@ -48,8 +60,8 @@ Type=simple
 ExecStart="${q(i.nodePath)}" "${q(i.cliPath)}" run --config "${q(i.configPath)}"
 Restart=always
 RestartSec=5
-StandardOutput=append:"${q(i.logPath)}"
-StandardError=append:"${q(i.logPath)}"${envs}
+StandardOutput=append:${i.logPath}
+StandardError=append:${i.logPath}${envs}
 
 [Install]
 WantedBy=default.target\n`;

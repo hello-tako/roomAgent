@@ -128,7 +128,7 @@ export async function recordPushDeadLetter(
   env: Env,
   i: {
     orgId: string;
-    jobKind: PushJobKind | "hosted_runner";
+    jobKind: PushJobKind | "hosted_runner" | "chat_bridge";
     targetId: string;
     eventId: string;
     eventType: string;
@@ -439,7 +439,7 @@ export async function requireManagedEmployee(c: Ctx, verifyActive = false) {
   return { ok: true as const, orgId: actor.orgId, userId: actor.userId, empId };
 }
 
-export const jsonErr = (c: Ctx, status: 400 | 404 | 503, code: string, message: string) =>
+export const jsonErr = (c: Ctx, status: 400 | 404 | 502 | 503, code: string, message: string) =>
   c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
 
 export async function readJsonObj(c: Ctx): Promise<Record<string, unknown> | null> {

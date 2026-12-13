@@ -1461,7 +1461,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
       roomId: command.roomId,
     });
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
-      this.resetTurnCap();
+      if (allowTrigger) {
+        this.resetTurnCap();
+      }
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
         const wakeTargets = allowTrigger
@@ -3404,12 +3406,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         mentioned = [];
       }
     }
-    const targets =
-      mentioned.length > 0
-        ? mentioned
-        : actorType === "human" || actorType === "external_chat"
-          ? active
-          : [];
+    const targets = mentioned.length > 0 ? mentioned : actorType === "human" ? active : [];
     if (targets.length === 0) return [];
     const [modeMap, presRows] = await Promise.all([
       this.loadParticipantModes(orgId, roomId),

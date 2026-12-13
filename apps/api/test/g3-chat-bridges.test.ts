@@ -245,6 +245,7 @@ describe("G3: Server-side Chat App Bridges Hardening (Telegram, Slack, Discord, 
     const dc = await s.mk(e, "discord", "dc_ch_1", "dc-tok-9999", "dc-secret-xyz", {
       allow_agent_trigger: true,
     });
+    // Even with allow_agent_trigger=true, unmentioned external_chat must NOT wake all agents
     expect(
       (
         await api(
@@ -256,7 +257,24 @@ describe("G3: Server-side Chat App Bridges Hardening (Telegram, Slack, Discord, 
             id: "dm1",
             channel_id: "dc_ch_1",
             author: { bot: false, username: "bob" },
-            content: "Hello Discord trigger",
+            content: "Hello Discord unmentioned",
+          },
+        )
+      ).status,
+    ).toBe(200);
+    // Mentioned external_chat DOES wake only the mentioned agent
+    expect(
+      (
+        await api(
+          e,
+          `/v1/bridges/discord/${dc.id}/webhook`,
+          hdr("x-kumiro-bridge-secret", "dc-secret-xyz"),
+          "POST",
+          {
+            id: "dm2",
+            channel_id: "dc_ch_1",
+            author: { bot: false, username: "bob" },
+            content: `Hello @${s.emp.displayName} Discord trigger`,
           },
         )
       ).status,
@@ -264,33 +282,104 @@ describe("G3: Server-side Chat App Bridges Hardening (Telegram, Slack, Discord, 
 
     const events = await s.historyEvents();
     const tgEv = events.find((ev) => String(ev.data.body ?? "").includes("Hello from Telegram"));
-    const dcEv = events.find((ev) => String(ev.data.body ?? "").includes("Hello Discord trigger"));
+    const dcUnmentionedEv = events.find((ev) =>
+      String(ev.data.body ?? "").includes("Hello Discord unmentioned"),
+    );
+    const dcMentionedEv = events.find((ev) =>
+      String(ev.data.body ?? "").includes("Discord trigger"),
+    );
     expect(tgEv?.type).toBe("message.created");
     expect(tgEv?.data.actor_type).toBe("external_chat");
     expect(String(tgEv?.data.actor_id)).toBe(`bridge:telegram:${tg.id}`);
     expect(tgEv?.data.bridge_allow_agent_trigger).toBe(false);
-    expect(dcEv?.data.actor_type).toBe("external_chat");
-    expect(dcEv?.data.bridge_allow_agent_trigger).toBe(true);
+    expect(dcMentionedEv?.data.actor_type).toBe("external_chat");
+    expect(dcMentionedEv?.data.bridge_allow_agent_trigger).toBe(true);
 
-    // Default bridge (allow_agent_trigger=false) must NOT create delivery wakes; explicit opt-in DOES
-    const tgDeliv = await s.stub.listDeliveries({
+    // Default bridge AND unmentioned opt-in bridge create 0 delivery wakes; mentioned opt-in DOES wake the mentioned agent
+    const tgDeliv = await s.stub.listDeliveries({ ...s.owner, roomId: s.room.id, seq: tgEv!.seq });
+    const dcUnmDeliv = await s.stub.listDeliveries({
       ...s.owner,
       roomId: s.room.id,
-      seq: tgEv!.seq,
+      seq: dcUnmentionedEv!.seq,
     });
-    const dcDeliv = await s.stub.listDeliveries({
+    const dcMenDeliv = await s.stub.listDeliveries({
       ...s.owner,
       roomId: s.room.id,
-      seq: dcEv!.seq,
+      seq: dcMentionedEv!.seq,
     });
     expect(tgDeliv.deliveries).toHaveLength(0);
-    expect(dcDeliv.deliveries.length).toBeGreaterThanOrEqual(1);
+    expect(dcUnmDeliv.deliveries).toHaveLength(0);
+    expect(dcMenDeliv.deliveries).toHaveLength(1);
+    expect(dcMenDeliv.deliveries[0]!.employeeId).toBe(s.emp.id);
     expect(q).toHaveLength(0);
 
-    const bodies = events.map((ev) => String(ev.data.body ?? ""));
+    // external_chat with allow_agent_trigger=false must NOT reset the agent loop turn cap!
+    await s.stub.configureLimits({
+      ...s.owner,
+      roomId: s.room.id,
+      turnCap: 2,
+      agentRatePerMin: 20,
+    });
+    const agentActor = {
+      orgId: s.org.id,
+      roomId: s.room.id,
+      actorType: "employee" as const,
+      actorId: s.emp.id,
+    };
+    expect(
+      (await s.stub.postMessage({ ...agentActor, body: "A1", idempotencyKey: "loop_a1_01" }))
+        .decision,
+    ).toBe("ALLOW");
+    expect(
+      (await s.stub.postMessage({ ...agentActor, body: "A2", idempotencyKey: "loop_a2_01" }))
+        .decision,
+    ).toBe("ALLOW");
+    expect(
+      (await s.stub.postMessage({ ...agentActor, body: "A3", idempotencyKey: "loop_a3_01" }))
+        .reason,
+    ).toBe("TURN_CAP");
+
+    // Telegram (allow_agent_trigger=false) must NOT clear TURN_CAP
+    expect(
+      (
+        await api(e, tgUrl, tgHdr, "POST", {
+          update_id: 4,
+          message: {
+            message_id: 202,
+            from: { is_bot: false, username: "alice" },
+            chat: { id: 777 },
+            text: "Still disabled trigger",
+          },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await s.stub.postMessage({ ...agentActor, body: "A4", idempotencyKey: "loop_a4_01" }))
+        .reason,
+    ).toBe("TURN_CAP");
+
+    // Inbound failure releases dedupe claim so platform retry succeeds once room accepts again
+    await s.stub.leave({ ...s.owner, roomId: s.room.id, employeeId: s.emp.id });
+    const retryPayload = {
+      update_id: 5,
+      message: {
+        message_id: 203,
+        from: { is_bot: false, username: "alice" },
+        chat: { id: 777 },
+        text: "Retry after room leave/rejoin",
+      },
+    };
+    expect((await api(e, tgUrl, tgHdr, "POST", retryPayload)).status).toBe(400);
+    await s.stub.join({ ...s.owner, roomId: s.room.id, employeeId: s.emp.id });
+    const retryOk = await api(e, tgUrl, tgHdr, "POST", retryPayload);
+    expect(retryOk.status).toBe(200);
+    expect(await retryOk.json()).toMatchObject({ ok: true });
+
+    const bodies = (await s.historyEvents()).map((ev) => String(ev.data.body ?? ""));
     expect(bodies.filter((b) => b.includes("Hello from Telegram"))).toHaveLength(1);
     expect(bodies.some((b) => b.includes("Edited spam"))).toBe(false);
-    expect(bodies.some((b) => b.includes("[discord/bob]: Hello Discord trigger"))).toBe(true);
+    expect(bodies.some((b) => b.includes("Discord trigger"))).toBe(true);
+    expect(bodies.some((b) => b.includes("Retry after room leave/rejoin"))).toBe(true);
   });
 
   it("verifies Slack HMAC & old-timestamp/dedupe and Zalo fresh timestamp + strict signature", async () => {
@@ -444,6 +533,11 @@ describe("G3: Server-side Chat App Bridges Hardening (Telegram, Slack, Discord, 
     expect((await executeChatBridgeJob(e, job, okFetch, 1000)).outcome).toBe("delivered");
     expect(sentUrl).toContain("api.telegram.org/bot");
     expect(sentText).toContain(secretRoomMsg);
+
+    // Outbound message > 1800 chars carries explicit [truncated] notice
+    const longJob = { ...job, seq: job.seq + 1, body: "L".repeat(1900) };
+    expect((await executeChatBridgeJob(e, longJob, okFetch, 1000)).outcome).toBe("delivered");
+    expect(sentText).toContain("… [truncated]");
     expect(
       (
         await executeChatBridgeJob(
@@ -473,13 +567,14 @@ describe("G3: Server-side Chat App Bridges Hardening (Telegram, Slack, Discord, 
     );
     expect(dlq).toHaveLength(1);
 
-    // Dead-letter row & queue payload must NOT store room message body
+    // Dead-letter row uses dedicated job_kind 'chat_bridge' and must NOT store room message body
     const dlRows = await env.DB.prepare(
-      `SELECT id, payload_json FROM push_delivery_dead_letters WHERE org_id = ?`,
+      `SELECT id, job_kind, payload_json FROM push_delivery_dead_letters WHERE org_id = ?`,
     )
       .bind(s.org.id)
-      .all<{ id: string; payload_json: string }>();
+      .all<{ id: string; job_kind: string; payload_json: string }>();
     expect(dlRows.results?.length).toBeGreaterThanOrEqual(1);
+    expect(dlRows.results![0]!.job_kind).toBe("chat_bridge");
     const dlPayloadText = dlRows.results![0]!.payload_json;
     expect(dlPayloadText).not.toContain(secretRoomMsg);
     expect(JSON.parse(dlPayloadText)).toMatchObject({ body_redacted: true });

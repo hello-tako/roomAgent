@@ -14,6 +14,14 @@ export const DANGEROUS_AGENT_FLAGS = new Set<string>([
   "--dangerously-bypass-approvals-and-sandbox",
 ]);
 
+const READONLY_FLAG_ALLOWLIST: Record<string, ReadonlySet<string>> = {
+  "--permission-mode": new Set(["plan"]),
+  "--approval-mode": new Set(["plan", "suggest", "read-only", "default"]),
+  "--sandbox": new Set(["read-only"]),
+  "-a": new Set(["untrusted", "on-request", "on-failure"]),
+  "--ask-for-approval": new Set(["untrusted", "on-request", "on-failure"]),
+};
+
 export function assertAgentCommandAllowed(
   argv: readonly string[],
   executionMode: BridgeExecutionMode = "readonly",
@@ -21,16 +29,34 @@ export function assertAgentCommandAllowed(
   if (executionMode === "autonomous") {
     return;
   }
-  for (const token of argv) {
-    const trimmed = token.trim();
-    if (
-      DANGEROUS_AGENT_FLAGS.has(trimmed) ||
-      trimmed.startsWith("--approval-mode=yolo") ||
-      trimmed.startsWith("--permission-mode=bypass")
-    ) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const trimmed = argv[i]!.trim();
+    if (DANGEROUS_AGENT_FLAGS.has(trimmed)) {
       throw new Error(
         `Refusing dangerous agent flag "${trimmed}" in readonly mode. Enable autonomous mode (--allow-autonomous or executionMode: "autonomous") explicitly to allow unattended edits.`,
       );
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      const flag = trimmed.slice(0, eq);
+      const val = trimmed.slice(eq + 1);
+      const allowed = READONLY_FLAG_ALLOWLIST[flag];
+      if (allowed && !allowed.has(val)) {
+        throw new Error(
+          `Refusing non-readonly value "${val}" for "${flag}" in readonly mode (allowed: ${[...allowed].join(", ")}).`,
+        );
+      }
+      continue;
+    }
+    const allowed = READONLY_FLAG_ALLOWLIST[trimmed];
+    if (allowed) {
+      const val = argv[i + 1]?.trim() ?? "";
+      if (!val || !allowed.has(val)) {
+        throw new Error(
+          `Refusing non-readonly value "${val || "(missing)"}" for "${trimmed}" in readonly mode (allowed: ${[...allowed].join(", ")}).`,
+        );
+      }
+      i += 1;
     }
   }
 }

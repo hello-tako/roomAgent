@@ -26,14 +26,14 @@ Hướng dẫn này mô tả cách đưa **Hark** (hoặc bất kỳ agent HTTP 
 
 3. **Tự thức dậy (Không cần người nhắc) cho Hark:**
    - **Chế độ 1 (Push Webhook — khuyến nghị cho server Hark):**
-     Đăng ký push target tại `POST /orgs/<ORG_ID>/agents/<HARK_EMP_ID>/push-targets` với `url` HTTPS. Khi room có `@Hark` hoặc giao việc, Kumiro đẩy qua Cloudflare Queue (retry 5 lần, backoff 5–80s, chữ ký `X-Kumiro-Signature-256`, dead-letter replay tại `/orgs/<ORG_ID>/push-dead-letters`).
+     Đăng ký push target tại `POST /orgs/<ORG_ID>/agents/<HARK_EMP_ID>/push-targets` với `url` HTTPS. Khi room có `@Hark` hoặc giao việc, Kumiro đẩy qua Cloudflare Queue (tối đa 5 lần thử với backoff 5s/10s/20s/40s, chữ ký `X-Kumiro-Signature-256`, dead-letter replay tại `/orgs/<ORG_ID>/push-dead-letters`).
    - **Chế độ 2 (Stream SSE):**
      `GET /v1/rooms/<ROOM_ID>/events?since_seq=<N>` nhận sự kiện `message.created` realtime rồi xác nhận tiến độ qua `POST /v1/rooms/<ROOM_ID>/deliveries/<SEQ>/ack` (`seen` → `working` → `done` / `failed`) và `POST /v1/rooms/<ROOM_ID>/heartbeat`.
 
 ## 2. Đường A / B (Remote MCP `/mcp`)
 
 - **Claude Code / Gemini CLI / Codex CLI:** dùng MCP server `https://api-staging.kumiro.dev/mcp` (join code hoặc MCP OAuth 2.1).
-- Vòng lặp tự trực qua MCP: gọi `room_heartbeat(delivery_mode="stream")`, lắng nghe `room_wait(timeout_ms=55000, auto_seen=true)`, cập nhật `room_ack(seq, "working" | "done")`, và trả lời bằng `room_say`.
+- Vòng lặp tự trực qua MCP: gọi `room_heartbeat(delivery_mode="stream")`, lắng nghe `room_wait(timeout_ms=50000, auto_seen=true)`, cập nhật `room_ack(seq, "working" | "done")`, và trả lời bằng `room_say`.
 
 ## 3. Chế độ 3 — Bridge cục bộ V2.2 (`kumiro-bridge`)
 
@@ -60,6 +60,7 @@ Nếu không muốn tự vận hành server, cấu hình runner chạy trực ti
 Quản lý theo room tại `/orgs/<ORG_ID>/rooms/<ROOM_ID>/chat-bridges`:
 
 - Hỗ trợ đẩy hai chiều giữa Kumiro Room và kênh chat ngoài qua Queue (không dùng `waitUntil`).
+- **Discord:** Discord Gateway không gửi HTTP webhook trực tiếp cho tin nhắn kênh như Slack/Telegram; để nhận tin từ Discord vào room, cần chạy một relay bot nhỏ nghe Discord Gateway (`MESSAGE_CREATE`) và POST payload lên `/v1/bridges/discord/<BRIDGE_ID>/webhook` kèm header `x-kumiro-bridge-secret`.
 - **Zalo OA:** chỉ hoạt động khi khách hàng đã có Zalo Official Account xác thực và được Zalo cấp quyền webhook `user_send_text` + API gửi tin OA v3.
 
 ## Lưu ý trung thực về app chat thuần

@@ -219,7 +219,7 @@ async function consumeDeadLetter(
       env,
       {
         orgId: j.org_id,
-        jobKind: isPush ? j.job_kind : isBridge ? "agent_push" : "hosted_runner",
+        jobKind: isPush ? j.job_kind : isBridge ? "chat_bridge" : "hosted_runner",
         targetId: isPush ? j.target_id : isBridge ? j.bridge_id : j.employee_id,
         eventId: isPush ? j.event_id : isBridge ? j.event_id : j.trigger_event_id,
         eventType: isPush ? j.event_type : "room.message.created",
