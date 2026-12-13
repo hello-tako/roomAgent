@@ -4,6 +4,8 @@ export { createId, isId, type IdPrefix } from "./ids";
 export { randomSecret, sameSecret, sha256Hex } from "./secret";
 export { assertExternalRef, assertName, assertRoleCode } from "./validation";
 export {
+  flagOn,
+  isV7GatewayEnabled,
   ADAPTER_TYPES,
   BINDING_STATUSES,
   EMPLOYEE_STATUSES,

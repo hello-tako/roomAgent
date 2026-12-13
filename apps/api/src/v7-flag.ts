@@ -1,15 +1,7 @@
 import type { Context, Next } from "hono";
-import { flagOn } from "./billing-plans";
+import { isV7GatewayEnabled } from "@ai-company/domain";
 
-type EnvWithV7 = Env & { V7_GATEWAY_ENABLED?: string };
-
-/**
- * Returns true only when V7_GATEWAY_ENABLED is explicitly enabled ("1" / "true").
- * Defaults to OFF so production stays safely on V6 until explicitly enabled.
- */
-export function isV7GatewayEnabled(env: Env): boolean {
-  return flagOn((env as EnvWithV7).V7_GATEWAY_ENABLED);
-}
+export { isV7GatewayEnabled };
 
 export async function requireV7Gateway(
   c: Context<{ Bindings: Env; Variables: { requestId: string } }>,

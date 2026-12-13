@@ -1,4 +1,5 @@
 import { redactSecrets } from "@ai-company/domain";
+import { isRoomReadonly } from "@ai-company/organization";
 import type { Hono } from "hono";
 import { resolveEntitlement, type Entitlement } from "./entitlements";
 import {
@@ -275,6 +276,8 @@ export async function executeHostedRunnerJob(
 ) {
   if (job.actor_type === "employee" && job.actor_id === job.employee_id)
     return { outcome: "skipped" as const };
+  if (await isRoomReadonly(env, job.org_id, job.room_id, job.employee_id))
+    return { outcome: "skipped" as const, reason: "NO_PERMISSION" };
   const stub = env.ROOM.getByName(`room:${job.org_id}:${job.room_id}`);
   const actor = {
     orgId: job.org_id,
