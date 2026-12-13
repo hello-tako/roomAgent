@@ -526,6 +526,15 @@ export function registerPushTargetRoutes(app: ApiApp): void {
     }
     if (!isPushDeliveryJob(parsed) && !isHostedRunnerJob(parsed))
       return jsonErr(c, 400, "INVALID_INPUT", "Dead-letter payload type cannot be replayed.");
+    const parsedObj = parsed as { payload_ref?: unknown; payload?: { payload_ref?: unknown } };
+    if (parsedObj.payload_ref === true || parsedObj.payload?.payload_ref === true) {
+      return jsonErr(
+        c,
+        400,
+        "PAYLOAD_REF_NOT_REPLAYABLE",
+        "Oversized dead-letter reference payloads cannot be replayed without full payload.",
+      );
+    }
     await c.env.AGENT_DELIVERY.send({ ...parsed, attempt: 1, replay: true });
     return c.json({ ok: true, replayed_id: dlId });
   });

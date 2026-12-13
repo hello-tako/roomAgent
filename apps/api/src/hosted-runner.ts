@@ -33,7 +33,7 @@ const MODEL_PRICING: ReadonlyArray<readonly [string, readonly [number, number]]>
   ["openai:gpt-4o-mini", [0.015, 0.06]],
   ["openai:gpt-4o", [0.25, 1.0]],
   ["openai:o3-mini", [0.11, 0.44]],
-  ["gemini:gemini-2.5-flash", [0.015, 0.06]],
+  ["gemini:gemini-2.5-flash", [0.03, 0.25]],
   ["gemini:gemini-2.5-pro", [0.125, 1.0]],
 ];
 export const HIGHEST_MODEL_RATE: readonly [number, number] = [1.5, 7.5];
@@ -209,12 +209,51 @@ export async function recoverStaleHostedRunnerRuns(
 ): Promise<{ recovered: number }> {
   const cutoff = new Date(nowMs - staleMs).toISOString();
   const at = new Date(nowMs).toISOString();
-  const res = await env.DB.prepare(
-    `UPDATE hosted_runner_runs SET status = 'failed', error_code = 'RUNNER_STALE_TIMEOUT', completed_at = ? WHERE status = 'running' AND created_at <= ?`,
+  const staleRows = await env.DB.prepare(
+    `SELECT id, org_id, room_id, employee_id, trigger_seq FROM hosted_runner_runs WHERE status = 'running' AND created_at <= ? LIMIT 100`,
   )
-    .bind(at, cutoff)
-    .run();
-  return { recovered: res.meta.changes ?? 0 };
+    .bind(cutoff)
+    .all<{
+      id: string;
+      org_id: string;
+      room_id: string;
+      employee_id: string;
+      trigger_seq: number;
+    }>();
+  let recovered = 0;
+  for (const r of staleRows.results ?? []) {
+    const res = await env.DB.prepare(
+      `UPDATE hosted_runner_runs SET status = 'failed', error_code = 'RUNNER_STALE_TIMEOUT', completed_at = ? WHERE id = ? AND status = 'running'`,
+    )
+      .bind(at, r.id)
+      .run();
+    if (!res.meta.changes) continue;
+    recovered += 1;
+    const stub = env.ROOM.getByName(`room:${r.org_id}:${r.room_id}`);
+    const actor = {
+      orgId: r.org_id,
+      roomId: r.room_id,
+      actorType: "employee" as const,
+      actorId: r.employee_id,
+    };
+    await stub
+      .ackDelivery({
+        ...actor,
+        seq: r.trigger_seq,
+        status: "failed",
+        detail: "RUNNER_STALE_TIMEOUT",
+      })
+      .catch(() => {});
+    await stub
+      .heartbeat({
+        ...actor,
+        state: "online",
+        activeWorkCount: 0,
+        deliveryMode: "hosted_runner",
+      })
+      .catch(() => {});
+  }
+  return { recovered };
 }
 
 export async function executeHostedRunnerJob(
@@ -343,6 +382,25 @@ export async function executeHostedRunnerJob(
       return { outcome: "budget_exceeded" as const };
     }
     const stale = ex.status === "running" && Date.parse(ex.created_at) + STALE_RUNNER_MS <= nowMs;
+    if (ex.status === "running" && !stale) {
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          scope: "v7_hosted_runner_redelivered_while_running",
+          org_id: job.org_id,
+          room_id: job.room_id,
+          employee_id: job.employee_id,
+          trigger_seq: job.trigger_seq,
+          attempt: job.attempt,
+        }),
+      );
+      await env.DB.prepare(
+        `UPDATE hosted_runner_runs SET error_code = 'REDELIVERED_WHILE_RUNNING' WHERE id = ? AND status = 'running'`,
+      )
+        .bind(ex.id)
+        .run();
+      return { outcome: "in_progress_redelivered" as const };
+    }
     const reclaimable =
       ((ex.status === "failed" || ex.status === "budget_exceeded") &&
         (job.attempt > 1 || job.replay === true)) ||
@@ -407,7 +465,10 @@ export async function executeHostedRunnerJob(
     timeoutMs,
     dnsFetcher,
   );
-  const settledCost = estimateRunnerCostCents(runner.provider, runner.model, res.pt, res.ct);
+  const settledCost =
+    !res.ok && res.pt === 0 && res.ct === 0
+      ? reservedCents
+      : estimateRunnerCostCents(runner.provider, runner.model, res.pt, res.ct);
   let errMsg = res.error,
     httpStatus = res.status;
 
@@ -532,21 +593,24 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
     if (!apiKey && !existing)
       return jsonErr(c, 400, "INVALID_INPUT", "api_key is required when creating a runner.");
 
-    const envExt = c.env as Env & { ENV?: string; WEBHOOK_ENCRYPTION_KEY?: string };
-    const hostedEnv = envExt.ENV === "prod-kumiro" || envExt.ENV === "staging-kumiro";
-    if (
-      apiKey &&
-      hostedEnv &&
-      (!envExt.WEBHOOK_ENCRYPTION_KEY || envExt.WEBHOOK_ENCRYPTION_KEY.length < 16)
-    )
+    const encSecret =
+      (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY?.trim() ?? "";
+    if (apiKey && encSecret.length < 16)
       return jsonErr(
         c,
         503,
         "RUNNER_ENCRYPTION_NOT_CONFIGURED",
-        "Encryption key is not configured.",
+        "WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required when V7_GATEWAY_ENABLED=1.",
       );
 
     const encKey = apiKey ? await protectSigningSecret(c.env, apiKey) : existing!.api_key_enc;
+    if (apiKey && !encKey.startsWith("enc:"))
+      return jsonErr(
+        c,
+        503,
+        "RUNNER_ENCRYPTION_NOT_CONFIGURED",
+        "Refusing unencrypted BYOK api_key storage.",
+      );
     const hint = apiKey ? `...${apiKey.slice(-4)}` : existing!.api_key_hint;
     const maxTokens =
       typeof body.max_tokens === "number" && Number.isInteger(body.max_tokens)

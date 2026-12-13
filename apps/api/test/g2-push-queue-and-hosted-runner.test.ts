@@ -103,6 +103,23 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     expect(((await r.json()) as { error: { code: string } }).error.code).toBe(
       "RUNNER_ENCRYPTION_NOT_CONFIGURED",
     );
+
+    const noKeyLocal = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      ENV: "local",
+      WEBHOOK_ENCRYPTION_KEY: "",
+    });
+    const rLocal = await api(
+      noKeyLocal,
+      `/orgs/${org.id}/agents/${emp.id}/runner`,
+      tok,
+      "PUT",
+      putBody,
+    );
+    expect(rLocal.status).toBe(503);
+    expect(((await rLocal.json()) as { error: { code: string } }).error.code).toBe(
+      "RUNNER_ENCRYPTION_NOT_CONFIGURED",
+    );
   });
 
   it("retries with backoff, derives deterministic delivery_id, stores valid DLQ JSON, & replays circuit targets", async () => {
@@ -254,6 +271,20 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     };
     expect(hugeParsed.payload_ref).toBe(true);
     expect(hugeParsed.event_id).toBe(hugeJob.event_id);
+
+    // Oversized payload_ref DLQ replay must be rejected (400 PAYLOAD_REF_NOT_REPLAYABLE) and send 0 stubs
+    const qBeforeRefReplay = q.length;
+    const refReplayRes = await api(
+      qEnv,
+      `/orgs/${org.id}/push-dead-letters/${hugeId}/replay`,
+      tok,
+      "POST",
+    );
+    expect(refReplayRes.status).toBe(400);
+    expect(((await refReplayRes.json()) as { error: { code: string } }).error.code).toBe(
+      "PAYLOAD_REF_NOT_REPLAYABLE",
+    );
+    expect(q.length).toBe(qBeforeRefReplay);
   });
 
   it("delivers Mode 1 signed agent_push wake jobs and blocks DNS rebinding SSRF without mocking fetcher", async () => {
@@ -367,6 +398,7 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     expect(estimateRunnerCostCents("anthropic", "claude-3-7-sonnet-20250219", 1000, 1000)).toBe(
       1.8,
     );
+    expect(estimateRunnerCostCents("gemini", "gemini-2.5-flash", 1000, 1000)).toBe(0.28);
     expect(estimateRunnerCostCents("gemini", "gemini-2.5-pro", 1000, 1000)).toBe(1.125);
     expect(estimateRunnerCostCents("openai_compatible", "custom-unknown-v9", 1000, 1000)).toBe(
       Number((HIGHEST_MODEL_RATE[0] + HIGHEST_MODEL_RATE[1]).toFixed(4)),
@@ -470,15 +502,20 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       body: "Retry me",
     };
     expect((await executeHostedRunnerJob(rEnv, job2, fail400, 2000)).outcome).toBe("failed");
+    const expectedReserved = estimateRunnerCostCents(
+      "anthropic",
+      "claude-3-5-haiku",
+      Math.ceil("Retry me".length / 4) + 128,
+      1024,
+    );
+    expect(expectedReserved).toBeGreaterThan(0.01);
     expect(
-      (
-        await env.DB.prepare(
-          `SELECT status, estimated_cost_cents FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
-        )
-          .bind(org.id, m2.event!.seq)
-          .first()
-      )?.status,
-    ).toBe("failed");
+      await env.DB.prepare(
+        `SELECT status, estimated_cost_cents FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
+      )
+        .bind(org.id, m2.event!.seq)
+        .first(),
+    ).toEqual({ status: "failed", estimated_cost_cents: expectedReserved });
 
     const dlRun = await env.DB.prepare(
       `SELECT id FROM push_delivery_dead_letters WHERE org_id = ? AND job_kind = 'hosted_runner' ORDER BY created_at DESC LIMIT 1`,
@@ -636,12 +673,44 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     expect(capRes.outcome).toBe("budget_exceeded");
     expect(llmHit).toBe(false);
 
-    // Stale running row recovery marks timed-out running job as failed.
+    // Pre-120s redelivery while status='running' is recorded (not silently dropped) and sweep marks stale failed + acks failed in RoomDO.
+    const mStale = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "Worker crashes mid-run @G2",
+      idempotencyKey: "g2_run_stale",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    const staleJob: HostedRunnerQueueJob = {
+      kind: "v7_hosted_runner",
+      org_id: org.id,
+      room_id: room.id,
+      employee_id: emp.id,
+      trigger_seq: mStale.event!.seq,
+      trigger_event_id: mStale.event!.event_id,
+      actor_type: "human",
+      actor_id: org.createdByUserId,
+      body: "Worker crashes mid-run",
+      attempt: 1,
+    };
+    const recentIso = new Date().toISOString();
     await env.DB.prepare(
-      `INSERT INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, period_key, created_at) VALUES ('hrun_stale_1', ?, ?, ?, 999, 'openai', 'gpt-4o-mini', 'running', '2026-12', '2020-01-01T00:00:00Z')`,
+      `INSERT INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, period_key, created_at) VALUES ('hrun_stale_1', ?, ?, ?, ?, 'openai', 'gpt-4o-mini', 'running', ?, ?)`,
     )
-      .bind(org.id, room.id, emp.id)
+      .bind(org.id, room.id, emp.id, mStale.event!.seq, recentIso.slice(0, 7), recentIso)
       .run();
+
+    const redelivRes = await executeHostedRunnerJob(rEnv, { ...staleJob, attempt: 2 });
+    expect(redelivRes.outcome).toBe("in_progress_redelivered");
+    expect(
+      await env.DB.prepare(
+        `SELECT status, error_code FROM hosted_runner_runs WHERE id = 'hrun_stale_1'`,
+      ).first(),
+    ).toEqual({ status: "running", error_code: "REDELIVERED_WHILE_RUNNING" });
+
+    await env.DB.prepare(
+      `UPDATE hosted_runner_runs SET created_at = '2020-01-01T00:00:00Z' WHERE id = 'hrun_stale_1'`,
+    ).run();
     expect(await recoverStaleHostedRunnerRuns(rEnv, Date.parse("2026-12-14T00:00:00Z"))).toEqual({
       recovered: 1,
     });
@@ -650,5 +719,10 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
         `SELECT status, error_code FROM hosted_runner_runs WHERE id = 'hrun_stale_1'`,
       ).first(),
     ).toEqual({ status: "failed", error_code: "RUNNER_STALE_TIMEOUT" });
+    const staleDeliv = (
+      await stub.listDeliveries({ ...owner, roomId: room.id, seq: mStale.event!.seq })
+    ).deliveries.find((d) => d.employeeId === emp.id);
+    expect(staleDeliv?.status).toBe("failed");
+    expect(staleDeliv?.detail).toBe("RUNNER_STALE_TIMEOUT");
   });
 });
