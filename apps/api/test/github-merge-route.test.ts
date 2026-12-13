@@ -8,6 +8,7 @@ import {
   organizationStub,
   artifactStub,
   taskStub,
+  testStore,
 } from "./helpers";
 import { registerGitHubMergeRoutes } from "../src/github-merge-route";
 import { GitHubClient } from "../src/github-client";
@@ -187,11 +188,11 @@ async function fixture(name: string): Promise<Fixture> {
     .run();
   await env.DB.prepare(
     `INSERT INTO artifact_github_state
-       (artifact_id, repo_full_name, pr_number, head_sha, ci_state, review_state, mergeable,
+       (artifact_id, org_id, repo_full_name, pr_number, head_sha, ci_state, review_state, mergeable,
         lease_check, violation_paths_json, updated_at)
-     VALUES (?, ?, ?, ?, 'pending', 'unknown', 1, 'ok', '{"paths":[],"total":0}', ?)`,
+     VALUES (?, ?, ?, ?, ?, 'pending', 'unknown', 1, 'ok', '{"paths":[],"total":0}', ?)`,
   )
-    .bind(artifact.artifactId, REPO, prNumber, HEAD_SHA, new Date().toISOString())
+    .bind(artifact.artifactId, studio.org.id, REPO, prNumber, HEAD_SHA, new Date().toISOString())
     .run();
 
   const issued = await organizationStub(studio.org.id).issueHumanSession({
@@ -461,6 +462,48 @@ describe("GitHub Approve & Merge route", () => {
           "x-employee-id": f.workerId,
           "content-type": "application/json",
           "x-idempotency-key": "ghmerge_unauthorized_test",
+        },
+        body: JSON.stringify({ head_sha: HEAD_SHA }),
+      }),
+      f.bindings,
+    );
+    expect(response.status).toBe(403);
+    expect((await response.json<{ error: { code: string } }>()).error.code).toBe("NO_SCOPE");
+    expect(f.gitHubCalls).toHaveLength(0);
+  });
+
+  it("rejects self-approval when creator employee holds artifact.approve scope before GitHub access", async () => {
+    const f = await fixture("GitHub merge self-approval");
+    const store = testStore();
+    const approverRole = await store.createRole(f.orgId, {
+      code: `gh_approver_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
+      name: "GitHub approver",
+    });
+    await store.assignPermission(f.orgId, approverRole.id, "artifact.approve");
+    const adopted = await organizationStub(f.orgId).adoptRole({
+      orgId: f.orgId,
+      actorType: "human",
+      actorId: f.org.createdByUserId,
+      roleId: approverRole.id,
+    });
+    expect(adopted.decision).toBe("ALLOW");
+    const assign = await organizationStub(f.orgId).assignRole({
+      orgId: f.orgId,
+      actorType: "human",
+      actorId: f.org.createdByUserId,
+      employeeId: f.workerId,
+      roleId: approverRole.id,
+    });
+    expect(assign.decision).toBe("ALLOW");
+    const creatorSession = await openBrowserSession(f.org, f.workerId, ["artifact.approve"]);
+    const response = await f.app.fetch(
+      new Request(`https://company.local/orgs/${f.orgId}/artifacts/${f.artifactId}/approve-merge`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${creatorSession.token}`,
+          "x-employee-id": f.workerId,
+          "content-type": "application/json",
+          "x-idempotency-key": "ghmerge_self_approval_test",
         },
         body: JSON.stringify({ head_sha: HEAD_SHA }),
       }),

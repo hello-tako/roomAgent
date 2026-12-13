@@ -110,7 +110,7 @@ export interface ArtifactDownloadTarget {
 
 export { MAX_DIRECT_ARTIFACT_BYTES };
 const UPLOAD_TOKEN_TTL_MS = 15 * 60 * 1000;
-const DOWNLOAD_TOKEN_TTL_MS = 5 * 60 * 1000;
+const DOWNLOAD_TOKEN_TTL_MS = 60 * 1000;
 const OUTBOX_RETRY_DELAYS_MS = [1_000, 5_000, 15_000, 60_000, 300_000] as const;
 
 export interface ArtifactResult {
@@ -1184,13 +1184,22 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       };
     }
     const tokenHash = await sha256Hex(command.downloadToken);
-    const row = this.ctx.storage.sql
-      .exec<{ artifact_id: string; version: number; expires_at: number }>(
-        `SELECT artifact_id, version, expires_at FROM download_capabilities WHERE token_hash = ?`,
-        tokenHash,
-      )
-      .toArray()[0];
     const now = Date.now();
+    let row: { artifact_id: string; version: number; expires_at: number } | undefined;
+    this.ctx.storage.transactionSync(() => {
+      row = this.ctx.storage.sql
+        .exec<{ artifact_id: string; version: number; expires_at: number }>(
+          `SELECT artifact_id, version, expires_at FROM download_capabilities WHERE token_hash = ?`,
+          tokenHash,
+        )
+        .toArray()[0];
+      if (row) {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM download_capabilities WHERE token_hash = ?`,
+          tokenHash,
+        );
+      }
+    });
     if (!row || row.expires_at < now) {
       if (row) {
         this.purgeExpiredDownloadCapabilities(now);

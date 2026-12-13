@@ -71,6 +71,13 @@ export async function resolveEntitlement(
       (!row.grace_until || row.grace_until <= now.toISOString())
     )
       continue;
+    if (
+      row.entitlement_status === "active" &&
+      row.current_period_end &&
+      Number.isFinite(Date.parse(row.current_period_end)) &&
+      Date.parse(row.current_period_end) + 48 * 60 * 60 * 1000 < now.getTime()
+    )
+      continue;
     const tier = PLAN_TIER[row.plan_code];
     const candidate: Entitlement = {
       plan_code: row.plan_code,

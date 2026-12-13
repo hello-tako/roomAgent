@@ -687,13 +687,6 @@ describe("product control plane", () => {
       },
     );
     expect(revoked.status).toBe(200);
-    roomSocket.send(
-      JSON.stringify({
-        v: 1,
-        type: "message.send",
-        data: { body: "This should fail.", idempotency_key: "nw-room-msg-dead" },
-      }),
-    );
     await until(roomMessages, "session.revoked");
     const ended = await call(`${root}/agents/${sam.id}/session`, {
       method: "DELETE",

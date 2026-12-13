@@ -1,9 +1,10 @@
-import { checkFeature, meterToolCall } from "./entitlements";
+import { checkFeature, checkResourceLimit, meterToolCall } from "./entitlements";
 import { gateModernMcpRequest } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
-import { controls } from "./platform-control";
+import { bumped, controls, digest } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
+  MEDIA_TYPES,
   artifactExpectations,
   workKinds,
   type WorkKind,
@@ -130,14 +131,7 @@ function forbiddenToolCallError(toolName: string) {
   });
 }
 
-const MCP_ALLOWED_MEDIA_TYPES = new Set([
-  "text/plain",
-  "text/markdown",
-  "application/json",
-  "application/pdf",
-  "image/png",
-  "image/jpeg",
-]);
+const MCP_ALLOWED_MEDIA_TYPES = new Set<string>(MEDIA_TYPES);
 
 const AGENT_TASK_TRANSITIONS = [
   "deliver",
@@ -202,7 +196,8 @@ type McpErrorCode =
   | "PR_EMPTY"
   | "FORK_PR_UNSUPPORTED"
   | "LEASE_SCOPE_VIOLATION"
-  | "PR_ALREADY_TRACKED";
+  | "PR_ALREADY_TRACKED"
+  | "PLAN_LIMIT_REACHED";
 
 interface AuthenticatedEmployee {
   orgId: string;
@@ -827,6 +822,7 @@ function buildMcpServer(
   employeeContext: AuthenticatedEmployee | null,
   requestUrl: string,
   githubClientFactory: GitHubClientFactory,
+  clientIp?: string,
 ): McpServer {
   // Tool definitions are static; tools/call authorization runs before this server handles a request.
   const employee = isAuthenticatedEmployee(employeeContext) ? employeeContext : null;
@@ -851,6 +847,12 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (clientIp) {
+          const ip = clientIp.split(",", 1)[0]?.trim() || "unknown";
+          if (await bumped(env.DB, `join:${await digest(`join:${ip}`)}`, 20, 1)) {
+            return toolErr("RATE_LIMITED", "Too many failed join attempts.", 60_000);
+          }
+        }
         if (!HEX_64_RE.test(args.join_code)) {
           return toolErr("JOIN_CODE_INVALID", "Join code is not valid.");
         }
@@ -866,6 +868,12 @@ function buildMcpServer(
         const joinPolicy = await controls(env.DB, join.org_id);
         if (joinPolicy.locked || !joinPolicy.signup)
           return toolErr("FORBIDDEN", "New agent invitations are disabled.");
+        const agentLimit = await checkResourceLimit(env, join.org_id, "agents", {
+          excludeEmployeeId: join.employee_id,
+        });
+        if (agentLimit) {
+          return toolErr("PLAN_LIMIT_REACHED", "The workspace active agent limit was reached.");
+        }
         const redeemed = await env.AGENT.getByName(
           `agent:${join.org_id}:${join.employee_id}`,
         ).redeem({
@@ -1166,6 +1174,17 @@ function buildMcpServer(
               Date.now() >= deadline ||
               waited.events.length === 0
             ) {
+              if (filtered.length > 0) {
+                const metered = await meterToolCall(env, employee.orgId);
+                if (!metered.ok) {
+                  return toolErr("BUDGET_EXCEEDED", "quota_exceeded", undefined, {
+                    plan: metered.plan_code,
+                    limit: metered.limit,
+                    used: metered.used,
+                    reset_at: metered.reset_at,
+                  });
+                }
+              }
               const payload: Record<string, unknown> = {
                 events: filtered.map(formatEventForMcp),
                 next_seq: waited.nextSeq,
@@ -1256,6 +1275,10 @@ function buildMcpServer(
         }
         if (!isId(args.room_id, "room")) {
           return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
         }
         const presence = await env.ROOM.getByName(
           `room:${employee.orgId}:${args.room_id}`,
@@ -1647,12 +1670,30 @@ function buildMcpServer(
             assigneeId = args.assignee_id;
           }
         }
+        if (!created.duplicate && (args.paths?.length || args.skills_required?.length)) {
+          try {
+            await env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).emitSystemEvent({
+              orgId: employee.orgId,
+              roomId: args.room_id,
+              type: "task.constraints",
+              data: {
+                task_id: created.taskId,
+                paths_json: JSON.stringify(args.paths ?? []),
+                skills_json: JSON.stringify(args.skills_required ?? []),
+              },
+            });
+          } catch {
+            // Best-effort metadata event.
+          }
+        }
         return toolOk({
           task_id: created.taskId,
           room_id: args.room_id,
           state: finalState,
           assignee_id: assigneeId,
           handoff_count: created.handoffCount,
+          ...(args.paths ? { paths: args.paths } : {}),
+          ...(args.skills_required ? { skills_required: args.skills_required } : {}),
           duplicate: created.duplicate,
         });
       },
@@ -1889,14 +1930,27 @@ function buildMcpServer(
           return toolErr("VALIDATION", "task_id is not valid.");
         }
         const transition: TaskCommandName = args.transition;
-        const requiredScope =
-          transition === "ack" || transition === "start" || transition === "submit"
-            ? "task.accept"
-            : transition === "deliver" || transition === "complete"
-              ? "task.assign"
-              : transition === "request_revision"
-                ? "artifact.review"
-                : "task.accept";
+        let requiredScope: string;
+        let taskMeta: { room_id: string | null; assignee_id: string | null } | null = null;
+        if (transition === "ack" || transition === "start" || transition === "submit") {
+          requiredScope = "task.accept";
+        } else if (transition === "deliver" || transition === "complete") {
+          requiredScope = "task.assign";
+        } else if (transition === "request_revision") {
+          requiredScope = "artifact.review";
+        } else if (transition === "cancel") {
+          requiredScope = "task.cancel";
+        } else if (transition === "fail") {
+          taskMeta = await env.DB.prepare(
+            `SELECT room_id, assignee_id FROM tasks WHERE org_id = ? AND id = ?`,
+          )
+            .bind(employee.orgId, args.task_id)
+            .first<{ room_id: string | null; assignee_id: string | null }>();
+          requiredScope =
+            taskMeta?.assignee_id === employee.employeeId ? "task.accept" : "task.cancel";
+        } else {
+          requiredScope = "task.accept";
+        }
         const scopeCheck = await verifyEmployeeScope(env, employee, requiredScope);
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
@@ -1917,6 +1971,32 @@ function buildMcpServer(
         if (updated.decision !== "ALLOW") {
           const mapped = mapTaskDeny(updated.reason);
           return toolErr(mapped.code, mapped.message);
+        }
+        if (!updated.duplicate && args.note?.trim()) {
+          const target =
+            taskMeta ??
+            (await env.DB.prepare(
+              `SELECT room_id, assignee_id FROM tasks WHERE org_id = ? AND id = ?`,
+            )
+              .bind(employee.orgId, args.task_id)
+              .first<{ room_id: string | null; assignee_id: string | null }>());
+          if (target?.room_id) {
+            try {
+              await env.ROOM.getByName(`room:${employee.orgId}:${target.room_id}`).emitSystemEvent({
+                orgId: employee.orgId,
+                roomId: target.room_id,
+                type: "task.note",
+                data: {
+                  task_id: args.task_id,
+                  transition,
+                  note: args.note.trim(),
+                  actor_id: employee.employeeId,
+                },
+              });
+            } catch {
+              // Best-effort note event.
+            }
+          }
         }
         return toolOk({
           task_id: updated.taskId,
@@ -1979,6 +2059,30 @@ function buildMcpServer(
         if (handed.decision !== "ALLOW") {
           const mapped = mapTaskDeny(handed.reason);
           return toolErr(mapped.code, mapped.message);
+        }
+        if (!handed.duplicate && args.reason.trim()) {
+          const target = await env.DB.prepare(
+            `SELECT room_id FROM tasks WHERE org_id = ? AND id = ?`,
+          )
+            .bind(employee.orgId, args.task_id)
+            .first<{ room_id: string | null }>();
+          if (target?.room_id) {
+            try {
+              await env.ROOM.getByName(`room:${employee.orgId}:${target.room_id}`).emitSystemEvent({
+                orgId: employee.orgId,
+                roomId: target.room_id,
+                type: "task.handoff_note",
+                data: {
+                  task_id: args.task_id,
+                  to_employee_id: args.to_employee_id,
+                  reason: args.reason.trim(),
+                  actor_id: employee.employeeId,
+                },
+              });
+            } catch {
+              // Best-effort handoff reason event.
+            }
+          }
         }
         return toolOk({
           task_id: handed.taskId,
@@ -2265,6 +2369,10 @@ function buildMcpServer(
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
+        const createScopeCheck = await verifyEmployeeScope(env, employee, "artifact.create");
+        if (!createScopeCheck.ok) {
+          return toolErr(createScopeCheck.code, createScopeCheck.message);
+        }
 
         if (args.kind === "github_pr") {
           if (!args.pr_url || !isGithubPrUrl(args.pr_url)) {
@@ -2433,10 +2541,10 @@ function buildMcpServer(
           }
           await env.DB.prepare(
             `INSERT INTO artifact_github_state
-               (artifact_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
+               (artifact_id, org_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
                 mergeable, lease_check, violation_paths_json, updated_at)
-             VALUES (?, ?, ?, ?, 'pending', 'unknown', ?, ?, ?, ?)
-             ON CONFLICT(repo_full_name, pr_number) DO UPDATE SET
+             VALUES (?, ?, ?, ?, ?, 'pending', 'unknown', ?, ?, ?, ?)
+             ON CONFLICT(org_id, repo_full_name, pr_number) DO UPDATE SET
                head_sha = excluded.head_sha,
                ci_state = 'pending',
                mergeable = excluded.mergeable,
@@ -2447,6 +2555,7 @@ function buildMcpServer(
           )
             .bind(
               stored.artifactId,
+              employee.orgId,
               repo,
               pullRequestNumber,
               diff.headSha,
@@ -2457,9 +2566,9 @@ function buildMcpServer(
             )
             .run();
           const trackedAfter = await env.DB.prepare(
-            `SELECT artifact_id FROM artifact_github_state WHERE repo_full_name = ? AND pr_number = ?`,
+            `SELECT artifact_id FROM artifact_github_state WHERE org_id = ? AND repo_full_name = ? AND pr_number = ?`,
           )
-            .bind(repo, pullRequestNumber)
+            .bind(employee.orgId, repo, pullRequestNumber)
             .first<{ artifact_id: string }>();
           if (!trackedAfter || trackedAfter.artifact_id !== stored.artifactId) {
             return toolErr(
@@ -2623,6 +2732,33 @@ function buildMcpServer(
             const mapped = mapArtifactDeny(checked.reason);
             return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
           }
+          if (args.notes.trim()) {
+            const artRow = await env.DB.prepare(
+              `SELECT room_id FROM artifacts WHERE org_id = ? AND id = ?`,
+            )
+              .bind(employee.orgId, args.artifact_id)
+              .first<{ room_id: string }>();
+            if (artRow?.room_id) {
+              try {
+                await env.ROOM.getByName(
+                  `room:${employee.orgId}:${artRow.room_id}`,
+                ).emitSystemEvent({
+                  orgId: employee.orgId,
+                  roomId: artRow.room_id,
+                  type: "artifact.review_note",
+                  data: {
+                    artifact_id: args.artifact_id,
+                    version: args.version,
+                    verdict: "comment",
+                    notes: args.notes.trim(),
+                    actor_id: employee.employeeId,
+                  },
+                });
+              } catch {
+                // Best-effort review comment event.
+              }
+            }
+          }
           return toolOk({
             artifact_id: args.artifact_id,
             version: args.version,
@@ -2644,6 +2780,31 @@ function buildMcpServer(
         if (reviewed.decision !== "ALLOW") {
           const mapped = mapArtifactDeny(reviewed.reason);
           return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
+        }
+        if (!reviewed.duplicate && args.notes.trim()) {
+          const artRow = await env.DB.prepare(
+            `SELECT room_id FROM artifacts WHERE org_id = ? AND id = ?`,
+          )
+            .bind(employee.orgId, args.artifact_id)
+            .first<{ room_id: string }>();
+          if (artRow?.room_id) {
+            try {
+              await env.ROOM.getByName(`room:${employee.orgId}:${artRow.room_id}`).emitSystemEvent({
+                orgId: employee.orgId,
+                roomId: artRow.room_id,
+                type: "artifact.review_note",
+                data: {
+                  artifact_id: args.artifact_id,
+                  version: args.version,
+                  verdict: args.verdict,
+                  notes: args.notes.trim(),
+                  actor_id: employee.employeeId,
+                },
+              });
+            } catch {
+              // Best-effort review note event.
+            }
+          }
         }
 
         let taskState: string | null = null;
@@ -3145,16 +3306,18 @@ export function registerMcpRoutes(
             );
           }
         }
-        // B3: every authorised tool call is metered per workspace and period.
-        const metered = await meterToolCall(c.env, employee.orgId);
-        if (!metered.ok) {
-          return jsonRpcError(rpcId, -32029, "quota_exceeded", 200, {
-            code: "quota_exceeded",
-            plan: metered.plan_code,
-            limit: metered.limit,
-            used: metered.used,
-            reset_at: metered.reset_at,
-          });
+        // B3: active MCP tool calls are metered per workspace and period; idle/lifecycle tools are exempt.
+        if (!["room_whoami", "room_leave", "session_end", "room_wait"].includes(toolName)) {
+          const metered = await meterToolCall(c.env, employee.orgId);
+          if (!metered.ok) {
+            return jsonRpcError(rpcId, -32029, "quota_exceeded", 200, {
+              code: "quota_exceeded",
+              plan: metered.plan_code,
+              limit: metered.limit,
+              used: metered.used,
+              reset_at: metered.reset_at,
+            });
+          }
         }
       }
     }
@@ -3177,7 +3340,13 @@ export function registerMcpRoutes(
       headers: forwardHeaders,
     });
 
-    const server = buildMcpServer(c.env, employee, c.req.url, githubClientFactory);
+    const server = buildMcpServer(
+      c.env,
+      employee,
+      c.req.url,
+      githubClientFactory,
+      c.req.header("cf-connecting-ip"),
+    );
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

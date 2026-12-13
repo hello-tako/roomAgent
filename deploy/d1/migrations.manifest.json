@@ -116,6 +116,10 @@
     {
       "name": "0029_oauth_pending_logins.sql",
       "sha256": "dc98a2b2570fa8c92c52f9254127493667ccc6b3add3b3d80790c5c8bb1f1a26"
+    },
+    {
+      "name": "0030_core_integrity_and_indexes.sql",
+      "sha256": "a1c35fb9dbab5ec0af789189a1cce61d4dc7fa3d9ecc56b43c346cb1c4a5b6c6"
     }
   ]
 }

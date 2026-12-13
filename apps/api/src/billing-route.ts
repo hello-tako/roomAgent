@@ -274,7 +274,7 @@ async function checkout(c: Ctx): Promise<Response> {
   }
 
   const current = await resolveEntitlement(c.env, orgId);
-  if (current.tier !== "free" && current.status === "active") {
+  if (current.tier !== "free" && (current.status === "active" || current.status === "grace")) {
     return c.json(
       errorBody(
         requestId,
@@ -575,14 +575,18 @@ async function webhook(c: Ctx): Promise<Response> {
       401,
     );
   }
-  const prior = await c.env.DB.prepare(
-    "SELECT status FROM billing_webhook_events WHERE dodo_event_id=?",
-  )
-    .bind(eventId)
-    .first<{ status: string }>();
-  if (prior?.status === "processed") return c.json({ ok: true, duplicate: true });
-
   const digest = await sha256(raw);
+  const claimed = await c.env.DB.prepare(
+    `INSERT INTO billing_webhook_events (dodo_event_id,event_type,payload_sha256,received_at,status)
+     VALUES (?,?,?,?,'received')
+     ON CONFLICT(dodo_event_id) DO UPDATE SET
+       payload_sha256=excluded.payload_sha256, received_at=excluded.received_at,
+       status='received', error_code=NULL
+     WHERE billing_webhook_events.status = 'failed'`,
+  )
+    .bind(eventId, "unknown", digest, new Date().toISOString())
+    .run();
+  if ((claimed.meta.changes ?? 0) === 0) return c.json({ ok: true, duplicate: true });
   let outcome: WebhookOutcome;
   let type = "unknown";
   try {
@@ -689,12 +693,19 @@ async function processEvent(
   if (!userId || !isId(userId, "usr") || !orgId || !isId(orgId, "org"))
     return reject("MISSING_SUBSCRIPTION_METADATA");
   if (!productPlan) return reject("UNKNOWN_PRODUCT");
-  // B7: product decides; metadata must agree, except a provider-side plan change where the
-  // product moved between two known plans (metadata keeps the original checkout plan).
+  // B7: product decides; metadata must agree on initial creation, except provider-side plan
+  // changes or lifecycle updates for an already-recorded subscription whose plan changed.
   let planCode: PaidPlanCode = productPlan;
   if (metaPlan !== productPlan) {
-    if (!(type === "subscription.plan_changed" && isPaidPlan(metaPlan)))
-      return reject("PLAN_PRODUCT_MISMATCH");
+    const existingSub = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM billing_subscriptions
+       WHERE dodo_subscription_id = ? AND org_id = ? AND user_id = ?`,
+    )
+      .bind(subId, orgId, userId)
+      .first<{ ok: number }>();
+    const allowedPlanDrift =
+      isPaidPlan(metaPlan) && (type === "subscription.plan_changed" || !!existingSub);
+    if (!allowedPlanDrift) return reject("PLAN_PRODUCT_MISMATCH");
     planCode = productPlan;
   }
   const owner = await c.env.DB.prepare(
@@ -737,7 +748,10 @@ async function processEvent(
        WHERE billing_subscriptions.user_id = excluded.user_id
          AND billing_subscriptions.org_id IS excluded.org_id
          AND (billing_subscriptions.last_event_at IS NULL
-              OR excluded.last_event_at >= billing_subscriptions.last_event_at)`,
+              OR excluded.last_event_at > billing_subscriptions.last_event_at
+              OR (excluded.last_event_at = billing_subscriptions.last_event_at
+                  AND (CASE excluded.entitlement_status WHEN 'revoked' THEN 3 WHEN 'grace' THEN 2 ELSE 1 END)
+                    >= (CASE billing_subscriptions.entitlement_status WHEN 'revoked' THEN 3 WHEN 'grace' THEN 2 ELSE 1 END)))`,
     ).bind(
       subId,
       userId,

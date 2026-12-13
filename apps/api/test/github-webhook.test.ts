@@ -211,11 +211,11 @@ async function seedTrackedPr(
     .run();
   await env.DB.prepare(
     `INSERT INTO artifact_github_state (
-       artifact_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
+       artifact_id, org_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
        mergeable, lease_check, violation_paths_json, updated_at
-     ) VALUES (?, ?, ?, ?, 'failure', 'unknown', 1, 'ok', '["src/old.ts"]', ?)`,
+     ) VALUES (?, ?, ?, ?, ?, 'failure', 'unknown', 1, 'ok', '["src/old.ts"]', ?)`,
   )
-    .bind(artifactId, REPO, prNumber, OLD_SHA, now)
+    .bind(artifactId, orgId, REPO, prNumber, OLD_SHA, now)
     .run();
   return { artifactId, taskId, installationId, roomId, prNumber };
 }

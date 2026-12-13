@@ -374,6 +374,37 @@ async function write(c: Ctx, actor: Actor, parts: string[]): Promise<Response> {
     const verified = results.at(-1)?.results[0];
     if (!verified || verified.payload_hash !== hash) return conflict();
   }
+  if (orgChange && operation === "lock") {
+    const [rooms, employees] = await Promise.all([
+      db
+        .prepare("SELECT id FROM rooms WHERE org_id = ? AND status = 'active' LIMIT 200")
+        .bind(id)
+        .all<{ id: string }>()
+        .catch(() => ({ results: [] as { id: string }[] })),
+      db
+        .prepare("SELECT id FROM employees WHERE org_id = ? AND status = 'active' LIMIT 200")
+        .bind(id)
+        .all<{ id: string }>()
+        .catch(() => ({ results: [] as { id: string }[] })),
+    ]);
+    await Promise.allSettled([
+      ...rooms.results.map((r) =>
+        c.env.ROOM.getByName(`room:${id}:${r.id}`).revokeActorSockets({
+          orgId: id,
+          roomId: r.id,
+          actorType: "all",
+          reason: "PLATFORM_POLICY",
+        }),
+      ),
+      ...employees.results.map((e) =>
+        c.env.AGENT.getByName(`agent:${id}:${e.id}`).revokeAllSockets({
+          orgId: id,
+          employeeId: e.id,
+          reason: "PLATFORM_POLICY",
+        }),
+      ),
+    ]);
+  }
   if (reset && target.org_id) {
     // The request audit is durable before RPC. Retry after an outage uses the same
     // DO key, including concurrent replays; the DO independently checks allowlisting.

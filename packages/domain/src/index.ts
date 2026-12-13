@@ -72,6 +72,7 @@ export {
   MAX_ARTIFACT_BASE64,
   MAX_ARTIFACT_BYTES,
   MAX_DIRECT_ARTIFACT_BYTES,
+  MEDIA_TYPES,
   artifactObjectKey,
   canonicalMediaType,
   isArtifactFilename,

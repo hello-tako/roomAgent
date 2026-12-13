@@ -9,6 +9,7 @@ import {
   type GitHubAppEnvironment,
 } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
+import { checkFeature, denialBody } from "./entitlements";
 import { resolveHttpPrincipal } from "./http-principal";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -60,6 +61,26 @@ async function approveAndMerge(
   if (!isId(orgId, "org") || !isId(artifactId, "art")) {
     return error(c, 404, "NOT_FOUND", "Artifact was not found.");
   }
+  const principal = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "artifact.approve",
+  );
+  if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
+    return error(
+      c,
+      principal.reason === "SESSION_INVALID" ? 401 : 403,
+      principal.reason,
+      "A valid approval session is required.",
+    );
+  }
+  const featureDenial = await checkFeature(c.env, orgId, "approve_merge");
+  if (featureDenial) {
+    return c.json(denialBody(c.get("requestId"), featureDenial), 402);
+  }
+
   const idempotencyKey = c.req.header("x-idempotency-key") ?? "";
   if (!KEY.test(idempotencyKey)) {
     return error(c, 400, "INVALID_INPUT", "Idempotency key is not valid.");
@@ -74,7 +95,7 @@ async function approveAndMerge(
             a.canonical_version, s.repo_full_name, s.pr_number, s.head_sha, s.ci_state,
             s.review_state, s.mergeable, s.lease_check, s.violation_paths_json, r.installation_id
      FROM artifacts a
-     JOIN artifact_github_state s ON s.artifact_id = a.id
+     JOIN artifact_github_state s ON s.artifact_id = a.id AND s.org_id = a.org_id
      JOIN org_repos r ON r.org_id = a.org_id AND r.repo_full_name = s.repo_full_name
      JOIN github_installations i
        ON i.org_id = r.org_id AND i.installation_id = r.installation_id
@@ -85,7 +106,10 @@ async function approveAndMerge(
   if (!artifact)
     return error(c, 404, "NOT_FOUND", "GitHub artifact was not found or is not linked.");
 
-  const actorResult = await authorizeMergeActor(c, orgId, artifactId, artifact.creator_id);
+  const actorResult = await authorizeMergeActor(c, orgId, artifact, {
+    actorType: principal.actorType,
+    actorId: principal.actorId,
+  });
   if (!("actor" in actorResult)) return actorResult.response;
   const actor = actorResult.actor;
 
@@ -95,9 +119,9 @@ async function approveAndMerge(
 
   const previousAttempt = await c.env.DB.prepare(
     `SELECT state, head_sha, actor_type, actor_id, updated_at
-     FROM github_merge_attempts WHERE artifact_id = ?`,
+     FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ?`,
   )
-    .bind(artifactId)
+    .bind(orgId, artifactId)
     .first<{
       state: "pending" | "merged";
       head_sha: string;
@@ -166,7 +190,7 @@ async function approveAndMerge(
   await c.env.DB.prepare(
     `UPDATE artifact_github_state
      SET head_sha = ?, ci_state = ?, mergeable = ?, lease_check = ?, violation_paths_json = ?, updated_at = ?
-     WHERE artifact_id = ?`,
+     WHERE org_id = ? AND artifact_id = ?`,
   )
     .bind(
       diff.headSha,
@@ -175,6 +199,7 @@ async function approveAndMerge(
       leaseCheck,
       JSON.stringify(violationSummary),
       new Date().toISOString(),
+      orgId,
       artifactId,
     )
     .run();
@@ -226,12 +251,13 @@ async function approveAndMerge(
     const reservation = await c.env.DB.prepare(
       `UPDATE github_merge_attempts
        SET actor_type = ?, actor_id = ?, updated_at = ?
-       WHERE artifact_id = ? AND state = 'pending' AND head_sha = ? AND updated_at = ?`,
+       WHERE org_id = ? AND artifact_id = ? AND state = 'pending' AND head_sha = ? AND updated_at = ?`,
     )
       .bind(
         actor.actorType,
         actor.actorId,
         now,
+        orgId,
         artifactId,
         previousAttempt.head_sha,
         previousAttempt.updated_at,
@@ -263,9 +289,9 @@ async function approveAndMerge(
   }
   if (reservationChanges !== 1) {
     const current = await c.env.DB.prepare(
-      "SELECT state, head_sha, actor_type, actor_id FROM github_merge_attempts WHERE artifact_id = ?",
+      "SELECT state, head_sha, actor_type, actor_id FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ?",
     )
-      .bind(artifactId)
+      .bind(orgId, artifactId)
       .first<{
         state: "pending" | "merged";
         head_sha: string;
@@ -303,9 +329,9 @@ async function approveAndMerge(
   }
   if (!mergeResponseFromGitHub.ok) {
     await c.env.DB.prepare(
-      "DELETE FROM github_merge_attempts WHERE artifact_id = ? AND state = 'pending'",
+      "DELETE FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ? AND state = 'pending'",
     )
-      .bind(artifactId)
+      .bind(orgId, artifactId)
       .run();
     return blocked(c, ["GITHUB_REJECTED_MERGE"]);
   }
@@ -317,9 +343,9 @@ async function approveAndMerge(
   }
   if (mergeResult.merged !== true) {
     await c.env.DB.prepare(
-      "DELETE FROM github_merge_attempts WHERE artifact_id = ? AND state = 'pending'",
+      "DELETE FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ? AND state = 'pending'",
     )
-      .bind(artifactId)
+      .bind(orgId, artifactId)
       .run();
     return blocked(c, ["GITHUB_REJECTED_MERGE"]);
   }
@@ -336,77 +362,43 @@ async function approveAndMerge(
 async function authorizeMergeActor(
   c: Ctx,
   orgId: string,
-  artifactId: string,
-  creatorId: string,
+  artifact: GitHubArtifactRow,
+  actor: Actor,
 ): Promise<{ actor: Actor } | { response: Response }> {
-  const principal = await resolveHttpPrincipal(
-    c.env,
-    orgId,
-    c.req.header("authorization"),
-    c.req.header("x-employee-id"),
-    "artifact.approve",
-  );
-  if (principal.decision === "ALLOW" && principal.actorType && principal.actorId) {
-    const authority = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
-      orgId,
-      actorType: principal.actorType,
-      actorId: principal.actorId,
-      action: "artifact.approve",
-      resourceType: "artifact",
-      resourceId: artifactId,
-      creatorId,
-    });
-    if (authority.decision === "ALLOW")
-      return { actor: { actorType: principal.actorType, actorId: principal.actorId } };
-    if (authority.reason !== "NO_PERMISSION") {
-      return {
-        response: error(
-          c,
-          authority.reason === "TENANT_BOUNDARY" ? 404 : 403,
-          authority.reason,
-          "Merge approval was rejected.",
-        ),
-      };
-    }
-  }
-
-  const actor = await authenticateActor(c, orgId);
-  if (!actor) {
-    return {
-      response: error(
-        c,
-        principal.reason === "SESSION_INVALID" ? 401 : 403,
-        principal.reason,
-        "A valid approval session is required.",
-      ),
-    };
-  }
-  const described = await c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
+  const authority = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType: actor.actorType,
     actorId: actor.actorId,
+    action: "artifact.approve",
+    resourceType: "artifact",
+    resourceId: artifact.artifact_id,
+    creatorId: artifact.creator_id,
   });
-  const manager =
-    described.decision === "ALLOW" &&
-    ((actor.actorType === "human" && described.owner) ||
-      (actor.actorType === "employee" && described.roles.includes("manager")));
-  if (!manager || actor.actorId === creatorId) {
+  if (authority.decision !== "ALLOW") {
     return {
       response: error(
         c,
-        403,
-        actor.actorId === creatorId ? "NO_SELF_APPROVAL" : "NO_PERMISSION",
+        authority.reason === "TENANT_BOUNDARY" ? 404 : 403,
+        authority.reason,
         "Merge approval was rejected.",
       ),
     };
   }
   const activeBlock = await c.env.DB.prepare(
     `SELECT 1 AS blocked FROM security_blocks b
-     WHERE b.org_id = ? AND b.resource_type = 'artifact' AND b.resource_id = ? AND b.state = 'active'
-       AND NOT EXISTS (SELECT 1 FROM security_overrides o WHERE o.org_id = b.org_id AND o.block_id = b.id)
+     WHERE b.org_id = ? AND b.state = 'active'
+       AND (
+         (b.resource_type = 'organization' AND b.resource_id = ?)
+         OR (b.resource_type = 'room' AND b.resource_id = ?)
+         OR (b.resource_type = 'task' AND b.resource_id = ?)
+         OR (b.resource_type = 'artifact' AND b.resource_id = ?)
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM security_overrides o WHERE o.org_id = b.org_id AND o.block_id = b.id
+       )
      LIMIT 1`,
   )
-    .bind(orgId, artifactId)
+    .bind(orgId, orgId, artifact.room_id, artifact.task_id ?? "", artifact.artifact_id)
     .first<{ blocked: number }>();
   if (activeBlock) {
     return {
@@ -416,28 +408,6 @@ async function authorizeMergeActor(
   return { actor };
 }
 
-async function authenticateActor(c: Ctx, orgId: string): Promise<Actor | null> {
-  const token = bearer(c.req.header("authorization"));
-  if (/^hum_[0-9a-f]{64}$/.test(token)) {
-    const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
-      orgId,
-      token,
-    });
-    return verified.decision === "ALLOW" && verified.userId
-      ? { actorType: "human", actorId: verified.userId }
-      : null;
-  }
-  const employeeId = c.req.header("x-employee-id") ?? "";
-  if (!isId(employeeId, "emp") || !/^[0-9a-f]{64}$/.test(token)) return null;
-  const verified = await c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).verify({
-    orgId,
-    employeeId,
-    token,
-    scope: "",
-  });
-  return verified.decision === "ALLOW" ? { actorType: "employee", actorId: employeeId } : null;
-}
-
 async function markMerged(c: Ctx, artifact: GitHubArtifactRow, headSha: string, actor: Actor) {
   const now = new Date().toISOString();
   const results = await c.env.DB.batch([
@@ -445,8 +415,8 @@ async function markMerged(c: Ctx, artifact: GitHubArtifactRow, headSha: string, 
       `UPDATE artifact_github_state
        SET head_sha = ?, ci_state = 'success', review_state = 'merged', mergeable = 1,
            lease_check = 'ok', violation_paths_json = '{"paths":[],"total":0}', updated_at = ?
-       WHERE artifact_id = ?`,
-    ).bind(headSha, now, artifact.artifact_id),
+       WHERE org_id = ? AND artifact_id = ?`,
+    ).bind(headSha, now, artifact.org_id, artifact.artifact_id),
     c.env.DB.prepare(
       `INSERT INTO github_merge_attempts
          (artifact_id, org_id, task_id, repo_full_name, pr_number, head_sha, state,
@@ -591,10 +561,6 @@ async function readBody(c: Ctx): Promise<{ head_sha: string } | null> {
   } catch {
     return null;
   }
-}
-
-function bearer(header: string | undefined): string {
-  return header?.startsWith("Bearer ") ? header.slice(7) : "";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -39,6 +39,7 @@ export interface SessionCheck {
   decision: "ALLOW" | "DENY";
   reason: string;
   sessionId: string | null;
+  expiresAt?: string | null;
 }
 
 export interface SessionScopeCommand {
@@ -560,7 +561,16 @@ export class AgentDO extends DurableObject<AgentEnv> {
       data_json: dataJson,
       created_at_ms: now,
     });
+    const nowIso = new Date(now).toISOString();
     for (const socket of this.openStreamSockets()) {
+      const att = readStreamAttachment(socket);
+      if (att) {
+        const sess = this.sessionById(att.sessionId);
+        if (!sess || sess.revoked_at || sess.expires_at <= nowIso) {
+          this.closeSocket(socket, sess?.revoked_at ? "SESSION_REVOKED" : "SESSION_EXPIRED");
+          continue;
+        }
+      }
       try {
         socket.send(frame);
       } catch {
@@ -712,6 +722,9 @@ export class AgentDO extends DurableObject<AgentEnv> {
     } catch (error) {
       this.restoreSessions(previous, sessionId);
       throw error;
+    }
+    for (const prevId of previous) {
+      this.closeSockets("SESSION_REVOKED", prevId);
     }
     return { decision: "ALLOW", reason: "ALLOWED", sessionId, token, expiresAt };
   }
@@ -1134,6 +1147,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
       employeeId: bound.employeeId,
       sessionId: command.sessionId,
     });
+  }
+
+  async revokeAllSockets(input: {
+    orgId: string;
+    employeeId: string;
+    reason: string;
+  }): Promise<void> {
+    if (!this.same(input.orgId, input.employeeId)) return;
+    this.closeSockets(input.reason);
   }
 
   async revokeAllSessions(command: {
@@ -1845,7 +1867,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
       return deny("SUSPENDED_AGENT_DENY");
     }
     this.ctx.storage.sql.exec(`UPDATE meta SET last_seen = ?`, now);
-    return { decision: "ALLOW", reason: "ALLOWED", sessionId: row.id };
+    return { decision: "ALLOW", reason: "ALLOWED", sessionId: row.id, expiresAt: row.expires_at };
   }
 
   private replaceSession(input: {
@@ -2240,8 +2262,16 @@ export class AgentDO extends DurableObject<AgentEnv> {
   }
 
   private closeSocket(socket: WebSocket, reason: string): void {
-    this.send(socket, agentEnvelope("session.revoked", { reason }));
-    socket.close(4001, "session.revoked");
+    try {
+      this.send(socket, agentEnvelope("session.revoked", { reason }));
+    } catch {
+      // Best-effort send before close.
+    }
+    try {
+      socket.close(4001, "session.revoked");
+    } catch {
+      // Socket already closed.
+    }
   }
 
   private closeSockets(reason: string, sessionId?: string): void {
@@ -2255,7 +2285,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
     const text = JSON.stringify(event);
     for (const socket of this.openSockets()) {
       if (readAttachment(socket)) {
-        socket.send(text);
+        try {
+          socket.send(text);
+        } catch {
+          try {
+            socket.close(1011, "send_failed");
+          } catch {
+            // Ignore close error on dead socket.
+          }
+        }
       }
     }
   }
@@ -2264,7 +2302,11 @@ export class AgentDO extends DurableObject<AgentEnv> {
     if (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING) {
       return;
     }
-    ws.send(JSON.stringify(event));
+    try {
+      ws.send(JSON.stringify(event));
+    } catch {
+      // Ignore send error on disconnected socket.
+    }
   }
 }
 

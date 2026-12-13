@@ -16,6 +16,14 @@ interface OrganizationEnv {
   DB: D1Database;
 }
 
+const OWNER_ONLY_PERMISSIONS = new Set([
+  "override.security",
+  "organization.policy.manage",
+  "runtime.bind",
+  "runtime.revoke",
+  "agent.remove",
+]);
+
 interface ActorCommand {
   orgId: string;
   actorType: ActorType;
@@ -244,10 +252,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         reason: "SESSION_INVALID",
         userId: null,
         sessionId: null,
+        expiresAt: null as string | null,
       };
     }
     const row = await this.env.DB.prepare(
-      `SELECT s.id, s.user_id FROM human_sessions s
+      `SELECT s.id, s.user_id, s.expires_at FROM human_sessions s
        JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.org_id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
@@ -260,19 +269,21 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
          ))`,
     )
       .bind(command.orgId, await sha256Hex(command.token), this.now())
-      .first<{ id: string; user_id: string }>();
+      .first<{ id: string; user_id: string; expires_at: string }>();
     return row
       ? {
           decision: "ALLOW" as const,
           reason: "ALLOWED",
           userId: row.user_id,
           sessionId: row.id,
+          expiresAt: row.expires_at,
         }
       : {
           decision: "DENY" as const,
           reason: "SESSION_INVALID",
           userId: null,
           sessionId: null,
+          expiresAt: null as string | null,
         };
   }
 
@@ -689,20 +700,46 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!isId(command.employeeId, "emp") || !isId(command.roleId, "role")) {
       return deny("TENANT_BOUNDARY", this.policyVersion());
     }
+    if (command.actorType === "employee" && command.actorId === command.employeeId) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
 
     let conflict = false;
     let missing = false;
+    let privilegeDenied = false;
     const applied = this.apply(() => {
       if (!this.employeeRow(command.employeeId) || !this.roleRow(command.roleId)) {
         missing = true;
         return null;
       }
+      const codes = this.roleCodes(command.employeeId);
+      const role = this.roleRow(command.roleId);
+      const permsByCode = this.permissionsByRoleCode();
+      const targetPerms = role ? (permsByCode.get(role.code) ?? []) : [];
+      if (!role) {
+        missing = true;
+        return null;
+      }
+      if (command.actorType === "employee") {
+        const callerPerms = this.snapshotPermissions("employee", command.actorId);
+        if (
+          role.code === "owner" ||
+          targetPerms.some((p) => OWNER_ONLY_PERMISSIONS.has(p) || !callerPerms.has(p))
+        ) {
+          privilegeDenied = true;
+          return null;
+        }
+      } else {
+        const callerPerms = this.snapshotPermissions("human", command.actorId);
+        if (targetPerms.some((p) => !callerPerms.has(p))) {
+          privilegeDenied = true;
+          return null;
+        }
+      }
       if (this.hasRole(command.employeeId, command.roleId)) {
         return null;
       }
-      const codes = this.roleCodes(command.employeeId);
-      const role = this.roleRow(command.roleId);
-      if (!role || rolesConflict([...codes, role.code], this.permissionsByRoleCode())) {
+      if (rolesConflict([...codes, role.code], permsByCode)) {
         conflict = true;
         return null;
       }
@@ -723,6 +760,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     });
     if (missing) {
       return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    if (privilegeDenied) {
+      return deny("NO_PERMISSION", this.policyVersion());
     }
     if (conflict) {
       return deny("ROLE_CONFLICT", this.policyVersion());

@@ -259,7 +259,7 @@ async function processPullRequest(
              lease_check = CASE WHEN ? = 1 THEN ? ELSE lease_check END,
              violation_paths_json = CASE WHEN ? = 1 THEN ? ELSE violation_paths_json END,
              updated_at = ?
-         WHERE artifact_id = ?`,
+         WHERE artifact_id = ? AND org_id = ?`,
       )
         .bind(
           latestSha,
@@ -270,6 +270,7 @@ async function processPullRequest(
           JSON.stringify(violationPathSummary),
           now,
           item.artifact_id,
+          item.org_id,
         )
         .run();
       await emitRoomEvent(c, item, "artifact.ci_updated", {
@@ -296,9 +297,9 @@ async function processPullRequest(
       await c.env.DB.prepare(
         `UPDATE artifact_github_state
          SET review_state = 'merged', mergeable = 1, updated_at = ?
-         WHERE artifact_id = ? AND head_sha = ?`,
+         WHERE artifact_id = ? AND org_id = ? AND head_sha = ?`,
       )
-        .bind(now, item.artifact_id, headSha)
+        .bind(now, item.artifact_id, item.org_id, headSha)
         .run();
       await emitRoomEvent(c, item, "artifact.merged", {
         artifact_id: item.artifact_id,
@@ -330,9 +331,9 @@ async function processPullRequestReview(c: Ctx, payload: Record<string, unknown>
   const now = new Date().toISOString();
   for (const item of tracked) {
     await c.env.DB.prepare(
-      "UPDATE artifact_github_state SET review_state = ?, updated_at = ? WHERE artifact_id = ?",
+      "UPDATE artifact_github_state SET review_state = ?, updated_at = ? WHERE artifact_id = ? AND org_id = ?",
     )
-      .bind(reviewState, now, item.artifact_id)
+      .bind(reviewState, now, item.artifact_id, item.org_id)
       .run();
     await emitRoomEvent(c, item, "artifact.review_updated", {
       artifact_id: item.artifact_id,
@@ -372,9 +373,9 @@ async function processChecks(
       : "pending";
     if (item.ci_state === ciState) continue;
     await c.env.DB.prepare(
-      "UPDATE artifact_github_state SET ci_state = ?, updated_at = ? WHERE artifact_id = ? AND head_sha = ?",
+      "UPDATE artifact_github_state SET ci_state = ?, updated_at = ? WHERE artifact_id = ? AND org_id = ? AND head_sha = ?",
     )
-      .bind(ciState, now, item.artifact_id, headSha)
+      .bind(ciState, now, item.artifact_id, item.org_id, headSha)
       .run();
     if (ciState === "failure" || ciState === "success") {
       const author = await c.env.DB.prepare(
@@ -430,15 +431,15 @@ async function revokeInstallation(c: Ctx, payload: Record<string, unknown>): Pro
   await c.env.DB.prepare(
     `UPDATE artifact_github_state
      SET ci_state = 'unknown', updated_at = ?
-     WHERE artifact_id IN (
+     WHERE org_id = ? AND artifact_id IN (
        SELECT s.artifact_id
        FROM artifact_github_state s
        JOIN artifacts a ON a.id = s.artifact_id
        JOIN org_repos r ON r.org_id = a.org_id AND r.repo_full_name = s.repo_full_name
-       WHERE r.installation_id = ?
+       WHERE r.org_id = ? AND r.installation_id = ?
      )`,
   )
-    .bind(now, installationId)
+    .bind(now, installation.org_id, installation.org_id, installationId)
     .run();
   for (const item of contexts.results ?? []) {
     if (item.ci_state === "unknown") continue;

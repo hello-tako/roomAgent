@@ -2,7 +2,7 @@ import { registerKumiroBootstrapRoutes } from "./kumiro-bootstrap-route";
 import { accessConfig, verifyApplicationAccess } from "./access-jwt";
 import { registerWaitlist } from "./public-waitlist";
 import { registerPlatformAdmin } from "./platform-admin";
-import { controls, recordHealth } from "./platform-control";
+import { bumped, controls, digest, recordHealth } from "./platform-control";
 import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono } from "hono";
@@ -22,7 +22,7 @@ import { applyCors, originDecision, securityHeaders } from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
-import { checkFeature, checkResourceLimit, denialBody } from "./entitlements";
+import { checkResourceLimit, denialBody } from "./entitlements";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -104,15 +104,6 @@ app.use("*", async (c, next) => {
       );
     }
   }
-  if (identityPath?.[1]) {
-    const feature = /\/approve-merge$/.test(c.req.path)
-      ? "approve_merge"
-      : /\/rooms\/[^/]+\/memory(?:\/|$)/.test(c.req.path)
-        ? "room_memory"
-        : null;
-    const denial = feature ? await checkFeature(c.env, identityPath[1], feature) : null;
-    if (denial) return c.json(denialBody(requestId, denial), 402);
-  }
   const startedAt = Date.now();
   await next();
   await recordHttpRequest(c.env, {
@@ -159,7 +150,7 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
       404,
     );
   }
-  if (c.req.header("Upgrade") !== "websocket") {
+  if ((c.req.header("Upgrade") ?? "").toLowerCase() !== "websocket") {
     return c.json(
       {
         error: {
@@ -170,6 +161,26 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
       },
       426,
     );
+  }
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws", 60)) {
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many socket requests.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  const roomExists = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM rooms WHERE org_id = ? AND id = ? AND status = 'active'`,
+  )
+    .bind(orgId, roomId)
+    .first<{ ok: number }>();
+  if (!roomExists) {
+    return c.json(notFoundBody(requestId, "Room was not found."), 404);
   }
   const stub = c.env.ROOM.getByName(`room:${orgId}:${roomId}`);
   return stub.fetch(c.req.raw);
@@ -417,6 +428,12 @@ app.post("/orgs/:orgId/join", async (c) => {
   }
   const record = body as Record<string, unknown>;
   const employeeId = record.employee_id;
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
+    return c.json(
+      { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
+      429,
+    );
+  }
   const code = record.code;
   if (typeof employeeId !== "string" || !isId(employeeId, "emp")) {
     return c.json(notFoundBody(requestId, "Employee was not found."), 404);
@@ -424,10 +441,17 @@ app.post("/orgs/:orgId/join", async (c) => {
   if (typeof code !== "string" || !/^[0-9a-f]{64}$/.test(code)) {
     return c.json(invalidBody(requestId), 400);
   }
-  const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
-    excludeEmployeeId: employeeId,
-  });
-  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  const matchingCode = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM join_codes WHERE org_id = ? AND employee_id = ? AND code_hash = ?`,
+  )
+    .bind(orgId, employeeId, await sha256Hex(code))
+    .first<{ ok: number }>();
+  if (matchingCode) {
+    const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
+      excludeEmployeeId: employeeId,
+    });
+    if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  }
   const result = await c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).redeem({
     orgId,
     employeeId,
@@ -456,7 +480,7 @@ app.post("/orgs/:orgId/join", async (c) => {
 
 app.post("/join", async (c) => {
   const requestId = c.get("requestId");
-  if (!chargeAnonymousJoin()) {
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
     return c.json(
       {
         error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId },
@@ -473,7 +497,7 @@ app.post("/join", async (c) => {
 
 app.post("/j/:token", async (c) => {
   const requestId = c.get("requestId");
-  if (!chargeAnonymousJoin()) {
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
     return c.json(
       { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
       429,
@@ -519,7 +543,7 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
   if (!isId(orgId, "org") || !isId(employeeId, "emp")) {
     return c.json(notFoundBody(requestId, "Employee was not found."), 404);
   }
-  if (c.req.header("Upgrade") !== "websocket") {
+  if ((c.req.header("Upgrade") ?? "").toLowerCase() !== "websocket") {
     return c.json(
       {
         error: {
@@ -530,6 +554,26 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
       },
       426,
     );
+  }
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws", 60)) {
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many socket requests.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  const empExists = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM employees WHERE org_id = ? AND id = ? AND status = 'active'`,
+  )
+    .bind(orgId, employeeId)
+    .first<{ ok: number }>();
+  if (!empExists) {
+    return c.json(notFoundBody(requestId, "Employee was not found."), 404);
   }
   const stub = c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`);
   return stub.fetch(c.req.raw);
@@ -606,20 +650,15 @@ function invalidBody(requestId: string) {
   };
 }
 
-const joinCharges = new Map<string, { started: number; count: number }>();
-
-function chargeAnonymousJoin(): boolean {
-  const now = Date.now();
-  const current = joinCharges.get("join");
-  if (!current || now - current.started >= 10_000) {
-    joinCharges.set("join", { started: now, count: 1 });
-    return true;
-  }
-  if (current.count >= 20) {
-    return false;
-  }
-  current.count += 1;
-  return true;
+async function rateLimitedByIp(
+  db: D1Database,
+  cfIp: string | undefined,
+  prefix: string,
+  cap: number,
+): Promise<boolean> {
+  if (!cfIp) return false;
+  const ip = cfIp.split(",", 1)[0]?.trim() || "unknown";
+  return bumped(db, `${prefix}:${await digest(`${prefix}:${ip}`)}`, cap, 1);
 }
 
 async function joinCodeFromBody(c: {

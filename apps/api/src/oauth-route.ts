@@ -492,8 +492,10 @@ async function overRateLimit(
   phase: "start" | "callback",
   cap: number,
 ): Promise<boolean> {
-  const forwarded =
-    c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
+  const isProd = (c.env as Bindings & { ENV?: string }).ENV === "prod-kumiro";
+  const forwarded = isProd
+    ? c.req.header("cf-connecting-ip") || "unknown"
+    : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
   const ip = forwarded.split(",", 1)[0]?.trim() || "unknown";
   const key = await digest(`oauth:${phase}:${provider}:${ip}`);
   return bumped(c.env.DB, `oauth:${phase}:${provider}:${key}`, cap);
@@ -614,7 +616,7 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
 
 type Resolved = { kind: "linked"; identityId: string; userId: string } | { kind: "link_required" };
 
-/** Never links by email: a matching Access identity requires the explicit /link flow. */
+/** Never links by email: a matching Access or OAuth identity requires the explicit /link flow. */
 async function resolveIdentity(
   db: D1Database,
   provider: Provider,
@@ -625,11 +627,17 @@ async function resolveIdentity(
     .bind(provider, profile.subject)
     .first<{ id: string; user_id: string }>();
   if (existing) return { kind: "linked", identityId: existing.id, userId: existing.user_id };
-  const conflict = await db
-    .prepare(`SELECT id FROM human_identities WHERE lower(email) = lower(?)`)
-    .bind(profile.email)
-    .first<{ id: string }>();
-  if (conflict) return { kind: "link_required" };
+  const [accessConflict, oauthConflict] = await Promise.all([
+    db
+      .prepare(`SELECT id FROM human_identities WHERE lower(email) = lower(?)`)
+      .bind(profile.email)
+      .first<{ id: string }>(),
+    db
+      .prepare(`SELECT id FROM oauth_identities WHERE lower(email) = lower(?) LIMIT 1`)
+      .bind(profile.email)
+      .first<{ id: string }>(),
+  ]);
+  if (accessConflict || oauthConflict) return { kind: "link_required" };
   const userId = createId("usr");
   const identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
   const now = new Date().toISOString();
