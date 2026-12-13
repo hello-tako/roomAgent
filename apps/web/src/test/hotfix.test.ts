@@ -7,9 +7,7 @@ describe("visible error codes", () => {
     expect(new ApiError(404, "NOT_FOUND", "Room not found.").message).toBe(
       "Room not found. (NOT_FOUND)",
     );
-    expect(new ApiError(401, "SESSION_INVALID", "SESSION_INVALID").message).toBe(
-      "SESSION_INVALID",
-    );
+    expect(new ApiError(401, "SESSION_INVALID", "SESSION_INVALID").message).toBe("SESSION_INVALID");
   });
   it("names the error type for non-API failures", () => {
     const dom = new Error("The object can not be found here.");
