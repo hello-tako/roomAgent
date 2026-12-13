@@ -3289,14 +3289,37 @@ export class RoomDO extends DurableObject<RoomEnv> {
     body: string,
   ): Promise<void> {
     if (
-      targets.length === 0 ||
       !this.env.AGENT_DELIVERY ||
       (this.env.V7_GATEWAY_ENABLED !== "1" && this.env.V7_GATEWAY_ENABLED !== "true")
     ) {
       return;
     }
-    const ph = targets.map(() => "?").join(",");
     try {
+      if (body.trim().length > 0) {
+        const bridges = await this.env.DB.prepare(
+          `SELECT id, employee_id FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND status = 'active' LIMIT 20`,
+        )
+          .bind(orgId, roomId)
+          .all<{ id: string; employee_id: string }>();
+        for (const b of bridges.results ?? []) {
+          if (actorType === "employee" && b.employee_id === actorId) continue;
+          await this.env.AGENT_DELIVERY.send({
+            kind: "v7_chat_bridge_outbound",
+            org_id: orgId,
+            room_id: roomId,
+            bridge_id: b.id,
+            employee_id: b.employee_id,
+            seq,
+            event_id: eventId,
+            actor_type: actorType,
+            actor_id: actorId,
+            body: body.slice(0, 1800),
+            attempt: 1,
+          });
+        }
+      }
+      if (targets.length === 0) return;
+      const ph = targets.map(() => "?").join(",");
       const pushRows = await this.env.DB.prepare(
         `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
       )

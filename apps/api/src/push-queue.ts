@@ -524,7 +524,12 @@ export function registerPushTargetRoutes(app: ApiApp): void {
     } catch {
       return jsonErr(c, 400, "INVALID_INPUT", "Dead-letter payload cannot be replayed.");
     }
-    if (!isPushDeliveryJob(parsed) && !isHostedRunnerJob(parsed))
+    const isBridgeReplay = Boolean(
+      parsed &&
+      typeof parsed === "object" &&
+      (parsed as { kind?: string }).kind === "v7_chat_bridge_outbound",
+    );
+    if (!isPushDeliveryJob(parsed) && !isHostedRunnerJob(parsed) && !isBridgeReplay)
       return jsonErr(c, 400, "INVALID_INPUT", "Dead-letter payload type cannot be replayed.");
     const parsedObj = parsed as { payload_ref?: unknown; payload?: { payload_ref?: unknown } };
     if (parsedObj.payload_ref === true || parsedObj.payload?.payload_ref === true) {
@@ -535,7 +540,11 @@ export function registerPushTargetRoutes(app: ApiApp): void {
         "Oversized dead-letter reference payloads cannot be replayed without full payload.",
       );
     }
-    await c.env.AGENT_DELIVERY.send({ ...parsed, attempt: 1, replay: true });
+    await c.env.AGENT_DELIVERY.send({
+      ...(parsed as Record<string, unknown>),
+      attempt: 1,
+      replay: true,
+    });
     return c.json({ ok: true, replayed_id: dlId });
   });
 }

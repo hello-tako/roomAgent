@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { reconnectDelayMs } from "@ai-company/agent-client";
+import { runChatReplyTurn, shouldReplyToRoomMessage } from "./chat-reply.js";
 import { extractSecretValues, type BridgeConfig } from "./config.js";
 import { openPullRequest } from "./github-pr.js";
 import { checkDiffAgainstLease, extractLeasePathsWithSource } from "./lease-guard.js";
@@ -209,6 +210,8 @@ export class RoomAgentBridge {
   private streamDisconnectWaiters: Array<() => void> = [];
   private initialStreamAttemptDone: Promise<void> = Promise.resolve();
   private resolveInitialStreamAttempt: (() => void) | null = null;
+  private readonly seenMessageSeqs = new Set<string>();
+  private readonly replyChainByRoom = new Map<string, Promise<void>>();
 
   constructor(options: RoomAgentBridgeOptions) {
     this.summarizeRoom = options.summarizeRoom;
@@ -335,6 +338,18 @@ export class RoomAgentBridge {
     this.logger.info(
       `Initialized employee=${this.session.employee_id} rooms=${this.roomIds.join(",")} repo=${this.repoFullName ?? "(unset)"} branch=${this.defaultBranch}`,
     );
+    if (this.config.replyToMessages) {
+      for (const roomId of this.roomIds) {
+        await this.client
+          .roomHeartbeat({
+            room_id: roomId,
+            state: "online",
+            active_work_count: 0,
+            delivery_mode: "bridge",
+          })
+          .catch(() => {});
+      }
+    }
   }
 
   /**
@@ -735,6 +750,67 @@ export class RoomAgentBridge {
           break;
         }
       }
+      return;
+    }
+
+    if (
+      (frame.type === "room.message" || frame.type === "message.created") &&
+      this.config.replyToMessages &&
+      !this.stopping
+    ) {
+      const roomId = typeof data.room_id === "string" ? data.room_id : "";
+      const rawSeq = typeof data.room_seq === "number" ? data.room_seq : frame.seq;
+      const body = typeof data.body === "string" ? data.body : "";
+      const actorType = typeof data.actor_type === "string" ? data.actor_type : "";
+      const actorId = typeof data.actor_id === "string" ? data.actor_id : "";
+      if (!roomId || typeof rawSeq !== "number" || rawSeq < 1) return;
+      const key = `${roomId}:${rawSeq}`;
+      if (this.seenMessageSeqs.has(key)) return;
+      this.seenMessageSeqs.add(key);
+      if (this.seenMessageSeqs.size > 500) {
+        const first = this.seenMessageSeqs.values().next().value;
+        if (first) this.seenMessageSeqs.delete(first);
+      }
+      const trigger = this.config.replyTrigger ?? "mention";
+      if (
+        !shouldReplyToRoomMessage({
+          body,
+          actorType,
+          actorId,
+          employeeId: this.session.employee_id,
+          displayName: this.session.display_name,
+          trigger,
+        })
+      ) {
+        return;
+      }
+      const agentTemplate = this.config.agents[this.config.agent];
+      if (!agentTemplate) return;
+      const prev = this.replyChainByRoom.get(roomId) ?? Promise.resolve();
+      const next = prev
+        .then(() =>
+          runChatReplyTurn({
+            client: this.client,
+            roomId,
+            seq: rawSeq,
+            senderId: actorId || actorType || "user",
+            body,
+            employeeId: this.session.employee_id,
+            agentTemplate,
+            cwd: this.config.repoPath,
+            timeoutMs: Math.min(this.config.agentTimeoutMs, 180_000),
+            secrets: this.secrets,
+            envDenylist: this.config.agentEnvDenylist,
+            envAllowlist: this.config.agentEnvAllowlist,
+          }),
+        )
+        .then(() => undefined)
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`Bridge chat reply error (${roomId}#${rawSeq}): ${msg}`);
+        });
+      this.replyChainByRoom.set(roomId, next);
+      await next;
     }
   }
 
@@ -920,9 +996,16 @@ export class RoomAgentBridge {
         const trackedIds = new Set(Object.keys(this.state.tasks));
         const filtered = filterBridgeEvents(waited.events, this.session.employee_id, trackedIds);
 
-        for (const event of waited.events)
-          if (event.type === "memory.summary_due" || event.type === "AGENT_COOLDOWN")
+        for (const event of waited.events) {
+          if (event.type === "memory.summary_due" || event.type === "AGENT_COOLDOWN") {
             await this.handleStreamEvent(event);
+          } else if (event.type === "message.created" && this.config.replyToMessages) {
+            await this.handleStreamEvent({
+              ...event,
+              data: { ...event.data, room_id: roomId, room_seq: event.seq },
+            });
+          }
+        }
         for (const cleanup of filtered.cleanupTaskIds) {
           if (cleanup.reason === "cancelled") {
             await this.handleStreamEvent({

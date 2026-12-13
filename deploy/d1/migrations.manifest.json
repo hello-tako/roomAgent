@@ -144,6 +144,10 @@
     {
       "name": "0036_g2_push_queue_and_hosted_runner.sql",
       "sha256": "28e55c1b9f398c1aa7c7f1d6124ea816cc73d2d35c6c357cbf80979e1c5e469d"
+    },
+    {
+      "name": "0037_g3_chat_app_bridges.sql",
+      "sha256": "c6a59abb7f13deb59f43f2093ca5c23e554a68a2ba40eaa12af82af4588ac3e7"
     }
   ]
 }

@@ -47,6 +47,8 @@ const ConfigFileSchema = z
     extraHeaderEnv: z.record(z.string().min(1), z.string().min(1)).optional(),
     agentEnvDenylist: z.array(z.string().min(1)).max(100).optional(),
     agentEnvAllowlist: z.array(z.string().min(1)).max(100).optional(),
+    replyToMessages: z.boolean().optional(),
+    replyTrigger: z.enum(["mention", "all"]).optional(),
   })
   .strict();
 
@@ -79,6 +81,8 @@ export interface BridgeConfig {
   extraHeaders: Record<string, string>;
   agentEnvDenylist: string[];
   agentEnvAllowlist: string[];
+  replyToMessages?: boolean;
+  replyTrigger?: "mention" | "all";
 }
 
 export interface LoadConfigOptions {
@@ -332,6 +336,17 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const rawGhAuth = env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "";
   const githubToken = rawGhAuth.trim() || null;
 
+  const rawReplyEnv = env.ROOMAGENT_REPLY_MESSAGES?.trim().toLowerCase();
+  const replyToMessages =
+    rawReplyEnv === "1" || rawReplyEnv === "true"
+      ? true
+      : rawReplyEnv === "0" || rawReplyEnv === "false"
+        ? false
+        : (fileData.replyToMessages ?? false);
+  const rawTrig = env.ROOMAGENT_REPLY_TRIGGER?.trim().toLowerCase();
+  const replyTrigger: "mention" | "all" =
+    rawTrig === "all" || fileData.replyTrigger === "all" ? "all" : "mention";
+
   return {
     url: rawUrl,
     repoPath,
@@ -358,6 +373,8 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     extraHeaders: parseExtraHeadersFromEnv(env, fileData.extraHeaderEnv),
     agentEnvDenylist,
     agentEnvAllowlist,
+    replyToMessages,
+    replyTrigger,
   };
 }
 

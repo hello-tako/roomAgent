@@ -92,3 +92,14 @@ export type {
   AcpJsonRpcResponse,
   AcpPromptEnvelopeInput,
 } from "./acp-adapter.js";
+export { runChatReplyTurn, shouldReplyToRoomMessage } from "./chat-reply.js";
+export type { ChatReplyTurnOptions, ShouldReplyInput } from "./chat-reply.js";
+export {
+  bridgeServiceStatus,
+  installBridgeService,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  serviceUnitPath,
+  uninstallBridgeService,
+} from "./service.js";
+export type { InstallServiceOptions, ServicePlatform, ServiceTemplateInput } from "./service.js";
