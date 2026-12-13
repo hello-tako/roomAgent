@@ -7,6 +7,7 @@ import {
   GitPullRequest,
   Hash,
   Keyboard,
+  LayoutDashboard,
   LayoutList,
   LogOut,
   Menu,
@@ -73,7 +74,7 @@ export function useConsole(): ConsoleContextValue {
 }
 
 export function ConsoleLayout({ children }: { children?: ReactNode }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const { pushToast } = useToast();
   const location = useLocation();
@@ -211,6 +212,12 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   const navItems = [
+    {
+      label: { en: "Overview", vi: "Tổng quan", ja: "概要" }[locale],
+      to: `${CONSOLE_URL}/overview`,
+      matchPrefix: `${CONSOLE_URL}/overview`,
+      icon: LayoutDashboard,
+    },
     {
       label: t.console.nav.rooms,
       to: rooms[0] ? `${CONSOLE_URL}/rooms/${rooms[0].id}` : `${CONSOLE_URL}/rooms`,
