@@ -109,7 +109,7 @@ function ChapterStageVisual({ activeIndex }: { activeIndex: number }) {
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {[
               {
                 id: "TASK-101",
@@ -165,7 +165,7 @@ function ChapterStageVisual({ activeIndex }: { activeIndex: number }) {
       {/* Chapter 3: Dual-cursor Editor & Leases */}
       {activeIndex === 2 && (
         <div className="space-y-3.5">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="rounded-xl border border-[#d9775755] bg-[#06070b] p-3.5">
               <div className="mb-2 flex items-center justify-between">
                 <span className="font-mono text-[11px] text-[#d97757]">lease-guard.ts</span>
@@ -382,9 +382,9 @@ export function ScrollStorytelling() {
       ref={wrapperRef}
       className="relative z-0 mx-auto max-w-[1200px] scroll-mt-20 px-4 py-24 sm:px-6 lg:py-32"
     >
-      <div className="grid gap-10 lg:grid-cols-12 lg:items-start">
+      <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-start">
         {/* Left narrative steps */}
-        <div className="space-y-6 lg:col-span-5 lg:space-y-32 lg:py-12">
+        <div className="min-w-0 space-y-6 lg:col-span-5 lg:space-y-32 lg:py-12">
           {t.chapters.map((chapter, idx) => {
             const isActive = idx === activeIndex;
             return (
@@ -392,7 +392,7 @@ export function ScrollStorytelling() {
                 key={chapter.num}
                 data-story-step={idx}
                 onClick={() => setActiveIndex(idx)}
-                className={`cursor-pointer rounded-[20px] border p-6 transition-all duration-300 ${
+                className={`min-w-0 cursor-pointer rounded-[20px] border p-5 transition-all sm:p-6 duration-300 ${
                   isActive
                     ? "border-[var(--k-accent-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]"
                     : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] opacity-70 hover:opacity-100"

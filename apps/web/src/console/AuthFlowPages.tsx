@@ -13,6 +13,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   ApiError,
   createOAuthSession,
+  errorText,
   isOAuthProvider,
   listOAuthWorkspaces,
   safeNext,
@@ -22,6 +23,7 @@ import {
   verifyEmailOtp,
   type OAuthProvider,
 } from "../api/kumiro";
+import { getStoredSession, rememberOAuthProvider } from "../api/session";
 import { AgentLogo } from "../shared/agent-logos";
 import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL, EMAIL_AUTH_ENABLED, SITE_URL } from "../shared/constants";
@@ -484,8 +486,11 @@ export function AuthCallbackPage() {
     } catch (err) {
       setErrorMsg(
         err instanceof ApiError && err.status === 401
-          ? oauthErrorText("expired", "")
-          : "This sign-in could not be completed. Start again from the sign-in page.",
+          ? `${oauthErrorText("expired", "")} (${err.code})`
+          : errorText(
+              err,
+              "This sign-in could not be completed. Start again from the sign-in page.",
+            ),
       );
       setSelectingId(null);
     }
@@ -503,6 +508,8 @@ export function AuthCallbackPage() {
       setLoading(false);
       return;
     }
+    // Onboarding reads the provider from this tab; the URL is the source of truth here.
+    rememberOAuthProvider(provider);
     let active = true;
     void listOAuthWorkspaces(provider)
       .then((res) => {
@@ -520,8 +527,18 @@ export function AuthCallbackPage() {
           void handleSelectWorkspace(res.workspaces[0].id);
         }
       })
-      .catch(() => {
-        if (active) setErrorMsg(oauthErrorText("expired", ""));
+      .catch((err: unknown) => {
+        if (!active) return;
+        // A reload of this page after the sign-in was already used: the tab still holds it.
+        if (err instanceof ApiError && err.status === 401 && getStoredSession()) {
+          void navigate(destination(), { replace: true });
+          return;
+        }
+        setErrorMsg(
+          err instanceof ApiError
+            ? `${oauthErrorText("expired", "")} (${err.code})`
+            : errorText(err, oauthErrorText("expired", "")),
+        );
       })
       .finally(() => {
         if (active) setLoading(false);

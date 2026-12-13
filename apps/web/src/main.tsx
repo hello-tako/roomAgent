@@ -5,6 +5,10 @@ import "./shared/tokens.css";
 import { StrictMode, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import { reportBackgroundError } from "./shared/ui";
+import { guardDomAgainstTranslation } from "./shared/dom-guard";
+
+// Browser page translation (Safari, Chrome) rewraps text nodes; keep React's commits safe.
+guardDomAgainstTranslation();
 
 // A failed background request must surface as a message, never as an uncaught error.
 window.addEventListener("unhandledrejection", (event) => {

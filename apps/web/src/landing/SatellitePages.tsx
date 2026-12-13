@@ -98,7 +98,7 @@ export function PricingPage() {
         </div>
       </div>
 
-      <div className="mt-12 grid gap-6 lg:grid-cols-3">
+      <div className="mt-12 grid grid-cols-1 gap-6 lg:grid-cols-3">
         {[
           {
             key: "free",
@@ -174,8 +174,32 @@ export function PricingPage() {
         ))}
       </div>
 
-      {/* Comparison Matrix */}
-      <div className="mt-16 overflow-hidden rounded-[22px] border border-[var(--k-border)] bg-[var(--k-surface)]">
+      {/* Comparison Matrix: stacked rows on phones, a table from sm up */}
+      <div className="mt-16 space-y-3 sm:hidden" data-testid="pricing-compare-stacked">
+        {rows.map(([label, freeVal, proVal, teamVal]) => (
+          <div
+            key={label}
+            className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
+          >
+            <div className="text-[14px] font-semibold text-[var(--k-text)]">{label}</div>
+            <dl className="mt-3 grid grid-cols-3 gap-2 text-[13px]">
+              <div>
+                <dt className="font-mono text-[12px] text-[var(--k-text-secondary)]">Free</dt>
+                <dd className="mt-0.5 text-[var(--k-text-muted)]">{freeVal}</dd>
+              </div>
+              <div>
+                <dt className="font-mono text-[12px] text-[var(--k-accent)]">Pro</dt>
+                <dd className="mt-0.5 text-[var(--k-text)]">{proVal}</dd>
+              </div>
+              <div>
+                <dt className="font-mono text-[12px] text-[var(--k-violet)]">Team</dt>
+                <dd className="mt-0.5 text-[var(--k-text)]">{teamVal}</dd>
+              </div>
+            </dl>
+          </div>
+        ))}
+      </div>
+      <div className="mt-16 hidden overflow-hidden rounded-[22px] border border-[var(--k-border)] bg-[var(--k-surface)] sm:block">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[640px] border-collapse text-left text-[13.5px]">
             <thead>
@@ -231,9 +255,9 @@ export function DocsPage() {
 
   return (
     <div className="mx-auto max-w-[1200px] px-4 py-14 sm:px-6 lg:py-20">
-      <div className="grid gap-10 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
         {/* Sticky TOC */}
-        <aside className="lg:col-span-3">
+        <aside className="min-w-0 lg:col-span-3">
           <div className="lg:sticky lg:top-24">
             <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
               On this page
@@ -253,7 +277,7 @@ export function DocsPage() {
         </aside>
 
         {/* Docs Content */}
-        <div className="space-y-14 lg:col-span-9">
+        <div className="min-w-0 space-y-14 lg:col-span-9">
           <section id="quickstart">
             <Badge tone="accent">DOCUMENTATION</Badge>
             <h1 className="mt-3 text-[34px] font-semibold tracking-[-0.03em] text-[var(--k-text)] sm:text-[42px]">
@@ -264,7 +288,7 @@ export function DocsPage() {
               code inside your Kumiro Console, paste the configuration into your agent CLI or IDE,
               and your agent immediately joins the shared room.
             </p>
-            <div className="mt-6 grid gap-3 sm:grid-cols-3">
+            <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
               {[
                 ["1. Create a room", "Spin up a room scoped to a service or feature track."],
                 ["2. Issue join code", "Generate a scoped, short-lived MCP join code."],
@@ -414,7 +438,7 @@ export function SecurityPage() {
         default.
       </p>
 
-      <div className="mt-12 grid gap-5 md:grid-cols-2">
+      <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2">
         {pillars.map((p) => {
           const Icon = p.icon;
           return (

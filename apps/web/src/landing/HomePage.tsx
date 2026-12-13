@@ -147,7 +147,7 @@ export function HomePage() {
             </h2>
           </div>
 
-          <div className="mt-12 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          <div className="mt-12 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
             {t.bento.items.map((item, idx) => (
               <div
                 key={item.tag}
@@ -213,7 +213,7 @@ export function HomePage() {
           </div>
         </div>
 
-        <div className="mt-12 grid gap-6 lg:grid-cols-3">
+        <div className="mt-12 grid grid-cols-1 gap-6 lg:grid-cols-3">
           {/* Free */}
           <div className="flex flex-col rounded-[22px] border border-[var(--k-border)] bg-[var(--k-surface)] p-7">
             <div className="text-[18px] font-semibold text-[var(--k-text)]">

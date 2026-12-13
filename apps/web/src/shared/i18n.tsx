@@ -1017,18 +1017,40 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
+/** Saved choice first, then the browser's languages, so a vi/ja phone never needs page translation. */
+export function initialLocale(): Locale {
+  if (typeof window === "undefined") return "en";
+  try {
+    const saved = window.localStorage.getItem("kumiro_locale");
+    if (saved === "en" || saved === "vi" || saved === "ja") return saved;
+  } catch {
+    // Storage blocked (private mode): fall through to the browser language.
+  }
+  return localeFromLanguages(typeof navigator !== "undefined" ? navigator.languages : []);
+}
+
+export function localeFromLanguages(languages: readonly string[] | undefined): Locale {
+  for (const tag of languages ?? []) {
+    const base = tag.toLowerCase().split("-")[0];
+    if (base === "vi" || base === "ja" || base === "en") return base;
+  }
+  return "en";
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(() => {
     if (typeof window === "undefined") return "en";
-    const saved = window.localStorage.getItem("kumiro_locale");
-    if (saved === "en" || saved === "vi" || saved === "ja") return saved;
-    return "en";
+    return initialLocale();
   });
 
   const setLocale = (next: Locale) => {
     setLocaleState(next);
     if (typeof window !== "undefined") {
-      window.localStorage.setItem("kumiro_locale", next);
+      try {
+        window.localStorage.setItem("kumiro_locale", next);
+      } catch {
+        // Memory-only when storage is unavailable.
+      }
       document.documentElement.lang = next;
     }
   };
