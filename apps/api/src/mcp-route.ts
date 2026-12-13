@@ -2491,21 +2491,24 @@ function buildMcpServer(
             total: violationPaths.length,
           };
           const existingTracked = await env.DB.prepare(
-            `SELECT s.artifact_id, a.task_id, a.creator_type, a.creator_id
+            `SELECT s.artifact_id, COALESCE(s.org_id, a.org_id) AS tracked_org_id, a.task_id, a.creator_type, a.creator_id
              FROM artifact_github_state s
-             JOIN artifacts a ON a.id = s.artifact_id
-             WHERE a.org_id = ? AND s.repo_full_name = ? AND s.pr_number = ?`,
+             LEFT JOIN artifacts a ON a.id = s.artifact_id
+             WHERE s.repo_full_name = ? AND s.pr_number = ?
+             LIMIT 1`,
           )
-            .bind(employee.orgId, repo, pullRequestNumber)
+            .bind(repo, pullRequestNumber)
             .first<{
               artifact_id: string;
+              tracked_org_id: string | null;
               task_id: string | null;
-              creator_type: string;
-              creator_id: string;
+              creator_type: string | null;
+              creator_id: string | null;
             }>();
           if (
             existingTracked &&
-            (existingTracked.task_id !== args.task_id ||
+            (existingTracked.tracked_org_id !== employee.orgId ||
+              existingTracked.task_id !== args.task_id ||
               existingTracked.creator_type !== "employee" ||
               existingTracked.creator_id !== employee.employeeId ||
               (args.artifact_id !== undefined && args.artifact_id !== existingTracked.artifact_id))
@@ -2569,32 +2572,43 @@ function buildMcpServer(
             const mapped = mapArtifactDeny(stored.reason);
             return toolErr(mapped.code, mapped.message, undefined, { reason: mapped.reason });
           }
-          await env.DB.prepare(
-            `INSERT INTO artifact_github_state
-               (artifact_id, org_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
-                mergeable, lease_check, violation_paths_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'pending', 'unknown', ?, ?, ?, ?)
-             ON CONFLICT(org_id, repo_full_name, pr_number) DO UPDATE SET
-               head_sha = excluded.head_sha,
-               ci_state = 'pending',
-               mergeable = excluded.mergeable,
-               lease_check = excluded.lease_check,
-               violation_paths_json = excluded.violation_paths_json,
-               updated_at = excluded.updated_at
-             WHERE artifact_github_state.artifact_id = excluded.artifact_id`,
-          )
-            .bind(
-              stored.artifactId,
-              employee.orgId,
-              repo,
-              pullRequestNumber,
-              diff.headSha,
-              diff.mergeable === null ? null : Number(diff.mergeable),
-              leaseCheck,
-              JSON.stringify(violationPathSummary),
-              new Date().toISOString(),
+          try {
+            await env.DB.prepare(
+              `INSERT INTO artifact_github_state
+                 (artifact_id, org_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
+                  mergeable, lease_check, violation_paths_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', 'unknown', ?, ?, ?, ?)
+               ON CONFLICT(org_id, repo_full_name, pr_number) DO UPDATE SET
+                 head_sha = excluded.head_sha,
+                 ci_state = 'pending',
+                 mergeable = excluded.mergeable,
+                 lease_check = excluded.lease_check,
+                 violation_paths_json = excluded.violation_paths_json,
+                 updated_at = excluded.updated_at
+               WHERE artifact_github_state.artifact_id = excluded.artifact_id`,
             )
-            .run();
+              .bind(
+                stored.artifactId,
+                employee.orgId,
+                repo,
+                pullRequestNumber,
+                diff.headSha,
+                diff.mergeable === null ? null : Number(diff.mergeable),
+                leaseCheck,
+                JSON.stringify(violationPathSummary),
+                new Date().toISOString(),
+              )
+              .run();
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            if (/UNIQUE constraint failed/i.test(detail)) {
+              return toolErr(
+                "PR_ALREADY_TRACKED",
+                "Pull request is already tracked by another artifact.",
+              );
+            }
+            throw error;
+          }
           const trackedAfter = await env.DB.prepare(
             `SELECT artifact_id FROM artifact_github_state WHERE org_id = ? AND repo_full_name = ? AND pr_number = ?`,
           )

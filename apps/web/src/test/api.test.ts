@@ -45,6 +45,21 @@ describe("OAuth start", () => {
 
   it("validates next and plan", () => {
     expect(safeNext("/app/rooms/room_1")).toBe("/app/rooms/room_1");
+    const longConsentNext =
+      `/app/oauth/mcp/consent?client_id=mcpo_1234567890abcdef1234567890abcdef` +
+      `&redirect_uri=${encodeURIComponent("https://claude.ai/api/mcp/auth_callback")}` +
+      `&code_challenge=${"a".repeat(86)}&code_challenge_method=S256` +
+      `&scope=${encodeURIComponent("room.read room.message.send")}` +
+      `&state=${"s".repeat(96)}`;
+    expect(longConsentNext.length).toBeGreaterThan(300);
+    expect(safeNext(longConsentNext)).toBe(longConsentNext);
+    const consentOAuth = new URL(
+      oauthStartUrl("google", "https://console.kumiro.dev", { next: longConsentNext }),
+    );
+    const consentBack = new URL(consentOAuth.searchParams.get("return_to") ?? "");
+    expect(consentBack.searchParams.get("next")).toBe(longConsentNext);
+    expect(safeNext("/app/oauth/mcp/consent\r\n")).toBeNull();
+    expect(safeNext("/app/" + "x".repeat(2050))).toBeNull();
     expect(safeNext("//evil.example")).toBeNull();
     expect(safeNext("/app/auth/callback?x")).toBeNull();
     expect(safeNext("/elsewhere")).toBeNull();

@@ -111,7 +111,7 @@ export function returnToFor(env: Bindings, requested: string | undefined): strin
   const origin = configuredOrigin(env);
   if (!origin) return null;
   if (!requested) return `${origin}${DEFAULT_RETURN_PATH}`;
-  if (requested.length > 512) return null;
+  if (requested.length > 2048) return null;
   try {
     const url = new URL(requested);
     if (url.origin !== origin || url.username || url.password) return null;

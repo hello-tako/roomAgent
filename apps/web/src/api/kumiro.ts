@@ -836,10 +836,17 @@ export function isOAuthProvider(value: unknown): value is OAuthProvider {
 
 /** Only same-console relative destinations survive a sign-in round trip. */
 export function safeNext(next: string | null | undefined): string | null {
-  if (!next || !next.startsWith(CONSOLE_BASE + "/") || next.startsWith("//") || next.includes("\\"))
+  if (
+    !next ||
+    !next.startsWith(CONSOLE_BASE + "/") ||
+    next.startsWith("//") ||
+    next.includes("\\") ||
+    /[\r\n\0]/.test(next) ||
+    next.length > 2048
+  )
     return null;
   if (next.startsWith(OAUTH_CALLBACK_PATH)) return null;
-  return next.slice(0, 200);
+  return next;
 }
 
 const PLAN_CODE = /^(free|pro|team)_(monthly|yearly)$|^free$/;

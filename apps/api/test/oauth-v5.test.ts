@@ -95,6 +95,17 @@ describe("A8/A9/A15 configuration", () => {
     ).toBeNull();
     expect(returnToFor(settings, undefined)).toBe(WEB + "/auth/callback");
     expect(returnToFor(settings, WEB + "/x?y=1#frag")).toBe(WEB + "/x?y=1");
+    const consentNext =
+      "/app/oauth/mcp/consent?client_id=mcpo_0123456789abcdef0123456789abcdef" +
+      "&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback" +
+      "&code_challenge=" +
+      "c".repeat(86) +
+      "&code_challenge_method=S256&scope=room.read%20room.message.send&state=" +
+      "s".repeat(240);
+    const callbackWithConsent = `${WEB}/auth/callback?next=${encodeURIComponent(consentNext)}`;
+    expect(callbackWithConsent.length).toBeGreaterThan(512);
+    expect(returnToFor(settings, callbackWithConsent)).toBe(callbackWithConsent);
+    expect(returnToFor(settings, `${WEB}/auth/callback?next=${"x".repeat(2050)}`)).toBeNull();
     expect(returnToFor(settings, "https://evil.example.test/auth/callback")).toBeNull();
     expect(returnToFor(settings, "javascript:alert(1)")).toBeNull();
   });

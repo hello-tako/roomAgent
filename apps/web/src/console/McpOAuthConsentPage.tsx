@@ -1,16 +1,22 @@
 import { ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { getHuman } from "../api/session";
-import { BRAND_URLS } from "../shared/constants";
+import { BRAND_URLS, CONSOLE_URL } from "../shared/constants";
 import { Badge } from "../shared/ui";
 
 const API_URL = BRAND_URLS.API_URL;
 
+type ClientLookupState =
+  | { status: "loading" }
+  | { status: "verified"; clientName: string }
+  | { status: "invalid"; message: string };
+
 export function McpOAuthConsentPage() {
   const [params] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
   const clientId = params.get("client_id") ?? "";
-  const initialClientName = params.get("client_name") ?? "MCP Client";
   const redirectUri = params.get("redirect_uri") ?? "";
   const codeChallenge = params.get("code_challenge") ?? "";
   const codeChallengeMethod = params.get("code_challenge_method") ?? "";
@@ -21,43 +27,112 @@ export function McpOAuthConsentPage() {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const [clientName, setClientName] = useState(initialClientName);
+  const [clientLookup, setClientLookup] = useState<ClientLookupState>({ status: "loading" });
   const [employeeId, setEmployeeId] = useState("");
   const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const session = getHuman();
+  const returnTarget = `${location.pathname}${location.search}`;
 
   useEffect(() => {
-    if (!clientId || !redirectUri) return;
-    fetch(
-      `${API_URL}/oauth/mcp/client-info?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
-    )
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { client_name?: string } | null) => {
-        if (data?.client_name) setClientName(data.client_name);
-      })
-      .catch(() => {});
-  }, [clientId, redirectUri]);
+    if (!session) {
+      void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
+        replace: true,
+      });
+    }
+  }, [session, navigate, returnTarget]);
 
   useEffect(() => {
     if (!session) return;
+    if (!clientId || !redirectUri) {
+      setClientLookup({
+        status: "invalid",
+        message: "Missing MCP client verification parameters.",
+      });
+      return;
+    }
+    let active = true;
+    setClientLookup({ status: "loading" });
+    fetch(
+      `${API_URL}/oauth/mcp/client-info?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
+    )
+      .then(async (r) => {
+        if (!r.ok) return null;
+        return (await r.json()) as { client_name?: unknown } | null;
+      })
+      .then((data) => {
+        if (!active) return;
+        const verifiedName = typeof data?.client_name === "string" ? data.client_name.trim() : "";
+        if (verifiedName) {
+          setClientLookup({ status: "verified", clientName: verifiedName });
+        } else {
+          setClientLookup({
+            status: "invalid",
+            message: "Unable to verify MCP client identity with the server.",
+          });
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setClientLookup({
+          status: "invalid",
+          message: "Network error while verifying MCP client identity.",
+        });
+      });
+    return () => {
+      active = false;
+    };
+  }, [session, clientId, redirectUri]);
+
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
     fetch(`${API_URL}/orgs/${session.orgId}/employees`, {
       headers: { authorization: `Bearer ${session.token}` },
     })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (r.status === 401 && active) {
+          void navigate(
+            `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+            { replace: true },
+          );
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
       .then((data: { employees?: Array<{ id: string; display_name: string }> } | null) => {
-        const list = data?.employees ?? [];
+        if (!active || !data) return;
+        const list = data.employees ?? [];
         setEmployees(list);
         if (list[0]?.id) setEmployeeId(list[0].id);
       })
       .catch(() => {});
-  }, [session?.orgId, session?.token]);
+    return () => {
+      active = false;
+    };
+  }, [session?.orgId, session?.token, navigate, returnTarget]);
+
+  if (!session) {
+    return (
+      <div className="mx-auto flex min-h-screen max-w-lg items-center justify-center px-4 py-12">
+        <div className="rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)]">
+          Redirecting to sign in...
+        </div>
+      </div>
+    );
+  }
 
   async function submitDecision(decision: "approve" | "deny") {
     if (!session) {
-      setError("Please sign in to Kumiro Console first.");
+      void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
+        replace: true,
+      });
+      return;
+    }
+    if (clientLookup.status !== "verified") {
+      setError("Client identity has not been verified by the server.");
       return;
     }
     if (decision === "approve" && !employeeId) {
@@ -85,6 +160,13 @@ export function McpOAuthConsentPage() {
           ...(scopes.length > 0 ? { scopes } : {}),
         }),
       });
+      if (res.status === 401) {
+        void navigate(
+          `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
+          { replace: true },
+        );
+        return;
+      }
       const json = (await res.json()) as {
         redirect_url?: string;
         error_description?: string;
@@ -110,8 +192,16 @@ export function McpOAuthConsentPage() {
           <h1 className="text-[18px] font-semibold text-[var(--k-text)]">Authorize MCP Client</h1>
         </div>
         <p className="mt-2 text-[13.5px] text-[var(--k-text-secondary)]">
-          <strong className="text-[var(--k-text)]">{clientName}</strong> is requesting access to
-          your Kumiro workspace over MCP OAuth 2.1 (PKCE S256).
+          {clientLookup.status === "loading" ? (
+            "Verifying MCP client..."
+          ) : clientLookup.status === "verified" ? (
+            <>
+              <strong className="text-[var(--k-text)]">{clientLookup.clientName}</strong> is
+              requesting access to your Kumiro workspace over MCP OAuth 2.1 (PKCE S256).
+            </>
+          ) : (
+            <span className="text-[var(--k-danger)]">{clientLookup.message}</span>
+          )}
         </p>
 
         <div className="mt-4 space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 text-[12.5px]">
@@ -159,15 +249,15 @@ export function McpOAuthConsentPage() {
         <div className="mt-6 flex items-center justify-end gap-3">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || clientLookup.status !== "verified"}
             onClick={() => void submitDecision("deny")}
-            className="rounded-xl border border-[var(--k-border-strong)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+            className="rounded-xl border border-[var(--k-border-strong)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)] disabled:opacity-50"
           >
             Deny
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || clientLookup.status !== "verified" || !employeeId}
             onClick={() => void submitDecision("approve")}
             className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
           >
@@ -181,6 +271,8 @@ export function McpOAuthConsentPage() {
 
 export function McpDeviceApprovePage() {
   const [params] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [userCode, setUserCode] = useState(params.get("user_code") ?? "");
   const [employeeId, setEmployeeId] = useState("");
   const [status, setStatus] = useState<string | null>(null);
@@ -188,10 +280,31 @@ export function McpDeviceApprovePage() {
   const [busy, setBusy] = useState(false);
 
   const session = getHuman();
+  const returnTarget = `${location.pathname}${location.search}`;
+
+  useEffect(() => {
+    if (!session) {
+      void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
+        replace: true,
+      });
+    }
+  }, [session, navigate, returnTarget]);
+
+  if (!session) {
+    return (
+      <div className="mx-auto flex min-h-screen max-w-md items-center justify-center px-4 py-12">
+        <div className="rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)]">
+          Redirecting to sign in...
+        </div>
+      </div>
+    );
+  }
 
   async function submitDevice(decision: "approve" | "deny") {
     if (!session) {
-      setError("Please sign in to Kumiro Console first.");
+      void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
+        replace: true,
+      });
       return;
     }
     setBusy(true);

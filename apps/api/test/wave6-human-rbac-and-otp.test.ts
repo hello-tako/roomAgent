@@ -282,6 +282,29 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
     );
     expect(noSecretRes.status).toBe(503);
 
+    // 2b. Rejects missing mail delivery configuration (never pretends "dispatched")
+    setTestOtpDeliveryHook(null);
+    const noDeliveryEmail = "nodelivery@example.invalid";
+    const noDeliveryRes = await otpApp.request(
+      "/auth/email-otp/request",
+      {
+        method: "POST",
+        headers: { ...ipHeader(), "content-type": "application/json" },
+        body: JSON.stringify({ email: noDeliveryEmail }),
+      },
+      { ...otpEnv, EMAIL_OTP_WEBHOOK_URL: "" },
+    );
+    expect(noDeliveryRes.status).toBe(503);
+    expect(((await noDeliveryRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "OTP_DELIVERY_NOT_CONFIGURED",
+    );
+    const noDeliveryRows = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM email_otp_challenges WHERE email = ?`,
+    )
+      .bind(noDeliveryEmail)
+      .first<{ cnt: number }>();
+    expect(noDeliveryRows?.cnt).toBe(0);
+
     // 3. Request OTP -> capture delivered code via test hook (HTTP response never leaks raw code)
     let capturedCode = "";
     setTestOtpDeliveryHook((payload) => {
@@ -710,7 +733,16 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       { redirect: "manual" },
     );
     expect(getAuth.status).toBe(302);
-    expect(getAuth.headers.get("location") ?? "").toContain("/app/oauth/mcp/consent");
+    const consentLocation = getAuth.headers.get("location") ?? "";
+    expect(consentLocation).toContain("/app/oauth/mcp/consent");
+    const consentParsed = new URL(consentLocation);
+    expect(consentParsed.searchParams.get("client_id")).toBe(clientId);
+    expect(consentParsed.searchParams.get("redirect_uri")).toBe(cbUri);
+    expect(consentParsed.searchParams.get("code_challenge")).toBe(challenge);
+    expect(consentParsed.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(consentParsed.searchParams.get("scope")).toBe("room.read");
+    expect(consentParsed.searchParams.get("state")).toBe("st1");
+    expect(consentParsed.searchParams.has("client_name")).toBe(false);
 
     const infoRes = await exports.default.fetch(
       `https://api.kumiro.test/oauth/mcp/client-info?client_id=${clientId}&redirect_uri=${encodeURIComponent(cbUri)}`,

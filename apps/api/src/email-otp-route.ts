@@ -157,6 +157,41 @@ export function registerEmailOtpRoutes(app: App): void {
     if (!secret) {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
     }
+    const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
+    const hasTestHook = Boolean(testDeliveryHook && c.env.ENV !== "prod-kumiro");
+    if (!webhookUrl && !hasTestHook) {
+      return otpError(
+        c,
+        "OTP_DELIVERY_NOT_CONFIGURED",
+        "Email OTP delivery is not configured.",
+        503,
+      );
+    }
+    if (webhookUrl) {
+      let parsedWebhook: URL;
+      try {
+        parsedWebhook = new URL(webhookUrl);
+      } catch {
+        return otpError(
+          c,
+          "OTP_DELIVERY_NOT_CONFIGURED",
+          "Email OTP delivery URL is invalid.",
+          503,
+        );
+      }
+      const allowedProtocol =
+        c.env.ENV === "prod-kumiro"
+          ? parsedWebhook.protocol === "https:"
+          : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
+      if (!allowedProtocol) {
+        return otpError(
+          c,
+          "OTP_DELIVERY_NOT_CONFIGURED",
+          "Email OTP delivery URL must use HTTPS.",
+          503,
+        );
+      }
+    }
     const body = await readJsonObject(c);
     const rawEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!rawEmail || rawEmail.length > 254 || !EMAIL_RE.test(rawEmail)) {
@@ -203,7 +238,7 @@ export function registerEmailOtpRoutes(app: App): void {
       ),
     ]);
 
-    if (c.env.EMAIL_OTP_WEBHOOK_URL) {
+    if (webhookUrl) {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (c.env.EMAIL_OTP_WEBHOOK_TOKEN) {
         headers.authorization = `Bearer ${c.env.EMAIL_OTP_WEBHOOK_TOKEN}`;
@@ -213,7 +248,7 @@ export function registerEmailOtpRoutes(app: App): void {
       let delivered = false;
       let failureDetail = "unknown";
       try {
-        const res = await fetch(c.env.EMAIL_OTP_WEBHOOK_URL, {
+        const res = await fetch(webhookUrl, {
           method: "POST",
           headers,
           signal: controller.signal,
@@ -260,8 +295,15 @@ export function registerEmailOtpRoutes(app: App): void {
           503,
         );
       }
-    } else if (testDeliveryHook && c.env.ENV !== "prod-kumiro") {
+    } else if (hasTestHook && testDeliveryHook) {
       testDeliveryHook({ challengeId, email: rawEmail, code, expiresAt, purpose });
+    } else {
+      return otpError(
+        c,
+        "OTP_DELIVERY_NOT_CONFIGURED",
+        "Email OTP delivery is not configured.",
+        503,
+      );
     }
 
     c.header("cache-control", "no-store");
@@ -282,6 +324,41 @@ export function registerEmailOtpRoutes(app: App): void {
     const secret = getValidatedSecret(c.env);
     if (!secret) {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
+    }
+    const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
+    const hasTestHook = Boolean(testDeliveryHook && c.env.ENV !== "prod-kumiro");
+    if (!webhookUrl && !hasTestHook) {
+      return otpError(
+        c,
+        "OTP_DELIVERY_NOT_CONFIGURED",
+        "Email OTP delivery is not configured.",
+        503,
+      );
+    }
+    if (webhookUrl) {
+      let parsedWebhook: URL;
+      try {
+        parsedWebhook = new URL(webhookUrl);
+      } catch {
+        return otpError(
+          c,
+          "OTP_DELIVERY_NOT_CONFIGURED",
+          "Email OTP delivery URL is invalid.",
+          503,
+        );
+      }
+      const allowedProtocol =
+        c.env.ENV === "prod-kumiro"
+          ? parsedWebhook.protocol === "https:"
+          : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
+      if (!allowedProtocol) {
+        return otpError(
+          c,
+          "OTP_DELIVERY_NOT_CONFIGURED",
+          "Email OTP delivery URL must use HTTPS.",
+          503,
+        );
+      }
     }
     const body = await readJsonObject(c);
     const challengeId = typeof body?.challenge_id === "string" ? body.challenge_id.trim() : "";

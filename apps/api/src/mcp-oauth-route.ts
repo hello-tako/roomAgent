@@ -349,7 +349,6 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const webOrigin = (c.env.WEB_ORIGIN || originOf(c)).replace(/\/+$/, "");
     const consentUrl = new URL(`${webOrigin}/app/oauth/mcp/consent`);
     consentUrl.searchParams.set("client_id", client.client_id);
-    consentUrl.searchParams.set("client_name", client.client_name);
     consentUrl.searchParams.set("redirect_uri", redirectUri);
     consentUrl.searchParams.set("code_challenge", codeChallenge);
     consentUrl.searchParams.set("code_challenge_method", "S256");

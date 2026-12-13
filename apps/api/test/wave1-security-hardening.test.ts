@@ -42,6 +42,29 @@ async function signWebhook(id: string, ts: string, body: string): Promise<string
   return "v1," + btoa(String.fromCharCode(...mac));
 }
 
+async function generatedPrivateKey(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: Uint8Array.from([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const bytes = new Uint8Array(
+    (await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer,
+  );
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  const base64 = btoa(binary);
+  const lines = base64.match(/.{1,64}/g)?.join("\n") ?? base64;
+  return `-----BEGIN PRIVATE KEY-----\n${lines}\n-----END PRIVATE KEY-----`;
+}
+
 function billingEnv(): Env {
   return {
     ...env,
@@ -521,27 +544,47 @@ describe("Wave 1 security & protocol hardening", () => {
     ).toMatchObject({ decision: "ALLOW" });
   });
 
-  it("SEC-09: scopes artifact_github_state per org and enforces tenant_guard trigger", async () => {
+  it("SEC-09: guards cross-org shared-repo PR_ALREADY_TRACKED before artifact creation and enforces tenant_guard", async () => {
     const studioA = await createStudio("W1 SEC09 A");
     const studioB = await createStudio("W1 SEC09 B");
 
-    const mkArtifact = async (s: Awaited<ReturnType<typeof createStudio>>, key: string) => {
+    const setupWorker = async (
+      s: Awaited<ReturnType<typeof createStudio>>,
+      putKey: string,
+      installationId: string,
+    ) => {
+      const owner = {
+        orgId: s.org.id,
+        actorType: "human" as const,
+        actorId: s.org.createdByUserId,
+      };
       const worker = await hire(s.store, s.org.id, "Author");
       const empRole = await s.store.getRoleByCode(s.org.id, "employee");
       await organizationStub(s.org.id).assignRole({
-        orgId: s.org.id,
-        actorType: "human",
-        actorId: s.org.createdByUserId,
+        ...owner,
         employeeId: worker.id,
         roleId: empRole!.id,
       });
       const room = await s.store.createRoom(s.org.id, { name: "Repo Room", departmentId: null });
-      await s.store.addRoomMember(s.org.id, room.id, worker.id);
+      await roomStub(s.org.id, room.id).join({ ...owner, roomId: room.id, employeeId: worker.id });
+      const nowIso = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT INTO github_installations (org_id, installation_id, account_login, created_at, revoked_at)
+         VALUES (?, ?, 'shared', ?, NULL)`,
+      )
+        .bind(s.org.id, installationId, nowIso)
+        .run();
+      await env.DB.prepare(
+        `INSERT INTO org_repos (org_id, repo_full_name, installation_id, default_branch, linked_by, created_at)
+         VALUES (?, 'shared/repo', ?, 'main', ?, ?)`,
+      )
+        .bind(s.org.id, installationId, s.org.createdByUserId, nowIso)
+        .run();
       const put = await artifactStub(s.org.id).put({
         orgId: s.org.id,
         actorType: "employee",
         actorId: worker.id,
-        idempotencyKey: key,
+        idempotencyKey: putKey,
         roomId: room.id,
         artifactId: null,
         taskId: null,
@@ -551,33 +594,174 @@ describe("Wave 1 security & protocol hardening", () => {
         bodyBase64: btoa("pr"),
       });
       expect(put.decision).toBe("ALLOW");
-      return put.artifactId!;
+      return { owner, worker, room, artId: put.artifactId! };
     };
 
-    const artA = await mkArtifact(studioA, "sec09_put_a");
-    const artB = await mkArtifact(studioB, "sec09_put_b");
+    const a = await setupWorker(studioA, "sec09_put_a", "9090001");
+    const b = await setupWorker(studioB, "sec09_put_b", "9090002");
     const now = new Date().toISOString();
 
     await env.DB.prepare(
       `INSERT INTO artifact_github_state (artifact_id, org_id, repo_full_name, pr_number, head_sha, updated_at)
-       VALUES (?, ?, 'org-a/repo', 42, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?)`,
+       VALUES (?, ?, 'shared/repo', 42, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?)`,
     )
-      .bind(artA, studioA.org.id, now)
+      .bind(a.artId, studioA.org.id, now)
       .run();
 
-    await env.DB.prepare(
-      `INSERT INTO artifact_github_state (artifact_id, org_id, repo_full_name, pr_number, head_sha, updated_at)
-       VALUES (?, ?, 'org-b/repo', 42, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?)`,
+    // Workspace B attempts to submit shared/repo#42 via MCP artifact_submit:
+    // must return PR_ALREADY_TRACKED before saving an orphan artifact/version, with zero cross-org leak.
+    const taskB = await taskStub(studioB.org.id).execute({
+      ...b.owner,
+      idempotencyKey: "sec09_task_b_1",
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Submit shared repo PR",
+      objective: "Edit src/index.ts",
+      roomId: b.room.id,
+      dependsOn: [],
+    });
+    expect(taskB.decision).toBe("ALLOW");
+    const sessionB = await openBrowserSession(studioB.org, b.worker.id, [
+      "task.read",
+      "task.accept",
+      "artifact.create",
+      "artifact.read",
+      "room.read",
+    ]);
+
+    const githubFetcher: typeof fetch = async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/access_tokens")) {
+        return Response.json({
+          token: `ghs_${crypto.randomUUID()}`,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      const prNum = url.includes("/pulls/43") ? 43 : 42;
+      if (url.includes(`/pulls/${prNum}/files`)) {
+        return Response.json([{ filename: "src/index.ts" }]);
+      }
+      if (url.endsWith(`/pulls/${prNum}`)) {
+        return Response.json({
+          number: prNum,
+          base: { repo: { full_name: "shared/repo" } },
+          head: {
+            sha: prNum === 43 ? "d".repeat(40) : "a".repeat(40),
+            repo: { full_name: "shared/repo", fork: false },
+          },
+          changed_files: 1,
+          mergeable: true,
+        });
+      }
+      throw new Error(`Unexpected mocked GitHub fetch: ${url}`);
+    };
+    const mcpApp = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
+    mcpApp.use("*", async (c, next) => {
+      c.set("requestId", "req_sec09_mcp_cross_org");
+      await next();
+    });
+    registerMcpRoutes(mcpApp, (ghEnv) => new GitHubClient(ghEnv, githubFetcher));
+    const mcpEnv = Object.assign(Object.create(env) as Env, {
+      GITHUB_APP_ID: "31415926",
+      GITHUB_APP_PRIVATE_KEY: await generatedPrivateKey(),
+      GITHUB_WEBHOOK_SECRET: crypto.randomUUID(),
+    });
+    const callMcpB = async (name: string, args: Record<string, unknown>) => {
+      const res = await mcpApp.request(
+        "/mcp",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${sessionB.token}`,
+            "x-employee-id": b.worker.id,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: crypto.randomUUID(),
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        },
+        mcpEnv,
+      );
+      return (await res.json()) as {
+        result?: { isError?: boolean; structuredContent?: Record<string, unknown> };
+      };
+    };
+
+    await callMcpB("task_claim", { task_id: taskB.taskId!, idempotency_key: "sec09_claim_b1" });
+    await callMcpB("task_update", {
+      task_id: taskB.taskId!,
+      transition: "ack",
+      idempotency_key: "sec09_ack_b1",
+    });
+    await callMcpB("task_update", {
+      task_id: taskB.taskId!,
+      transition: "start",
+      idempotency_key: "sec09_start_b1",
+    });
+    const leaseB = await callMcpB("lease_acquire", {
+      task_id: taskB.taskId!,
+      repo: "shared/repo",
+      paths: ["src/**"],
+      ttl_s: 600,
+      idempotency_key: "sec09_lease_b1",
+    });
+    expect(leaseB.result?.isError).toBeUndefined();
+
+    const versionsBefore = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM artifact_versions WHERE org_id = ?`,
     )
-      .bind(artB, studioB.org.id, now)
-      .run();
+      .bind(studioB.org.id)
+      .first<{ cnt: number }>();
+
+    const dupSubmit = await callMcpB("artifact_submit", {
+      task_id: taskB.taskId!,
+      kind: "github_pr",
+      pr_url: "https://github.com/shared/repo/pull/42",
+      summary: "Attempt duplicate tracking of PR 42",
+      idempotency_key: "sec09_submit_dup42",
+    });
+    expect(dupSubmit.result?.isError).toBe(true);
+    expect(dupSubmit.result?.structuredContent?.code).toBe("PR_ALREADY_TRACKED");
+    const serializedErr = JSON.stringify(dupSubmit);
+    expect(serializedErr).not.toContain(studioA.org.id);
+    expect(serializedErr).not.toContain(a.artId);
+    expect(serializedErr).not.toContain("W1 SEC09 A");
+
+    const orphanArtifacts = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM artifacts WHERE org_id = ? AND task_id = ?`,
+    )
+      .bind(studioB.org.id, taskB.taskId!)
+      .first<{ cnt: number }>();
+    expect(orphanArtifacts?.cnt).toBe(0);
+    const versionsAfter = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM artifact_versions WHERE org_id = ?`,
+    )
+      .bind(studioB.org.id)
+      .first<{ cnt: number }>();
+    expect(versionsAfter?.cnt).toBe(versionsBefore?.cnt);
+
+    // Different PR (#43) on the same shared repo succeeds for Workspace B
+    const okSubmit = await callMcpB("artifact_submit", {
+      task_id: taskB.taskId!,
+      kind: "github_pr",
+      pr_url: "https://github.com/shared/repo/pull/43",
+      summary: "Track PR 43 cleanly",
+      idempotency_key: "sec09_submit_ok43",
+    });
+    expect(okSubmit.result?.isError).toBeUndefined();
+    expect(okSubmit.result?.structuredContent?.pr_number).toBe(43);
 
     await expect(
       env.DB.prepare(
         `INSERT INTO artifact_github_state (artifact_id, org_id, repo_full_name, pr_number, head_sha, updated_at)
          VALUES (?, ?, 'shared/repo', 99, 'cccccccccccccccccccccccccccccccccccccccc', ?)`,
       )
-        .bind(artA, studioB.org.id, now)
+        .bind(a.artId, studioB.org.id, now)
         .run(),
     ).rejects.toThrow(/TENANT_MISMATCH/);
   });
