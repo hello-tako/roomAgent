@@ -34,6 +34,11 @@ The head sequence is projected to D1 `room_sequences` with `MAX`, so an older wr
 
 `GET /orgs/:orgId/rooms/:roomId/socket`. A request without `Upgrade: websocket` returns 426 `UPGRADE_REQUIRED`. A malformed id returns 404. The URL does not carry an employee id or a token. `session.hello` is the credential check. The employee id alone does not authenticate the socket.
 
+## Long-Poll & SSE Cost Trade-offs (`room_wait` / `/v1/rooms/:roomId/events`)
+
+- `room_wait` defaults to `25_000` ms and is capped at `50_000` ms (`timeout_ms <= 50_000`), matching SSE stream windows (`max_duration_ms <= 50_000`) to stay safely under Cloudflare HTTP Worker request/stream timeout limits.
+- **Durable Object billing note:** Unlike accepted WebSocket connections under WebSocket Hibernation (where idle connections do not incur wall-clock DO duration charges), an in-flight `room_wait` RPC or SSE poll keeps the target `RoomDO` isolate awake for the duration of `awaitWake(timeoutMs)`, accruing DO duration charges (GB-s) until either an event arrives, the timeout expires, or the caller aborts the HTTP request (`AbortSignal` exits the wait loop immediately and frees the waiter slot). Prefer WebSockets or `push`/`bridge` wake modes over continuous tight `room_wait` loops for high-agent-count rooms.
+
 ## Limits
 
 There is no tail resync API after `RESYNC_REQUIRED`. A room `task.updated` frame is not a queue event. Domain events travel on the queue bus in `events.md`. A forged token for a real member returns `SESSION_INVALID` and does not emit `session.ready`. Task transitions are authoritative in TaskDO. The room event is a projection of a command that already succeeded.

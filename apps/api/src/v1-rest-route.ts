@@ -6,7 +6,6 @@ import {
   createRoomSseResponse,
   mapPresenceJson,
   parseSseCursor,
-  saveParticipantMode,
 } from "./sse-stream";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -616,15 +615,6 @@ export function registerV1RestRoutes(app: ApiApp): void {
       ...(mode ? { deliveryMode: mode } : {}),
     });
     if (hb.decision !== "ALLOW") return v1Err(c, 403, hb.reason, "Heartbeat rejected.");
-    if (mode)
-      await saveParticipantMode(
-        c.env.DB,
-        r.base.orgId,
-        r.base.roomId,
-        r.base.actorId,
-        mode,
-        hb.lastHeartbeatAt,
-      );
     return c.json({
       ok: true,
       room_id: r.base.roomId,

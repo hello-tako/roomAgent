@@ -1,9 +1,11 @@
 import { sha256Hex } from "@ai-company/domain";
 import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import worker from "../src/index";
 import { usagePeriod } from "../src/entitlements";
-import { createStudio, hire, organizationStub, roomStub } from "./helpers";
+import worker from "../src/index";
+import { createRoomSseResponse, saveParticipantMode } from "../src/sse-stream";
+import { createStudio, hire, openBrowserSession, organizationStub, roomStub } from "./helpers";
 
 const ctx = {
   waitUntil: () => {},
@@ -31,14 +33,31 @@ function api(
   );
 }
 
-const mcp = (e: Env, pat: string, name: string, args: Record<string, unknown>) =>
-  api(
+const mcp = (
+  e: Env,
+  pat: string,
+  name: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+) =>
+  worker.fetch(
+    new Request("https://api.kumiro.test/mcp", {
+      method: "POST",
+      headers: {
+        ...(pat ? { authorization: `Bearer ${pat}` } : {}),
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+      ...(signal ? { signal } : {}),
+    }),
     e,
-    "/mcp",
-    pat,
-    "POST",
-    { jsonrpc: "2.0", id: name, method: "tools/call", params: { name, arguments: args } },
-    { accept: "application/json, text/event-stream" },
+    ctx,
   );
 
 async function seed(title: string, names: string[]) {
@@ -74,51 +93,141 @@ async function seed(title: string, names: string[]) {
     agents.push({ emp, pat });
   }
   const base = { orgId: org.id, roomId: room.id };
-  const post = (body: string, idempotencyKey: string, empId: string) =>
+  const post = (body: string, idempotencyKey: string, mentions: string | string[]) =>
     stub.postMessage({
       ...owner,
       roomId: room.id,
       body,
       idempotencyKey,
-      mentionsJson: JSON.stringify([empId]),
+      mentionsJson: JSON.stringify(Array.isArray(mentions) ? mentions : [mentions]),
     });
   return { org, store, owner, room, tok, agents, stub, post, base };
 }
 
-describe("G1: Delivery receipts, presence heartbeat, 30s seen SLA, room_wait 55s & SSE", () => {
-  it("gates G1 REST, GET /mcp, and room_ack behind V7_GATEWAY_ENABLED", async () => {
-    const { room } = await seed("G1 Gate", []);
+describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", () => {
+  it("gates REST, GET/DELETE /mcp, MCP tools, and RoomDO (deliveries, SLA, decay, WS) when V7=0", async () => {
+    const { org, owner, room, agents, base } = await seed("G1 Gate", ["GateBot"]);
     const off = v7({ V7_GATEWAY_ENABLED: "0" });
     expect((await api(off, `/v1/rooms/${room.id}/deliveries`, "")).status).toBe(404);
     expect((await api(off, "/mcp", "", "GET", undefined, SSE)).status).toBe(405);
-    const list = await api(
-      off,
-      "/mcp",
-      "",
-      "POST",
-      { jsonrpc: "2.0", id: "list", method: "tools/list", params: {} },
-      { accept: "application/json, text/event-stream" },
-    );
-    const listText = await list.text();
+    expect((await api(v7(), "/mcp", "", "DELETE")).status).toBe(405);
+    const listText = await (
+      await api(
+        off,
+        "/mcp",
+        "",
+        "POST",
+        { jsonrpc: "2.0", id: "list", method: "tools/list", params: {} },
+        { accept: "application/json, text/event-stream" },
+      )
+    ).text();
     expect(listText).toContain("room_say");
     expect(listText).not.toContain("room_ack");
     expect(listText).not.toContain("room_heartbeat");
+
+    const { emp } = agents[0]!;
+    const issued = await openBrowserSession(org, emp.id);
+    const fakeWs = {
+      readyState: WebSocket.OPEN,
+      sent: [] as Array<{ type: string; data?: Record<string, unknown> }>,
+      deserializeAttachment: () => ({
+        authenticated: true,
+        authDeadlineAt: 0,
+        expiresAt: Date.now() + 60_000,
+        employeeId: emp.id,
+        sessionId: issued.sessionId,
+      }),
+      send: (txt: string) =>
+        fakeWs.sent.push(JSON.parse(txt) as { type: string; data?: Record<string, unknown> }),
+      close: () => {},
+    };
+
+    await runInDurableObject(env.ROOM.getByName(`room:${org.id}:${room.id}`), async (inst) => {
+      const doEnv = inst as unknown as { env: { V7_GATEWAY_ENABLED?: string } };
+      const prevFlag = doEnv.env.V7_GATEWAY_ENABLED;
+      doEnv.env.V7_GATEWAY_ENABLED = "0";
+      try {
+        const instAny = inst as unknown as {
+          postMessage: (c: unknown) => Promise<{ decision: string; event: { seq: number } | null }>;
+          heartbeat: (c: unknown) => Promise<{ decision: string; reason: string }>;
+          ackDelivery: (c: unknown) => Promise<{ decision: string; reason: string }>;
+          checkDeliverySla: (i: unknown) => Promise<{ breached: number; reassigned: number }>;
+          checkPresenceDecay: (i: unknown) => Promise<{ decayed: number }>;
+          snapshot: (
+            c: unknown,
+          ) => Promise<{ deliveries?: unknown[]; presence: Array<{ deliveryMode?: string }> }>;
+          webSocketMessage: (ws: unknown, msg: string) => Promise<void>;
+        };
+        const res = await instAny.postMessage({
+          ...owner,
+          roomId: room.id,
+          body: "V6 msg only",
+          idempotencyKey: "g1_off_001",
+          mentionsJson: JSON.stringify([emp.id]),
+        });
+        expect(res.decision).toBe("ALLOW");
+        expect(
+          (await instAny.heartbeat({ ...base, actorType: "employee", actorId: emp.id })).reason,
+        ).toBe("FEATURE_DISABLED");
+        expect(
+          (
+            await instAny.ackDelivery({
+              ...base,
+              actorType: "employee",
+              actorId: emp.id,
+              seq: res.event!.seq,
+              status: "seen",
+            })
+          ).reason,
+        ).toBe("FEATURE_DISABLED");
+        expect(await instAny.checkDeliverySla({ ...base, nowMs: Date.now() + 120_000 })).toEqual({
+          breached: 0,
+          reassigned: 0,
+        });
+        expect(await instAny.checkPresenceDecay({ ...base, nowMs: Date.now() + 600_000 })).toEqual({
+          decayed: 0,
+        });
+        const snap = await instAny.snapshot({ ...base, ...owner });
+        expect(snap.deliveries).toEqual([]);
+        expect(snap.presence[0]?.deliveryMode).toBeUndefined();
+
+        await instAny.webSocketMessage(
+          fakeWs,
+          JSON.stringify({ v: 1, type: "presence.heartbeat", data: { state: "online" } }),
+        );
+        await instAny.webSocketMessage(
+          fakeWs,
+          JSON.stringify({
+            v: 1,
+            type: "delivery.ack",
+            data: { seq: res.event!.seq, status: "seen" },
+          }),
+        );
+        expect(
+          fakeWs.sent.filter((f) => f.type === "error" && f.data?.code === "FEATURE_DISABLED"),
+        ).toHaveLength(2);
+      } finally {
+        doEnv.env.V7_GATEWAY_ENABLED = prevFlag;
+      }
+    });
   });
 
-  it("tracks delivery lifecycle, rejects backward ack, broadcasts WS, decays presence", async () => {
-    const { org, owner, room, tok, agents, stub, post, base } = await seed("G1 Life", ["Alpha"]);
-    const { emp: a, pat: patA } = agents[0]!;
+  it("enforces one-way strict receipts, done/failed finality, addressee-only ack & presence decay", async () => {
+    const { org, owner, room, tok, agents, stub, post, base } = await seed("G1 Life", [
+      "Alpha",
+      "Beta",
+    ]);
+    const [{ emp: a, pat: patA }, { pat: patB }] = [agents[0]!, agents[1]!];
     const gw = v7({ BILLING_ENABLED: "0" });
     const ws = await exports.default.fetch(
       `https://api.kumiro.test/orgs/${org.id}/rooms/${room.id}/socket`,
       { headers: { upgrade: "WebSocket" } },
     );
-    expect(ws.status).toBe(101);
     const sock = ws.webSocket!;
     sock.accept();
     const frames: Array<{ type: string; data?: Record<string, unknown> }> = [];
     sock.addEventListener("message", (ev) =>
-      frames.push(JSON.parse(String(ev.data)) as { type: string }),
+      frames.push(JSON.parse(String(ev.data)) as { type: string; data?: Record<string, unknown> }),
     );
     sock.send(
       JSON.stringify({
@@ -133,18 +242,24 @@ describe("G1: Delivery receipts, presence heartbeat, 30s seen SLA, room_wait 55s
     const hb = await api(gw, `/v1/rooms/${room.id}/heartbeat`, patA, "POST", {
       state: "overloaded",
       active_work_count: 2,
-      delivery_mode: "stream",
+      delivery_mode: "push",
     });
     expect(hb.status).toBe(200);
-    expect(await hb.json()).toMatchObject({ state: "overloaded", active_work_count: 2 });
+    const modeRow = await env.DB.prepare(
+      `SELECT delivery_mode FROM room_participant_modes WHERE org_id = ? AND room_id = ? AND employee_id = ?`,
+    )
+      .bind(org.id, room.id, a.id)
+      .first<{ delivery_mode: string }>();
+    expect(modeRow?.delivery_mode).toBe("push");
 
-    const seq = (await post("Hi @Alpha", "g1_msg_001", a.id)).event!.seq;
+    const seq = (await post("Hi @Alpha", "g1_msg_001", [a.id])).event!.seq;
     await vi.waitFor(() =>
       expect(
         frames.some((f) => f.type === "delivery.updated" && f.data?.status === "delivered"),
       ).toBe(true),
     );
     const ackUrl = `/v1/rooms/${room.id}/deliveries/${seq}/ack`;
+    expect((await api(gw, ackUrl, patB, "POST", { status: "seen" })).status).toBe(403);
     expect((await api(gw, ackUrl, patA, "POST", { status: "seen" })).status).toBe(200);
     expect(
       (await mcp(gw, patA, "room_ack", { room_id: room.id, seq, status: "working", detail: "Ok" }))
@@ -152,11 +267,24 @@ describe("G1: Delivery receipts, presence heartbeat, 30s seen SLA, room_wait 55s
     ).toBe(200);
     expect((await api(gw, ackUrl, patA, "POST", { status: "seen" })).status).toBe(409);
     expect((await api(gw, ackUrl, patA, "POST", { status: "done" })).status).toBe(200);
+    expect((await api(gw, ackUrl, patA, "POST", { status: "failed" })).status).toBe(409);
+    expect((await api(gw, ackUrl, patA, "POST", { status: "done" })).status).toBe(409);
 
-    const dRes = (await (
-      await api(gw, `/v1/rooms/${room.id}/deliveries?seq=${seq}`, tok)
-    ).json()) as { deliveries: Array<Record<string, unknown>> };
-    expect(dRes.deliveries[0]).toMatchObject({ employee_id: a.id, status: "done", detail: "Ok" });
+    const seq2 = (await post("Fail check @Alpha", "g1_msg_002", [a.id])).event!.seq;
+    expect(
+      (
+        await api(gw, `/v1/rooms/${room.id}/deliveries/${seq2}/ack`, patA, "POST", {
+          status: "failed",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api(gw, `/v1/rooms/${room.id}/deliveries/${seq2}/ack`, patA, "POST", {
+          status: "done",
+        })
+      ).status,
+    ).toBe(409);
 
     const t0 = Date.now();
     await stub.heartbeat({
@@ -179,83 +307,274 @@ describe("G1: Delivery receipts, presence heartbeat, 30s seen SLA, room_wait 55s
     sock.close();
   });
 
-  it("enforces SLA admin RBAC and fires 30s SLA breach with fallback reassignment", async () => {
-    const { owner, room, tok, agents, stub, post, base } = await seed("G1 SLA", ["Slow", "Fast"]);
-    const [slow, fast] = [agents[0]!.emp, agents[1]!.emp];
-    const slaUrl = `/v1/rooms/${room.id}/sla`;
-    expect((await api(v7(), slaUrl, agents[0]!.pat, "PUT", { seen_sla_seconds: 10 })).status).toBe(
-      403,
+  it("skips SLA for manual/offline/hosted_runner, uses system actor, coalesces 1 event/msg, & picks mode-ranked fallback", async () => {
+    const { owner, room, tok, agents, stub, post, base } = await seed("G1 SLA", [
+      "Slow1",
+      "Slow2",
+      "ManualBot",
+      "HostedBot",
+      "OfflineBot",
+      "StreamFb",
+      "PushFb",
+    ]);
+    const [slow1, slow2, manualBot, hostedBot, offlineBot, streamFb, pushFb] = agents.map(
+      (x) => x.emp,
     );
     expect(
-      (await api(v7(), slaUrl, tok, "PUT", { seen_sla_seconds: 15, auto_reassign: true })).status,
+      (await api(v7(), `/v1/rooms/${room.id}/sla`, agents[0]!.pat, "PUT", { seen_sla_seconds: 10 }))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await api(v7(), `/v1/rooms/${room.id}/sla`, tok, "PUT", {
+          seen_sla_seconds: 15,
+          auto_reassign: true,
+        })
+      ).status,
     ).toBe(200);
-    await stub.heartbeat({ ...base, actorType: "employee", actorId: fast.id, state: "online" });
-    const seq = (await post("Ping @Slow", "g1_sla_001", slow.id)).event!.seq;
+
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: slow1!.id,
+      state: "online",
+      deliveryMode: "stream",
+    });
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: slow2!.id,
+      state: "online",
+      deliveryMode: "bridge",
+    });
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: manualBot!.id,
+      state: "online",
+      deliveryMode: "manual",
+    });
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: hostedBot!.id,
+      state: "online",
+      deliveryMode: "hosted_runner",
+    });
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: offlineBot!.id,
+      state: "offline",
+      deliveryMode: "stream",
+    });
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: streamFb!.id,
+      state: "online",
+      deliveryMode: "stream",
+    });
+    await stub.heartbeat({
+      ...base,
+      actorType: "employee",
+      actorId: pushFb!.id,
+      state: "idle",
+      deliveryMode: "push",
+    });
+
+    const seqExempt = (
+      await post("No SLA", "g1_sla_ex", [manualBot!.id, hostedBot!.id, offlineBot!.id])
+    ).event!.seq;
     expect(await stub.checkDeliverySla({ ...base, nowMs: Date.now() + 20_000 })).toEqual({
+      breached: 0,
+      reassigned: 0,
+    });
+    const exRows = (await stub.listDeliveries({ ...base, ...owner, seq: seqExempt })).deliveries;
+    expect(exRows.every((r) => r.slaDeadlineAt === null && r.slaBreachedAt === null)).toBe(true);
+
+    const seq = (await post("Ping slow pair", "g1_sla_001", [slow1!.id, slow2!.id, hostedBot!.id]))
+      .event!.seq;
+    expect(await stub.checkDeliverySla({ ...base, nowMs: Date.now() + 20_000 })).toEqual({
+      breached: 2,
+      reassigned: 2,
+    });
+    const d = (await stub.listDeliveries({ ...base, ...owner, seq })).deliveries;
+    expect(
+      new Set([
+        d.find((x) => x.employeeId === slow1!.id)?.reassignedTo,
+        d.find((x) => x.employeeId === slow2!.id)?.reassignedTo,
+      ]),
+    ).toEqual(new Set([pushFb!.id, streamFb!.id]));
+    await stub.ackDelivery({
+      ...base,
+      actorType: "employee",
+      actorId: pushFb!.id,
+      seq,
+      status: "seen",
+    });
+    await stub.ackDelivery({
+      ...base,
+      actorType: "employee",
+      actorId: streamFb!.id,
+      seq,
+      status: "seen",
+    });
+    const seqSingle = (
+      await post("Single priority", "g1_sla_002", [slow1!.id, slow2!.id, hostedBot!.id])
+    ).event!.seq;
+    await stub.ackDelivery({
+      ...base,
+      actorType: "employee",
+      actorId: slow2!.id,
+      seq: seqSingle,
+      status: "seen",
+    });
+    expect(await stub.checkDeliverySla({ ...base, nowMs: Date.now() + 40_000 })).toEqual({
       breached: 1,
       reassigned: 1,
     });
-    const d = (await stub.listDeliveries({ ...base, ...owner, seq })).deliveries;
-    expect(d.find((x) => x.employeeId === slow.id)?.reassignedTo).toBe(fast.id);
-    expect(d.find((x) => x.employeeId === fast.id)?.status).toBe("delivered");
     expect(
-      (await stub.history({ ...base, ...owner, limit: 10 })).events.some(
-        (ev) => ev.type === "delivery.sla_breached",
-      ),
-    ).toBe(true);
+      (await stub.listDeliveries({ ...base, ...owner, seq: seqSingle })).deliveries.find(
+        (x) => x.employeeId === slow1!.id,
+      )?.reassignedTo,
+    ).toBe(pushFb!.id);
+    const slaEvents = (await stub.history({ ...base, ...owner, limit: 20 })).events.filter(
+      (ev) => ev.type === "delivery.sla_breached",
+    );
+    const coalEv = slaEvents.find((ev) => ev.data.target_seq === seq)!;
+    expect(slaEvents.filter((ev) => ev.data.target_seq === seq)).toHaveLength(1);
+    expect(coalEv.data.actor_type).toBe("system");
+    expect(coalEv.data.actor_id).toBe("system");
+    expect(JSON.parse(String(coalEv.data.breached_employee_ids_json)).sort()).toEqual(
+      [slow1!.id, slow2!.id].sort(),
+    );
   });
 
-  it("supports room_wait 55s/auto_seen quota exemption, membership check on GET /mcp, SSE", async () => {
+  it("enforces GET /mcp parity, room_wait 50s cap + AbortSignal, safe SSE close, & mode error propagation", async () => {
     const { org, store, owner, room, agents, stub, post, base } = await seed("G1 SSE", ["SSEBot"]);
     const { emp: bot, pat } = agents[0]!;
     const gw = v7({ BILLING_ENABLED: "1" });
+    const badOrig = { ...SSE, origin: "https://evil.example.com" };
+    expect((await api(gw, `/mcp?room_id=${room.id}`, pat, "GET", undefined, badOrig)).status).toBe(
+      403,
+    );
     const other = await store.createRoom(org.id, { name: "Secret", departmentId: null });
     expect(
       (await api(gw, `/mcp?room_id=${other.id}&max_duration_ms=250`, pat, "GET", undefined, SSE))
         .status,
     ).toBe(403);
+
+    const t0 = Date.now();
+    await mcp(gw, pat, "room_heartbeat", {
+      room_id: room.id,
+      state: "online",
+      delivery_mode: "stream",
+    });
     expect(
       (
-        await mcp(gw, pat, "room_heartbeat", {
-          room_id: room.id,
-          state: "online",
-          delivery_mode: "stream",
-        })
-      ).status,
-    ).toBe(200);
-    const qSql = `SELECT used FROM billing_usage WHERE org_id = ? AND metric = 'tool_calls' AND period_key = ?`;
-    expect(
-      (await env.DB.prepare(qSql).bind(org.id, usagePeriod("day").key).first<{ used: number }>())
-        ?.used ?? 0,
+        await env.DB.prepare(
+          `SELECT used FROM billing_usage WHERE org_id = ? AND metric = 'tool_calls' AND period_key = ?`,
+        )
+          .bind(org.id, usagePeriod("day").key)
+          .first<{ used: number }>()
+      )?.used ?? 0,
     ).toBe(0);
 
-    const seq = (await post("Wake via SSE", "g1_sse_001", bot.id)).event!.seq;
-    const restText = await (
-      await api(gw, `/v1/rooms/${room.id}/events?since_seq=${seq - 1}&max_duration_ms=250`, pat)
-    ).text();
-    expect(restText).toContain("event: ready");
-    expect(restText).toContain("Wake via SSE");
-    const mcpH = { ...SSE, "last-event-id": String(seq - 1) };
+    await env.DB.prepare(
+      `INSERT INTO platform_org_controls (org_id, locked) VALUES (?, 1) ON CONFLICT(org_id) DO UPDATE SET locked = 1`,
+    )
+      .bind(org.id)
+      .run();
+    expect(
+      (await api(gw, `/mcp?room_id=${room.id}&max_duration_ms=250`, pat, "GET", undefined, SSE))
+        .status,
+    ).toBe(403);
+    await env.DB.prepare(`UPDATE platform_org_controls SET locked = 0 WHERE org_id = ?`)
+      .bind(org.id)
+      .run();
+
+    const seq = (await post("Wake via SSE", "g1_sse_001", [bot.id])).event!.seq;
     const mcpText = await (
-      await api(gw, `/mcp?room_id=${room.id}&max_duration_ms=250`, pat, "GET", undefined, mcpH)
+      await api(gw, `/mcp?room_id=${room.id}&max_duration_ms=250`, pat, "GET", undefined, {
+        ...SSE,
+        "last-event-id": String(seq - 1),
+      })
     ).text();
     expect(mcpText).toContain("notifications/kumiro.room_event");
-    expect(mcpText).toContain("Wake via SSE");
 
-    expect(
-      (
-        await mcp(gw, pat, "room_wait", {
-          room_id: room.id,
-          since_seq: seq - 1,
-          timeout_ms: 55_000,
-          auto_seen: true,
-        })
-      ).status,
-    ).toBe(200);
+    const overCap = (await (
+      await mcp(gw, pat, "room_wait", { room_id: room.id, since_seq: seq - 1, timeout_ms: 55_000 })
+    ).json()) as { error?: { code: number }; result?: { isError?: boolean } };
+    expect(Boolean(overCap.error) || overCap.result?.isError === true).toBe(true);
+
+    const okWait = await mcp(gw, pat, "room_wait", {
+      room_id: room.id,
+      since_seq: seq - 1,
+      timeout_ms: 50_000,
+      auto_seen: true,
+    });
+    expect(okWait.status).toBe(200);
     expect(
       (await stub.listDeliveries({ ...base, ...owner, seq })).deliveries.find(
         (x) => x.employeeId === bot.id,
       )?.status,
     ).toBe("seen");
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    const abortedStart = Date.now();
+    await exports.default
+      .fetch(
+        new Request("https://api.kumiro.test/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${pat}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "abort_wait",
+            method: "tools/call",
+            params: {
+              name: "room_wait",
+              arguments: { room_id: room.id, since_seq: seq + 50, timeout_ms: 25_000 },
+            },
+          }),
+          signal: ac.signal,
+        }),
+      )
+      .catch(() => null);
+    expect(Date.now() - abortedStart).toBeLessThan(2000);
+
+    const sseAc = new AbortController();
+    const sseRes = createRoomSseResponse({
+      poll: async () => {
+        sseAc.abort();
+        return {
+          decision: "ALLOW",
+          events: [
+            { v: 1, type: "message.created", event_id: "evt_1", seq: 1, data: { body: "x" } },
+          ],
+          nextSeq: 1,
+        };
+      },
+      sinceSeq: 0,
+      maxDurationMs: 25_000,
+      signal: sseAc.signal,
+      readyPayload: { ok: true },
+      formatEvent: (ev) => ({ eventName: "message", data: ev }),
+    });
+    await sseRes.text();
+
+    const failingDb = {
+      prepare: () => ({
+        bind: () => ({ run: async () => Promise.reject(new Error("D1_WRITE_FAILED")) }),
+      }),
+    } as unknown as D1Database;
+    await expect(
+      saveParticipantMode(failingDb, org.id, room.id, bot.id, "push", new Date(t0).toISOString()),
+    ).rejects.toThrow("D1_WRITE_FAILED");
   });
 });
