@@ -985,7 +985,32 @@ export async function getSession(): Promise<{
   return { user: s.user, workspaces: s.workspaces, activeWorkspaceId: s.orgId };
 }
 
-/** A session is scoped to one workspace; switching needs a fresh sign-in. */
+/** Issues a fresh org-scoped human session for another workspace owned/joined by the user. */
+export async function switchWorkspaceSession(
+  workspaceId: string,
+): Promise<{ workspaceId: string }> {
+  const s = getStoredSession();
+  if (!s) throw new ApiError(401, "SESSION_INVALID", "Sign in before switching workspaces.");
+  if (s.orgId === workspaceId) return { workspaceId };
+  const issued = await requestJson<{
+    workspace_id: string;
+    session_id: string;
+    token: string;
+    expires_at: string;
+  }>("/auth/switch-workspace", {
+    method: "POST",
+    body: { from_org_id: s.orgId, workspace_id: workspaceId },
+  });
+  saveSession({
+    ...s,
+    orgId: issued.workspace_id,
+    token: issued.token,
+    expiresAt: issued.expires_at,
+  });
+  return { workspaceId: issued.workspace_id };
+}
+
+/** Deprecated no-op kept for backwards compatibility; use switchWorkspaceSession instead. */
 export function setActiveWorkspace(workspaceId: string): void {
   void workspaceId;
 }
@@ -1000,6 +1025,11 @@ export async function logout(): Promise<void> {
     } catch {
       // The local session is dropped either way.
     }
+  }
+  try {
+    await requestJson("/auth/logout", { method: "POST", auth: false });
+  } catch {
+    // Best-effort cookie clear.
   }
   clearSession();
 }
@@ -1288,4 +1318,64 @@ export async function issueAgentJoinCode(orgId: string, employeeId: string) {
   const detail = await getEmployee(orgId, employeeId);
   const scopes = joinScopes(detail.permissions);
   return issueJoinCode(orgId, employeeId, scopes.length ? scopes : ["room.read"], 600);
+}
+
+/** Single-header Scoped Bot PAT (kmr_bot_*) for MCP, REST v1, and A2A clients. */
+export async function issueAgentBotPat(
+  orgId: string,
+  employeeId: string,
+  name = "Room Agent Token",
+  expiresInDays = 90,
+) {
+  const detail = await getEmployee(orgId, employeeId);
+  const scopes = joinScopes(detail.permissions);
+  return requestJson<{
+    id: string;
+    employee_id: string;
+    name: string;
+    token: string;
+    token_prefix: string;
+    scopes: string[];
+    expires_at: string;
+    created_at: string;
+  }>(`/orgs/${encodeURIComponent(orgId)}/tokens`, {
+    method: "POST",
+    body: {
+      employee_id: employeeId,
+      name,
+      scopes: scopes.length ? scopes : ["room.read"],
+      expires_in_days: expiresInDays,
+    },
+  });
+}
+
+/** WebSocket URL for real-time RoomDO stream. */
+export function roomSocketUrl(orgId: string, roomId: string): string {
+  const httpUrl = apiHref(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket`,
+  );
+  return httpUrl.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+}
+
+export interface RoomMemoryEntry {
+  key: string;
+  value: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export async function listRoomMemoryEntries(
+  orgId: string,
+  roomId: string,
+): Promise<RoomMemoryEntry[]> {
+  try {
+    const res = await requestJson<{
+      entries?: RoomMemoryEntry[];
+      memory?: RoomMemoryEntry[];
+      items?: RoomMemoryEntry[];
+    }>(`/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/memory`);
+    return res.entries ?? res.memory ?? res.items ?? [];
+  } catch {
+    return [];
+  }
 }
