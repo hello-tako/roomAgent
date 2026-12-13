@@ -12,8 +12,6 @@
   "routes": [{ "pattern": "api-staging.kumiro.dev", "custom_domain": true }],
   "vars": {
     "ENV": "staging-kumiro",
-    "OAUTH_ENABLED": "0",
-    "BILLING_ENABLED": "0",
     "OAUTH_REDIRECT_BASE": "https://api-staging.kumiro.dev",
     "WEB_ORIGIN": "https://console-staging.kumiro.dev",
     "ADMIN_ORIGIN": "https://admin-staging.kumiro.dev",

@@ -167,9 +167,6 @@ export function rolesConflict(
   let implementsArtifact = false;
   let approvesSecurity = false;
   for (const code of roleCodes) {
-    if (code === "owner") {
-      continue;
-    }
     for (const permission of permissionsByRole.get(code) ?? []) {
       if (IMPLEMENTATION_PERMISSIONS.has(permission as PermissionCode)) {
         implementsArtifact = true;

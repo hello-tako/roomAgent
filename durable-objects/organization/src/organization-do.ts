@@ -144,6 +144,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   private cachedSnapshot: AuthoritySnapshot | null = null;
   private hydratingPromise: Promise<boolean> | null = null;
   private lockedCache: { value: boolean; expiresAt: number } | null = null;
+  private mutationChain: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: OrganizationEnv) {
     super(ctx, env);
@@ -756,21 +757,14 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         missing = true;
         return null;
       }
-      if (command.actorType === "employee") {
-        const callerPerms = this.snapshotPermissions("employee", command.actorId);
-        if (
-          role.code === "owner" ||
-          targetPerms.some((p) => OWNER_ONLY_PERMISSIONS.has(p) || !callerPerms.has(p))
-        ) {
-          privilegeDenied = true;
-          return null;
-        }
-      } else {
-        const callerPerms = this.snapshotPermissions("human", command.actorId);
-        if (targetPerms.some((p) => !callerPerms.has(p))) {
-          privilegeDenied = true;
-          return null;
-        }
+      if (role.code === "owner" || targetPerms.some((p) => OWNER_ONLY_PERMISSIONS.has(p))) {
+        privilegeDenied = true;
+        return null;
+      }
+      const callerPerms = this.snapshotPermissions(command.actorType, command.actorId);
+      if (targetPerms.some((p) => !callerPerms.has(p))) {
+        privilegeDenied = true;
+        return null;
       }
       if (this.hasRole(command.employeeId, command.roleId)) {
         return null;
@@ -1765,8 +1759,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   }
 
   private withVersion(change: () => () => void): AppliedMutation {
-    const previous = this.policyVersion();
-    const next = previous + 1;
+    const next = this.policyVersion() + 1;
     const undoChange = change();
     this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, next);
     this.invalidateSnapshot();
@@ -1774,7 +1767,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       version: next,
       undo: () => {
         undoChange();
-        this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, previous);
+        // Never rewind monotonic policy_version downward; bump it to invalidate stale caches.
+        const bumped = this.policyVersion() + 1;
+        this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, bumped);
         this.invalidateSnapshot();
       },
     };
@@ -1792,14 +1787,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     applied: AppliedMutation,
     statements: D1PreparedStatement[],
   ): Promise<void> {
-    try {
-      await this.env.DB.batch(statements);
-    } catch (error) {
-      this.ctx.storage.transactionSync(() => {
-        applied.undo();
-      });
-      throw error;
-    }
+    const run = async () => {
+      try {
+        await this.env.DB.batch(statements);
+      } catch (error) {
+        this.ctx.storage.transactionSync(() => {
+          applied.undo();
+        });
+        throw error;
+      }
+    };
+    const queued = this.mutationChain.then(run, run);
+    this.mutationChain = queued.catch(() => {});
+    await queued;
   }
 
   private policyProjection(orgId: string, version: number): D1PreparedStatement {
