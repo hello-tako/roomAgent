@@ -1,6 +1,6 @@
 import { createId, type DomainEvent } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { handleQueue } from "../src/events/consumer";
 import {
   estimateRunnerCostCents,
@@ -18,6 +18,7 @@ import {
   type HostedRunnerQueueJob,
   type PushDeliveryQueueJob,
 } from "../src/push-queue";
+import { sweepRecovery } from "../src/recovery";
 import { verifyWebhookSignature } from "../src/webhooks-route";
 import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
@@ -85,6 +86,72 @@ async function seed(title: string) {
 }
 
 describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", () => {
+  async function seedSweep() {
+    const { org, owner, emp, room, stub } = await seed("placeholder-sweep");
+    const actor = {
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "employee" as const,
+      actorId: emp.id,
+    };
+    const addRun = async (id: string, createdAt: string) => {
+      const message = await stub.postMessage({
+        ...owner,
+        roomId: room.id,
+        body: id,
+        idempotencyKey: id,
+        mentionsJson: JSON.stringify([emp.id]),
+      });
+      const seq = message.event!.seq;
+      await env.DB.prepare(
+        `INSERT INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, period_key, created_at)
+         VALUES (?, ?, ?, ?, ?, 'openai', 'gpt-4o-mini', 'running', ?, ?)`,
+      )
+        .bind(id, org.id, room.id, emp.id, seq, createdAt.slice(0, 7), createdAt)
+        .run();
+      return seq;
+    };
+    onTestFinished(async () => {
+      await env.DB.prepare(`DELETE FROM hosted_runner_runs WHERE org_id = ?`).bind(org.id).run();
+    });
+    const staleSeq = await addRun("placeholder-stale", "2026-12-13T23:57:00.000Z");
+    await stub.heartbeat({
+      ...actor,
+      state: "online",
+      activeWorkCount: 1,
+      deliveryMode: "hosted_runner",
+    });
+    const snapshot = () => stub.snapshot({ ...owner, roomId: room.id });
+    return { addRun, staleSeq, snapshot, now: Date.parse("2026-12-14T00:00:00Z") };
+  }
+
+  it("keeps the agent busy until the last running job in the room times out", async () => {
+    const { addRun, staleSeq, snapshot, now } = await seedSweep();
+    const freshSeq = await addRun("placeholder-fresh", "2026-12-13T23:59:00.000Z");
+    expect(await recoverStaleHostedRunnerRuns(env, now)).toEqual({ recovered: 1 });
+    const room = await snapshot();
+    expect(room.deliveries?.find((d) => d.seq === staleSeq)).toMatchObject({
+      status: "failed",
+      detail: "RUNNER_STALE_TIMEOUT",
+    });
+    expect(room.deliveries?.find((d) => d.seq === freshSeq)?.status).toBe("delivered");
+    expect(room.presence).toMatchObject([{ activeWorkCount: 1 }]);
+
+    expect(await recoverStaleHostedRunnerRuns(env, now + 60_000)).toEqual({ recovered: 1 });
+    expect((await snapshot()).presence).toMatchObject([{ state: "online", activeWorkCount: 0 }]);
+  });
+
+  it("leaves hosted runs and presence alone during scheduled recovery with V7 off", async () => {
+    const { snapshot, now } = await seedSweep();
+    await sweepRecovery(withEnv({ V7_GATEWAY_ENABLED: "0" }), now);
+    expect(
+      await env.DB.prepare(
+        `SELECT status FROM hosted_runner_runs WHERE id = 'placeholder-stale'`,
+      ).first("status"),
+    ).toBe("running");
+    expect((await snapshot()).presence).toMatchObject([{ activeWorkCount: 1 }]);
+  });
+
   it("gates push-targets, runner & dead-letters and enforces staging encryption key", async () => {
     const { org, emp, tok } = await seed("G2 Gate");
     const off = withEnv({ V7_GATEWAY_ENABLED: "0" });

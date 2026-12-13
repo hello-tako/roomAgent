@@ -11,6 +11,7 @@ import {
   type HostedRunnerQueueJob,
 } from "./push-queue";
 import { saveParticipantMode } from "./sse-stream";
+import { isV7GatewayEnabled } from "./v7-flag";
 import {
   assertSafeWebhookUrl,
   fetchWithTimeout,
@@ -207,6 +208,7 @@ export async function recoverStaleHostedRunnerRuns(
   nowMs = Date.now(),
   staleMs = STALE_RUNNER_MS,
 ): Promise<{ recovered: number }> {
+  if (!isV7GatewayEnabled(env)) return { recovered: 0 };
   const cutoff = new Date(nowMs - staleMs).toISOString();
   const at = new Date(nowMs).toISOString();
   const staleRows = await env.DB.prepare(
@@ -223,9 +225,10 @@ export async function recoverStaleHostedRunnerRuns(
   let recovered = 0;
   for (const r of staleRows.results ?? []) {
     const res = await env.DB.prepare(
-      `UPDATE hosted_runner_runs SET status = 'failed', error_code = 'RUNNER_STALE_TIMEOUT', completed_at = ? WHERE id = ? AND status = 'running'`,
+      `UPDATE hosted_runner_runs SET status = 'failed', error_code = 'RUNNER_STALE_TIMEOUT', completed_at = ?
+       WHERE id = ? AND status = 'running' AND created_at <= ?`,
     )
-      .bind(at, r.id)
+      .bind(at, r.id, cutoff)
       .run();
     if (!res.meta.changes) continue;
     recovered += 1;
@@ -244,6 +247,13 @@ export async function recoverStaleHostedRunnerRuns(
         detail: "RUNNER_STALE_TIMEOUT",
       })
       .catch(() => {});
+    const stillRunning = await env.DB.prepare(
+      `SELECT 1 FROM hosted_runner_runs
+       WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'running' LIMIT 1`,
+    )
+      .bind(r.org_id, r.room_id, r.employee_id)
+      .first();
+    if (stillRunning) continue;
     await stub
       .heartbeat({
         ...actor,
