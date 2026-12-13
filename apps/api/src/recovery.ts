@@ -1,4 +1,5 @@
 import { RECOVERY } from "@ai-company/policy";
+import { recoverStaleHostedRunnerRuns } from "./hosted-runner";
 
 const CHUNK_SIZE = 5;
 
@@ -58,5 +59,6 @@ export async function sweepRecovery(env: Env, now = Date.now()) {
   } catch {
     // Best-effort rate-window compaction; do not block recovery sweep.
   }
+  await recoverStaleHostedRunnerRuns(env, now).catch(() => {});
   return { examined: rows.length, changed };
 }

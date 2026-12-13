@@ -29,7 +29,9 @@ import { registerA2ARoutes } from "./a2a-route";
 import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
 import { registerEmailOtpRoutes } from "./email-otp-route";
+import { registerHostedRunnerRoutes } from "./hosted-runner";
 import { registerHumanMemberRoutes } from "./members-route";
+import { registerPushTargetRoutes } from "./push-queue";
 import { requireV7Gateway } from "./v7-flag";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
@@ -634,6 +636,11 @@ for (const pattern of [
   "/orgs/:orgId/webhooks/*",
   "/orgs/:orgId/inbound-hooks",
   "/orgs/:orgId/inbound-hooks/*",
+  "/orgs/:orgId/agents/:employeeId/push-targets",
+  "/orgs/:orgId/agents/:employeeId/push-targets/*",
+  "/orgs/:orgId/agents/:employeeId/runner",
+  "/orgs/:orgId/push-dead-letters",
+  "/orgs/:orgId/push-dead-letters/*",
   "/orgs/:orgId/a2a",
   "/orgs/:orgId/acp",
   "/orgs/:orgId/agents/:employeeId/.well-known/agent-card.json",
@@ -650,6 +657,8 @@ registerAcpRoutes(app);
 registerBotAndPlaybookRoutes(app);
 registerEmailOtpRoutes(app);
 registerHumanMemberRoutes(app);
+registerPushTargetRoutes(app);
+registerHostedRunnerRoutes(app);
 
 app.notFound((c) =>
   c.json(

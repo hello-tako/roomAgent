@@ -7,7 +7,7 @@ type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
-const CIRCUIT_BREAKER_THRESHOLD = 5;
+export const CIRCUIT_BREAKER_THRESHOLD = 5;
 const REPLAY_WINDOW_SECONDS = 300;
 const MAX_INBOUND_BODY_BYTES = 65_536;
 const OUTBOUND_TIMEOUT_MS = 5_000;
@@ -21,7 +21,7 @@ export class WebhookKeyMissingError extends Error {
   }
 }
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   fetcher: typeof fetch,
   input: string,
   init: RequestInit,
@@ -249,7 +249,7 @@ function fromB64(b64: string): Uint8Array {
   return out;
 }
 
-async function protectSigningSecret(env: Env, plaintext: string): Promise<string> {
+export async function protectSigningSecret(env: Env, plaintext: string): Promise<string> {
   const keyMaterial = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
   if (!keyMaterial || keyMaterial.length < 16) return plaintext;
   const key = await deriveAesKey(keyMaterial);
@@ -262,7 +262,7 @@ async function protectSigningSecret(env: Env, plaintext: string): Promise<string
   return `enc:v1:${toB64(iv)}:${toB64(new Uint8Array(ct))}`;
 }
 
-async function revealSigningSecret(env: Env, stored: string): Promise<string> {
+export async function revealSigningSecret(env: Env, stored: string): Promise<string> {
   if (!stored.startsWith("enc:v1:")) return stored;
   const keyMaterial = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
   if (!keyMaterial || keyMaterial.length < 16) {
@@ -482,7 +482,7 @@ export async function dispatchOrgWebhooks(
   return { attempted, delivered, failed, blocked };
 }
 
-async function requireHumanManager(
+export async function requireHumanManager(
   c: Ctx,
 ): Promise<{ ok: true; orgId: string; userId: string } | { ok: false; response: Response }> {
   const orgId = c.req.param("orgId");

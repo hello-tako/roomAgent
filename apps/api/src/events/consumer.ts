@@ -15,8 +15,15 @@ import {
   SECURITY_EVIDENCE_EVENT,
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
-import { dispatchOrgWebhooks } from "../webhooks-route";
-import { dispatchA2APushNotifications } from "../a2a-route";
+import { executeHostedRunnerJob } from "../hosted-runner";
+import {
+  enqueueDomainPushJobs,
+  executePushDeliveryJob,
+  isHostedRunnerJob,
+  isPushDeadLetterNotice,
+  isPushDeliveryJob,
+  recordPushDeadLetter,
+} from "../push-queue";
 import { isV7GatewayEnabled } from "../v7-flag";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
@@ -28,9 +35,10 @@ export async function handleQueue(
   env: EventBindings,
   ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<void> {
+  void ctx;
   for (const message of batch.messages) {
     try {
-      await dispatch(batch.queue, message, env, ctx);
+      await dispatch(batch.queue, message, env);
       message.ack();
     } catch (error) {
       noteFailure(batch.queue, error);
@@ -43,10 +51,9 @@ async function dispatch(
   queue: string,
   message: Message<unknown>,
   env: EventBindings,
-  ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<void> {
   if (queue === DOMAIN_EVENTS_QUEUE || queue.endsWith("-domain-events")) {
-    await consumeDomain(message, env, ctx);
+    await consumeDomain(message, env);
     return;
   }
   if (queue === AGENT_DELIVERY_QUEUE || queue.endsWith("-agent-delivery")) {
@@ -60,11 +67,7 @@ async function dispatch(
   throw new EventDeliveryError("UNKNOWN_QUEUE");
 }
 
-async function consumeDomain(
-  message: Message<unknown>,
-  env: EventBindings,
-  ctx?: Pick<ExecutionContext, "waitUntil">,
-): Promise<void> {
+async function consumeDomain(message: Message<unknown>, env: EventBindings): Promise<void> {
   await bumpEventCounter(env, "domain");
   if (await takeEventFault(env, FAULT_CRASH)) {
     throw new EventDeliveryError("CONSUMER_CRASH");
@@ -94,63 +97,21 @@ async function consumeDomain(
   if (event.type === "task.delivered" || event.type === "task.acknowledged") {
     await env.AGENT_DELIVERY.send(event);
   }
-  // M5: Dispatch outbound org webhooks and A2A push notifications without blocking V6 queue processing.
+  // V7/G2: Enqueue outbound webhooks, A2A push & assignee wakes onto AGENT_DELIVERY (zero waitUntil).
   if (isV7GatewayEnabled(env)) {
-    const eventPayload: Record<string, unknown> = {
-      room_id: event.room_id,
-      actor_type: event.actor_type,
-      actor_id: event.actor_id,
-      subject_type: event.subject_type,
-      subject_id: event.subject_id,
-      seq: event.seq,
-      payload: event.payload,
-    };
-    const runOutbound = async () => {
-      const tasks: Array<Promise<unknown>> = [
-        dispatchOrgWebhooks(env, event.org_id, event.type, event.event_id, eventPayload).catch(
-          (err) => {
-            console.error(
-              JSON.stringify({
-                level: "error",
-                scope: "v7_webhook_dispatch",
-                event_id: event.event_id,
-                detail: err instanceof Error ? redactSecrets(err.message).slice(0, 200) : "unknown",
-              }),
-            );
-          },
-        ),
-      ];
-      if (event.subject_type === "task") {
-        tasks.push(
-          dispatchA2APushNotifications(
-            env,
-            event.org_id,
-            event.subject_id,
-            event.type,
-            eventPayload,
-          ).catch((err) => {
-            console.error(
-              JSON.stringify({
-                level: "error",
-                scope: "v7_a2a_push_dispatch",
-                event_id: event.event_id,
-                detail: err instanceof Error ? redactSecrets(err.message).slice(0, 200) : "unknown",
-              }),
-            );
-          }),
-        );
-      }
-      await Promise.all(tasks);
-    };
-    if (ctx) {
-      ctx.waitUntil(runOutbound());
-    } else {
-      await runOutbound();
-    }
+    await enqueueDomainPushJobs(env, event);
   }
 }
 
 async function consumeDelivery(message: Message<unknown>, env: EventBindings): Promise<void> {
+  if (isPushDeliveryJob(message.body)) {
+    if (isV7GatewayEnabled(env)) await executePushDeliveryJob(env, message.body);
+    return;
+  }
+  if (isHostedRunnerJob(message.body)) {
+    if (isV7GatewayEnabled(env)) await executeHostedRunnerJob(env, message.body);
+    return;
+  }
   await bumpEventCounter(env, "agent");
   if (await takeEventFault(env, FAULT_AGENT)) {
     throw new EventDeliveryError("AGENT_DELIVERY_TIMEOUT");
@@ -236,6 +197,27 @@ async function consumeDeadLetter(
   queue: string,
 ): Promise<void> {
   await bumpEventCounter(env, "dlq");
+  if (isPushDeadLetterNotice(message.body)) return;
+  if (isPushDeliveryJob(message.body) || isHostedRunnerJob(message.body)) {
+    const j = message.body;
+    const isPush = isPushDeliveryJob(j);
+    await recordPushDeadLetter(
+      env,
+      {
+        orgId: j.org_id,
+        jobKind: isPush ? j.job_kind : "hosted_runner",
+        targetId: isPush ? j.target_id : j.employee_id,
+        eventId: isPush ? j.event_id : j.trigger_event_id,
+        eventType: isPush ? j.event_type : "room.message.created",
+        attempts: Math.max(j.attempt, message.attempts || 1),
+        httpStatus: null,
+        error: "QUEUE_MAX_RETRIES",
+        payload: j,
+      },
+      false,
+    ).catch(() => {});
+    return;
+  }
   const event = parseDomainEvent(message.body);
   const at = new Date().toISOString();
   const attempts = message.attempts >= 1 ? message.attempts : 1;

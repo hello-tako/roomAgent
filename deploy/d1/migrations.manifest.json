@@ -140,6 +140,10 @@
     {
       "name": "0035_g1_delivery_presence_sla.sql",
       "sha256": "bef205483995e880ddc40252599136b4f5bd2f714b92d21b770b477e52a0efeb"
+    },
+    {
+      "name": "0036_g2_push_queue_and_hosted_runner.sql",
+      "sha256": "28e55c1b9f398c1aa7c7f1d6124ea816cc73d2d35c6c357cbf80979e1c5e469d"
     }
   ]
 }

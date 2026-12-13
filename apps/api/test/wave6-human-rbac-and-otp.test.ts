@@ -1230,14 +1230,27 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
         },
       ],
     } as unknown as MessageBatch<unknown>;
-    await handleQueue(fakeBatch, { ...env, V7_GATEWAY_ENABLED: "1" } as Env, {
+    const queuedPush: unknown[] = [];
+    const queueEnv = Object.create(env, {
+      V7_GATEWAY_ENABLED: { value: "1", enumerable: true },
+      AGENT_DELIVERY: {
+        value: {
+          send: async (msg: unknown) => {
+            queuedPush.push(msg);
+          },
+        },
+        enumerable: true,
+      },
+    }) as Env;
+    await handleQueue(fakeBatch, queueEnv, {
       waitUntil: (p) => {
         waitUntilCalls += 1;
         void Promise.resolve(p).catch(() => {});
       },
     });
     expect(acked).toBe(true);
-    expect(waitUntilCalls).toBe(1);
+    expect(waitUntilCalls).toBe(0);
+    expect(queuedPush.length).toBeGreaterThanOrEqual(2);
 
     // 4. L6: Quick-connect mid-flight failure cleans up both D1 and OrganizationDO state and logs error
     const beforeCount = await env.DB.prepare(
