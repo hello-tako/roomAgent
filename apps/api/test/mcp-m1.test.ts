@@ -55,7 +55,9 @@ const EXPECTED_MCP_TOOL_NAMES = [
   "lease_renew",
   "repo_list",
   "review_submit",
+  "room_ack",
   "room_context",
+  "room_heartbeat",
   "room_history",
   "room_join",
   "room_leave",
@@ -236,7 +238,7 @@ describe("MCP Gateway v1 — M1 room tools", () => {
     expect(oversized.status).toBe(413);
 
     const getRes = await SELF.fetch("https://example.test/mcp", { method: "GET" });
-    expect(getRes.status).toBe(405);
+    expect(getRes.status).toBe(406);
   });
 
   it("returns the full tools/list catalog and enforces permissions at call time", async () => {

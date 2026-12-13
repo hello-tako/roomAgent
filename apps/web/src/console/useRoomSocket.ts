@@ -213,7 +213,8 @@ export function useRoomSocket({
             parsed.event.type.startsWith("lease.") ||
             parsed.event.type.startsWith("room.paused") ||
             parsed.event.type.startsWith("room.resumed") ||
-            parsed.event.type.startsWith("presence.")
+            parsed.event.type.startsWith("presence.") ||
+            parsed.event.type.startsWith("delivery.")
           ) {
             onHintRef.current?.(parsed.event.type);
           }

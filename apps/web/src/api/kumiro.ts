@@ -252,6 +252,18 @@ export function createRoom(orgId: string, name: string, departmentId: string | n
   );
 }
 
+export interface RoomDeliveryReceipt {
+  seq: number;
+  event_id: string;
+  employee_id: string;
+  status: "delivered" | "seen" | "working" | "done" | "failed";
+  detail?: string | null;
+  sla_deadline_at?: string | null;
+  sla_breached_at?: string | null;
+  reassigned_to?: string | null;
+  updated_at: string;
+}
+
 export interface RoomDetailResponse {
   room: RoomSummary;
   members: Array<{
@@ -262,7 +274,14 @@ export interface RoomDetailResponse {
   }>;
   task_counts: Array<{ state: string; n: number }>;
   head_seq: number;
-  presence: Array<{ employee_id: string; state: string }>;
+  presence: Array<{
+    employee_id: string;
+    state: string;
+    last_heartbeat_at?: string | null;
+    active_work_count?: number;
+    delivery_mode?: string;
+  }>;
+  deliveries?: RoomDeliveryReceipt[];
 }
 
 export function getRoom(orgId: string, roomId: string) {

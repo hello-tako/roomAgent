@@ -1071,6 +1071,20 @@ async function room(c: Ctx): Promise<Response> {
     presence: snapshot.presence.map((item) => ({
       employee_id: item.employeeId,
       state: item.state,
+      ...(item.lastHeartbeatAt !== undefined ? { last_heartbeat_at: item.lastHeartbeatAt } : {}),
+      ...(item.activeWorkCount !== undefined ? { active_work_count: item.activeWorkCount } : {}),
+      ...(item.deliveryMode !== undefined ? { delivery_mode: item.deliveryMode } : {}),
+    })),
+    deliveries: (snapshot.deliveries ?? []).map((d) => ({
+      seq: d.seq,
+      event_id: d.eventId,
+      employee_id: d.employeeId,
+      status: d.status,
+      detail: d.detail,
+      sla_deadline_at: d.slaDeadlineAt,
+      sla_breached_at: d.slaBreachedAt,
+      reassigned_to: d.reassignedTo,
+      updated_at: d.updatedAt,
     })),
   });
 }
