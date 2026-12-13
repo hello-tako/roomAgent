@@ -1,24 +1,11 @@
 import { ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { getHuman } from "../api/session";
 import { BRAND_URLS } from "../shared/constants";
 import { Badge } from "../shared/ui";
 
 const API_URL = BRAND_URLS.API_URL;
-
-function getStoredHumanSession(): { orgId: string; token: string } | null {
-  try {
-    const raw = window.localStorage.getItem("kumiro_session");
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { orgId?: string; token?: string };
-    if (parsed.orgId && parsed.token) {
-      return { orgId: parsed.orgId, token: parsed.token };
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return null;
-}
 
 export function McpOAuthConsentPage() {
   const [params] = useSearchParams();
@@ -40,7 +27,7 @@ export function McpOAuthConsentPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = getStoredHumanSession();
+  const session = getHuman();
 
   useEffect(() => {
     if (!clientId || !redirectUri) return;
@@ -200,7 +187,7 @@ export function McpDeviceApprovePage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = getStoredHumanSession();
+  const session = getHuman();
 
   async function submitDevice(decision: "approve" | "deny") {
     if (!session) {

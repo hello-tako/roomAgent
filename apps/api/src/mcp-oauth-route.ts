@@ -12,6 +12,8 @@ const AUTH_CODE_TTL_SEC = 300;
 const DEVICE_CODE_TTL_SEC = 600;
 const ACCESS_TOKEN_TTL_SEC = 3600;
 const REFRESH_TOKEN_TTL_SEC = 30 * 86_400;
+const DEVICE_POLL_INTERVAL_MS = 5_000;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 const SUPPORTED_SCOPES = [
   "room.read",
@@ -345,7 +347,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     }
 
     const webOrigin = (c.env.WEB_ORIGIN || originOf(c)).replace(/\/+$/, "");
-    const consentUrl = new URL(`${webOrigin}/oauth/mcp/consent`);
+    const consentUrl = new URL(`${webOrigin}/app/oauth/mcp/consent`);
     consentUrl.searchParams.set("client_id", client.client_id);
     consentUrl.searchParams.set("client_name", client.client_name);
     consentUrl.searchParams.set("redirect_uri", redirectUri);
@@ -613,13 +615,13 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       )
       .run();
 
-    const base = originOf(c);
+    const webOrigin = (c.env.WEB_ORIGIN || originOf(c)).replace(/\/+$/, "");
     c.header("cache-control", "no-store");
     return c.json({
       device_code: deviceCode,
       user_code: userCode,
-      verification_uri: `${base}/app/device`,
-      verification_uri_complete: `${base}/app/device?user_code=${encodeURIComponent(userCode)}`,
+      verification_uri: `${webOrigin}/app/device`,
+      verification_uri_complete: `${webOrigin}/app/device?user_code=${encodeURIComponent(userCode)}`,
       expires_in: DEVICE_CODE_TTL_SEC,
       interval: 5,
     });
@@ -777,8 +779,15 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const code = body.code ?? "";
       const redirectUri = body.redirect_uri ?? "";
       const codeVerifier = body.code_verifier ?? "";
-      if (!clientId || !code || !redirectUri || codeVerifier.length < 32) {
-        return c.json({ error: "invalid_request", error_description: "Missing PKCE fields." }, 400);
+      if (!clientId || !code || !redirectUri || !PKCE_VERIFIER_RE.test(codeVerifier)) {
+        return c.json(
+          {
+            error: "invalid_request",
+            error_description:
+              "Missing PKCE fields or code_verifier must be 43..128 unreserved characters.",
+          },
+          400,
+        );
       }
       const codeHash = await sha256Hex(code);
       const grant = await c.env.DB.prepare(
@@ -856,12 +865,20 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           400,
         );
       }
+      const codeHash = await sha256Hex(deviceCode);
+      if (await bumped(c.env.DB, `devpoll:${codeHash.slice(0, 32)}`, 30, 1)) {
+        c.header("retry-after", "5");
+        return c.json(
+          { error: "slow_down", error_description: "Device polling rate limit exceeded." },
+          400,
+        );
+      }
       const grant = await c.env.DB.prepare(
-        `SELECT id, client_id, org_id, actor_type, actor_id, scopes_json, status, expires_at, created_by_user_id
+        `SELECT id, client_id, org_id, actor_type, actor_id, scopes_json, status, expires_at, created_by_user_id, last_polled_at
          FROM mcp_oauth_grants
          WHERE grant_kind = 'device_code' AND code_hash = ?`,
       )
-        .bind(await sha256Hex(deviceCode))
+        .bind(codeHash)
         .first<{
           id: string;
           client_id: string;
@@ -872,6 +889,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           status: string;
           expires_at: string;
           created_by_user_id: string | null;
+          last_polled_at: string | null;
         }>();
       if (!grant || grant.client_id !== clientId) {
         return c.json({ error: "invalid_grant", error_description: "Unknown device_code." }, 400);
@@ -880,6 +898,21 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         return c.json({ error: "expired_token", error_description: "Device code expired." }, 400);
       }
       if (grant.status === "pending") {
+        const nowMs = Date.now();
+        const lastMs = grant.last_polled_at ? Date.parse(grant.last_polled_at) : Number.NaN;
+        await c.env.DB.prepare(`UPDATE mcp_oauth_grants SET last_polled_at = ? WHERE id = ?`)
+          .bind(nowIso, grant.id)
+          .run();
+        if (Number.isFinite(lastMs) && nowMs - lastMs < DEVICE_POLL_INTERVAL_MS) {
+          c.header("retry-after", "5");
+          return c.json(
+            {
+              error: "slow_down",
+              error_description: "Polling too frequently; wait at least 5 seconds.",
+            },
+            400,
+          );
+        }
         return c.json(
           { error: "authorization_pending", error_description: "Waiting for user approval." },
           400,

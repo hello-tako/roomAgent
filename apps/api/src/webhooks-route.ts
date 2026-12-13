@@ -10,6 +10,39 @@ type Ctx = Context<EnvVars>;
 const CIRCUIT_BREAKER_THRESHOLD = 5;
 const REPLAY_WINDOW_SECONDS = 300;
 const MAX_INBOUND_BODY_BYTES = 65_536;
+const OUTBOUND_TIMEOUT_MS = 5_000;
+const DOH_TIMEOUT_MS = 2_000;
+const OUTBOUND_CONCURRENCY = 4;
+
+export class WebhookKeyMissingError extends Error {
+  constructor() {
+    super("WEBHOOK_ENCRYPTION_KEY_MISSING");
+    this.name = "WebhookKeyMissingError";
+  }
+}
+
+async function fetchWithTimeout(
+  fetcher: typeof fetch,
+  input: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fetcher(input, { ...init, signal: controller.signal }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("WEBHOOK_TIMEOUT"));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 function isPrivateIpv4(octets: number[]): boolean {
   const [a, b] = octets;
@@ -168,9 +201,11 @@ export async function resolveAndAssertSafeWebhookUrl(
   }
   for (const rrType of ["A", "AAAA"] as const) {
     try {
-      const res = await dnsFetcher(
+      const res = await fetchWithTimeout(
+        dnsFetcher,
         `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${rrType}`,
         { headers: { accept: "application/dns-json" }, redirect: "manual" },
+        DOH_TIMEOUT_MS,
       );
       if (!res.ok) continue;
       const json = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
@@ -231,7 +266,7 @@ async function revealSigningSecret(env: Env, stored: string): Promise<string> {
   if (!stored.startsWith("enc:v1:")) return stored;
   const keyMaterial = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
   if (!keyMaterial || keyMaterial.length < 16) {
-    throw new Error("WEBHOOK_ENCRYPTION_KEY_MISSING");
+    throw new WebhookKeyMissingError();
   }
   const [, , ivB64, ctB64] = stored.split(":");
   if (!ivB64 || !ctB64) throw new Error("WEBHOOK_SECRET_CORRUPT");
@@ -306,6 +341,7 @@ export async function dispatchOrgWebhooks(
   eventId: string,
   payload: Record<string, unknown>,
   fetcher: typeof fetch = fetch,
+  timeoutMs: number = OUTBOUND_TIMEOUT_MS,
 ): Promise<{ attempted: number; delivered: number; failed: number; blocked: number }> {
   const rows = await env.DB.prepare(
     `SELECT id, url, signing_secret, events_json, consecutive_failures
@@ -330,103 +366,117 @@ export async function dispatchOrgWebhooks(
     data: payload,
   });
 
+  const matching = rows.results.filter((endpoint) => {
+    try {
+      const parsed: unknown = JSON.parse(endpoint.events_json);
+      if (!Array.isArray(parsed)) return false;
+      const subscribed = parsed.filter((item): item is string => typeof item === "string");
+      return subscribed.includes("*") || subscribed.includes(eventType);
+    } catch {
+      return false;
+    }
+  });
+
   let attempted = 0;
   let delivered = 0;
   let failed = 0;
   let blocked = 0;
+  let cursor = 0;
 
-  for (const endpoint of rows.results) {
-    let subscribed: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(endpoint.events_json);
-      if (Array.isArray(parsed)) {
-        subscribed = parsed.filter((item): item is string => typeof item === "string");
+  const worker = async () => {
+    while (cursor < matching.length) {
+      const endpoint = matching[cursor++];
+      if (!endpoint) break;
+      attempted += 1;
+      const deliveryId = createId("whd");
+      const nowIso = new Date().toISOString();
+      const urlCheck =
+        fetcher === fetch
+          ? await resolveAndAssertSafeWebhookUrl(endpoint.url, fetcher)
+          : assertSafeWebhookUrl(endpoint.url);
+      if (!urlCheck.ok) {
+        blocked += 1;
+        await env.DB.prepare(
+          `INSERT INTO webhook_deliveries
+             (id, org_id, endpoint_id, event_id, event_type, status, last_error, created_at)
+           VALUES (?, ?, ?, ?, ?, 'blocked_ssrf', ?, ?)`,
+        )
+          .bind(deliveryId, orgId, endpoint.id, eventId, eventType, urlCheck.reason, nowIso)
+          .run();
+        continue;
       }
-    } catch {
-      subscribed = [];
-    }
-    if (!subscribed.includes("*") && !subscribed.includes(eventType)) {
-      continue;
-    }
 
-    attempted += 1;
-    const deliveryId = createId("whd");
-    const nowIso = new Date().toISOString();
-    const urlCheck =
-      fetcher === fetch
-        ? await resolveAndAssertSafeWebhookUrl(endpoint.url, fetcher)
-        : assertSafeWebhookUrl(endpoint.url);
-    if (!urlCheck.ok) {
-      blocked += 1;
-      await env.DB.prepare(
-        `INSERT INTO webhook_deliveries
-           (id, org_id, endpoint_id, event_id, event_type, status, last_error, created_at)
-         VALUES (?, ?, ?, ?, ?, 'blocked_ssrf', ?, ?)`,
-      )
-        .bind(deliveryId, orgId, endpoint.id, eventId, eventType, urlCheck.reason, nowIso)
-        .run();
-      continue;
-    }
+      let httpStatus: number | null = null;
+      let errorMsg: string | null = null;
+      let ok = false;
 
-    const ts = Math.floor(Date.now() / 1000);
-    const plainSecret = await revealSigningSecret(env, endpoint.signing_secret);
-    const sig = await signWebhookPayload(plainSecret, ts, rawBody);
-    let httpStatus: number | null = null;
-    let errorMsg: string | null = null;
-    let ok = false;
+      try {
+        const ts = Math.floor(Date.now() / 1000);
+        const plainSecret = await revealSigningSecret(env, endpoint.signing_secret);
+        const sig = await signWebhookPayload(plainSecret, ts, rawBody);
+        const res = await fetchWithTimeout(
+          fetcher,
+          urlCheck.url.toString(),
+          {
+            method: "POST",
+            redirect: "manual",
+            headers: {
+              "content-type": "application/json",
+              "user-agent": "Kumiro-Webhooks/1.0",
+              "x-kumiro-event": eventType,
+              "x-kumiro-delivery": deliveryId,
+              "x-kumiro-signature-256": sig,
+            },
+            body: rawBody,
+          },
+          timeoutMs,
+        );
+        httpStatus = res.status;
+        if (res.status >= 200 && res.status < 300) {
+          ok = true;
+        } else {
+          errorMsg = `HTTP_${res.status}`;
+        }
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message.slice(0, 200) : "NETWORK_ERROR";
+      }
 
-    try {
-      const res = await fetcher(urlCheck.url.toString(), {
-        method: "POST",
-        redirect: "manual",
-        headers: {
-          "content-type": "application/json",
-          "user-agent": "Kumiro-Webhooks/1.0",
-          "x-kumiro-event": eventType,
-          "x-kumiro-delivery": deliveryId,
-          "x-kumiro-signature-256": sig,
-        },
-        body: rawBody,
-      });
-      httpStatus = res.status;
-      if (res.status >= 200 && res.status < 300) {
-        ok = true;
+      if (ok) {
+        delivered += 1;
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO webhook_deliveries
+               (id, org_id, endpoint_id, event_id, event_type, status, last_http_status, delivered_at, created_at)
+             VALUES (?, ?, ?, ?, ?, 'delivered', ?, ?, ?)`,
+          ).bind(deliveryId, orgId, endpoint.id, eventId, eventType, httpStatus, nowIso, nowIso),
+          env.DB.prepare(
+            `UPDATE webhook_endpoints SET consecutive_failures = 0, updated_at = ? WHERE org_id = ? AND id = ?`,
+          ).bind(nowIso, orgId, endpoint.id),
+        ]);
       } else {
-        errorMsg = `HTTP_${res.status}`;
+        failed += 1;
+        const nextFailures = endpoint.consecutive_failures + 1;
+        const nextStatus =
+          nextFailures >= CIRCUIT_BREAKER_THRESHOLD ? "disabled_circuit" : "active";
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO webhook_deliveries
+               (id, org_id, endpoint_id, event_id, event_type, status, last_http_status, last_error, created_at)
+             VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`,
+          ).bind(deliveryId, orgId, endpoint.id, eventId, eventType, httpStatus, errorMsg, nowIso),
+          env.DB.prepare(
+            `UPDATE webhook_endpoints
+             SET consecutive_failures = ?, status = ?, updated_at = ?
+             WHERE org_id = ? AND id = ?`,
+          ).bind(nextFailures, nextStatus, nowIso, orgId, endpoint.id),
+        ]);
       }
-    } catch (err) {
-      errorMsg = err instanceof Error ? err.message.slice(0, 200) : "NETWORK_ERROR";
     }
+  };
 
-    if (ok) {
-      delivered += 1;
-      await env.DB.batch([
-        env.DB.prepare(
-          `INSERT INTO webhook_deliveries
-             (id, org_id, endpoint_id, event_id, event_type, status, last_http_status, delivered_at, created_at)
-           VALUES (?, ?, ?, ?, ?, 'delivered', ?, ?, ?)`,
-        ).bind(deliveryId, orgId, endpoint.id, eventId, eventType, httpStatus, nowIso, nowIso),
-        env.DB.prepare(
-          `UPDATE webhook_endpoints SET consecutive_failures = 0, updated_at = ? WHERE org_id = ? AND id = ?`,
-        ).bind(nowIso, orgId, endpoint.id),
-      ]);
-    } else {
-      failed += 1;
-      const nextFailures = endpoint.consecutive_failures + 1;
-      const nextStatus = nextFailures >= CIRCUIT_BREAKER_THRESHOLD ? "disabled_circuit" : "active";
-      await env.DB.batch([
-        env.DB.prepare(
-          `INSERT INTO webhook_deliveries
-             (id, org_id, endpoint_id, event_id, event_type, status, last_http_status, last_error, created_at)
-           VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`,
-        ).bind(deliveryId, orgId, endpoint.id, eventId, eventType, httpStatus, errorMsg, nowIso),
-        env.DB.prepare(
-          `UPDATE webhook_endpoints
-           SET consecutive_failures = ?, status = ?, updated_at = ?
-           WHERE org_id = ? AND id = ?`,
-        ).bind(nextFailures, nextStatus, nowIso, orgId, endpoint.id),
-      ]);
-    }
+  const poolSize = Math.min(OUTBOUND_CONCURRENCY, matching.length);
+  if (poolSize > 0) {
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
   }
 
   return { attempted, delivered, failed, blocked };
@@ -888,7 +938,33 @@ export function registerWebhookRoutes(app: ApiApp): void {
     }
 
     const sigHeader = c.req.header("x-kumiro-signature-256");
-    const plainSecret = await revealSigningSecret(c.env, hook.signing_secret);
+    let plainSecret: string;
+    try {
+      plainSecret = await revealSigningSecret(c.env, hook.signing_secret);
+    } catch (err) {
+      if (err instanceof WebhookKeyMissingError) {
+        return c.json(
+          {
+            error: {
+              code: "WEBHOOK_ENCRYPTION_KEY_MISSING",
+              message: "Webhook encryption key is not configured.",
+              request_id: requestId,
+            },
+          },
+          503,
+        );
+      }
+      return c.json(
+        {
+          error: {
+            code: "WEBHOOK_SECRET_UNAVAILABLE",
+            message: "Webhook signing secret could not be decrypted.",
+            request_id: requestId,
+          },
+        },
+        503,
+      );
+    }
     const verified = await verifyWebhookSignature(plainSecret, sigHeader, rawBody);
     if (!verified) {
       return c.json(

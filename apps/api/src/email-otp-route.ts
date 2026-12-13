@@ -208,16 +208,58 @@ export function registerEmailOtpRoutes(app: App): void {
       if (c.env.EMAIL_OTP_WEBHOOK_TOKEN) {
         headers.authorization = `Bearer ${c.env.EMAIL_OTP_WEBHOOK_TOKEN}`;
       }
-      await fetch(c.env.EMAIL_OTP_WEBHOOK_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          email: rawEmail,
-          code,
-          expires_at: expiresAt,
-          purpose,
-        }),
-      }).catch(() => null);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      let delivered = false;
+      let failureDetail = "unknown";
+      try {
+        const res = await fetch(c.env.EMAIL_OTP_WEBHOOK_URL, {
+          method: "POST",
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            email: rawEmail,
+            code,
+            expires_at: expiresAt,
+            purpose,
+          }),
+        });
+        delivered = res.ok;
+        if (!res.ok) failureDetail = `HTTP_${res.status}`;
+      } catch (err) {
+        failureDetail = err instanceof Error ? err.message.slice(0, 120) : "network_error";
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!delivered) {
+        await c.env.DB.prepare(`UPDATE email_otp_challenges SET consumed_at = ? WHERE id = ?`)
+          .bind(new Date().toISOString(), challengeId)
+          .run()
+          .catch((cleanupErr) => {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                scope: "email_otp_delivery_cleanup",
+                challenge_id: challengeId,
+                detail: cleanupErr instanceof Error ? cleanupErr.message.slice(0, 120) : "unknown",
+              }),
+            );
+          });
+        console.error(
+          JSON.stringify({
+            level: "error",
+            scope: "email_otp_delivery_failed",
+            challenge_id: challengeId,
+            detail: failureDetail,
+          }),
+        );
+        return otpError(
+          c,
+          "OTP_DELIVERY_FAILED",
+          "Failed to deliver verification code. Please try again.",
+          503,
+        );
+      }
     } else if (testDeliveryHook && c.env.ENV !== "prod-kumiro") {
       testDeliveryHook({ challengeId, email: rawEmail, code, expiresAt, purpose });
     }

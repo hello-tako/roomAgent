@@ -33,6 +33,12 @@ const QUERIES = [
     sql: `SELECT COUNT(*) AS count FROM artifact_github_state;`,
   },
   {
+    id: "artifact_github_state_duplicate_repo_pr",
+    description:
+      "Duplicate (repo_full_name, pr_number) pairs in artifact_github_state (blocks 0034 V6-compat UNIQUE index)",
+    sql: `SELECT COUNT(*) AS count FROM (SELECT repo_full_name, pr_number FROM artifact_github_state GROUP BY repo_full_name, pr_number HAVING COUNT(*) >= 2);`,
+  },
+  {
     id: "orgs_with_duplicate_pending_checkouts",
     description:
       "Organizations with >= 2 pending billing_checkout_requests rows (blocks 0030 unique partial index)",
@@ -41,7 +47,7 @@ const QUERIES = [
   {
     id: "extra_pending_checkout_rows",
     description:
-      "Excess pending billing_checkout_requests rows to mark expired before applying 0030",
+      "Excess pending billing_checkout_requests rows to mark failed before applying 0030",
     sql: `SELECT COALESCE(SUM(cnt - 1), 0) AS count FROM (SELECT COUNT(*) AS cnt FROM billing_checkout_requests WHERE status = 'pending' GROUP BY org_id HAVING COUNT(*) >= 2);`,
   },
 ];
@@ -84,6 +90,7 @@ for (const q of QUERIES) {
   const count = runReadOnlyQuery(q.sql);
   const isBlocker =
     (q.id === "artifact_github_state_unmapped_org" ||
+      q.id === "artifact_github_state_duplicate_repo_pr" ||
       q.id === "orgs_with_duplicate_pending_checkouts") &&
     count > 0;
   if (isBlocker) blockers += 1;

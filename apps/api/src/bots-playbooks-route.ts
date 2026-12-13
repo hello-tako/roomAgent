@@ -269,22 +269,88 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
     }
 
     const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
-    // L6: Clean up orphan employee if any subsequent provisioning step fails.
-    const cleanupOrphanEmployee = async () => {
-      await c.env.DB.batch([
-        c.env.DB.prepare(`DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?`).bind(
+    let joinedRoomId: string | null = null;
+    // L6: Clean up RoomDO, OrganizationDO, and D1 state if any subsequent provisioning step fails, logging all errors.
+    const cleanupOrphanEmployee = async (failureStage: string, cause?: unknown) => {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          scope: "quick_connect_rollback",
+          request_id: requestId,
+          org_id: orgId,
+          employee_id: createdEmployee.id,
+          stage: failureStage,
+          detail: cause instanceof Error ? cause.message.slice(0, 200) : undefined,
+        }),
+      );
+      if (joinedRoomId) {
+        try {
+          await c.env.ROOM.getByName(`room:${orgId}:${joinedRoomId}`).leave({
+            orgId,
+            roomId: joinedRoomId,
+            actorType: "human",
+            actorId: human.userId,
+            employeeId: createdEmployee.id,
+          });
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              scope: "quick_connect_rollback_room_do",
+              request_id: requestId,
+              org_id: orgId,
+              room_id: joinedRoomId,
+              employee_id: createdEmployee.id,
+              detail: err instanceof Error ? err.message.slice(0, 200) : "unknown",
+            }),
+          );
+        }
+      }
+      try {
+        await orgStub.removeOrphanEmployee({
           orgId,
-          createdEmployee.id,
-        ),
-        c.env.DB.prepare(`DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?`).bind(
-          orgId,
-          createdEmployee.id,
-        ),
-        c.env.DB.prepare(`DELETE FROM employees WHERE org_id = ? AND id = ?`).bind(
-          orgId,
-          createdEmployee.id,
-        ),
-      ]).catch(() => {});
+          actorType: "human",
+          actorId: human.userId,
+          employeeId: createdEmployee.id,
+        });
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            scope: "quick_connect_rollback_org_do",
+            request_id: requestId,
+            org_id: orgId,
+            employee_id: createdEmployee.id,
+            detail: err instanceof Error ? err.message.slice(0, 200) : "unknown",
+          }),
+        );
+      }
+      try {
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?`,
+          ).bind(orgId, createdEmployee.id),
+          c.env.DB.prepare(`DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?`).bind(
+            orgId,
+            createdEmployee.id,
+          ),
+          c.env.DB.prepare(`DELETE FROM employees WHERE org_id = ? AND id = ?`).bind(
+            orgId,
+            createdEmployee.id,
+          ),
+        ]);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            scope: "quick_connect_rollback_d1",
+            request_id: requestId,
+            org_id: orgId,
+            employee_id: createdEmployee.id,
+            detail: err instanceof Error ? err.message.slice(0, 200) : "unknown",
+          }),
+        );
+      }
     };
 
     const adopted = await orgStub.adoptEmployee({
@@ -294,7 +360,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       employeeId: createdEmployee.id,
     });
     if (adopted.decision !== "ALLOW") {
-      await cleanupOrphanEmployee();
+      await cleanupOrphanEmployee(`adopt:${adopted.reason}`);
       return c.json(
         { error: { code: adopted.reason, message: "Bot adoption denied.", request_id: requestId } },
         403,
@@ -304,7 +370,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
     // Assign least-privilege template role (never owner)
     const role = await store.getRoleByCode(orgId, template.defaultRole);
     if (!role) {
-      await cleanupOrphanEmployee();
+      await cleanupOrphanEmployee("role_not_found");
       return c.json(
         {
           error: {
@@ -324,7 +390,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       roleId: role.id,
     });
     if (roleAssigned.decision !== "ALLOW") {
-      await cleanupOrphanEmployee();
+      await cleanupOrphanEmployee(`assign_role:${roleAssigned.reason}`);
       return c.json(
         {
           error: {
@@ -338,7 +404,6 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
     }
 
     // Optionally join the target room
-    let joinedRoomId: string | null = null;
     if (roomId) {
       const joined = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).join({
         orgId,
@@ -348,7 +413,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
         employeeId: createdEmployee.id,
       });
       if (joined.decision !== "ALLOW") {
-        await cleanupOrphanEmployee();
+        await cleanupOrphanEmployee(`room_join:${joined.reason}`);
         return c.json(
           {
             error: {
@@ -415,7 +480,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
         )
         .run();
     } catch (error) {
-      await cleanupOrphanEmployee();
+      await cleanupOrphanEmployee("insert_token", error);
       throw error;
     }
 

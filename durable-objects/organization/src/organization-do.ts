@@ -700,6 +700,31 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return allow(this.policyVersion());
   }
 
+  // L6: Roll back DO state for an orphan employee when quick-connect fails mid-flight.
+  async removeOrphanEmployee(command: SuspendEmployeeCommand): Promise<AuthorityDecision> {
+    const gate = await this.gate(command, "agent.invite");
+    if (gate.decision === "DENY") {
+      return gate;
+    }
+    if (!isId(command.employeeId, "emp")) {
+      return deny("TENANT_BOUNDARY", this.policyVersion());
+    }
+    const applied = this.apply(() => {
+      if (!this.employeeRow(command.employeeId)) {
+        return null;
+      }
+      return this.withVersion(() => {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM employee_roles WHERE employee_id = ?`,
+          command.employeeId,
+        );
+        this.ctx.storage.sql.exec(`DELETE FROM employees WHERE id = ?`, command.employeeId);
+        return () => {};
+      });
+    });
+    return allow(applied ? applied.version : this.policyVersion());
+  }
+
   // A role created after hydration is invisible until its D1 row is copied into authority sqlite.
   async adoptRole(command: ActorCommand & { roleId: string }): Promise<AuthorityDecision> {
     const gate = await this.gate(command, "organization.policy.manage");

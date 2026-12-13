@@ -19,7 +19,7 @@ export default function ConsoleRoutes() {
       <Route path="onboarding" element={<OnboardingPage />} />
       <Route path="checkout" element={<CheckoutPage />} />
       <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
-      <Route path="app/device" element={<McpDeviceApprovePage />} />
+      <Route path="device" element={<McpDeviceApprovePage />} />
 
       <Route element={<ConsoleLayout />}>
         <Route index element={<Navigate to="overview" replace />} />

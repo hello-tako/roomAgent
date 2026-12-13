@@ -1,3 +1,4 @@
+import { buildTaskEvent, sha256Hex } from "@ai-company/domain";
 import { env, exports } from "cloudflare:workers";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,8 +8,14 @@ import {
   registerEmailOtpRoutes,
   setTestOtpDeliveryHook,
 } from "../src/email-otp-route";
-import { assertSafeWebhookUrl, signWebhookPayload } from "../src/webhooks-route";
-import { createStudio, hire, organizationStub, roomStub } from "./helpers";
+import { dispatchA2APushNotifications } from "../src/a2a-route";
+import { handleQueue } from "../src/events/consumer";
+import {
+  assertSafeWebhookUrl,
+  dispatchOrgWebhooks,
+  signWebhookPayload,
+} from "../src/webhooks-route";
+import { artifactStub, createStudio, hire, organizationStub, roomStub, taskStub } from "./helpers";
 
 const otpApp = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
 otpApp.use("*", async (c, next) => {
@@ -703,7 +710,7 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       { redirect: "manual" },
     );
     expect(getAuth.status).toBe(302);
-    expect(getAuth.headers.get("location") ?? "").toContain("/oauth/mcp/consent");
+    expect(getAuth.headers.get("location") ?? "").toContain("/app/oauth/mcp/consent");
 
     const infoRes = await exports.default.fetch(
       `https://api.kumiro.test/oauth/mcp/client-info?client_id=${clientId}&redirect_uri=${encodeURIComponent(cbUri)}`,
@@ -879,16 +886,425 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
     const inv = (await invRes.json()) as { invite_token: string; status: string };
     expect(inv.status).toBe("invited");
 
-    const accRes = await exports.default.fetch("https://api.kumiro.test/v1/invites/accept", {
+    // LOW: /v1/invites/accept requires an authenticated invitee session and checks invite_token first
+    const unauthAcc = await exports.default.fetch("https://api.kumiro.test/v1/invites/accept", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        invite_token: inv.invite_token,
-        email: "eve@example.invalid",
-        user_id: invitee.id,
-      }),
+      body: JSON.stringify({ invite_token: inv.invite_token }),
+    });
+    expect(unauthAcc.status).toBe(401);
+
+    const inviteeOrg = await store.createOrganization({
+      name: "Eve Personal",
+      createdByUserId: invitee.id,
+    });
+    const inviteeSess = await organizationStub(inviteeOrg.id).issueHumanSession({
+      orgId: inviteeOrg.id,
+      actorType: "human",
+      actorId: invitee.id,
+      ttlSeconds: 3600,
+    });
+    if (inviteeSess.decision !== "ALLOW" || !inviteeSess.token) {
+      throw new Error("invitee sess failed");
+    }
+
+    // Invalid token rejected BEFORE session lookup (400 INVITE_INVALID)
+    const badTokAcc = await exports.default.fetch("https://api.kumiro.test/v1/invites/accept", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${inviteeSess.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ invite_token: `kmr_inv_${"0".repeat(48)}` }),
+    });
+    expect(badTokAcc.status).toBe(400);
+
+    // Valid invitee session + valid token succeeds
+    const accRes = await exports.default.fetch("https://api.kumiro.test/v1/invites/accept", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${inviteeSess.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ invite_token: inv.invite_token }),
     });
     expect(accRes.status).toBe(200);
     expect(((await accRes.json()) as { status: string }).status).toBe("active");
+  });
+
+  it("proves PR #59 follow-up audit fixes: H1 V6 INSERT on 0001-0034, M4 device/PKCE/slow_down, M5 timeout + non-blocking queue, L6 DO rollback + log, LOW key & OTP errors", async () => {
+    const { store, org } = await createStudio("Audit Followup Org");
+    const orgStub = organizationStub(org.id);
+    const ownerSess = await orgStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    if (ownerSess.decision !== "ALLOW" || !ownerSess.token) throw new Error("owner sess failed");
+    const room = await store.createRoom(org.id, { name: "Followup Room", departmentId: null });
+    const emp = await hire(store, org.id, "Followup Bot");
+    await orgStub.adoptEmployee({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: emp.id,
+    });
+    const empRole = await store.getRoleByCode(org.id, "employee");
+    if (!empRole) throw new Error("Missing employee role");
+    await orgStub.assignRole({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: emp.id,
+      roleId: empRole.id,
+    });
+    await store.addRoomMember(org.id, room.id, emp.id);
+    const now = new Date().toISOString();
+
+    // 1. H1: Exact V6 Worker INSERT ... ON CONFLICT(repo_full_name, pr_number) (without org_id) works on 0001-0034
+    const createdTask = await taskStub(org.id).execute({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      idempotencyKey: "h1_v6_compat_task",
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "V6 Compat Task",
+      objective: "Verify 0034",
+      roomId: room.id,
+      dependsOn: [],
+    });
+    if (createdTask.decision !== "ALLOW" || !createdTask.taskId) {
+      throw new Error("Failed to create task for H1 test");
+    }
+    const taskId = createdTask.taskId;
+    const putArt = await artifactStub(org.id).put({
+      orgId: org.id,
+      actorType: "employee",
+      actorId: emp.id,
+      idempotencyKey: "h1_v6_compat_art",
+      roomId: room.id,
+      artifactId: null,
+      taskId,
+      mediaType: "text/plain",
+      filename: "pr.txt",
+      checksum: await sha256Hex("pr-ref"),
+      bodyBase64: btoa("pr-ref"),
+    });
+    if (putArt.decision !== "ALLOW" || !putArt.artifactId) {
+      throw new Error("Failed to create artifact for H1 test");
+    }
+    const artId = putArt.artifactId;
+    const v6InsertSql = `INSERT INTO artifact_github_state
+        (artifact_id, repo_full_name, pr_number, head_sha, ci_state, review_state,
+         mergeable, lease_check, violation_paths_json, updated_at)
+      VALUES (?, ?, ?, ?, 'pending', 'unknown', ?, ?, ?, ?)
+      ON CONFLICT(repo_full_name, pr_number) DO UPDATE SET
+        head_sha = excluded.head_sha,
+        ci_state = 'pending',
+        mergeable = excluded.mergeable,
+        lease_check = excluded.lease_check,
+        violation_paths_json = excluded.violation_paths_json,
+        updated_at = excluded.updated_at
+      WHERE artifact_github_state.artifact_id = excluded.artifact_id`;
+    await env.DB.prepare(v6InsertSql)
+      .bind(artId, "acme/v6-compat-repo", 99, "sha-v6-1", 1, "ok", "[]", now)
+      .run();
+    await env.DB.prepare(v6InsertSql)
+      .bind(artId, "acme/v6-compat-repo", 99, "sha-v6-2", 1, "ok", "[]", now)
+      .run();
+    const ghRow = await env.DB.prepare(
+      `SELECT org_id, head_sha FROM artifact_github_state WHERE artifact_id = ?`,
+    )
+      .bind(artId)
+      .first<{ org_id: string; head_sha: string }>();
+    expect(ghRow?.org_id).toBe(org.id);
+    expect(ghRow?.head_sha).toBe("sha-v6-2");
+
+    // 2. M4: Device verification_uri uses WEB_ORIGIN/app/device, PKCE verifier enforces 43..128, polling enforces slow_down
+    const webOriginEnv = {
+      ...env,
+      WEB_ORIGIN: "https://console.kumiro.test",
+      V7_GATEWAY_ENABLED: "1",
+    } as Env;
+    const dummyCtx = {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+    const dcrRes = await worker.fetch(
+      new Request("https://api.kumiro.test/oauth/mcp/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "M4 Client",
+          redirect_uris: ["http://localhost:45556/cb"],
+        }),
+      }),
+      webOriginEnv,
+      dummyCtx,
+    );
+    expect(dcrRes.status).toBe(201);
+    const { client_id: m4ClientId } = (await dcrRes.json()) as { client_id: string };
+
+    const devRes = await worker.fetch(
+      new Request("https://api.kumiro.test/oauth/mcp/device", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ client_id: m4ClientId }).toString(),
+      }),
+      webOriginEnv,
+      dummyCtx,
+    );
+    expect(devRes.status).toBe(200);
+    const devJson = (await devRes.json()) as {
+      device_code: string;
+      verification_uri: string;
+      verification_uri_complete: string;
+    };
+    expect(devJson.verification_uri).toBe("https://console.kumiro.test/app/device");
+    expect(devJson.verification_uri_complete).toMatch(
+      /^https:\/\/console\.kumiro\.test\/app\/device\?user_code=/,
+    );
+
+    // Poll 1 -> authorization_pending; immediate Poll 2 (< 5s) -> slow_down
+    const poll1 = await worker.fetch(
+      new Request("https://api.kumiro.test/oauth/mcp/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          client_id: m4ClientId,
+          device_code: devJson.device_code,
+        }).toString(),
+      }),
+      webOriginEnv,
+      dummyCtx,
+    );
+    expect(((await poll1.json()) as { error: string }).error).toBe("authorization_pending");
+    const poll2 = await worker.fetch(
+      new Request("https://api.kumiro.test/oauth/mcp/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          client_id: m4ClientId,
+          device_code: devJson.device_code,
+        }).toString(),
+      }),
+      webOriginEnv,
+      dummyCtx,
+    );
+    expect(((await poll2.json()) as { error: string }).error).toBe("slow_down");
+
+    // PKCE code_verifier < 43 or > 128 rejected
+    for (const badVerifier of ["a".repeat(42), "a".repeat(129)]) {
+      const badPkce = await worker.fetch(
+        new Request("https://api.kumiro.test/oauth/mcp/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            client_id: m4ClientId,
+            code: "kmr_code_fake",
+            redirect_uri: "http://localhost:45556/cb",
+            code_verifier: badVerifier,
+          }).toString(),
+        }),
+        webOriginEnv,
+        dummyCtx,
+      );
+      expect(badPkce.status).toBe(400);
+      expect(((await badPkce.json()) as { error: string }).error).toBe("invalid_request");
+    }
+
+    // 3. M5: Outbound webhook & A2A push timeout + handleQueue uses ctx.waitUntil (non-blocking)
+    const whId = `whk_${"c".repeat(32)}`;
+    await env.DB.prepare(
+      `INSERT INTO webhook_endpoints (id, org_id, url, description, signing_secret, events_json, status, created_by, created_at, updated_at)
+       VALUES (?, ?, 'https://hooks.kumiro.test/slow', 'Slow', 'whsec_test', '["*"]', 'active', ?, ?, ?)`,
+    )
+      .bind(whId, org.id, org.createdByUserId, now, now)
+      .run();
+    const hangingFetch: typeof fetch = () => new Promise<Response>(() => {});
+    const whTimeoutRes = await dispatchOrgWebhooks(
+      env,
+      org.id,
+      "task.created",
+      "evt_timeout_1",
+      { ok: true },
+      hangingFetch,
+      50,
+    );
+    expect(whTimeoutRes.failed).toBe(1);
+    const whDel = await env.DB.prepare(
+      `SELECT last_error FROM webhook_deliveries WHERE endpoint_id = ? ORDER BY created_at DESC LIMIT 1`,
+    )
+      .bind(whId)
+      .first<{ last_error: string }>();
+    expect(whDel?.last_error).toBe("WEBHOOK_TIMEOUT");
+
+    const a2aId = `a2a_${"d".repeat(32)}`;
+    await env.DB.prepare(
+      `INSERT INTO a2a_tasks (id, org_id, room_id, task_id, employee_id, context_id, state, last_message_json, push_url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'ctx1', 'submitted', '{}', 'https://hooks.kumiro.test/a2a-slow', ?, ?)`,
+    )
+      .bind(a2aId, org.id, room.id, taskId, emp.id, now, now)
+      .run();
+    const a2aTimeoutRes = await dispatchA2APushNotifications(
+      env,
+      org.id,
+      taskId,
+      "task.updated",
+      { ok: true },
+      hangingFetch,
+      50,
+    );
+    expect(a2aTimeoutRes.attempted).toBe(1);
+    expect(a2aTimeoutRes.delivered).toBe(0);
+
+    let waitUntilCalls = 0;
+    let acked = false;
+    const validTaskEvent = buildTaskEvent({
+      command: "create",
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      idempotencyKey: "idem_m5_nonblocking",
+      occurredAt: now,
+      taskId,
+      fromState: null,
+      state: "CREATED",
+      assigneeId: null,
+      roomId: room.id,
+      handoffCount: 0,
+      humanReviewRequired: 0,
+      pauseReason: null,
+      version: 1,
+    });
+    const fakeBatch = {
+      queue: "kumiro-staging-domain-events",
+      messages: [
+        {
+          id: "msg_m5_1",
+          timestamp: new Date(),
+          attempts: 1,
+          body: validTaskEvent,
+          ack: () => {
+            acked = true;
+          },
+          retry: () => {},
+        },
+      ],
+    } as unknown as MessageBatch<unknown>;
+    await handleQueue(fakeBatch, { ...env, V7_GATEWAY_ENABLED: "1" } as Env, {
+      waitUntil: (p) => {
+        waitUntilCalls += 1;
+        void Promise.resolve(p).catch(() => {});
+      },
+    });
+    expect(acked).toBe(true);
+    expect(waitUntilCalls).toBe(1);
+
+    // 4. L6: Quick-connect mid-flight failure cleans up both D1 and OrganizationDO state and logs error
+    const beforeCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM employees WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .first<{ cnt: number }>();
+    const errorLogs: string[] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => {
+      errorLogs.push(args.map(String).join(" "));
+    };
+    try {
+      const qcFail = await exports.default.fetch(
+        `https://api.kumiro.test/v1/orgs/${org.id}/bots/quick-connect`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ownerSess.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            template_id: "muse",
+            room_id: `room_${"f".repeat(32)}`,
+          }),
+        },
+      );
+      expect(qcFail.status).toBe(404);
+    } finally {
+      console.error = origErr;
+    }
+    const afterCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM employees WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .first<{ cnt: number }>();
+    expect(afterCount?.cnt).toBe(beforeCount?.cnt);
+    expect(errorLogs.some((line) => line.includes("quick_connect_rollback"))).toBe(true);
+    const rolledBackEmpId = errorLogs
+      .map((line) => {
+        try {
+          return (JSON.parse(line) as { employee_id?: string }).employee_id;
+        } catch {
+          return undefined;
+        }
+      })
+      .find(Boolean);
+    expect(rolledBackEmpId).toMatch(/^emp_/);
+    if (rolledBackEmpId) {
+      const doCheck = await orgStub.describeActor({
+        orgId: org.id,
+        actorType: "employee",
+        actorId: rolledBackEmpId,
+      });
+      expect(doCheck.decision).toBe("DENY");
+    }
+
+    // 5. LOW: Missing WEBHOOK_ENCRYPTION_KEY returns 503 WEBHOOK_ENCRYPTION_KEY_MISSING (not 500)
+    const encHookId = `inh_${"7".repeat(32)}`;
+    await env.DB.prepare(
+      `INSERT INTO inbound_webhook_hooks (id, org_id, room_id, name, signing_secret, target_action, status, created_by, created_at)
+       VALUES (?, ?, ?, 'Encrypted Hook', 'enc:v1:AAAA:BBBB', 'room.message', 'active', ?, ?)`,
+    )
+      .bind(encHookId, org.id, room.id, org.createdByUserId, now)
+      .run();
+    const missingKeyRes = await worker.fetch(
+      new Request(`https://api.kumiro.test/v1/hooks/${encHookId}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-kumiro-signature-256": "t=1,v1=0" },
+        body: JSON.stringify({ text: "hello" }),
+      }),
+      { ...env, V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: "" } as Env,
+      dummyCtx,
+    );
+    expect(missingKeyRes.status).toBe(503);
+    expect(((await missingKeyRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "WEBHOOK_ENCRYPTION_KEY_MISSING",
+    );
+
+    // 6. LOW: Email OTP returns 503 OTP_DELIVERY_FAILED when webhook delivery fails
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("upstream error", { status: 502 })) as typeof fetch;
+    try {
+      const failOtpRes = await otpApp.request(
+        "/auth/email-otp/request",
+        {
+          method: "POST",
+          headers: { ...ipHeader(), "content-type": "application/json" },
+          body: JSON.stringify({ email: "delivery-fail@example.invalid" }),
+        },
+        { ...otpEnv, EMAIL_OTP_WEBHOOK_URL: "https://mail.kumiro.test/send" },
+      );
+      expect(failOtpRes.status).toBe(503);
+      expect(((await failOtpRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "OTP_DELIVERY_FAILED",
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -781,5 +781,7 @@ export default {
     ctx.waitUntil(sweepRecovery(env, event.scheduledTime));
   },
   fetch: app.fetch.bind(app),
-  queue: handleQueue,
+  queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {
+    return handleQueue(batch, env, ctx);
+  },
 };

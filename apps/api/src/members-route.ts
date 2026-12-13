@@ -301,9 +301,25 @@ export function registerHumanMemberRoutes(app: App): void {
     );
   });
 
-  // L4: Accept a pending workspace invitation (invitee authenticates with user_id + invite_token).
+  // LOW/L4: Accept a pending workspace invitation.
+  // Requires an authenticated human session of the invitee and validates invite_token first.
   app.post("/v1/invites/accept", async (c) => {
     const requestId = c.get("requestId");
+    const auth = c.req.header("authorization") ?? "";
+    const bearerToken = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!/^hum_[0-9a-f]{64}$/.test(bearerToken)) {
+      return c.json(
+        {
+          error: {
+            code: "SESSION_INVALID",
+            message: "Human session is required to accept an invitation.",
+            request_id: requestId,
+          },
+        },
+        401,
+      );
+    }
+
     let body: unknown;
     try {
       body = await c.req.json();
@@ -323,14 +339,12 @@ export function registerHumanMemberRoutes(app: App): void {
     }
     const rec = body as Record<string, unknown>;
     const rawToken = typeof rec.invite_token === "string" ? rec.invite_token.trim() : "";
-    const email = typeof rec.email === "string" ? rec.email.trim().toLowerCase() : "";
-    const userId = typeof rec.user_id === "string" ? rec.user_id.trim() : "";
-    if (!/^kmr_inv_[0-9a-f]{48}$/.test(rawToken) || !EMAIL_RE.test(email) || !isId(userId, "usr")) {
+    if (!/^kmr_inv_[0-9a-f]{48}$/.test(rawToken)) {
       return c.json(
         {
           error: {
             code: "INVALID_INPUT",
-            message: "Invalid invite acceptance payload.",
+            message: "Valid invite_token is required.",
             request_id: requestId,
           },
         },
@@ -338,30 +352,7 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
-    // Verify the accepting user_id actually owns this verified email.
-    const emailOwned = await c.env.DB.prepare(
-      `SELECT 1 AS ok FROM email_verified_identities WHERE email = ? AND user_id = ?
-       UNION ALL
-       SELECT 1 AS ok FROM oauth_identities WHERE lower(email) = lower(?) AND user_id = ?
-       UNION ALL
-       SELECT 1 AS ok FROM human_identities WHERE lower(email) = lower(?) AND user_id = ? AND status = 'active'
-       LIMIT 1`,
-    )
-      .bind(email, userId, email, userId, email, userId)
-      .first();
-    if (!emailOwned) {
-      return c.json(
-        {
-          error: {
-            code: "INVITE_INVALID",
-            message: "Invitation could not be accepted.",
-            request_id: requestId,
-          },
-        },
-        403,
-      );
-    }
-
+    // Check invite_token first before any session/email lookups.
     const nowIso = new Date().toISOString();
     const invite = await c.env.DB.prepare(
       `SELECT id, org_id, email_hash, role, invited_by_user_id, status, expires_at
@@ -379,12 +370,7 @@ export function registerHumanMemberRoutes(app: App): void {
         expires_at: string;
       }>();
 
-    if (
-      !invite ||
-      invite.status !== "pending" ||
-      invite.expires_at <= nowIso ||
-      invite.email_hash !== (await sha256Hex(email))
-    ) {
+    if (!invite || invite.status !== "pending" || invite.expires_at <= nowIso) {
       return c.json(
         {
           error: {
@@ -394,6 +380,63 @@ export function registerHumanMemberRoutes(app: App): void {
           },
         },
         400,
+      );
+    }
+
+    // Authenticate the invitee's active human session.
+    const sessionRow = await c.env.DB.prepare(
+      `SELECT s.user_id
+       FROM human_sessions s
+       LEFT JOIN human_identities i ON i.id = s.identity_id
+       WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+       LIMIT 1`,
+    )
+      .bind(await sha256Hex(bearerToken), nowIso)
+      .first<{ user_id: string }>();
+    if (!sessionRow || !isId(sessionRow.user_id, "usr")) {
+      return c.json(
+        {
+          error: {
+            code: "SESSION_INVALID",
+            message: "Human session is not valid.",
+            request_id: requestId,
+          },
+        },
+        401,
+      );
+    }
+    const userId = sessionRow.user_id;
+
+    // Verify the authenticated session user actually owns a verified email matching invite.email_hash.
+    const verifiedEmails = await c.env.DB.prepare(
+      `SELECT lower(email) AS email FROM email_verified_identities WHERE user_id = ?
+       UNION
+       SELECT lower(email) AS email FROM oauth_identities WHERE user_id = ? AND email IS NOT NULL
+       UNION
+       SELECT lower(email) AS email FROM human_identities WHERE user_id = ? AND status = 'active' AND email IS NOT NULL`,
+    )
+      .bind(userId, userId, userId)
+      .all<{ email: string }>();
+
+    let emailMatches = false;
+    for (const row of verifiedEmails.results ?? []) {
+      const normalized = row.email?.trim().toLowerCase() ?? "";
+      if (normalized && (await sha256Hex(normalized)) === invite.email_hash) {
+        emailMatches = true;
+        break;
+      }
+    }
+    if (!emailMatches) {
+      return c.json(
+        {
+          error: {
+            code: "INVITE_INVALID",
+            message: "Invitation does not match the signed-in account.",
+            request_id: requestId,
+          },
+        },
+        403,
       );
     }
 

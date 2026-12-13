@@ -132,6 +132,10 @@
     {
       "name": "0033_v7_audit_hardening.sql",
       "sha256": "e27d758fa6e72ff6c1f54c2d9453f55d4758c9bd42b94d7fdfb076c3c2ffdf56"
+    },
+    {
+      "name": "0034_v7_v6_compat_and_hardening.sql",
+      "sha256": "aadd4b78bfb5e274f04b10f186a2003aa2dcf95c00f988da7738c931b48b2c9e"
     }
   ]
 }

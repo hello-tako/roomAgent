@@ -369,7 +369,33 @@ export function registerA2ARoutes(app: ApiApp): void {
   });
 }
 
-/** M5: Dispatch real A2A push notifications for linked tasks when domain events occur. */
+const A2A_PUSH_TIMEOUT_MS = 5_000;
+const A2A_PUSH_CONCURRENCY = 4;
+
+async function fetchA2AWithTimeout(
+  fetcher: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fetcher(url, { ...init, signal: controller.signal }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("A2A_PUSH_TIMEOUT"));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** M5: Dispatch real A2A push notifications for linked tasks with 5s timeout and bounded concurrency. */
 export async function dispatchA2APushNotifications(
   env: Env,
   orgId: string,
@@ -377,6 +403,7 @@ export async function dispatchA2APushNotifications(
   eventType: string,
   payload: Record<string, unknown>,
   fetcher: typeof fetch = fetch,
+  timeoutMs: number = A2A_PUSH_TIMEOUT_MS,
 ): Promise<{ attempted: number; delivered: number }> {
   const rows = await env.DB.prepare(
     `SELECT id, push_url, context_id, state
@@ -387,38 +414,54 @@ export async function dispatchA2APushNotifications(
     .bind(orgId, taskId)
     .all<{ id: string; push_url: string; context_id: string | null; state: string }>();
 
+  const targets = rows.results ?? [];
   let attempted = 0;
   let delivered = 0;
+  let cursor = 0;
   const nowIso = new Date().toISOString();
 
-  for (const row of rows.results ?? []) {
-    const safe = assertSafeWebhookUrl(row.push_url);
-    if (!safe.ok) continue;
-    attempted += 1;
-    try {
-      const res = await fetcher(safe.url.toString(), {
-        method: "POST",
-        redirect: "manual",
-        headers: {
-          "content-type": "application/json",
-          "user-agent": "Kumiro-A2A/1.0",
-          "x-kumiro-a2a-event": eventType,
-        },
-        body: JSON.stringify({
-          id: row.id,
-          contextId: row.context_id,
-          task_id: taskId,
-          event: eventType,
-          timestamp: nowIso,
-          data: payload,
-        }),
-      });
-      if (res.status >= 200 && res.status < 300) {
-        delivered += 1;
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const row = targets[cursor++];
+      if (!row) break;
+      const safe = assertSafeWebhookUrl(row.push_url);
+      if (!safe.ok) continue;
+      attempted += 1;
+      try {
+        const res = await fetchA2AWithTimeout(
+          fetcher,
+          safe.url.toString(),
+          {
+            method: "POST",
+            redirect: "manual",
+            headers: {
+              "content-type": "application/json",
+              "user-agent": "Kumiro-A2A/1.0",
+              "x-kumiro-a2a-event": eventType,
+            },
+            body: JSON.stringify({
+              id: row.id,
+              contextId: row.context_id,
+              task_id: taskId,
+              event: eventType,
+              timestamp: nowIso,
+              data: payload,
+            }),
+          },
+          timeoutMs,
+        );
+        if (res.status >= 200 && res.status < 300) {
+          delivered += 1;
+        }
+      } catch {
+        // Best-effort push; never blocks core event processing.
       }
-    } catch {
-      // Best-effort push; never blocks core event processing.
     }
+  };
+
+  const poolSize = Math.min(A2A_PUSH_CONCURRENCY, targets.length);
+  if (poolSize > 0) {
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
   }
   return { attempted, delivered };
 }

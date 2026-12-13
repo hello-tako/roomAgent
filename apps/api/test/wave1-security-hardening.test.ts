@@ -560,14 +560,14 @@ describe("Wave 1 security & protocol hardening", () => {
 
     await env.DB.prepare(
       `INSERT INTO artifact_github_state (artifact_id, org_id, repo_full_name, pr_number, head_sha, updated_at)
-       VALUES (?, ?, 'shared/repo', 42, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?)`,
+       VALUES (?, ?, 'org-a/repo', 42, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?)`,
     )
       .bind(artA, studioA.org.id, now)
       .run();
 
     await env.DB.prepare(
       `INSERT INTO artifact_github_state (artifact_id, org_id, repo_full_name, pr_number, head_sha, updated_at)
-       VALUES (?, ?, 'shared/repo', 42, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?)`,
+       VALUES (?, ?, 'org-b/repo', 42, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?)`,
     )
       .bind(artB, studioB.org.id, now)
       .run();
