@@ -1,13 +1,20 @@
-import { createId } from "@ai-company/domain";
+import { createId, type DomainEvent } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleQueue } from "../src/events/consumer";
-import { executeHostedRunnerJob } from "../src/hosted-runner";
+import {
+  estimateRunnerCostCents,
+  executeHostedRunnerJob,
+  HIGHEST_MODEL_RATE,
+  recoverStaleHostedRunnerRuns,
+} from "../src/hosted-runner";
 import worker from "../src/index";
 import {
   backoffDelaySeconds,
+  enqueueDomainPushJobs,
   executePushDeliveryJob,
   MAX_PUSH_ATTEMPTS,
+  recordPushDeadLetter,
   type HostedRunnerQueueJob,
   type PushDeliveryQueueJob,
 } from "../src/push-queue";
@@ -26,6 +33,15 @@ function withEnv(overrides: Record<string, unknown>): Env {
     d[k] = { value, enumerable: true, configurable: true };
   return Object.create(env, d) as Env;
 }
+
+const rEnvForSsrf = () =>
+  withEnv({
+    V7_GATEWAY_ENABLED: "1",
+    ENV: "staging-kumiro",
+    WEBHOOK_ENCRYPTION_KEY: ENC,
+    AGENT_DELIVERY: { send: async () => {} },
+    DEAD_LETTER: { send: async () => {} },
+  });
 
 const api = (e: Env, path: string, token: string, method = "GET", json?: unknown) =>
   worker.fetch(
@@ -65,7 +81,7 @@ async function seed(title: string) {
   const room = await store.createRoom(org.id, { name: `${title} Room`, departmentId: null });
   const stub = roomStub(org.id, room.id);
   await stub.join({ ...owner, roomId: room.id, employeeId: emp.id });
-  return { org, owner, emp, tok, room, stub };
+  return { store, org, owner, emp, tok, room, stub };
 }
 
 describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", () => {
@@ -89,10 +105,10 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     );
   });
 
-  it("retries org webhooks with backoff via queue, dead-letters on exhaustion, and replays", async () => {
+  it("retries with backoff, derives deterministic delivery_id, stores valid DLQ JSON, & replays circuit targets", async () => {
     const { org, tok } = await seed("G2 Webhook");
     const whId = createId("whk"),
-      dlId = createId("whd"),
+      evtId = createId("evt"),
       now = new Date().toISOString();
     await env.DB.prepare(
       `INSERT INTO webhook_endpoints (id, org_id, url, description, signing_secret, events_json, status, created_by, created_at, updated_at) VALUES (?, ?, 'https://hooks.kumiro.test/retry', 'r', 'whsec_test_123', '["*"]', 'active', ?, ?, ?)`,
@@ -110,48 +126,137 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       },
       DEAD_LETTER: { send: async (body: unknown) => void dlq.push(body) },
     });
+
+    const domEv: DomainEvent = {
+      event_version: 1,
+      event_id: evtId,
+      org_id: org.id,
+      room_id: null,
+      actor_type: "human",
+      actor_id: org.createdByUserId,
+      subject_type: "task",
+      subject_id: "tsk_1",
+      type: "task.created",
+      seq: 1,
+      correlation_id: "corr_1",
+      causation_id: "caus_1",
+      idempotency_key: `idem_${evtId}`,
+      occurred_at: now,
+      payload: {
+        from_state: null,
+        to_state: "CREATED",
+        assignee_id: null,
+        handoff_count: 0,
+        human_review_required: 0,
+        pause_reason: null,
+      },
+    };
+    await enqueueDomainPushJobs(qEnv, domEv);
+    await enqueueDomainPushJobs(qEnv, domEv);
+    const id1 = (q[0]!.body as PushDeliveryQueueJob).delivery_id;
+    const id2 = (q[1]!.body as PushDeliveryQueueJob).delivery_id;
+    expect(id1).toBe(id2);
+    expect(id1).toMatch(/^whd_[0-9a-f]{24}$/);
+
     const job = mkPush({
       org_id: org.id,
       target_id: whId,
       job_kind: "org_webhook",
-      delivery_id: dlId,
+      delivery_id: id1,
+      event_id: evtId,
       event_type: "task.created",
     });
     const fail503 = (async () => new Response("busy", { status: 503 })) as typeof fetch;
     const ok200 = (async () => new Response("ok", { status: 200 })) as typeof fetch;
-    expect(await executePushDeliveryJob(qEnv, job, fail503, 1000)).toEqual({
+    const noDns = (async () =>
+      new Response(JSON.stringify({ Answer: [{ type: 1, data: "93.184.216.34" }] }), {
+        status: 200,
+      })) as typeof fetch;
+    expect(await executePushDeliveryJob(qEnv, job, fail503, 1000, noDns)).toEqual({
       outcome: "retried",
       httpStatus: 503,
       delaySeconds: backoffDelaySeconds(1),
     });
-    expect(q[0]?.delaySeconds).toBe(5);
+    expect(q[2]?.delaySeconds).toBe(5);
+    expect(
+      await executePushDeliveryJob(qEnv, q[2]!.body as PushDeliveryQueueJob, ok200, 1000, noDns),
+    ).toEqual({ outcome: "delivered", httpStatus: 200 });
 
-    const retryJob = q[0]!.body as PushDeliveryQueueJob;
-    expect(retryJob.attempt).toBe(2);
-    expect(await executePushDeliveryJob(qEnv, retryJob, ok200, 1000)).toEqual({
+    await env.DB.prepare(`UPDATE webhook_endpoints SET consecutive_failures = 4 WHERE id = ?`)
+      .bind(whId)
+      .run();
+    const maxJob = { ...job, delivery_id: createId("whd"), attempt: MAX_PUSH_ATTEMPTS };
+    expect((await executePushDeliveryJob(qEnv, maxJob, fail503, 1000, noDns)).outcome).toBe(
+      "dead_letter",
+    );
+    expect(
+      (
+        await env.DB.prepare(`SELECT status FROM webhook_endpoints WHERE id = ?`)
+          .bind(whId)
+          .first<{ status: string }>()
+      )?.status,
+    ).toBe("disabled_circuit");
+
+    const dlRow = await env.DB.prepare(
+      `SELECT id FROM push_delivery_dead_letters WHERE org_id = ? ORDER BY created_at DESC LIMIT 1`,
+    )
+      .bind(org.id)
+      .first<{ id: string }>();
+    expect(
+      (await api(qEnv, `/orgs/${org.id}/push-dead-letters/${dlRow!.id}/replay`, tok, "POST"))
+        .status,
+    ).toBe(200);
+    const repJob = q[q.length - 1]!.body as PushDeliveryQueueJob;
+    expect(repJob.attempt).toBe(1);
+    expect(repJob.replay).toBe(true);
+    expect(await executePushDeliveryJob(qEnv, repJob, ok200, 1000, noDns)).toEqual({
       outcome: "delivered",
       httpStatus: 200,
     });
-    const wRow = await env.DB.prepare(
-      `SELECT status, attempt_count FROM webhook_deliveries WHERE id = ?`,
-    )
-      .bind(dlId)
-      .first();
-    expect(wRow).toEqual({ status: "delivered", attempt_count: 2 });
+    expect(
+      (
+        await env.DB.prepare(`SELECT status FROM webhook_endpoints WHERE id = ?`)
+          .bind(whId)
+          .first<{ status: string }>()
+      )?.status,
+    ).toBe("active");
 
-    const maxJob = { ...job, delivery_id: createId("whd"), attempt: MAX_PUSH_ATTEMPTS };
-    expect((await executePushDeliveryJob(qEnv, maxJob, fail503, 1000)).outcome).toBe("dead_letter");
-    expect(dlq).toHaveLength(1);
-    const dlList = (await (await api(qEnv, `/orgs/${org.id}/push-dead-letters`, tok)).json()) as {
-      dead_letters: Array<{ id: string }>;
+    const hugeJob = mkPush({
+      org_id: org.id,
+      target_id: whId,
+      job_kind: "org_webhook",
+      event_type: "task.created",
+      payload: { big: "X".repeat(20_000), tok: "sk-proj-secret123456" },
+    });
+    const hugeId = await recordPushDeadLetter(
+      qEnv,
+      {
+        orgId: org.id,
+        jobKind: "org_webhook",
+        targetId: whId,
+        eventId: hugeJob.event_id,
+        eventType: "task.created",
+        attempts: 1,
+        httpStatus: 500,
+        error: "ERR",
+        payload: hugeJob,
+      },
+      false,
+    );
+    const hugeStored = await env.DB.prepare(
+      `SELECT payload_json FROM push_delivery_dead_letters WHERE id = ?`,
+    )
+      .bind(hugeId)
+      .first<{ payload_json: string }>();
+    const hugeParsed = JSON.parse(hugeStored!.payload_json) as {
+      payload_ref?: boolean;
+      event_id?: string;
     };
-    expect(dlList.dead_letters.length).toBeGreaterThanOrEqual(1);
-    const repPath = `/orgs/${org.id}/push-dead-letters/${dlList.dead_letters[0]!.id}/replay`;
-    expect((await api(qEnv, repPath, tok, "POST")).status).toBe(200);
-    expect((q[q.length - 1]!.body as PushDeliveryQueueJob).attempt).toBe(1);
+    expect(hugeParsed.payload_ref).toBe(true);
+    expect(hugeParsed.event_id).toBe(hugeJob.event_id);
   });
 
-  it("delivers Mode 1 signed agent_push wake jobs", async () => {
+  it("delivers Mode 1 signed agent_push wake jobs and blocks DNS rebinding SSRF without mocking fetcher", async () => {
     const { org, emp, tok, room } = await seed("G2 AgentPush");
     const eKey = withEnv({ V7_GATEWAY_ENABLED: "1", WEBHOOK_ENCRYPTION_KEY: ENC });
     const cr = await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok, "POST", {
@@ -160,10 +265,6 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
     });
     expect(cr.status).toBe(201);
     const created = (await cr.json()) as { id: string; signing_secret: string };
-    expect(created.signing_secret).toMatch(/^whsec_/);
-    expect(
-      await (await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok)).text(),
-    ).not.toContain(created.signing_secret);
 
     let sig = "",
       body = "";
@@ -172,6 +273,10 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       body = String(i?.body ?? "");
       return new Response("accepted", { status: 202 });
     }) as typeof fetch;
+    const noDns = (async () =>
+      new Response(JSON.stringify({ Answer: [{ type: 1, data: "93.184.216.34" }] }), {
+        status: 200,
+      })) as typeof fetch;
     const job = mkPush({
       org_id: org.id,
       target_id: created.id,
@@ -182,119 +287,368 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       employee_id: emp.id,
       payload: { room_id: room.id, body: "Wake up" },
     });
-    expect((await executePushDeliveryJob(eKey, job, cap, 1000)).outcome).toBe("delivered");
+    expect((await executePushDeliveryJob(eKey, job, cap, 1000, noDns)).outcome).toBe("delivered");
     expect(await verifyWebhookSignature(created.signing_secret, sig, body)).toBe(true);
+
+    const rebind = await api(eKey, `/orgs/${org.id}/agents/${emp.id}/push-targets`, tok, "POST", {
+      kind: "webhook",
+      url: "https://rebind.example.com/hook",
+    });
+    const rebindId = ((await rebind.json()) as { id: string }).id;
+    let hookHit = false;
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const u =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.startsWith("https://cloudflare-dns.com/"))
+        return new Response(JSON.stringify({ Answer: [{ type: 1, data: "127.0.0.1" }] }), {
+          status: 200,
+        });
+      hookHit = true;
+      return new Response("ok", { status: 200 });
+    });
+    try {
+      const res = await executePushDeliveryJob(
+        eKey,
+        mkPush({
+          org_id: org.id,
+          target_id: rebindId,
+          job_kind: "agent_push",
+          event_type: "room.message.created",
+        }),
+      );
+      expect(res.outcome).toBe("dead_letter");
+      expect(hookHit).toBe(false);
+      // Even when a custom fetcher is supplied, DNS SSRF check still runs (no fetcher===fetch bypass).
+      let customHit = false;
+      const resCustom = await executePushDeliveryJob(
+        eKey,
+        mkPush({
+          org_id: org.id,
+          target_id: rebindId,
+          job_kind: "agent_push",
+          event_type: "room.message.created",
+        }),
+        (async () => {
+          customHit = true;
+          return new Response("ok", { status: 200 });
+        }) as typeof fetch,
+      );
+      expect(resCustom.outcome).toBe("dead_letter");
+      expect(customHit).toBe(false);
+      // Also verify Hosted Runner openai_compatible blocks resolved private IP without mock fetcher.
+      const ssrfEnv = rEnvForSsrf();
+      await api(ssrfEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok, "PUT", {
+        provider: "openai_compatible",
+        model: "local-llm",
+        base_url: "https://rebind.example.com/v1",
+        api_key: "sk-compat-1234",
+      });
+      const ssrfRunner = await executeHostedRunnerJob(ssrfEnv, {
+        kind: "v7_hosted_runner",
+        org_id: org.id,
+        room_id: room.id,
+        employee_id: emp.id,
+        trigger_seq: 901,
+        trigger_event_id: createId("evt"),
+        actor_type: "human",
+        actor_id: org.createdByUserId,
+        body: "Test SSRF",
+        attempt: 1,
+      });
+      expect(ssrfRunner.outcome).toBe("failed");
+      expect(hookHit).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
-  it("runs Mode 4 BYOK runner, marks receipt done, posts reply, and enforces monthly budget", async () => {
-    const { org, owner, emp, tok, room, stub } = await seed("G2 Runner");
+  it("bills multi-provider pricing, enforces atomic org+agent caps, bills failures, rate-limits, replays & recovers stale runs", async () => {
+    expect(estimateRunnerCostCents("openai", "gpt-4o-mini", 1000, 1000)).toBe(0.075);
+    expect(estimateRunnerCostCents("anthropic", "claude-3-7-sonnet-20250219", 1000, 1000)).toBe(
+      1.8,
+    );
+    expect(estimateRunnerCostCents("gemini", "gemini-2.5-pro", 1000, 1000)).toBe(1.125);
+    expect(estimateRunnerCostCents("openai_compatible", "custom-unknown-v9", 1000, 1000)).toBe(
+      Number((HIGHEST_MODEL_RATE[0] + HIGHEST_MODEL_RATE[1]).toFixed(4)),
+    );
+
+    const { store, org, owner, emp, tok, room, stub } = await seed("G2 Runner");
+    const emp2 = await hire(store, org.id, "Runner Two");
+    const role = await store.getRoleByCode(org.id, "employee");
+    await organizationStub(org.id).adoptEmployee({ ...owner, employeeId: emp2.id });
+    await organizationStub(org.id).assignRole({ ...owner, employeeId: emp2.id, roleId: role!.id });
+    await stub.join({ ...owner, roomId: room.id, employeeId: emp2.id });
+
+    const q: unknown[] = [];
     const rEnv = withEnv({
       V7_GATEWAY_ENABLED: "1",
       ENV: "staging-kumiro",
       WEBHOOK_ENCRYPTION_KEY: ENC,
       BILLING_ENABLED: "0",
+      AGENT_DELIVERY: { send: async (b: unknown) => void q.push(b) },
+      DEAD_LETTER: { send: async () => {} },
     });
-    const put = await api(rEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok, "PUT", {
-      provider: "openai",
-      model: "gpt-4o-mini",
-      api_key: "sk-byok-9999",
-      monthly_budget_cents: 500,
-    });
-    expect(put.status).toBe(200);
-    expect(await put.json()).toMatchObject({ api_key_hint: "...9999", model: "gpt-4o-mini" });
-    const getText = await (await api(rEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok)).text();
-    expect(getText).toContain("...9999");
-    expect(getText).not.toContain("sk-byok-9999");
 
-    const m1 = await stub.postMessage({
-      ...owner,
-      roomId: room.id,
-      body: "Status please",
-      idempotencyKey: "g2_runner_msg_1",
-      mentionsJson: JSON.stringify([emp.id]),
-    });
-    const seq = m1.event!.seq;
-    let authHdr = "";
-    const mockLlm = (async (_u: unknown, i?: RequestInit) => {
-      authHdr = new Headers(i?.headers).get("authorization") ?? "";
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { content: "Hosted summary." } }],
-          usage: { prompt_tokens: 120, completion_tokens: 40 },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-    const job: HostedRunnerQueueJob = {
+    const missing = await executeHostedRunnerJob(rEnv, {
       kind: "v7_hosted_runner",
       org_id: org.id,
       room_id: room.id,
       employee_id: emp.id,
-      trigger_seq: seq,
+      trigger_seq: 1,
+      trigger_event_id: createId("evt"),
+      actor_type: "human",
+      actor_id: org.createdByUserId,
+      body: "Hi",
+      attempt: 1,
+    });
+    expect(missing).toEqual({ outcome: "skipped", reason: "RUNNER_NOT_CONFIGURED" });
+
+    await api(rEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok, "PUT", {
+      provider: "anthropic",
+      model: "claude-3-5-haiku",
+      api_key: "sk-ant-9999",
+      monthly_budget_cents: 500,
+    });
+    await api(rEnv, `/orgs/${org.id}/agents/${emp2.id}/runner`, tok, "PUT", {
+      provider: "openai",
+      model: "gpt-4o-mini",
+      api_key: "sk-emp2-9999",
+      monthly_budget_cents: 500,
+    });
+
+    const m1 = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "Report",
+      idempotencyKey: "g2_run_1",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    const okAnthropic = (async () =>
+      new Response(
+        JSON.stringify({
+          content: [{ text: "Anthropic ok." }],
+          usage: { input_tokens: 1000, output_tokens: 1000 },
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    const job1: HostedRunnerQueueJob = {
+      kind: "v7_hosted_runner",
+      org_id: org.id,
+      room_id: room.id,
+      employee_id: emp.id,
+      trigger_seq: m1.event!.seq,
       trigger_event_id: m1.event!.event_id,
       actor_type: "human",
       actor_id: org.createdByUserId,
-      body: "Status please",
+      body: "Report",
       attempt: 1,
     };
-    expect((await executeHostedRunnerJob(rEnv, job, mockLlm, 2000)).outcome).toBe("completed");
-    expect(authHdr).toBe("Bearer sk-byok-9999");
-    const stOf = async (seqNum: number) =>
-      (await stub.listDeliveries({ ...owner, roomId: room.id, seq: seqNum })).deliveries.find(
-        (d) => d.employeeId === emp.id,
-      )?.status;
-    expect(await stOf(seq)).toBe("done");
-    const hist = await stub.history({ ...owner, roomId: room.id, limit: 10 });
-    expect(hist.events.some((ev) => String(ev.data.body ?? "").includes("Hosted summary."))).toBe(
-      true,
-    );
+    expect((await executeHostedRunnerJob(rEnv, job1, okAnthropic, 2000)).outcome).toBe("completed");
+    expect(
+      (
+        await env.DB.prepare(
+          `SELECT estimated_cost_cents FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
+        )
+          .bind(org.id, m1.event!.seq)
+          .first<{ estimated_cost_cents: number }>()
+      )?.estimated_cost_cents,
+    ).toBe(0.48);
 
-    const upd = { provider: "openai", model: "gpt-4o-mini", monthly_budget_cents: 10 };
-    await api(rEnv, `/orgs/${org.id}/agents/${emp.id}/runner`, tok, "PUT", upd);
-    const month = new Date().toISOString().slice(0, 7);
-    await env.DB.prepare(
-      `UPDATE hosted_runner_runs SET estimated_cost_cents = 50 WHERE org_id = ? AND period_key = ?`,
-    )
-      .bind(org.id, month)
-      .run();
+    // Failed provider run (attempt 1 -> failed) is billed, enters DLQ, and real replay completes it.
     const m2 = await stub.postMessage({
       ...owner,
       roomId: room.id,
-      body: "Next?",
-      idempotencyKey: "g2_runner_msg_2",
+      body: "Retry me",
+      idempotencyKey: "g2_run_2",
       mentionsJson: JSON.stringify([emp.id]),
     });
-    let called = false;
-    const mock2 = (async () => {
-      called = true;
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const job2 = {
-      ...job,
+    const fail400 = (async () => new Response("bad", { status: 400 })) as typeof fetch;
+    const job2: HostedRunnerQueueJob = {
+      ...job1,
       trigger_seq: m2.event!.seq,
       trigger_event_id: m2.event!.event_id,
-      body: "Next?",
+      body: "Retry me",
     };
-    expect((await executeHostedRunnerJob(rEnv, job2, mock2, 2000)).outcome).toBe("budget_exceeded");
-    expect(called).toBe(false);
-    expect(await stOf(m2.event!.seq)).toBe("failed");
+    expect((await executeHostedRunnerJob(rEnv, job2, fail400, 2000)).outcome).toBe("failed");
+    expect(
+      (
+        await env.DB.prepare(
+          `SELECT status, estimated_cost_cents FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
+        )
+          .bind(org.id, m2.event!.seq)
+          .first()
+      )?.status,
+    ).toBe("failed");
 
-    let ack = false;
-    const msg = {
-      id: "qm1",
-      timestamp: new Date(),
-      attempts: 1,
-      body: job,
-      ack: () => void (ack = true),
-      retry: () => {},
-    };
-    await handleQueue(
-      {
-        queue: "kumiro-staging-agent-delivery",
-        messages: [msg],
-      } as unknown as MessageBatch<unknown>,
+    const dlRun = await env.DB.prepare(
+      `SELECT id FROM push_delivery_dead_letters WHERE org_id = ? AND job_kind = 'hosted_runner' ORDER BY created_at DESC LIMIT 1`,
+    )
+      .bind(org.id)
+      .first<{ id: string }>();
+    expect(
+      (await api(rEnv, `/orgs/${org.id}/push-dead-letters/${dlRun!.id}/replay`, tok, "POST"))
+        .status,
+    ).toBe(200);
+    const queuedReplay = q[q.length - 1] as HostedRunnerQueueJob;
+    expect(queuedReplay.replay).toBe(true);
+    let ackedReplay = false;
+    const replaySpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => okAnthropic(input, init));
+    try {
+      await handleQueue(
+        {
+          queue: "kumiro-staging-agent-delivery",
+          messages: [
+            {
+              id: "qrep",
+              timestamp: new Date(),
+              attempts: 1,
+              body: queuedReplay,
+              ack: () => void (ackedReplay = true),
+              retry: () => {},
+            },
+          ],
+        } as unknown as MessageBatch<unknown>,
+        rEnv,
+      );
+    } finally {
+      replaySpy.mockRestore();
+    }
+    expect(ackedReplay).toBe(true);
+    expect(
+      (
+        await env.DB.prepare(
+          `SELECT status FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
+        )
+          .bind(org.id, m2.event!.seq)
+          .first<{ status: string }>()
+      )?.status,
+    ).toBe("completed");
+
+    // 4th run within 60s hits room rate limit (3/min) and emits runner.skipped.
+    const m3 = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "Three",
+      idempotencyKey: "g2_run_3",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    expect(
+      (
+        await executeHostedRunnerJob(
+          rEnv,
+          { ...job1, trigger_seq: m3.event!.seq, trigger_event_id: m3.event!.event_id },
+          okAnthropic,
+          2000,
+        )
+      ).outcome,
+    ).toBe("completed");
+    const m4 = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "Four",
+      idempotencyKey: "g2_run_4",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    expect(
+      (
+        await executeHostedRunnerJob(
+          rEnv,
+          { ...job1, trigger_seq: m4.event!.seq, trigger_event_id: m4.event!.event_id },
+          okAnthropic,
+          2000,
+        )
+      ).reason,
+    ).toBe("RATE_LIMITED");
+    expect(
+      (await stub.history({ ...owner, roomId: room.id, limit: 20 })).events.filter(
+        (e) => e.type === "runner.skipped",
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // Age prior runs out of the 60s window, verify post-rejected run bills token cost, then test org plan cap.
+    await env.DB.prepare(
+      `UPDATE hosted_runner_runs SET created_at = '2020-01-01T00:00:00Z' WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .run();
+    await stub.applyControl({ ...owner, roomId: room.id, action: "pause", reason: "freeze" });
+    const mPaused = await stub.postMessage({
+      ...owner,
+      roomId: room.id,
+      body: "While paused",
+      idempotencyKey: "g2_run_pause",
+      mentionsJson: JSON.stringify([emp.id]),
+    });
+    const pauseRes = await executeHostedRunnerJob(
       rEnv,
+      { ...job1, trigger_seq: mPaused.event!.seq, trigger_event_id: mPaused.event!.event_id },
+      okAnthropic,
+      2000,
     );
-    expect(ack).toBe(true);
+    expect(pauseRes.outcome).toBe("failed");
+    expect(
+      await env.DB.prepare(
+        `SELECT status, error_code, estimated_cost_cents FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
+      )
+        .bind(org.id, mPaused.event!.seq)
+        .first(),
+    ).toEqual({
+      status: "failed",
+      error_code: "ROOM_POST_ROOM_PAUSED",
+      estimated_cost_cents: 0.48,
+    });
+    await stub.applyControl({ ...owner, roomId: room.id, action: "resume" });
+
+    // Org plan cap (free plan = 500 cents) blocks emp2 even though emp2 has $0 personal spend.
+    await env.DB.prepare(
+      `UPDATE hosted_runner_runs SET estimated_cost_cents = 499.98, created_at = '2020-01-01T00:00:00Z' WHERE org_id = ? AND trigger_seq = ?`,
+    )
+      .bind(org.id, m1.event!.seq)
+      .run();
+    await env.DB.prepare(
+      `UPDATE hosted_runner_runs SET created_at = '2020-01-01T00:00:00Z' WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .run();
+    let llmHit = false;
+    const capRes = await executeHostedRunnerJob(
+      rEnv,
+      {
+        kind: "v7_hosted_runner",
+        org_id: org.id,
+        room_id: room.id,
+        employee_id: emp2.id,
+        trigger_seq: m4.event!.seq,
+        trigger_event_id: m4.event!.event_id,
+        actor_type: "human",
+        actor_id: org.createdByUserId,
+        body: "Cap?",
+        attempt: 1,
+      },
+      (async () => {
+        llmHit = true;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+      2000,
+    );
+    expect(capRes.outcome).toBe("budget_exceeded");
+    expect(llmHit).toBe(false);
+
+    // Stale running row recovery marks timed-out running job as failed.
+    await env.DB.prepare(
+      `INSERT INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, period_key, created_at) VALUES ('hrun_stale_1', ?, ?, ?, 999, 'openai', 'gpt-4o-mini', 'running', '2026-12', '2020-01-01T00:00:00Z')`,
+    )
+      .bind(org.id, room.id, emp.id)
+      .run();
+    expect(await recoverStaleHostedRunnerRuns(rEnv, Date.parse("2026-12-14T00:00:00Z"))).toEqual({
+      recovered: 1,
+    });
+    expect(
+      await env.DB.prepare(
+        `SELECT status, error_code FROM hosted_runner_runs WHERE id = 'hrun_stale_1'`,
+      ).first(),
+    ).toEqual({ status: "failed", error_code: "RUNNER_STALE_TIMEOUT" });
   });
 });

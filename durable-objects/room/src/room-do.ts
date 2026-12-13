@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
-import { redactSecrets, createId, isId, type TaskCommandName } from "@ai-company/domain";
+import { redactSecrets, createId, isId, sha256Hex, type TaskCommandName } from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
 import type { TaskDO } from "@ai-company/task";
 import {
@@ -3303,12 +3303,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
         .bind(orgId, ...targets)
         .all<{ id: string; employee_id: string }>();
       for (const t of pushRows.results ?? []) {
+        const deliveryId = `whd_${(await sha256Hex(`${eventId}:${t.id}`)).slice(0, 24)}`;
         await this.env.AGENT_DELIVERY.send({
           kind: "v7_push_delivery",
           job_kind: "agent_push",
           org_id: orgId,
           target_id: t.id,
-          delivery_id: createId("whd"),
+          delivery_id: deliveryId,
           event_id: eventId,
           event_type: "room.message.created",
           room_id: roomId,

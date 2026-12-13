@@ -22,16 +22,56 @@ import {
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 export type RunnerProvider = "openai" | "anthropic" | "gemini" | "openai_compatible";
 const PROVIDERS = new Set<RunnerProvider>(["openai", "anthropic", "gemini", "openai_compatible"]);
+const STALE_RUNNER_MS = 120_000;
+
+// Cents per 1K tokens [input, output]. Longest prefix match; unpriced/custom models use HIGHEST_MODEL_RATE.
+const MODEL_PRICING: ReadonlyArray<readonly [string, readonly [number, number]]> = [
+  ["anthropic:claude-opus-4", [1.5, 7.5]],
+  ["anthropic:claude-3-7-sonnet", [0.3, 1.5]],
+  ["anthropic:claude-3-5-sonnet", [0.3, 1.5]],
+  ["anthropic:claude-3-5-haiku", [0.08, 0.4]],
+  ["openai:gpt-4o-mini", [0.015, 0.06]],
+  ["openai:gpt-4o", [0.25, 1.0]],
+  ["openai:o3-mini", [0.11, 0.44]],
+  ["gemini:gemini-2.5-flash", [0.015, 0.06]],
+  ["gemini:gemini-2.5-pro", [0.125, 1.0]],
+];
+export const HIGHEST_MODEL_RATE: readonly [number, number] = [1.5, 7.5];
+
+export function estimateRunnerCostCents(
+  provider: RunnerProvider,
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+): number {
+  const key = `${provider}:${model.trim().toLowerCase()}`;
+  const matched =
+    MODEL_PRICING.find(([prefix]) => key.startsWith(prefix))?.[1] ?? HIGHEST_MODEL_RATE;
+  const raw =
+    (Math.max(0, promptTokens) * matched[0] + Math.max(0, completionTokens) * matched[1]) / 1000;
+  return Number(Math.max(0.01, raw).toFixed(4));
+}
 
 const SQL = {
   getActive: `SELECT id, provider, model, base_url, api_key_enc, system_prompt, max_tokens, monthly_budget_cents FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
   getAdmin: `SELECT id, employee_id, provider, model, base_url, api_key_hint, system_prompt, max_tokens, monthly_budget_cents, status, created_at, updated_at FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ?`,
-  recentRuns: `SELECT COUNT(*) AS cnt FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND status = 'completed' AND created_at >= ?`,
-  insertRun: `INSERT OR IGNORE INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, period_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
-  getRun: `SELECT id, status FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
-  monthUsage: `SELECT COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cents), 0) AS cost_cents FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status = 'completed'`,
-  completeRun: `UPDATE hosted_runner_runs SET status = 'completed', prompt_tokens = ?, completion_tokens = ?, estimated_cost_cents = ?, completed_at = ? WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
-  endRun: `UPDATE hosted_runner_runs SET status = ?, error_code = ?, completed_at = ? WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
+  recentRuns: `SELECT COUNT(*) AS cnt FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND status IN ('running', 'completed', 'failed') AND created_at >= ?`,
+  reserveRun: `INSERT INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, prompt_tokens, completion_tokens, estimated_cost_cents, period_key, created_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, 'running', 0, 0, ?, ?, ?
+    WHERE NOT EXISTS (SELECT 1 FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?)
+      AND (SELECT COUNT(*) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) < ?
+      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?
+      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?`,
+  reclaimRun: `UPDATE hosted_runner_runs
+    SET status = 'running', estimated_cost_cents = ?, error_code = NULL, created_at = ?, completed_at = NULL
+    WHERE id = ? AND status = ?
+      AND (SELECT COUNT(*) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) < ?
+      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) + ? <= ?
+      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) + ? <= ?`,
+  getRun: `SELECT id, status, created_at FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
+  orgMonthUsage: `SELECT COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cents), 0) AS cost_cents FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')`,
+  empMonthUsage: `SELECT COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cents), 0) AS cost_cents FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')`,
+  settleRun: `UPDATE hosted_runner_runs SET status = ?, prompt_tokens = ?, completion_tokens = ?, estimated_cost_cents = ?, error_code = ?, completed_at = ? WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
   upsertRunner: `INSERT INTO hosted_agent_runners (id, org_id, employee_id, provider, model, base_url, api_key_enc, api_key_hint, system_prompt, max_tokens, monthly_budget_cents, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(org_id, employee_id) DO UPDATE SET provider = excluded.provider, model = excluded.model, base_url = excluded.base_url, api_key_enc = excluded.api_key_enc, api_key_hint = excluded.api_key_hint, system_prompt = excluded.system_prompt, max_tokens = excluded.max_tokens, monthly_budget_cents = excluded.monthly_budget_cents, status = excluded.status, updated_at = excluded.updated_at`,
 } as const;
 
@@ -42,12 +82,12 @@ export function hostedRunnerPlanCaps(ent: Entitlement) {
   return { maxRunsPerMonth: 50, maxBudgetCents: 500 };
 }
 
-const errRes = (error: string, status: number | null = null) => ({
+const errRes = (error: string, status: number | null = null, pt = 0, ct = 0) => ({
   ok: false as const,
   status,
   reply: "",
-  pt: 0,
-  ct: 0,
+  pt,
+  ct,
   error,
 });
 
@@ -103,6 +143,7 @@ async function callByok(
   maxTokens: number,
   fetcher: typeof fetch,
   timeoutMs: number,
+  dnsFetcher: typeof fetch,
 ) {
   const sys =
     sysPrompt.trim() || "You are an AI team agent in a Kumiro room. Reply concisely and helpfully.";
@@ -139,9 +180,7 @@ async function callByok(
       if (provider === "openai_compatible") {
         const safe = !baseUrl
           ? { ok: false as const, reason: "MISSING_BASE_URL" }
-          : fetcher === fetch
-            ? await resolveAndAssertSafeWebhookUrl(baseUrl, fetcher)
-            : assertSafeWebhookUrl(baseUrl);
+          : await resolveAndAssertSafeWebhookUrl(baseUrl, dnsFetcher);
         if (!safe.ok) return errRes(safe.reason);
         url = `${safe.url.toString().replace(/\/$/, "")}/chat/completions`;
       }
@@ -157,54 +196,36 @@ async function callByok(
     const parsed = parseProvider(provider, (await res.json()) as Record<string, unknown>);
     return parsed.reply
       ? { ok: true as const, status: res.status, ...parsed, error: "" }
-      : errRes("EMPTY_MODEL_RESPONSE", res.status);
+      : errRes("EMPTY_MODEL_RESPONSE", res.status, parsed.pt, parsed.ct);
   } catch (err) {
     return errRes(err instanceof Error ? err.message.slice(0, 120) : "PROVIDER_ERROR");
   }
 }
 
+export async function recoverStaleHostedRunnerRuns(
+  env: Env,
+  nowMs = Date.now(),
+  staleMs = STALE_RUNNER_MS,
+): Promise<{ recovered: number }> {
+  const cutoff = new Date(nowMs - staleMs).toISOString();
+  const at = new Date(nowMs).toISOString();
+  const res = await env.DB.prepare(
+    `UPDATE hosted_runner_runs SET status = 'failed', error_code = 'RUNNER_STALE_TIMEOUT', completed_at = ? WHERE status = 'running' AND created_at <= ?`,
+  )
+    .bind(at, cutoff)
+    .run();
+  return { recovered: res.meta.changes ?? 0 };
+}
+
 export async function executeHostedRunnerJob(
   env: Env,
   job: HostedRunnerQueueJob,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = (...a) => globalThis.fetch(...a),
   timeoutMs = 25_000,
+  dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ) {
   if (job.actor_type === "employee" && job.actor_id === job.employee_id)
     return { outcome: "skipped" as const };
-  const runner = await env.DB.prepare(SQL.getActive).bind(job.org_id, job.employee_id).first<{
-    id: string;
-    provider: RunnerProvider;
-    model: string;
-    base_url: string | null;
-    api_key_enc: string;
-    system_prompt: string;
-    max_tokens: number;
-    monthly_budget_cents: number;
-  }>();
-  if (!runner) return { outcome: "skipped" as const };
-
-  const recent = await env.DB.prepare(SQL.recentRuns)
-    .bind(job.org_id, job.room_id, new Date(Date.now() - 60_000).toISOString())
-    .first<{ cnt: number }>();
-  if ((recent?.cnt ?? 0) >= 3) return { outcome: "skipped" as const };
-
-  const nowIso = new Date().toISOString();
-  const periodKey = nowIso.slice(0, 7);
-  const runKey = [job.org_id, job.room_id, job.employee_id, job.trigger_seq] as const;
-  const ins = await env.DB.prepare(SQL.insertRun)
-    .bind(makeG2Id("hrun"), ...runKey, runner.provider, runner.model, periodKey, nowIso)
-    .run();
-  if (!ins.meta.changes) {
-    const ex = await env.DB.prepare(SQL.getRun)
-      .bind(...runKey)
-      .first<{ id: string; status: string }>();
-    if (!ex || ex.status === "completed" || job.attempt === 1)
-      return { outcome: "duplicate" as const };
-    await env.DB.prepare(`UPDATE hosted_runner_runs SET status = 'running' WHERE id = ?`)
-      .bind(ex.id)
-      .run();
-  }
-
   const stub = env.ROOM.getByName(`room:${job.org_id}:${job.room_id}`);
   const actor = {
     orgId: job.org_id,
@@ -216,27 +237,147 @@ export async function executeHostedRunnerJob(
     stub
       .ackDelivery({ ...actor, seq: job.trigger_seq, status, ...(detail ? { detail } : {}) })
       .catch(() => {});
-  const finishErr = async (status: "budget_exceeded" | "failed", code: string, detail: string) => {
-    await env.DB.prepare(SQL.endRun)
-      .bind(status, code.slice(0, 120), new Date().toISOString(), ...runKey)
-      .run();
-    await ack("failed", redactSecrets(detail).slice(0, 200));
+  const emitSkip = async (reason: string, detail: string) => {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        scope: "v7_hosted_runner_skipped",
+        org_id: job.org_id,
+        room_id: job.room_id,
+        employee_id: job.employee_id,
+        trigger_seq: job.trigger_seq,
+        reason,
+      }),
+    );
+    await ack("failed", detail);
+    await stub
+      .emitSystemEvent({
+        orgId: job.org_id,
+        roomId: job.room_id,
+        type: "runner.skipped",
+        data: {
+          employee_id: job.employee_id,
+          trigger_seq: job.trigger_seq,
+          reason,
+          detail: redactSecrets(detail).slice(0, 200),
+          at: new Date().toISOString(),
+        },
+      })
+      .catch(() => {});
   };
 
+  const runner = await env.DB.prepare(SQL.getActive).bind(job.org_id, job.employee_id).first<{
+    id: string;
+    provider: RunnerProvider;
+    model: string;
+    base_url: string | null;
+    api_key_enc: string;
+    system_prompt: string;
+    max_tokens: number;
+    monthly_budget_cents: number;
+  }>();
+  if (!runner) {
+    await emitSkip("RUNNER_NOT_CONFIGURED", "No active hosted runner configured for agent.");
+    return { outcome: "skipped" as const, reason: "RUNNER_NOT_CONFIGURED" };
+  }
+
+  const recent = await env.DB.prepare(SQL.recentRuns)
+    .bind(job.org_id, job.room_id, new Date(Date.now() - 60_000).toISOString())
+    .first<{ cnt: number }>();
+  if ((recent?.cnt ?? 0) >= 3) {
+    await emitSkip("RATE_LIMITED", "Room hosted runner rate limit (3 runs/min) reached.");
+    return { outcome: "skipped" as const, reason: "RATE_LIMITED" };
+  }
+
+  const nowMs = Date.now(),
+    nowIso = new Date(nowMs).toISOString(),
+    periodKey = nowIso.slice(0, 7);
+  const runKey = [job.org_id, job.room_id, job.employee_id, job.trigger_seq] as const;
   const caps = hostedRunnerPlanCaps(await resolveEntitlement(env, job.org_id));
-  const usage = await env.DB.prepare(SQL.monthUsage)
-    .bind(job.org_id, job.employee_id, periodKey)
-    .first<{ runs: number; cost_cents: number }>();
-  if (
-    (usage?.runs ?? 0) >= caps.maxRunsPerMonth ||
-    (usage?.cost_cents ?? 0) >= Math.min(runner.monthly_budget_cents, caps.maxBudgetCents)
-  ) {
-    await finishErr(
-      "budget_exceeded",
-      "BUDGET_EXCEEDED",
-      "Hosted runner budget or plan run limit reached",
-    );
-    return { outcome: "budget_exceeded" as const };
+  const reservedCents = estimateRunnerCostCents(
+    runner.provider,
+    runner.model,
+    Math.ceil((runner.system_prompt.length + (job.body?.length ?? 0)) / 4) + 128,
+    runner.max_tokens,
+  );
+
+  const ins = await env.DB.prepare(SQL.reserveRun)
+    .bind(
+      makeG2Id("hrun"),
+      ...runKey,
+      runner.provider,
+      runner.model,
+      reservedCents,
+      periodKey,
+      nowIso,
+      ...runKey,
+      job.org_id,
+      periodKey,
+      caps.maxRunsPerMonth,
+      job.org_id,
+      periodKey,
+      reservedCents,
+      caps.maxBudgetCents,
+      job.org_id,
+      job.employee_id,
+      periodKey,
+      reservedCents,
+      runner.monthly_budget_cents,
+    )
+    .run();
+
+  if (!ins.meta.changes) {
+    const ex = await env.DB.prepare(SQL.getRun)
+      .bind(...runKey)
+      .first<{ id: string; status: string; created_at: string }>();
+    if (!ex) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO hosted_runner_runs (id, org_id, room_id, employee_id, trigger_seq, provider, model, status, period_key, error_code, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'budget_exceeded', ?, 'BUDGET_EXCEEDED', ?, ?)`,
+      )
+        .bind(makeG2Id("hrun"), ...runKey, runner.provider, runner.model, periodKey, nowIso, nowIso)
+        .run();
+      await emitSkip(
+        "BUDGET_EXCEEDED",
+        "Hosted runner org or agent monthly budget/run limit reached.",
+      );
+      return { outcome: "budget_exceeded" as const };
+    }
+    const stale = ex.status === "running" && Date.parse(ex.created_at) + STALE_RUNNER_MS <= nowMs;
+    const reclaimable =
+      ((ex.status === "failed" || ex.status === "budget_exceeded") &&
+        (job.attempt > 1 || job.replay === true)) ||
+      stale;
+    if (!reclaimable) return { outcome: "duplicate" as const };
+    const rec = await env.DB.prepare(SQL.reclaimRun)
+      .bind(
+        reservedCents,
+        nowIso,
+        ex.id,
+        ex.status,
+        job.org_id,
+        periodKey,
+        ex.id,
+        caps.maxRunsPerMonth,
+        job.org_id,
+        periodKey,
+        ex.id,
+        reservedCents,
+        caps.maxBudgetCents,
+        job.org_id,
+        job.employee_id,
+        periodKey,
+        ex.id,
+        reservedCents,
+        runner.monthly_budget_cents,
+      )
+      .run();
+    if (!rec.meta.changes) {
+      await emitSkip(
+        "BUDGET_EXCEEDED",
+        "Hosted runner org or agent monthly budget/run limit reached on retry/replay.",
+      );
+      return { outcome: "budget_exceeded" as const };
+    }
   }
 
   const beat = (activeWorkCount: number) =>
@@ -264,9 +405,12 @@ export async function executeHostedRunnerJob(
     runner.max_tokens,
     fetcher,
     timeoutMs,
+    dnsFetcher,
   );
-  let errMsg = res.error;
-  let httpStatus = res.status;
+  const settledCost = estimateRunnerCostCents(runner.provider, runner.model, res.pt, res.ct);
+  let errMsg = res.error,
+    httpStatus = res.status;
+
   if (res.ok) {
     const posted = await stub.postMessage({
       ...actor,
@@ -275,20 +419,36 @@ export async function executeHostedRunnerJob(
       replyToSeq: job.trigger_seq,
     });
     if (posted.decision === "ALLOW") {
-      const cost = Number(Math.max(0.01, res.pt * 0.00015 + res.ct * 0.0006).toFixed(4));
-      await env.DB.prepare(SQL.completeRun)
-        .bind(res.pt, res.ct, cost, new Date().toISOString(), ...runKey)
+      await env.DB.prepare(SQL.settleRun)
+        .bind("completed", res.pt, res.ct, settledCost, null, new Date().toISOString(), ...runKey)
         .run();
       await ack("done");
       await beat(0);
-      return { outcome: "completed" as const };
+      return { outcome: "completed" as const, cost_cents: settledCost };
     }
     errMsg = `ROOM_POST_${posted.reason}`;
     httpStatus = null;
   }
 
+  await env.DB.prepare(SQL.settleRun)
+    .bind(
+      "failed",
+      res.pt,
+      res.ct,
+      settledCost,
+      errMsg.slice(0, 120),
+      new Date().toISOString(),
+      ...runKey,
+    )
+    .run();
+  const nonRetryableErr =
+    errMsg.startsWith("SSRF_BLOCKED") ||
+    errMsg === "MISSING_BASE_URL" ||
+    errMsg === "INVALID_URL" ||
+    errMsg === "HTTPS_REQUIRED";
   if (
     !res.ok &&
+    !nonRetryableErr &&
     (res.status === null || res.status === 408 || res.status === 429 || res.status >= 500) &&
     job.attempt < 3
   ) {
@@ -298,7 +458,7 @@ export async function executeHostedRunnerJob(
     );
     return { outcome: "retried" as const };
   }
-  await finishErr("failed", errMsg, errMsg);
+  await ack("failed", redactSecrets(errMsg).slice(0, 200));
   await beat(0);
   await recordPushDeadLetter(env, {
     orgId: job.org_id,
@@ -309,9 +469,9 @@ export async function executeHostedRunnerJob(
     attempts: job.attempt,
     httpStatus,
     error: errMsg,
-    payload: { ...job, body: job.body.slice(0, 500) },
+    payload: { ...job, body: (job.body ?? "").slice(0, 500) },
   });
-  return { outcome: "failed" as const };
+  return { outcome: "failed" as const, cost_cents: settledCost };
 }
 
 export function registerHostedRunnerRoutes(app: ApiApp): void {
@@ -321,9 +481,14 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
     const runner = await c.env.DB.prepare(SQL.getAdmin).bind(auth.orgId, auth.empId).first();
     const caps = hostedRunnerPlanCaps(await resolveEntitlement(c.env, auth.orgId));
     const periodKey = new Date().toISOString().slice(0, 7);
-    const usage = await c.env.DB.prepare(SQL.monthUsage)
-      .bind(auth.orgId, auth.empId, periodKey)
-      .first<{ runs: number; cost_cents: number }>();
+    const [usage, orgUsage] = await Promise.all([
+      c.env.DB.prepare(SQL.empMonthUsage)
+        .bind(auth.orgId, auth.empId, periodKey)
+        .first<{ runs: number; cost_cents: number }>(),
+      c.env.DB.prepare(SQL.orgMonthUsage)
+        .bind(auth.orgId, periodKey)
+        .first<{ runs: number; cost_cents: number }>(),
+    ]);
     return c.json({
       runner: runner ?? null,
       plan_caps: {
@@ -334,6 +499,8 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
         period_key: periodKey,
         runs: usage?.runs ?? 0,
         cost_cents: usage?.cost_cents ?? 0,
+        org_runs: orgUsage?.runs ?? 0,
+        org_cost_cents: orgUsage?.cost_cents ?? 0,
       },
     });
   });
@@ -343,9 +510,9 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
     if (!auth.ok) return auth.response;
     const body = await readJsonObj(c);
     if (!body) return jsonErr(c, 400, "INVALID_INPUT", "Invalid JSON body.");
-    const provider = body.provider as RunnerProvider;
-    const model = typeof body.model === "string" ? body.model.trim() : "";
-    const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+    const provider = body.provider as RunnerProvider,
+      model = typeof body.model === "string" ? body.model.trim() : "",
+      apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
     if (!PROVIDERS.has(provider) || model.length < 1 || model.length > 120)
       return jsonErr(c, 400, "INVALID_INPUT", "Valid provider and model are required.");
 
@@ -371,14 +538,13 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
       apiKey &&
       hostedEnv &&
       (!envExt.WEBHOOK_ENCRYPTION_KEY || envExt.WEBHOOK_ENCRYPTION_KEY.length < 16)
-    ) {
+    )
       return jsonErr(
         c,
         503,
         "RUNNER_ENCRYPTION_NOT_CONFIGURED",
         "Encryption key is not configured.",
       );
-    }
 
     const encKey = apiKey ? await protectSigningSecret(c.env, apiKey) : existing!.api_key_enc;
     const hint = apiKey ? `...${apiKey.slice(-4)}` : existing!.api_key_hint;
@@ -393,8 +559,8 @@ export function registerHostedRunnerRoutes(app: ApiApp): void {
     const systemPrompt =
       typeof body.system_prompt === "string" ? body.system_prompt.trim().slice(0, 2000) : "";
     const status = body.status === "paused" ? "paused" : "active";
-    const id = existing?.id ?? makeG2Id("hrunr");
-    const now = new Date().toISOString();
+    const id = existing?.id ?? makeG2Id("hrunr"),
+      now = new Date().toISOString();
 
     await c.env.DB.prepare(SQL.upsertRunner)
       .bind(

@@ -1,4 +1,4 @@
-import { createId, isId, redactSecrets, type DomainEvent } from "@ai-company/domain";
+import { isId, redactSecrets, sha256Hex, type DomainEvent } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
 import {
@@ -17,6 +17,7 @@ type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
 export const MAX_PUSH_ATTEMPTS = 5;
+const MAX_DLQ_JSON_BYTES = 16_384;
 export type PushJobKind = "org_webhook" | "a2a_push" | "agent_push";
 
 export interface PushDeliveryQueueJob {
@@ -32,6 +33,7 @@ export interface PushDeliveryQueueJob {
   employee_id?: string | null;
   payload: Record<string, unknown>;
   attempt: number;
+  replay?: boolean;
 }
 
 export interface HostedRunnerQueueJob {
@@ -45,6 +47,7 @@ export interface HostedRunnerQueueJob {
   actor_id: string;
   body: string;
   attempt: number;
+  replay?: boolean;
 }
 
 export const isPushDeliveryJob = (b: unknown): b is PushDeliveryQueueJob =>
@@ -57,6 +60,8 @@ export const isPushDeadLetterNotice = (b: unknown): boolean =>
   Boolean(b && typeof b === "object" && (b as { kind?: string }).kind === "v7_push_dead_letter");
 
 export const makeG2Id = (prefix: string) => `${prefix}_${randomHex(16)}`;
+export const deterministicDeliveryId = async (eventId: string, targetId: string) =>
+  `whd_${(await sha256Hex(`${eventId}:${targetId}`)).slice(0, 24)}`;
 export const backoffDelaySeconds = (attempt: number): number =>
   Math.min(300, 5 * 2 ** Math.max(0, attempt - 1));
 const retryable = (st: number | null) => st === null || st === 408 || st === 429 || st >= 500;
@@ -67,6 +72,57 @@ const SQL = {
   lsTgt: `SELECT id, kind, url, status, consecutive_failures, created_at, updated_at FROM agent_push_targets WHERE org_id = ? AND employee_id = ? ORDER BY created_at DESC`,
   lsDl: `SELECT id, job_kind, target_id, event_id, event_type, attempts, last_http_status, last_error, created_at FROM push_delivery_dead_letters WHERE org_id = ? ORDER BY created_at DESC LIMIT 50`,
 } as const;
+
+function deepRedactValue(v: unknown, depth = 0): unknown {
+  if (depth > 8) return "[truncated]";
+  if (typeof v === "string") return redactSecrets(v);
+  if (Array.isArray(v)) return v.map((x) => deepRedactValue(x, depth + 1));
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v)) out[k] = deepRedactValue(val, depth + 1);
+    return out;
+  }
+  return v;
+}
+
+const REPLAY_REF_KEYS = [
+  "kind",
+  "job_kind",
+  "org_id",
+  "target_id",
+  "delivery_id",
+  "event_id",
+  "event_type",
+  "room_id",
+  "seq",
+  "employee_id",
+  "trigger_seq",
+  "trigger_event_id",
+  "actor_type",
+  "actor_id",
+  "attempt",
+  "replay",
+] as const;
+
+export function serializeDeadLetterPayload(payload: unknown): string {
+  const redacted = deepRedactValue(payload);
+  const full = JSON.stringify(redacted);
+  if (full.length <= MAX_DLQ_JSON_BYTES) return full;
+  const rec = (redacted && typeof redacted === "object" ? redacted : {}) as Record<string, unknown>;
+  const ref: Record<string, unknown> = { payload_ref: true, original_bytes: full.length };
+  for (const k of REPLAY_REF_KEYS) if (rec[k] !== undefined) ref[k] = rec[k];
+  if (rec.kind === "v7_push_delivery") {
+    ref.payload = {
+      room_id: rec.room_id ?? null,
+      seq: rec.seq ?? null,
+      event_id: rec.event_id ?? null,
+      payload_ref: true,
+    };
+  } else if (rec.kind === "v7_hosted_runner") {
+    ref.body = typeof rec.body === "string" ? rec.body.slice(0, 500) : "";
+  }
+  return JSON.stringify(ref);
+}
 
 export async function recordPushDeadLetter(
   env: Env,
@@ -85,14 +141,7 @@ export async function recordPushDeadLetter(
 ): Promise<string> {
   const id = makeG2Id("pdl");
   const now = new Date().toISOString();
-  const raw = JSON.stringify(i.payload);
-  const clipped =
-    raw.length <= 4000
-      ? raw
-      : JSON.stringify({ ...(i.payload as Record<string, unknown>), body: "[truncated]" }).slice(
-          0,
-          4000,
-        );
+  const payloadJson = serializeDeadLetterPayload(i.payload);
   await env.DB.prepare(SQL.insDl)
     .bind(
       id,
@@ -104,7 +153,7 @@ export async function recordPushDeadLetter(
       Math.max(1, i.attempts),
       i.httpStatus,
       redactSecrets(i.error).slice(0, 200),
-      redactSecrets(clipped),
+      payloadJson,
       now,
     )
     .run();
@@ -146,7 +195,7 @@ export async function enqueueDomainPushJobs(env: Env, event: DomainEvent): Promi
       job_kind,
       org_id: event.org_id,
       target_id,
-      delivery_id: createId("whd"),
+      delivery_id: await deterministicDeliveryId(event.event_id, target_id),
       event_id: event.event_id,
       event_type: event.type,
       room_id: event.room_id,
@@ -216,8 +265,9 @@ async function upsertOrgDelivery(
 export async function executePushDeliveryJob(
   env: Env,
   job: PushDeliveryQueueJob,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = (...a) => globalThis.fetch(...a),
   timeoutMs = 5_000,
+  dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ) {
   let url: string;
   let secretEnc: string | null = null;
@@ -244,7 +294,10 @@ export async function executePushDeliveryJob(
         consecutive_failures: number;
         status: string;
       }>();
-    if (!r || r.status !== "active") return { outcome: "skipped" as const };
+    const runnable = Boolean(
+      r && (r.status === "active" || (job.replay && r.status === "disabled_circuit")),
+    );
+    if (!r || !runnable) return { outcome: "skipped" as const };
     url = r.url;
     secretEnc = r.signing_secret;
     fails = r.consecutive_failures;
@@ -264,10 +317,7 @@ export async function executePushDeliveryJob(
     });
 
   const nowIso = new Date().toISOString();
-  const check =
-    fetcher === fetch
-      ? await resolveAndAssertSafeWebhookUrl(url, fetcher)
-      : assertSafeWebhookUrl(url);
+  const check = await resolveAndAssertSafeWebhookUrl(url, dnsFetcher);
   if (!check.ok) {
     await upsertOrgDelivery(env, job, "blocked_ssrf", null, check.reason, nowIso);
     await dl(null, check.reason);
@@ -340,7 +390,7 @@ export async function executePushDeliveryJob(
     await upsertOrgDelivery(env, job, "delivered", httpStatus, null, nowIso);
     if (tbl)
       await env.DB.prepare(
-        `UPDATE ${tbl} SET consecutive_failures = 0, updated_at = ? WHERE org_id = ? AND id = ?`,
+        `UPDATE ${tbl} SET consecutive_failures = 0, status = 'active', updated_at = ? WHERE org_id = ? AND id = ?`,
       )
         .bind(nowIso, job.org_id, job.target_id)
         .run();
@@ -476,7 +526,7 @@ export function registerPushTargetRoutes(app: ApiApp): void {
     }
     if (!isPushDeliveryJob(parsed) && !isHostedRunnerJob(parsed))
       return jsonErr(c, 400, "INVALID_INPUT", "Dead-letter payload type cannot be replayed.");
-    await c.env.AGENT_DELIVERY.send({ ...parsed, attempt: 1 });
+    await c.env.AGENT_DELIVERY.send({ ...parsed, attempt: 1, replay: true });
     return c.json({ ok: true, replayed_id: dlId });
   });
 }
