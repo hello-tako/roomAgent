@@ -244,12 +244,12 @@ export function RoomPage() {
   const lastSeq = events.length ? (events[events.length - 1]?.seq ?? 0) : 0;
 
   const mergeIncomingEvents = useCallback((incoming: RoomEvent[]) => {
-    if (incoming.length === 0) return;
+    const timeline = incoming.filter((ev) => ev.type !== "delivery.updated");
+    if (timeline.length === 0) return;
     setEvents((prev) => {
       const seen = new Set(prev.map((e) => e.id));
-      const fresh = incoming.filter((e) => !seen.has(e.id));
-      if (fresh.length === 0) return prev;
-      return [...prev, ...fresh].sort((a, b) => a.seq - b.seq);
+      const fresh = timeline.filter((e) => !seen.has(e.id));
+      return fresh.length === 0 ? prev : [...prev, ...fresh].sort((a, b) => a.seq - b.seq);
     });
   }, []);
 
@@ -537,9 +537,12 @@ export function RoomPage() {
   }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError, quickConnectResult]);
 
   const presenceMap = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, { state: string; deliveryMode?: string }>();
     for (const p of detail?.presence ?? []) {
-      map.set(p.employee_id, p.state);
+      map.set(p.employee_id, {
+        state: p.state,
+        ...(p.delivery_mode ? { deliveryMode: p.delivery_mode } : {}),
+      });
     }
     return map;
   }, [detail?.presence]);
@@ -729,7 +732,9 @@ export function RoomPage() {
             ) : (
               detail.members.map((member) => {
                 const brandId = resolveAgentBrandId(member.display_name);
-                const memberPresence = presenceMap.get(member.employee_id) ?? "offline";
+                const info = presenceMap.get(member.employee_id);
+                const memberPresence = info?.state ?? "offline";
+                const deliveryMode = info?.deliveryMode;
                 return (
                   <div
                     key={member.employee_id}
@@ -741,17 +746,24 @@ export function RoomPage() {
                         <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
                           {member.display_name}
                         </div>
-                        <div className="flex items-center gap-1 font-mono text-[10px] text-[var(--k-text-muted)]">
+                        <div className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-[var(--k-text-muted)]">
                           <span
                             className={`inline-block h-1.5 w-1.5 rounded-full ${
                               memberPresence === "online"
                                 ? "bg-[var(--k-success)]"
-                                : memberPresence === "away"
-                                  ? "bg-[var(--k-warning)]"
-                                  : "bg-[var(--k-text-muted)]/50"
+                                : memberPresence === "overloaded"
+                                  ? "bg-[var(--k-danger)]"
+                                  : memberPresence === "idle" || memberPresence === "away"
+                                    ? "bg-[var(--k-warning)]"
+                                    : "bg-[var(--k-text-muted)]/50"
                             }`}
                           />
                           <span>{memberPresence}</span>
+                          {deliveryMode && (
+                            <span className="rounded bg-[var(--k-bg-elevated)] px-1 text-[9.5px]">
+                              {deliveryMode === "manual" ? "Replies when opened" : deliveryMode}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -873,7 +885,7 @@ export function RoomPage() {
                     <Bot className="h-3.5 w-3.5 text-[var(--k-violet)]" />
                     <span className="font-medium text-[var(--k-text)]">{m.display_name}</span>
                     <span className="ml-auto font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                      {presenceMap.get(m.employee_id) ?? "offline"}
+                      {presenceMap.get(m.employee_id)?.state ?? "offline"}
                     </span>
                   </button>
                 ))}

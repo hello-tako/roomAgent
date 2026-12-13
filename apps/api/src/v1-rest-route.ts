@@ -1,6 +1,13 @@
 import { isId, type TaskCommandName } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import {
+  clampSseDurationMs,
+  createRoomSseResponse,
+  mapPresenceJson,
+  parseSseCursor,
+  saveParticipantMode,
+} from "./sse-stream";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -98,6 +105,19 @@ function buildOpenApiSpec(baseUrl: string): Record<string, unknown> {
           responses: { "200": { description: "Room memory notes" } },
         },
       },
+      ...Object.fromEntries(
+        [
+          ["/v1/rooms/{roomId}/events", "get", "streamRoomEvents", "Stream room events via SSE."],
+          ["/v1/rooms/{roomId}/deliveries", "get", "listRoomDeliveries", "List delivery receipts."],
+          ["/v1/rooms/{roomId}/deliveries/{seq}/ack", "post", "ackRoomDelivery", "Ack delivery."],
+          ["/v1/rooms/{roomId}/heartbeat", "post", "heartbeatRoomPresence", "Update presence."],
+          ["/v1/rooms/{roomId}/presence", "get", "getRoomPresence", "Read room presence."],
+          ["/v1/rooms/{roomId}/sla", "put", "configureRoomSla", "Configure seen-SLA."],
+        ].map(([p, m, id, summary]) => [
+          p,
+          { [m!]: { operationId: id, summary, responses: { "200": { description: "OK" } } } },
+        ]),
+      ),
       "/v1/tasks": {
         get: {
           operationId: "listTasks",
@@ -214,21 +234,79 @@ function buildOpenApiSpec(baseUrl: string): Record<string, unknown> {
   };
 }
 
+function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409, code: string, message: string) {
+  return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
+}
+
 function denyResponse(c: Ctx, reason: string): Response {
-  const status = reason === "NO_SCOPE" || reason === "SUSPENDED_AGENT_DENY" ? 403 : 401;
+  const status =
+    reason === "NOT_FOUND" || reason === "TENANT_BOUNDARY"
+      ? 404
+      : reason === "NO_SCOPE" || reason === "NO_PERMISSION" || reason === "SUSPENDED_AGENT_DENY"
+        ? 403
+        : 401;
   return c.json(
     {
       error: {
         code: reason,
         message:
-          status === 403
-            ? "Token lacks required scope or principal is suspended."
-            : "Valid gateway bearer token is required.",
+          status === 404
+            ? "Room was not found."
+            : status === 403
+              ? "Token lacks required scope or principal is suspended."
+              : "Valid gateway bearer token is required.",
         request_id: c.get("requestId"),
       },
     },
     status,
   );
+}
+
+async function resolveRoomActor(c: Ctx, roomId: string, requiredScope: string) {
+  if (!isId(roomId, "room")) return { ok: false as const, response: denyResponse(c, "NOT_FOUND") };
+  const auth = c.req.header("authorization") ?? "";
+  const raw = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (/^hum_[0-9a-f]{64}$/.test(raw)) {
+    const row = await c.env.DB.prepare(
+      `SELECT org_id FROM rooms WHERE id = ? AND status = 'active'`,
+    )
+      .bind(roomId)
+      .first<{ org_id: string }>();
+    if (!row || !isId(row.org_id, "org"))
+      return { ok: false as const, response: denyResponse(c, "NOT_FOUND") };
+    const v = await c.env.ORGANIZATION.getByName(`org:${row.org_id}`).verifyHumanSession({
+      orgId: row.org_id,
+      token: raw,
+    });
+    if (v.decision !== "ALLOW" || !v.userId)
+      return { ok: false as const, response: denyResponse(c, v.reason) };
+    return { ok: true as const, orgId: row.org_id, actorType: "human" as const, actorId: v.userId };
+  }
+  const p = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope);
+  if (p.decision !== "ALLOW") return { ok: false as const, response: denyResponse(c, p.reason) };
+  return { ok: true as const, orgId: p.orgId, actorType: p.actorType, actorId: p.actorId };
+}
+
+async function openRoomRoute(c: Ctx, requiredScope: string) {
+  const roomId = c.req.param("roomId");
+  const actor = await resolveRoomActor(c, roomId, requiredScope);
+  if (!actor.ok) return actor;
+  return {
+    ok: true as const,
+    base: { orgId: actor.orgId, roomId, actorType: actor.actorType, actorId: actor.actorId },
+    stub: c.env.ROOM.getByName(`room:${actor.orgId}:${roomId}`),
+  };
+}
+
+async function readJsonObj(c: Ctx): Promise<Record<string, unknown> | null> {
+  try {
+    const body = await c.req.json();
+    return body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export function registerV1RestRoutes(app: ApiApp): void {
@@ -443,6 +521,150 @@ export function registerV1RestRoutes(app: ApiApp): void {
       );
     }
     return c.json({ room_id: roomId, notes: memory.notes });
+  });
+
+  app.get("/v1/rooms/:roomId/events", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const snap = await r.stub.snapshot(r.base);
+    if (snap.decision !== "ALLOW") {
+      const st = snap.reason === "TENANT_BOUNDARY" ? 404 : 403;
+      return v1Err(c, st, snap.reason, "Room access denied.");
+    }
+    const ready = {
+      room_id: r.base.roomId,
+      head_seq: snap.headSeq,
+      presence: snap.presence.map(mapPresenceJson),
+    };
+    return createRoomSseResponse({
+      poll: (s, t) => r.stub.waitEvents({ ...r.base, sinceSeq: s, timeoutMs: t, maxEvents: 50 }),
+      sinceSeq: parseSseCursor(c.req.header("last-event-id"), c.req.query("since_seq")),
+      maxDurationMs: clampSseDurationMs(c.req.query("max_duration_ms")),
+      signal: c.req.raw.signal,
+      readyPayload: ready,
+      formatEvent: (ev) => ({ eventName: ev.type, data: ev }),
+    });
+  });
+
+  app.get("/v1/rooms/:roomId/deliveries", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const rq = c.req.query("seq");
+    const rl = Number(c.req.query("limit") ?? "100");
+    const seq = rq && /^\d+$/.test(rq) ? Number(rq) : null;
+    const limit = Number.isInteger(rl) && rl >= 1 && rl <= 200 ? rl : 100;
+    const res = await r.stub.listDeliveries({ ...r.base, seq, limit });
+    if (res.decision !== "ALLOW") {
+      const st = res.reason === "TENANT_BOUNDARY" ? 404 : 403;
+      return v1Err(c, st, res.reason, "Deliveries unavailable.");
+    }
+    const mapRec = (d: (typeof res.deliveries)[number]) => ({
+      seq: d.seq,
+      event_id: d.eventId,
+      employee_id: d.employeeId,
+      status: d.status,
+      detail: d.detail,
+      sla_deadline_at: d.slaDeadlineAt,
+      sla_breached_at: d.slaBreachedAt,
+      reassigned_to: d.reassignedTo,
+      updated_at: d.updatedAt,
+    });
+    const sla = { seen_sla_seconds: res.sla.seenSlaSeconds, auto_reassign: res.sla.autoReassign };
+    return c.json({ room_id: r.base.roomId, sla, deliveries: res.deliveries.map(mapRec) });
+  });
+
+  app.post("/v1/rooms/:roomId/deliveries/:seq/ack", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const seq = Number(c.req.param("seq"));
+    const body = await readJsonObj(c);
+    const st = body?.status;
+    const valid = st === "seen" || st === "working" || st === "done" || st === "failed";
+    if (!Number.isInteger(seq) || seq < 1 || !valid)
+      return v1Err(c, 400, "INVALID_INPUT", "Valid seq and status are required.");
+    const detail = typeof body?.detail === "string" ? body.detail : null;
+    const ack = await r.stub.ackDelivery({ ...r.base, seq, status: st, detail });
+    if (ack.decision !== "ALLOW") {
+      const errSt =
+        ack.reason === "INVALID_TRANSITION" ? 409 : ack.reason === "NOT_FOUND" ? 404 : 403;
+      return v1Err(c, errSt, ack.reason, "Delivery ack rejected.");
+    }
+    return c.json({
+      ok: true,
+      room_id: r.base.roomId,
+      seq,
+      employee_id: r.base.actorId,
+      status: ack.status,
+      updated_at: ack.updatedAt,
+    });
+  });
+
+  app.post("/v1/rooms/:roomId/heartbeat", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const body = await readJsonObj(c);
+    const rs = body?.state;
+    const dm = body?.delivery_mode;
+    const modes = new Set(["push", "stream", "bridge", "hosted_runner", "manual"]);
+    const mode = typeof dm === "string" && modes.has(dm) ? (dm as "stream") : undefined;
+    const state = rs === "idle" || rs === "offline" || rs === "overloaded" ? rs : "online";
+    const aw = typeof body?.active_work_count === "number" ? body.active_work_count : undefined;
+    const hb = await r.stub.heartbeat({
+      ...r.base,
+      state,
+      ...(aw !== undefined ? { activeWorkCount: aw } : {}),
+      ...(mode ? { deliveryMode: mode } : {}),
+    });
+    if (hb.decision !== "ALLOW") return v1Err(c, 403, hb.reason, "Heartbeat rejected.");
+    if (mode)
+      await saveParticipantMode(
+        c.env.DB,
+        r.base.orgId,
+        r.base.roomId,
+        r.base.actorId,
+        mode,
+        hb.lastHeartbeatAt,
+      );
+    return c.json({
+      ok: true,
+      room_id: r.base.roomId,
+      employee_id: r.base.actorId,
+      state: hb.state,
+      active_work_count: hb.activeWorkCount,
+      delivery_mode: hb.deliveryMode,
+      last_heartbeat_at: hb.lastHeartbeatAt,
+    });
+  });
+
+  app.get("/v1/rooms/:roomId/presence", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const snap = await r.stub.snapshot(r.base);
+    if (snap.decision !== "ALLOW") {
+      const st = snap.reason === "TENANT_BOUNDARY" ? 404 : 403;
+      return v1Err(c, st, snap.reason, "Presence unavailable.");
+    }
+    return c.json({ room_id: r.base.roomId, presence: snap.presence.map(mapPresenceJson) });
+  });
+
+  app.put("/v1/rooms/:roomId/sla", async (c) => {
+    const r = await openRoomRoute(c, "room.read");
+    if (!r.ok) return r.response;
+    const body = await readJsonObj(c);
+    if (!body) return v1Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    const seen = typeof body.seen_sla_seconds === "number" ? body.seen_sla_seconds : undefined;
+    const auto = typeof body.auto_reassign === "boolean" ? body.auto_reassign : undefined;
+    const res = await r.stub.configureSla({
+      ...r.base,
+      ...(seen !== undefined ? { seenSlaSeconds: seen } : {}),
+      ...(auto !== undefined ? { autoReassign: auto } : {}),
+    });
+    if (res.decision !== "ALLOW") return v1Err(c, 403, res.reason, "SLA update rejected.");
+    return c.json({
+      room_id: r.base.roomId,
+      seen_sla_seconds: res.seenSlaSeconds,
+      auto_reassign: res.autoReassign,
+    });
   });
 
   app.get("/v1/tasks", async (c) => {

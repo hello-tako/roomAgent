@@ -84,8 +84,38 @@ export interface RoomWaitCommand extends ActorCommand {
 }
 
 export interface RoomPresenceCommand extends ActorCommand {
-  state: "online" | "away" | "offline";
+  state: "online" | "idle" | "away" | "offline" | "overloaded";
 }
+
+export type DeliveryStatus = "delivered" | "seen" | "working" | "done" | "failed";
+export type DeliveryMode = "push" | "stream" | "bridge" | "hosted_runner" | "manual";
+
+export interface RoomDeliveryRecord {
+  seq: number;
+  eventId: string;
+  employeeId: string;
+  status: DeliveryStatus;
+  detail: string | null;
+  slaDeadlineAt: string;
+  slaBreachedAt: string | null;
+  reassignedTo: string | null;
+  updatedAt: string;
+}
+
+type Rec = Record<string, unknown>;
+type RoomHeartbeatCommand = ActorCommand & {
+  state?: "online" | "idle" | "offline" | "overloaded";
+  activeWorkCount?: number;
+  deliveryMode?: DeliveryMode;
+  nowMs?: number;
+};
+type RoomAckDeliveryCommand = ActorCommand & {
+  seq: number;
+  status: "seen" | "working" | "done" | "failed";
+  detail?: string | null;
+};
+type RoomListDeliveriesCommand = ActorCommand & { seq?: number | null; limit?: number };
+type RoomConfigureSlaCommand = ActorCommand & { seenSlaSeconds?: number; autoReassign?: boolean };
 
 export interface RoomMessageCommand extends ActorCommand {
   body: string;
@@ -144,7 +174,28 @@ interface AppliedEvent {
   envelope: RoomEnvelope;
 }
 
-type Presence = "online" | "away" | "offline";
+type Presence = "online" | "idle" | "away" | "offline" | "overloaded";
+
+const DELIVERY_RANK: Record<DeliveryStatus, number> = {
+  delivered: 0,
+  seen: 1,
+  working: 2,
+  done: 3,
+  failed: 3,
+};
+const VALID_DELIVERY_MODES = new Set<DeliveryMode>([
+  "push",
+  "stream",
+  "bridge",
+  "hosted_runner",
+  "manual",
+]);
+const IDLE_DECAY_MS = 90_000;
+const OFFLINE_DECAY_MS = 300_000;
+const asDeliveryMode = (raw: unknown): DeliveryMode =>
+  typeof raw === "string" && VALID_DELIVERY_MODES.has(raw as DeliveryMode)
+    ? (raw as DeliveryMode)
+    : "stream";
 
 interface SocketAttachment {
   authenticated: boolean;
@@ -177,7 +228,14 @@ export interface RoomSnapshot {
   headSeq: number;
   room: { id: string; name: string; status: string } | null;
   members: Array<{ employeeId: string; joinedAt: string }>;
-  presence: Array<{ employeeId: string; state: string }>;
+  presence: Array<{
+    employeeId: string;
+    state: string;
+    lastHeartbeatAt?: string | null;
+    activeWorkCount?: number;
+    deliveryMode?: DeliveryMode;
+  }>;
+  deliveries?: RoomDeliveryRecord[];
   tasks: Array<{
     id: string;
     title: string;
@@ -196,7 +254,7 @@ export interface RoomSnapshot {
 const WS_AUTH_TIMEOUT_MS = 10_000;
 const MAX_WAITERS = 50;
 const MIN_WAIT_TIMEOUT_MS = 100;
-const MAX_WAIT_TIMEOUT_MS = 25_000;
+const MAX_WAIT_TIMEOUT_MS = 55_000;
 
 const TASK_PERMISSION = {
   "task.available": "task.create",
@@ -348,6 +406,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
     }
     await this.flushProjectionOutbox(now);
+    await this.runPresenceDecay(now);
+    await this.runDeliverySlaCheck(now);
     try {
       this.ctx.storage.sql.exec(
         "DELETE FROM agent_rate_events WHERE created_at_ms < ?",
@@ -1228,13 +1288,22 @@ export class RoomDO extends DurableObject<RoomEnv> {
       orgId: command.orgId,
       roomId: command.roomId,
     });
-    if (published.decision === "ALLOW" && !published.duplicate) {
+    if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       if (command.actorType === "employee") {
         this.recordAgentMessageMetrics(command.actorId, nowMs);
       } else {
         this.resetTurnCap();
       }
       await this.maybeSummaryDue(command.orgId, command.roomId);
+      await this.recordInitialDeliveries(
+        command.orgId,
+        command.roomId,
+        command.actorType,
+        command.actorId,
+        published.event,
+        mentionsJson,
+        nowMs,
+      );
       this.ctx.waitUntil(
         this.pushRoomMessageToMembers(
           command.orgId,
@@ -1501,6 +1570,208 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return allow(this.seq());
   }
 
+  private sqlAll<T extends Record<string, SqlStorageValue>>(
+    q: string,
+    ...p: SqlStorageValue[]
+  ): T[] {
+    return this.ctx.storage.sql.exec<T>(q, ...p).toArray();
+  }
+
+  private emitDelivery(
+    seq: number,
+    eventId: string,
+    empId: string,
+    status: DeliveryStatus,
+    extra: Rec,
+  ): void {
+    const data = {
+      target_seq: seq,
+      target_event_id: eventId,
+      employee_id: empId,
+      status,
+      ...extra,
+    };
+    this.broadcast(envelope("delivery.updated", createId("evt"), this.seq(), data));
+  }
+
+  private async openMember(c: ActorCommand, scope = "room.read"): Promise<RoomDecision | null> {
+    const opened = await this.open(c, scope);
+    return opened.decision === "DENY" ? opened : await this.requireMember(c);
+  }
+
+  async heartbeat(cmd: RoomHeartbeatCommand) {
+    const nowMs = typeof cmd.nowMs === "number" ? cmd.nowMs : Date.now();
+    const at = new Date(nowMs).toISOString();
+    const denied = await this.openMember(cmd);
+    if (denied || cmd.actorType !== "employee") {
+      return {
+        ...(denied ?? deny("NO_PERMISSION", this.seq())),
+        state: "offline" as Presence,
+        activeWorkCount: 0,
+        deliveryMode: "stream" as DeliveryMode,
+        lastHeartbeatAt: at,
+      };
+    }
+    const nextState: Presence = cmd.state ?? "online";
+    const w = cmd.activeWorkCount;
+    const prevSql = `SELECT state, active_work_count, delivery_mode FROM presence WHERE employee_id = ?`;
+    const prev = this.sqlAll<{ state: string; active_work_count: number; delivery_mode: string }>(
+      prevSql,
+      cmd.actorId,
+    )[0];
+    const work =
+      typeof w === "number" && Number.isInteger(w)
+        ? Math.max(0, Math.min(100, w))
+        : (prev?.active_work_count ?? 0);
+    const mode = cmd.deliveryMode
+      ? asDeliveryMode(cmd.deliveryMode)
+      : asDeliveryMode(prev?.delivery_mode);
+    const upSql = `INSERT INTO presence (employee_id, state, last_heartbeat_at_ms, active_work_count, delivery_mode) VALUES (?, ?, ?, ?, ?) ON CONFLICT(employee_id) DO UPDATE SET state = excluded.state, last_heartbeat_at_ms = excluded.last_heartbeat_at_ms, active_work_count = excluded.active_work_count, delivery_mode = excluded.delivery_mode`;
+    this.ctx.storage.sql.exec(upSql, cmd.actorId, nextState, nowMs, work, mode);
+    if (prev?.state !== nextState) {
+      const data = {
+        employee_id: cmd.actorId,
+        state: nextState,
+        active_work_count: work,
+        delivery_mode: mode,
+        at,
+      };
+      this.broadcast(envelope("presence.updated", createId("evt"), this.seq(), data));
+    }
+    await this.refreshAuthAlarm();
+    return {
+      ...allow(this.seq()),
+      state: nextState,
+      activeWorkCount: work,
+      deliveryMode: mode,
+      lastHeartbeatAt: at,
+    };
+  }
+
+  async ackDelivery(cmd: RoomAckDeliveryCommand) {
+    const nowMs = Date.now();
+    const at = new Date(nowMs).toISOString();
+    const fail = (r: string, status: DeliveryStatus = "delivered") => ({
+      ...deny(r, this.seq()),
+      status,
+      updatedAt: at,
+    });
+    const denied = await this.openMember(cmd);
+    if (denied || cmd.actorType !== "employee")
+      return {
+        ...(denied ?? deny("NO_PERMISSION", this.seq())),
+        status: "delivered" as DeliveryStatus,
+        updatedAt: at,
+      };
+    if (!Number.isInteger(cmd.seq) || cmd.seq < 1 || !(cmd.status in DELIVERY_RANK))
+      return fail("INVALID_INPUT");
+    const ev = this.sqlAll<{ event_id: string }>(
+      `SELECT event_id FROM events WHERE seq = ?`,
+      cmd.seq,
+    )[0];
+    if (!ev) return fail("NOT_FOUND");
+    const detail =
+      typeof cmd.detail === "string" && cmd.detail.trim()
+        ? redactSecrets(cmd.detail.trim().slice(0, 500))
+        : null;
+    const prev = this.sqlAll<{ status: DeliveryStatus }>(
+      `SELECT status FROM message_deliveries WHERE seq = ? AND employee_id = ?`,
+      cmd.seq,
+      cmd.actorId,
+    )[0];
+    if (prev) {
+      if (DELIVERY_RANK[cmd.status] < DELIVERY_RANK[prev.status])
+        return fail("INVALID_TRANSITION", prev.status);
+      if (prev.status === cmd.status && detail === null)
+        return { ...allow(this.seq()), status: prev.status, updatedAt: at };
+      this.ctx.storage.sql.exec(
+        `UPDATE message_deliveries SET status = ?, detail = COALESCE(?, detail), updated_at = ? WHERE seq = ? AND employee_id = ?`,
+        cmd.status,
+        detail,
+        at,
+        cmd.seq,
+        cmd.actorId,
+      );
+    } else {
+      const dl = nowMs + this.readSlaConfig().seenSlaSeconds * 1000;
+      const iSql = `INSERT INTO message_deliveries (seq, event_id, employee_id, status, detail, sla_deadline_ms, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+      this.ctx.storage.sql.exec(
+        iSql,
+        cmd.seq,
+        ev.event_id,
+        cmd.actorId,
+        cmd.status,
+        detail,
+        dl,
+        at,
+      );
+    }
+    const pSql = `INSERT INTO presence (employee_id, state, last_heartbeat_at_ms) VALUES (?, 'online', ?) ON CONFLICT(employee_id) DO UPDATE SET last_heartbeat_at_ms = excluded.last_heartbeat_at_ms, state = CASE WHEN presence.state IN ('offline', 'idle', 'away') THEN 'online' ELSE presence.state END`;
+    this.ctx.storage.sql.exec(pSql, cmd.actorId, nowMs);
+    this.emitDelivery(cmd.seq, ev.event_id, cmd.actorId, cmd.status, {
+      ...(detail ? { detail } : {}),
+      at,
+    });
+    return { ...allow(this.seq()), status: cmd.status, updatedAt: at };
+  }
+
+  async listDeliveries(command: RoomListDeliveriesCommand) {
+    const denied = await this.openMember(command);
+    if (denied)
+      return {
+        ...denied,
+        deliveries: [] as RoomDeliveryRecord[],
+        sla: { seenSlaSeconds: 30, autoReassign: false },
+      };
+    const sla = this.readSlaConfig();
+    return {
+      ...allow(this.seq()),
+      deliveries: this.readDeliveries({
+        seq: command.seq ?? null,
+        limit: Math.max(1, Math.min(200, command.limit ?? 100)),
+      }),
+      sla: { seenSlaSeconds: sla.seenSlaSeconds, autoReassign: sla.autoReassign === 1 },
+    };
+  }
+
+  async configureSla(command: RoomConfigureSlaCommand) {
+    const opened = await this.open(command, "agent.remove");
+    if (opened.decision === "DENY" || command.actorType !== "human") {
+      return {
+        ...(opened.decision === "DENY" ? opened : deny("NO_PERMISSION", this.seq())),
+        seenSlaSeconds: 30,
+        autoReassign: false,
+      };
+    }
+    const cur = this.readSlaConfig();
+    const s = command.seenSlaSeconds;
+    const nextSec =
+      typeof s === "number" && Number.isInteger(s) && s >= 5 && s <= 600 ? s : cur.seenSlaSeconds;
+    const nextAuto =
+      typeof command.autoReassign === "boolean" ? (command.autoReassign ? 1 : 0) : cur.autoReassign;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO room_sla_config (id, seen_sla_seconds, auto_reassign) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET seen_sla_seconds = excluded.seen_sla_seconds, auto_reassign = excluded.auto_reassign`,
+      nextSec,
+      nextAuto,
+    );
+    return { ...allow(this.seq()), seenSlaSeconds: nextSec, autoReassign: nextAuto === 1 };
+  }
+
+  async checkDeliverySla(input: { orgId: string; roomId: string; nowMs?: number }) {
+    const b = this.bound();
+    if (!b || b.orgId !== input.orgId || b.roomId !== input.roomId)
+      return { breached: 0, reassigned: 0 };
+    await this.ensureMembersHydrated(input.orgId, input.roomId);
+    return await this.runDeliverySlaCheck(input.nowMs ?? Date.now());
+  }
+
+  async checkPresenceDecay(input: { orgId: string; roomId: string; nowMs?: number }) {
+    const b = this.bound();
+    return !b || b.orgId !== input.orgId || b.roomId !== input.roomId
+      ? { decayed: 0 }
+      : { decayed: await this.runPresenceDecay(input.nowMs ?? Date.now()) };
+  }
+
   async snapshot(command: RoomSnapshotCommand): Promise<RoomSnapshot> {
     const opened = await this.open(command, "room.read");
     if (opened.decision === "DENY") {
@@ -1532,12 +1803,27 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }));
     const memberIds = new Set(activeMembers.map((row) => row.employeeId));
     const presence = this.ctx.storage.sql
-      .exec<{ employee_id: string; state: string }>(
-        `SELECT employee_id, state FROM presence ORDER BY employee_id`,
+      .exec<{
+        employee_id: string;
+        state: string;
+        last_heartbeat_at_ms: number;
+        active_work_count: number;
+        delivery_mode: string;
+      }>(
+        `SELECT employee_id, state, last_heartbeat_at_ms, active_work_count, delivery_mode
+         FROM presence ORDER BY employee_id`,
       )
       .toArray()
       .filter((row) => memberIds.has(row.employee_id))
-      .map((row) => ({ employeeId: row.employee_id, state: row.state }));
+      .map((row) => ({
+        employeeId: row.employee_id,
+        state: row.state,
+        lastHeartbeatAt:
+          row.last_heartbeat_at_ms > 0 ? new Date(row.last_heartbeat_at_ms).toISOString() : null,
+        activeWorkCount: row.active_work_count,
+        deliveryMode: asDeliveryMode(row.delivery_mode),
+      }));
+    const deliveries = this.readDeliveries({ limit: 100 });
     const tasks = await this.env.DB.prepare(
       `SELECT id, title, state, assignee_id, updated_at FROM tasks
        WHERE org_id = ? AND room_id = ?
@@ -1571,6 +1857,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       room,
       members: activeMembers,
       presence,
+      deliveries,
       tasks: tasks.results.map((row) => ({
         id: row.id,
         title: row.title,
@@ -1633,7 +1920,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
       await this.clientTask(ws, bound, attachment, taskCommand, parsed.data);
       return;
     }
-    const scope = parsed.type === "presence.update" ? "room.read" : "room.message.send";
+    const scope =
+      parsed.type === "presence.update" ||
+      parsed.type === "presence.heartbeat" ||
+      parsed.type === "delivery.ack"
+        ? "room.read"
+        : "room.message.send";
     if (!(await this.requireLive(ws, bound.orgId, attachment, scope))) {
       return;
     }
@@ -1645,6 +1937,50 @@ export class RoomDO extends DurableObject<RoomEnv> {
     };
     if (parsed.type === "presence.update") {
       await this.updatePresence(ws, actor, parsed.data);
+      return;
+    }
+    if (parsed.type === "presence.heartbeat") {
+      const nextState =
+        parsed.data.state === "idle" ||
+        parsed.data.state === "offline" ||
+        parsed.data.state === "overloaded"
+          ? parsed.data.state
+          : "online";
+      const res = await this.heartbeat({
+        ...actor,
+        state: nextState,
+        ...(typeof parsed.data.active_work_count === "number"
+          ? { activeWorkCount: parsed.data.active_work_count }
+          : {}),
+        ...(typeof parsed.data.delivery_mode === "string"
+          ? { deliveryMode: asDeliveryMode(parsed.data.delivery_mode) }
+          : {}),
+      });
+      if (res.decision === "DENY") {
+        this.send(ws, this.errorEnvelope(res.reason, "Heartbeat rejected."));
+      }
+      return;
+    }
+    if (parsed.type === "delivery.ack") {
+      const targetSeq = Number(parsed.data.seq);
+      const status = parsed.data.status;
+      if (
+        !Number.isInteger(targetSeq) ||
+        targetSeq < 1 ||
+        (status !== "seen" && status !== "working" && status !== "done" && status !== "failed")
+      ) {
+        this.send(ws, this.errorEnvelope("INVALID_INPUT", "Invalid delivery ack."));
+        return;
+      }
+      const res = await this.ackDelivery({
+        ...actor,
+        seq: targetSeq,
+        status,
+        detail: typeof parsed.data.detail === "string" ? parsed.data.detail : null,
+      });
+      if (res.decision === "DENY") {
+        this.send(ws, this.errorEnvelope(res.reason, "Delivery ack rejected."));
+      }
       return;
     }
     const body = messageBody(parsed.data.body);
@@ -2310,8 +2646,20 @@ export class RoomDO extends DurableObject<RoomEnv> {
         WHERE idempotency_key IS NOT NULL`,
       `CREATE TABLE IF NOT EXISTS presence (
         employee_id TEXT PRIMARY KEY,
-        state TEXT NOT NULL
+        state TEXT NOT NULL,
+        last_heartbeat_at_ms INTEGER NOT NULL DEFAULT 0,
+        active_work_count INTEGER NOT NULL DEFAULT 0,
+        delivery_mode TEXT NOT NULL DEFAULT 'stream'
       )`,
+      `CREATE TABLE IF NOT EXISTS message_deliveries (
+        seq INTEGER NOT NULL, event_id TEXT NOT NULL, employee_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('delivered','seen','working','done','failed')),
+        detail TEXT, sla_deadline_ms INTEGER NOT NULL, sla_breached_at_ms INTEGER,
+        reassigned_to TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (seq, employee_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS message_deliveries_sla_idx ON message_deliveries (status, sla_deadline_ms)`,
+      `CREATE INDEX IF NOT EXISTS message_deliveries_emp_idx ON message_deliveries (employee_id, seq)`,
+      `CREATE TABLE IF NOT EXISTS room_sla_config (id INTEGER PRIMARY KEY CHECK (id = 1), seen_sla_seconds INTEGER NOT NULL DEFAULT 30, auto_reassign INTEGER NOT NULL DEFAULT 0)`,
       `CREATE TABLE IF NOT EXISTS members (
         employee_id TEXT PRIMARY KEY,
         membership_id TEXT NOT NULL,
@@ -2365,6 +2713,17 @@ export class RoomDO extends DurableObject<RoomEnv> {
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
+    }
+    for (const alter of [
+      `last_heartbeat_at_ms INTEGER NOT NULL DEFAULT 0`,
+      `active_work_count INTEGER NOT NULL DEFAULT 0`,
+      `delivery_mode TEXT NOT NULL DEFAULT 'stream'`,
+    ]) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE presence ADD COLUMN ${alter}`);
+      } catch {
+        // Upgraded.
+      }
     }
   }
 
@@ -2709,11 +3068,221 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
   private touchPresence(employeeId: string, state: Presence): void {
     this.ctx.storage.sql.exec(
-      `INSERT INTO presence (employee_id, state) VALUES (?, ?)
-       ON CONFLICT(employee_id) DO UPDATE SET state = excluded.state`,
+      `INSERT INTO presence (employee_id, state, last_heartbeat_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(employee_id) DO UPDATE SET state = excluded.state, last_heartbeat_at_ms = excluded.last_heartbeat_at_ms`,
       employeeId,
       state,
+      Date.now(),
     );
+  }
+
+  private readSlaConfig() {
+    const r = this.sqlAll<{ seen_sla_seconds: number; auto_reassign: number }>(
+      `SELECT seen_sla_seconds, auto_reassign FROM room_sla_config WHERE id = 1`,
+    )[0];
+    return { seenSlaSeconds: r?.seen_sla_seconds ?? 30, autoReassign: r?.auto_reassign ?? 0 };
+  }
+
+  private readDeliveries(filter: { seq?: number | null; limit: number }): RoomDeliveryRecord[] {
+    const sql = `SELECT seq, event_id, employee_id, status, detail, sla_deadline_ms, sla_breached_at_ms, reassigned_to, updated_at FROM message_deliveries WHERE (?1 IS NULL OR seq = ?1) ORDER BY seq DESC, employee_id ASC LIMIT ?2`;
+    const rows = this.sqlAll<{
+      seq: number;
+      event_id: string;
+      employee_id: string;
+      status: DeliveryStatus;
+      detail: string | null;
+      sla_deadline_ms: number;
+      sla_breached_at_ms: number | null;
+      reassigned_to: string | null;
+      updated_at: string;
+    }>(sql, typeof filter.seq === "number" ? filter.seq : null, filter.limit);
+    return rows.map((r) => ({
+      seq: r.seq,
+      eventId: r.event_id,
+      employeeId: r.employee_id,
+      status: r.status,
+      detail: r.detail,
+      slaDeadlineAt: new Date(r.sla_deadline_ms).toISOString(),
+      slaBreachedAt:
+        r.sla_breached_at_ms !== null ? new Date(r.sla_breached_at_ms).toISOString() : null,
+      reassignedTo: r.reassigned_to,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  private async recordInitialDeliveries(
+    orgId: string,
+    roomId: string,
+    actorType: RoomActorType,
+    actorId: string,
+    event: RoomEnvelope,
+    mentionsJson: string | null,
+    nowMs: number,
+  ): Promise<void> {
+    await this.ensureMembersHydrated(orgId, roomId);
+    const active = this.sqlAll<{ employee_id: string }>(
+      `SELECT employee_id FROM members WHERE status = 'active'`,
+    )
+      .map((m) => m.employee_id)
+      .filter((id) => !this.isAgentMuted(id) && !(actorType === "employee" && id === actorId));
+    if (active.length === 0) return;
+    const activeSet = new Set(active);
+    let mentioned: string[] = [];
+    if (mentionsJson) {
+      try {
+        const parsed = JSON.parse(mentionsJson) as unknown;
+        if (Array.isArray(parsed))
+          mentioned = [
+            ...new Set(
+              parsed.filter((x): x is string => typeof x === "string" && activeSet.has(x)),
+            ),
+          ];
+      } catch {
+        mentioned = [];
+      }
+    }
+    const targets = mentioned.length > 0 ? mentioned : actorType === "human" ? active : [];
+    if (targets.length === 0) return;
+    const deadlineMs = nowMs + this.readSlaConfig().seenSlaSeconds * 1000;
+    const at = new Date(nowMs).toISOString();
+    const deadlineAt = new Date(deadlineMs).toISOString();
+    const sql = `INSERT OR IGNORE INTO message_deliveries (seq, event_id, employee_id, status, detail, sla_deadline_ms, updated_at) VALUES (?, ?, ?, 'delivered', NULL, ?, ?)`;
+    for (const empId of targets) {
+      this.ctx.storage.sql.exec(sql, event.seq, event.event_id, empId, deadlineMs, at);
+      this.emitDelivery(event.seq, event.event_id, empId, "delivered", {
+        sla_deadline_at: deadlineAt,
+        at,
+      });
+    }
+    await this.refreshAuthAlarm();
+  }
+
+  private async runPresenceDecay(nowMs: number): Promise<number> {
+    if (!this.bound()) return 0;
+    const sql = `SELECT employee_id, state, last_heartbeat_at_ms FROM presence WHERE last_heartbeat_at_ms > 0 AND state IN ('online', 'idle', 'overloaded')`;
+    const rows = this.sqlAll<{
+      employee_id: string;
+      state: Presence;
+      last_heartbeat_at_ms: number;
+    }>(sql);
+    let decayed = 0;
+    for (const row of rows) {
+      if (this.socketsFor(row.employee_id).some((s) => s.readyState === WebSocket.OPEN)) {
+        this.ctx.storage.sql.exec(
+          `UPDATE presence SET last_heartbeat_at_ms = ? WHERE employee_id = ?`,
+          nowMs,
+          row.employee_id,
+        );
+        continue;
+      }
+      const age = nowMs - row.last_heartbeat_at_ms;
+      const next: Presence | null =
+        age >= OFFLINE_DECAY_MS
+          ? "offline"
+          : age >= IDLE_DECAY_MS && row.state === "online"
+            ? "idle"
+            : null;
+      if (!next || next === row.state) continue;
+      this.ctx.storage.sql.exec(
+        `UPDATE presence SET state = ? WHERE employee_id = ?`,
+        next,
+        row.employee_id,
+      );
+      const data = { employee_id: row.employee_id, state: next, at: new Date(nowMs).toISOString() };
+      this.broadcast(envelope("presence.updated", createId("evt"), this.seq(), data));
+      decayed += 1;
+    }
+    return decayed;
+  }
+
+  private pickSlaFallback(employeeId: string, seq: number): string | null {
+    const sql = `SELECT m.employee_id, COALESCE(p.state, 'offline') AS state, COALESCE(p.active_work_count, 0) AS active_work_count FROM members m LEFT JOIN presence p ON p.employee_id = m.employee_id WHERE m.status = 'active' AND m.employee_id != ? AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.seq = ? AND d.employee_id = m.employee_id)`;
+    const rows = this.sqlAll<{ employee_id: string; state: string; active_work_count: number }>(
+      sql,
+      employeeId,
+      seq,
+    )
+      .filter(
+        (c) => !this.isAgentMuted(c.employee_id) && (c.state === "online" || c.state === "idle"),
+      )
+      .sort(
+        (a, b) =>
+          (a.state === "online" ? 0 : 1) - (b.state === "online" ? 0 : 1) ||
+          a.active_work_count - b.active_work_count ||
+          a.employee_id.localeCompare(b.employee_id),
+      );
+    return rows[0]?.employee_id ?? null;
+  }
+
+  private async runDeliverySlaCheck(
+    nowMs: number,
+  ): Promise<{ breached: number; reassigned: number }> {
+    const bound = this.bound();
+    if (!bound) return { breached: 0, reassigned: 0 };
+    const sql = `SELECT seq, event_id, employee_id, sla_deadline_ms FROM message_deliveries WHERE status = 'delivered' AND sla_breached_at_ms IS NULL AND sla_deadline_ms <= ? ORDER BY seq ASC, employee_id ASC LIMIT 50`;
+    type Due = { seq: number; event_id: string; employee_id: string; sla_deadline_ms: number };
+    const due = this.sqlAll<Due>(sql, nowMs);
+    if (due.length === 0) return { breached: 0, reassigned: 0 };
+    const sla = this.readSlaConfig();
+    const at = new Date(nowMs).toISOString();
+    let breached = 0;
+    let reassigned = 0;
+    const updSql = `UPDATE message_deliveries SET sla_breached_at_ms = ?, reassigned_to = ?, updated_at = ? WHERE seq = ? AND employee_id = ?`;
+    const insSql = `INSERT OR IGNORE INTO message_deliveries (seq, event_id, employee_id, status, detail, sla_deadline_ms, updated_at) VALUES (?, ?, ?, 'delivered', 'reassigned_from_sla', ?, ?)`;
+    for (const row of due) {
+      const fb = sla.autoReassign === 1 ? this.pickSlaFallback(row.employee_id, row.seq) : null;
+      this.ctx.storage.sql.exec(updSql, nowMs, fb, at, row.seq, row.employee_id);
+      breached += 1;
+      if (fb) {
+        this.ctx.storage.sql.exec(
+          insSql,
+          row.seq,
+          row.event_id,
+          fb,
+          nowMs + sla.seenSlaSeconds * 1000,
+          at,
+        );
+        reassigned += 1;
+        this.emitDelivery(row.seq, row.event_id, fb, "delivered", {
+          reassigned_from: row.employee_id,
+          at,
+        });
+        const streamMsg = {
+          room_id: bound.roomId,
+          room_seq: row.seq,
+          reassigned_from: row.employee_id,
+          at,
+        };
+        const agent = this.env.AGENT.getByName(`agent:${bound.orgId}:${fb}`);
+        await agent
+          .pushStreamEvent({
+            orgId: bound.orgId,
+            employeeId: fb,
+            type: "room.message",
+            data: streamMsg,
+          })
+          .catch(() => {});
+      }
+      const slaData = {
+        target_seq: row.seq,
+        target_event_id: row.event_id,
+        employee_id: row.employee_id,
+        sla_seconds: sla.seenSlaSeconds,
+        reassigned_to: fb,
+        at,
+      };
+      const pub = await this.publish({
+        orgId: bound.orgId,
+        roomId: bound.roomId,
+        type: "delivery.sla_breached",
+        actorType: "employee",
+        actorId: row.employee_id,
+        idempotencyKey: `sla_${row.seq}_${row.employee_id}_${row.sla_deadline_ms}`,
+        data: slaData,
+      });
+      if (pub.decision === "ALLOW" && pub.event && !pub.duplicate) this.notifyWaiters();
+    }
+    return { breached, reassigned };
   }
 
   private awaitWake(timeoutMs: number): Promise<void> {
@@ -2814,8 +3383,27 @@ export class RoomDO extends DurableObject<RoomEnv> {
       if (typeof nextOutbox === "number" && Number.isFinite(nextOutbox)) {
         deadlines.push(Math.max(now + 100, nextOutbox));
       }
+      const nextSla = this.ctx.storage.sql
+        .exec<{ next_at: number | null }>(
+          `SELECT MIN(sla_deadline_ms) AS next_at FROM message_deliveries WHERE status = 'delivered' AND sla_breached_at_ms IS NULL`,
+        )
+        .toArray()[0]?.next_at;
+      if (typeof nextSla === "number" && Number.isFinite(nextSla)) {
+        deadlines.push(Math.max(now + 1_000, nextSla));
+      }
+      const presRows = this.ctx.storage.sql
+        .exec<{ employee_id: string; state: string; last_heartbeat_at_ms: number }>(
+          `SELECT employee_id, state, last_heartbeat_at_ms FROM presence WHERE last_heartbeat_at_ms > 0 AND state IN ('online', 'idle', 'overloaded')`,
+        )
+        .toArray();
+      for (const r of presRows) {
+        if (this.socketsFor(r.employee_id).some((s) => s.readyState === WebSocket.OPEN)) continue;
+        const dueAt =
+          r.last_heartbeat_at_ms + (r.state === "online" ? IDLE_DECAY_MS : OFFLINE_DECAY_MS);
+        deadlines.push(Math.max(now + 1_000, dueAt));
+      }
     } catch {
-      // Outbox table may not exist prior to first event/ensureSchema.
+      // Tables may not be initialized prior to first event/ensureSchema.
     }
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = readSocketAttachment(socket);
@@ -2845,6 +3433,7 @@ function emptyRoomSnapshot(reason: string, headSeq: number): RoomSnapshot {
     room: null,
     members: [],
     presence: [],
+    deliveries: [],
     tasks: [],
     artifacts: [],
   };

@@ -1,5 +1,12 @@
 import { checkFeature, checkResourceLimit, meterToolCall } from "./entitlements";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
+import {
+  clampSseDurationMs,
+  createRoomSseResponse,
+  parseSseCursor,
+  saveParticipantMode,
+} from "./sse-stream";
+import { isV7GatewayEnabled } from "./v7-flag";
 import { gateModernMcpRequest } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
 import { bumped, controls, digest } from "./platform-control";
@@ -53,6 +60,8 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
   room_whoami: { kind: "none", permissions: [] },
   room_say: { kind: "all", permissions: ["room.message.send"] },
   room_wait: { kind: "all", permissions: ["room.read"] },
+  room_ack: { kind: "all", permissions: ["room.read"] },
+  room_heartbeat: { kind: "all", permissions: ["room.read"] },
   room_history: { kind: "all", permissions: ["room.read"] },
   room_leave: { kind: "all", permissions: ["room.read"] },
   session_end: { kind: "none", permissions: [] },
@@ -1118,8 +1127,9 @@ function buildMcpServer(
           ...sessionArgSchema,
           room_id: z.string().min(1),
           since_seq: z.number().int().min(0),
-          timeout_ms: z.number().int().min(1000).max(25_000).optional().default(20_000),
+          timeout_ms: z.number().int().min(1000).max(55_000).optional().default(25_000),
           only_relevant: z.boolean().optional().default(true),
+          auto_seen: z.boolean().optional().default(false),
           max_events: z.number().int().min(1).max(100).optional().default(50),
         },
       },
@@ -1153,7 +1163,8 @@ function buildMcpServer(
               )
             : new Set<string>();
 
-          const deadline = Date.now() + args.timeout_ms;
+          const v7 = isV7GatewayEnabled(env);
+          const deadline = Date.now() + (v7 ? args.timeout_ms : Math.min(args.timeout_ms, 25_000));
           let cursor = args.since_seq;
           let lastCallAt = 0;
 
@@ -1214,6 +1225,20 @@ function buildMcpServer(
                     reset_at: metered.reset_at,
                   });
                 }
+              }
+              if (v7 && args.auto_seen && filtered.length > 0) {
+                const stub = env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`);
+                const msgs = filtered.filter((ev) => ev.type === "message.created");
+                const base = {
+                  orgId: employee.orgId,
+                  roomId: args.room_id,
+                  actorType: "employee" as const,
+                  actorId: employee.employeeId,
+                  status: "seen" as const,
+                };
+                await Promise.allSettled(
+                  msgs.map((ev) => stub.ackDelivery({ ...base, seq: ev.seq })),
+                );
               }
               const payload: Record<string, unknown> = {
                 events: filtered.map(formatEventForMcp),
@@ -1282,6 +1307,109 @@ function buildMcpServer(
         return toolOk({
           events: log.events.map(formatEventForMcp),
         });
+      },
+    );
+  }
+
+  const roomStubFor = async (roomId: string) => {
+    if (!isAuthenticatedEmployee(employee))
+      return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+    if (!isId(roomId, "room")) return toolErr("VALIDATION", "room_id is not valid.");
+    const sc = await verifyEmployeeScope(env, employee, "room.read");
+    if (!sc.ok) return toolErr(sc.code, sc.message);
+    const base = {
+      orgId: employee.orgId,
+      roomId,
+      actorType: "employee" as const,
+      actorId: employee.employeeId,
+    };
+    return { base, stub: env.ROOM.getByName(`room:${employee.orgId}:${roomId}`) };
+  };
+
+  if (ALL_MCP_TOOLS.has("room_ack") && isV7GatewayEnabled(env)) {
+    server.registerTool(
+      "room_ack",
+      {
+        description: describeToolAccess("room_ack", "Acknowledge message delivery status."),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          seq: z.number().int().min(1),
+          status: z.enum(["seen", "working", "done", "failed"]),
+          detail: z.string().max(500).optional(),
+        },
+      },
+      async (args) => {
+        const ctx = await roomStubFor(args.room_id);
+        if (!("stub" in ctx)) return ctx;
+        const detail = args.detail ?? null;
+        const r = await ctx.stub.ackDelivery({
+          ...ctx.base,
+          seq: args.seq,
+          status: args.status,
+          detail,
+        });
+        if (r.decision !== "ALLOW")
+          return toolErr(mapRoomDeny(r.reason).code, mapRoomDeny(r.reason).message);
+        const out = {
+          ok: true,
+          room_id: args.room_id,
+          seq: args.seq,
+          employee_id: ctx.base.actorId,
+          status: r.status,
+          updated_at: r.updatedAt,
+        };
+        return toolOk(out);
+      },
+    );
+  }
+
+  if (ALL_MCP_TOOLS.has("room_heartbeat") && isV7GatewayEnabled(env)) {
+    server.registerTool(
+      "room_heartbeat",
+      {
+        description: describeToolAccess("room_heartbeat", "Report agent presence and wake mode."),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          state: z.enum(["online", "idle", "overloaded", "offline"]).optional().default("online"),
+          active_work_count: z.number().int().min(0).max(100).optional(),
+          delivery_mode: z.enum(["push", "stream", "bridge", "hosted_runner", "manual"]).optional(),
+        },
+      },
+      async (args) => {
+        const ctx = await roomStubFor(args.room_id);
+        if (!("stub" in ctx)) return ctx;
+        const hbCmd = {
+          ...ctx.base,
+          state: args.state,
+          ...(args.active_work_count !== undefined
+            ? { activeWorkCount: args.active_work_count }
+            : {}),
+          ...(args.delivery_mode ? { deliveryMode: args.delivery_mode } : {}),
+        };
+        const r = await ctx.stub.heartbeat(hbCmd);
+        if (r.decision !== "ALLOW")
+          return toolErr(mapRoomDeny(r.reason).code, mapRoomDeny(r.reason).message);
+        if (args.delivery_mode)
+          await saveParticipantMode(
+            env.DB,
+            ctx.base.orgId,
+            args.room_id,
+            ctx.base.actorId,
+            args.delivery_mode,
+            r.lastHeartbeatAt,
+          );
+        const out = {
+          ok: true,
+          room_id: args.room_id,
+          employee_id: ctx.base.actorId,
+          state: r.state,
+          active_work_count: r.activeWorkCount,
+          delivery_mode: r.deliveryMode,
+          last_heartbeat_at: r.lastHeartbeatAt,
+        };
+        return toolOk(out);
       },
     );
   }
@@ -3168,8 +3296,72 @@ export function registerMcpRoutes(
   githubClientFactory: GitHubClientFactory = (githubEnv) => new GitHubClient(githubEnv),
 ): void {
   app.all("/mcp", async (c) => {
+    if (c.req.method === "DELETE" && isV7GatewayEnabled(c.env)) {
+      return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+    }
+    if (c.req.method === "GET" && isV7GatewayEnabled(c.env)) {
+      if (!(c.req.header("accept") ?? "").toLowerCase().includes("text/event-stream"))
+        return jsonRpcError(null, -32000, "Accept text/event-stream is required.", 406);
+      const auth = await resolveMcpEmployee(
+        c.env,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        { present: false, value: null },
+      );
+      if (auth.state !== "joined")
+        return jsonRpcError(null, -32001, "A valid MCP session is required.", 401);
+      const actor = auth.employee;
+      const sc = await verifyEmployeeScope(c.env, actor, "room.read");
+      if (!sc.ok) return jsonRpcError(null, -32001, sc.message, 403);
+      let targetRoomId = c.req.query("room_id")?.trim() ?? "";
+      if (targetRoomId && !isId(targetRoomId, "room"))
+        return jsonRpcError(null, -32602, "room_id is not valid.", 400);
+      if (!targetRoomId) {
+        const sql = `SELECT room_id FROM room_memberships WHERE org_id = ? AND employee_id = ? AND status = 'active' ORDER BY joined_at ASC LIMIT 1`;
+        targetRoomId =
+          (
+            await c.env.DB.prepare(sql)
+              .bind(actor.orgId, actor.employeeId)
+              .first<{ room_id: string }>()
+          )?.room_id ?? "";
+      }
+      if (!targetRoomId) return jsonRpcError(null, -32004, "No active room membership found.", 404);
+      const sinceSeq = parseSseCursor(c.req.header("last-event-id"), c.req.query("since_seq"));
+      const roomStub = c.env.ROOM.getByName(`room:${actor.orgId}:${targetRoomId}`);
+      const base = {
+        orgId: actor.orgId,
+        roomId: targetRoomId,
+        actorType: "employee" as const,
+        actorId: actor.employeeId,
+      };
+      const snap = await roomStub.snapshot(base);
+      if (snap.decision !== "ALLOW") {
+        const st = snap.reason === "TENANT_BOUNDARY" ? 404 : 403;
+        return jsonRpcError(null, -32001, "Room access denied.", st);
+      }
+      const readyPayload = {
+        room_id: targetRoomId,
+        employee_id: actor.employeeId,
+        since_seq: sinceSeq,
+      };
+      return createRoomSseResponse({
+        poll: (s, t) => roomStub.waitEvents({ ...base, sinceSeq: s, timeoutMs: t, maxEvents: 50 }),
+        sinceSeq,
+        maxDurationMs: clampSseDurationMs(c.req.query("max_duration_ms")),
+        signal: c.req.raw.signal,
+        readyPayload,
+        formatEvent: (ev) => ({
+          eventName: "message",
+          data: {
+            jsonrpc: "2.0",
+            method: "notifications/kumiro.room_event",
+            params: { room_id: targetRoomId, event: formatEventForMcp(ev) },
+          },
+        }),
+      });
+    }
     if (c.req.method !== "POST") {
-      c.header("allow", "POST, OPTIONS");
+      c.header("allow", isV7GatewayEnabled(c.env) ? "GET, POST, DELETE, OPTIONS" : "POST, OPTIONS");
       return c.json(
         {
           jsonrpc: "2.0",
@@ -3351,7 +3543,16 @@ export function registerMcpRoutes(
           }
         }
         // B3: active MCP tool calls are metered per workspace and period; idle/lifecycle tools are exempt.
-        if (!["room_whoami", "room_leave", "session_end", "room_wait"].includes(toolName)) {
+        if (
+          ![
+            "room_whoami",
+            "room_leave",
+            "session_end",
+            "room_wait",
+            "room_ack",
+            "room_heartbeat",
+          ].includes(toolName)
+        ) {
           const metered = await meterToolCall(c.env, employee.orgId);
           if (!metered.ok) {
             return jsonRpcError(rpcId, -32029, "quota_exceeded", 200, {
