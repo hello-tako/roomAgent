@@ -76,6 +76,12 @@ function testApp(
       if (path.includes("/protection/required_status_checks")) {
         return new Response(null, { status: 404 });
       }
+      if (path.includes("/status")) {
+        return Response.json({ statuses: [] });
+      }
+      if (!options.ciConclusion && !options.ciConclusions) {
+        return Response.json({ total_count: 0, check_runs: [] });
+      }
       const conclusions = options.ciConclusions ?? [options.ciConclusion ?? "success"];
       const conclusion = conclusions[Math.min(conclusionIndex++, conclusions.length - 1)];
       return Response.json({

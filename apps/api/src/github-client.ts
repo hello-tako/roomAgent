@@ -78,7 +78,7 @@ export class GitHubClient {
   async request(
     installationId: number | string,
     path: string,
-    init: RequestInit = {},
+    init: RequestInit & { retry?: boolean } = {},
   ): Promise<Response> {
     const config = readAppConfig(this.env);
     const id = normalizeInstallationId(installationId);
@@ -87,12 +87,20 @@ export class GitHubClient {
       throw new GitHubClientError("GITHUB_INVALID_INPUT", "GitHub API path is not valid.");
     }
     const token = await this.installationToken(config, id);
-    const headers = new Headers(init.headers);
+    const { retry, ...fetchInit } = init;
+    const method = (fetchInit.method ?? "GET").toUpperCase();
+    const allowRetry = retry ?? (method === "GET" || method === "HEAD");
+    const headers = new Headers(fetchInit.headers);
     headers.set("accept", "application/vnd.github+json");
     headers.set("authorization", `Bearer ${token}`);
     headers.set("user-agent", "roomAgent-github-app");
     headers.set("x-github-api-version", GITHUB_API_VERSION);
-    return fetchWithRetry(this.fetcher, url, { ...init, headers });
+    return fetchWithRetry(
+      this.fetcher,
+      url,
+      { ...fetchInit, headers },
+      allowRetry ? MAX_RETRIES : 0,
+    );
   }
 
   private async installationToken(
@@ -185,8 +193,9 @@ async function fetchWithRetry(
   fetcher: typeof fetch,
   url: URL,
   init: RequestInit,
+  maxRetries = MAX_RETRIES,
 ): Promise<Response> {
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     let response: Response;
     try {
       response = await fetcher(url, {
@@ -208,7 +217,7 @@ async function fetchWithRetry(
     if (!retryable) {
       return response;
     }
-    if (attempt === MAX_RETRIES) {
+    if (attempt === maxRetries) {
       throw new GitHubClientError(
         secondaryRateLimit ? "GITHUB_RATE_LIMITED" : "GITHUB_API_ERROR",
         secondaryRateLimit

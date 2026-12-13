@@ -1,4 +1,4 @@
-import { parseDomainEvent, type DomainEvent } from "@ai-company/domain";
+import { parseDomainEvent, redactSecrets, type DomainEvent } from "@ai-company/domain";
 import {
   AGENT_DELIVERY_QUEUE,
   DEAD_LETTER_QUEUE,
@@ -37,27 +37,15 @@ async function dispatch(
   message: Message<unknown>,
   env: EventBindings,
 ): Promise<void> {
-  if (
-    queue === DOMAIN_EVENTS_QUEUE ||
-    queue === "kumiro-domain-events" ||
-    queue === "kumiro-prod-domain-events"
-  ) {
+  if (queue === DOMAIN_EVENTS_QUEUE || queue.endsWith("-domain-events")) {
     await consumeDomain(message, env);
     return;
   }
-  if (
-    queue === AGENT_DELIVERY_QUEUE ||
-    queue === "kumiro-agent-delivery" ||
-    queue === "kumiro-prod-agent-delivery"
-  ) {
+  if (queue === AGENT_DELIVERY_QUEUE || queue.endsWith("-agent-delivery")) {
     await consumeDelivery(message, env);
     return;
   }
-  if (
-    queue === DEAD_LETTER_QUEUE ||
-    queue === "kumiro-dead-letter" ||
-    queue === "kumiro-prod-dead-letter"
-  ) {
+  if (queue === DEAD_LETTER_QUEUE || queue.endsWith("-dead-letter")) {
     await consumeDeadLetter(message, env, queue);
     return;
   }
@@ -337,5 +325,6 @@ function noteFailure(queue: string, error: unknown): void {
     return;
   }
   const name = error instanceof Error ? error.name : "Error";
-  console.log(JSON.stringify({ level: "error", queue, name }));
+  const detail = error instanceof Error ? redactSecrets(error.message).slice(0, 200) : "unknown";
+  console.error(JSON.stringify({ level: "error", queue, name, detail }));
 }

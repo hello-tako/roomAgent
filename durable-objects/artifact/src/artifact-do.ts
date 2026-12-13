@@ -1004,6 +1004,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
   async alarm(): Promise<void> {
     const now = Date.now();
     this.purgeExpiredDownloadCapabilities(now);
+    await this.purgeExpiredUploadCapabilities(now);
     const pending = this.ctx.storage.sql
       .exec<{ event_id: string; body: string; outbox: OutboxTable }>(
         `SELECT event_id, body, 'event_outbox' AS outbox FROM event_outbox
@@ -1068,12 +1069,12 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     if (version.r2_key !== expected || !version.r2_key.startsWith(`org/${command.orgId}/`)) {
       return denyRead("INTEGRITY", artifact, version);
     }
-    const object = await this.env.ARTIFACTS.get(version.r2_key);
-    if (!object || object.size !== version.size) {
-      return denyRead("INTEGRITY", artifact, version);
-    }
     if (command.metadataOnly) {
-      const checksum = object.checksums.sha256;
+      const head = await this.env.ARTIFACTS.head(version.r2_key);
+      if (!head || head.size !== version.size) {
+        return denyRead("INTEGRITY", artifact, version);
+      }
+      const checksum = head.checksums.sha256;
       const actual = checksum
         ? toHex(new Uint8Array(checksum))
         : await this.readObjectChecksum(version.r2_key);
@@ -1093,6 +1094,13 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
         filename: version.filename,
         bodyBase64: null,
       };
+    }
+    if (version.size > MAX_ARTIFACT_BYTES) {
+      return denyRead("ARTIFACT_TOO_LARGE", artifact, version);
+    }
+    const object = await this.env.ARTIFACTS.get(version.r2_key);
+    if (!object || object.size !== version.size) {
+      return denyRead("INTEGRITY", artifact, version);
     }
     const bytes = new Uint8Array(await object.arrayBuffer());
     const actual = await sha256Bytes(bytes);
@@ -1877,6 +1885,34 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     this.ctx.storage.sql.exec(`DELETE FROM download_capabilities WHERE expires_at <= ?`, now);
   }
 
+  private async purgeExpiredUploadCapabilities(now: number): Promise<void> {
+    const expired = this.ctx.storage.sql
+      .exec<{ token_hash: string; artifact_id: string; version: number; status: string }>(
+        `SELECT token_hash, artifact_id, version, status
+         FROM upload_capabilities
+         WHERE expires_at <= ?`,
+        now,
+      )
+      .toArray();
+    if (expired.length === 0) return;
+    for (const row of expired) {
+      if (row.status === "pending") {
+        const ver = this.versionBy(row.artifact_id, row.version);
+        if (ver && ver.status !== "stored") {
+          try {
+            await this.env.ARTIFACTS.delete(ver.r2_key);
+          } catch {
+            // Best-effort orphan R2 object cleanup.
+          }
+        }
+      }
+      this.ctx.storage.sql.exec(
+        `DELETE FROM upload_capabilities WHERE token_hash = ?`,
+        row.token_hash,
+      );
+    }
+  }
+
   private async activeMember(orgId: string, roomId: string, employeeId: string): Promise<boolean> {
     if (!this.env.ROOM) {
       return false;
@@ -1983,6 +2019,8 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
            SELECT COALESCE(next_retry_at, 0) AS at FROM governance_outbox WHERE status = 'pending'
            UNION ALL
            SELECT expires_at AS at FROM download_capabilities
+           UNION ALL
+           SELECT expires_at AS at FROM upload_capabilities WHERE status = 'pending'
          )`,
       )
       .toArray()[0]?.at;
@@ -2208,13 +2246,11 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
         reason: plan.reason,
       }),
     );
-    const beforeDigest = this.previousDigest(plan.artifact.id, plan.version, plan.kind);
     const claimed = this.claimGovernance(
       plan,
       recordId,
       eventId,
       correlationId,
-      beforeDigest,
       afterDigest,
       createdAt,
     );
@@ -2384,7 +2420,6 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     recordId: string,
     eventId: string,
     correlationId: string,
-    beforeDigest: string | null,
     afterDigest: string,
     createdAt: string,
   ): GovernanceCommandRow | null {
@@ -2393,6 +2428,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       if (this.governanceByKey(plan.actor)) {
         return;
       }
+      const beforeDigest = this.previousDigest(plan.artifact.id, plan.version, plan.kind);
       this.ctx.storage.sql.exec(
         `INSERT INTO governance_commands (
           actor_type, actor_id, idempotency_key, kind, artifact_id, version, result, decision, reason,
@@ -2445,6 +2481,10 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       if (!current || current.status === "stored") {
         return;
       }
+      const kind: GovernanceKind =
+        row.kind === "review" ? "review" : row.kind === "security" ? "security" : "final";
+      const sealedBeforeDigest =
+        row.before_digest ?? this.previousDigest(row.artifact_id, row.version, kind);
       if (row.kind === "review") {
         const review = this.ctx.storage.sql
           .exec<{ id: string }>(`SELECT id FROM governance_reviews WHERE id = ?`, row.record_id)
@@ -2463,7 +2503,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
             row.result,
             row.policy_version,
             actor.idempotencyKey,
-            row.before_digest,
+            sealedBeforeDigest,
             row.after_digest,
             row.created_at,
           );
@@ -2489,7 +2529,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
             row.result,
             row.policy_version,
             actor.idempotencyKey,
-            row.before_digest,
+            sealedBeforeDigest,
             row.after_digest,
             row.created_at,
           );

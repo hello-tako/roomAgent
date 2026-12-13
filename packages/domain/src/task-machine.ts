@@ -28,6 +28,7 @@ export const TASK_COMMANDS = [
   "request_revision",
   "approve",
   "complete",
+  "resume",
   "fail",
   "cancel",
 ] as const;
@@ -84,6 +85,7 @@ const NEXT: Record<Exclude<TaskCommandName, "create">, Partial<Record<TaskState,
   request_revision: { REVIEW: "REVISION" },
   approve: { REVIEW: "APPROVED" },
   complete: { APPROVED: "COMPLETED" },
+  resume: { PAUSED: "QUEUED" },
   fail: OPEN,
   cancel: {
     CREATED: "CANCELLED",

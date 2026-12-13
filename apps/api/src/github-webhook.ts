@@ -76,15 +76,6 @@ async function handleGitHubWebhook(
   if (Number.isFinite(contentLength) && contentLength > MAX_WEBHOOK_BODY_BYTES) {
     return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   }
-  const env = c.env as Env & { ENV?: string; WAITLIST_RATE_SALT?: string };
-  if (env.ENV === "prod-kumiro") {
-    if (!env.WAITLIST_RATE_SALT) return c.json({ error: { code: "WEBHOOK_NOT_CONFIGURED" } }, 503);
-    const key = await digest(
-      env.WAITLIST_RATE_SALT + ":" + (c.req.header("cf-connecting-ip") ?? "unknown"),
-    );
-    if ((await bumped(env.DB, "webhook:all", 600)) || (await bumped(env.DB, "webhook:" + key, 100)))
-      return c.json({ error: { code: "RATE_LIMITED" } }, 429);
-  }
   const rawBody = await limitedBody(c.req.raw, MAX_WEBHOOK_BODY_BYTES);
   if (rawBody === null) return c.json({ error: { code: "WEBHOOK_BODY_TOO_LARGE" } }, 413);
   if (new TextEncoder().encode(rawBody).byteLength > MAX_WEBHOOK_BODY_BYTES) {
@@ -99,6 +90,15 @@ async function handleGitHubWebhook(
   ) {
     await recordHealth(c.env.DB, "signature_errors");
     return c.json({ error: { code: "WEBHOOK_SIGNATURE_INVALID" } }, 401);
+  }
+  const env = c.env as Env & { ENV?: string; WAITLIST_RATE_SALT?: string };
+  if (env.ENV === "prod-kumiro") {
+    if (!env.WAITLIST_RATE_SALT) return c.json({ error: { code: "WEBHOOK_NOT_CONFIGURED" } }, 503);
+    const key = await digest(
+      env.WAITLIST_RATE_SALT + ":" + (c.req.header("cf-connecting-ip") ?? "unknown"),
+    );
+    if ((await bumped(env.DB, "webhook:all", 600)) || (await bumped(env.DB, "webhook:" + key, 100)))
+      return c.json({ error: { code: "RATE_LIMITED" } }, 429);
   }
 
   const deliveryId = c.req.header("x-github-delivery") ?? "";
@@ -253,9 +253,22 @@ async function processPullRequest(
         paths: violationPaths.slice(0, 50),
         total: violationPaths.length,
       };
+      let ciState: "pending" | "success" | "failure" = "pending";
+      if (action === "synchronize" && isGitHubConfigured(c.env)) {
+        const evaluated = await getPullRequestCiState(
+          githubClientFactory(c.env),
+          installationId,
+          repository,
+          number,
+          latestSha,
+        );
+        if (evaluated === "success" || evaluated === "failure") {
+          ciState = evaluated;
+        }
+      }
       await c.env.DB.prepare(
         `UPDATE artifact_github_state
-         SET head_sha = ?, ci_state = 'pending', mergeable = ?,
+         SET head_sha = ?, ci_state = ?, mergeable = ?,
              lease_check = CASE WHEN ? = 1 THEN ? ELSE lease_check END,
              violation_paths_json = CASE WHEN ? = 1 THEN ? ELSE violation_paths_json END,
              updated_at = ?
@@ -263,6 +276,7 @@ async function processPullRequest(
       )
         .bind(
           latestSha,
+          ciState,
           latestMergeable === null ? null : Number(latestMergeable),
           Number(recheckLease),
           leaseCheck,
@@ -278,7 +292,7 @@ async function processPullRequest(
         task_id: item.task_id,
         pr_number: number,
         head_sha: latestSha,
-        ci_state: "pending",
+        ci_state: ciState,
         lease_check: changedHead ? leaseCheck : item.lease_check,
         ...(changedHead
           ? {
@@ -331,7 +345,7 @@ async function processPullRequestReview(c: Ctx, payload: Record<string, unknown>
   const now = new Date().toISOString();
   for (const item of tracked) {
     await c.env.DB.prepare(
-      "UPDATE artifact_github_state SET review_state = ?, updated_at = ? WHERE artifact_id = ? AND org_id = ?",
+      "UPDATE artifact_github_state SET review_state = ?, updated_at = ? WHERE artifact_id = ? AND org_id = ? AND review_state != 'merged'",
     )
       .bind(reviewState, now, item.artifact_id, item.org_id)
       .run();

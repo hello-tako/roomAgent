@@ -374,6 +374,13 @@ async function write(c: Ctx, actor: Actor, parts: string[]): Promise<Response> {
     const verified = results.at(-1)?.results[0];
     if (!verified || verified.payload_hash !== hash) return conflict();
   }
+  if (orgChange) {
+    try {
+      await c.env.ORGANIZATION.getByName(`org:${id}`).invalidateControlCache();
+    } catch {
+      // Best-effort control cache invalidation.
+    }
+  }
   if (orgChange && operation === "lock") {
     const [rooms, employees] = await Promise.all([
       db

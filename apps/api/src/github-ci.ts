@@ -18,6 +18,28 @@ interface RequiredCheck {
   appId?: number;
 }
 
+interface CommitStatusEntry {
+  context: string;
+  state: "success" | "pending" | "failure" | "error";
+}
+
+const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+function latestRunsByCheckKey(
+  runs: ReadonlyArray<CheckRun & { appId?: number; order: number }>,
+): Array<CheckRun & { appId?: number; order: number }> {
+  const latest = new Map<string, CheckRun & { appId?: number; order: number }>();
+  for (const run of runs) {
+    const name = typeof run.name === "string" ? run.name : "";
+    const key = `${name}:${run.appId ?? "*"}`;
+    const prev = latest.get(key);
+    if (!prev || run.order >= prev.order) {
+      latest.set(key, run);
+    }
+  }
+  return [...latest.values()];
+}
+
 export async function getPullRequestCiState(
   client: Pick<GitHubClient, "request">,
   installationId: number | string,
@@ -70,31 +92,103 @@ export async function getPullRequestCiState(
     if (!runsResult) return "unknown";
     const { runs, totalCount } = runsResult;
     if (runs.length < totalCount) return "unknown";
+    const latestRuns = latestRunsByCheckKey(runs);
+    const commitStatuses = await readCommitStatuses(
+      client,
+      installationId,
+      owner,
+      repo,
+      expectedHeadSha,
+    );
 
     if (!requiredChecks || requiredChecks.length === 0) {
-      if (runs.length === 0) return "unknown";
-      if (runs.some((run) => run.status !== "completed")) return "pending";
-      return runs.every((run) => run.conclusion === "success") ? "success" : "failure";
+      if (latestRuns.length === 0 && commitStatuses.length === 0) return "unknown";
+      for (const s of commitStatuses) {
+        if (s.state === "failure" || s.state === "error") return "failure";
+      }
+      for (const r of latestRuns) {
+        if (r.status === "completed" && !PASSING_CONCLUSIONS.has(String(r.conclusion))) {
+          return "failure";
+        }
+      }
+      if (
+        latestRuns.some((run) => run.status !== "completed") ||
+        commitStatuses.some((s) => s.state === "pending")
+      ) {
+        return "pending";
+      }
+      return "success";
     }
 
     let pending = false;
     for (const required of requiredChecks) {
-      const matching = runs
+      const matchingRuns = latestRuns
         .filter((run) => {
           if (run.name !== required.context) return false;
           return required.appId === undefined || run.appId === required.appId;
         })
         .sort((left, right) => right.order - left.order);
-      const latest = matching[0];
-      if (!latest || latest.status !== "completed") {
+      const latestRun = matchingRuns[0];
+      const matchingStatus =
+        required.appId === undefined
+          ? commitStatuses.find((s) => s.context === required.context)
+          : undefined;
+      if (latestRun) {
+        if (latestRun.status !== "completed") {
+          pending = true;
+          continue;
+        }
+        if (!PASSING_CONCLUSIONS.has(String(latestRun.conclusion))) return "failure";
+      } else if (matchingStatus) {
+        if (matchingStatus.state === "pending") {
+          pending = true;
+          continue;
+        }
+        if (matchingStatus.state !== "success") return "failure";
+      } else {
         pending = true;
-        continue;
       }
-      if (latest.conclusion !== "success") return "failure";
     }
     return pending ? "pending" : "success";
   } catch {
     return "unknown";
+  }
+}
+
+async function readCommitStatuses(
+  client: Pick<GitHubClient, "request">,
+  installationId: number | string,
+  owner: string,
+  repo: string,
+  headSha: string,
+): Promise<CommitStatusEntry[]> {
+  try {
+    const response = await client.request(
+      installationId,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(headSha)}/status`,
+    );
+    if (!response.ok) return [];
+    const body = await readRecord(response);
+    if (!Array.isArray(body.statuses)) return [];
+    const seen = new Map<string, CommitStatusEntry>();
+    for (const entry of body.statuses) {
+      if (!isRecord(entry)) continue;
+      const context = string(entry.context);
+      const state = string(entry.state);
+      if (
+        !context ||
+        (state !== "success" && state !== "pending" && state !== "failure" && state !== "error")
+      ) {
+        continue;
+      }
+      if (!seen.has(context)) {
+        seen.set(context, { context, state });
+      }
+    }
+    return [...seen.values()];
+  } catch {
+    // Callers/mocks that only stub check-runs should not fail CI evaluation.
+    return [];
   }
 }
 

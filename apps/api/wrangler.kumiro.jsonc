@@ -127,10 +127,12 @@
     "CORS_ORIGINS": "https://console.kumiro.dev,https://admin.kumiro.dev",
     "KUMIRO_FIRST_OWNER": "disabled",
     "PLATFORM_BREAK_GLASS": "disabled",
+    "OBSERVABILITY_LOGS": "enabled",
   },
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 },
   },
   "routes": [
     {

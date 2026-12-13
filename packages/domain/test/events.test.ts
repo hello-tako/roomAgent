@@ -7,7 +7,7 @@ import {
   sha256Hex,
   type TaskDomainEvent,
 } from "../src/index";
-import { parseDomainEvent } from "../src/events";
+import { parseDomainEvent, taskEventType } from "../src/events";
 
 function event(overrides: Partial<TaskDomainEvent> = {}): TaskDomainEvent {
   return {
@@ -39,6 +39,7 @@ function event(overrides: Partial<TaskDomainEvent> = {}): TaskDomainEvent {
 
 describe("domain events", () => {
   it("keeps a valid envelope and drops fields that are not part of it", () => {
+    expect(taskEventType("resume", false)).toBe("task.resumed");
     const body = { ...event(), objective: "Revise the scene." };
     const parsed = parseDomainEvent(body);
     expect(parsed?.type).toBe("task.created");

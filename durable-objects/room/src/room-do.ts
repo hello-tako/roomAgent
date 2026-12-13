@@ -142,7 +142,6 @@ type StoredEvent = {
 
 interface AppliedEvent {
   envelope: RoomEnvelope;
-  undo: () => void;
 }
 
 type Presence = "online" | "away" | "offline";
@@ -348,7 +347,86 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
     }
+    await this.flushProjectionOutbox(now);
+    try {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM agent_rate_events WHERE created_at_ms < ?",
+        now - 300_000,
+      );
+      this.ctx.storage.sql.exec("DELETE FROM incident_reads WHERE at < ?", now - 86_400_000);
+    } catch {
+      // Tables may not be initialized on pristine rooms.
+    }
     await this.refreshAuthAlarm();
+  }
+
+  private async flushProjectionOutbox(now: number): Promise<void> {
+    const bound = this.bound();
+    if (!bound) return;
+    const due = this.ctx.storage.sql
+      .exec<{ seq: number; org_id: string; room_id: string; updated_at: string; attempts: number }>(
+        `SELECT seq, org_id, room_id, updated_at, attempts
+         FROM room_projection_outbox
+         WHERE next_retry_at_ms <= ?
+         ORDER BY seq ASC
+         LIMIT 50`,
+        now,
+      )
+      .toArray();
+    if (due.length === 0) return;
+    let maxProjectedSeq: number | null = null;
+    for (const item of due) {
+      if (item.attempts >= 10) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            event: "room.projection_dropped",
+            org_id: item.org_id,
+            room_id: item.room_id,
+            seq: item.seq,
+            attempts: item.attempts,
+          }),
+        );
+        this.ctx.storage.sql.exec(`DELETE FROM room_projection_outbox WHERE seq = ?`, item.seq);
+        continue;
+      }
+      maxProjectedSeq = item.seq;
+    }
+    if (maxProjectedSeq === null) return;
+    const latest = due[due.length - 1]!;
+    try {
+      await this.projectRoomSequence(
+        latest.org_id,
+        latest.room_id,
+        maxProjectedSeq,
+        latest.updated_at,
+      );
+      this.ctx.storage.sql.exec(
+        `DELETE FROM room_projection_outbox WHERE seq <= ?`,
+        maxProjectedSeq,
+      );
+    } catch (error) {
+      const nextRetry = now + Math.min(300_000, 1_000 * 2 ** (latest.attempts ?? 0));
+      for (const item of due) {
+        if (item.seq <= maxProjectedSeq) {
+          this.ctx.storage.sql.exec(
+            `UPDATE room_projection_outbox SET attempts = attempts + 1, next_retry_at_ms = ? WHERE seq = ?`,
+            nextRetry,
+            item.seq,
+          );
+        }
+      }
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "room.projection_retry_scheduled",
+          org_id: bound.orgId,
+          room_id: bound.roomId,
+          seq: maxProjectedSeq,
+          reason: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+    }
   }
 
   async revokeActorSockets(input: {
@@ -1689,10 +1767,22 @@ export class RoomDO extends DurableObject<RoomEnv> {
       this.send(ws, this.errorEnvelope(reason, message));
       return;
     }
+    const preEvents = this.replay(lastSeenSeq);
+    if (preEvents === null) {
+      this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
+      return;
+    }
     const expiresAt =
       checked.expiresAt && Number.isFinite(Date.parse(checked.expiresAt))
         ? Date.parse(checked.expiresAt)
         : Date.now() + 12 * 3_600_000;
+    await this.changePresence(bound, employeeId, "online", ws);
+    const head = this.seq();
+    const events = this.replay(lastSeenSeq);
+    if (events === null) {
+      this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
+      return;
+    }
     ws.serializeAttachment({
       authenticated: true,
       authDeadlineAt: 0,
@@ -1701,9 +1791,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
       sessionId: checked.sessionId,
     } satisfies SocketAttachment);
     await this.refreshAuthAlarm();
-    await this.changePresence(bound, employeeId, "online", ws);
-    const head = this.seq();
-    const events = this.replay(lastSeenSeq) ?? [];
     for (const event of events) {
       this.send(ws, event);
     }
@@ -1762,6 +1849,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
       this.send(ws, this.errorEnvelope(reason, message));
       return;
     }
+    const head = this.seq();
+    const events = this.replay(lastSeenSeq);
+    if (events === null) {
+      this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
+      return;
+    }
     const expiresAt =
       checked.expiresAt && Number.isFinite(Date.parse(checked.expiresAt))
         ? Date.parse(checked.expiresAt)
@@ -1775,8 +1868,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
       sessionId: checked.sessionId,
     } satisfies SocketAttachment);
     await this.refreshAuthAlarm();
-    const head = this.seq();
-    const events = this.replay(lastSeenSeq) ?? [];
     for (const event of events) {
       this.send(ws, event);
     }
@@ -2256,6 +2347,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
         employee_id TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       )`,
+      `CREATE INDEX IF NOT EXISTS events_created_at_idx ON events (created_at)`,
+      `CREATE INDEX IF NOT EXISTS agent_rate_events_emp_time_idx
+        ON agent_rate_events (employee_id, created_at_ms)`,
+      `CREATE TABLE IF NOT EXISTS room_projection_outbox (
+        seq INTEGER PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at_ms INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE TABLE IF NOT EXISTS incident_reads (
+        id TEXT PRIMARY KEY,
+        at INTEGER NOT NULL
+      )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
@@ -2419,8 +2525,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           return;
         }
       }
-      const previous = this.seq();
-      const next = previous + 1;
+      const next = this.seq() + 1;
       const eventId = createId("evt");
       const at = new Date().toISOString();
       this.ctx.storage.sql.exec(
@@ -2437,12 +2542,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
         at,
       );
       this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, next);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO room_projection_outbox (seq, org_id, room_id, updated_at, attempts, next_retry_at_ms)
+         VALUES (?, ?, ?, ?, 0, 0)`,
+        next,
+        bound.orgId,
+        bound.roomId,
+        at,
+      );
       applied = {
         envelope: envelope(input.type, eventId, next, input.data),
-        undo: () => {
-          this.ctx.storage.sql.exec(`DELETE FROM events WHERE seq = ?`, next);
-          this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, previous);
-        },
       };
     });
     return applied;
@@ -2462,8 +2571,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       if (current?.state === state) {
         return;
       }
-      const previous = this.seq();
-      const next = previous + 1;
+      const next = this.seq() + 1;
       const eventId = createId("evt");
       const at = new Date().toISOString();
       const data = { employee_id: employeeId, state, at };
@@ -2484,21 +2592,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
         at,
       );
       this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, next);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO room_projection_outbox (seq, org_id, room_id, updated_at, attempts, next_retry_at_ms)
+         VALUES (?, ?, ?, ?, 0, 0)`,
+        next,
+        bound.orgId,
+        bound.roomId,
+        at,
+      );
       applied = {
         envelope: envelope("presence.updated", eventId, next, data),
-        undo: () => {
-          this.ctx.storage.sql.exec(`DELETE FROM events WHERE seq = ?`, next);
-          this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, previous);
-          if (!current) {
-            this.ctx.storage.sql.exec(`DELETE FROM presence WHERE employee_id = ?`, employeeId);
-          } else {
-            this.ctx.storage.sql.exec(
-              `UPDATE presence SET state = ? WHERE employee_id = ?`,
-              current.state,
-              employeeId,
-            );
-          }
-        },
       };
     });
     return applied;
@@ -2538,25 +2641,58 @@ export class RoomDO extends DurableObject<RoomEnv> {
       .map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
   }
 
+  private async projectRoomSequence(
+    orgId: string,
+    roomId: string,
+    seq: number,
+    updatedAt: string,
+  ): Promise<void> {
+    await this.env.DB.prepare(
+      `INSERT INTO room_sequences (org_id, room_id, seq, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(org_id, room_id) DO UPDATE SET
+         seq = MAX(room_sequences.seq, excluded.seq),
+         updated_at = CASE
+           WHEN excluded.seq >= room_sequences.seq THEN excluded.updated_at
+           ELSE room_sequences.updated_at
+         END`,
+    )
+      .bind(orgId, roomId, seq, updatedAt)
+      .run();
+  }
+
   private async project(orgId: string, roomId: string, applied: AppliedEvent): Promise<void> {
+    const now = Date.now();
     try {
-      await this.env.DB.prepare(
-        `INSERT INTO room_sequences (org_id, room_id, seq, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(org_id, room_id) DO UPDATE SET
-           seq = MAX(room_sequences.seq, excluded.seq),
-           updated_at = CASE
-             WHEN excluded.seq >= room_sequences.seq THEN excluded.updated_at
-             ELSE room_sequences.updated_at
-           END`,
-      )
-        .bind(orgId, roomId, applied.envelope.seq, new Date().toISOString())
-        .run();
+      await this.projectRoomSequence(
+        orgId,
+        roomId,
+        applied.envelope.seq,
+        new Date(now).toISOString(),
+      );
+      this.ctx.storage.sql.exec(
+        `DELETE FROM room_projection_outbox WHERE seq <= ?`,
+        applied.envelope.seq,
+      );
     } catch (error) {
-      this.ctx.storage.transactionSync(() => {
-        applied.undo();
-      });
-      throw error;
+      this.ctx.storage.sql.exec(
+        `UPDATE room_projection_outbox
+         SET attempts = attempts + 1, next_retry_at_ms = ?
+         WHERE seq = ?`,
+        now + 1_000,
+        applied.envelope.seq,
+      );
+      await this.refreshAuthAlarm();
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "room.projection_deferred",
+          org_id: orgId,
+          room_id: roomId,
+          seq: applied.envelope.seq,
+          reason: error instanceof Error ? error.message : "unknown",
+        }),
+      );
     }
   }
 
@@ -2669,6 +2805,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private async refreshAuthAlarm(): Promise<void> {
     const now = Date.now();
     const deadlines: number[] = [];
+    try {
+      const nextOutbox = this.ctx.storage.sql
+        .exec<{ next_at: number | null }>(
+          `SELECT MIN(next_retry_at_ms) AS next_at FROM room_projection_outbox WHERE attempts > 0 OR next_retry_at_ms > 0`,
+        )
+        .toArray()[0]?.next_at;
+      if (typeof nextOutbox === "number" && Number.isFinite(nextOutbox)) {
+        deadlines.push(Math.max(now + 100, nextOutbox));
+      }
+    } catch {
+      // Outbox table may not exist prior to first event/ensureSchema.
+    }
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = readSocketAttachment(socket);
       if (!attachment) continue;

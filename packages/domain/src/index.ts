@@ -115,6 +115,7 @@ export {
   globListsOverlap,
   globLiteralPrefix,
   globsOverlap,
+  matchGlob,
   isChangedPath,
   isGithubPrUrl,
   isLeaseGlob,

@@ -312,22 +312,39 @@ async function approveAndMerge(
   }
 
   let mergeResponseFromGitHub: Response;
+  const [owner, name] = repo.split("/");
+  const client = githubClientFactory(c.env);
+  const prPath = `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}/pulls/${artifact.pr_number}`;
   try {
-    const [owner, name] = repo.split("/");
-    mergeResponseFromGitHub = await githubClientFactory(c.env).request(
-      artifact.installation_id,
-      `/repos/${encodeURIComponent(owner ?? "")}/${encodeURIComponent(name ?? "")}/pulls/${artifact.pr_number}/merge`,
-      {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sha: diff.headSha, merge_method: "squash" }),
-      },
-    );
+    mergeResponseFromGitHub = await client.request(artifact.installation_id, `${prPath}/merge`, {
+      method: "PUT",
+      retry: false,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sha: diff.headSha, merge_method: "squash" }),
+    });
   } catch {
     // Keep the reservation: after a network error we cannot know whether GitHub merged.
     return blocked(c, ["MERGE_STATUS_UNCERTAIN"]);
   }
   if (!mergeResponseFromGitHub.ok) {
+    try {
+      const verifyPr = await client.request(artifact.installation_id, prPath);
+      if (!verifyPr.ok) {
+        return blocked(c, ["MERGE_STATUS_UNCERTAIN"]);
+      }
+      const prBody = (await verifyPr.json()) as { merged?: unknown; merge_commit_sha?: unknown };
+      if (prBody.merged === true) {
+        const result = await markMerged(c, artifact, diff.headSha, actor);
+        return mergeResponse(
+          c,
+          result,
+          false,
+          typeof prBody.merge_commit_sha === "string" ? prBody.merge_commit_sha : null,
+        );
+      }
+    } catch {
+      return blocked(c, ["MERGE_STATUS_UNCERTAIN"]);
+    }
     await c.env.DB.prepare(
       "DELETE FROM github_merge_attempts WHERE org_id = ? AND artifact_id = ? AND state = 'pending'",
     )

@@ -448,7 +448,7 @@ describe("GitHub Approve & Merge route", () => {
     const retry = await postMerge(f);
     expect(retry.status).toBe(200);
     expect(await retry.json()).toMatchObject({ merged: true, task_completed: true });
-    expect(f.mergeCalls).toHaveLength(4);
+    expect(f.mergeCalls).toHaveLength(2);
   });
 
   it("rejects an authenticated employee without approval or manager permission before GitHub access", async () => {

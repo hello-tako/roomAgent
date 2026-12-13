@@ -141,11 +141,36 @@ function allow(policyVersion: number): AuthorityDecision {
 }
 
 export class OrganizationDO extends DurableObject<OrganizationEnv> {
+  private cachedSnapshot: AuthoritySnapshot | null = null;
+  private hydratingPromise: Promise<boolean> | null = null;
+  private lockedCache: { value: boolean; expiresAt: number } | null = null;
+
   constructor(ctx: DurableObjectState, env: OrganizationEnv) {
     super(ctx, env);
     void ctx.blockConcurrencyWhile(async () => {
       this.ensureSchema();
     });
+  }
+
+  private invalidateSnapshot(): void {
+    this.cachedSnapshot = null;
+  }
+
+  invalidateControlCache(): void {
+    this.lockedCache = null;
+  }
+
+  private async isOrgLocked(orgId: string): Promise<boolean> {
+    const now = Date.now();
+    if (this.lockedCache && this.lockedCache.expiresAt > now) {
+      return this.lockedCache.value;
+    }
+    const ctl = await this.env.DB.prepare("SELECT locked FROM platform_org_controls WHERE org_id=?")
+      .bind(orgId)
+      .first<{ locked: number }>();
+    const locked = ctl?.locked === 1;
+    this.lockedCache = { value: locked, expiresAt: now + 5_000 };
+    return locked;
   }
 
   async authorize(command: AuthorizeCommand): Promise<AuthorityDecision> {
@@ -156,10 +181,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!(await this.ensureHydrated(command.orgId))) {
       return deny("TENANT_BOUNDARY", 0);
     }
-    const ctl = await this.env.DB.prepare("SELECT locked FROM platform_org_controls WHERE org_id=?")
-      .bind(command.orgId)
-      .first<{ locked: number }>();
-    if (ctl?.locked) return deny("NO_PERMISSION", this.snapshot().policyVersion);
+    if (await this.isOrgLocked(command.orgId)) {
+      return deny("NO_PERMISSION", this.snapshot().policyVersion);
+    }
     return decideAuthorization(this.snapshot(), command);
   }
 
@@ -429,6 +453,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         row.id,
         row.status,
       );
+      this.invalidateSnapshot();
     }
     return allow(this.policyVersion());
   }
@@ -466,6 +491,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           permission.permission_code,
         );
       }
+      this.invalidateSnapshot();
     });
     return allow(this.policyVersion());
   }
@@ -524,28 +550,38 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     ) {
       return { state: "conflict", body: null };
     }
+    const now = Date.now();
     const row = this.ctx.storage.sql
-      .exec<{ scope: string; state: string; body: string | null }>(
-        `SELECT scope, state, body FROM control_replays WHERE actor_id = ? AND idempotency_key = ?`,
+      .exec<{ scope: string; state: string; body: string | null; created_at_ms: number }>(
+        `SELECT scope, state, body, created_at_ms FROM control_replays WHERE actor_id = ? AND idempotency_key = ?`,
         command.actorId,
         command.key,
       )
       .toArray()[0];
     if (row) {
-      if (row.scope !== command.scope) {
-        return { state: "conflict", body: null };
+      if (row.state === "pending" && row.created_at_ms > 0 && now - row.created_at_ms > 60_000) {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM control_replays WHERE actor_id = ? AND idempotency_key = ? AND state = 'pending'`,
+          command.actorId,
+          command.key,
+        );
+      } else {
+        if (row.scope !== command.scope) {
+          return { state: "conflict", body: null };
+        }
+        if (row.state === "stored" && typeof row.body === "string") {
+          return { state: "replay", body: row.body };
+        }
+        return { state: "pending", body: null };
       }
-      if (row.state === "stored" && typeof row.body === "string") {
-        return { state: "replay", body: row.body };
-      }
-      return { state: "pending", body: null };
     }
     this.ctx.storage.sql.exec(
-      `INSERT INTO control_replays (actor_id, idempotency_key, scope, state, body)
-       VALUES (?, ?, ?, 'pending', NULL)`,
+      `INSERT INTO control_replays (actor_id, idempotency_key, scope, state, body, created_at_ms)
+       VALUES (?, ?, ?, 'pending', NULL, ?)`,
       command.actorId,
       command.key,
       command.scope,
+      now,
     );
     return { state: "new", body: null };
   }
@@ -1339,11 +1375,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         scope TEXT NOT NULL,
         state TEXT NOT NULL,
         body TEXT,
+        created_at_ms INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (actor_id, idempotency_key)
       )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
+    }
+    try {
+      this.ctx.storage.sql.exec(
+        `ALTER TABLE control_replays ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0`,
+      );
+    } catch {
+      // Column already exists.
     }
   }
 
@@ -1384,41 +1428,70 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (this.isReady()) {
       return true;
     }
-    const organization = await this.env.DB.prepare(
-      `SELECT created_by_user_id AS owner_id FROM organizations WHERE id = ?`,
-    )
-      .bind(orgId)
-      .first<{ owner_id: string }>();
+    if (!this.hydratingPromise) {
+      this.hydratingPromise = this.performHydrate(orgId).finally(() => {
+        this.hydratingPromise = null;
+      });
+    }
+    return this.hydratingPromise;
+  }
+
+  private async performHydrate(orgId: string): Promise<boolean> {
+    if (this.isReady()) {
+      return true;
+    }
+    const [
+      orgRes,
+      employeesRes,
+      rolesRes,
+      permissionsRes,
+      linksRes,
+      policyRes,
+      blocksRes,
+      overridesRes,
+    ] = await this.env.DB.batch([
+      this.env.DB.prepare(
+        `SELECT created_by_user_id AS owner_id FROM organizations WHERE id = ?`,
+      ).bind(orgId),
+      this.env.DB.prepare(`SELECT id, status FROM employees WHERE org_id = ?`).bind(orgId),
+      this.env.DB.prepare(`SELECT id, code FROM roles WHERE org_id = ?`).bind(orgId),
+      this.env.DB.prepare(
+        `SELECT role_id, permission_code FROM role_permissions WHERE org_id = ?`,
+      ).bind(orgId),
+      this.env.DB.prepare(`SELECT employee_id, role_id FROM employee_roles WHERE org_id = ?`).bind(
+        orgId,
+      ),
+      this.env.DB.prepare(`SELECT version FROM organization_policy WHERE org_id = ?`).bind(orgId),
+      this.env.DB.prepare(
+        `SELECT id, resource_type, resource_id, created_by, severity, reason, evidence, state, created_at, cleared_at, cleared_by
+         FROM security_blocks WHERE org_id = ?`,
+      ).bind(orgId),
+      this.env.DB.prepare(
+        `SELECT id, block_id, actor_type, actor_id, reason, created_at
+         FROM security_overrides WHERE org_id = ?`,
+      ).bind(orgId),
+    ]);
+
+    const organization = (orgRes?.results[0] as { owner_id: string } | undefined) ?? null;
     if (!organization) {
       return false;
     }
-    const employees = await this.env.DB.prepare(`SELECT id, status FROM employees WHERE org_id = ?`)
-      .bind(orgId)
-      .all<{ id: string; status: string }>();
-    const roles = await this.env.DB.prepare(`SELECT id, code FROM roles WHERE org_id = ?`)
-      .bind(orgId)
-      .all<{ id: string; code: string }>();
-    const permissions = await this.env.DB.prepare(
-      `SELECT role_id, permission_code FROM role_permissions WHERE org_id = ?`,
-    )
-      .bind(orgId)
-      .all<{ role_id: string; permission_code: string }>();
-    const links = await this.env.DB.prepare(
-      `SELECT employee_id, role_id FROM employee_roles WHERE org_id = ?`,
-    )
-      .bind(orgId)
-      .all<{ employee_id: string; role_id: string }>();
-    const policy = await this.env.DB.prepare(
-      `SELECT version FROM organization_policy WHERE org_id = ?`,
-    )
-      .bind(orgId)
-      .first<{ version: number }>();
-    const blocks = await this.env.DB.prepare(
-      `SELECT id, resource_type, resource_id, created_by, severity, reason, evidence, state, created_at, cleared_at, cleared_by
-       FROM security_blocks WHERE org_id = ?`,
-    )
-      .bind(orgId)
-      .all<{
+    const employees = {
+      results: (employeesRes?.results ?? []) as Array<{ id: string; status: string }>,
+    };
+    const roles = { results: (rolesRes?.results ?? []) as Array<{ id: string; code: string }> };
+    const permissions = {
+      results: (permissionsRes?.results ?? []) as Array<{
+        role_id: string;
+        permission_code: string;
+      }>,
+    };
+    const links = {
+      results: (linksRes?.results ?? []) as Array<{ employee_id: string; role_id: string }>,
+    };
+    const policy = (policyRes?.results[0] as { version: number } | undefined) ?? null;
+    const blocks = {
+      results: (blocksRes?.results ?? []) as Array<{
         id: string;
         resource_type: string;
         resource_id: string;
@@ -1430,20 +1503,18 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         created_at: string;
         cleared_at: string | null;
         cleared_by: string | null;
-      }>();
-    const overrides = await this.env.DB.prepare(
-      `SELECT id, block_id, actor_type, actor_id, reason, created_at
-       FROM security_overrides WHERE org_id = ?`,
-    )
-      .bind(orgId)
-      .all<{
+      }>,
+    };
+    const overrides = {
+      results: (overridesRes?.results ?? []) as Array<{
         id: string;
         block_id: string;
         actor_type: string;
         actor_id: string;
         reason: string;
         created_at: string;
-      }>();
+      }>,
+    };
 
     this.ctx.storage.transactionSync(() => {
       if (this.isReady()) {
@@ -1509,6 +1580,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           override.created_at,
         );
       }
+      this.invalidateSnapshot();
     });
     return true;
   }
@@ -1538,6 +1610,9 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
   }
 
   private snapshot(): AuthoritySnapshot {
+    if (this.cachedSnapshot) {
+      return this.cachedSnapshot;
+    }
     const meta = this.meta();
     const permissionsByRole = this.permissionsByRoleId();
     const employees = new Map<string, AuthorityEmployee>();
@@ -1586,7 +1661,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         .toArray()
         .map((row) => row.block_id),
     );
-    return {
+    const computed: AuthoritySnapshot = {
       orgId: meta.org_id,
       policyVersion: meta.policy_version,
       ownerHumanId: meta.owner_human_id,
@@ -1594,6 +1669,8 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       blocks,
       overriddenBlockIds,
     };
+    this.cachedSnapshot = computed;
+    return computed;
   }
 
   private snapshotPermissions(actorType: ActorType, actorId: string): ReadonlySet<string> {
@@ -1692,11 +1769,13 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     const next = previous + 1;
     const undoChange = change();
     this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, next);
+    this.invalidateSnapshot();
     return {
       version: next,
       undo: () => {
         undoChange();
         this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, previous);
+        this.invalidateSnapshot();
       },
     };
   }

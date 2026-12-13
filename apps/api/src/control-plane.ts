@@ -54,6 +54,7 @@ const TASK_SCOPE: Record<string, string> = {
   request_revision: "artifact.review",
   approve: "artifact.approve",
   complete: "task.assign",
+  resume: "task.assign",
   fail: "task.cancel",
   cancel: "task.cancel",
 };
@@ -67,6 +68,7 @@ const TASK_COMMANDS = new Set([
   "request_revision",
   "approve",
   "complete",
+  "resume",
   "fail",
   "cancel",
 ]);

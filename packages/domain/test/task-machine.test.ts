@@ -21,6 +21,8 @@ describe("task state machine", () => {
     expect(nextTaskState("COMPLETED", "cancel")).toBeNull();
     expect(nextTaskState("COMPLETED", "create")).toBeNull();
     expect(nextTaskState("PAUSED", "assign")).toBeNull();
+    expect(nextTaskState("PAUSED", "resume")).toBe("QUEUED");
+    expect(nextTaskState("WORKING", "resume")).toBeNull();
     expect(nextTaskState("PAUSED", "cancel")).toBe("CANCELLED");
   });
 
