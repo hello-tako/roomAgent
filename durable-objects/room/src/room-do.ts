@@ -260,6 +260,7 @@ export interface RoomSnapshot {
 const WS_AUTH_TIMEOUT_MS = 10_000;
 const MAX_WAITERS = 50;
 const MAX_WAITERS_PER_ACTOR = 4;
+const CANCELLED_WAITER_TTL_MS = 60_000;
 const MIN_WAIT_TIMEOUT_MS = 100;
 const MAX_WAIT_TIMEOUT_MS = 50_000;
 const MODE_PRIORITY: Record<DeliveryMode, number> = {
@@ -298,7 +299,8 @@ function allow(seq: number): RoomDecision {
 
 export class RoomDO extends DurableObject<RoomEnv> {
   private readonly waiters = new Set<() => void>();
-  private readonly waitersById = new Map<string, { wake: () => void; actorKey: string }>();
+  private readonly waitersById = new Map<string, () => void>();
+  private readonly cancelledWaiters = new Map<string, number>();
   private readonly waiterCountByActor = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: RoomEnv) {
@@ -1554,10 +1556,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
       };
     }
     const actorKey = `${command.actorType}:${command.actorId}`;
-    if (
-      this.waiters.size >= MAX_WAITERS ||
-      (this.waiterCountByActor.get(actorKey) ?? 0) >= MAX_WAITERS_PER_ACTOR
-    ) {
+    const wake = this.awaitWake(timeoutMs, actorKey, command.waiterId);
+    if (!wake) {
       return {
         ...deny("RATE_LIMITED", headSeq),
         events: [],
@@ -1566,7 +1566,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         truncated: false,
       };
     }
-    await this.awaitWake(timeoutMs, actorKey, command.waiterId);
+    await wake;
     const latestSeq = this.seq();
     const events = latestSeq > command.sinceSeq ? this.readAfter(command.sinceSeq, maxEvents) : [];
     return {
@@ -3455,16 +3455,43 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!bound || command.orgId !== bound.orgId || command.roomId !== bound.roomId) {
       return { cancelled: false };
     }
-    const entry = this.waitersById.get(command.waiterId);
-    const actorKey = `${command.actorType}:${command.actorId}`;
-    if (!entry || entry.actorKey !== actorKey) {
-      return { cancelled: false };
+    const key = `${command.actorType}:${command.actorId}:${command.waiterId}`;
+    const wake = this.waitersById.get(key);
+    if (wake) {
+      wake();
+      return { cancelled: true };
     }
-    entry.wake();
-    return { cancelled: true };
+    if (this.isV7Enabled()) {
+      // Cancellation can arrive while waitEvents is still checking membership.
+      const now = Date.now();
+      this.pruneCancelledWaiters(now);
+      this.cancelledWaiters.delete(key);
+      this.cancelledWaiters.set(key, now + CANCELLED_WAITER_TTL_MS);
+    }
+    return { cancelled: false };
   }
 
-  private awaitWake(timeoutMs: number, actorKey: string, waiterId?: string): Promise<void> {
+  private pruneCancelledWaiters(now: number): void {
+    // Insertion order is expiry order. Avoid a timer keeping an idle room awake.
+    for (const [key, expiresAt] of this.cancelledWaiters) {
+      if (expiresAt > now) break;
+      this.cancelledWaiters.delete(key);
+    }
+  }
+
+  private awaitWake(timeoutMs: number, actorKey: string, waiterId?: string): Promise<void> | null {
+    const key = waiterId && `${actorKey}:${waiterId}`;
+    const v7 = this.isV7Enabled();
+    if (v7 && key) {
+      this.pruneCancelledWaiters(Date.now());
+      if (this.cancelledWaiters.has(key)) return Promise.resolve();
+    }
+    if (
+      this.waiters.size >= MAX_WAITERS ||
+      (v7 && (this.waiterCountByActor.get(actorKey) ?? 0) >= MAX_WAITERS_PER_ACTOR)
+    ) {
+      return null;
+    }
     return new Promise<void>((resolve) => {
       let settled = false;
       const done = (): void => {
@@ -3472,9 +3499,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         settled = true;
         clearTimeout(timer);
         this.waiters.delete(done);
-        if (waiterId) {
-          this.waitersById.delete(waiterId);
-        }
+        if (key) this.waitersById.delete(key);
         const cur = this.waiterCountByActor.get(actorKey) ?? 0;
         if (cur <= 1) {
           this.waiterCountByActor.delete(actorKey);
@@ -3486,9 +3511,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       const timer = setTimeout(done, timeoutMs);
       this.waiters.add(done);
       this.waiterCountByActor.set(actorKey, (this.waiterCountByActor.get(actorKey) ?? 0) + 1);
-      if (waiterId) {
-        this.waitersById.set(waiterId, { wake: done, actorKey });
-      }
+      if (key) this.waitersById.set(key, done);
     });
   }
 

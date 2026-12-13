@@ -34,6 +34,25 @@ export const mapPresenceJson = (p: {
   delivery_mode: p.deliveryMode ?? "stream",
 });
 
+export async function cancelWaiterSafely(
+  source: "sse" | "room_wait",
+  waiterId: string,
+  cancel: (id: string) => void | Promise<unknown>,
+): Promise<void> {
+  try {
+    await cancel(waiterId);
+  } catch {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "room.cancel_waiter_failed",
+        source,
+        waiter_id: waiterId,
+      }),
+    );
+  }
+}
+
 export function createRoomSseResponse(input: {
   poll: (
     sinceSeq: number,
@@ -58,7 +77,7 @@ export function createRoomSseResponse(input: {
     if (!activeWaiterId) return;
     const wid = activeWaiterId;
     activeWaiterId = null;
-    void Promise.resolve(input.onCancelWaiter?.(wid)).catch(() => {});
+    if (input.onCancelWaiter) void cancelWaiterSafely("sse", wid, input.onCancelWaiter);
   };
   const onAbort = () => {
     aborted = true;

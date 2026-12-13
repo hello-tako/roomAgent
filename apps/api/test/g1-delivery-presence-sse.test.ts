@@ -627,8 +627,119 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     ).rejects.toThrow("D1_WRITE_FAILED");
   });
 
-  it("releases RoomDO waiter slots immediately via cancelWaiter, caps waiters per agent, and rejects cross-org & non-members", async () => {
-    const { org, store, room, agents, stub } = await seed("G1 WaiterAuth", ["Alpha"]);
+  it("allows five concurrent waits from one agent with V7 off", async () => {
+    const { stub, base, agents } = await seed("placeholder-v6-wait", ["placeholder-agent"]);
+    const actor = { ...base, actorType: "employee" as const, actorId: agents[0]!.emp.id };
+    const { headSeq } = await stub.snapshot(actor);
+    await runInDurableObject(stub, async (inst) => {
+      const bindings = (inst as unknown as { env: { V7_GATEWAY_ENABLED?: string } }).env;
+      const previous = bindings.V7_GATEWAY_ENABLED;
+      bindings.V7_GATEWAY_ENABLED = "0";
+      try {
+        const waits = await Promise.all(
+          Array.from({ length: 5 }, (_, i) =>
+            inst.waitEvents({
+              ...actor,
+              sinceSeq: headSeq,
+              timeoutMs: 500,
+              maxEvents: 10,
+              waiterId: `placeholder-v6-${i}`,
+            }),
+          ),
+        );
+        expect(waits.map((w) => w.decision)).toEqual(Array(5).fill("ALLOW"));
+      } finally {
+        bindings.V7_GATEWAY_ENABLED = previous;
+      }
+    });
+  });
+
+  it("returns immediately when cancellation precedes waiter registration", async () => {
+    const { stub, base, agents } = await seed("placeholder-early-wait", ["placeholder-agent"]);
+    const actor = { ...base, actorType: "employee" as const, actorId: agents[0]!.emp.id };
+    const { headSeq } = await stub.snapshot(actor);
+    const request = { ...actor, waiterId: "placeholder-early" };
+    await stub.cancelWaiter(request);
+    const start = Date.now();
+    const result = await stub.waitEvents({
+      ...request,
+      sinceSeq: headSeq,
+      timeoutMs: 4000,
+      maxEvents: 10,
+    });
+    expect(result).toMatchObject({ decision: "ALLOW", events: [], nextSeq: headSeq });
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  it("scopes early cancellation to the actor and expires it after 60 seconds", async () => {
+    const { stub, base, agents } = await seed("placeholder-ttl", [
+      "placeholder-a",
+      "placeholder-b",
+    ]);
+    const actor = { ...base, actorType: "employee" as const, actorId: agents[0]!.emp.id };
+    const { headSeq } = await stub.snapshot(actor);
+    const request = { ...actor, waiterId: "placeholder-shared" };
+    await runInDurableObject(stub, async (inst) => {
+      const realNow = Date.now.bind(Date);
+      const now = realNow();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        await inst.cancelWaiter(request);
+        const wait = { ...request, sinceSeq: headSeq, timeoutMs: 200, maxEvents: 10 };
+        clock.mockReturnValue(now + 59_000);
+        const start = realNow();
+        const other = await inst.waitEvents({ ...wait, actorId: agents[1]!.emp.id });
+        expect(other.decision).toBe("ALLOW");
+        expect(realNow() - start).toBeGreaterThanOrEqual(190);
+        const beforeExpiry = realNow();
+        await inst.waitEvents({ ...wait, timeoutMs: 4000 });
+        expect(realNow() - beforeExpiry).toBeLessThan(1000);
+        clock.mockReturnValue(now + 61_000);
+        const afterExpiry = realNow();
+        const expired = await inst.waitEvents(wait);
+        expect(expired.decision).toBe("ALLOW");
+        expect(realNow() - afterExpiry).toBeGreaterThanOrEqual(190);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+
+  it("logs a structured warning without raw errors when SSE cancellation fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const ac = new AbortController();
+      const response = createRoomSseResponse({
+        poll: async () => {
+          ac.abort();
+          return { decision: "ALLOW", events: [], nextSeq: 0 };
+        },
+        onCancelWaiter: async () => {
+          throw new Error("placeholder-private-detail");
+        },
+        sinceSeq: 0,
+        maxDurationMs: 250,
+        signal: ac.signal,
+        readyPayload: {},
+        formatEvent: (ev) => ({ eventName: ev.type, data: ev }),
+      });
+      await response.text();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = warn.mock.calls[0]![0];
+      expect(JSON.parse(line)).toEqual({
+        level: "warn",
+        event: "room.cancel_waiter_failed",
+        source: "sse",
+        waiter_id: expect.any(String),
+      });
+      expect(line).not.toContain("placeholder-private-detail");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("returns 404 across organizations and 403 for same-org non-members", async () => {
+    const { org, store, room } = await seed("G1 WaiterAuth", ["Alpha"]);
     const outsiderSameOrg = await hire(store, org.id, "Outsider");
     const orgDo = organizationStub(org.id);
     const empRole = await store.getRoleByCode(org.id, "employee");
@@ -663,124 +774,69 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     const foreignPat = otherOrg.agents[0]!.pat;
     const gw = v7({ BILLING_ENABLED: "0" });
 
-    for (const badTok of [nonMemberPat, foreignPat]) {
-      expect([403, 404]).toContain(
-        (
-          await api(
-            gw,
-            `/v1/rooms/${room.id}/events?max_duration_ms=250`,
-            badTok,
-            "GET",
-            undefined,
-            SSE,
-          )
-        ).status,
+    for (const [token, expected] of [
+      [nonMemberPat, 403],
+      [foreignPat, 404],
+    ] as const) {
+      const path = `/v1/rooms/${room.id}`;
+      const events = await api(
+        gw,
+        `${path}/events?max_duration_ms=250`,
+        token,
+        "GET",
+        undefined,
+        SSE,
       );
-      expect([403, 404]).toContain(
-        (await api(gw, `/v1/rooms/${room.id}/heartbeat`, badTok, "POST", { state: "online" }))
-          .status,
+      expect(events.status).toBe(expected);
+      expect((await api(gw, `${path}/presence`, token)).status).toBe(expected);
+      expect((await api(gw, `${path}/deliveries`, token)).status).toBe(expected);
+      const ack = await api(gw, `${path}/deliveries/1/ack`, token, "POST", { status: "seen" });
+      expect(ack.status).toBe(expected);
+      const heartbeat = await api(gw, `${path}/heartbeat`, token, "POST", { state: "online" });
+      expect(heartbeat.status).toBe(expected);
+      const sla = await api(gw, `${path}/sla`, token, "PUT", { seen_sla_seconds: 15 });
+      expect(sla.status).toBe(expected);
+      const stream = await api(
+        gw,
+        `/mcp?room_id=${room.id}&max_duration_ms=250`,
+        token,
+        "GET",
+        undefined,
+        SSE,
       );
-      expect([403, 404]).toContain(
-        (await api(gw, `/v1/rooms/${room.id}/deliveries`, badTok)).status,
-      );
-      expect([403, 404]).toContain(
-        (
-          await api(gw, `/v1/rooms/${room.id}/deliveries/1/ack`, badTok, "POST", {
-            status: "seen",
-          })
-        ).status,
-      );
-      expect([403, 404]).toContain(
-        (await api(gw, `/v1/rooms/${room.id}/sla`, badTok, "PUT", { seen_sla_seconds: 15 })).status,
-      );
-      expect([403, 404]).toContain(
-        (
-          await api(
-            gw,
-            `/mcp?room_id=${room.id}&max_duration_ms=250`,
-            badTok,
-            "GET",
-            undefined,
-            SSE,
-          )
-        ).status,
-      );
+      expect(stream.status).toBe(expected);
     }
+  });
 
-    const alpha = agents[0]!.emp;
-    const snap = await stub.snapshot({
-      orgId: org.id,
-      roomId: room.id,
-      actorType: "employee",
-      actorId: alpha.id,
+  it("caps V7 waits at four per agent and releases slots on cancellation", async () => {
+    const { base, agents, stub } = await seed("placeholder-v7-wait", ["placeholder-agent"]);
+    const actor = { ...base, actorType: "employee" as const, actorId: agents[0]!.emp.id };
+    const { headSeq } = await stub.snapshot(actor);
+    const wait = (waiterId: string) =>
+      stub.waitEvents({ ...actor, sinceSeq: headSeq, timeoutMs: 10_000, maxEvents: 10, waiterId });
+    const cancel = (waiterId: string) => stub.cancelWaiter({ ...actor, waiterId });
+    const ids = Array.from({ length: 4 }, (_, i) => `placeholder-active-${i}`);
+    const pending = ids.map(wait);
+    const expectFull = () =>
+      vi.waitFor(async () => {
+        const size = await runInDurableObject(stub, (inst) => inst["waiters"].size);
+        expect(size).toBe(4);
+      });
+    await expectFull();
+    expect(await wait("placeholder-over-limit")).toMatchObject({
+      decision: "DENY",
+      reason: "RATE_LIMITED",
     });
-    const baseWait = {
-      orgId: org.id,
-      roomId: room.id,
-      actorType: "employee" as const,
-      actorId: alpha.id,
-      sinceSeq: snap.headSeq,
-      timeoutMs: 10_000,
-      maxEvents: 10,
-    };
-
-    const p1 = stub.waitEvents({ ...baseWait, waiterId: "w1" });
-    const p2 = stub.waitEvents({ ...baseWait, waiterId: "w2" });
-    const p3 = stub.waitEvents({ ...baseWait, waiterId: "w3" });
-    const p4 = stub.waitEvents({ ...baseWait, waiterId: "w4" });
-    // Let the 4 waitEvents settle into awaitWake before testing the 5th slot
-    await new Promise((r) => setTimeout(r, 40));
-
-    const r5 = await stub.waitEvents({ ...baseWait, waiterId: "w5" });
-    expect(r5.decision).toBe("DENY");
-    expect(r5.reason).toBe("RATE_LIMITED");
-
     const startedCancel = Date.now();
-    expect(
-      await stub.cancelWaiter({
-        orgId: org.id,
-        roomId: room.id,
-        actorType: "employee",
-        actorId: alpha.id,
-        waiterId: "w1",
-      }),
-    ).toEqual({ cancelled: true });
-    expect((await p1).decision).toBe("ALLOW");
-    expect(Date.now() - startedCancel).toBeLessThan(2_000);
+    expect(await cancel(ids[0]!)).toEqual({ cancelled: true });
+    expect((await pending[0]!).decision).toBe("ALLOW");
+    expect(Date.now() - startedCancel).toBeLessThan(2000);
 
-    // Freed slot allows w6 cleanly
-    const p6 = stub.waitEvents({ ...baseWait, waiterId: "w6" });
-    await new Promise((r) => setTimeout(r, 20));
-    await Promise.all([
-      stub.cancelWaiter({
-        orgId: org.id,
-        roomId: room.id,
-        actorType: "employee",
-        actorId: alpha.id,
-        waiterId: "w2",
-      }),
-      stub.cancelWaiter({
-        orgId: org.id,
-        roomId: room.id,
-        actorType: "employee",
-        actorId: alpha.id,
-        waiterId: "w3",
-      }),
-      stub.cancelWaiter({
-        orgId: org.id,
-        roomId: room.id,
-        actorType: "employee",
-        actorId: alpha.id,
-        waiterId: "w4",
-      }),
-      stub.cancelWaiter({
-        orgId: org.id,
-        roomId: room.id,
-        actorType: "employee",
-        actorId: alpha.id,
-        waiterId: "w6",
-      }),
-    ]);
-    await Promise.all([p2, p3, p4, p6]);
+    ids[0] = "placeholder-replacement";
+    pending[0] = wait(ids[0]);
+    await expectFull();
+    await Promise.all(ids.map(cancel));
+    const results = await Promise.all(pending);
+    expect(results.map((w) => w.decision)).toEqual(Array(4).fill("ALLOW"));
   });
 });

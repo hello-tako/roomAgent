@@ -1,6 +1,11 @@
 import { checkFeature, checkResourceLimit, meterToolCall } from "./entitlements";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
-import { clampSseDurationMs, createRoomSseResponse, parseSseCursor } from "./sse-stream";
+import {
+  cancelWaiterSafely,
+  clampSseDurationMs,
+  createRoomSseResponse,
+  parseSseCursor,
+} from "./sse-stream";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { gateModernMcpRequest } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
@@ -1232,30 +1237,24 @@ function buildMcpServer(
             const remaining = Math.max(100, deadline - Date.now());
             lastCallAt = Date.now();
             const roomStub = env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`);
-            const waiterId = crypto.randomUUID();
-            const cancelWaiter = () => {
-              void roomStub
-                .cancelWaiter({
-                  orgId: employee.orgId,
-                  roomId: args.room_id,
-                  actorType: "employee",
-                  actorId: employee.employeeId,
-                  waiterId,
-                })
-                .catch(() => {});
+            const wait = {
+              orgId: employee.orgId,
+              roomId: args.room_id,
+              actorType: "employee" as const,
+              actorId: employee.employeeId,
+              waiterId: crypto.randomUUID(),
             };
             const waitedRes = await raceAbort(
               roomStub.waitEvents({
-                orgId: employee.orgId,
-                roomId: args.room_id,
-                actorType: "employee",
-                actorId: employee.employeeId,
+                ...wait,
                 sinceSeq: cursor,
                 timeoutMs: remaining,
                 maxEvents: args.max_events,
-                waiterId,
               }),
-              cancelWaiter,
+              () =>
+                void cancelWaiterSafely("room_wait", wait.waiterId, () =>
+                  roomStub.cancelWaiter(wait),
+                ),
             );
             if (waitedRes.aborted) break;
             const waited = waitedRes.value;
@@ -3419,7 +3418,7 @@ export function registerMcpRoutes(
       return createRoomSseResponse({
         poll: (s, t, waiterId) =>
           roomStub.waitEvents({ ...base, sinceSeq: s, timeoutMs: t, maxEvents: 50, waiterId }),
-        onCancelWaiter: (waiterId) => roomStub.cancelWaiter({ ...base, waiterId }).catch(() => {}),
+        onCancelWaiter: (waiterId) => roomStub.cancelWaiter({ ...base, waiterId }),
         sinceSeq,
         maxDurationMs: clampSseDurationMs(c.req.query("max_duration_ms")),
         signal: c.req.raw.signal,

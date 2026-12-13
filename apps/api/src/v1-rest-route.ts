@@ -538,7 +538,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
     return createRoomSseResponse({
       poll: (s, t, waiterId) =>
         r.stub.waitEvents({ ...r.base, sinceSeq: s, timeoutMs: t, maxEvents: 50, waiterId }),
-      onCancelWaiter: (waiterId) => r.stub.cancelWaiter({ ...r.base, waiterId }).catch(() => {}),
+      onCancelWaiter: (waiterId) => r.stub.cancelWaiter({ ...r.base, waiterId }),
       sinceSeq: parseSseCursor(c.req.header("last-event-id"), c.req.query("since_seq")),
       maxDurationMs: clampSseDurationMs(c.req.query("max_duration_ms")),
       signal: c.req.raw.signal,
@@ -587,7 +587,11 @@ export function registerV1RestRoutes(app: ApiApp): void {
     const ack = await r.stub.ackDelivery({ ...r.base, seq, status: st, detail });
     if (ack.decision !== "ALLOW") {
       const errSt =
-        ack.reason === "INVALID_TRANSITION" ? 409 : ack.reason === "NOT_FOUND" ? 404 : 403;
+        ack.reason === "INVALID_TRANSITION"
+          ? 409
+          : ack.reason === "NOT_FOUND" || ack.reason === "TENANT_BOUNDARY"
+            ? 404
+            : 403;
       return v1Err(c, errSt, ack.reason, "Delivery ack rejected.");
     }
     return c.json({
@@ -616,7 +620,10 @@ export function registerV1RestRoutes(app: ApiApp): void {
       ...(aw !== undefined ? { activeWorkCount: aw } : {}),
       ...(mode ? { deliveryMode: mode } : {}),
     });
-    if (hb.decision !== "ALLOW") return v1Err(c, 403, hb.reason, "Heartbeat rejected.");
+    if (hb.decision !== "ALLOW") {
+      const st = hb.reason === "TENANT_BOUNDARY" ? 404 : 403;
+      return v1Err(c, st, hb.reason, "Heartbeat rejected.");
+    }
     return c.json({
       ok: true,
       room_id: r.base.roomId,
@@ -651,7 +658,10 @@ export function registerV1RestRoutes(app: ApiApp): void {
       ...(seen !== undefined ? { seenSlaSeconds: seen } : {}),
       ...(auto !== undefined ? { autoReassign: auto } : {}),
     });
-    if (res.decision !== "ALLOW") return v1Err(c, 403, res.reason, "SLA update rejected.");
+    if (res.decision !== "ALLOW") {
+      const st = res.reason === "TENANT_BOUNDARY" ? 404 : 403;
+      return v1Err(c, st, res.reason, "SLA update rejected.");
+    }
     return c.json({
       room_id: r.base.roomId,
       seen_sla_seconds: res.seenSlaSeconds,
