@@ -125,6 +125,44 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     expect(listText).not.toContain("room_ack");
     expect(listText).not.toContain("room_heartbeat");
 
+    const v6SseMatch = listText.match(/^data: (.+)$/m);
+    const listJsonOff = JSON.parse(v6SseMatch?.[1] ?? listText) as {
+      result?: {
+        tools?: Array<{
+          name: string;
+          inputSchema?: { properties?: Record<string, { maximum?: number; default?: number }> };
+        }>;
+      };
+    };
+    const rwOff = listJsonOff.result?.tools?.find((t) => t.name === "room_wait")?.inputSchema
+      ?.properties?.timeout_ms;
+    expect(rwOff?.maximum).toBe(25_000);
+    expect(rwOff?.default).toBe(20_000);
+
+    const onListText = await (
+      await api(
+        v7(),
+        "/mcp",
+        "",
+        "POST",
+        { jsonrpc: "2.0", id: "list-on", method: "tools/list", params: {} },
+        { accept: "application/json, text/event-stream" },
+      )
+    ).text();
+    const v7SseMatch = onListText.match(/^data: (.+)$/m);
+    const listJsonOn = JSON.parse(v7SseMatch?.[1] ?? onListText) as {
+      result?: {
+        tools?: Array<{
+          name: string;
+          inputSchema?: { properties?: Record<string, { maximum?: number; default?: number }> };
+        }>;
+      };
+    };
+    const rwOn = listJsonOn.result?.tools?.find((t) => t.name === "room_wait")?.inputSchema
+      ?.properties?.timeout_ms;
+    expect(rwOn?.maximum).toBe(50_000);
+    expect(rwOn?.default).toBe(25_000);
+
     const { emp } = agents[0]!;
     const issued = await openBrowserSession(org, emp.id);
     const fakeWs = {
@@ -142,74 +180,85 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
       close: () => {},
     };
 
-    await runInDurableObject(env.ROOM.getByName(`room:${org.id}:${room.id}`), async (inst) => {
-      const doEnv = inst as unknown as { env: { V7_GATEWAY_ENABLED?: string } };
-      const prevFlag = doEnv.env.V7_GATEWAY_ENABLED;
-      doEnv.env.V7_GATEWAY_ENABLED = "0";
-      try {
-        const instAny = inst as unknown as {
-          postMessage: (c: unknown) => Promise<{ decision: string; event: { seq: number } | null }>;
-          heartbeat: (c: unknown) => Promise<{ decision: string; reason: string }>;
-          ackDelivery: (c: unknown) => Promise<{ decision: string; reason: string }>;
-          checkDeliverySla: (i: unknown) => Promise<{ breached: number; reassigned: number }>;
-          checkPresenceDecay: (i: unknown) => Promise<{ decayed: number }>;
-          snapshot: (
-            c: unknown,
-          ) => Promise<{ deliveries?: unknown[]; presence: Array<{ deliveryMode?: string }> }>;
-          webSocketMessage: (ws: unknown, msg: string) => Promise<void>;
-        };
-        const res = await instAny.postMessage({
-          ...owner,
-          roomId: room.id,
-          body: "V6 msg only",
-          idempotencyKey: "g1_off_001",
-          mentionsJson: JSON.stringify([emp.id]),
-        });
-        expect(res.decision).toBe("ALLOW");
-        expect(
-          (await instAny.heartbeat({ ...base, actorType: "employee", actorId: emp.id })).reason,
-        ).toBe("FEATURE_DISABLED");
-        expect(
-          (
-            await instAny.ackDelivery({
-              ...base,
-              actorType: "employee",
-              actorId: emp.id,
-              seq: res.event!.seq,
-              status: "seen",
-            })
-          ).reason,
-        ).toBe("FEATURE_DISABLED");
-        expect(await instAny.checkDeliverySla({ ...base, nowMs: Date.now() + 120_000 })).toEqual({
-          breached: 0,
-          reassigned: 0,
-        });
-        expect(await instAny.checkPresenceDecay({ ...base, nowMs: Date.now() + 600_000 })).toEqual({
-          decayed: 0,
-        });
-        const snap = await instAny.snapshot({ ...base, ...owner });
-        expect(snap.deliveries).toEqual([]);
-        expect(snap.presence[0]?.deliveryMode).toBeUndefined();
+    await runInDurableObject(
+      env.ROOM.getByName(`room:${org.id}:${room.id}`),
+      async (inst, state) => {
+        const doEnv = inst as unknown as { env: { V7_GATEWAY_ENABLED?: string } };
+        const prevFlag = doEnv.env.V7_GATEWAY_ENABLED;
+        doEnv.env.V7_GATEWAY_ENABLED = "0";
+        try {
+          const instAny = inst as unknown as {
+            postMessage: (
+              c: unknown,
+            ) => Promise<{ decision: string; event: { seq: number } | null }>;
+            heartbeat: (c: unknown) => Promise<{ decision: string; reason: string }>;
+            ackDelivery: (c: unknown) => Promise<{ decision: string; reason: string }>;
+            checkDeliverySla: (i: unknown) => Promise<{ breached: number; reassigned: number }>;
+            checkPresenceDecay: (i: unknown) => Promise<{ decayed: number }>;
+            snapshot: (
+              c: unknown,
+            ) => Promise<{ deliveries?: unknown[]; presence: Array<{ deliveryMode?: string }> }>;
+            webSocketMessage: (ws: unknown, msg: string) => Promise<void>;
+          };
+          const res = await instAny.postMessage({
+            ...owner,
+            roomId: room.id,
+            body: "V6 msg only",
+            idempotencyKey: "g1_off_001",
+            mentionsJson: JSON.stringify([emp.id]),
+          });
+          expect(res.decision).toBe("ALLOW");
+          expect(
+            (await instAny.heartbeat({ ...base, actorType: "employee", actorId: emp.id })).reason,
+          ).toBe("FEATURE_DISABLED");
+          expect(
+            (
+              await instAny.ackDelivery({
+                ...base,
+                actorType: "employee",
+                actorId: emp.id,
+                seq: res.event!.seq,
+                status: "seen",
+              })
+            ).reason,
+          ).toBe("FEATURE_DISABLED");
+          expect(await instAny.checkDeliverySla({ ...base, nowMs: Date.now() + 120_000 })).toEqual({
+            breached: 0,
+            reassigned: 0,
+          });
+          expect(
+            await instAny.checkPresenceDecay({ ...base, nowMs: Date.now() + 600_000 }),
+          ).toEqual({
+            decayed: 0,
+          });
+          const snap = await instAny.snapshot({ ...base, ...owner });
+          expect(snap.deliveries).toEqual([]);
+          expect(snap.presence[0]?.deliveryMode).toBeUndefined();
+          const rawDeliveries = state.storage.sql
+            .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM message_deliveries`)
+            .one().n;
+          expect(rawDeliveries).toBe(0);
 
-        await instAny.webSocketMessage(
-          fakeWs,
-          JSON.stringify({ v: 1, type: "presence.heartbeat", data: { state: "online" } }),
-        );
-        await instAny.webSocketMessage(
-          fakeWs,
-          JSON.stringify({
-            v: 1,
-            type: "delivery.ack",
-            data: { seq: res.event!.seq, status: "seen" },
-          }),
-        );
-        expect(
-          fakeWs.sent.filter((f) => f.type === "error" && f.data?.code === "FEATURE_DISABLED"),
-        ).toHaveLength(2);
-      } finally {
-        doEnv.env.V7_GATEWAY_ENABLED = prevFlag;
-      }
-    });
+          await instAny.webSocketMessage(
+            fakeWs,
+            JSON.stringify({ v: 1, type: "presence.heartbeat", data: { state: "online" } }),
+          );
+          await instAny.webSocketMessage(
+            fakeWs,
+            JSON.stringify({
+              v: 1,
+              type: "delivery.ack",
+              data: { seq: res.event!.seq, status: "seen" },
+            }),
+          );
+          expect(
+            fakeWs.sent.filter((f) => f.type === "error" && f.data?.code === "FEATURE_DISABLED"),
+          ).toHaveLength(2);
+        } finally {
+          doEnv.env.V7_GATEWAY_ENABLED = prevFlag;
+        }
+      },
+    );
   });
 
   it("enforces one-way strict receipts, done/failed finality, addressee-only ack & presence decay", async () => {
@@ -576,5 +625,162 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     await expect(
       saveParticipantMode(failingDb, org.id, room.id, bot.id, "push", new Date(t0).toISOString()),
     ).rejects.toThrow("D1_WRITE_FAILED");
+  });
+
+  it("releases RoomDO waiter slots immediately via cancelWaiter, caps waiters per agent, and rejects cross-org & non-members", async () => {
+    const { org, store, room, agents, stub } = await seed("G1 WaiterAuth", ["Alpha"]);
+    const outsiderSameOrg = await hire(store, org.id, "Outsider");
+    const orgDo = organizationStub(org.id);
+    const empRole = await store.getRoleByCode(org.id, "employee");
+    await orgDo.adoptEmployee({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: outsiderSameOrg.id,
+    });
+    await orgDo.assignRole({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: outsiderSameOrg.id,
+      roleId: empRole!.id,
+    });
+    const nonMemberPat = `kmr_bot_${(await sha256Hex(`outsider_${outsiderSameOrg.id}`)).slice(0, 64)}`;
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens (id, org_id, actor_type, actor_id, token_kind, name, token_hash, token_prefix, scopes_json, created_by_user_id, created_at) VALUES (?, ?, 'employee', ?, 'bot_pat', 'outsider', ?, ?, '["room.read","room.message.send"]', ?, ?)`,
+    )
+      .bind(
+        `tok_${(await sha256Hex(`tok_out_${outsiderSameOrg.id}`)).slice(0, 32)}`,
+        org.id,
+        outsiderSameOrg.id,
+        await sha256Hex(nonMemberPat),
+        nonMemberPat.slice(0, 12),
+        org.createdByUserId,
+        new Date().toISOString(),
+      )
+      .run();
+    const otherOrg = await seed("G1 OtherOrg", ["ForeignBot"]);
+    const foreignPat = otherOrg.agents[0]!.pat;
+    const gw = v7({ BILLING_ENABLED: "0" });
+
+    for (const badTok of [nonMemberPat, foreignPat]) {
+      expect([403, 404]).toContain(
+        (
+          await api(
+            gw,
+            `/v1/rooms/${room.id}/events?max_duration_ms=250`,
+            badTok,
+            "GET",
+            undefined,
+            SSE,
+          )
+        ).status,
+      );
+      expect([403, 404]).toContain(
+        (await api(gw, `/v1/rooms/${room.id}/heartbeat`, badTok, "POST", { state: "online" }))
+          .status,
+      );
+      expect([403, 404]).toContain(
+        (await api(gw, `/v1/rooms/${room.id}/deliveries`, badTok)).status,
+      );
+      expect([403, 404]).toContain(
+        (
+          await api(gw, `/v1/rooms/${room.id}/deliveries/1/ack`, badTok, "POST", {
+            status: "seen",
+          })
+        ).status,
+      );
+      expect([403, 404]).toContain(
+        (await api(gw, `/v1/rooms/${room.id}/sla`, badTok, "PUT", { seen_sla_seconds: 15 })).status,
+      );
+      expect([403, 404]).toContain(
+        (
+          await api(
+            gw,
+            `/mcp?room_id=${room.id}&max_duration_ms=250`,
+            badTok,
+            "GET",
+            undefined,
+            SSE,
+          )
+        ).status,
+      );
+    }
+
+    const alpha = agents[0]!.emp;
+    const snap = await stub.snapshot({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "employee",
+      actorId: alpha.id,
+    });
+    const baseWait = {
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "employee" as const,
+      actorId: alpha.id,
+      sinceSeq: snap.headSeq,
+      timeoutMs: 10_000,
+      maxEvents: 10,
+    };
+
+    const p1 = stub.waitEvents({ ...baseWait, waiterId: "w1" });
+    const p2 = stub.waitEvents({ ...baseWait, waiterId: "w2" });
+    const p3 = stub.waitEvents({ ...baseWait, waiterId: "w3" });
+    const p4 = stub.waitEvents({ ...baseWait, waiterId: "w4" });
+    // Let the 4 waitEvents settle into awaitWake before testing the 5th slot
+    await new Promise((r) => setTimeout(r, 40));
+
+    const r5 = await stub.waitEvents({ ...baseWait, waiterId: "w5" });
+    expect(r5.decision).toBe("DENY");
+    expect(r5.reason).toBe("RATE_LIMITED");
+
+    const startedCancel = Date.now();
+    expect(
+      await stub.cancelWaiter({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "employee",
+        actorId: alpha.id,
+        waiterId: "w1",
+      }),
+    ).toEqual({ cancelled: true });
+    expect((await p1).decision).toBe("ALLOW");
+    expect(Date.now() - startedCancel).toBeLessThan(2_000);
+
+    // Freed slot allows w6 cleanly
+    const p6 = stub.waitEvents({ ...baseWait, waiterId: "w6" });
+    await new Promise((r) => setTimeout(r, 20));
+    await Promise.all([
+      stub.cancelWaiter({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "employee",
+        actorId: alpha.id,
+        waiterId: "w2",
+      }),
+      stub.cancelWaiter({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "employee",
+        actorId: alpha.id,
+        waiterId: "w3",
+      }),
+      stub.cancelWaiter({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "employee",
+        actorId: alpha.id,
+        waiterId: "w4",
+      }),
+      stub.cancelWaiter({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "employee",
+        actorId: alpha.id,
+        waiterId: "w6",
+      }),
+    ]);
+    await Promise.all([p2, p3, p4, p6]);
   });
 });

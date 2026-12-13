@@ -1118,6 +1118,7 @@ function buildMcpServer(
   }
 
   if (ALL_MCP_TOOLS.has("room_wait")) {
+    const roomWaitV7 = isV7GatewayEnabled(env);
     server.registerTool(
       "room_wait",
       {
@@ -1129,7 +1130,13 @@ function buildMcpServer(
           ...sessionArgSchema,
           room_id: z.string().min(1),
           since_seq: z.number().int().min(0),
-          timeout_ms: z.number().int().min(1000).max(50_000).optional().default(25_000),
+          timeout_ms: z
+            .number()
+            .int()
+            .min(1000)
+            .max(roomWaitV7 ? 50_000 : 25_000)
+            .optional()
+            .default(roomWaitV7 ? 25_000 : 20_000),
           only_relevant: z.boolean().optional().default(true),
           auto_seen: z.boolean().optional().default(false),
           max_events: z.number().int().min(1).max(100).optional().default(50),
@@ -1176,13 +1183,20 @@ function buildMcpServer(
 
           const raceAbort = async <T>(
             p: Promise<T>,
+            onAbort?: () => void,
           ): Promise<{ aborted: true } | { aborted: false; value: T }> => {
-            if (isAborted()) return { aborted: true };
+            if (isAborted()) {
+              onAbort?.();
+              return { aborted: true };
+            }
             if (sigs.length === 0) return { aborted: false, value: await p };
             const handlers: Array<{ s: AbortSignal; fn: () => void }> = [];
             try {
               const abortedP = new Promise<{ aborted: true }>((resolve) => {
-                const fn = () => resolve({ aborted: true });
+                const fn = () => {
+                  onAbort?.();
+                  resolve({ aborted: true });
+                };
                 for (const s of sigs) {
                   s.addEventListener("abort", fn, { once: true });
                   handlers.push({ s, fn });
@@ -1217,8 +1231,21 @@ function buildMcpServer(
             if (isAborted()) break;
             const remaining = Math.max(100, deadline - Date.now());
             lastCallAt = Date.now();
+            const roomStub = env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`);
+            const waiterId = crypto.randomUUID();
+            const cancelWaiter = () => {
+              void roomStub
+                .cancelWaiter({
+                  orgId: employee.orgId,
+                  roomId: args.room_id,
+                  actorType: "employee",
+                  actorId: employee.employeeId,
+                  waiterId,
+                })
+                .catch(() => {});
+            };
             const waitedRes = await raceAbort(
-              env.ROOM.getByName(`room:${employee.orgId}:${args.room_id}`).waitEvents({
+              roomStub.waitEvents({
                 orgId: employee.orgId,
                 roomId: args.room_id,
                 actorType: "employee",
@@ -1226,7 +1253,9 @@ function buildMcpServer(
                 sinceSeq: cursor,
                 timeoutMs: remaining,
                 maxEvents: args.max_events,
+                waiterId,
               }),
+              cancelWaiter,
             );
             if (waitedRes.aborted) break;
             const waited = waitedRes.value;
@@ -3388,7 +3417,9 @@ export function registerMcpRoutes(
         since_seq: sinceSeq,
       };
       return createRoomSseResponse({
-        poll: (s, t) => roomStub.waitEvents({ ...base, sinceSeq: s, timeoutMs: t, maxEvents: 50 }),
+        poll: (s, t, waiterId) =>
+          roomStub.waitEvents({ ...base, sinceSeq: s, timeoutMs: t, maxEvents: 50, waiterId }),
+        onCancelWaiter: (waiterId) => roomStub.cancelWaiter({ ...base, waiterId }).catch(() => {}),
         sinceSeq,
         maxDurationMs: clampSseDurationMs(c.req.query("max_duration_ms")),
         signal: c.req.raw.signal,

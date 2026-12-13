@@ -536,7 +536,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
       presence: snap.presence.map(mapPresenceJson),
     };
     return createRoomSseResponse({
-      poll: (s, t) => r.stub.waitEvents({ ...r.base, sinceSeq: s, timeoutMs: t, maxEvents: 50 }),
+      poll: (s, t, waiterId) =>
+        r.stub.waitEvents({ ...r.base, sinceSeq: s, timeoutMs: t, maxEvents: 50, waiterId }),
+      onCancelWaiter: (waiterId) => r.stub.cancelWaiter({ ...r.base, waiterId }).catch(() => {}),
       sinceSeq: parseSseCursor(c.req.header("last-event-id"), c.req.query("since_seq")),
       maxDurationMs: clampSseDurationMs(c.req.query("max_duration_ms")),
       signal: c.req.raw.signal,

@@ -38,7 +38,9 @@ export function createRoomSseResponse(input: {
   poll: (
     sinceSeq: number,
     timeoutMs: number,
+    waiterId: string,
   ) => Promise<{ decision: "ALLOW" | "DENY"; events: RoomEnvelope[]; nextSeq: number }>;
+  onCancelWaiter?: (waiterId: string) => void | Promise<unknown>;
   sinceSeq: number;
   maxDurationMs: number;
   signal: AbortSignal;
@@ -51,8 +53,16 @@ export function createRoomSseResponse(input: {
   let aborted = input.signal.aborted;
   let streamClosed = false;
   let wakeClose: (() => void) | null = null;
+  let activeWaiterId: string | null = null;
+  const cancelActiveWaiter = () => {
+    if (!activeWaiterId) return;
+    const wid = activeWaiterId;
+    activeWaiterId = null;
+    void Promise.resolve(input.onCancelWaiter?.(wid)).catch(() => {});
+  };
   const onAbort = () => {
     aborted = true;
+    cancelActiveWaiter();
     wakeClose?.();
   };
   input.signal.addEventListener("abort", onAbort, { once: true });
@@ -81,7 +91,10 @@ export function createRoomSseResponse(input: {
         });
         while (!aborted && !streamClosed && !input.signal.aborted && Date.now() < deadline) {
           const sliceMs = Math.min(Math.max(100, deadline - Date.now()), 25_000);
-          const waited = await Promise.race([input.poll(cursor, sliceMs), abortPromise]);
+          const waiterId = crypto.randomUUID();
+          activeWaiterId = waiterId;
+          const waited = await Promise.race([input.poll(cursor, sliceMs, waiterId), abortPromise]);
+          if (activeWaiterId === waiterId) activeWaiterId = null;
           if (
             !waited ||
             aborted ||
@@ -99,6 +112,7 @@ export function createRoomSseResponse(input: {
           if (waited.events.length === 0 && !emit(`: keepalive ${Date.now()}\n\n`)) break;
         }
       } finally {
+        cancelActiveWaiter();
         input.signal.removeEventListener("abort", onAbort);
         wakeClose = null;
         if (!streamClosed) {
@@ -114,6 +128,7 @@ export function createRoomSseResponse(input: {
     cancel() {
       aborted = true;
       streamClosed = true;
+      cancelActiveWaiter();
       input.signal.removeEventListener("abort", onAbort);
       wakeClose?.();
     },

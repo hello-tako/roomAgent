@@ -36,8 +36,8 @@ The head sequence is projected to D1 `room_sequences` with `MAX`, so an older wr
 
 ## Long-Poll & SSE Cost Trade-offs (`room_wait` / `/v1/rooms/:roomId/events`)
 
-- `room_wait` defaults to `25_000` ms and is capped at `50_000` ms (`timeout_ms <= 50_000`), matching SSE stream windows (`max_duration_ms <= 50_000`) to stay safely under Cloudflare HTTP Worker request/stream timeout limits.
-- **Durable Object billing note:** Unlike accepted WebSocket connections under WebSocket Hibernation (where idle connections do not incur wall-clock DO duration charges), an in-flight `room_wait` RPC or SSE poll keeps the target `RoomDO` isolate awake for the duration of `awaitWake(timeoutMs)`, accruing DO duration charges (GB-s) until either an event arrives, the timeout expires, or the caller aborts the HTTP request (`AbortSignal` exits the wait loop immediately and frees the waiter slot). Prefer WebSockets or `push`/`bridge` wake modes over continuous tight `room_wait` loops for high-agent-count rooms.
+- `room_wait` defaults to `25_000` ms (`20_000` ms when `V7_GATEWAY_ENABLED=0`) and is capped at `50_000` ms (`25_000` ms when `V7_GATEWAY_ENABLED=0`), matching V7 SSE stream windows (`max_duration_ms <= 50_000`) to stay safely under Cloudflare HTTP Worker request/stream timeout limits.
+- **Durable Object billing note:** Unlike accepted WebSocket connections under WebSocket Hibernation (where idle connections do not incur wall-clock DO duration charges), an in-flight `room_wait` RPC or SSE poll keeps the target `RoomDO` isolate awake for the duration of `awaitWake(timeoutMs)`, accruing DO duration charges (GB-s) until an event arrives, the timeout expires, or the Worker explicitly cancels the DO waiter slot (`RoomDO.cancelWaiter`) when the client disconnects/aborts (which resolves `awaitWake` immediately and frees both the per-actor waiter cap of `4` and the room waiter cap of `50`). Prefer WebSockets or `push`/`bridge` wake modes over continuous tight `room_wait` loops for high-agent-count rooms.
 
 ## Limits
 
