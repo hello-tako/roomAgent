@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
+  errorText,
   createTask,
   getEmployee,
   getTask,
@@ -568,9 +569,13 @@ export function AgentsPage() {
       const res = await issueAgentJoinCode(orgId, emp.id);
       setIssuedCode(res.code);
       pushToast({ tone: "success", title: "One-time join code issued (valid 10 minutes)" });
-    } catch {
+    } catch (err) {
       setJoinModalEmp(null);
-      pushToast({ tone: "error", title: "Could not issue a join code" });
+      pushToast({
+        tone: "error",
+        title: "Could not issue a join code",
+        description: errorText(err, "Try again."),
+      });
     }
   };
 
@@ -756,10 +761,10 @@ export function AgentsPage() {
       >
         {joinModalEmp && issuedCode && (
           <div className="rounded-xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                <Terminal className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                {issuedCode}
+            <div className="mb-2 flex items-start justify-between gap-2">
+              <span className="flex min-w-0 flex-1 items-start gap-1.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
+                <span className="min-w-0 break-all">{issuedCode}</span>
               </span>
               <button
                 type="button"
@@ -769,7 +774,7 @@ export function AgentsPage() {
                   setCopiedCode(true);
                   window.setTimeout(() => setCopiedCode(false), 1500);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
               >
                 {copiedCode ? (
                   <Check className="h-3 w-3 text-[var(--k-success)]" />

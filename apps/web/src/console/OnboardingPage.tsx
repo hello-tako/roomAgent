@@ -17,6 +17,7 @@ import {
   createOAuthWorkspace,
   createRoom,
   ApiError,
+  errorText,
   getSession,
   issueAgentJoinCode,
   linkRepo,
@@ -25,6 +26,7 @@ import {
   prepareOnboardingAgent,
   rememberedOAuthProvider,
   safePlan,
+  updateWorkspaceProfile,
 } from "../api/kumiro";
 import {
   AGENT_BRAND_LIST,
@@ -55,6 +57,33 @@ function ConfettiBurst() {
       ))}
     </div>
   );
+}
+
+/** Onboarding progress for this tab, so a reload resumes instead of creating duplicates. */
+interface OnboardingProgress {
+  orgId: string;
+  step: 1 | 2 | 3 | 4;
+  workspaceName?: string;
+  roomId?: string | null;
+  roomName?: string;
+  employeeId?: string | null;
+}
+const PROGRESS_KEY = "kumiro.onboarding.v1";
+function readProgress(orgId: string): OnboardingProgress | null {
+  try {
+    const raw = window.sessionStorage.getItem(PROGRESS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as OnboardingProgress) : null;
+    return parsed && parsed.orgId === orgId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function writeProgress(progress: OnboardingProgress): void {
+  try {
+    window.sessionStorage.setItem(PROGRESS_KEY, JSON.stringify(progress));
+  } catch {
+    // Memory-only when storage is unavailable.
+  }
 }
 
 const REPO_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/;
@@ -93,13 +122,33 @@ export function OnboardingPage() {
     void getSession().then((s) => {
       if (s) {
         setOrgId(s.activeWorkspaceId);
-        setStep((cur) => (cur === 1 ? 2 : cur));
+        setWorkspaceName((cur) => cur || s.workspaces[0]?.name || "");
+        const saved = readProgress(s.activeWorkspaceId);
+        if (saved?.roomId) {
+          setRoomId(saved.roomId);
+          if (saved.roomName) setRoomName(saved.roomName);
+          if (saved.employeeId)
+            agentRef.current = { roomId: saved.roomId, employeeId: saved.employeeId };
+        }
+        setStep((cur) => (cur === 1 ? (saved && saved.step > 1 ? saved.step : 2) : cur));
       } else if (!rememberedOAuthProvider()) {
         const qs = plan ? `?plan=${encodeURIComponent(plan)}` : "";
         void navigate(`${CONSOLE_URL}/signup${qs}`, { replace: true });
       }
     });
   }, [navigate, plan]);
+
+  useEffect(() => {
+    if (!orgId) return;
+    writeProgress({
+      orgId,
+      step,
+      workspaceName,
+      roomId,
+      roomName,
+      employeeId: agentRef.current?.roomId === roomId ? agentRef.current.employeeId : null,
+    });
+  }, [orgId, step, workspaceName, roomId, roomName, joinCode]);
 
   // Auto-slugify workspace name
   const handleWorkspaceNameChange = (val: string) => {
@@ -121,6 +170,7 @@ export function OnboardingPage() {
           await addRoomMember(orgId, roomId, emp.id);
           seat = { roomId, employeeId: emp.id };
           agentRef.current = seat;
+          writeProgress({ orgId, step: 3, roomId, roomName, employeeId: emp.id });
         }
         const jc = await issueAgentJoinCode(orgId, seat.employeeId);
         if (cancelled) return;
@@ -140,9 +190,14 @@ export function OnboardingPage() {
             })
             .catch(() => undefined);
         }, 3000);
-      } catch {
+      } catch (err) {
         if (!cancelled)
-          setError("Could not prepare the agent join code. You can skip and add one later.");
+          setError(
+            errorText(
+              err,
+              "Could not prepare the agent join code. You can skip and add one later.",
+            ),
+          );
       }
     };
     void run();
@@ -161,16 +216,23 @@ export function OnboardingPage() {
     setBusy(true);
     setError(null);
     try {
+      if (orgId) {
+        // The workspace already exists in this tab (Back from step 2, or a reload): never
+        // spend the single-use sign-in again; only a changed name is saved.
+        const s = await getSession();
+        const current = s?.workspaces.find((w) => w.id === orgId)?.name;
+        if (current !== name) await updateWorkspaceProfile(orgId, name, "");
+        setStep(2);
+        return;
+      }
       const res = await createOAuthWorkspace(null, name);
       setOrgId(res.workspace_id);
       setStep(2);
     } catch (err) {
       setError(
-        err instanceof ApiError && err.status === 401
-          ? "Your sign-in expired. Sign in again to create the workspace."
-          : err instanceof ApiError
-            ? err.message
-            : "Could not create the workspace.",
+        err instanceof ApiError && err.status === 401 && !orgId
+          ? `Your sign-in expired. Sign in again to create the workspace. (${err.code})`
+          : errorText(err, "Could not create the workspace."),
       );
     } finally {
       setBusy(false);
@@ -182,12 +244,21 @@ export function OnboardingPage() {
     setBusy(true);
     try {
       setError(null);
-      const created = await createRoom(orgId, roomName.trim() || "backend-core");
+      const name = roomName.trim() || "backend-core";
+      const saved = readProgress(orgId);
+      // Back then Continue with the same name reuses the room created a moment ago.
+      if (roomId && saved?.roomId === roomId && saved.roomName === name) {
+        setStep(3);
+        return;
+      }
+      const created = await createRoom(orgId, name);
+      agentRef.current = null;
       setRoomId(created.id);
+      writeProgress({ orgId, step: 3, roomId: created.id, roomName: name, employeeId: null });
       setAgentConnected(false);
       setStep(3);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not create the room.");
+      setError(errorText(err, "Could not create the room."));
     } finally {
       setBusy(false);
     }
@@ -205,9 +276,10 @@ export function OnboardingPage() {
         title: t.onboarding.githubConnected,
         description: selectedRepo,
       });
-    } catch {
+    } catch (err) {
       setError(
-        "Repository not confirmed. Check the installation ID and that the Kumiro GitHub App can access this repository.",
+        (err instanceof ApiError ? `[${err.code}] ` : "") +
+          "Repository not confirmed. Check the installation ID and that the Kumiro GitHub App can access this repository.",
       );
     } finally {
       setBusy(false);
@@ -215,6 +287,11 @@ export function OnboardingPage() {
   };
 
   const handleFinish = () => {
+    try {
+      window.sessionStorage.removeItem(PROGRESS_KEY);
+    } catch {
+      // ignore
+    }
     if (plan) {
       void navigate(`${CONSOLE_URL}/checkout?plan=${encodeURIComponent(plan)}`, { replace: true });
     } else if (roomId) {
@@ -409,15 +486,17 @@ export function OnboardingPage() {
               </div>
 
               <div className="mt-4 rounded-2xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                    <Terminal className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                    Join code: <strong className="text-[var(--k-accent)]">{joinCode}</strong>
+                <div className="mb-2 flex items-start justify-between gap-2">
+                  <span className="flex min-w-0 flex-1 items-start gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
+                    <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
+                    <span className="min-w-0 break-all">
+                      Join code: <strong className="text-[var(--k-accent)]">{joinCode}</strong>
+                    </span>
                   </span>
                   <button
                     type="button"
                     onClick={copyCommand}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
                   >
                     {copied ? (
                       <Check className="h-3 w-3 text-[var(--k-success)]" />

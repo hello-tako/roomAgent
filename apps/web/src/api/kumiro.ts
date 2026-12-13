@@ -41,10 +41,19 @@ export class ApiError extends Error {
   readonly code: string;
 
   constructor(status: number, code: string, message: string) {
-    super(message);
+    // The code is part of the visible text so a screenshot of any error names its cause.
+    super(message.includes(code) ? message : `${message} (${code})`);
     this.status = status;
     this.code = code;
   }
+}
+
+/** Visible text for any thrown value; API errors already carry their code. */
+export function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error && error.message)
+    return `${fallback} (${error.name}: ${error.message})`;
+  return fallback;
 }
 
 export function makeIdempotencyKey(prefix = "web"): string {

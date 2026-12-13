@@ -218,3 +218,39 @@
     animation: none !important;
   }
 }
+
+/* ---------- Small-screen safety (iPhone 375–430) ---------- */
+/* A grid child may shrink below its content width; long code lines then scroll inside their
+   own box instead of widening the page. */
+.grid > * {
+  min-width: 0;
+}
+
+html,
+body {
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+@media (max-width: 640px) {
+  /* Mono labels and captions set at 10–11.5px stay legible on a phone. */
+  [class*="text-[10px]"],
+  [class*="text-[10.5px]"],
+  [class*="text-[11px]"],
+  [class*="text-[11.5px]"] {
+    font-size: 12px;
+  }
+
+  pre {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  h1,
+  h2,
+  h3 {
+    overflow-wrap: anywhere;
+  }
+}

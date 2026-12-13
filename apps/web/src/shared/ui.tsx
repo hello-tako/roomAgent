@@ -320,37 +320,99 @@ export function KeyboardShortcutsModal({
 
 interface BoundaryState {
   hasError: boolean;
+  name: string;
   message: string;
 }
 
-export class ErrorBoundary extends Component<{ children: ReactNode }, BoundaryState> {
-  state: BoundaryState = { hasError: false, message: "" };
+const BOUNDARY_TEXT = {
+  en: {
+    title: "Kumiro hit an error",
+    hint: "Your workspace and sign-in are safe. If you use the browser's Translate feature, turn it off for this site; Kumiro has English, Tiếng Việt and 日本語 built in.",
+    reload: "Reload",
+    home: "Open console home",
+  },
+  vi: {
+    title: "Kumiro gặp lỗi",
+    hint: "Workspace và phiên đăng nhập của bạn vẫn an toàn. Nếu bạn đang dùng tính năng Dịch của trình duyệt, hãy tắt nó cho trang này; Kumiro đã có sẵn Tiếng Việt.",
+    reload: "Tải lại",
+    home: "Về trang console",
+  },
+  ja: {
+    title: "Kumiro でエラーが発生しました",
+    hint: "ワークスペースとサインインは保持されています。ブラウザの翻訳機能を使っている場合はこのサイトでオフにしてください（日本語に対応しています）。",
+    reload: "再読み込み",
+    home: "コンソールへ",
+  },
+} as const;
 
-  static getDerivedStateFromError(error: Error): BoundaryState {
-    return { hasError: true, message: error.message || "Unexpected rendering error." };
+function boundaryLocale(): keyof typeof BOUNDARY_TEXT {
+  try {
+    const saved = window.localStorage.getItem("kumiro_locale");
+    if (saved === "vi" || saved === "ja" || saved === "en") return saved;
+    const base = (navigator.language || "en").toLowerCase().split("-")[0];
+    return base === "vi" || base === "ja" ? base : "en";
+  } catch {
+    return "en";
+  }
+}
+
+export class ErrorBoundary extends Component<{ children: ReactNode }, BoundaryState> {
+  state: BoundaryState = { hasError: false, name: "", message: "" };
+
+  static getDerivedStateFromError(error: unknown): BoundaryState {
+    const err = error instanceof Error ? error : new Error(String(error));
+    const code = (err as Error & { code?: unknown }).code;
+    return {
+      hasError: true,
+      name: typeof code === "string" && code ? code : err.name || "Error",
+      message: err.message || "Unexpected rendering error.",
+    };
   }
 
-  componentDidCatch(): void {
-    // Handled cleanly in fallback UI without noisy console output.
+  componentDidCatch(error: unknown): void {
+    console.error("Kumiro render error", error);
   }
 
   render() {
     if (this.state.hasError) {
+      const text = BOUNDARY_TEXT[boundaryLocale()];
+      const inConsole =
+        typeof window !== "undefined" && window.location.pathname.startsWith("/app");
       return (
-        <div className="flex min-h-screen items-center justify-center bg-[var(--k-bg)] p-6">
-          <div className="max-w-md rounded-[20px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6 text-center">
+        <div
+          translate="no"
+          className="notranslate flex min-h-screen items-center justify-center bg-[var(--k-bg)] p-6"
+        >
+          <div
+            role="alert"
+            data-testid="error-boundary"
+            className="w-full max-w-md rounded-[20px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6 text-center"
+          >
             <AlertTriangle className="mx-auto h-8 w-8 text-[var(--k-warning)]" />
-            <h1 className="mt-3 text-[18px] font-semibold text-[var(--k-text)]">
-              Something went wrong
-            </h1>
-            <p className="mt-1 text-[13px] text-[var(--k-text-muted)]">{this.state.message}</p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="mt-4 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
-            >
-              Reload Kumiro
-            </button>
+            <h1 className="mt-3 text-[18px] font-semibold text-[var(--k-text)]">{text.title}</h1>
+            <p className="mt-2 font-mono text-[12px] break-words text-[var(--k-danger)]">
+              {this.state.name}: {this.state.message}
+            </p>
+            <p className="mt-3 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
+              {text.hint}
+            </p>
+            <div className="mt-5 flex flex-wrap justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+              >
+                {text.reload}
+              </button>
+              {inConsole && (
+                <a
+                  href="/app/rooms"
+                  className="rounded-xl border border-[var(--k-border-strong)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)]"
+                >
+                  {text.home}
+                </a>
+              )}
+            </div>
           </div>
         </div>
       );

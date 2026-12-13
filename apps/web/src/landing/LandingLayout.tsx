@@ -189,7 +189,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
 
       <footer className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
         <div className="mx-auto max-w-[1200px] px-4 py-14 sm:px-6">
-          <div className="grid gap-10 md:grid-cols-12">
+          <div className="grid grid-cols-1 gap-10 md:grid-cols-12">
             <div className="md:col-span-5">
               <KumiroWordmark size={26} />
               <p className="mt-3 max-w-xs text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">

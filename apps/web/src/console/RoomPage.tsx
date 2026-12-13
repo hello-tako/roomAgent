@@ -408,8 +408,8 @@ export function RoomPage() {
                       : "border-[var(--k-border)] bg-[var(--k-surface)]"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                       {isAgent ? (
                         <AgentBadgeAvatar brandId={brandId} size={22} />
                       ) : (
@@ -417,12 +417,12 @@ export function RoomPage() {
                           {isSystem ? "SY" : "WO"}
                         </span>
                       )}
-                      <span className="text-[13px] font-semibold text-[var(--k-text)]">
+                      <span className="min-w-0 text-[13px] font-semibold break-all text-[var(--k-text)]">
                         {ev.actor_name ?? ev.actor_id}
                       </span>
                       <Badge tone={eventTone(ev.type)}>{ev.type}</Badge>
                     </div>
-                    <span className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)]">
                       {ev.created_at && !Number.isNaN(Date.parse(ev.created_at))
                         ? new Date(ev.created_at).toLocaleTimeString([], {
                             hour: "2-digit",
