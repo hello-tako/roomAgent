@@ -37,6 +37,7 @@ interface RoomEnv {
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   AGENT: DurableObjectNamespace<AgentDO>;
   TASK: DurableObjectNamespace<TaskDO>;
+  AGENT_DELIVERY?: Queue;
   V7_GATEWAY_ENABLED?: string;
 }
 
@@ -1316,7 +1317,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
-        await this.recordInitialDeliveries(
+        const wakeTargets = await this.recordInitialDeliveries(
           command.orgId,
           command.roomId,
           command.actorType,
@@ -1324,6 +1325,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
           published.event,
           mentionsJson,
           nowMs,
+        );
+        await this.enqueueAgentWakes(
+          command.orgId,
+          command.roomId,
+          wakeTargets,
+          published.event.seq,
+          published.event.event_id,
+          command.actorType,
+          command.actorId,
+          typeof published.event.data.body === "string" ? published.event.data.body : "",
         );
       }
       this.ctx.waitUntil(
@@ -3213,15 +3224,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
     event: RoomEnvelope,
     mentionsJson: string | null,
     nowMs: number,
-  ): Promise<void> {
-    if (!this.isV7Enabled()) return;
+  ): Promise<string[]> {
+    if (!this.isV7Enabled()) return [];
     await this.ensureMembersHydrated(orgId, roomId);
     const active = this.sqlAll<{ employee_id: string }>(
       `SELECT employee_id FROM members WHERE status = 'active'`,
     )
       .map((m) => m.employee_id)
       .filter((id) => !this.isAgentMuted(id) && !(actorType === "employee" && id === actorId));
-    if (active.length === 0) return;
+    if (active.length === 0) return [];
     const activeSet = new Set(active);
     let mentioned: string[] = [];
     if (mentionsJson) {
@@ -3238,7 +3249,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
     }
     const targets = mentioned.length > 0 ? mentioned : actorType === "human" ? active : [];
-    if (targets.length === 0) return;
+    if (targets.length === 0) return [];
     const [modeMap, presRows] = await Promise.all([
       this.loadParticipantModes(orgId, roomId),
       Promise.resolve(
@@ -3264,6 +3275,77 @@ export class RoomDO extends DurableObject<RoomEnv> {
       });
     }
     await this.refreshAuthAlarm();
+    return targets;
+  }
+
+  private async enqueueAgentWakes(
+    orgId: string,
+    roomId: string,
+    targets: string[],
+    seq: number,
+    eventId: string,
+    actorType: RoomActorType,
+    actorId: string,
+    body: string,
+  ): Promise<void> {
+    if (
+      targets.length === 0 ||
+      !this.env.AGENT_DELIVERY ||
+      (this.env.V7_GATEWAY_ENABLED !== "1" && this.env.V7_GATEWAY_ENABLED !== "true")
+    ) {
+      return;
+    }
+    const ph = targets.map(() => "?").join(",");
+    try {
+      const pushRows = await this.env.DB.prepare(
+        `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+      )
+        .bind(orgId, ...targets)
+        .all<{ id: string; employee_id: string }>();
+      for (const t of pushRows.results ?? []) {
+        await this.env.AGENT_DELIVERY.send({
+          kind: "v7_push_delivery",
+          job_kind: "agent_push",
+          org_id: orgId,
+          target_id: t.id,
+          delivery_id: createId("whd"),
+          event_id: eventId,
+          event_type: "room.message.created",
+          room_id: roomId,
+          seq,
+          employee_id: t.employee_id,
+          payload: {
+            room_id: roomId,
+            seq,
+            actor_type: actorType,
+            actor_id: actorId,
+            body: body.slice(0, 1000),
+          },
+          attempt: 1,
+        });
+      }
+      const runners = await this.env.DB.prepare(
+        `SELECT employee_id FROM hosted_agent_runners WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+      )
+        .bind(orgId, ...targets)
+        .all<{ employee_id: string }>();
+      for (const r of runners.results ?? []) {
+        await this.env.AGENT_DELIVERY.send({
+          kind: "v7_hosted_runner",
+          org_id: orgId,
+          room_id: roomId,
+          employee_id: r.employee_id,
+          trigger_seq: seq,
+          trigger_event_id: eventId,
+          actor_type: actorType,
+          actor_id: actorId,
+          body: body.slice(0, 1500),
+          attempt: 1,
+        });
+      }
+    } catch {
+      // Queue / migration table may be absent in isolated legacy DO unit tests.
+    }
   }
 
   private async runPresenceDecay(nowMs: number): Promise<number> {
@@ -3410,6 +3492,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
             data: streamMsg,
           })
           .catch(() => {});
+        await this.enqueueAgentWakes(
+          bound.orgId,
+          bound.roomId,
+          [fb],
+          row.seq,
+          row.event_id,
+          "employee",
+          row.employee_id,
+          "",
+        );
       }
       const grp = grouped.get(row.seq) ?? {
         eventId: row.event_id,
