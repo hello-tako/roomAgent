@@ -1,0 +1,268 @@
+import { Menu, X } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { getSession, subscribeSession } from "../api/kumiro";
+import { KumiroWordmark } from "../shared/brand";
+import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
+import { LanguageSwitcher, useI18n } from "../shared/i18n";
+import { navigateWithTransition } from "../shared/ui";
+
+export function LandingLayout({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [signedIn, setSignedIn] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const sync = () => {
+      void getSession().then((s) => {
+        if (active) setSignedIn(Boolean(s));
+      });
+    };
+    sync();
+    const unsub = subscribeSession(sync);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.pathname]);
+
+  const navLinks: Array<{ to: string; label: string; isStory?: boolean }> = [
+    { to: "/#story", label: t.nav.product, isStory: true },
+    { to: "/pricing", label: t.nav.pricing },
+    { to: "/docs", label: t.nav.docs },
+    { to: "/security", label: t.nav.security },
+    { to: "/changelog", label: t.nav.changelog },
+  ];
+
+  const go = (to: string) => {
+    navigateWithTransition(navigate, to);
+  };
+
+  const goProduct = () => {
+    setMobileOpen(false);
+    if (location.pathname === "/") {
+      const target = document.getElementById("story");
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+    }
+    go("/#story");
+  };
+
+  return (
+    <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
+      <header className="sticky top-0 z-[80] isolate border-b border-[var(--k-border)] bg-[var(--k-header-bg)] shadow-[0_6px_24px_rgba(0,0,0,0.22)] backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between px-4 sm:px-6">
+          <button
+            type="button"
+            onClick={() => go("/")}
+            className="flex items-center focus-visible:outline-none"
+          >
+            <KumiroWordmark size={28} />
+          </button>
+
+          <nav aria-label="Primary navigation" className="hidden items-center gap-6 md:flex">
+            {navLinks.map((item) => {
+              const active = item.isStory
+                ? location.pathname === "/" && location.hash === "#story"
+                : location.pathname === item.to;
+              return (
+                <button
+                  key={item.to}
+                  type="button"
+                  onClick={() => (item.isStory ? goProduct() : go(item.to))}
+                  className={`text-[13.5px] font-medium transition-colors ${
+                    active
+                      ? "text-[var(--k-accent)]"
+                      : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="hidden items-center gap-3 md:flex">
+            <LanguageSwitcher compact />
+            {signedIn ? (
+              <button
+                type="button"
+                onClick={() => go(CONSOLE_URL)}
+                className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] transition-opacity hover:opacity-90"
+              >
+                {t.nav.openConsole}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => go(`${CONSOLE_URL}/login`)}
+                  className="rounded-xl px-3.5 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                >
+                  {t.nav.signIn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => go(`${CONSOLE_URL}/signup`)}
+                  className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] transition-opacity hover:opacity-90"
+                >
+                  {t.nav.startFree}
+                </button>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            aria-label="Toggle navigation menu"
+            onClick={() => setMobileOpen((v) => !v)}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--k-border)] text-[var(--k-text)] md:hidden"
+          >
+            {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+        </div>
+
+        {mobileOpen && (
+          <div className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-4 md:hidden">
+            <div className="flex flex-col gap-2">
+              {navLinks.map((item) =>
+                item.isStory ? (
+                  <button
+                    key={item.to}
+                    type="button"
+                    onClick={goProduct}
+                    className="rounded-xl px-3 py-2.5 text-left text-[14px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  >
+                    {item.label}
+                  </button>
+                ) : (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    className="rounded-xl px-3 py-2.5 text-[14px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  >
+                    {item.label}
+                  </Link>
+                ),
+              )}
+              <div className="my-2 flex items-center justify-between border-t border-[var(--k-border)] pt-3">
+                <LanguageSwitcher />
+              </div>
+              {signedIn ? (
+                <Link
+                  to={CONSOLE_URL}
+                  className="rounded-xl bg-[var(--k-accent)] px-4 py-2.5 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
+                >
+                  {t.nav.openConsole}
+                </Link>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <Link
+                    to={`${CONSOLE_URL}/login`}
+                    className="rounded-xl border border-[var(--k-border-strong)] px-3 py-2.5 text-center text-[13.5px] font-medium text-[var(--k-text)]"
+                  >
+                    {t.nav.signIn}
+                  </Link>
+                  <Link
+                    to={`${CONSOLE_URL}/signup`}
+                    className="rounded-xl bg-[var(--k-accent)] px-3 py-2.5 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
+                  >
+                    {t.nav.startFree}
+                  </Link>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </header>
+
+      <main className="relative z-0">{children}</main>
+
+      <footer className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
+        <div className="mx-auto max-w-[1200px] px-4 py-14 sm:px-6">
+          <div className="grid gap-10 md:grid-cols-12">
+            <div className="md:col-span-5">
+              <KumiroWordmark size={26} />
+              <p className="mt-3 max-w-xs text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                {t.footer.tagline}
+              </p>
+              <div className="mt-4 font-mono text-[12px] text-[var(--k-text-muted)]">
+                Contact: <span className="text-[var(--k-text-secondary)]">{SUPPORT_EMAIL}</span>
+              </div>
+            </div>
+
+            <div className="md:col-span-3">
+              <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
+                {t.nav.product}
+              </div>
+              <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
+                <li>
+                  <Link to="/pricing" className="hover:text-[var(--k-text)]">
+                    {t.nav.pricing}
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/docs" className="hover:text-[var(--k-text)]">
+                    {t.nav.docs}
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/security" className="hover:text-[var(--k-text)]">
+                    {t.nav.security}
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/changelog" className="hover:text-[var(--k-text)]">
+                    {t.nav.changelog}
+                  </Link>
+                </li>
+              </ul>
+            </div>
+
+            <div className="md:col-span-4">
+              <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
+                Legal
+              </div>
+              <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
+                <li>
+                  <Link to="/legal/privacy" className="hover:text-[var(--k-text)]">
+                    {t.footer.privacy}
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/legal/terms" className="hover:text-[var(--k-text)]">
+                    {t.footer.terms}
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/legal/refund" className="hover:text-[var(--k-text)]">
+                    {t.footer.refund}
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/legal/commerce" className="hover:text-[var(--k-text)]">
+                    {t.footer.commerce}
+                  </Link>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div className="mt-12 flex flex-col items-start justify-between gap-4 border-t border-[var(--k-border)] pt-6 text-[12.5px] text-[var(--k-text-muted)] sm:flex-row sm:items-center">
+            <span>{t.footer.copyright}</span>
+            <span>Dodo Payments · 14-day trial · 100% 14-day refund</span>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}
