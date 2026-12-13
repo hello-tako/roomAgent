@@ -58,7 +58,7 @@ export function RoomEventCard({ event, onInspectTasks, onInspectLeases }: RoomEv
             : "border-[var(--k-success)]/40 bg-[var(--k-success)]/10 text-[var(--k-text)]"
         }`}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 break-words">
           {isPaused ? (
             <PauseCircle className="h-4 w-4 shrink-0 text-[var(--k-danger)]" />
           ) : (
@@ -67,7 +67,11 @@ export function RoomEventCard({ event, onInspectTasks, onInspectLeases }: RoomEv
           <span className="font-medium">
             {isPaused ? "Room paused by operator" : "Room resumed"}
           </span>
-          {event.body && <span className="text-[var(--k-text-secondary)]">· {event.body}</span>}
+          {event.body && (
+            <span className="min-w-0 break-words text-[var(--k-text-secondary)]">
+              · {event.body}
+            </span>
+          )}
         </div>
         <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
           #{event.seq} {clock && `· ${clock}`}
@@ -87,12 +91,14 @@ export function RoomEventCard({ event, onInspectTasks, onInspectLeases }: RoomEv
     const state =
       typeof payload.state === "string" ? payload.state : event.type.replace("task.", "");
     return (
-      <div className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-3.5 w-3.5 text-[var(--k-violet)]" />
+      <div className="min-w-0 overflow-hidden rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--k-violet)]" />
             <Badge tone={eventTone(event.type)}>{event.type}</Badge>
-            <span className="text-[13px] font-medium text-[var(--k-text)]">{taskTitle}</span>
+            <span className="min-w-0 break-words text-[13px] font-medium text-[var(--k-text)]">
+              {taskTitle}
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <Badge tone="neutral">{state.toUpperCase()}</Badge>
@@ -118,12 +124,12 @@ export function RoomEventCard({ event, onInspectTasks, onInspectLeases }: RoomEv
       ? payload.path_patterns.filter((p): p is string => typeof p === "string")
       : [];
     return (
-      <div className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Lock className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+      <div className="min-w-0 overflow-hidden rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
             <Badge tone="accent">{event.type}</Badge>
-            <span className="font-mono text-[12px] text-[var(--k-text)]">
+            <span className="min-w-0 break-all font-mono text-[12px] text-[var(--k-text)]">
               {patterns.length ? patterns.join(", ") : (event.body ?? "File lease updated")}
             </span>
           </div>
@@ -151,16 +157,16 @@ export function RoomEventCard({ event, onInspectTasks, onInspectLeases }: RoomEv
     event.type.startsWith("artifact.")
   ) {
     return (
-      <div className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             {event.type.includes("passed") || event.type.includes("merged") ? (
-              <CheckCircle2 className="h-3.5 w-3.5 text-[var(--k-success)]" />
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--k-success)]" />
             ) : (
-              <GitPullRequest className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+              <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
             )}
             <Badge tone={eventTone(event.type)}>{event.type}</Badge>
-            <span className="text-[13px] text-[var(--k-text)]">
+            <span className="min-w-0 break-words text-[13px] text-[var(--k-text)]">
               {event.body ??
                 (typeof payload.filename === "string" ? payload.filename : "Evidence recorded")}
             </span>
@@ -200,24 +206,28 @@ export function RoomEventCard({ event, onInspectTasks, onInspectLeases }: RoomEv
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[13px] font-semibold text-[var(--k-text)]">{displayName}</span>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="min-w-0 break-words text-[13px] font-semibold text-[var(--k-text)]">
+                {displayName}
+              </span>
               <Badge tone={isHuman ? "accent" : isAgent ? "violet" : "neutral"}>
                 {isHuman ? "Human" : isAgent ? "Agent" : event.type}
               </Badge>
             </div>
-            <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
+            <span className="shrink-0 font-mono text-[11px] text-[var(--k-text-muted)]">
               #{event.seq}
               {clock ? ` · ${clock}` : ""}
             </span>
           </div>
 
-          <div className="mt-1.5">
+          <div className="mt-1.5 min-w-0 break-words">
             {event.body ? (
               <RoomMarkdown text={event.body} />
             ) : (
-              <div className="font-mono text-[11.5px] text-[var(--k-text-muted)]">{event.type}</div>
+              <div className="break-words font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                {event.type}
+              </div>
             )}
           </div>
         </div>

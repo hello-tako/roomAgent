@@ -1,12 +1,14 @@
 import { env, exports } from "cloudflare:workers";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
+import worker from "../src/index";
 import {
   generateSecureOtpCode,
   registerEmailOtpRoutes,
   setTestOtpDeliveryHook,
 } from "../src/email-otp-route";
-import { createStudio, organizationStub } from "./helpers";
+import { assertSafeWebhookUrl, signWebhookPayload } from "../src/webhooks-route";
+import { createStudio, hire, organizationStub, roomStub } from "./helpers";
 
 const otpApp = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
 otpApp.use("*", async (c, next) => {
@@ -414,5 +416,479 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       otpEnv,
     );
     expect(takeoverVerify.status).toBe(409);
+  });
+
+  it("verifies V7 flag, 20-parallel OTP cap, scope intersection, token revocation, OAuth GET consent, webhook URL checks, and invite-accept", async () => {
+    const dummyCtx = {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    const pkceChallenge = async (verifier: string): Promise<string> => {
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+      const bytes = new Uint8Array(hash);
+      let binary = "";
+      for (const b of bytes) binary += String.fromCharCode(b);
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    };
+
+    const { store, org } = await createStudio("Audit Hardening Org");
+    const orgStub = organizationStub(org.id);
+    const ownerSess = await orgStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    if (ownerSess.decision !== "ALLOW" || !ownerSess.token) throw new Error("owner sess failed");
+    const emp = await hire(store, org.id, "Audit Bot");
+    await orgStub.adoptEmployee({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: emp.id,
+    });
+    const managerRole = await store.getRoleByCode(org.id, "manager");
+    if (!managerRole) throw new Error("Missing manager role");
+    await orgStub.assignRole({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: emp.id,
+      roleId: managerRole.id,
+    });
+    const room = await store.createRoom(org.id, { name: "Audit Room", departmentId: null });
+    await roomStub(org.id, room.id).join({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: emp.id,
+    });
+
+    // H2: V7_GATEWAY_ENABLED=0 blocks V7 routes while V6 /health & /mcp initialize remain green
+    const offEnv = { ...env, V7_GATEWAY_ENABLED: "0" } as Env;
+    for (const p of [
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-authorization-server",
+      "/v1/openapi.json",
+      "/v1/bot-templates",
+      "/v1/playbooks",
+      "/acp/v1/capabilities",
+      `/orgs/${org.id}/tokens`,
+      `/orgs/${org.id}/webhooks`,
+      `/orgs/${org.id}/inbound-hooks`,
+      `/v1/orgs/${org.id}/members`,
+    ]) {
+      const rOff = await worker.fetch(
+        new Request(`https://api.kumiro.test${p}`, {
+          headers: { authorization: `Bearer ${ownerSess.token}` },
+        }),
+        offEnv,
+        dummyCtx,
+      );
+      expect(rOff.status).toBe(404);
+      const bOff = (await rOff.json()) as { error?: { code?: string } };
+      expect(bOff.error?.code).toBe("FEATURE_DISABLED");
+    }
+    expect(
+      (await worker.fetch(new Request("https://api.kumiro.test/health"), offEnv, dummyCtx)).status,
+    ).toBe(200);
+    const mcpInitOff = await worker.fetch(
+      new Request("https://api.kumiro.test/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "v6-check", version: "1.0.0" },
+          },
+        }),
+      }),
+      offEnv,
+      dummyCtx,
+    );
+    expect(mcpInitOff.status).toBe(200);
+
+    // H3: 20 parallel OTP verify requests evaluate at most 5 attempts + rolling 10/hour per-email limit
+    let capturedCode = "";
+    setTestOtpDeliveryHook((payload) => {
+      capturedCode = payload.code;
+    });
+    const parallelEmail = "parallel-otp@example.invalid";
+    const pReq = await otpApp.request(
+      "/auth/email-otp/request",
+      {
+        method: "POST",
+        headers: { ...ipHeader(), "content-type": "application/json" },
+        body: JSON.stringify({ email: parallelEmail }),
+      },
+      otpEnv,
+    );
+    expect(pReq.status).toBe(201);
+    const { challenge_id: pCid } = (await pReq.json()) as { challenge_id: string };
+    const wrongCode = capturedCode === "111111" ? "222222" : "111111";
+    const parallelRes = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        otpApp.request(
+          "/auth/email-otp/verify",
+          {
+            method: "POST",
+            headers: { ...ipHeader(), "content-type": "application/json" },
+            body: JSON.stringify({ challenge_id: pCid, email: parallelEmail, code: wrongCode }),
+          },
+          otpEnv,
+        ),
+      ),
+    );
+    expect(parallelRes.filter((r) => r.status === 401).length).toBeLessThanOrEqual(5);
+    const attRow = await env.DB.prepare(`SELECT attempts FROM email_otp_challenges WHERE id = ?`)
+      .bind(pCid)
+      .first<{ attempts: number }>();
+    expect(attRow?.attempts).toBe(5);
+
+    const capEmail = "hourly-cap@example.invalid";
+    for (let round = 0; round < 2; round++) {
+      const rr = await otpApp.request(
+        "/auth/email-otp/request",
+        {
+          method: "POST",
+          headers: { ...ipHeader(), "content-type": "application/json" },
+          body: JSON.stringify({ email: capEmail }),
+        },
+        otpEnv,
+      );
+      const { challenge_id: cid } = (await rr.json()) as { challenge_id: string };
+      const bad = capturedCode === "333333" ? "444444" : "333333";
+      for (let i = 0; i < 5; i++) {
+        await otpApp.request(
+          "/auth/email-otp/verify",
+          {
+            method: "POST",
+            headers: { ...ipHeader(), "content-type": "application/json" },
+            body: JSON.stringify({ challenge_id: cid, email: capEmail, code: bad }),
+          },
+          otpEnv,
+        );
+      }
+    }
+    const r3 = await otpApp.request(
+      "/auth/email-otp/request",
+      {
+        method: "POST",
+        headers: { ...ipHeader(), "content-type": "application/json" },
+        body: JSON.stringify({ email: capEmail }),
+      },
+      otpEnv,
+    );
+    const { challenge_id: cid3 } = (await r3.json()) as { challenge_id: string };
+    const cappedRes = await otpApp.request(
+      "/auth/email-otp/verify",
+      {
+        method: "POST",
+        headers: { ...ipHeader(), "content-type": "application/json" },
+        body: JSON.stringify({ challenge_id: cid3, email: capEmail, code: capturedCode }),
+      },
+      otpEnv,
+    );
+    expect(cappedRes.status).toBe(429);
+
+    // M1, M2, L5: Scope intersection, primary-owner rules, and token revocation on role demotion
+    const adminUser = await store.createHumanUser({ displayName: "Admin Two" });
+    const coOwnerUser = await store.createHumanUser({ displayName: "Co-Owner" });
+    const targetUser = await store.createHumanUser({ displayName: "Target User" });
+    await exports.default.fetch(`https://api.kumiro.test/v1/orgs/${org.id}/members`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerSess.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ user_id: adminUser.id, role: "admin" }),
+    });
+    await exports.default.fetch(`https://api.kumiro.test/v1/orgs/${org.id}/members`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerSess.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ user_id: coOwnerUser.id, role: "owner" }),
+    });
+    const adminSess = await orgStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: adminUser.id,
+      ttlSeconds: 3600,
+    });
+    const coOwnerSess = await orgStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: coOwnerUser.id,
+      ttlSeconds: 3600,
+    });
+    if (adminSess.decision !== "ALLOW" || !adminSess.token) throw new Error("admin sess failed");
+    if (coOwnerSess.decision !== "ALLOW" || !coOwnerSess.token) {
+      throw new Error("co-owner sess failed");
+    }
+
+    const secOwnerGrant = await exports.default.fetch(
+      `https://api.kumiro.test/v1/orgs/${org.id}/members`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${coOwnerSess.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ user_id: targetUser.id, role: "owner" }),
+      },
+    );
+    expect(secOwnerGrant.status).toBe(403);
+
+    for (const tok of [adminSess.token, coOwnerSess.token]) {
+      const denyOverride = await exports.default.fetch(
+        `https://api.kumiro.test/orgs/${org.id}/tokens`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            employee_id: emp.id,
+            name: "Restricted PAT",
+            scopes: ["room.read", "override.security"],
+          }),
+        },
+      );
+      expect(denyOverride.status).toBe(403);
+    }
+
+    const patRes = await exports.default.fetch(`https://api.kumiro.test/orgs/${org.id}/tokens`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminSess.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ employee_id: emp.id, name: "Admin PAT", scopes: ["room.read"] }),
+    });
+    expect(patRes.status).toBe(201);
+    const { token: adminPat } = (await patRes.json()) as { token: string };
+
+    const cbUri = "http://localhost:45555/cb";
+    const dcr = await exports.default.fetch("https://api.kumiro.test/oauth/mcp/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Standard MCP Client",
+        redirect_uris: [cbUri],
+      }),
+    });
+    expect(dcr.status).toBe(201);
+    const { client_id: clientId } = (await dcr.json()) as { client_id: string };
+    const verifier = "z".repeat(48);
+    const challenge = await pkceChallenge(verifier);
+
+    expect(
+      (
+        await exports.default.fetch(
+          `https://api.kumiro.test/oauth/mcp/authorize?response_type=code&client_id=${clientId}&redirect_uri=${encodeURIComponent(cbUri)}&code_challenge=${challenge}&code_challenge_method=plain`,
+          { redirect: "manual" },
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await exports.default.fetch(
+          `https://api.kumiro.test/oauth/mcp/authorize?response_type=code&client_id=${clientId}&redirect_uri=${encodeURIComponent("http://localhost:45555/other")}&code_challenge=${challenge}&code_challenge_method=S256`,
+          { redirect: "manual" },
+        )
+      ).status,
+    ).toBe(400);
+    const getAuth = await exports.default.fetch(
+      `https://api.kumiro.test/oauth/mcp/authorize?response_type=code&client_id=${clientId}&redirect_uri=${encodeURIComponent(cbUri)}&code_challenge=${challenge}&code_challenge_method=S256&scope=room.read&state=st1`,
+      { redirect: "manual" },
+    );
+    expect(getAuth.status).toBe(302);
+    expect(getAuth.headers.get("location") ?? "").toContain("/oauth/mcp/consent");
+
+    const infoRes = await exports.default.fetch(
+      `https://api.kumiro.test/oauth/mcp/client-info?client_id=${clientId}&redirect_uri=${encodeURIComponent(cbUri)}`,
+    );
+    expect(infoRes.status).toBe(200);
+
+    const approveRes = await exports.default.fetch("https://api.kumiro.test/oauth/mcp/authorize", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminSess.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        client_id: clientId,
+        org_id: org.id,
+        employee_id: emp.id,
+        redirect_uri: cbUri,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scopes: ["room.read"],
+        state: "st1",
+        decision: "approve",
+      }),
+    });
+    expect(approveRes.status).toBe(200);
+    const { code } = (await approveRes.json()) as { code: string };
+    const tokRes = await exports.default.fetch("https://api.kumiro.test/oauth/mcp/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: clientId,
+        code,
+        redirect_uri: cbUri,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    expect(tokRes.status).toBe(200);
+    const oauthPair = (await tokRes.json()) as { access_token: string; refresh_token: string };
+
+    expect(
+      (
+        await exports.default.fetch("https://api.kumiro.test/v1/me", {
+          headers: { authorization: `Bearer ${adminPat}` },
+        })
+      ).status,
+    ).toBe(200);
+    const mcpRes = await exports.default.fetch("https://api.kumiro.test/mcp", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${oauthPair.access_token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "room_whoami", arguments: {} },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
+
+    const demoteRes = await exports.default.fetch(
+      `https://api.kumiro.test/v1/orgs/${org.id}/members`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSess.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ user_id: adminUser.id, role: "member" }),
+      },
+    );
+    expect(demoteRes.status).toBe(201);
+    expect(
+      (
+        await exports.default.fetch("https://api.kumiro.test/v1/me", {
+          headers: { authorization: `Bearer ${adminPat}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await exports.default.fetch("https://api.kumiro.test/v1/me", {
+          headers: { authorization: `Bearer ${oauthPair.access_token}` },
+        })
+      ).status,
+    ).toBe(401);
+
+    // L1: webhook URL policy (non-canonical IPv6 & wildcard-IP DNS)
+    expect(assertSafeWebhookUrl(["https://[0:", ":1]/hook"].join("")).ok).toBe(false);
+    expect(assertSafeWebhookUrl(["https://[0:0:0:0:0:0:0:", "1]/hook"].join("")).ok).toBe(false);
+    expect(assertSafeWebhookUrl(["https://[::ffff:127.0.0.", "1]/hook"].join("")).ok).toBe(false);
+    expect(assertSafeWebhookUrl(`https://${["127.0.0.1", "nip", "io"].join(".")}/hook`).ok).toBe(
+      false,
+    );
+    expect(assertSafeWebhookUrl(`https://${["10.0.0.1", "sslip", "io"].join(".")}/hook`).ok).toBe(
+      false,
+    );
+    expect(assertSafeWebhookUrl("https://hooks.kumiro.test/hook").ok).toBe(true);
+
+    // L2: Inbound webhook v1-signature idempotency fallback
+    const inbRes = await exports.default.fetch(
+      `https://api.kumiro.test/orgs/${org.id}/inbound-hooks`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSess.token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          room_id: room.id,
+          name: "Idem Hook",
+          target_action: "room.message",
+        }),
+      },
+    );
+    expect(inbRes.status).toBe(201);
+    const inb = (await inbRes.json()) as { signing_secret: string; ingest_path: string };
+    const payload = JSON.stringify({ text: "Same signed webhook twice" });
+    const sig = await signWebhookPayload(
+      inb.signing_secret,
+      Math.floor(Date.now() / 1000),
+      payload,
+    );
+    const firstRes = await exports.default.fetch(`https://api.kumiro.test${inb.ingest_path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-kumiro-signature-256": sig },
+      body: payload,
+    });
+    expect(firstRes.status).toBe(201);
+    const firstJson = (await firstRes.json()) as { seq: number; event_id: string };
+
+    const dupRes = await exports.default.fetch(`https://api.kumiro.test${inb.ingest_path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-kumiro-signature-256": sig },
+      body: payload,
+    });
+    expect(dupRes.status).toBe(201);
+    const dupJson = (await dupRes.json()) as { seq: number; event_id: string };
+    expect(dupJson.seq).toBe(firstJson.seq);
+    expect(dupJson.event_id).toBe(firstJson.event_id);
+
+    // L4: Member cannot probe emails; owner creates generic 202 invite; invitee accepts
+    const memberSess = await orgStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: adminUser.id,
+      ttlSeconds: 3600,
+    });
+    if (memberSess.decision !== "ALLOW" || !memberSess.token) throw new Error("member sess failed");
+    const memberProbe = await exports.default.fetch(
+      `https://api.kumiro.test/v1/orgs/${org.id}/members`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${memberSess.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ email: "unknown@example.invalid", role: "viewer" }),
+      },
+    );
+    expect(memberProbe.status).toBe(403);
+
+    const invitee = await store.createHumanUser({ displayName: "Invitee Eve" });
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO email_verified_identities (email, user_id, verified_at, last_login_at) VALUES (?, ?, ?, ?)`,
+    )
+      .bind("eve@example.invalid", invitee.id, nowIso, nowIso)
+      .run();
+    const invRes = await exports.default.fetch(
+      `https://api.kumiro.test/v1/orgs/${org.id}/members`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSess.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ email: "eve@example.invalid", role: "viewer" }),
+      },
+    );
+    expect(invRes.status).toBe(202);
+    const inv = (await invRes.json()) as { invite_token: string; status: string };
+    expect(inv.status).toBe("invited");
+
+    const accRes = await exports.default.fetch("https://api.kumiro.test/v1/invites/accept", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        invite_token: inv.invite_token,
+        email: "eve@example.invalid",
+        user_id: invitee.id,
+      }),
+    });
+    expect(accRes.status).toBe(200);
+    expect(((await accRes.json()) as { status: string }).status).toBe("active");
   });
 });

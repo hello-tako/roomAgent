@@ -42,63 +42,72 @@ export function HomePage() {
 
   return (
     <div className="overflow-x-clip">
-      {/* Fullscreen 3D Hero */}
-      <section className="relative isolate flex min-h-[calc(100vh-4rem)] flex-col justify-center overflow-hidden border-b border-[var(--k-border)]">
-        <div className="pointer-events-none absolute inset-0 z-0 opacity-40 brightness-75 md:opacity-100 md:brightness-100">
-          <Suspense fallback={<div className="k-mesh-bg h-full w-full" aria-hidden="true" />}>
-            <Hero3D />
-          </Suspense>
-          <div aria-hidden="true" className="absolute inset-0 bg-[#07080c]/55 md:bg-transparent" />
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-b from-[#07080c]/60 via-[#07080c]/68 to-[#07080c] md:from-[#07080c]/30 md:via-[#07080c]/45 md:to-[#07080c]"
-          />
-        </div>
+      {/* V7 split hero: content first, the room visualization second. */}
+      <section className="relative isolate overflow-hidden border-b border-[var(--k-border)] bg-[#07080c]">
+        <div
+          className="k-mesh-bg pointer-events-none absolute inset-0 opacity-70"
+          aria-hidden="true"
+        />
+        <div className="relative mx-auto grid max-w-[1280px] items-center gap-8 px-5 py-16 sm:px-8 lg:min-h-[640px] lg:grid-cols-[1fr_1fr] lg:gap-12 lg:py-20">
+          <div className="relative z-10 max-w-2xl">
+            <Badge tone="accent">
+              <Sparkles className="h-3 w-3" />
+              {t.hero.badge}
+            </Badge>
 
-        <div className="relative z-10 mx-auto max-w-[1120px] px-4 py-20 text-center sm:px-6 lg:py-28">
-          <div className="mx-auto rounded-3xl bg-[#07080c]/60 px-4 py-6 backdrop-blur-[3px] md:rounded-none md:bg-transparent md:p-0 md:backdrop-blur-none">
-            <div className="mb-6 flex justify-center">
-              <Badge tone="accent">
-                <Sparkles className="h-3 w-3" />
-                {t.hero.badge}
-              </Badge>
-            </div>
-
-            <h1 className="mx-auto max-w-4xl text-[40px] leading-[1.05] font-semibold tracking-[-0.04em] text-white sm:text-[62px] lg:text-[74px]">
+            <h1 className="mt-6 text-[40px] leading-[1.06] font-semibold tracking-[-0.045em] text-white sm:text-[56px] xl:text-[68px]">
               <span className="block">{t.hero.headlineLine1}</span>
               <span className="block bg-gradient-to-r from-[#2de2c4] via-[#7cefe0] to-[#8b7bff] bg-clip-text text-transparent">
                 {t.hero.headlineLine2}
               </span>
             </h1>
 
-            <p className="mx-auto mt-6 max-w-2xl text-[15.5px] leading-relaxed text-[#d7deea] sm:text-[18px]">
+            <p className="mt-6 max-w-xl text-[15.5px] leading-relaxed text-[#d7deea] sm:text-[18px]">
               {t.hero.subtitle}
             </p>
 
-            <div className="mt-9 flex flex-wrap items-center justify-center gap-3.5">
+            <div className="mt-8 flex flex-wrap items-center gap-3">
               <button
                 type="button"
                 onClick={() => go(`${CONSOLE_URL}/signup`)}
-                className="inline-flex items-center gap-2 rounded-2xl bg-[var(--k-accent)] px-6 py-3.5 text-[14.5px] font-semibold text-[var(--k-accent-fg)] shadow-[0_0_40px_rgba(45,226,196,0.28)] transition-transform hover:scale-[1.02] active:scale-[0.98]"
+                className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#2de2c4] px-6 py-3.5 text-[14.5px] font-semibold text-[#051613] transition-colors hover:bg-[#7cefe0]"
               >
                 {t.hero.ctaPrimary}
                 <ArrowRight className="h-4 w-4" />
               </button>
               <a
                 href="#story"
-                className="inline-flex items-center gap-2 rounded-2xl border border-white/15 bg-white/5 px-6 py-3.5 text-[14.5px] font-medium text-white backdrop-blur-md transition-colors hover:bg-white/10"
+                className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-5 py-3.5 text-[14.5px] font-medium text-white hover:bg-white/10"
               >
-                <Play className="h-4 w-4 text-[var(--k-accent)]" />
+                <Play className="h-4 w-4 text-[#2de2c4]" />
                 {t.hero.ctaSecondary}
               </a>
             </div>
 
-            <p className="mt-5 font-mono text-[12px] text-[#9aa4b6]">{t.hero.footnote}</p>
+            <p className="mt-5 text-[12px] leading-relaxed text-[#9aa4b6]">{t.hero.footnote}</p>
           </div>
 
-          <div className="mt-14 flex flex-col items-center gap-2 text-[11.5px] font-mono tracking-wider text-[#8b95a7] uppercase">
-            <span>{t.hero.scrollHint}</span>
-            <span className="h-7 w-px bg-gradient-to-b from-[var(--k-accent)] to-transparent" />
+          <div className="relative min-h-[300px] overflow-hidden rounded-[24px] border border-white/10 bg-[#0d1018] sm:min-h-[400px] lg:min-h-[480px]">
+            <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+              <Suspense fallback={<div className="k-mesh-bg h-full w-full" aria-hidden="true" />}>
+                <Hero3D />
+              </Suspense>
+            </div>
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#07080c] to-transparent px-4 pt-16 pb-4">
+              <div className="flex flex-wrap justify-center gap-2">
+                {AGENT_BRAND_LIST.map((brand) => (
+                  <div
+                    key={brand.id}
+                    className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#121622]/90 px-3 py-2 text-[12px] text-[#f3f5f8]"
+                  >
+                    <span style={{ color: brand.accent }}>
+                      <AgentLogo id={brand.id} size={16} />
+                    </span>
+                    {brand.name}
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       </section>

@@ -128,6 +128,10 @@
     {
       "name": "0032_human_memberships_and_email_otp.sql",
       "sha256": "5f1dcbf746c44d5e3701b5e392f8a71d4f84555ca431e6a9039efe78147d261b"
+    },
+    {
+      "name": "0033_v7_audit_hardening.sql",
+      "sha256": "e27d758fa6e72ff6c1f54c2d9453f55d4758c9bd42b94d7fdfb076c3c2ffdf56"
     }
   ]
 }

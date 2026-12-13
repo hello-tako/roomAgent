@@ -103,6 +103,7 @@ async function mintOAuthTokenPair(
     actorId: string;
     clientId: string;
     scopes: string[];
+    createdByUserId?: string | null;
   },
 ): Promise<{
   access_token: string;
@@ -118,13 +119,14 @@ async function mintOAuthTokenPair(
   const accessExp = new Date(now.getTime() + ACCESS_TOKEN_TTL_SEC * 1000).toISOString();
   const refreshExp = new Date(now.getTime() + REFRESH_TOKEN_TTL_SEC * 1000).toISOString();
   const scopesJson = JSON.stringify(params.scopes);
+  const creatorId = params.createdByUserId ?? null;
 
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO gateway_tokens
          (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-          scopes_json, client_id, name, expires_at, created_at)
-       VALUES (?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, 'MCP OAuth Access', ?, ?)`,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, 'MCP OAuth Access', ?, ?, ?)`,
     ).bind(
       createId("tok"),
       params.orgId,
@@ -136,12 +138,13 @@ async function mintOAuthTokenPair(
       params.clientId,
       accessExp,
       createdAt,
+      creatorId,
     ),
     env.DB.prepare(
       `INSERT INTO gateway_tokens
          (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-          scopes_json, client_id, name, expires_at, created_at)
-       VALUES (?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, 'MCP OAuth Refresh', ?, ?)`,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, 'MCP OAuth Refresh', ?, ?, ?)`,
     ).bind(
       createId("tok"),
       params.orgId,
@@ -153,6 +156,7 @@ async function mintOAuthTokenPair(
       params.clientId,
       refreshExp,
       createdAt,
+      creatorId,
     ),
   ]);
 
@@ -290,7 +294,101 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     );
   });
 
-  // OAuth 2.1 PKCE S256 Authorization Approval (authenticated by human session)
+  // M4: Standard OAuth 2.1 browser authorization entry point (GET redirect to Console consent UI).
+  app.get("/oauth/mcp/authorize", async (c) => {
+    const responseType = c.req.query("response_type")?.trim() ?? "";
+    const clientId = c.req.query("client_id")?.trim() ?? "";
+    const redirectUri = c.req.query("redirect_uri")?.trim() ?? "";
+    const codeChallenge = c.req.query("code_challenge")?.trim() ?? "";
+    const codeChallengeMethod = c.req.query("code_challenge_method")?.trim() ?? "";
+    const scope = c.req.query("scope")?.trim() ?? "";
+    const state = c.req.query("state") ?? "";
+
+    if (responseType !== "code") {
+      return c.json(
+        { error: "unsupported_response_type", error_description: "response_type=code required." },
+        400,
+      );
+    }
+    if (!clientId || !redirectUri || codeChallengeMethod !== "S256" || codeChallenge.length < 32) {
+      return c.json(
+        {
+          error: "invalid_request",
+          error_description: "client_id, redirect_uri, and PKCE S256 code_challenge are required.",
+        },
+        400,
+      );
+    }
+    const client = await c.env.DB.prepare(
+      `SELECT client_id, client_name, redirect_uris_json, expires_at FROM mcp_oauth_clients WHERE client_id = ?`,
+    )
+      .bind(clientId)
+      .first<{
+        client_id: string;
+        client_name: string;
+        redirect_uris_json: string;
+        expires_at: string | null;
+      }>();
+    const nowIso = new Date().toISOString();
+    if (!client || (client.expires_at && client.expires_at <= nowIso)) {
+      return c.json(
+        { error: "invalid_client", error_description: "Client is unknown or expired." },
+        400,
+      );
+    }
+    const allowedUris = JSON.parse(client.redirect_uris_json) as string[];
+    if (!allowedUris.includes(redirectUri)) {
+      return c.json(
+        { error: "invalid_redirect_uri", error_description: "Redirect URI mismatch." },
+        400,
+      );
+    }
+
+    const webOrigin = (c.env.WEB_ORIGIN || originOf(c)).replace(/\/+$/, "");
+    const consentUrl = new URL(`${webOrigin}/oauth/mcp/consent`);
+    consentUrl.searchParams.set("client_id", client.client_id);
+    consentUrl.searchParams.set("client_name", client.client_name);
+    consentUrl.searchParams.set("redirect_uri", redirectUri);
+    consentUrl.searchParams.set("code_challenge", codeChallenge);
+    consentUrl.searchParams.set("code_challenge_method", "S256");
+    if (scope) consentUrl.searchParams.set("scope", scope);
+    if (state) consentUrl.searchParams.set("state", state);
+    return c.redirect(consentUrl.toString(), 302);
+  });
+
+  // M4: Consent UI client verification lookup (verifies client_id + exact redirect_uri).
+  app.get("/oauth/mcp/client-info", async (c) => {
+    const clientId = c.req.query("client_id")?.trim() ?? "";
+    const redirectUri = c.req.query("redirect_uri")?.trim() ?? "";
+    if (!clientId || !redirectUri) {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const client = await c.env.DB.prepare(
+      `SELECT client_id, client_name, redirect_uris_json, expires_at FROM mcp_oauth_clients WHERE client_id = ?`,
+    )
+      .bind(clientId)
+      .first<{
+        client_id: string;
+        client_name: string;
+        redirect_uris_json: string;
+        expires_at: string | null;
+      }>();
+    const nowIso = new Date().toISOString();
+    if (!client || (client.expires_at && client.expires_at <= nowIso)) {
+      return c.json({ error: "invalid_client" }, 404);
+    }
+    const allowedUris = JSON.parse(client.redirect_uris_json) as string[];
+    if (!allowedUris.includes(redirectUri)) {
+      return c.json({ error: "invalid_redirect_uri" }, 400);
+    }
+    return c.json({
+      client_id: client.client_id,
+      client_name: client.client_name,
+      redirect_uri: redirectUri,
+    });
+  });
+
+  // OAuth 2.1 PKCE S256 Authorization Approval / Denial (authenticated by human session)
   app.post("/oauth/mcp/authorize", async (c) => {
     const auth = c.req.header("authorization") ?? "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -318,47 +416,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const codeChallenge = typeof rec.code_challenge === "string" ? rec.code_challenge.trim() : "";
     const method = rec.code_challenge_method === "S256" ? "S256" : null;
     const state = typeof rec.state === "string" ? rec.state : undefined;
-
-    if (
-      !isId(orgId, "org") ||
-      !isId(employeeId, "emp") ||
-      !clientId ||
-      !method ||
-      codeChallenge.length < 32
-    ) {
-      return c.json(
-        {
-          error: "invalid_request",
-          error_description: "Missing or invalid PKCE / identity fields.",
-        },
-        400,
-      );
-    }
-
-    const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
-      orgId,
-      token,
-    });
-    if (verified.decision !== "ALLOW" || !verified.userId) {
-      return c.json(
-        { error: "access_denied", error_description: "Human session is invalid." },
-        401,
-      );
-    }
-    const authz = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
-      orgId,
-      actorType: "human",
-      actorId: verified.userId,
-      action: "runtime.bind",
-      resourceType: "organization",
-      resourceId: orgId,
-    });
-    if (authz.decision !== "ALLOW") {
-      return c.json(
-        { error: "access_denied", error_description: "runtime.bind permission required." },
-        403,
-      );
-    }
+    const decision = rec.decision === "deny" ? "deny" : "approve";
 
     const client = await c.env.DB.prepare(
       `SELECT client_id, redirect_uris_json, expires_at FROM mcp_oauth_clients WHERE client_id = ?`,
@@ -380,22 +438,92 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const described = await c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
+    if (decision === "deny") {
+      const denyUrl = new URL(redirectUri);
+      denyUrl.searchParams.set("error", "access_denied");
+      if (state !== undefined) denyUrl.searchParams.set("state", state);
+      return c.json({ denied: true, redirect_url: denyUrl.toString() }, 200);
+    }
+
+    if (
+      !isId(orgId, "org") ||
+      !isId(employeeId, "emp") ||
+      !clientId ||
+      !method ||
+      codeChallenge.length < 32
+    ) {
+      return c.json(
+        {
+          error: "invalid_request",
+          error_description: "Missing or invalid PKCE / identity fields.",
+        },
+        400,
+      );
+    }
+
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+    const verified = await orgStub.verifyHumanSession({
       orgId,
-      actorType: "employee",
-      actorId: employeeId,
+      token,
     });
-    if (described.decision !== "ALLOW") {
+    if (verified.decision !== "ALLOW" || !verified.userId) {
+      return c.json(
+        { error: "access_denied", error_description: "Human session is invalid." },
+        401,
+      );
+    }
+    const authz = await orgStub.authorize({
+      orgId,
+      actorType: "human",
+      actorId: verified.userId,
+      action: "runtime.bind",
+      resourceType: "organization",
+      resourceId: orgId,
+    });
+    if (authz.decision !== "ALLOW") {
+      return c.json(
+        { error: "access_denied", error_description: "runtime.bind permission required." },
+        403,
+      );
+    }
+
+    const [described, creatorDescribed, orgRow] = await Promise.all([
+      orgStub.describeActor({
+        orgId,
+        actorType: "employee",
+        actorId: employeeId,
+      }),
+      orgStub.describeActor({
+        orgId,
+        actorType: "human",
+        actorId: verified.userId,
+      }),
+      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+        .bind(orgId)
+        .first<{ created_by_user_id: string }>(),
+    ]);
+    if (described.decision !== "ALLOW" || creatorDescribed.decision !== "ALLOW") {
       return c.json({ error: "access_denied", error_description: "Employee is not active." }, 403);
     }
-    const held = new Set<string>(described.permissions);
+    const isPrimaryOwner = orgRow?.created_by_user_id === verified.userId;
+    const creatorPerms = new Set<string>(creatorDescribed.permissions);
+    // M1: OAuth scopes = employee permissions ∩ creator permissions (override.security primary-owner only).
+    const allowed = new Set<string>(
+      described.permissions.filter(
+        (p) => creatorPerms.has(p) && (p !== "override.security" || isPrimaryOwner),
+      ),
+    );
     const requestedScopes =
       Array.isArray(rec.scopes) && rec.scopes.every((s) => typeof s === "string")
         ? (rec.scopes as string[])
-        : [...held];
-    if (requestedScopes.length === 0 || requestedScopes.some((s) => !held.has(s))) {
+        : [...allowed];
+    if (requestedScopes.length === 0 || requestedScopes.some((s) => !allowed.has(s))) {
       return c.json(
-        { error: "invalid_scope", error_description: "Requested scopes exceed role." },
+        {
+          error: "invalid_scope",
+          error_description:
+            "Requested scopes exceed the intersection of employee and creator permissions.",
+        },
         403,
       );
     }
@@ -407,8 +535,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     await c.env.DB.prepare(
       `INSERT INTO mcp_oauth_grants
          (id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash,
-          code_challenge, code_challenge_method, redirect_uri, scopes_json, status, expires_at, created_at)
-       VALUES (?, 'auth_code', ?, ?, 'employee', ?, ?, ?, 'S256', ?, ?, 'approved', ?, ?)`,
+          code_challenge, code_challenge_method, redirect_uri, scopes_json, status, expires_at, created_at, created_by_user_id)
+       VALUES (?, 'auth_code', ?, ?, 'employee', ?, ?, ?, 'S256', ?, ?, 'approved', ?, ?, ?)`,
     )
       .bind(
         createId("grt"),
@@ -421,13 +549,19 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         JSON.stringify(requestedScopes),
         expiresAt,
         nowIso,
+        verified.userId,
       )
       .run();
+
+    const callbackUrl = new URL(redirectUri);
+    callbackUrl.searchParams.set("code", rawCode);
+    if (state !== undefined) callbackUrl.searchParams.set("state", state);
 
     c.header("cache-control", "no-store");
     return c.json({
       code: rawCode,
       redirect_uri: redirectUri,
+      redirect_url: callbackUrl.toString(),
       ...(state !== undefined ? { state } : {}),
       expires_in: AUTH_CODE_TTL_SEC,
     });
@@ -571,35 +705,56 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       return c.json({ ok: true, status: "denied" });
     }
 
-    const described = await c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
-      orgId,
-      actorType: "employee",
-      actorId: employeeId,
-    });
-    if (described.decision !== "ALLOW") {
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+    const [described, creatorDescribed, orgRow] = await Promise.all([
+      orgStub.describeActor({
+        orgId,
+        actorType: "employee",
+        actorId: employeeId,
+      }),
+      orgStub.describeActor({
+        orgId,
+        actorType: "human",
+        actorId: verified.userId,
+      }),
+      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+        .bind(orgId)
+        .first<{ created_by_user_id: string }>(),
+    ]);
+    if (described.decision !== "ALLOW" || creatorDescribed.decision !== "ALLOW") {
       return c.json({ error: "access_denied", error_description: "Employee is not active." }, 403);
     }
-    const held = new Set<string>(described.permissions);
+    const isPrimaryOwner = orgRow?.created_by_user_id === verified.userId;
+    const creatorPerms = new Set<string>(creatorDescribed.permissions);
+    const allowed = new Set<string>(
+      described.permissions.filter(
+        (p) => creatorPerms.has(p) && (p !== "override.security" || isPrimaryOwner),
+      ),
+    );
     const existingScopes = JSON.parse(grant.scopes_json) as string[];
     const chosenScopes =
       Array.isArray(rec.scopes) && rec.scopes.every((s) => typeof s === "string")
         ? (rec.scopes as string[])
         : existingScopes.length > 0
           ? existingScopes
-          : [...held];
-    if (chosenScopes.some((s) => !held.has(s))) {
+          : [...allowed];
+    if (chosenScopes.some((s) => !allowed.has(s))) {
       return c.json(
-        { error: "invalid_scope", error_description: "Requested scopes exceed role." },
+        {
+          error: "invalid_scope",
+          error_description:
+            "Requested scopes exceed the intersection of employee and creator permissions.",
+        },
         403,
       );
     }
 
     await c.env.DB.prepare(
       `UPDATE mcp_oauth_grants
-       SET org_id = ?, actor_type = 'employee', actor_id = ?, scopes_json = ?, status = 'approved'
+       SET org_id = ?, actor_type = 'employee', actor_id = ?, scopes_json = ?, status = 'approved', created_by_user_id = ?
        WHERE id = ? AND status = 'pending'`,
     )
-      .bind(orgId, employeeId, JSON.stringify(chosenScopes), grant.id)
+      .bind(orgId, employeeId, JSON.stringify(chosenScopes), verified.userId, grant.id)
       .run();
 
     return c.json({ ok: true, status: "approved", org_id: orgId, employee_id: employeeId });
@@ -628,7 +783,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const codeHash = await sha256Hex(code);
       const grant = await c.env.DB.prepare(
         `SELECT id, client_id, org_id, actor_type, actor_id, code_challenge, redirect_uri,
-                scopes_json, status, expires_at
+                scopes_json, status, expires_at, created_by_user_id
          FROM mcp_oauth_grants
          WHERE grant_kind = 'auth_code' AND code_hash = ?`,
       )
@@ -644,6 +799,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           scopes_json: string;
           status: string;
           expires_at: string;
+          created_by_user_id: string | null;
         }>();
       if (
         !grant ||
@@ -685,6 +841,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorId: grant.actor_id,
         clientId: grant.client_id,
         scopes: JSON.parse(grant.scopes_json) as string[],
+        createdByUserId: grant.created_by_user_id,
       });
       c.header("cache-control", "no-store");
       return c.json(pair);
@@ -700,7 +857,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         );
       }
       const grant = await c.env.DB.prepare(
-        `SELECT id, client_id, org_id, actor_type, actor_id, scopes_json, status, expires_at
+        `SELECT id, client_id, org_id, actor_type, actor_id, scopes_json, status, expires_at, created_by_user_id
          FROM mcp_oauth_grants
          WHERE grant_kind = 'device_code' AND code_hash = ?`,
       )
@@ -714,6 +871,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           scopes_json: string;
           status: string;
           expires_at: string;
+          created_by_user_id: string | null;
         }>();
       if (!grant || grant.client_id !== clientId) {
         return c.json({ error: "invalid_grant", error_description: "Unknown device_code." }, 400);
@@ -756,6 +914,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorId: grant.actor_id,
         clientId: grant.client_id,
         scopes: JSON.parse(grant.scopes_json) as string[],
+        createdByUserId: grant.created_by_user_id,
       });
       c.header("cache-control", "no-store");
       return c.json(pair);
@@ -771,7 +930,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       }
       const hash = await sha256Hex(refreshToken);
       const row = await c.env.DB.prepare(
-        `SELECT id, org_id, actor_type, actor_id, client_id, scopes_json, expires_at, revoked_at
+        `SELECT id, org_id, actor_type, actor_id, client_id, scopes_json, expires_at, revoked_at, created_by_user_id
          FROM gateway_tokens
          WHERE token_hash = ? AND token_kind = 'oauth_refresh'`,
       )
@@ -785,6 +944,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           scopes_json: string;
           expires_at: string | null;
           revoked_at: string | null;
+          created_by_user_id: string | null;
         }>();
       if (!row || row.revoked_at || (row.expires_at && row.expires_at <= nowIso)) {
         return c.json(
@@ -810,6 +970,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorId: row.actor_id,
         clientId: row.client_id ?? "unknown",
         scopes: JSON.parse(row.scopes_json) as string[],
+        createdByUserId: row.created_by_user_id,
       });
       c.header("cache-control", "no-store");
       return c.json(pair);

@@ -261,12 +261,45 @@ export function registerEmailOtpRoutes(app: App): void {
       return otpError(c, "INVALID_INPUT", "Invalid workspace_id.", 400);
     }
 
-    const row = await c.env.DB.prepare(
-      `SELECT id, email, code_hmac, attempts, max_attempts, expires_at, consumed_at
-       FROM email_otp_challenges
-       WHERE id = ? AND email = ?`,
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const hourAgoIso = new Date(now.getTime() - 3_600_000).toISOString();
+    const dayAgoIso = new Date(now.getTime() - 86_400_000).toISOString();
+    const ipDig = await digest(`otp:ip:${clientIp(c)}`);
+    const emailDig = await digest(`otp:email:${rawEmail}`);
+
+    // H3: Per-IP rate limit + rolling per-email failure limits (10/hour and 20/day, never reset per-minute).
+    const [ipLimited, emailHourCount, emailDayCount] = await Promise.all([
+      bumped(c.env.DB, `otp:verify:ip:${ipDig}`, 30),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM email_otp_failures WHERE email_hash = ? AND created_at > ?`,
+      )
+        .bind(emailDig, hourAgoIso)
+        .first<{ cnt: number }>(),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM email_otp_failures WHERE email_hash = ? AND created_at > ?`,
+      )
+        .bind(emailDig, dayAgoIso)
+        .first<{ cnt: number }>(),
+    ]);
+    if (ipLimited || (emailHourCount?.cnt ?? 0) >= 10 || (emailDayCount?.cnt ?? 0) >= 20) {
+      c.header("retry-after", "3600");
+      return otpError(
+        c,
+        "OTP_RATE_LIMITED",
+        "Too many verification attempts. Try again later.",
+        429,
+      );
+    }
+
+    // H3: Atomic attempt increment BEFORE code comparison (guarantees <= 5 comparisons under concurrency).
+    const claimed = await c.env.DB.prepare(
+      `UPDATE email_otp_challenges
+       SET attempts = attempts + 1
+       WHERE id = ? AND email = ? AND consumed_at IS NULL AND expires_at > ? AND attempts < max_attempts
+       RETURNING id, email, code_hmac, attempts, max_attempts, expires_at`,
     )
-      .bind(challengeId, rawEmail)
+      .bind(challengeId, rawEmail, nowIso)
       .first<{
         id: string;
         email: string;
@@ -274,34 +307,46 @@ export function registerEmailOtpRoutes(app: App): void {
         attempts: number;
         max_attempts: number;
         expires_at: string;
-        consumed_at: string | null;
       }>();
 
-    const nowIso = new Date().toISOString();
-    if (!row || row.consumed_at !== null || row.expires_at <= nowIso) {
+    if (!claimed) {
+      const existing = await c.env.DB.prepare(
+        `SELECT attempts, max_attempts, consumed_at, expires_at
+         FROM email_otp_challenges
+         WHERE id = ? AND email = ?`,
+      )
+        .bind(challengeId, rawEmail)
+        .first<{
+          attempts: number;
+          max_attempts: number;
+          consumed_at: string | null;
+          expires_at: string;
+        }>();
+      if (
+        existing &&
+        existing.consumed_at === null &&
+        existing.expires_at > nowIso &&
+        existing.attempts >= existing.max_attempts
+      ) {
+        return otpError(c, "OTP_LOCKED", "Too many failed attempts for this code.", 429);
+      }
       return otpError(c, "OTP_INVALID", "Verification code is invalid or expired.", 401);
-    }
-    if (row.attempts >= row.max_attempts) {
-      return otpError(c, "OTP_LOCKED", "Too many failed attempts for this code.", 429);
     }
 
     const valid = await verifyOtpChallengeConstantTime(
       secret,
-      row.id,
-      row.email,
+      claimed.id,
+      claimed.email,
       code,
-      row.code_hmac,
+      claimed.code_hmac,
     );
     if (!valid) {
       await c.env.DB.prepare(
-        `UPDATE email_otp_challenges
-         SET attempts = attempts + 1
-         WHERE id = ? AND consumed_at IS NULL AND attempts < max_attempts`,
+        `INSERT INTO email_otp_failures (id, email_hash, ip_hash, created_at) VALUES (?, ?, ?, ?)`,
       )
-        .bind(row.id)
+        .bind(`otpf_${crypto.randomUUID().replaceAll("-", "")}`, emailDig, ipDig, nowIso)
         .run();
-      const remaining = Math.max(0, row.max_attempts - (row.attempts + 1));
-      if (remaining === 0) {
+      if (claimed.attempts >= claimed.max_attempts) {
         return otpError(c, "OTP_LOCKED", "Too many failed attempts for this code.", 429);
       }
       return otpError(c, "OTP_INVALID", "Verification code is invalid or expired.", 401);
@@ -311,9 +356,9 @@ export function registerEmailOtpRoutes(app: App): void {
     const consumed = await c.env.DB.prepare(
       `UPDATE email_otp_challenges
        SET consumed_at = ?
-       WHERE id = ? AND email = ? AND consumed_at IS NULL AND expires_at > ? AND attempts < max_attempts`,
+       WHERE id = ? AND email = ? AND consumed_at IS NULL AND expires_at > ? AND attempts <= max_attempts`,
     )
-      .bind(nowIso, row.id, row.email, nowIso)
+      .bind(nowIso, claimed.id, claimed.email, nowIso)
       .run();
     if ((consumed.meta?.changes ?? 0) !== 1) {
       return otpError(c, "OTP_ALREADY_CONSUMED", "Verification code has already been used.", 401);

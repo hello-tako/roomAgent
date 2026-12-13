@@ -15,6 +15,9 @@ import {
   SECURITY_EVIDENCE_EVENT,
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
+import { dispatchOrgWebhooks } from "../webhooks-route";
+import { dispatchA2APushNotifications } from "../a2a-route";
+import { isV7GatewayEnabled } from "../v7-flag";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
 
@@ -81,6 +84,30 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   }
   if (event.type === "task.delivered" || event.type === "task.acknowledged") {
     await env.AGENT_DELIVERY.send(event);
+  }
+  // M5: Dispatch outbound org webhooks and A2A push notifications from real domain events.
+  if (isV7GatewayEnabled(env)) {
+    const eventPayload: Record<string, unknown> = {
+      room_id: event.room_id,
+      actor_type: event.actor_type,
+      actor_id: event.actor_id,
+      subject_type: event.subject_type,
+      subject_id: event.subject_id,
+      seq: event.seq,
+      payload: event.payload,
+    };
+    await dispatchOrgWebhooks(env, event.org_id, event.type, event.event_id, eventPayload).catch(
+      () => {},
+    );
+    if (event.subject_type === "task") {
+      await dispatchA2APushNotifications(
+        env,
+        event.org_id,
+        event.subject_id,
+        event.type,
+        eventPayload,
+      ).catch(() => {});
+    }
   }
 }
 

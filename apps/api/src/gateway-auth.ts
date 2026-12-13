@@ -1,5 +1,6 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { isV7GatewayEnabled } from "./v7-flag";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -67,6 +68,9 @@ export async function resolveGatewayPrincipal(
   requestedOrgId?: string,
   requiredScope?: string,
 ): Promise<GatewayPrincipal | GatewayDeny> {
+  if (!isV7GatewayEnabled(env)) {
+    return { decision: "DENY", reason: "FEATURE_DISABLED" };
+  }
   const raw = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
   if (!isGatewayBearerToken(raw)) {
     return { decision: "DENY", reason: "SESSION_INVALID" };
@@ -341,12 +345,23 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
       );
     }
 
-    const described = await c.env.ORGANIZATION.getByName(`org:${actor.orgId}`).describeActor({
-      orgId: actor.orgId,
-      actorType: "employee",
-      actorId: employeeId,
-    });
-    if (described.decision !== "ALLOW") {
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${actor.orgId}`);
+    const [described, creatorDescribed, orgRow] = await Promise.all([
+      orgStub.describeActor({
+        orgId: actor.orgId,
+        actorType: "employee",
+        actorId: employeeId,
+      }),
+      orgStub.describeActor({
+        orgId: actor.orgId,
+        actorType: "human",
+        actorId: actor.userId,
+      }),
+      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+        .bind(actor.orgId)
+        .first<{ created_by_user_id: string }>(),
+    ]);
+    if (described.decision !== "ALLOW" || creatorDescribed.decision !== "ALLOW") {
       return c.json(
         {
           error: {
@@ -358,23 +373,31 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         403,
       );
     }
-    const held = new Set<string>(described.permissions);
+    const isPrimaryOwner = orgRow?.created_by_user_id === actor.userId;
+    const creatorPerms = new Set<string>(creatorDescribed.permissions);
+    // M1: Effective scopes = employee permissions ∩ creator permissions (override.security primary-owner only).
+    const allowed = new Set<string>(
+      described.permissions.filter(
+        (p) => creatorPerms.has(p) && (p !== "override.security" || isPrimaryOwner),
+      ),
+    );
 
     let scopes: string[];
     if (rec.scopes === undefined) {
-      scopes = [...held].sort();
+      scopes = [...allowed].sort();
     } else if (
       Array.isArray(rec.scopes) &&
       rec.scopes.length > 0 &&
       rec.scopes.every((s) => typeof s === "string" && s.length > 0 && s.length <= 64)
     ) {
       scopes = [...new Set(rec.scopes as string[])];
-      if (scopes.some((s) => !held.has(s))) {
+      if (scopes.some((s) => !allowed.has(s))) {
         return c.json(
           {
             error: {
               code: "NO_PERMISSION",
-              message: "Requested scopes exceed the employee's role permissions.",
+              message:
+                "Requested scopes exceed the intersection of employee and creator permissions.",
               request_id: requestId,
             },
           },
@@ -403,8 +426,8 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
     await c.env.DB.prepare(
       `INSERT INTO gateway_tokens
          (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-          scopes_json, name, expires_at, created_at)
-       VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?)`,
+          scopes_json, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         tokenId,
@@ -416,6 +439,7 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         name,
         expiresAt,
         createdAt,
+        actor.userId,
       )
       .run();
 

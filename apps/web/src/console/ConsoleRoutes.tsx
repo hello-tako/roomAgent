@@ -5,6 +5,7 @@ import { CheckoutPage } from "./CheckoutPage";
 import { ConsoleLayout } from "./ConsoleLayout";
 import { OnboardingPage } from "./OnboardingPage";
 import { OverviewPage } from "./OverviewPage";
+import { McpDeviceApprovePage, McpOAuthConsentPage } from "./McpOAuthConsentPage";
 import { ApprovalsPage, AuditPage, PullRequestsPage } from "./PullRequestsAndGovernancePages";
 import { RoomPage } from "./RoomPage";
 import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
@@ -17,6 +18,8 @@ export default function ConsoleRoutes() {
       <Route path="auth/callback" element={<AuthCallbackPage />} />
       <Route path="onboarding" element={<OnboardingPage />} />
       <Route path="checkout" element={<CheckoutPage />} />
+      <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
+      <Route path="app/device" element={<McpDeviceApprovePage />} />
 
       <Route element={<ConsoleLayout />}>
         <Route index element={<Navigate to="overview" replace />} />

@@ -70,8 +70,27 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       }
       if (!["GET", "HEAD"].includes(request.method))
         return new Response(null, { status: 405, headers: { ...base, allow: "GET, HEAD" } });
-      const asset = await env.ASSETS.fetch(request),
-        headers = new Headers(asset.headers);
+      const KNOWN_LANDING_ROUTES = new Set([
+        "/",
+        "/pricing",
+        "/docs",
+        "/security",
+        "/changelog",
+        "/privacy",
+        "/terms",
+        "/refund",
+        "/legal/commerce",
+      ]);
+      let asset = await env.ASSETS.fetch(request);
+      const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
+      if (
+        surface === "landing" &&
+        asset.status === 404 &&
+        KNOWN_LANDING_ROUTES.has(normalizedPath)
+      ) {
+        asset = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
+      }
+      const headers = new Headers(asset.headers);
       for (const [k, v] of Object.entries(base)) headers.set(k, v);
       // Landing's generated _headers supplies the exact SHA-256 of its critical CSS.
       if (!headers.has("content-security-policy") || surface !== "landing")

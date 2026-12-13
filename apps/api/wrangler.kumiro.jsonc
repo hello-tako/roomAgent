@@ -126,6 +126,7 @@
     "KUMIRO_FIRST_OWNER": "disabled",
     "PLATFORM_BREAK_GLASS": "disabled",
     "OBSERVABILITY_LOGS": "enabled",
+    "V7_GATEWAY_ENABLED": "0",
   },
   "observability": {
     "enabled": true,

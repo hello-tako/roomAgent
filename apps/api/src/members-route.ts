@@ -1,11 +1,17 @@
-// Wave 6: Multi-human workspace memberships API (owner / admin / member / viewer).
+// Wave 6: Multi-human workspace memberships API (owner / admin / member / viewer)
+// L4: Checks owner/admin permission BEFORE any email lookup, returns generic responses,
+// and supports invite-accept workflow (POST /v1/orgs/:orgId/invites + POST /v1/invites/accept).
 import type { Context, Hono } from "hono";
-import { isId } from "@ai-company/domain";
+import { isId, sha256Hex } from "@ai-company/domain";
 import { isHumanWorkspaceRole, type HumanWorkspaceRole } from "@ai-company/policy";
+import { randomHex } from "./gateway-auth";
 
 type Vars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<Vars>;
 type Ctx = Context<Vars>;
+
+const INVITE_TTL_MS = 7 * 86_400_000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 async function verifyHumanCaller(
   c: Ctx,
@@ -49,6 +55,59 @@ async function verifyHumanCaller(
     };
   }
   return { ok: true, userId: verified.userId };
+}
+
+async function requireMemberManager(
+  c: Ctx,
+  orgId: string,
+  callerUserId: string,
+): Promise<
+  | { ok: true; callerRole: HumanWorkspaceRole; isPrimaryOwner: boolean }
+  | { ok: false; response: Response }
+> {
+  const requestId = c.get("requestId");
+  const [described, orgRow] = await Promise.all([
+    c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
+      orgId,
+      actorType: "human",
+      actorId: callerUserId,
+    }),
+    c.env.DB.prepare(
+      `SELECT created_by_user_id FROM organizations WHERE id = ? AND status = 'active'`,
+    )
+      .bind(orgId)
+      .first<{ created_by_user_id: string }>(),
+  ]);
+  if (described.decision !== "ALLOW" || !orgRow) {
+    return {
+      ok: false,
+      response: c.json(
+        { error: { code: "NO_PERMISSION", message: "Permission denied.", request_id: requestId } },
+        403,
+      ),
+    };
+  }
+  const callerRole = described.roles[0];
+  if (callerRole !== "owner" && callerRole !== "admin") {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: {
+            code: "NO_PERMISSION",
+            message: "Owner or admin role required.",
+            request_id: requestId,
+          },
+        },
+        403,
+      ),
+    };
+  }
+  return {
+    ok: true,
+    callerRole,
+    isPrimaryOwner: orgRow.created_by_user_id === callerUserId,
+  };
 }
 
 export function registerHumanMemberRoutes(app: App): void {
@@ -130,7 +189,268 @@ export function registerHumanMemberRoutes(app: App): void {
     return c.json({ members: [...byUser.values()] }, 200);
   });
 
-  // Add or update a human member's workspace role (owner/admin/member/viewer)
+  // L4: Invite a user by email (returns invite token; never reveals whether email exists in system).
+  app.post("/v1/orgs/:orgId/invites", async (c) => {
+    const requestId = c.get("requestId");
+    const orgId = c.req.param("orgId");
+    if (!isId(orgId, "org")) {
+      return c.json(
+        { error: { code: "NOT_FOUND", message: "Organization not found.", request_id: requestId } },
+        404,
+      );
+    }
+    const caller = await verifyHumanCaller(c, orgId);
+    if (!caller.ok) return caller.response;
+
+    // L4: Always verify owner/admin permission BEFORE any email handling.
+    const mgr = await requireMemberManager(c, orgId, caller.userId);
+    if (!mgr.ok) return mgr.response;
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(
+        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
+        400,
+      );
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json(
+        {
+          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
+        },
+        400,
+      );
+    }
+    const rec = body as Record<string, unknown>;
+    const rawEmail = typeof rec.email === "string" ? rec.email.trim().toLowerCase() : "";
+    const rawRole = typeof rec.role === "string" ? rec.role.trim() : "member";
+    if (!EMAIL_RE.test(rawEmail) || !isHumanWorkspaceRole(rawRole)) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "Valid email and role (owner/admin/member/viewer) are required.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+    // L5: Only primary owner may invite with role 'owner'; admin may only invite member/viewer.
+    if (rawRole === "owner" && !mgr.isPrimaryOwner) {
+      return c.json(
+        {
+          error: {
+            code: "NO_PERMISSION",
+            message: "Only the primary owner can grant owner role.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+    if (mgr.callerRole === "admin" && rawRole === "admin") {
+      return c.json(
+        {
+          error: {
+            code: "NO_PERMISSION",
+            message: "Admins cannot invite admin role.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+
+    const inviteId = `hinv_${randomHex(16)}`;
+    const rawToken = `kmr_inv_${randomHex(24)}`;
+    const now = new Date();
+    const createdAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
+
+    await c.env.DB.prepare(
+      `INSERT INTO organization_human_invites
+         (id, org_id, email_hash, role, invited_by_user_id, token_hash, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    )
+      .bind(
+        inviteId,
+        orgId,
+        await sha256Hex(rawEmail),
+        rawRole,
+        caller.userId,
+        await sha256Hex(rawToken),
+        expiresAt,
+        createdAt,
+      )
+      .run();
+
+    c.header("cache-control", "no-store");
+    return c.json(
+      {
+        invite_id: inviteId,
+        org_id: orgId,
+        role: rawRole,
+        status: "pending",
+        invite_token: rawToken,
+        expires_at: expiresAt,
+      },
+      201,
+    );
+  });
+
+  // L4: Accept a pending workspace invitation (invitee authenticates with user_id + invite_token).
+  app.post("/v1/invites/accept", async (c) => {
+    const requestId = c.get("requestId");
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(
+        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
+        400,
+      );
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json(
+        {
+          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
+        },
+        400,
+      );
+    }
+    const rec = body as Record<string, unknown>;
+    const rawToken = typeof rec.invite_token === "string" ? rec.invite_token.trim() : "";
+    const email = typeof rec.email === "string" ? rec.email.trim().toLowerCase() : "";
+    const userId = typeof rec.user_id === "string" ? rec.user_id.trim() : "";
+    if (!/^kmr_inv_[0-9a-f]{48}$/.test(rawToken) || !EMAIL_RE.test(email) || !isId(userId, "usr")) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "Invalid invite acceptance payload.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    // Verify the accepting user_id actually owns this verified email.
+    const emailOwned = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM email_verified_identities WHERE email = ? AND user_id = ?
+       UNION ALL
+       SELECT 1 AS ok FROM oauth_identities WHERE lower(email) = lower(?) AND user_id = ?
+       UNION ALL
+       SELECT 1 AS ok FROM human_identities WHERE lower(email) = lower(?) AND user_id = ? AND status = 'active'
+       LIMIT 1`,
+    )
+      .bind(email, userId, email, userId, email, userId)
+      .first();
+    if (!emailOwned) {
+      return c.json(
+        {
+          error: {
+            code: "INVITE_INVALID",
+            message: "Invitation could not be accepted.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const invite = await c.env.DB.prepare(
+      `SELECT id, org_id, email_hash, role, invited_by_user_id, status, expires_at
+       FROM organization_human_invites
+       WHERE token_hash = ?`,
+    )
+      .bind(await sha256Hex(rawToken))
+      .first<{
+        id: string;
+        org_id: string;
+        email_hash: string;
+        role: HumanWorkspaceRole;
+        invited_by_user_id: string;
+        status: string;
+        expires_at: string;
+      }>();
+
+    if (
+      !invite ||
+      invite.status !== "pending" ||
+      invite.expires_at <= nowIso ||
+      invite.email_hash !== (await sha256Hex(email))
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "INVITE_INVALID",
+            message: "Invitation is invalid or expired.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    const consumed = await c.env.DB.prepare(
+      `UPDATE organization_human_invites
+       SET status = 'accepted', accepted_by_user_id = ?, accepted_at = ?
+       WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+    )
+      .bind(userId, nowIso, invite.id, nowIso)
+      .run();
+    if ((consumed.meta?.changes ?? 0) !== 1) {
+      return c.json(
+        {
+          error: {
+            code: "INVITE_INVALID",
+            message: "Invitation was already used.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    const upserted = await c.env.ORGANIZATION.getByName(`org:${invite.org_id}`).upsertHumanMember({
+      orgId: invite.org_id,
+      actorType: "human",
+      actorId: invite.invited_by_user_id,
+      targetUserId: userId,
+      role: invite.role,
+    });
+    if (upserted.decision !== "ALLOW") {
+      return c.json(
+        {
+          error: {
+            code: upserted.reason,
+            message: "Could not activate membership.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+
+    return c.json(
+      {
+        org_id: invite.org_id,
+        user_id: userId,
+        role: invite.role,
+        status: "active",
+        policy_version: upserted.policy_version,
+      },
+      200,
+    );
+  });
+
+  // Update an existing member's role or add by verified user_id; email requests create a pending invite
+  // and return a generic response (L4: never leaks email existence before authorization).
   app.post("/v1/orgs/:orgId/members", async (c) => {
     const requestId = c.get("requestId");
     const orgId = c.req.param("orgId");
@@ -142,6 +462,10 @@ export function registerHumanMemberRoutes(app: App): void {
     }
     const caller = await verifyHumanCaller(c, orgId);
     if (!caller.ok) return caller.response;
+
+    // L4: Enforce owner/admin permission BEFORE any email or user lookup.
+    const mgr = await requireMemberManager(c, orgId, caller.userId);
+    if (!mgr.ok) return mgr.response;
 
     let body: unknown;
     try {
@@ -176,36 +500,93 @@ export function registerHumanMemberRoutes(app: App): void {
     }
     const role: HumanWorkspaceRole = rawRole;
 
-    let targetUserId = typeof rec.user_id === "string" ? rec.user_id.trim() : "";
-    if (!targetUserId && typeof rec.email === "string" && rec.email.trim()) {
-      const email = rec.email.trim().toLowerCase();
-      const [otpId, oauthId, accessId] = await Promise.all([
-        c.env.DB.prepare(`SELECT user_id FROM email_verified_identities WHERE email = ?`)
-          .bind(email)
-          .first<{ user_id: string }>(),
-        c.env.DB.prepare(
-          `SELECT user_id FROM oauth_identities WHERE lower(email) = lower(?) LIMIT 1`,
+    const targetUserId = typeof rec.user_id === "string" ? rec.user_id.trim() : "";
+    const rawEmail = typeof rec.email === "string" ? rec.email.trim().toLowerCase() : "";
+
+    // L4: Email-based requests create a pending invite and return a generic response without leaking existence.
+    if (!targetUserId && rawEmail) {
+      if (!EMAIL_RE.test(rawEmail)) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "Valid email is required.",
+              request_id: requestId,
+            },
+          },
+          400,
+        );
+      }
+      if (role === "owner" && !mgr.isPrimaryOwner) {
+        return c.json(
+          {
+            error: {
+              code: "NO_PERMISSION",
+              message: "Only the primary owner can grant owner role.",
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
+      if (mgr.callerRole === "admin" && role === "admin") {
+        return c.json(
+          {
+            error: {
+              code: "NO_PERMISSION",
+              message: "Admins cannot invite admin role.",
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
+      const inviteId = `hinv_${randomHex(16)}`;
+      const rawToken = `kmr_inv_${randomHex(24)}`;
+      const now = new Date();
+      const createdAt = now.toISOString();
+      const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
+      await c.env.DB.prepare(
+        `INSERT INTO organization_human_invites
+           (id, org_id, email_hash, role, invited_by_user_id, token_hash, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+        .bind(
+          inviteId,
+          orgId,
+          await sha256Hex(rawEmail),
+          role,
+          caller.userId,
+          await sha256Hex(rawToken),
+          expiresAt,
+          createdAt,
         )
-          .bind(email)
-          .first<{ user_id: string }>(),
-        c.env.DB.prepare(
-          `SELECT user_id FROM human_identities WHERE lower(email) = lower(?) AND status = 'active' LIMIT 1`,
-        )
-          .bind(email)
-          .first<{ user_id: string }>(),
-      ]);
-      targetUserId = otpId?.user_id ?? oauthId?.user_id ?? accessId?.user_id ?? "";
+        .run();
+      c.header("cache-control", "no-store");
+      return c.json(
+        {
+          org_id: orgId,
+          role,
+          status: "invited",
+          invite_id: inviteId,
+          invite_token: rawToken,
+          expires_at: expiresAt,
+          message: "If the email is eligible, an invitation has been created.",
+        },
+        202,
+      );
     }
+
     if (!isId(targetUserId, "usr")) {
       return c.json(
         {
           error: {
-            code: "USER_NOT_FOUND",
-            message: "Target user_id or verified email was not found.",
+            code: "INVALID_INPUT",
+            message: "Valid user_id or email is required.",
             request_id: requestId,
           },
         },
-        404,
+        400,
       );
     }
 
@@ -241,7 +622,7 @@ export function registerHumanMemberRoutes(app: App): void {
     );
   });
 
-  // Remove a human member and immediately revoke their active sessions in this org
+  // Remove a human member and immediately revoke their active sessions and created tokens in this org
   app.delete("/v1/orgs/:orgId/members/:userId", async (c) => {
     const requestId = c.get("requestId");
     const orgId = c.req.param("orgId");

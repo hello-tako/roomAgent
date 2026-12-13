@@ -313,6 +313,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (callerRole !== "owner" && callerRole !== "admin") {
       return deny("NO_PERMISSION", this.policyVersion());
     }
+    // L5: Only the primary organization owner may assign the 'owner' role to another user.
+    if (command.role === "owner" && command.actorId !== snap.ownerHumanId) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
     if (command.targetUserId === snap.ownerHumanId && command.role !== "owner") {
       return deny("NO_PERMISSION", this.policyVersion());
     }
@@ -327,6 +331,14 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         return deny("NO_PERMISSION", this.policyVersion());
       }
     }
+    const ROLE_RANK: Record<HumanWorkspaceRole, number> = {
+      viewer: 1,
+      member: 2,
+      admin: 3,
+      owner: 4,
+    };
+    const isDemotion =
+      existingTargetRole !== null && ROLE_RANK[command.role] < ROLE_RANK[existingTargetRole];
     const userExists = await this.env.DB.prepare(`SELECT id FROM human_users WHERE id = ?`)
       .bind(command.targetUserId)
       .first<{ id: string }>();
@@ -366,7 +378,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     );
     if (!applied) return allow(this.policyVersion());
     const at = this.now();
-    await this.project(applied, [
+    const statements: D1PreparedStatement[] = [
       this.env.DB.prepare(
         `INSERT INTO organization_human_memberships
            (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
@@ -385,7 +397,21 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         at,
       ),
       this.policyProjection(command.orgId, applied.version),
-    ]);
+    ];
+    // M2: Demoting a member revokes all PATs and OAuth tokens they created in this org.
+    if (isDemotion) {
+      statements.push(
+        this.env.DB.prepare(
+          `UPDATE gateway_tokens SET revoked_at = ?
+           WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+        ).bind(at, command.orgId, command.targetUserId),
+        this.env.DB.prepare(
+          `UPDATE mcp_oauth_grants SET status = 'denied'
+           WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+        ).bind(command.orgId, command.targetUserId),
+      );
+    }
+    await this.project(applied, statements);
     return allow(applied.version);
   }
 
@@ -450,6 +476,15 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         `UPDATE human_sessions SET revoked_at = ?
          WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       ).bind(at, command.orgId, command.targetUserId),
+      // M2: Removing a member immediately revokes all PATs and OAuth tokens they created.
+      this.env.DB.prepare(
+        `UPDATE gateway_tokens SET revoked_at = ?
+         WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+      ).bind(at, command.orgId, command.targetUserId),
+      this.env.DB.prepare(
+        `UPDATE mcp_oauth_grants SET status = 'denied'
+         WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+      ).bind(command.orgId, command.targetUserId),
       this.policyProjection(command.orgId, applied.version),
     ]);
     return allow(applied.version);

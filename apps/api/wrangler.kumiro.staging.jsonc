@@ -18,6 +18,7 @@
     "LANDING_ORIGIN": "https://staging.kumiro.dev",
     "CORS_ORIGINS": "https://console-staging.kumiro.dev,https://admin-staging.kumiro.dev",
     "OBSERVABILITY_LOGS": "enabled",
+    "V7_GATEWAY_ENABLED": "1",
   },
   "d1_databases": [
     {

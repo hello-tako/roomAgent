@@ -30,6 +30,7 @@ import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
 import { registerEmailOtpRoutes } from "./email-otp-route";
 import { registerHumanMemberRoutes } from "./members-route";
+import { requireV7Gateway } from "./v7-flag";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
 
@@ -603,6 +604,26 @@ registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
+// H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
+for (const pattern of [
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-authorization-server",
+  "/oauth/mcp/*",
+  "/v1/*",
+  "/acp/*",
+  "/orgs/:orgId/tokens",
+  "/orgs/:orgId/tokens/*",
+  "/orgs/:orgId/webhooks",
+  "/orgs/:orgId/webhooks/*",
+  "/orgs/:orgId/inbound-hooks",
+  "/orgs/:orgId/inbound-hooks/*",
+  "/orgs/:orgId/a2a",
+  "/orgs/:orgId/acp",
+  "/orgs/:orgId/agents/:employeeId/.well-known/agent-card.json",
+]) {
+  app.use(pattern, requireV7Gateway);
+}
+
 registerGatewayTokenRoutes(app);
 registerMcpOAuthRoutes(app);
 registerWebhookRoutes(app);

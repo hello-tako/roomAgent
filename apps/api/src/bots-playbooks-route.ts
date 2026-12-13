@@ -269,6 +269,24 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
     }
 
     const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+    // L6: Clean up orphan employee if any subsequent provisioning step fails.
+    const cleanupOrphanEmployee = async () => {
+      await c.env.DB.batch([
+        c.env.DB.prepare(`DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?`).bind(
+          orgId,
+          createdEmployee.id,
+        ),
+        c.env.DB.prepare(`DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?`).bind(
+          orgId,
+          createdEmployee.id,
+        ),
+        c.env.DB.prepare(`DELETE FROM employees WHERE org_id = ? AND id = ?`).bind(
+          orgId,
+          createdEmployee.id,
+        ),
+      ]).catch(() => {});
+    };
+
     const adopted = await orgStub.adoptEmployee({
       orgId,
       actorType: "human",
@@ -276,6 +294,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       employeeId: createdEmployee.id,
     });
     if (adopted.decision !== "ALLOW") {
+      await cleanupOrphanEmployee();
       return c.json(
         { error: { code: adopted.reason, message: "Bot adoption denied.", request_id: requestId } },
         403,
@@ -285,6 +304,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
     // Assign least-privilege template role (never owner)
     const role = await store.getRoleByCode(orgId, template.defaultRole);
     if (!role) {
+      await cleanupOrphanEmployee();
       return c.json(
         {
           error: {
@@ -304,6 +324,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       roleId: role.id,
     });
     if (roleAssigned.decision !== "ALLOW") {
+      await cleanupOrphanEmployee();
       return c.json(
         {
           error: {
@@ -327,6 +348,7 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
         employeeId: createdEmployee.id,
       });
       if (joined.decision !== "ALLOW") {
+        await cleanupOrphanEmployee();
         return c.json(
           {
             error: {
@@ -341,14 +363,30 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       joinedRoomId = roomId;
     }
 
-    // Compute strict least-privilege scope intersection (template.recommendedScopes ∩ held role permissions)
-    const described = await orgStub.describeActor({
-      orgId,
-      actorType: "employee",
-      actorId: createdEmployee.id,
-    });
+    // M1: Strict least-privilege intersection (template ∩ employee permissions ∩ creator permissions)
+    const [described, creatorDescribed, orgRow] = await Promise.all([
+      orgStub.describeActor({
+        orgId,
+        actorType: "employee",
+        actorId: createdEmployee.id,
+      }),
+      orgStub.describeActor({
+        orgId,
+        actorType: "human",
+        actorId: human.userId,
+      }),
+      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+        .bind(orgId)
+        .first<{ created_by_user_id: string }>(),
+    ]);
+    const isPrimaryOwner = orgRow?.created_by_user_id === human.userId;
     const held = new Set<string>(described.permissions);
-    const scopes = template.recommendedScopes.filter((s) => held.has(s)).sort();
+    const creatorPerms = new Set<string>(creatorDescribed.permissions);
+    const scopes = template.recommendedScopes
+      .filter(
+        (s) => held.has(s) && creatorPerms.has(s) && (s !== "override.security" || isPrimaryOwner),
+      )
+      .sort();
 
     const generated = await generateGatewayToken("bot_pat");
     const tokenId = createId("tok");
@@ -356,24 +394,30 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
     const createdAt = now.toISOString();
     const expiresAt = new Date(now.getTime() + expiresInDays * 86_400_000).toISOString();
 
-    await c.env.DB.prepare(
-      `INSERT INTO gateway_tokens
-         (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-          scopes_json, name, expires_at, created_at)
-       VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        tokenId,
-        orgId,
-        createdEmployee.id,
-        generated.prefix,
-        generated.hash,
-        JSON.stringify(scopes),
-        `${template.name} (${protocol.toUpperCase()})`,
-        expiresAt,
-        createdAt,
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO gateway_tokens
+           (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+            scopes_json, name, expires_at, created_at, created_by_user_id)
+         VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run();
+        .bind(
+          tokenId,
+          orgId,
+          createdEmployee.id,
+          generated.prefix,
+          generated.hash,
+          JSON.stringify(scopes),
+          `${template.name} (${protocol.toUpperCase()})`,
+          expiresAt,
+          createdAt,
+          human.userId,
+        )
+        .run();
+    } catch (error) {
+      await cleanupOrphanEmployee();
+      throw error;
+    }
 
     const url = new URL(c.req.url);
     const apiBase = `${url.protocol}//${url.host}`;

@@ -368,3 +368,57 @@ export function registerA2ARoutes(app: ApiApp): void {
     return rpcErr(rpcId, -32601, `Method not found: ${method}`, 400);
   });
 }
+
+/** M5: Dispatch real A2A push notifications for linked tasks when domain events occur. */
+export async function dispatchA2APushNotifications(
+  env: Env,
+  orgId: string,
+  taskId: string,
+  eventType: string,
+  payload: Record<string, unknown>,
+  fetcher: typeof fetch = fetch,
+): Promise<{ attempted: number; delivered: number }> {
+  const rows = await env.DB.prepare(
+    `SELECT id, push_url, context_id, state
+     FROM a2a_tasks
+     WHERE org_id = ? AND task_id = ? AND push_url IS NOT NULL
+     LIMIT 10`,
+  )
+    .bind(orgId, taskId)
+    .all<{ id: string; push_url: string; context_id: string | null; state: string }>();
+
+  let attempted = 0;
+  let delivered = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const row of rows.results ?? []) {
+    const safe = assertSafeWebhookUrl(row.push_url);
+    if (!safe.ok) continue;
+    attempted += 1;
+    try {
+      const res = await fetcher(safe.url.toString(), {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "Kumiro-A2A/1.0",
+          "x-kumiro-a2a-event": eventType,
+        },
+        body: JSON.stringify({
+          id: row.id,
+          contextId: row.context_id,
+          task_id: taskId,
+          event: eventType,
+          timestamp: nowIso,
+          data: payload,
+        }),
+      });
+      if (res.status >= 200 && res.status < 300) {
+        delivered += 1;
+      }
+    } catch {
+      // Best-effort push; never blocks core event processing.
+    }
+  }
+  return { attempted, delivered };
+}

@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",
     "test": "vitest run",
-    "types": "wrangler types -c wrangler.kumiro.jsonc"
+    "types": "wrangler types -c wrangler.kumiro.jsonc --strict-vars=false"
   },
   "dependencies": {
     "@ai-company/agent": "workspace:*",
