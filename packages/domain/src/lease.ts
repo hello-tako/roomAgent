@@ -48,10 +48,20 @@ export function isLeaseGlob(value: string): boolean {
 }
 
 export function isChangedPath(value: string): boolean {
-  if (!isLeaseGlob(value)) {
+  if (value.length < 1 || value.length > 400 || value.trim().length === 0) {
     return false;
   }
-  return !/[*?[\]]/.test(value);
+  if (value.startsWith("/") || value.includes("\\")) {
+    return false;
+  }
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    if (code < 32 || code === 127) {
+      return false;
+    }
+  }
+  const segments = value.split("/");
+  return !segments.some((segment) => segment === "" || segment === "." || segment === "..");
 }
 
 /**
@@ -83,51 +93,143 @@ export function globListsOverlap(left: readonly string[], right: readonly string
   return false;
 }
 
-function globToRegExp(glob: string): RegExp {
-  let regex = "^";
+type GlobPart =
+  | { kind: "dir_globstar" }
+  | { kind: "globstar" }
+  | { kind: "star" }
+  | { kind: "qmark" }
+  | { kind: "class"; negated: boolean; chars: Set<string>; ranges: Array<[number, number]> }
+  | { kind: "literal"; ch: string };
+
+function compileGlobParts(glob: string): GlobPart[] {
+  const parts: GlobPart[] = [];
   let i = 0;
   while (i < glob.length) {
     const ch = glob[i]!;
     if (ch === "*") {
       if (glob[i + 1] === "*") {
         if (glob[i + 2] === "/") {
-          regex += "(?:.*/)?";
+          parts.push({ kind: "dir_globstar" });
           i += 3;
         } else {
-          regex += ".*";
+          parts.push({ kind: "globstar" });
           i += 2;
         }
       } else {
-        regex += "[^/]*";
+        parts.push({ kind: "star" });
         i += 1;
       }
     } else if (ch === "?") {
-      regex += "[^/]";
+      parts.push({ kind: "qmark" });
       i += 1;
     } else if (ch === "[") {
       const close = glob.indexOf("]", i + 1);
-      if (close === -1) {
-        regex += "\\[";
+      if (close === -1 || close === i + 1) {
+        parts.push({ kind: "literal", ch: "[" });
         i += 1;
       } else {
-        const inner = glob.slice(i + 1, close).replace(/\\/g, "\\\\");
-        regex += `[${inner}]`;
-        i = close + 1;
+        let inner = glob.slice(i + 1, close);
+        const negated = inner.startsWith("!") || inner.startsWith("^");
+        if (negated) inner = inner.slice(1);
+        if (inner.length === 0) {
+          parts.push({ kind: "literal", ch: "[" });
+          i += 1;
+        } else {
+          const chars = new Set<string>();
+          const ranges: Array<[number, number]> = [];
+          for (let k = 0; k < inner.length; k += 1) {
+            if (k + 2 < inner.length && inner[k + 1] === "-") {
+              const lo = inner.charCodeAt(k);
+              const hi = inner.charCodeAt(k + 2);
+              if (lo <= hi) {
+                ranges.push([lo, hi]);
+              } else {
+                chars.add(inner[k]!);
+                chars.add("-");
+                chars.add(inner[k + 2]!);
+              }
+              k += 2;
+            } else {
+              chars.add(inner[k]!);
+            }
+          }
+          parts.push({ kind: "class", negated, chars, ranges });
+          i = close + 1;
+        }
       }
     } else {
-      regex += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      parts.push({ kind: "literal", ch });
       i += 1;
     }
   }
-  regex += "$";
-  return new RegExp(regex);
+  return parts;
+}
+
+function matchesClass(part: Extract<GlobPart, { kind: "class" }>, ch: string): boolean {
+  if (ch === "/") return false;
+  const code = ch.charCodeAt(0);
+  const hit = part.chars.has(ch) || part.ranges.some(([lo, hi]) => code >= lo && code <= hi);
+  return part.negated ? !hit : hit;
+}
+
+/** Deterministic O(|pattern| * |path|) glob matcher immune to RegExp SyntaxError and ReDoS. */
+export function matchGlob(glob: string, path: string): boolean {
+  const parts = compileGlobParts(glob);
+  const n = path.length;
+  let reach = new Uint8Array(n + 1);
+  reach[0] = 1;
+
+  for (const part of parts) {
+    const next = new Uint8Array(n + 1);
+    if (part.kind === "literal") {
+      for (let i = 0; i < n; i += 1) {
+        if (reach[i] && path[i] === part.ch) next[i + 1] = 1;
+      }
+    } else if (part.kind === "qmark") {
+      for (let i = 0; i < n; i += 1) {
+        if (reach[i] && path[i] !== "/") next[i + 1] = 1;
+      }
+    } else if (part.kind === "class") {
+      for (let i = 0; i < n; i += 1) {
+        if (reach[i] && matchesClass(part, path[i]!)) next[i + 1] = 1;
+      }
+    } else if (part.kind === "star") {
+      let active = false;
+      for (let i = 0; i <= n; i += 1) {
+        if (reach[i]) active = true;
+        if (active) next[i] = 1;
+        if (i < n && path[i] === "/") active = false;
+      }
+    } else if (part.kind === "globstar") {
+      let active = false;
+      for (let i = 0; i <= n; i += 1) {
+        if (reach[i]) active = true;
+        if (active) next[i] = 1;
+      }
+    } else {
+      // dir_globstar ('**/'): matches empty or zero-or-more whole directory segments ending at '/'.
+      let active = false;
+      for (let i = 0; i <= n; i += 1) {
+        if (reach[i]) {
+          next[i] = 1;
+          active = true;
+        }
+        if (active && i > 0 && path[i - 1] === "/") {
+          next[i] = 1;
+        }
+      }
+    }
+    reach = next;
+  }
+
+  return reach[n] === 1;
 }
 
 export function pathCoveredByGlob(changedPath: string, leaseGlob: string): boolean {
   if (!isChangedPath(changedPath) || !isLeaseGlob(leaseGlob)) {
     return false;
   }
-  return globToRegExp(leaseGlob).test(changedPath);
+  return matchGlob(leaseGlob, changedPath);
 }
 
 export function pathCoveredByGlobs(changedPath: string, leaseGlobs: readonly string[]): boolean {

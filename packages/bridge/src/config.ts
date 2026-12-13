@@ -4,9 +4,9 @@ import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 
 export const DEFAULT_AGENTS: Record<string, string | string[]> = {
-  gemini: "gemini -y -p {prompt_file}",
-  claude: "claude --print --dangerously-skip-permissions {prompt_file}",
-  codex: "codex exec --full-auto {prompt_file}",
+  gemini: ["gemini", "-y", "-p", "-"],
+  claude: ["claude", "--print", "--dangerously-skip-permissions"],
+  codex: ["codex", "exec", "--full-auto", "-"],
 };
 
 const AgentCommandSchema = z.union([z.string().trim().min(1), z.array(z.string().min(1)).min(1)]);

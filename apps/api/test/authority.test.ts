@@ -191,7 +191,11 @@ describe("organization authority", () => {
     expect(await storedRoleCount(studio.org.id, employee.id)).toBe(1);
 
     const ownerAssign = await stub.assignRole({ ...assign, roleId: ownerRole.id });
-    expect(ownerAssign).toMatchObject({ decision: "ALLOW", policy_version: 3 });
+    expect(ownerAssign).toEqual({
+      decision: "DENY",
+      reason: "NO_PERMISSION",
+      policy_version: 2,
+    });
 
     await stub.assignRole({ ...owner, employeeId: specialist.id, roleId: builder.id });
     const customConflict = await stub.assignRole({

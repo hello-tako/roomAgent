@@ -2,19 +2,23 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "kumiro-staging",
   "main": "src/index.ts",
+  "triggers": {
+    "crons": ["* * * * *"],
+  },
   "compatibility_date": "2026-10-08",
-  "workers_dev": true,
+  "workers_dev": false,
+  "preview_urls": false,
+  "keep_vars": true,
   "routes": [{ "pattern": "api-staging.kumiro.dev", "custom_domain": true }],
   "vars": {
     "ENV": "staging-kumiro",
-    "OAUTH_ENABLED": "0",
-    "BILLING_ENABLED": "0",
     "OAUTH_REDIRECT_BASE": "https://api-staging.kumiro.dev",
     "WEB_ORIGIN": "https://console-staging.kumiro.dev",
     "ADMIN_ORIGIN": "https://admin-staging.kumiro.dev",
     "LANDING_ORIGIN": "https://staging.kumiro.dev",
     "CORS_ORIGINS": "https://console-staging.kumiro.dev,https://admin-staging.kumiro.dev",
     "OBSERVABILITY_LOGS": "enabled",
+    "V7_GATEWAY_ENABLED": "1",
   },
   "d1_databases": [
     {
@@ -60,7 +64,7 @@
         "max_batch_size": 10,
         "max_batch_timeout": 0,
         "max_retries": 2,
-        "retry_delay": 0,
+        "retry_delay": 30,
         "dead_letter_queue": "kumiro-dead-letter",
       },
       {
@@ -68,7 +72,7 @@
         "max_batch_size": 10,
         "max_batch_timeout": 0,
         "max_retries": 2,
-        "retry_delay": 0,
+        "retry_delay": 30,
         "dead_letter_queue": "kumiro-dead-letter",
       },
       {
@@ -79,5 +83,9 @@
       },
     ],
   },
-  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 },
+  },
 }

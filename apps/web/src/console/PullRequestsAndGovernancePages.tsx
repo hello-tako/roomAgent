@@ -25,6 +25,12 @@ import { useConsole } from "./ConsoleLayout";
 
 /* ---------- /app/prs ---------- */
 
+export function matchesHeadShaPrefix(input: string, headSha: string): boolean {
+  const expected = headSha.trim().slice(0, 7).toLowerCase();
+  if (expected.length < 7) return false;
+  return input.trim().toLowerCase() === expected;
+}
+
 export function PullRequestsPage() {
   const { orgId } = useConsole();
   const { t } = useI18n();
@@ -209,12 +215,7 @@ export function PullRequestsPage() {
                       <button
                         type="button"
                         onClick={() => {
-                          setShaInput(
-                            (activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256).slice(
-                              0,
-                              7,
-                            ),
-                          );
+                          setShaInput("");
                           setMergeModalOpen(true);
                         }}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
@@ -336,6 +337,9 @@ export function PullRequestsPage() {
                 type="text"
                 value={shaInput}
                 onChange={(e) => setShaInput(e.target.value)}
+                placeholder="Type the 7-character SHA above to confirm"
+                autoComplete="off"
+                spellCheck={false}
                 className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
               />
             </div>
@@ -352,8 +356,10 @@ export function PullRequestsPage() {
                 type="button"
                 disabled={
                   merging ||
-                  shaInput.trim() !==
-                    (activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256).slice(0, 7)
+                  !matchesHeadShaPrefix(
+                    shaInput,
+                    activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256,
+                  )
                 }
                 onClick={() => void handleApproveAndMerge()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"

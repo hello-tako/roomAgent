@@ -2,7 +2,7 @@ export const MAX_ARTIFACT_BYTES = 1_048_576;
 export const MAX_DIRECT_ARTIFACT_BYTES = 100 * 1_048_576;
 export const MAX_ARTIFACT_BASE64 = 1_400_000;
 
-const MEDIA_TYPES = [
+export const MEDIA_TYPES = [
   "text/plain",
   "text/markdown",
   "application/json",

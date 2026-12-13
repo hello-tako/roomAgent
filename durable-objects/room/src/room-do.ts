@@ -69,6 +69,7 @@ export interface RoomLimitsCommand extends ActorCommand {
 
 export interface RoomReadCommand extends ActorCommand {
   afterSeq: number;
+  minCreatedAt?: string;
 }
 
 export interface RoomHistoryCommand extends ActorCommand {
@@ -136,11 +137,11 @@ type StoredEvent = {
   event_id: string;
   type: string;
   body: string;
+  created_at?: string;
 };
 
 interface AppliedEvent {
   envelope: RoomEnvelope;
-  undo: () => void;
 }
 
 type Presence = "online" | "away" | "offline";
@@ -148,6 +149,7 @@ type Presence = "online" | "away" | "offline";
 interface SocketAttachment {
   authenticated: boolean;
   authDeadlineAt: number;
+  expiresAt?: number;
   employeeId?: string;
   sessionId?: string;
   actorType?: "human";
@@ -156,6 +158,7 @@ interface SocketAttachment {
 
 interface AuthenticatedSocketAttachment extends SocketAttachment {
   authenticated: true;
+  expiresAt?: number;
   employeeId: string;
   sessionId: string;
 }
@@ -234,7 +237,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    if (request.headers.get("Upgrade") !== "websocket") {
+    if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") {
       return Response.json(
         { error: { code: "UPGRADE_REQUIRED", message: "WebSocket upgrade is required." } },
         { status: 426 },
@@ -261,14 +264,207 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    const bound = this.bound();
+    let orgLocked = false;
+    if (bound) {
+      const ctl = await this.env.DB.prepare(
+        "SELECT locked FROM platform_org_controls WHERE org_id=?",
+      )
+        .bind(bound.orgId)
+        .first<{ locked: number }>()
+        .catch(() => null);
+      orgLocked = ctl?.locked === 1;
+    }
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = readSocketAttachment(socket);
-      if (attachment && !attachment.authenticated && attachment.authDeadlineAt <= now) {
-        this.send(socket, this.errorEnvelope("AUTH_TIMEOUT", "Session hello timed out."));
-        socket.close(4001, "authentication.timeout");
+      if (!attachment) continue;
+      if (!attachment.authenticated) {
+        if (attachment.authDeadlineAt <= now) {
+          this.send(socket, this.errorEnvelope("AUTH_TIMEOUT", "Session hello timed out."));
+          try {
+            socket.close(4001, "authentication.timeout");
+          } catch {
+            // Socket already closed.
+          }
+        }
+        continue;
+      }
+      if (orgLocked || (attachment.expiresAt !== undefined && attachment.expiresAt <= now)) {
+        this.send(
+          socket,
+          envelope("session.revoked", createId("evt"), this.seq(), {
+            reason: orgLocked ? "PLATFORM_POLICY" : "SESSION_EXPIRED",
+          }),
+        );
+        try {
+          socket.close(4001, "session.revoked");
+        } catch {
+          // Socket already closed.
+        }
+        continue;
+      }
+      if (!bound) continue;
+      const hum = readHumanAttachment(socket);
+      if (hum) {
+        const live = await this.env.ORGANIZATION.getByName(`org:${bound.orgId}`).humanSessionOpen({
+          orgId: bound.orgId,
+          sessionId: hum.sessionId,
+          userId: hum.userId,
+        });
+        if (live.decision !== "ALLOW") {
+          this.send(
+            socket,
+            envelope("session.revoked", createId("evt"), this.seq(), { reason: live.reason }),
+          );
+          try {
+            socket.close(4001, "session.revoked");
+          } catch {
+            // Socket already closed.
+          }
+        }
+        continue;
+      }
+      const emp = readAttachment(socket);
+      if (emp) {
+        const live = await this.env.AGENT.getByName(
+          `agent:${bound.orgId}:${emp.employeeId}`,
+        ).sessionOpen({
+          orgId: bound.orgId,
+          employeeId: emp.employeeId,
+          sessionId: emp.sessionId,
+          scope: "room.read",
+        });
+        if (live.decision !== "ALLOW") {
+          this.send(
+            socket,
+            envelope("session.revoked", createId("evt"), this.seq(), { reason: live.reason }),
+          );
+          try {
+            socket.close(4001, "session.revoked");
+          } catch {
+            // Socket already closed.
+          }
+        }
       }
     }
+    await this.flushProjectionOutbox(now);
+    try {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM agent_rate_events WHERE created_at_ms < ?",
+        now - 300_000,
+      );
+      this.ctx.storage.sql.exec("DELETE FROM incident_reads WHERE at < ?", now - 86_400_000);
+    } catch {
+      // Tables may not be initialized on pristine rooms.
+    }
     await this.refreshAuthAlarm();
+  }
+
+  private async flushProjectionOutbox(now: number): Promise<void> {
+    const bound = this.bound();
+    if (!bound) return;
+    const due = this.ctx.storage.sql
+      .exec<{ seq: number; org_id: string; room_id: string; updated_at: string; attempts: number }>(
+        `SELECT seq, org_id, room_id, updated_at, attempts
+         FROM room_projection_outbox
+         WHERE next_retry_at_ms <= ?
+         ORDER BY seq ASC
+         LIMIT 50`,
+        now,
+      )
+      .toArray();
+    if (due.length === 0) return;
+    let maxProjectedSeq: number | null = null;
+    for (const item of due) {
+      if (item.attempts >= 10) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            event: "room.projection_dropped",
+            org_id: item.org_id,
+            room_id: item.room_id,
+            seq: item.seq,
+            attempts: item.attempts,
+          }),
+        );
+        this.ctx.storage.sql.exec(`DELETE FROM room_projection_outbox WHERE seq = ?`, item.seq);
+        continue;
+      }
+      maxProjectedSeq = item.seq;
+    }
+    if (maxProjectedSeq === null) return;
+    const latest = due[due.length - 1]!;
+    try {
+      await this.projectRoomSequence(
+        latest.org_id,
+        latest.room_id,
+        maxProjectedSeq,
+        latest.updated_at,
+      );
+      this.ctx.storage.sql.exec(
+        `DELETE FROM room_projection_outbox WHERE seq <= ?`,
+        maxProjectedSeq,
+      );
+    } catch (error) {
+      const nextRetry = now + Math.min(300_000, 1_000 * 2 ** (latest.attempts ?? 0));
+      for (const item of due) {
+        if (item.seq <= maxProjectedSeq) {
+          this.ctx.storage.sql.exec(
+            `UPDATE room_projection_outbox SET attempts = attempts + 1, next_retry_at_ms = ? WHERE seq = ?`,
+            nextRetry,
+            item.seq,
+          );
+        }
+      }
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "room.projection_retry_scheduled",
+          org_id: bound.orgId,
+          room_id: bound.roomId,
+          seq: maxProjectedSeq,
+          reason: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+    }
+  }
+
+  async revokeActorSockets(input: {
+    orgId: string;
+    roomId: string;
+    actorType: "human" | "employee" | "all";
+    actorId?: string;
+    sessionId?: string;
+    reason?: string;
+  }): Promise<number> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) return 0;
+    const reason = input.reason ?? "SESSION_REVOKED";
+    let closed = 0;
+    for (const socket of this.ctx.getWebSockets()) {
+      const hum = readHumanAttachment(socket);
+      const emp = hum ? null : readAttachment(socket);
+      const matches =
+        input.actorType === "all"
+          ? !!(hum || emp)
+          : input.actorType === "human"
+            ? !!hum &&
+              (!input.actorId || hum.userId === input.actorId) &&
+              (!input.sessionId || hum.sessionId === input.sessionId)
+            : !!emp &&
+              (!input.actorId || emp.employeeId === input.actorId) &&
+              (!input.sessionId || emp.sessionId === input.sessionId);
+      if (!matches) continue;
+      this.send(socket, envelope("session.revoked", createId("evt"), this.seq(), { reason }));
+      try {
+        socket.close(4001, "session.revoked");
+      } catch {
+        // Socket already closed.
+      }
+      closed += 1;
+    }
+    await this.refreshAuthAlarm();
+    return closed;
   }
 
   async join(command: RoomMembershipCommand): Promise<RoomMutation> {
@@ -1150,7 +1346,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (readSequence(command.afterSeq) === null || command.afterSeq > opened.seq) {
       return { ...deny("INVALID_SEQUENCE", opened.seq), events: [] };
     }
-    const events = this.replay(command.afterSeq);
+    const events = this.replay(command.afterSeq, command.minCreatedAt);
     if (events === null) {
       return { decision: "DENY", reason: "RESYNC_REQUIRED", seq: opened.seq, events: [] };
     }
@@ -1571,16 +1767,30 @@ export class RoomDO extends DurableObject<RoomEnv> {
       this.send(ws, this.errorEnvelope(reason, message));
       return;
     }
+    const preEvents = this.replay(lastSeenSeq);
+    if (preEvents === null) {
+      this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
+      return;
+    }
+    const expiresAt =
+      checked.expiresAt && Number.isFinite(Date.parse(checked.expiresAt))
+        ? Date.parse(checked.expiresAt)
+        : Date.now() + 12 * 3_600_000;
+    await this.changePresence(bound, employeeId, "online", ws);
+    const head = this.seq();
+    const events = this.replay(lastSeenSeq);
+    if (events === null) {
+      this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
+      return;
+    }
     ws.serializeAttachment({
       authenticated: true,
       authDeadlineAt: 0,
+      expiresAt,
       employeeId,
       sessionId: checked.sessionId,
     } satisfies SocketAttachment);
     await this.refreshAuthAlarm();
-    await this.changePresence(bound, employeeId, "online", ws);
-    const head = this.seq();
-    const events = this.replay(lastSeenSeq) ?? [];
     for (const event of events) {
       this.send(ws, event);
     }
@@ -1639,16 +1849,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
       this.send(ws, this.errorEnvelope(reason, message));
       return;
     }
+    const head = this.seq();
+    const events = this.replay(lastSeenSeq);
+    if (events === null) {
+      this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
+      return;
+    }
+    const expiresAt =
+      checked.expiresAt && Number.isFinite(Date.parse(checked.expiresAt))
+        ? Date.parse(checked.expiresAt)
+        : Date.now() + 8 * 3_600_000;
     ws.serializeAttachment({
       authenticated: true,
       authDeadlineAt: 0,
+      expiresAt,
       actorType: "human",
       userId: checked.userId,
       sessionId: checked.sessionId,
     } satisfies SocketAttachment);
     await this.refreshAuthAlarm();
-    const head = this.seq();
-    const events = this.replay(lastSeenSeq) ?? [];
     for (const event of events) {
       this.send(ws, event);
     }
@@ -2128,6 +2347,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
         employee_id TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       )`,
+      `CREATE INDEX IF NOT EXISTS events_created_at_idx ON events (created_at)`,
+      `CREATE INDEX IF NOT EXISTS agent_rate_events_emp_time_idx
+        ON agent_rate_events (employee_id, created_at_ms)`,
+      `CREATE TABLE IF NOT EXISTS room_projection_outbox (
+        seq INTEGER PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at_ms INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE TABLE IF NOT EXISTS incident_reads (
+        id TEXT PRIMARY KEY,
+        at INTEGER NOT NULL
+      )`,
     ];
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
@@ -2291,8 +2525,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           return;
         }
       }
-      const previous = this.seq();
-      const next = previous + 1;
+      const next = this.seq() + 1;
       const eventId = createId("evt");
       const at = new Date().toISOString();
       this.ctx.storage.sql.exec(
@@ -2309,12 +2542,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
         at,
       );
       this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, next);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO room_projection_outbox (seq, org_id, room_id, updated_at, attempts, next_retry_at_ms)
+         VALUES (?, ?, ?, ?, 0, 0)`,
+        next,
+        bound.orgId,
+        bound.roomId,
+        at,
+      );
       applied = {
         envelope: envelope(input.type, eventId, next, input.data),
-        undo: () => {
-          this.ctx.storage.sql.exec(`DELETE FROM events WHERE seq = ?`, next);
-          this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, previous);
-        },
       };
     });
     return applied;
@@ -2334,8 +2571,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       if (current?.state === state) {
         return;
       }
-      const previous = this.seq();
-      const next = previous + 1;
+      const next = this.seq() + 1;
       const eventId = createId("evt");
       const at = new Date().toISOString();
       const data = { employee_id: employeeId, state, at };
@@ -2356,21 +2592,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
         at,
       );
       this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, next);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO room_projection_outbox (seq, org_id, room_id, updated_at, attempts, next_retry_at_ms)
+         VALUES (?, ?, ?, ?, 0, 0)`,
+        next,
+        bound.orgId,
+        bound.roomId,
+        at,
+      );
       applied = {
         envelope: envelope("presence.updated", eventId, next, data),
-        undo: () => {
-          this.ctx.storage.sql.exec(`DELETE FROM events WHERE seq = ?`, next);
-          this.ctx.storage.sql.exec(`UPDATE meta SET seq = ?`, previous);
-          if (!current) {
-            this.ctx.storage.sql.exec(`DELETE FROM presence WHERE employee_id = ?`, employeeId);
-          } else {
-            this.ctx.storage.sql.exec(
-              `UPDATE presence SET state = ? WHERE employee_id = ?`,
-              current.state,
-              employeeId,
-            );
-          }
-        },
       };
     });
     return applied;
@@ -2391,10 +2622,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return envelope(row.type, row.event_id, row.seq, parseData(row.body));
   }
 
-  private replay(afterSeq: number): RoomEnvelope[] | null {
+  private replay(afterSeq: number, minCreatedAt?: string): RoomEnvelope[] | null {
     const rows = this.ctx.storage.sql
       .exec<StoredEvent>(
-        `SELECT seq, event_id, type, body FROM events
+        `SELECT seq, event_id, type, body, created_at FROM events
          WHERE seq > ?
          ORDER BY seq ASC
          LIMIT ?`,
@@ -2405,28 +2636,63 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (rows.length > MAX_REPLAY) {
       return null;
     }
-    return rows.map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
+    return rows
+      .filter((row) => !minCreatedAt || !row.created_at || row.created_at >= minCreatedAt)
+      .map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
+  }
+
+  private async projectRoomSequence(
+    orgId: string,
+    roomId: string,
+    seq: number,
+    updatedAt: string,
+  ): Promise<void> {
+    await this.env.DB.prepare(
+      `INSERT INTO room_sequences (org_id, room_id, seq, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(org_id, room_id) DO UPDATE SET
+         seq = MAX(room_sequences.seq, excluded.seq),
+         updated_at = CASE
+           WHEN excluded.seq >= room_sequences.seq THEN excluded.updated_at
+           ELSE room_sequences.updated_at
+         END`,
+    )
+      .bind(orgId, roomId, seq, updatedAt)
+      .run();
   }
 
   private async project(orgId: string, roomId: string, applied: AppliedEvent): Promise<void> {
+    const now = Date.now();
     try {
-      await this.env.DB.prepare(
-        `INSERT INTO room_sequences (org_id, room_id, seq, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(org_id, room_id) DO UPDATE SET
-           seq = MAX(room_sequences.seq, excluded.seq),
-           updated_at = CASE
-             WHEN excluded.seq >= room_sequences.seq THEN excluded.updated_at
-             ELSE room_sequences.updated_at
-           END`,
-      )
-        .bind(orgId, roomId, applied.envelope.seq, new Date().toISOString())
-        .run();
+      await this.projectRoomSequence(
+        orgId,
+        roomId,
+        applied.envelope.seq,
+        new Date(now).toISOString(),
+      );
+      this.ctx.storage.sql.exec(
+        `DELETE FROM room_projection_outbox WHERE seq <= ?`,
+        applied.envelope.seq,
+      );
     } catch (error) {
-      this.ctx.storage.transactionSync(() => {
-        applied.undo();
-      });
-      throw error;
+      this.ctx.storage.sql.exec(
+        `UPDATE room_projection_outbox
+         SET attempts = attempts + 1, next_retry_at_ms = ?
+         WHERE seq = ?`,
+        now + 1_000,
+        applied.envelope.seq,
+      );
+      await this.refreshAuthAlarm();
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "room.projection_deferred",
+          org_id: orgId,
+          room_id: roomId,
+          seq: applied.envelope.seq,
+          reason: error instanceof Error ? error.message : "unknown",
+        }),
+      );
     }
   }
 
@@ -2474,15 +2740,33 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private broadcast(event: RoomEnvelope, except?: WebSocket): void {
     this.notifyWaiters();
     const text = JSON.stringify(event);
+    const now = Date.now();
     for (const socket of this.ctx.getWebSockets()) {
-      if (
-        socket === except ||
-        socket.readyState !== WebSocket.OPEN ||
-        (!readAttachment(socket) && !readHumanAttachment(socket))
-      ) {
+      const active = readAttachment(socket) ?? readHumanAttachment(socket);
+      if (socket === except || socket.readyState !== WebSocket.OPEN || !active) {
         continue;
       }
-      socket.send(text);
+      if (active.expiresAt !== undefined && active.expiresAt <= now) {
+        this.send(
+          socket,
+          envelope("session.revoked", createId("evt"), this.seq(), { reason: "SESSION_EXPIRED" }),
+        );
+        try {
+          socket.close(4001, "session.expired");
+        } catch {
+          // Ignore close failure on dead socket.
+        }
+        continue;
+      }
+      try {
+        socket.send(text);
+      } catch {
+        try {
+          socket.close(1011, "send_failed");
+        } catch {
+          // Ignore close failure on dead socket.
+        }
+      }
     }
   }
 
@@ -2490,7 +2774,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING) {
       return;
     }
-    ws.send(JSON.stringify(event));
+    try {
+      ws.send(JSON.stringify(event));
+    } catch {
+      // Ignore send failure on disconnected socket.
+    }
   }
 
   private errorEnvelope(code: string, message: string): RoomEnvelope {
@@ -2500,7 +2788,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private revokeSockets(employeeId: string, reason: string): void {
     for (const socket of this.socketsFor(employeeId)) {
       this.send(socket, envelope("session.revoked", createId("evt"), this.seq(), { reason }));
-      socket.close(4001, "session.revoked");
+      try {
+        socket.close(4001, "session.revoked");
+      } catch {
+        // Ignore close failure on dead socket.
+      }
     }
   }
 
@@ -2511,13 +2803,31 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   private async refreshAuthAlarm(): Promise<void> {
-    const deadlines = this.ctx
-      .getWebSockets()
-      .map(readSocketAttachment)
-      .filter(
-        (attachment): attachment is SocketAttachment => !!attachment && !attachment.authenticated,
-      )
-      .map((attachment) => attachment.authDeadlineAt);
+    const now = Date.now();
+    const deadlines: number[] = [];
+    try {
+      const nextOutbox = this.ctx.storage.sql
+        .exec<{ next_at: number | null }>(
+          `SELECT MIN(next_retry_at_ms) AS next_at FROM room_projection_outbox WHERE attempts > 0 OR next_retry_at_ms > 0`,
+        )
+        .toArray()[0]?.next_at;
+      if (typeof nextOutbox === "number" && Number.isFinite(nextOutbox)) {
+        deadlines.push(Math.max(now + 100, nextOutbox));
+      }
+    } catch {
+      // Outbox table may not exist prior to first event/ensureSchema.
+    }
+    for (const socket of this.ctx.getWebSockets()) {
+      const attachment = readSocketAttachment(socket);
+      if (!attachment) continue;
+      if (!attachment.authenticated) {
+        deadlines.push(attachment.authDeadlineAt);
+      } else {
+        deadlines.push(
+          attachment.expiresAt ? Math.min(attachment.expiresAt, now + 60_000) : now + 60_000,
+        );
+      }
+    }
     if (deadlines.length === 0) {
       await this.ctx.storage.deleteAlarm();
       return;
@@ -2556,6 +2866,9 @@ function readSocketAttachment(ws: WebSocket): SocketAttachment | null {
   return {
     authenticated: record.authenticated,
     authDeadlineAt: record.authDeadlineAt,
+    ...(typeof record.expiresAt === "number" && Number.isFinite(record.expiresAt)
+      ? { expiresAt: record.expiresAt }
+      : {}),
     ...(typeof record.employeeId === "string" ? { employeeId: record.employeeId } : {}),
     ...(typeof record.sessionId === "string" ? { sessionId: record.sessionId } : {}),
     ...(record.actorType === "human" ? { actorType: "human" as const } : {}),
@@ -2566,6 +2879,7 @@ function readSocketAttachment(ws: WebSocket): SocketAttachment | null {
 interface HumanSocketAttachment {
   authenticated: true;
   authDeadlineAt: number;
+  expiresAt?: number;
   actorType: "human";
   userId: string;
   sessionId: string;
@@ -2585,6 +2899,7 @@ function readHumanAttachment(ws: WebSocket): HumanSocketAttachment | null {
   return {
     authenticated: true,
     authDeadlineAt: attachment.authDeadlineAt,
+    ...(attachment.expiresAt !== undefined ? { expiresAt: attachment.expiresAt } : {}),
     actorType: "human",
     userId: attachment.userId,
     sessionId: attachment.sessionId,
@@ -2605,6 +2920,7 @@ function readAttachment(ws: WebSocket): AuthenticatedSocketAttachment | null {
   return {
     authenticated: true,
     authDeadlineAt: attachment.authDeadlineAt,
+    ...(attachment.expiresAt !== undefined ? { expiresAt: attachment.expiresAt } : {}),
     employeeId: attachment.employeeId,
     sessionId: attachment.sessionId,
   };

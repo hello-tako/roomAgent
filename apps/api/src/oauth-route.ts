@@ -91,6 +91,8 @@ export function registerOAuthRoutes(app: App): void {
   app.post("/oauth/:provider/session", (c) => session(c));
   app.post("/oauth/:provider/workspace", (c) => onboard(c));
   app.post("/oauth/:provider/link", (c) => link(c));
+  app.post("/auth/switch-workspace", (c) => switchWorkspace(c));
+  app.post("/auth/logout", (c) => logoutHuman(c));
 }
 
 /** A8: flags are on only for the exact string "1". */
@@ -109,7 +111,7 @@ export function returnToFor(env: Bindings, requested: string | undefined): strin
   const origin = configuredOrigin(env);
   if (!origin) return null;
   if (!requested) return `${origin}${DEFAULT_RETURN_PATH}`;
-  if (requested.length > 512) return null;
+  if (requested.length > 2048) return null;
   try {
     const url = new URL(requested);
     if (url.origin !== origin || url.username || url.password) return null;
@@ -369,6 +371,7 @@ async function linkAndIssue(
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
   c.header("cache-control", "no-store");
+  c.header("set-cookie", humanSessionCookie(workspaceId, issued.token), { append: true });
   return c.json(
     {
       ...extra,
@@ -380,6 +383,111 @@ async function linkAndIssue(
     },
     status,
   );
+}
+
+const HUMAN_SESSION_COOKIE = "kumiro_human_session";
+
+function humanSessionCookie(
+  orgId: string,
+  token: string,
+  maxAge = OAUTH_SESSION_TTL_SECONDS,
+): string {
+  return `${HUMAN_SESSION_COOKIE}=${encodeURIComponent(`${orgId}.${token}`)}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function clearHumanSessionCookie(): string {
+  return `${HUMAN_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function readHumanSessionCredentials(
+  c: Ctx,
+  bodyFromOrgId: unknown,
+): { orgId: string; token: string } | null {
+  const auth = c.req.header("authorization") ?? "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const headerOrg = c.req.header("x-org-id")?.trim();
+  const fromOrg = typeof bodyFromOrgId === "string" ? bodyFromOrgId.trim() : (headerOrg ?? "");
+  if (/^hum_[0-9a-f]{64}$/.test(bearer) && isId(fromOrg, "org")) {
+    return { orgId: fromOrg, token: bearer };
+  }
+  const rawCookie = parseCookie(c.req.header("cookie"), HUMAN_SESSION_COOKIE);
+  if (rawCookie) {
+    const dot = rawCookie.indexOf(".");
+    if (dot > 0) {
+      const cOrg = rawCookie.slice(0, dot);
+      const cTok = rawCookie.slice(dot + 1);
+      if (isId(cOrg, "org") && /^hum_[0-9a-f]{64}$/.test(cTok)) {
+        return { orgId: cOrg, token: cTok };
+      }
+    }
+  }
+  return null;
+}
+
+const WORKSPACE_SWITCH_SESSION_TTL_SECONDS = 3600;
+
+async function switchWorkspace(c: Ctx) {
+  const body = await readBodyObject(c);
+  const targetOrgId = typeof body?.workspace_id === "string" ? body.workspace_id.trim() : "";
+  if (!isId(targetOrgId, "org")) {
+    return error(c, "INVALID_INPUT", 400);
+  }
+  const creds = readHumanSessionCredentials(c, body?.from_org_id);
+  if (!creds) {
+    return error(c, "SESSION_INVALID", 401);
+  }
+  const verified = await c.env.ORGANIZATION.getByName(`org:${creds.orgId}`).verifyHumanSession({
+    orgId: creds.orgId,
+    token: creds.token,
+  });
+  if (verified.decision !== "ALLOW" || !verified.userId) {
+    return error(c, "SESSION_INVALID", 401);
+  }
+  const target = await c.env.DB.prepare(
+    `SELECT o.id FROM organizations o
+     WHERE o.id = ? AND o.status = 'active'
+       AND (o.created_by_user_id = ? OR EXISTS (
+         SELECT 1 FROM organization_human_memberships m
+         WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+       ))
+     LIMIT 1`,
+  )
+    .bind(targetOrgId, verified.userId, verified.userId)
+    .first<{ id: string }>();
+  if (!target) {
+    return error(c, "WORKSPACE_FORBIDDEN", 403);
+  }
+  const issued = await c.env.ORGANIZATION.getByName(`org:${targetOrgId}`).issueHumanSession({
+    orgId: targetOrgId,
+    actorType: "human",
+    actorId: verified.userId,
+    ttlSeconds: WORKSPACE_SWITCH_SESSION_TTL_SECONDS,
+  });
+  if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
+    return error(c, issued.reason || "SESSION_DENIED", 403);
+  }
+  c.header("cache-control", "no-store");
+  c.header(
+    "set-cookie",
+    humanSessionCookie(targetOrgId, issued.token, WORKSPACE_SWITCH_SESSION_TTL_SECONDS),
+    { append: true },
+  );
+  return c.json(
+    {
+      workspace_id: targetOrgId,
+      session_id: issued.sessionId,
+      token: issued.token,
+      expires_at: issued.expiresAt,
+      token_type: "Bearer",
+    },
+    200,
+  );
+}
+
+async function logoutHuman(c: Ctx) {
+  c.header("cache-control", "no-store");
+  c.header("set-cookie", clearHumanSessionCookie(), { append: true });
+  return c.json({ ok: true }, 200);
 }
 
 async function session(c: Ctx) {
@@ -492,8 +600,10 @@ async function overRateLimit(
   phase: "start" | "callback",
   cap: number,
 ): Promise<boolean> {
-  const forwarded =
-    c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
+  const isProd = (c.env as Bindings & { ENV?: string }).ENV === "prod-kumiro";
+  const forwarded = isProd
+    ? c.req.header("cf-connecting-ip") || "unknown"
+    : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
   const ip = forwarded.split(",", 1)[0]?.trim() || "unknown";
   const key = await digest(`oauth:${phase}:${provider}:${ip}`);
   return bumped(c.env.DB, `oauth:${phase}:${provider}:${key}`, cap);
@@ -614,7 +724,7 @@ async function profileFor(provider: Provider, token: string): Promise<Profile | 
 
 type Resolved = { kind: "linked"; identityId: string; userId: string } | { kind: "link_required" };
 
-/** Never links by email: a matching Access identity requires the explicit /link flow. */
+/** Never links by email: a matching Access or OAuth identity requires the explicit /link flow. */
 async function resolveIdentity(
   db: D1Database,
   provider: Provider,
@@ -625,11 +735,17 @@ async function resolveIdentity(
     .bind(provider, profile.subject)
     .first<{ id: string; user_id: string }>();
   if (existing) return { kind: "linked", identityId: existing.id, userId: existing.user_id };
-  const conflict = await db
-    .prepare(`SELECT id FROM human_identities WHERE lower(email) = lower(?)`)
-    .bind(profile.email)
-    .first<{ id: string }>();
-  if (conflict) return { kind: "link_required" };
+  const [accessConflict, oauthConflict] = await Promise.all([
+    db
+      .prepare(`SELECT id FROM human_identities WHERE lower(email) = lower(?)`)
+      .bind(profile.email)
+      .first<{ id: string }>(),
+    db
+      .prepare(`SELECT id FROM oauth_identities WHERE lower(email) = lower(?) LIMIT 1`)
+      .bind(profile.email)
+      .first<{ id: string }>(),
+  ]);
+  if (accessConflict || oauthConflict) return { kind: "link_required" };
   const userId = createId("usr");
   const identityId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
   const now = new Date().toISOString();

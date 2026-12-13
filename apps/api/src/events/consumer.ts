@@ -1,4 +1,4 @@
-import { parseDomainEvent, type DomainEvent } from "@ai-company/domain";
+import { parseDomainEvent, redactSecrets, type DomainEvent } from "@ai-company/domain";
 import {
   AGENT_DELIVERY_QUEUE,
   DEAD_LETTER_QUEUE,
@@ -15,15 +15,22 @@ import {
   SECURITY_EVIDENCE_EVENT,
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
+import { dispatchOrgWebhooks } from "../webhooks-route";
+import { dispatchA2APushNotifications } from "../a2a-route";
+import { isV7GatewayEnabled } from "../v7-flag";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
 
 type EventBindings = Env;
 
-export async function handleQueue(batch: MessageBatch<unknown>, env: EventBindings): Promise<void> {
+export async function handleQueue(
+  batch: MessageBatch<unknown>,
+  env: EventBindings,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+): Promise<void> {
   for (const message of batch.messages) {
     try {
-      await dispatch(batch.queue, message, env);
+      await dispatch(batch.queue, message, env, ctx);
       message.ack();
     } catch (error) {
       noteFailure(batch.queue, error);
@@ -36,35 +43,28 @@ async function dispatch(
   queue: string,
   message: Message<unknown>,
   env: EventBindings,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<void> {
-  if (
-    queue === DOMAIN_EVENTS_QUEUE ||
-    queue === "kumiro-domain-events" ||
-    queue === "kumiro-prod-domain-events"
-  ) {
-    await consumeDomain(message, env);
+  if (queue === DOMAIN_EVENTS_QUEUE || queue.endsWith("-domain-events")) {
+    await consumeDomain(message, env, ctx);
     return;
   }
-  if (
-    queue === AGENT_DELIVERY_QUEUE ||
-    queue === "kumiro-agent-delivery" ||
-    queue === "kumiro-prod-agent-delivery"
-  ) {
+  if (queue === AGENT_DELIVERY_QUEUE || queue.endsWith("-agent-delivery")) {
     await consumeDelivery(message, env);
     return;
   }
-  if (
-    queue === DEAD_LETTER_QUEUE ||
-    queue === "kumiro-dead-letter" ||
-    queue === "kumiro-prod-dead-letter"
-  ) {
+  if (queue === DEAD_LETTER_QUEUE || queue.endsWith("-dead-letter")) {
     await consumeDeadLetter(message, env, queue);
     return;
   }
   throw new EventDeliveryError("UNKNOWN_QUEUE");
 }
 
-async function consumeDomain(message: Message<unknown>, env: EventBindings): Promise<void> {
+async function consumeDomain(
+  message: Message<unknown>,
+  env: EventBindings,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+): Promise<void> {
   await bumpEventCounter(env, "domain");
   if (await takeEventFault(env, FAULT_CRASH)) {
     throw new EventDeliveryError("CONSUMER_CRASH");
@@ -93,6 +93,60 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   }
   if (event.type === "task.delivered" || event.type === "task.acknowledged") {
     await env.AGENT_DELIVERY.send(event);
+  }
+  // M5: Dispatch outbound org webhooks and A2A push notifications without blocking V6 queue processing.
+  if (isV7GatewayEnabled(env)) {
+    const eventPayload: Record<string, unknown> = {
+      room_id: event.room_id,
+      actor_type: event.actor_type,
+      actor_id: event.actor_id,
+      subject_type: event.subject_type,
+      subject_id: event.subject_id,
+      seq: event.seq,
+      payload: event.payload,
+    };
+    const runOutbound = async () => {
+      const tasks: Array<Promise<unknown>> = [
+        dispatchOrgWebhooks(env, event.org_id, event.type, event.event_id, eventPayload).catch(
+          (err) => {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                scope: "v7_webhook_dispatch",
+                event_id: event.event_id,
+                detail: err instanceof Error ? redactSecrets(err.message).slice(0, 200) : "unknown",
+              }),
+            );
+          },
+        ),
+      ];
+      if (event.subject_type === "task") {
+        tasks.push(
+          dispatchA2APushNotifications(
+            env,
+            event.org_id,
+            event.subject_id,
+            event.type,
+            eventPayload,
+          ).catch((err) => {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                scope: "v7_a2a_push_dispatch",
+                event_id: event.event_id,
+                detail: err instanceof Error ? redactSecrets(err.message).slice(0, 200) : "unknown",
+              }),
+            );
+          }),
+        );
+      }
+      await Promise.all(tasks);
+    };
+    if (ctx) {
+      ctx.waitUntil(runOutbound());
+    } else {
+      await runOutbound();
+    }
   }
 }
 
@@ -337,5 +391,6 @@ function noteFailure(queue: string, error: unknown): void {
     return;
   }
   const name = error instanceof Error ? error.name : "Error";
-  console.log(JSON.stringify({ level: "error", queue, name }));
+  const detail = error instanceof Error ? redactSecrets(error.message).slice(0, 200) : "unknown";
+  console.error(JSON.stringify({ level: "error", queue, name, detail }));
 }

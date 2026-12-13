@@ -213,6 +213,7 @@ const PERMISSION: Record<TaskCommandName, string> = {
   request_revision: "artifact.review",
   approve: "artifact.final_approve",
   complete: "task.assign",
+  resume: "task.assign",
   fail: "task.cancel",
   cancel: "task.cancel",
 };
@@ -320,6 +321,34 @@ export class TaskDO extends DurableObject<TaskEnv> {
     });
   }
 
+  private readonly taskLocks = new Map<string, Promise<unknown>>();
+
+  private async withTaskLock<T>(
+    taskId: string | null | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (!taskId) return fn();
+    const prev = this.taskLocks.get(taskId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(
+      () => gate,
+      () => gate,
+    );
+    this.taskLocks.set(taskId, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.taskLocks.get(taskId) === chained) {
+        this.taskLocks.delete(taskId);
+      }
+    }
+  }
+
   async recoverCandidate(input: {
     orgId: string;
     kind: "lease" | "task";
@@ -330,66 +359,81 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return { changed: false };
     if (input.kind === "lease")
       return { changed: (await this.expireDueLeases(input.now, input.id)) > 0 };
-    const task = this.taskById(input.id);
-    if (!task?.assignee_id || !["WORKING", "ACKNOWLEDGED"].includes(task.state))
-      return { changed: false };
-    const agent = this.env.AGENT.getByName(`agent:${input.orgId}:${task.assignee_id}`);
-    const activity = await agent.recoveryState({
-      orgId: input.orgId,
-      employeeId: task.assignee_id,
-    });
-    if (activity.reason !== "ALLOWED") return { changed: false };
-    const change = recoverStalled(
-      task.state,
-      task.handoff_count,
-      Date.parse(task.updated_at),
-      activity.lastActivity,
-      input.now,
-    );
-    const fresh = this.taskById(input.id);
-    if (!change || fresh?.version !== task.version || fresh.assignee_id !== task.assignee_id)
-      return { changed: false };
-    const next: TaskRow = {
-      ...task,
-      state: change.state,
-      handoff_count: change.count,
-      pause_reason: change.reason,
-      assignee_id: null,
-      version: task.version + 1,
-      updated_at: new Date(input.now).toISOString(),
-    };
-    this.writeRow(next);
-    try {
-      await this.projectUpdate(input.orgId, next);
-    } catch (e) {
-      if (this.taskById(next.id)?.version === next.version) this.writeRow(task);
-      throw e;
-    }
-    const data = {
-      task_id: task.id,
-      room_id: task.room_id,
-      title: task.title,
-      state: next.state,
-      reason: change.reason,
-      assignee_id: null,
-      handoff_count: change.count,
-    };
-    if (task.room_id)
-      await this.notifyRoomTaskEvent(input.orgId, task.room_id, "task.updated", {
-        ...data,
-        dag_update: true,
-      });
-    await this.notifyAgentStream(input.orgId, task.assignee_id, "task.cancelled", data);
-    if (change.state === "FAILED") {
-      await agent.recordOutcome({
+    return this.withTaskLock(input.id, async () => {
+      const task = this.taskById(input.id);
+      if (!task?.assignee_id || !["WORKING", "ACKNOWLEDGED"].includes(task.state)) {
+        if (task) {
+          const d1Row = await this.env.DB.prepare(
+            "SELECT state, version FROM tasks WHERE org_id = ? AND id = ?",
+          )
+            .bind(input.orgId, input.id)
+            .first<{ state: string; version: number }>();
+          if (d1Row && (d1Row.version < task.version || d1Row.state !== task.state)) {
+            await this.projectUpdate(input.orgId, task, undefined, { force: true });
+            return { changed: true };
+          }
+        }
+        return { changed: false };
+      }
+      const agent = this.env.AGENT.getByName(`agent:${input.orgId}:${task.assignee_id}`);
+      const activity = await agent.recoveryState({
         orgId: input.orgId,
         employeeId: task.assignee_id,
-        eventKey: `task:${task.id}:${next.version}`,
-        outcome: "failure",
       });
-      await this.propagateDag(input.orgId, task.id, next.state);
-    }
-    return { changed: true };
+      if (activity.reason !== "ALLOWED") return { changed: false };
+      const change = recoverStalled(
+        task.state,
+        task.handoff_count,
+        Date.parse(task.updated_at),
+        activity.lastActivity,
+        input.now,
+      );
+      const fresh = this.taskById(input.id);
+      if (!change || fresh?.version !== task.version || fresh.assignee_id !== task.assignee_id)
+        return { changed: false };
+      const next: TaskRow = {
+        ...task,
+        state: change.state,
+        handoff_count: change.count,
+        pause_reason: change.reason,
+        assignee_id: null,
+        version: task.version + 1,
+        updated_at: new Date(input.now).toISOString(),
+      };
+      this.writeRow(next);
+      try {
+        await this.projectUpdate(input.orgId, next);
+      } catch (e) {
+        if (this.taskById(next.id)?.version === next.version) this.writeRow(task);
+        throw e;
+      }
+      await this.releaseAllActiveTaskLeases(input.orgId, task.id);
+      const data = {
+        task_id: task.id,
+        room_id: task.room_id,
+        title: task.title,
+        state: next.state,
+        reason: change.reason,
+        assignee_id: null,
+        handoff_count: change.count,
+      };
+      if (task.room_id)
+        await this.notifyRoomTaskEvent(input.orgId, task.room_id, "task.updated", {
+          ...data,
+          dag_update: true,
+        });
+      await this.notifyAgentStream(input.orgId, task.assignee_id, "task.cancelled", data);
+      if (change.state === "FAILED") {
+        await agent.recordOutcome({
+          orgId: input.orgId,
+          employeeId: task.assignee_id,
+          eventKey: `task:${task.id}:${next.version}`,
+          outcome: "failure",
+        });
+        await this.propagateDag(input.orgId, task.id, next.state);
+      }
+      return { changed: true };
+    });
   }
 
   async plan(input: {
@@ -437,6 +481,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
       roomId: input.roomId,
       dependsOn: [],
     };
+    const sql = this.ctx.storage.sql;
+    const key = JSON.stringify([input.employeeId, input.roomId, input.idempotencyKey]);
+    const hasPrev =
+      sql.exec<{ id: string }>("SELECT id FROM dag_requests WHERE id=?", key).toArray().length > 0;
+    if (!hasPrev && (await this.budgetExceeded(baseCommand, null, null, plan.sorted.length - 1))) {
+      return { reason: "BUDGET_GUARD" };
+    }
     type Saved = {
       row: TaskRow;
       key: string;
@@ -444,9 +495,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       paths: string[];
       workKind?: WorkKind;
     };
-    return this.ctx.blockConcurrencyWhile(async () => {
-      const sql = this.ctx.storage.sql;
-      const key = JSON.stringify([input.employeeId, input.roomId, input.idempotencyKey]);
+    const commitOutcome = await this.ctx.blockConcurrencyWhile(async () => {
       const prev = sql
         .exec<{ body: string; projected: number }>(
           "SELECT body,projected FROM dag_requests WHERE id=?",
@@ -476,129 +525,135 @@ export class TaskDO extends DurableObject<TaskEnv> {
             );
           })
         )
-          return { reason: "IDEMPOTENCY_MISMATCH" };
-      } else {
-        const at = new Date().toISOString();
-        if (await this.budgetExceeded(baseCommand, null, null, plan.sorted.length - 1))
-          return { reason: "BUDGET_GUARD" };
-        const ids = new Map(plan.sorted.map((n) => [n.key, createId("task")]));
-        created = plan.sorted.map((n) => ({
-          key: n.key,
-          ...(n.work_kind ? { workKind: n.work_kind } : {}),
-          paths: n.suggested_paths,
-          deps: n.depends_on.map((k) => ids.get(k)!),
-          row: {
-            id: ids.get(n.key)!,
-            title: n.title,
-            objective: n.objective,
-            creator_type: "employee",
-            creator_id: input.employeeId,
-            room_id: input.roomId,
-            assignee_id: null,
-            state: n.depends_on.length ? "BLOCKED" : "QUEUED",
-            handoff_count: 0,
-            human_review_required: 0,
-            pause_reason: n.depends_on.length ? "DEPENDENCY_PENDING" : null,
-            version: 1,
-            created_at: at,
-            updated_at: at,
-            correlation_id: createId("corr"),
-            completion_policy: "NONE",
-          },
-        }));
-        this.ctx.storage.transactionSync(() => {
-          for (const n of created) {
-            this.insertTask(n.row);
-            const cmd = { ...baseCommand, idempotencyKey: "dag_" + n.row.id, taskId: n.row.id };
-            this.remember(cmd, n.row, "ALLOWED");
-            this.stageEvent(cmd, null, n.row);
-            sql.exec(
-              "INSERT INTO dag_nodes (task_id,plan_id,node_key,work_kind) VALUES(?,?,?,?)",
-              n.row.id,
-              created[0]!.row.id,
-              n.key,
-              n.workKind ?? null,
-            );
-            for (const dep of n.deps)
-              sql.exec(
-                "INSERT INTO task_dependencies(task_id,depends_on) VALUES(?,?)",
-                n.row.id,
-                dep,
-              );
-          }
-          sql.exec(
-            "INSERT INTO dag_requests(id,body,projected) VALUES(?,?,0)",
-            key,
-            JSON.stringify(created),
-          );
-        });
+          return { ok: false as const, reason: "IDEMPOTENCY_MISMATCH" };
+        return { ok: true as const, created, shouldProject: !prev.projected };
       }
-      if (!prev?.projected) {
-        const db = this.env.DB;
-        const statements: D1PreparedStatement[] = [];
+      const at = new Date().toISOString();
+      const ids = new Map(plan.sorted.map((n) => [n.key, createId("task")]));
+      created = plan.sorted.map((n) => ({
+        key: n.key,
+        ...(n.work_kind ? { workKind: n.work_kind } : {}),
+        paths: n.suggested_paths,
+        deps: n.depends_on.map((k) => ids.get(k)!),
+        row: {
+          id: ids.get(n.key)!,
+          title: n.title,
+          objective: n.objective,
+          creator_type: "employee",
+          creator_id: input.employeeId,
+          room_id: input.roomId,
+          assignee_id: null,
+          state: n.depends_on.length ? "BLOCKED" : "QUEUED",
+          handoff_count: 0,
+          human_review_required: 0,
+          pause_reason: n.depends_on.length ? "DEPENDENCY_PENDING" : null,
+          version: 1,
+          created_at: at,
+          updated_at: at,
+          correlation_id: createId("corr"),
+          completion_policy: "NONE",
+        },
+      }));
+      this.ctx.storage.transactionSync(() => {
         for (const n of created) {
-          const r = n.row;
-          statements.push(
-            db
-              .prepare(
-                "INSERT INTO tasks(id,org_id,title,objective,state,creator_type,creator_id,assignee_id,room_id,completion_policy,correlation_id,handoff_count,human_review_required,pause_reason,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-              )
-              .bind(
-                r.id,
-                input.orgId,
-                r.title,
-                r.objective,
-                r.state,
-                r.creator_type,
-                r.creator_id,
-                null,
-                r.room_id,
-                r.completion_policy,
-                r.correlation_id,
-                0,
-                0,
-                r.pause_reason,
-                1,
-                r.created_at,
-                r.updated_at,
-              ),
+          this.insertTask(n.row);
+          const cmd = { ...baseCommand, idempotencyKey: "dag_" + n.row.id, taskId: n.row.id };
+          this.remember(cmd, n.row, "ALLOWED");
+          this.stageEvent(cmd, null, n.row);
+          sql.exec(
+            "INSERT INTO dag_nodes (task_id,plan_id,node_key,work_kind) VALUES(?,?,?,?)",
+            n.row.id,
+            created[0]!.row.id,
+            n.key,
+            n.workKind ?? null,
           );
+          for (const dep of n.deps)
+            sql.exec(
+              "INSERT INTO task_dependencies(task_id,depends_on) VALUES(?,?)",
+              n.row.id,
+              dep,
+            );
         }
-        const flat = JSON.stringify(created.flatMap((n) => n.deps.map((d) => [n.row.id, d])));
-        statements.push(
-          db
-            .prepare(
-              "INSERT OR IGNORE INTO task_dependencies(org_id,task_id,depends_on) SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)",
-            )
-            .bind(input.orgId, flat),
+        sql.exec(
+          "INSERT INTO dag_requests(id,body,projected) VALUES(?,?,0)",
+          key,
+          JSON.stringify(created),
         );
-        const metadata = JSON.stringify(
-          created.map((n) => [n.row.id, n.key, n.paths, n.workKind ?? null]),
-        );
-        statements.push(
-          db
-            .prepare(
-              "INSERT OR IGNORE INTO task_plan_nodes(org_id,room_id,plan_id,task_id,node_key,suggested_paths_json,work_kind) SELECT ?,?,?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?)",
-            )
-            .bind(input.orgId, input.roomId, created[0]!.row.id, metadata),
-        );
-        await db.batch(statements);
-        await this.ensureOutboxAlarm();
-        sql.exec("UPDATE dag_requests SET projected=1 WHERE id=?", key);
-        for (const { row } of created.filter((n) => n.deps.length === 0))
-          await this.notifyRoomTaskEvent(input.orgId, input.roomId, "task.updated", {
-            task_id: row.id,
-            room_id: input.roomId,
-            state: "QUEUED",
-            assignee_id: null,
-            dag_update: true,
-          });
-      }
-      return {
-        reason: "ALLOWED",
-        tasks: created.map((n) => ({ id: n.row.id, key: n.key, state: n.row.state })),
-      };
+      });
+      return { ok: true as const, created, shouldProject: true };
     });
+    if (!commitOutcome.ok) return { reason: commitOutcome.reason };
+    const { created, shouldProject } = commitOutcome;
+    if (shouldProject) {
+      const db = this.env.DB;
+      const statements: D1PreparedStatement[] = [];
+      for (const n of created) {
+        const r = n.row;
+        statements.push(
+          db
+            .prepare(
+              "INSERT INTO tasks(id,org_id,title,objective,state,creator_type,creator_id,assignee_id,room_id,completion_policy,correlation_id,handoff_count,human_review_required,pause_reason,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(
+              r.id,
+              input.orgId,
+              r.title,
+              r.objective,
+              r.state,
+              r.creator_type,
+              r.creator_id,
+              null,
+              r.room_id,
+              r.completion_policy,
+              r.correlation_id,
+              0,
+              0,
+              r.pause_reason,
+              1,
+              r.created_at,
+              r.updated_at,
+            ),
+        );
+      }
+      const flat = JSON.stringify(created.flatMap((n) => n.deps.map((d) => [n.row.id, d])));
+      statements.push(
+        db
+          .prepare(
+            "INSERT OR IGNORE INTO task_dependencies(org_id,task_id,depends_on) SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)",
+          )
+          .bind(input.orgId, flat),
+      );
+      const metadata = JSON.stringify(
+        created.map((n) => [n.row.id, n.key, n.paths, n.workKind ?? null]),
+      );
+      statements.push(
+        db
+          .prepare(
+            "INSERT OR IGNORE INTO task_plan_nodes(org_id,room_id,plan_id,task_id,node_key,suggested_paths_json,work_kind) SELECT ?,?,?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?)",
+          )
+          .bind(input.orgId, input.roomId, created[0]!.row.id, metadata),
+      );
+      await db.batch(statements);
+      await this.ensureOutboxAlarm();
+      sql.exec("UPDATE dag_requests SET projected=1 WHERE id=?", key);
+      await Promise.allSettled(
+        created
+          .filter((n) => n.deps.length === 0)
+          .map(({ row }) =>
+            this.notifyRoomTaskEvent(input.orgId, input.roomId, "task.updated", {
+              task_id: row.id,
+              room_id: input.roomId,
+              state: "QUEUED",
+              assignee_id: null,
+              dag_update: true,
+            }),
+          ),
+      );
+    }
+    return {
+      reason: "ALLOWED",
+      tasks: created.map((n) => ({ id: n.row.id, key: n.key, state: n.row.state })),
+    };
   }
 
   private pendingParents(id: string): string[] {
@@ -768,7 +823,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (command.command === "create") {
       return this.create(command);
     }
-    return this.mutate(command);
+    return this.withTaskLock(command.taskId, () => this.mutate(command));
   }
 
   async claim(input: {
@@ -788,95 +843,97 @@ export class TaskDO extends DurableObject<TaskEnv> {
     ) {
       return denied("INVALID_INPUT");
     }
-    const current = this.taskById(input.taskId);
-    if (!current || !isTaskState(current.state)) {
-      return denied("TENANT_BOUNDARY");
-    }
-    const assignCommand: TaskCommand = {
-      orgId: input.orgId,
-      actorType: "employee",
-      actorId: input.employeeId,
-      idempotencyKey: input.idempotencyKey,
-      command: "assign",
-      taskId: input.taskId,
-      assigneeId: input.employeeId,
-      title: null,
-      objective: null,
-      roomId: null,
-      dependsOn: [],
-    };
-    const authorized = await this.authorize(assignCommand, "task.accept", current.id, null);
-    if (authorized.decision === "DENY") {
-      return denied(authorized.reason, current);
-    }
-    if (current.room_id) {
-      const roomCheck = await this.checkRoomAuthority(
-        input.orgId,
-        current.room_id,
-        input.employeeId,
-      );
-      if (!roomCheck.isMember) {
-        return denied("NOT_MEMBER", current);
+    return this.withTaskLock(input.taskId, async () => {
+      const current = this.taskById(input.taskId);
+      if (!current || !isTaskState(current.state)) {
+        return denied("TENANT_BOUNDARY");
       }
-      if (roomCheck.roomState === "paused") {
-        return denied("ROOM_PAUSED", current);
+      const assignCommand: TaskCommand = {
+        orgId: input.orgId,
+        actorType: "employee",
+        actorId: input.employeeId,
+        idempotencyKey: input.idempotencyKey,
+        command: "assign",
+        taskId: input.taskId,
+        assigneeId: input.employeeId,
+        title: null,
+        objective: null,
+        roomId: null,
+        dependsOn: [],
+      };
+      const authorized = await this.authorize(assignCommand, "task.accept", current.id, null);
+      if (authorized.decision === "DENY") {
+        return denied(authorized.reason, current);
       }
-    }
-    const replay = this.replay(assignCommand);
-    if (replay) {
-      if (replay.decision === "ALLOW") {
-        await this.publishStaged(assignCommand);
-        const fresh = this.taskById(input.taskId);
-        if (fresh) {
-          return allowed(fresh, replay.reason, true);
+      if (current.room_id) {
+        const roomCheck = await this.checkRoomAuthority(
+          input.orgId,
+          current.room_id,
+          input.employeeId,
+        );
+        if (!roomCheck.isMember) {
+          return denied("NOT_MEMBER", current);
+        }
+        if (roomCheck.roomState === "paused") {
+          return denied("ROOM_PAUSED", current);
         }
       }
-      return replay;
-    }
-    const dag = this.isDagNode(current.id);
-    if (dag) {
-      const pending = this.pendingParents(current.id);
-      if (pending.length) return { ...denied("DEPENDENCY_PENDING", current), blockedBy: pending };
-    }
-    if (
-      (current.state !== "CREATED" &&
-        !((dag || current.pause_reason === "STALLED") && current.state === "QUEUED")) ||
-      current.assignee_id !== null
-    ) {
-      return denied("INVALID_TRANSITION", current);
-    }
-    const dependency = dag ? null : this.dependencyBlock(current.id);
-    if (dependency) {
-      return denied(dependency, current);
-    }
-    const assigned = await this.assign(assignCommand, current);
-    if (assigned.decision !== "ALLOW" || assigned.state !== "QUEUED") {
-      return assigned;
-    }
-    await this.publishStaged(assignCommand);
-    const queued = this.taskById(current.id);
-    if (!queued || queued.state !== "QUEUED") {
-      return assigned;
-    }
-    const deliverKey = `${input.idempotencyKey.slice(0, 74)}_dlv`;
-    const deliverCommand: TaskCommand = {
-      orgId: input.orgId,
-      actorType: "employee",
-      actorId: input.employeeId,
-      idempotencyKey: deliverKey,
-      command: "deliver",
-      taskId: current.id,
-      assigneeId: null,
-      title: null,
-      objective: null,
-      roomId: null,
-      dependsOn: [],
-    };
-    const delivered = await this.deliver(deliverCommand, queued, "DELIVERED");
-    if (delivered.decision !== "ALLOW") {
-      return assigned;
-    }
-    return delivered;
+      const replay = this.replay(assignCommand);
+      if (replay) {
+        if (replay.decision === "ALLOW") {
+          await this.publishStaged(assignCommand);
+          const fresh = this.taskById(input.taskId);
+          if (fresh) {
+            return allowed(fresh, replay.reason, true);
+          }
+        }
+        return replay;
+      }
+      const dag = this.isDagNode(current.id);
+      if (dag) {
+        const pending = this.pendingParents(current.id);
+        if (pending.length) return { ...denied("DEPENDENCY_PENDING", current), blockedBy: pending };
+      }
+      if (
+        (current.state !== "CREATED" &&
+          !((dag || current.pause_reason === "STALLED") && current.state === "QUEUED")) ||
+        current.assignee_id !== null
+      ) {
+        return denied("INVALID_TRANSITION", current);
+      }
+      const dependency = dag ? null : this.dependencyBlock(current.id);
+      if (dependency) {
+        return denied(dependency, current);
+      }
+      const assigned = await this.assign(assignCommand, current);
+      if (assigned.decision !== "ALLOW" || assigned.state !== "QUEUED") {
+        return assigned;
+      }
+      await this.publishStaged(assignCommand);
+      const queued = this.taskById(current.id);
+      if (!queued || queued.state !== "QUEUED") {
+        return assigned;
+      }
+      const deliverKey = `${input.idempotencyKey.slice(0, 74)}_dlv`;
+      const deliverCommand: TaskCommand = {
+        orgId: input.orgId,
+        actorType: "employee",
+        actorId: input.employeeId,
+        idempotencyKey: deliverKey,
+        command: "deliver",
+        taskId: current.id,
+        assigneeId: null,
+        title: null,
+        objective: null,
+        roomId: null,
+        dependsOn: [],
+      };
+      const delivered = await this.deliver(deliverCommand, queued, "DELIVERED");
+      if (delivered.decision !== "ALLOW") {
+        return assigned;
+      }
+      return delivered;
+    });
   }
 
   async recordAgentMessage(input: TaskAgentMessageInput): Promise<TaskResult> {
@@ -1392,16 +1449,35 @@ export class TaskDO extends DurableObject<TaskEnv> {
       expiresAt: new Date(requestedExpiresAtMs).toISOString(),
       releasedAt: null,
     };
-    const outcome: LeaseResult = {
+    const outcomeBase: LeaseResult = {
       decision: "ALLOW",
       reason: "ALLOWED",
       lease: updated,
       duplicate: false,
     };
+    let raceReason: "NOT_FOUND" | "LEASE_EXPIRED" | null = null;
     this.ctx.storage.transactionSync(() => {
+      const freshLease = this.leaseById(input.leaseId);
+      const txNowMs = Date.now();
+      if (!freshLease) {
+        raceReason = "NOT_FOUND";
+        return;
+      }
+      const txMaxExpires = freshLease.acquired_at_ms + MAX_LEASE_TOTAL_MS;
+      const txReqExpires = Math.max(requestedExpiresAtMs, txNowMs + ttlS * 1000);
+      if (
+        freshLease.status !== "active" ||
+        freshLease.expires_at_ms <= txNowMs ||
+        txNowMs >= txMaxExpires ||
+        txReqExpires > txMaxExpires
+      ) {
+        raceReason = "LEASE_EXPIRED";
+        return;
+      }
+      updated.expiresAt = new Date(txReqExpires).toISOString();
       this.ctx.storage.sql.exec(
-        `UPDATE leases SET expires_at_ms = ?, expiring_notified_at_ms = NULL WHERE id = ?`,
-        requestedExpiresAtMs,
+        `UPDATE leases SET expires_at_ms = ?, expiring_notified_at_ms = NULL WHERE id = ? AND status = 'active'`,
+        txReqExpires,
         lease.id,
       );
       this.ctx.storage.sql.exec(
@@ -1412,12 +1488,15 @@ export class TaskDO extends DurableObject<TaskEnv> {
         input.idempotencyKey,
         payloadHash,
         lease.id,
-        JSON.stringify(outcome),
+        JSON.stringify(outcomeBase),
       );
     });
+    if (raceReason) {
+      return { decision: "DENY", reason: raceReason, lease: null, duplicate: false };
+    }
     await this.projectLeaseUpsert(input.orgId, updated);
     await this.ensureOutboxAlarm();
-    return outcome;
+    return outcomeBase;
   }
 
   async releaseLease(input: {
@@ -1537,91 +1616,176 @@ export class TaskDO extends DurableObject<TaskEnv> {
     ) {
       return denied("INVALID_INPUT");
     }
-    const evidence = await this.env.DB.prepare(
-      `SELECT 1 AS ok
-       FROM artifacts a
-       JOIN artifact_github_state g ON g.artifact_id = a.id
-       WHERE a.org_id = ? AND a.id = ? AND a.task_id = ?
-         AND g.repo_full_name = ?
-         AND g.head_sha = ? AND g.review_state = 'merged' AND g.ci_state = 'success'
-         AND g.lease_check = 'ok' AND g.mergeable = 1
-       LIMIT 1`,
-    )
-      .bind(
-        input.orgId,
-        input.artifactId,
-        input.taskId,
-        normalizeRepoSlug(input.repo),
-        input.headSha,
+    return this.withTaskLock(input.taskId, async () => {
+      const evidence = await this.env.DB.prepare(
+        `SELECT 1 AS ok
+         FROM artifacts a
+         JOIN artifact_github_state g ON g.artifact_id = a.id AND g.org_id = a.org_id
+         WHERE a.org_id = ? AND a.id = ? AND a.task_id = ?
+           AND g.repo_full_name = ?
+           AND g.head_sha = ? AND g.review_state = 'merged' AND g.ci_state = 'success'
+           AND g.lease_check = 'ok' AND g.mergeable = 1
+         LIMIT 1`,
       )
-      .first<{ ok: number }>();
-    if (!evidence) return denied("MERGE_EVIDENCE_REQUIRED");
+        .bind(
+          input.orgId,
+          input.artifactId,
+          input.taskId,
+          normalizeRepoSlug(input.repo),
+          input.headSha,
+        )
+        .first<{ ok: number }>();
+      if (!evidence) return denied("MERGE_EVIDENCE_REQUIRED");
 
-    let current = this.taskById(input.taskId);
-    if (!current) return denied("TENANT_BOUNDARY");
-    if (current.state === "COMPLETED") {
-      await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
-      return allowed(current, "ALLOWED", true);
-    }
-    if (current.state !== "REVIEW" && current.state !== "APPROVED") {
-      return denied("INVALID_TRANSITION", current);
-    }
+      let current = this.taskById(input.taskId);
+      if (!current) return denied("TENANT_BOUNDARY");
+      if (current.state === "COMPLETED") {
+        await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
+        return allowed(current, "ALLOWED", true);
+      }
+      if (current.state !== "REVIEW" && current.state !== "APPROVED") {
+        return denied("INVALID_TRANSITION", current);
+      }
 
-    const commandFor = (command: "approve" | "complete"): TaskCommand => ({
-      orgId: input.orgId,
-      actorType: input.actorType,
-      actorId: input.actorId,
-      idempotencyKey: `ghmerge_${input.artifactId.slice(-12)}_${command}`,
-      command,
-      taskId: input.taskId,
-      assigneeId: null,
-      title: null,
-      objective: null,
-      roomId: null,
-      dependsOn: [],
-    });
+      const handoffRow = await this.env.DB.prepare(
+        `SELECT artifact_version, sha256
+         FROM typed_task_handoffs
+         WHERE org_id = ? AND task_id = ? AND artifact_id = ? AND pr_head = ?
+         ORDER BY task_version DESC
+         LIMIT 1`,
+      )
+        .bind(input.orgId, input.taskId, input.artifactId, input.headSha)
+        .first<{ artifact_version: number; sha256: string }>();
+      const expectedHandoff: HandoffRef | undefined = handoffRow
+        ? {
+            artifact_id: input.artifactId,
+            version: handoffRow.artifact_version,
+            sha256: handoffRow.sha256,
+          }
+        : undefined;
 
-    if (current.state === "REVIEW") {
-      const command = commandFor("approve");
-      const approved = await this.transition(command, current, {
-        state: "APPROVED",
+      const commandFor = (command: "approve" | "complete"): TaskCommand => ({
+        orgId: input.orgId,
+        actorType: input.actorType,
+        actorId: input.actorId,
+        idempotencyKey: `ghmerge_${input.artifactId.slice(-12)}_${command}`,
+        command,
+        taskId: input.taskId,
+        assigneeId: null,
+        title: null,
+        objective: null,
+        roomId: null,
+        dependsOn: [],
+        ...(expectedHandoff ? { expectedHandoff } : {}),
+      });
+
+      if (current.state === "REVIEW") {
+        const command = commandFor("approve");
+        const approved = await this.transition(command, current, {
+          state: "APPROVED",
+          assigneeId: current.assignee_id,
+          handoffCount: current.handoff_count,
+          humanReviewRequired: current.human_review_required,
+          pauseReason: current.pause_reason,
+          reason: "ALLOWED",
+        });
+        if (approved.decision !== "ALLOW") return approved;
+        await this.publishStaged(command);
+        current = this.taskById(input.taskId);
+        if (!current) return denied("TENANT_BOUNDARY");
+      }
+
+      const dependency = this.isDagNode(current.id)
+        ? this.pendingParents(current.id).length
+          ? "DEPENDENCY_PENDING"
+          : null
+        : this.dependencyBlock(current.id);
+      if (dependency) return denied(dependency, current);
+      const command = commandFor("complete");
+      const completed = await this.transition(command, current, {
+        state: "COMPLETED",
         assigneeId: current.assignee_id,
         handoffCount: current.handoff_count,
         humanReviewRequired: current.human_review_required,
         pauseReason: current.pause_reason,
         reason: "ALLOWED",
       });
-      if (approved.decision !== "ALLOW") return approved;
-      await this.publishStaged(command);
-      current = this.taskById(input.taskId);
-      if (!current) return denied("TENANT_BOUNDARY");
-    }
-
-    const dependency = this.dependencyBlock(current.id);
-    if (dependency) return denied(dependency, current);
-    const command = commandFor("complete");
-    const completed = await this.transition(command, current, {
-      state: "COMPLETED",
-      assigneeId: current.assignee_id,
-      handoffCount: current.handoff_count,
-      humanReviewRequired: current.human_review_required,
-      pauseReason: current.pause_reason,
-      reason: "ALLOWED",
-    });
-    if (completed.decision === "ALLOW") {
-      await this.publishStaged(command);
-      await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
-      if (current.assignee_id) {
-        await this.notifyAgentStream(input.orgId, current.assignee_id, "task.updated", {
-          task_id: current.id,
-          room_id: current.room_id,
-          assignee_id: current.assignee_id,
-          title: current.title,
-          state: completed.state ?? "COMPLETED",
-        });
+      if (completed.decision === "ALLOW") {
+        await this.publishStaged(command);
+        await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
+        const finalRow = this.taskById(input.taskId) ?? current;
+        if (finalRow.room_id) {
+          await this.notifyRoomTaskEvent(input.orgId, finalRow.room_id, "task.updated", {
+            task_id: finalRow.id,
+            assignee_id: finalRow.assignee_id,
+            title: finalRow.title,
+            state: completed.state ?? "COMPLETED",
+          });
+        }
+        await this.propagateDag(input.orgId, finalRow.id, completed.state ?? "COMPLETED");
+        if (finalRow.assignee_id) {
+          try {
+            await this.env.AGENT.getByName(
+              `agent:${input.orgId}:${finalRow.assignee_id}`,
+            ).recordOutcome({
+              orgId: input.orgId,
+              employeeId: finalRow.assignee_id,
+              eventKey: `task:${finalRow.id}:${finalRow.version}`,
+              outcome: "success",
+            });
+          } catch {
+            // Best-effort breaker metric update.
+          }
+          await this.notifyAgentStream(input.orgId, finalRow.assignee_id, "task.updated", {
+            task_id: finalRow.id,
+            room_id: finalRow.room_id,
+            assignee_id: finalRow.assignee_id,
+            title: finalRow.title,
+            state: completed.state ?? "COMPLETED",
+          });
+        }
       }
+      return completed;
+    });
+  }
+
+  private async releaseAllActiveTaskLeases(orgId: string, taskId: string): Promise<void> {
+    const nowMs = Date.now();
+    const rows = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases WHERE task_id = ? AND status = 'active'`,
+        taskId,
+      )
+      .toArray();
+    if (rows.length === 0) return;
+    const released = rows.map((row): LeaseRecord => ({
+      leaseId: row.id,
+      roomId: row.room_id,
+      taskId: row.task_id,
+      employeeId: row.employee_id,
+      repo: normalizeRepoSlug(row.repo),
+      paths: parseStringArray(row.paths_json),
+      status: "released",
+      acquiredAt: new Date(row.acquired_at_ms).toISOString(),
+      expiresAt: new Date(row.expires_at_ms).toISOString(),
+      releasedAt: new Date(nowMs).toISOString(),
+    }));
+    this.ctx.storage.transactionSync(() => {
+      for (const lease of released) {
+        this.ctx.storage.sql.exec(
+          `UPDATE leases SET status = 'released', released_at_ms = ?
+           WHERE id = ? AND status = 'active'`,
+          nowMs,
+          lease.leaseId,
+        );
+      }
+    });
+    for (const lease of released) {
+      await this.projectLeaseUpsert(orgId, lease);
     }
-    return completed;
+    await this.ensureOutboxAlarm();
   }
 
   private async releaseTaskLeasesAfterGitHubMerge(
@@ -2057,6 +2221,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (command.command === "approve" && current.assignee_id === command.actorId) {
       return denied("NO_SELF_APPROVAL", current);
     }
+    if (command.command === "resume" && command.actorType !== "human") {
+      return denied("NO_PERMISSION", current);
+    }
     if (command.command === "assign" && current.state === "PAUSED") {
       return denied("LOOP_GUARD", current);
     }
@@ -2104,14 +2271,25 @@ export class TaskDO extends DurableObject<TaskEnv> {
             state: next,
             assigneeId: current.assignee_id,
             handoffCount: current.handoff_count,
-            humanReviewRequired: current.human_review_required,
-            pauseReason: current.pause_reason,
+            humanReviewRequired: command.command === "resume" ? 0 : current.human_review_required,
+            pauseReason: command.command === "resume" ? null : current.pause_reason,
             reason: "ALLOWED",
           });
     if (result.decision === "ALLOW" && !result.duplicate) {
       await this.publishStaged(command);
       if (command.command === "ack" && result.state === "ACKNOWLEDGED") {
         await this.projectAgentAcknowledgement(current.id);
+      }
+      if (result.state && ["CANCELLED", "COMPLETED", "FAILED"].includes(result.state)) {
+        await this.releaseAllActiveTaskLeases(command.orgId, current.id);
+      } else if (
+        command.command === "assign" &&
+        result.state === "QUEUED" &&
+        current.assignee_id &&
+        command.assigneeId &&
+        current.assignee_id !== command.assigneeId
+      ) {
+        await this.releaseAllActiveTaskLeases(command.orgId, current.id);
       }
       if (current.room_id) {
         if (command.command === "assign" && result.state === "QUEUED" && command.assigneeId) {
@@ -2417,7 +2595,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       this.deleteOutbox(command);
       this.deleteCommand(command);
     });
-    await this.projectUpdate(command.orgId, before);
+    await this.projectUpdate(command.orgId, before, undefined, { force: true });
   }
 
   private permissionFor(command: TaskCommand, task: TaskRow): string {
@@ -2853,7 +3031,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
   }
 
-  private async projectUpdate(orgId: string, row: TaskRow, command?: TaskCommand): Promise<void> {
+  private async projectUpdate(
+    orgId: string,
+    row: TaskRow,
+    command?: TaskCommand,
+    options?: { force?: boolean },
+  ): Promise<void> {
     const db = this.env.DB;
     const steps: D1PreparedStatement[] = [];
     const typed =
@@ -2918,23 +3101,45 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     const update = db
       .prepare(
-        `UPDATE tasks
-       SET state = ?, assignee_id = ?, handoff_count = ?, human_review_required = ?,
-           pause_reason = ?, completion_policy = ?, correlation_id = ?, version = ?, updated_at = ?
-       WHERE org_id = ? AND id = ?`,
+        options?.force
+          ? `UPDATE tasks
+             SET state = ?, assignee_id = ?, handoff_count = ?, human_review_required = ?,
+                 pause_reason = ?, completion_policy = ?, correlation_id = ?, version = ?, updated_at = ?
+             WHERE org_id = ? AND id = ?`
+          : `UPDATE tasks
+             SET state = ?, assignee_id = ?, handoff_count = ?, human_review_required = ?,
+                 pause_reason = ?, completion_policy = ?, correlation_id = ?, version = ?, updated_at = ?
+             WHERE org_id = ? AND id = ? AND version <= ?`,
       )
       .bind(
-        row.state,
-        row.assignee_id,
-        row.handoff_count,
-        row.human_review_required,
-        row.pause_reason,
-        row.completion_policy,
-        row.correlation_id,
-        row.version,
-        row.updated_at,
-        orgId,
-        row.id,
+        ...(options?.force
+          ? [
+              row.state,
+              row.assignee_id,
+              row.handoff_count,
+              row.human_review_required,
+              row.pause_reason,
+              row.completion_policy,
+              row.correlation_id,
+              row.version,
+              row.updated_at,
+              orgId,
+              row.id,
+            ]
+          : [
+              row.state,
+              row.assignee_id,
+              row.handoff_count,
+              row.human_review_required,
+              row.pause_reason,
+              row.completion_policy,
+              row.correlation_id,
+              row.version,
+              row.updated_at,
+              orgId,
+              row.id,
+              row.version,
+            ]),
       );
     const results = await db.batch([...steps, update]);
     const result = results[results.length - 1]!;

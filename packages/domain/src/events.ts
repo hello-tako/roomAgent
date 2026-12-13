@@ -15,6 +15,7 @@ const TASK_EVENT_TYPES = [
   "task.revision_requested",
   "task.approved",
   "task.completed",
+  "task.resumed",
   "task.failed",
   "task.cancelled",
 ] as const;
@@ -191,6 +192,8 @@ export function taskEventType(command: TaskCommandName, paused: boolean): TaskEv
       return "task.approved";
     case "complete":
       return "task.completed";
+    case "resume":
+      return "task.resumed";
     case "fail":
       return "task.failed";
     case "cancel":

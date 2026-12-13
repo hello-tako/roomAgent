@@ -72,6 +72,7 @@ export {
   MAX_ARTIFACT_BASE64,
   MAX_ARTIFACT_BYTES,
   MAX_DIRECT_ARTIFACT_BYTES,
+  MEDIA_TYPES,
   artifactObjectKey,
   canonicalMediaType,
   isArtifactFilename,
@@ -114,6 +115,7 @@ export {
   globListsOverlap,
   globLiteralPrefix,
   globsOverlap,
+  matchGlob,
   isChangedPath,
   isGithubPrUrl,
   isLeaseGlob,
@@ -135,3 +137,20 @@ export {
 export { redactSecrets } from "./redact";
 
 export { BRAND, brandUrls, origins, type BrandEnvironment } from "./brand";
+
+export {
+  BOT_TEMPLATES,
+  DAILY_PLAYBOOKS,
+  buildQuickConnectBundle,
+  getBotTemplate,
+  getRoomPlaybook,
+  isGatewayProtocol,
+  type BotCategory,
+  type BotSystemRole,
+  type BotTemplate,
+  type GatewayProtocol,
+  type PlaybookTaskStep,
+  type QuickConnectBundle,
+  type QuickConnectBundleInput,
+  type RoomPlaybook,
+} from "./bot-templates";

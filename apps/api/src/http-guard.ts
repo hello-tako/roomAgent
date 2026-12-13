@@ -39,9 +39,20 @@ export function originDecision(c: GuardContext): OriginDecision {
 
 export function securityHeaders(c: GuardContext): void {
   c.header("x-content-type-options", "nosniff");
-  if ((c.env as Env & { ENV?: string }).ENV === "prod-kumiro") {
+  c.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
+  let httpsNonLocal = false;
+  try {
+    const parsed = new URL(c.req.url);
+    httpsNonLocal =
+      parsed.protocol === "https:" &&
+      parsed.hostname !== "localhost" &&
+      parsed.hostname !== "127.0.0.1" &&
+      parsed.hostname !== "[::1]";
+  } catch {
+    // Ignore invalid request URL.
+  }
+  if ((c.env as Env & { ENV?: string }).ENV === "prod-kumiro" || httpsNonLocal) {
     c.header("strict-transport-security", "max-age=63072000; includeSubDomains; preload");
-    c.header("permissions-policy", "camera=(), microphone=(), geolocation=()");
   }
   c.header("referrer-policy", "no-referrer");
   c.header("x-frame-options", "DENY");

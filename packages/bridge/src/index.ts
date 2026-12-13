@@ -79,3 +79,16 @@ export {
   writePromptFile,
 } from "./worktree.js";
 export type { ChangedFilesResult, GitWorktreeEntry, WorktreeHandle } from "./worktree.js";
+export {
+  BRIDGE_ACP_PROTOCOL_VERSION,
+  BridgeAcpClient,
+  buildAcpPromptRequest,
+  formatAcpNdjsonRequest,
+  parseAcpNdjsonLine,
+} from "./acp-adapter.js";
+export type {
+  AcpHttpClientOptions,
+  AcpJsonRpcRequest,
+  AcpJsonRpcResponse,
+  AcpPromptEnvelopeInput,
+} from "./acp-adapter.js";

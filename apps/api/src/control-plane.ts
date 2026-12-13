@@ -1,4 +1,11 @@
-import { checkResourceLimit, denialBody } from "./entitlements";
+import {
+  checkFeature,
+  checkResourceLimit,
+  denialBody,
+  effectiveLimit,
+  enforcementEnabled,
+  resolveEntitlement,
+} from "./entitlements";
 import { isHandoffRef, artifactExpectations, type WorkKind } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import {
@@ -47,6 +54,7 @@ const TASK_SCOPE: Record<string, string> = {
   request_revision: "artifact.review",
   approve: "artifact.approve",
   complete: "task.assign",
+  resume: "task.assign",
   fail: "task.cancel",
   cancel: "task.cancel",
 };
@@ -60,6 +68,7 @@ const TASK_COMMANDS = new Set([
   "request_revision",
   "approve",
   "complete",
+  "resume",
   "fail",
   "cancel",
 ]);
@@ -126,6 +135,8 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/rooms/:roomId/memory", async (c) => {
     const actor = await requireHuman(c, "room.read");
     if (!actor.ok) return actor.response;
+    const denial = await checkFeature(c.env, actor.orgId, "room_memory");
+    if (denial) return c.json(denialBody(c.get("requestId"), denial), 402);
     const roomId = c.req.param("roomId");
     if (!isId(roomId, "room")) return jsonError(c, 404, "NOT_FOUND", "Room not found.");
     const memory = await c.env.ROOM.getByName(`room:${actor.orgId}:${roomId}`).memory(
@@ -476,6 +487,7 @@ async function suspend(c: Ctx): Promise<Response> {
         "Employee was not suspended.",
       );
     }
+    await closeEmployeeSockets(c.env, actor.orgId, employeeId, "SUSPENDED_AGENT_DENY");
     return { status: 200, body: { employee_id: employeeId, status: "suspended" } };
   });
 }
@@ -730,6 +742,7 @@ async function revokeRuntimeSession(c: Ctx): Promise<Response> {
         "Session was not revoked.",
       );
     }
+    await closeEmployeeSockets(c.env, actor.orgId, employeeId, "SESSION_REVOKED", sessionId);
     return { status: 200, body: { session_id: sessionId, revoked: true } };
   });
 }
@@ -750,6 +763,13 @@ async function endAgentSession(c: Ctx): Promise<Response> {
   if (ended.decision !== "ALLOW") {
     return jsonError(c, 401, "SESSION_INVALID", "Session is not valid.");
   }
+  await closeEmployeeSockets(
+    c.env,
+    orgId,
+    employeeId,
+    "SESSION_REVOKED",
+    ended.sessionId ?? undefined,
+  );
   return c.json({ revoked: true });
 }
 
@@ -792,6 +812,10 @@ async function createRole(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
+  const roleFeature = await checkFeature(c.env, actor.orgId, "roles");
+  if (roleFeature) {
+    return c.json(denialBody(c.get("requestId"), roleFeature), 402);
+  }
   return mutate(c, actor.human.userId, "role.create", async () => {
     const body = await readBody(c, ["code", "name"]);
     if (!body.ok) {
@@ -826,6 +850,10 @@ async function grantPermission(c: Ctx): Promise<Response> {
   const actor = await requireHuman(c, "organization.policy.manage");
   if (!actor.ok) {
     return actor.response;
+  }
+  const roleFeature = await checkFeature(c.env, actor.orgId, "roles");
+  if (roleFeature) {
+    return c.json(denialBody(c.get("requestId"), roleFeature), 402);
   }
   const roleId = c.req.param("roleId");
   if (!isId(roleId, "role")) {
@@ -953,6 +981,35 @@ async function createRoom(c: Ctx): Promise<Response> {
         name: body.value.name,
         departmentId: body.value.department_id,
       });
+      if (enforcementEnabled(c.env)) {
+        const ent = await resolveEntitlement(c.env, actor.orgId);
+        const limit = effectiveLimit(ent, "rooms");
+        if (limit !== null) {
+          const countRow = await c.env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM rooms WHERE org_id = ? AND status = 'active'",
+          )
+            .bind(actor.orgId)
+            .first<{ n: number }>();
+          const used = Number(countRow?.n ?? 0);
+          if (used > limit) {
+            await c.env.DB.prepare(
+              "UPDATE rooms SET status = 'archived' WHERE org_id = ? AND id = ?",
+            )
+              .bind(actor.orgId, created.id)
+              .run();
+            return {
+              status: 402,
+              body: denialBody(c.get("requestId"), {
+                code: "PLAN_LIMIT_REACHED",
+                resource: "rooms",
+                plan_code: ent.plan_code,
+                limit,
+                used: limit,
+              }),
+            };
+          }
+        }
+      }
       return {
         status: 201,
         body: { id: created.id, name: created.name, department_id: created.departmentId },
@@ -1106,12 +1163,19 @@ async function roomEvents(c: Ctx): Promise<Response> {
   if (!/^\d+$/.test(after) || Number(after) > 1_000_000) {
     return jsonError(c, 400, "INVALID_INPUT", "Sequence is not valid.");
   }
+  const minCreatedAt = enforcementEnabled(c.env)
+    ? new Date(
+        Date.now() -
+          (await resolveEntitlement(c.env, actor.orgId)).limits.history_days * 86_400_000,
+      ).toISOString()
+    : undefined;
   const log = await c.env.ROOM.getByName(`room:${actor.orgId}:${roomId}`).eventsSince({
     orgId: actor.orgId,
     roomId,
     actorType: "human",
     actorId: actor.human.userId,
     afterSeq: Number(after),
+    ...(minCreatedAt ? { minCreatedAt } : {}),
   });
   if (log.decision !== "ALLOW") {
     const status =
@@ -1740,6 +1804,32 @@ async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory):
           now,
         ),
       ]);
+      if (!already && enforcementEnabled(c.env)) {
+        const ent = await resolveEntitlement(c.env, actor.orgId);
+        const limit = effectiveLimit(ent, "repos");
+        if (limit !== null) {
+          const countRow = await c.env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM org_repos WHERE org_id = ?",
+          )
+            .bind(actor.orgId)
+            .first<{ n: number }>();
+          if (Number(countRow?.n ?? 0) > limit) {
+            await c.env.DB.prepare("DELETE FROM org_repos WHERE org_id = ? AND repo_full_name = ?")
+              .bind(actor.orgId, repoFullName)
+              .run();
+            return {
+              status: 402,
+              body: denialBody(c.get("requestId"), {
+                code: "PLAN_LIMIT_REACHED",
+                resource: "repos",
+                plan_code: ent.plan_code,
+                limit,
+                used: limit,
+              }),
+            };
+          }
+        }
+      }
       return {
         status: 201,
         body: {
@@ -1876,24 +1966,34 @@ async function audit(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
+  const auditFeature = await checkFeature(c.env, actor.orgId, "audit_log");
+  if (auditFeature) {
+    return c.json(denialBody(c.get("requestId"), auditFeature), 402);
+  }
   const page = readPage(c, "evt");
   if (!page.ok) {
     return page.response;
   }
+  const cutoff = enforcementEnabled(c.env)
+    ? new Date(
+        Date.now() -
+          (await resolveEntitlement(c.env, actor.orgId)).limits.history_days * 86_400_000,
+      ).toISOString()
+    : "";
   const rows = await c.env.DB.prepare(
     `SELECT event_id, type, actor_type, actor_id, subject_type, subject_id, seq, occurred_at,
             authorization_decision, policy_version
      FROM audit_events
-     WHERE org_id = ? AND (? IS NULL OR event_id > ?)
+     WHERE org_id = ? AND (? IS NULL OR event_id > ?) AND occurred_at >= ?
      ORDER BY event_id ASC LIMIT ?`,
   )
-    .bind(actor.orgId, page.after, page.after, page.limit + 1)
+    .bind(actor.orgId, page.after, page.after, cutoff, page.limit + 1)
     .all<Record<string, string | number | null>>();
   const sessions = await c.env.DB.prepare(
     `SELECT id, session_id, user_id, action, method, recorded_at
-     FROM human_session_audit WHERE org_id = ? ORDER BY recorded_at DESC LIMIT 20`,
+     FROM human_session_audit WHERE org_id = ? AND recorded_at >= ? ORDER BY recorded_at DESC LIMIT 20`,
   )
-    .bind(actor.orgId)
+    .bind(actor.orgId, cutoff)
     .all<{
       id: string;
       session_id: string;
@@ -1905,10 +2005,10 @@ async function audit(c: Ctx): Promise<Response> {
   const paged = pageBody(rows.results, page.limit, (row) => row);
   const githubActions = await c.env.DB.prepare(
     `SELECT event_id, actor_type, actor_id, action, repo_full_name, installation_id, occurred_at
-     FROM github_audit_events WHERE org_id = ?
+     FROM github_audit_events WHERE org_id = ? AND occurred_at >= ?
      ORDER BY occurred_at DESC, event_id DESC LIMIT 50`,
   )
-    .bind(actor.orgId)
+    .bind(actor.orgId, cutoff)
     .all<{
       event_id: string;
       actor_type: string;
@@ -1921,10 +2021,10 @@ async function audit(c: Ctx): Promise<Response> {
   const githubMerges = await c.env.DB.prepare(
     `SELECT event_id, artifact_id, task_id, repo_full_name, pr_number, head_sha,
             actor_type, actor_id, occurred_at
-     FROM github_merge_events WHERE org_id = ?
+     FROM github_merge_events WHERE org_id = ? AND occurred_at >= ?
      ORDER BY occurred_at DESC, event_id DESC LIMIT 50`,
   )
-    .bind(actor.orgId)
+    .bind(actor.orgId, cutoff)
     .all<Record<string, string | number>>();
   return c.json({
     ...paged,
@@ -1978,25 +2078,88 @@ async function requireManagerActor(
   | { ok: true; orgId: string; actorType: "human" | "employee"; actorId: string; token: string }
   | { ok: false; response: Response }
 > {
-  const actor = await requireActor(c);
-  if (!actor.ok) {
-    return actor;
+  const orgId = c.req.param("orgId");
+  if (!isId(orgId, "org")) {
+    return { ok: false, response: jsonError(c, 404, "NOT_FOUND", "Organization was not found.") };
   }
-  const described = await c.env.ORGANIZATION.getByName(`org:${actor.orgId}`).describeActor({
-    orgId: actor.orgId,
-    actorType: actor.actorType,
-    actorId: actor.actorId,
+  const principal = await resolveHttpPrincipal(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "organization.policy.manage",
+  );
+  if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        principal.reason === "SESSION_INVALID" ? 401 : 403,
+        principal.reason === "SESSION_INVALID" ? "SESSION_INVALID" : "FORBIDDEN",
+        principal.reason === "SESSION_INVALID"
+          ? "Session is not valid."
+          : "Manager access is required.",
+      ),
+    };
+  }
+  const authority = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+    orgId,
+    actorType: principal.actorType,
+    actorId: principal.actorId,
+    action: "organization.policy.manage",
+    resourceType: "organization",
+    resourceId: orgId,
   });
-  if (described.decision !== "ALLOW") {
-    return { ok: false, response: jsonError(c, 403, "FORBIDDEN", "Request was rejected.") };
+  if (authority.decision !== "ALLOW") {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        authority.reason === "TENANT_BOUNDARY" ? 404 : 403,
+        authority.reason,
+        "Manager access is required.",
+      ),
+    };
   }
-  const isManager =
-    (actor.actorType === "human" && described.owner) ||
-    (actor.actorType === "employee" && described.roles.includes("manager"));
-  if (!isManager) {
-    return { ok: false, response: jsonError(c, 403, "FORBIDDEN", "Manager access is required.") };
-  }
-  return actor;
+  const header = c.req.header("authorization") ?? "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  return { ok: true, orgId, actorType: principal.actorType, actorId: principal.actorId, token };
+}
+
+async function closeEmployeeSockets(
+  env: Env,
+  orgId: string,
+  employeeId: string,
+  reason: string,
+  sessionId?: string,
+): Promise<void> {
+  const rooms = await env.DB.prepare(
+    `SELECT room_id FROM room_memberships WHERE org_id = ? AND employee_id = ? AND status = 'active' LIMIT 200`,
+  )
+    .bind(orgId, employeeId)
+    .all<{ room_id: string }>()
+    .catch(() => ({ results: [] as { room_id: string }[] }));
+  await Promise.allSettled([
+    ...(!sessionId
+      ? [
+          env.AGENT.getByName(`agent:${orgId}:${employeeId}`).revokeAllSockets({
+            orgId,
+            employeeId,
+            reason,
+          }),
+        ]
+      : []),
+    ...rooms.results.map((r) =>
+      env.ROOM.getByName(`room:${orgId}:${r.room_id}`).revokeActorSockets({
+        orgId,
+        roomId: r.room_id,
+        actorType: "employee",
+        actorId: employeeId,
+        ...(sessionId ? { sessionId } : {}),
+        reason,
+      }),
+    ),
+  ]);
 }
 
 async function requireHuman(

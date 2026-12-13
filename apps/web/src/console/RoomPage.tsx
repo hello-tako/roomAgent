@@ -1,34 +1,64 @@
 import {
+  Bot,
+  Brain,
   Check,
+  Code2,
   Copy,
   GitBranch,
   Hash,
+  KeyRound,
   Lock,
-  Pause,
   Play,
   Plus,
+  RefreshCw,
   Send,
+  ShieldAlert,
   Terminal,
   UserPlus,
+  Users,
+  Wifi,
+  WifiOff,
   Workflow,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   applyRoomControl,
   createTask,
   getGraph,
   getRoom,
+  issueAgentBotPat,
   issueAgentJoinCode,
+  listBotTemplates,
+  listEmployees,
   listLeases,
+  listPlaybooks,
   listRoomEvents,
+  listRoomMemoryEntries,
   listTasks,
   postRoomMessage,
+  quickConnectBot,
+  runRoomPlaybook,
+  type BotTemplateItem,
+  type EmployeeSummary,
+  type GatewayProtocol,
   type LeaseItem,
+  type QuickConnectBotResponse,
   type RoomDetailResponse,
   type RoomEvent,
+  type RoomMemoryEntry,
+  type RoomPlaybookItem,
   type TaskListItem,
 } from "../api/kumiro";
+import { CONSOLE_API_URL } from "../api/origin";
 import {
   AGENT_BRAND_LIST,
   AGENT_BRANDS,
@@ -38,9 +68,10 @@ import {
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
-import { useI18n } from "../shared/i18n";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+import { RoomEventCard } from "./RoomEventCard";
+import { useRoomSocket, type RoomSocketStatus } from "./useRoomSocket";
 
 function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: boolean } {
   const sec = Math.max(0, Math.floor((Date.parse(expiresAt) - nowMs) / 1000));
@@ -52,20 +83,33 @@ function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: b
   };
 }
 
-function eventTone(
-  type: string,
-): "accent" | "success" | "warning" | "danger" | "violet" | "neutral" {
-  if (type.includes("breaker") || type.includes("pause")) return "danger";
-  if (type.includes("ci.passed") || type.includes("merged")) return "success";
-  if (type.includes("lease")) return "accent";
-  if (type.includes("task")) return "violet";
-  return "neutral";
+function socketBadgeMeta(status: RoomSocketStatus): {
+  label: string;
+  tone: "success" | "warning" | "neutral" | "accent";
+} {
+  if (status === "live") return { label: "LIVE WS", tone: "success" };
+  if (status === "reconnecting") return { label: "RECONNECTING", tone: "warning" };
+  if (status === "fallback") return { label: "FALLBACK POLL", tone: "neutral" };
+  return { label: "CONNECTING", tone: "accent" };
 }
+
+type InspectorTab = "tasks" | "dag" | "leases" | "memory" | "agents";
+type TimelineFilter = "all" | "messages" | "tasks" | "leases";
+
+const SLASH_COMMANDS = [
+  { cmd: "/task ", hint: "Create a room task (e.g. /task Audit auth middleware)" },
+  { cmd: "/playbook daily-standup-digest", hint: "Run Daily Standup Digest playbook" },
+  { cmd: "/playbook research-brief-pipeline", hint: "Run Research & Fact-Check Brief DAG" },
+  { cmd: "/playbook meeting-to-action-items", hint: "Extract action items from discussion" },
+  { cmd: "/playbook pr-review-triage", hint: "Run PR Security & Quality Triage DAG" },
+  { cmd: "/pause", hint: "Emergency pause all room activity" },
+  { cmd: "/resume", hint: "Resume paused room" },
+  { cmd: "/invite", hint: "Open agent connection & 1-click bot template modal" },
+] as const;
 
 export function RoomPage() {
   const { roomId: paramRoomId } = useParams();
   const { orgId, rooms, openNewRoomModal } = useConsole();
-  const { t } = useI18n();
   const { pushToast } = useToast();
   const navigate = useNavigate();
 
@@ -75,6 +119,8 @@ export function RoomPage() {
   const [events, setEvents] = useState<RoomEvent[]>([]);
   const [tasks, setTasks] = useState<TaskListItem[]>([]);
   const [leases, setLeases] = useState<LeaseItem[]>([]);
+  const [memory, setMemory] = useState<RoomMemoryEntry[]>([]);
+  const [orgEmployees, setOrgEmployees] = useState<EmployeeSummary[]>([]);
   const [graph, setGraph] = useState<{
     nodes: Array<{ id: string; key: string; title: string; state: string }>;
     edges: Array<{ from: string; to: string }>;
@@ -84,45 +130,88 @@ export function RoomPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
-  const [rightTab, setRightTab] = useState<"tasks" | "dag" | "leases">("tasks");
+  const [rightTab, setRightTab] = useState<InspectorTab>("tasks");
+  const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>("all");
   const [mobileTab, setMobileTab] = useState<"timeline" | "agents" | "panel">("timeline");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  // Wave 5: Bot Templates + Playbooks state
+  const [botTemplates, setBotTemplates] = useState<BotTemplateItem[]>([]);
+  const [playbooks, setPlaybooks] = useState<RoomPlaybookItem[]>([]);
+  const [runningPlaybookId, setRunningPlaybookId] = useState<string | null>(null);
+
+  // Invite / Connect Agent Modal (UX-03 fixed + Wave 5 1-Click Bot Template Quick-Connect)
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteAgent, setInviteAgent] = useState<AgentBrandId>("claude");
-  const [joinCode, setJoinCode] = useState("");
+  const [inviteEmployeeId, setInviteEmployeeId] = useState<string>("");
+  const [inviteAuthMode, setInviteAuthMode] = useState<"template" | "pat" | "joincode">("template");
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("muse");
+  const [selectedProtocol, setSelectedProtocol] = useState<GatewayProtocol>("mcp");
+  const [templateBotName, setTemplateBotName] = useState<string>("");
+  const [quickConnectResult, setQuickConnectResult] = useState<QuickConnectBotResponse | null>(
+    null,
+  );
+  const [issuedSecret, setIssuedSecret] = useState("");
+  const [issuingSecret, setIssuingSecret] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
 
   const timelineEndRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
 
-  // Redirect /app/rooms to first room when available
   useEffect(() => {
     if (!paramRoomId && rooms[0]) {
       void navigate(`${CONSOLE_URL}/rooms/${rooms[0].id}`, { replace: true });
     }
   }, [navigate, paramRoomId, rooms]);
 
-  // 1-second TTL ticker for leases
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
+  const refreshSidePanels = useCallback(async () => {
+    if (!orgId || !activeRoomId) return;
+    try {
+      const [roomRes, taskRes, leaseRes, memRes] = await Promise.all([
+        getRoom(orgId, activeRoomId),
+        listTasks(orgId, { roomId: activeRoomId }),
+        listLeases(orgId, activeRoomId),
+        listRoomMemoryEntries(orgId, activeRoomId),
+      ]);
+      setDetail(roomRes);
+      setTasks(taskRes.items);
+      setLeases(leaseRes.leases);
+      setMemory(memRes);
+      const root = taskRes.items[0];
+      setGraph(
+        root
+          ? await getGraph(orgId, root.id).catch(() => ({ nodes: [], edges: [] }))
+          : { nodes: [], edges: [] },
+      );
+    } catch {
+      // Non-fatal side panel refresh error
+    }
+  }, [activeRoomId, orgId]);
+
   const loadRoom = useCallback(async () => {
     if (!orgId || !activeRoomId) return;
     setLoading(true);
     try {
-      const [roomRes, evRes, taskRes, leaseRes] = await Promise.all([
+      const [roomRes, evRes, taskRes, leaseRes, memRes, empRes] = await Promise.all([
         getRoom(orgId, activeRoomId),
         listRoomEvents(orgId, activeRoomId, 0),
         listTasks(orgId, { roomId: activeRoomId }),
         listLeases(orgId, activeRoomId),
+        listRoomMemoryEntries(orgId, activeRoomId),
+        listEmployees(orgId).catch(() => ({ items: [] as EmployeeSummary[], next_cursor: null })),
       ]);
       setDetail(roomRes);
       setEvents(evRes.events);
       setTasks(taskRes.items);
       setLeases(leaseRes.leases);
+      setMemory(memRes);
+      setOrgEmployees(empRes.items.filter((e) => e.status === "active"));
       const root = taskRes.items[0];
       setGraph(
         root
@@ -142,105 +231,335 @@ export function RoomPage() {
     void loadRoom();
   }, [loadRoom]);
 
-  // Near-real-time timeline: poll for events after the last seen sequence number.
-  const lastSeq = events.length ? (events[events.length - 1]?.seq ?? 0) : 0;
   useEffect(() => {
-    if (!orgId || !activeRoomId || loading) return;
-    let stopped = false;
-    const id = window.setInterval(() => {
-      if (document.hidden) return;
-      void listRoomEvents(orgId, activeRoomId, lastSeq)
-        .then((res) => {
-          if (stopped || res.events.length === 0) return;
-          setEvents((prev) => {
-            const seen = new Set(prev.map((e) => e.id));
-            return [...prev, ...res.events.filter((e) => !seen.has(e.id))];
-          });
-        })
-        .catch(() => undefined);
-    }, 4000);
-    return () => {
-      stopped = true;
-      window.clearInterval(id);
-    };
-  }, [activeRoomId, orgId, lastSeq, loading]);
+    void Promise.all([
+      listBotTemplates().catch(() => ({ templates: [] as BotTemplateItem[] })),
+      listPlaybooks().catch(() => ({ playbooks: [] as RoomPlaybookItem[] })),
+    ]).then(([tRes, pRes]) => {
+      setBotTemplates(tRes.templates);
+      setPlaybooks(pRes.playbooks);
+    });
+  }, []);
+
+  const lastSeq = events.length ? (events[events.length - 1]?.seq ?? 0) : 0;
+
+  const mergeIncomingEvents = useCallback((incoming: RoomEvent[]) => {
+    if (incoming.length === 0) return;
+    setEvents((prev) => {
+      const seen = new Set(prev.map((e) => e.id));
+      const fresh = incoming.filter((e) => !seen.has(e.id));
+      if (fresh.length === 0) return prev;
+      return [...prev, ...fresh].sort((a, b) => a.seq - b.seq);
+    });
+  }, []);
+
+  // Real-time WebSocket Engine (UX-01 fixed: genuine RoomDO WS + honest fallback)
+  const { status: wsStatus, reconnectNow } = useRoomSocket({
+    orgId,
+    roomId: activeRoomId,
+    enabled: Boolean(orgId && activeRoomId && !loading),
+    lastSeq,
+    onEvents: mergeIncomingEvents,
+    onStateChangeHint: () => {
+      void refreshSidePanels();
+    },
+  });
 
   useEffect(() => {
-    timelineEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    timelineEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [events.length]);
 
-  const presenceMap = useMemo(() => {
-    const map = new Map<string, "online" | "working" | "idle" | "tripped">();
-    for (const p of detail?.presence ?? []) {
-      const st =
-        p.state === "working" || p.state === "online" || p.state === "tripped" ? p.state : "idle";
-      map.set(p.employee_id, st);
+  // Candidate employees for Invite Agent modal (UX-03: never hardcode members[0])
+  const inviteCandidates = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; inRoom: boolean }>();
+    for (const m of detail?.members ?? []) {
+      map.set(m.employee_id, { id: m.employee_id, name: m.display_name, inRoom: true });
     }
-    return map;
-  }, [detail]);
+    for (const e of orgEmployees) {
+      if (!map.has(e.id)) {
+        map.set(e.id, { id: e.id, name: e.display_name, inRoom: false });
+      }
+    }
+    return [...map.values()];
+  }, [detail?.members, orgEmployees]);
 
-  const handleSend = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = message.trim();
-    if (!trimmed || !orgId || !activeRoomId) return;
-    setSending(true);
+  const openInviteModal = (preferredEmployeeId?: string) => {
+    setInviteOpen(true);
+    setIssuedSecret("");
+    setQuickConnectResult(null);
+    setJoinError(null);
+    setCopiedInvite(false);
+    if (preferredEmployeeId) {
+      setInviteAuthMode("pat");
+      setInviteEmployeeId(preferredEmployeeId);
+    } else {
+      setInviteAuthMode("template");
+      const chosen = inviteCandidates[0]?.id ?? "";
+      setInviteEmployeeId(chosen);
+    }
+  };
+
+  const activeTemplate = useMemo(
+    () => botTemplates.find((t) => t.id === selectedTemplateId) ?? botTemplates[0] ?? null,
+    [botTemplates, selectedTemplateId],
+  );
+
+  const handleQuickConnectTemplate = async () => {
+    if (!orgId || !activeTemplate) return;
+    setIssuingSecret(true);
+    setJoinError(null);
+    setQuickConnectResult(null);
     try {
-      if (trimmed.startsWith("/task ")) {
-        const title = trimmed.slice(6).trim();
+      const res = await quickConnectBot(orgId, {
+        template_id: activeTemplate.id,
+        display_name: templateBotName.trim() || activeTemplate.name,
+        room_id: activeRoomId || null,
+        protocol: selectedProtocol,
+        expires_in_days: 90,
+      });
+      setQuickConnectResult(res);
+      setIssuedSecret(res.token);
+      await refreshSidePanels();
+      pushToast({
+        tone: "success",
+        title: `${res.employee.display_name} connected via ${res.protocol.toUpperCase()}`,
+      });
+    } catch (err) {
+      setJoinError(err instanceof Error ? err.message : "Quick-connect failed.");
+    } finally {
+      setIssuingSecret(false);
+    }
+  };
+
+  const handleRunPlaybook = async (playbookId: string, context?: string) => {
+    if (!orgId || !activeRoomId) return;
+    setRunningPlaybookId(playbookId);
+    try {
+      const res = await runRoomPlaybook(orgId, activeRoomId, playbookId, context);
+      await refreshSidePanels();
+      pushToast({
+        tone: "success",
+        title: `Playbook "${res.playbook_name}" launched (${res.tasks.length} tasks)`,
+      });
+    } catch (err) {
+      pushToast({
+        tone: "error",
+        title: err instanceof Error ? err.message : "Failed to run playbook",
+      });
+    } finally {
+      setRunningPlaybookId(null);
+    }
+  };
+
+  const handleIssueCredential = async () => {
+    if (inviteAuthMode === "template") {
+      await handleQuickConnectTemplate();
+      return;
+    }
+    if (!orgId || !inviteEmployeeId) {
+      setJoinError("Select a target AI employee first.");
+      return;
+    }
+    setIssuingSecret(true);
+    setJoinError(null);
+    setIssuedSecret("");
+    try {
+      if (inviteAuthMode === "pat") {
+        const res = await issueAgentBotPat(
+          orgId,
+          inviteEmployeeId,
+          `${AGENT_BRANDS[inviteAgent].name} (${detail?.room.name ?? "Room"})`,
+          90,
+        );
+        setIssuedSecret(res.token);
+        pushToast({ tone: "success", title: "Scoped Bot PAT issued (90d)" });
+      } else {
+        const res = await issueAgentJoinCode(orgId, inviteEmployeeId);
+        setIssuedSecret(res.code);
+        pushToast({ tone: "success", title: "One-time join code issued (10m)" });
+      }
+    } catch {
+      setJoinError("Could not issue credentials. Verify your role permissions and try again.");
+    } finally {
+      setIssuingSecret(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (!orgId || !activeRoomId || !detail) return;
+    const isPaused = detail.room.status === "paused";
+    await applyRoomControl(orgId, activeRoomId, isPaused ? "resume" : "pause");
+    pushToast({
+      tone: isPaused ? "success" : "warning",
+      title: isPaused ? "Room resumed" : "Room paused (Emergency Stop)",
+    });
+    await refreshSidePanels();
+  };
+
+  const handleSend = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!orgId || !activeRoomId || !message.trim() || sending) return;
+    const body = message.trim();
+    setSending(true);
+    setMessage("");
+    try {
+      if (body.startsWith("/task ")) {
+        const title = body.slice(6).trim();
         if (title) {
           await createTask(orgId, {
             title,
             objective: title,
             roomId: activeRoomId,
-            assigneeId: detail?.members[0]?.employee_id ?? null,
+            assigneeId: null,
           });
-          const refreshedTasks = await listTasks(orgId, { roomId: activeRoomId });
-          setTasks(refreshedTasks.items);
-          pushToast({ tone: "success", title: "Task created from slash command" });
+          await refreshSidePanels();
+          pushToast({ tone: "success", title: "Task created from /task command" });
         }
+      } else if (body.startsWith("/playbook ")) {
+        const rest = body.slice(10).trim();
+        const [pbId, ...ctxParts] = rest.split(/\s+/);
+        if (pbId) {
+          await handleRunPlaybook(pbId, ctxParts.join(" ").trim() || undefined);
+        }
+      } else if (body === "/pause" || body === "/resume") {
+        await applyRoomControl(orgId, activeRoomId, body === "/pause" ? "pause" : "resume");
+        await refreshSidePanels();
+        pushToast({
+          tone: body === "/pause" ? "warning" : "success",
+          title: body === "/pause" ? "Room paused" : "Room resumed",
+        });
+      } else if (body === "/invite") {
+        openInviteModal();
+      } else {
+        const posted = await postRoomMessage(orgId, activeRoomId, body);
+        mergeIncomingEvents([posted.event]);
       }
-      await postRoomMessage(orgId, activeRoomId, trimmed);
-      const evRes = await listRoomEvents(orgId, activeRoomId, 0);
-      setEvents(evRes.events);
-      setMessage("");
+    } catch {
+      setMessage(body);
+      pushToast({ tone: "error", title: "Failed to send message" });
     } finally {
       setSending(false);
+      composerRef.current?.focus();
     }
   };
 
-  const handleTogglePause = async () => {
-    if (!detail || !orgId) return;
-    const isPaused = detail.room.status === "paused";
-    await applyRoomControl(orgId, detail.room.id, isPaused ? "resume" : "pause");
-    pushToast({
-      tone: isPaused ? "success" : "warning",
-      title: isPaused ? "Room resumed" : "Room paused — agents halted",
-    });
-    await loadRoom();
+  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void handleSend();
+    }
   };
 
-  const openInviteModal = async () => {
-    setInviteOpen(true);
-    setJoinCode("");
-    setJoinError(null);
-    if (!orgId || !detail?.members[0]) {
-      setJoinError("Add an agent to this room first (Agents → Issue join code).");
-      return;
-    }
-    try {
-      const res = await issueAgentJoinCode(orgId, detail.members[0].employee_id);
-      setJoinCode(res.code);
-    } catch {
-      setJoinError("Could not issue a join code. Check your role and try again.");
-    }
+  const slashMatches = useMemo(() => {
+    if (!message.startsWith("/")) return [];
+    const token = message.split(/\s/)[0]?.toLowerCase() ?? "";
+    if (message.includes(" ")) return [];
+    return SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().startsWith(token));
+  }, [message]);
+
+  const mentionMatches = useMemo(() => {
+    const match = /(?:^|\s)@([A-Za-z0-9._-]{0,24})$/.exec(message);
+    if (!match) return [];
+    const query = (match[1] ?? "").toLowerCase();
+    return (detail?.members ?? [])
+      .filter((m) => m.display_name.toLowerCase().replace(/\s+/g, "-").includes(query))
+      .slice(0, 5);
+  }, [detail?.members, message]);
+
+  const insertMention = (displayName: string) => {
+    const handle = displayName.replace(/\s+/g, "-");
+    setMessage((prev) => prev.replace(/@[A-Za-z0-9._-]*$/, `@${handle} `));
+    composerRef.current?.focus();
   };
+
+  const insertCodeSnippet = () => {
+    setMessage((prev) => `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}\`\`\`ts\n\n\`\`\``);
+    composerRef.current?.focus();
+  };
+
+  const filteredEvents = useMemo(() => {
+    if (timelineFilter === "all") return events;
+    if (timelineFilter === "messages") return events.filter((e) => e.type === "room.message");
+    if (timelineFilter === "tasks") return events.filter((e) => e.type.startsWith("task."));
+    return events.filter((e) => e.type.startsWith("lease."));
+  }, [events, timelineFilter]);
+
+  const inviteSnippet = useMemo(() => {
+    if (inviteAuthMode === "template") {
+      if (!quickConnectResult) {
+        return (
+          joinError ??
+          "Pick any Coding Agent or Daily-Work Bot template (Claude, Codex, Gemini, Muse, Grokbot, Cue) and click 1-Click Connect."
+        );
+      }
+      const conn = quickConnectResult.connection;
+      if (quickConnectResult.protocol === "mcp" && conn.mcp_json) {
+        return conn.mcp_json;
+      }
+      if (quickConnectResult.protocol === "acp" && conn.acp_config) {
+        return JSON.stringify(conn.acp_config, null, 2);
+      }
+      return JSON.stringify(
+        {
+          protocol: quickConnectResult.protocol,
+          employee_id: quickConnectResult.employee.id,
+          role: quickConnectResult.employee.role,
+          endpoint: conn.endpoint,
+          authorization: conn.auth_header,
+          a2a_agent_card_url: conn.a2a_agent_card_url,
+          rest_openapi_url: conn.rest_openapi_url,
+          ws_stream_url: conn.ws_stream_url,
+        },
+        null,
+        2,
+      );
+    }
+    if (!issuedSecret) {
+      return (
+        joinError ??
+        "Select an AI employee and click Issue Credential to generate a ready-to-use config."
+      );
+    }
+    if (inviteAuthMode === "pat") {
+      const mcpConfig = {
+        mcpServers: {
+          kumiro: {
+            url: `${CONSOLE_API_URL.replace(/\/+$/, "")}/mcp`,
+            headers: {
+              Authorization: `Bearer ${issuedSecret}`,
+            },
+          },
+        },
+      };
+      return JSON.stringify(mcpConfig, null, 2);
+    }
+    return AGENT_BRANDS[inviteAgent].mcpSnippet(issuedSecret, detail?.room.name ?? "Room");
+  }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError, quickConnectResult]);
+
+  const presenceMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of detail?.presence ?? []) {
+      map.set(p.employee_id, p.state);
+    }
+    return map;
+  }, [detail?.presence]);
+
+  const activeLeases = useMemo(() => leases.filter((l) => l.status === "active"), [leases]);
+  const onlineMembersCount = useMemo(
+    () => (detail?.presence ?? []).filter((p) => p.state === "online").length,
+    [detail?.presence],
+  );
+  const activeTasksCount = useMemo(
+    () => tasks.filter((tk) => tk.state !== "COMPLETED" && tk.state !== "CANCELED").length,
+    [tasks],
+  );
 
   if (!activeRoomId) {
     return (
       <div className="p-6">
         <EmptyState
           title="No rooms yet"
-          description="Create your first room to connect MCP agents and coordinate file leases."
+          description="Create your first room to coordinate coding agents and daily-work bots in real time."
           action={
             <button
               type="button"
@@ -256,12 +575,20 @@ export function RoomPage() {
     );
   }
 
-  if (!loading && !detail && loadError) {
+  if (loading) {
+    return (
+      <div className="p-6">
+        <SkeletonRows rows={6} />
+      </div>
+    );
+  }
+
+  if (!detail) {
     return (
       <div className="p-6">
         <EmptyState
-          title="This room could not be loaded"
-          description={loadError}
+          title={loadError ?? "Room unavailable"}
+          description="Verify your session and workspace permissions, then retry."
           action={
             <button
               type="button"
@@ -276,433 +603,764 @@ export function RoomPage() {
     );
   }
 
-  if (loading || !detail) {
-    return (
-      <div className="p-6">
-        <SkeletonRows rows={6} />
-      </div>
-    );
-  }
-
   const isPaused = detail.room.status === "paused";
-  const inviteSnippet = joinCode
-    ? AGENT_BRANDS[inviteAgent].mcpSnippet(joinCode, detail.room.name)
-    : (joinError ?? "Issuing a one-time join code…");
+  const wsMeta = socketBadgeMeta(wsStatus);
 
   return (
-    <div className="flex h-[calc(100vh-3.5rem)] flex-col overflow-hidden">
-      {/* Room Sub-header */}
+    <div className="flex h-[calc(100dvh-3.5rem)] flex-col overflow-hidden">
+      {/* Room Command Center Sub-header + Operations HUD */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <Hash className="h-4 w-4 text-[var(--k-accent)]" />
-          <h1 className="text-[15px] font-semibold text-[var(--k-text)]">{detail.room.name}</h1>
-          <Badge tone={isPaused ? "danger" : "success"}>
-            {isPaused ? "PAUSED" : "LIVE STREAM"}
-          </Badge>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1.5">
+            <Hash className="h-4 w-4 text-[var(--k-text-muted)]" />
+            <h1 className="text-[15px] font-semibold text-[var(--k-text)]">{detail.room.name}</h1>
+          </div>
+
+          <button
+            type="button"
+            onClick={reconnectNow}
+            title="Click to reconnect WebSocket stream"
+            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)]"
+          >
+            {wsStatus === "live" ? (
+              <Wifi className="h-3 w-3 text-[var(--k-success)]" />
+            ) : (
+              <WifiOff className="h-3 w-3 text-[var(--k-warning)]" />
+            )}
+            <span>{wsMeta.label}</span>
+          </button>
+
+          {isPaused && <Badge tone="danger">PAUSED</Badge>}
+
+          {/* Compact Operations HUD */}
+          <div className="hidden items-center gap-2 border-l border-[var(--k-border)] pl-2.5 font-mono text-[11px] text-[var(--k-text-muted)] md:flex">
+            <span>{onlineMembersCount} online</span>
+            <span>·</span>
+            <span>{activeTasksCount} active tasks</span>
+            <span>·</span>
+            <span>{activeLeases.length} leases</span>
+          </div>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleTogglePause()}
+            onClick={() => openInviteModal()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
           >
-            {isPaused ? (
-              <Play className="h-3.5 w-3.5 text-[var(--k-success)]" />
-            ) : (
-              <Pause className="h-3.5 w-3.5 text-[var(--k-warning)]" />
-            )}
-            {isPaused ? "Resume room" : "Pause room"}
+            <UserPlus className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+            Connect Agent
           </button>
+
           <button
             type="button"
-            onClick={() => void openInviteModal()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+            onClick={() => void handleTogglePause()}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-semibold transition-colors ${
+              isPaused
+                ? "border-[var(--k-success)]/50 bg-[var(--k-success)]/15 text-[var(--k-success)]"
+                : "border-[var(--k-danger)]/40 bg-[var(--k-danger)]/10 text-[var(--k-danger)] hover:bg-[var(--k-danger)]/20"
+            }`}
           >
-            <UserPlus className="h-3.5 w-3.5" />
-            Invite agent
+            {isPaused ? (
+              <>
+                <Play className="h-3.5 w-3.5" />
+                Resume Room
+              </>
+            ) : (
+              <>
+                <ShieldAlert className="h-3.5 w-3.5" />
+                Emergency Stop
+              </>
+            )}
           </button>
         </div>
       </div>
 
-      {/* Mobile Tab Bar (< lg) */}
-      <div className="grid grid-cols-3 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[12.5px] font-medium lg:hidden">
+      {/* Mobile Tab Switcher */}
+      <div className="flex border-b border-[var(--k-border)] bg-[var(--k-surface)] lg:hidden">
         {(
           [
-            ["timeline", "Timeline"],
-            ["agents", `${t.console.roomAgents} (${detail.members.length})`],
-            ["panel", `Tasks / Leases`],
+            { id: "timeline", label: "Timeline" },
+            { id: "agents", label: `Agents (${detail.members.length})` },
+            { id: "panel", label: `Inspector (${activeTasksCount})` },
           ] as const
-        ).map(([key, label]) => (
+        ).map((tab) => (
           <button
-            key={key}
+            key={tab.id}
             type="button"
-            onClick={() => setMobileTab(key)}
-            className={`py-2.5 ${
-              mobileTab === key
+            onClick={() => setMobileTab(tab.id)}
+            className={`flex-1 py-2 text-[12px] font-medium ${
+              mobileTab === tab.id
                 ? "border-b-2 border-[var(--k-accent)] text-[var(--k-accent)]"
                 : "text-[var(--k-text-muted)]"
             }`}
           >
-            {label}
+            {tab.label}
           </button>
         ))}
       </div>
 
-      {/* 3-Column Desktop Layout */}
+      {/* Main 3-Column Command Center Workspace */}
       <div className="grid min-h-0 flex-1 lg:grid-cols-12">
-        {/* Left: Agents in Room */}
+        {/* Left: Active Room Roster */}
         <aside
-          className={`min-h-0 overflow-y-auto border-r border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3.5 lg:col-span-3 lg:block ${
-            mobileTab === "agents" ? "block" : "hidden"
+          className={`min-h-0 flex-col border-r border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3 lg:col-span-2 lg:flex ${
+            mobileTab === "agents" ? "flex" : "hidden"
           }`}
         >
-          <div className="mb-3 flex items-center justify-between">
-            <span className="font-mono text-[11px] tracking-wider text-[var(--k-text-muted)] uppercase">
-              {t.console.roomAgents}
+          <div className="mb-2 flex items-center justify-between px-1">
+            <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[var(--k-text-muted)]">
+              Room Agents ({detail.members.length})
             </span>
-            <Badge tone="neutral">{detail.members.length}</Badge>
+            <button
+              type="button"
+              onClick={() => void refreshSidePanels()}
+              title="Refresh room roster"
+              className="text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
           </div>
-          <div className="space-y-2">
-            {detail.members.map((m) => {
-              const brandId = resolveAgentBrandId(m.display_name);
-              const status = presenceMap.get(m.employee_id) ?? "idle";
-              return (
-                <div
-                  key={m.employee_id}
-                  onClick={() => setMessage((prev) => `${prev}@${m.display_name} `)}
-                  className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 transition-colors hover:border-[var(--k-accent-border)]"
-                >
-                  <AgentBadgeAvatar brandId={brandId} size={32} status={status} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-[var(--k-text)]">
-                      {m.display_name}
+          <div className="flex-1 space-y-1.5 overflow-y-auto">
+            {detail.members.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--k-border)] p-3 text-[12px] text-[var(--k-text-muted)]">
+                No agents in this room yet.
+              </div>
+            ) : (
+              detail.members.map((member) => {
+                const brandId = resolveAgentBrandId(member.display_name);
+                const memberPresence = presenceMap.get(member.employee_id) ?? "offline";
+                return (
+                  <div
+                    key={member.employee_id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-2"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <AgentBadgeAvatar brandId={brandId} size={22} />
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
+                          {member.display_name}
+                        </div>
+                        <div className="flex items-center gap-1 font-mono text-[10px] text-[var(--k-text-muted)]">
+                          <span
+                            className={`inline-block h-1.5 w-1.5 rounded-full ${
+                              memberPresence === "online"
+                                ? "bg-[var(--k-success)]"
+                                : memberPresence === "away"
+                                  ? "bg-[var(--k-warning)]"
+                                  : "bg-[var(--k-text-muted)]/50"
+                            }`}
+                          />
+                          <span>{memberPresence}</span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="font-mono text-[10.5px] text-[var(--k-text-muted)] uppercase">
-                      {status}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openInviteModal(member.employee_id)}
+                      title={`Issue token for ${member.display_name}`}
+                      className="rounded-lg p-1 text-[var(--k-text-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-accent)]"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                    </button>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </aside>
 
-        {/* Center: Live Timeline + Composer */}
+        {/* Center: Real-time Event Timeline + Pro Composer */}
         <section
-          className={`flex min-h-0 flex-col lg:col-span-5 lg:flex ${
+          className={`min-h-0 flex-col lg:col-span-6 lg:flex ${
             mobileTab === "timeline" ? "flex" : "hidden"
           }`}
         >
-          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">
-            {events.map((ev) => {
-              const isAgent = ev.actor_type === "agent";
-              const isSystem = ev.actor_type === "system";
-              const brandId = resolveAgentBrandId(ev.actor_name ?? ev.actor_id);
-              return (
-                <div
-                  key={ev.id}
-                  className={`rounded-2xl border p-3.5 ${
-                    isSystem
-                      ? "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
-                      : "border-[var(--k-border)] bg-[var(--k-surface)]"
+          {/* Timeline Filter Bar */}
+          <div className="flex items-center justify-between border-b border-[var(--k-border)] bg-[var(--k-surface)]/50 px-4 py-1.5">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: "all", label: `All (${events.length})` },
+                  { id: "messages", label: "Messages" },
+                  { id: "tasks", label: "Tasks" },
+                  { id: "leases", label: "Leases" },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setTimelineFilter(f.id)}
+                  className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                    timelineFilter === f.id
+                      ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                      : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                      {isAgent ? (
-                        <AgentBadgeAvatar brandId={brandId} size={22} />
-                      ) : (
-                        <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--k-violet-soft)] font-mono text-[10px] font-semibold text-[var(--k-violet)]">
-                          {isSystem ? "SY" : "WO"}
-                        </span>
-                      )}
-                      <span className="min-w-0 text-[13px] font-semibold break-all text-[var(--k-text)]">
-                        {ev.actor_name ?? ev.actor_id}
-                      </span>
-                      <Badge tone={eventTone(ev.type)}>{ev.type}</Badge>
-                    </div>
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                      {ev.created_at && !Number.isNaN(Date.parse(ev.created_at))
-                        ? new Date(ev.created_at).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })
-                        : `#${ev.seq}`}
-                    </span>
-                  </div>
-                  {ev.body && (
-                    <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
-                      {ev.body}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <span className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
+              seq #{lastSeq}
+            </span>
+          </div>
+
+          {/* Scrollable Event Stream */}
+          <div className="flex-1 space-y-2.5 overflow-y-auto px-4 py-4">
+            {filteredEvents.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[var(--k-border)] p-8 text-center text-[13px] text-[var(--k-text-muted)]">
+                No events match this filter yet. Start the thread or run{" "}
+                <code className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[12px]">
+                  /task
+                </code>{" "}
+                below.
+              </div>
+            ) : (
+              filteredEvents.map((ev) => (
+                <RoomEventCard
+                  key={ev.id}
+                  event={ev}
+                  onInspectTasks={() => {
+                    setRightTab("tasks");
+                    setMobileTab("panel");
+                  }}
+                  onInspectLeases={() => {
+                    setRightTab("leases");
+                    setMobileTab("panel");
+                  }}
+                />
+              ))
+            )}
             <div ref={timelineEndRef} />
           </div>
 
-          {/* Composer */}
+          {/* Pro Composer with @mention & /slash autocomplete */}
           <form
             onSubmit={(e) => void handleSend(e)}
-            className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
+            className="relative border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
           >
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              {detail.members.slice(0, 3).map((m) => (
-                <button
-                  key={m.employee_id}
-                  type="button"
-                  onClick={() => setMessage((prev) => `${prev}@${m.display_name} `)}
-                  className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--k-text-muted)] hover:text-[var(--k-accent)]"
-                >
-                  @{m.display_name.split(" · ")[0]}
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => setMessage("/task ")}
-                className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--k-violet)]"
-              >
-                /task
-              </button>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
+            {slashMatches.length > 0 && (
+              <div className="mb-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1.5 shadow-lg">
+                {slashMatches.map((item) => (
+                  <button
+                    key={item.cmd}
+                    type="button"
+                    onClick={() => {
+                      setMessage(item.cmd);
+                      composerRef.current?.focus();
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-surface-hover)]"
+                  >
+                    <span className="font-mono font-semibold text-[var(--k-accent)]">
+                      {item.cmd.trim()}
+                    </span>
+                    <span className="text-[var(--k-text-muted)]">{item.hint}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {mentionMatches.length > 0 && (
+              <div className="mb-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1.5 shadow-lg">
+                {mentionMatches.map((m) => (
+                  <button
+                    key={m.employee_id}
+                    type="button"
+                    onClick={() => insertMention(m.display_name)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-surface-hover)]"
+                  >
+                    <Bot className="h-3.5 w-3.5 text-[var(--k-violet)]" />
+                    <span className="font-medium text-[var(--k-text)]">{m.display_name}</span>
+                    <span className="ml-auto font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                      {presenceMap.get(m.employee_id) ?? "offline"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 focus-within:border-[var(--k-accent)]">
+              <textarea
+                ref={composerRef}
+                rows={2}
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
-                placeholder={t.console.composerPlaceholder}
-                className="min-w-0 flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                onKeyDown={handleComposerKeyDown}
+                disabled={isPaused || sending}
+                placeholder={
+                  isPaused
+                    ? "Room is paused. Resume room to send messages."
+                    : "Message room… (Enter to send · Shift+Enter newline · /task · @agent)"
+                }
+                className="max-h-36 min-h-[2.75rem] w-full resize-none bg-transparent text-[13.5px] text-[var(--k-text)] outline-none placeholder:text-[var(--k-text-muted)] disabled:opacity-50"
               />
-              <button
-                type="submit"
-                disabled={sending || !message.trim()}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{t.console.send}</span>
-              </button>
+              <div className="flex items-center justify-between border-t border-[var(--k-border)]/70 pt-2">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setMessage((m) => (m.startsWith("/task ") ? m : `/task ${m}`))}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+                  >
+                    <Terminal className="h-3 w-3" />
+                    /task
+                  </button>
+                  <button
+                    type="button"
+                    onClick={insertCodeSnippet}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+                  >
+                    <Code2 className="h-3 w-3" />
+                    Code
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isPaused || sending || !message.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-45"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Send
+                </button>
+              </div>
             </div>
           </form>
         </section>
 
-        {/* Right: Tasks Kanban / DAG / Leases */}
+        {/* Right: 5-Tab Command Center Inspector */}
         <aside
-          className={`flex min-h-0 flex-col border-l border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 lg:col-span-4 lg:flex ${
+          className={`min-h-0 flex-col border-l border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 lg:col-span-4 lg:flex ${
             mobileTab === "panel" ? "flex" : "hidden"
           }`}
         >
-          <div className="flex items-center gap-1 border-b border-[var(--k-border)] p-2">
+          <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[var(--k-border)] px-2 pt-2">
             {(
               [
-                ["tasks", `${t.console.roomTasks} (${tasks.length})`],
-                ["dag", "DAG"],
-                ["leases", `${t.console.roomLeases} (${leases.length})`],
+                { id: "tasks", label: `Tasks (${tasks.length})`, icon: Workflow },
+                { id: "dag", label: "DAG", icon: GitBranch },
+                { id: "leases", label: `Leases (${activeLeases.length})`, icon: Lock },
+                { id: "memory", label: `Memory (${memory.length})`, icon: Brain },
+                { id: "agents", label: "Roster", icon: Users },
               ] as const
-            ).map(([tabKey, label]) => (
-              <button
-                key={tabKey}
-                type="button"
-                onClick={() => setRightTab(tabKey)}
-                className={`flex-1 rounded-lg py-1.5 text-[12px] font-medium ${
-                  rightTab === tabKey
-                    ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                    : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+            ).map((tab) => {
+              const Icon = tab.icon;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRightTab(tab.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-[11.5px] font-medium transition-colors ${
+                    rightTab === tab.id
+                      ? "border-[var(--k-accent)] text-[var(--k-accent)]"
+                      : "border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
             {rightTab === "tasks" && (
-              <div className="space-y-2.5">
+              <>
+                {playbooks.length > 0 && (
+                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5">
+                    <div className="mb-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[var(--k-text-muted)]">
+                      1-Click Room Playbooks
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {playbooks.map((pb) => (
+                        <button
+                          key={pb.id}
+                          type="button"
+                          disabled={runningPlaybookId !== null}
+                          onClick={() => void handleRunPlaybook(pb.id)}
+                          title={pb.description}
+                          className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
+                        >
+                          {runningPlaybookId === pb.id ? "Launching…" : pb.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {tasks.length === 0 ? (
-                  <EmptyState
-                    title="No tasks in this room"
-                    description="Type /task in the composer or create a task in the Tasks tab."
-                  />
+                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                    No tasks in this room yet. Type{" "}
+                    <code className="font-mono text-[11.5px]">/task ...</code> or launch a playbook
+                    above.
+                  </div>
                 ) : (
                   tasks.map((task) => (
                     <div
                       key={task.id}
-                      onClick={() => void navigate(`${CONSOLE_URL}/tasks`)}
-                      className="cursor-pointer rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 hover:border-[var(--k-accent-border)]"
+                      className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                          {task.id}
-                        </span>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-[13px] font-semibold text-[var(--k-text)]">
+                          {task.title}
+                        </div>
                         <Badge
                           tone={
                             task.state === "COMPLETED"
                               ? "success"
-                              : task.state === "AWAITING_APPROVAL"
-                                ? "warning"
-                                : task.state === "IN_PROGRESS"
-                                  ? "accent"
-                                  : "neutral"
+                              : task.state === "FAILED" || task.state === "BLOCKED"
+                                ? "danger"
+                                : "violet"
                           }
                         >
                           {task.state}
                         </Badge>
                       </div>
-                      <div className="mt-1.5 text-[13px] font-medium text-[var(--k-text)]">
-                        {task.title}
+                      <div className="mt-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
+                        {task.id}
                       </div>
+                    </div>
+                  ))
+                )}
+              </>
+            )}
+
+            {rightTab === "dag" && (
+              <div className="space-y-2">
+                {graph.nodes.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                    No task dependency graph in this room yet.
+                  </div>
+                ) : (
+                  graph.nodes.map((node) => (
+                    <div
+                      key={node.id}
+                      className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
+                          {node.title}
+                        </div>
+                        <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                          {node.key}
+                        </div>
+                      </div>
+                      <Badge tone={node.state === "COMPLETED" ? "success" : "neutral"}>
+                        {node.state}
+                      </Badge>
                     </div>
                   ))
                 )}
               </div>
             )}
 
-            {rightTab === "dag" && (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2 text-[12px] text-[var(--k-text-muted)]">
-                  <Workflow className="h-4 w-4 text-[var(--k-violet)]" />
-                  Live dependency graph ({graph.nodes.length} nodes · {graph.edges.length} edges)
-                </div>
-                <div className="space-y-2">
-                  {graph.nodes.map((node) => {
-                    const deps = graph.edges.filter((e) => e.to === node.id).map((e) => e.from);
-                    return (
-                      <div
-                        key={node.id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono text-[11.5px] font-semibold text-[var(--k-accent)]">
-                            {node.key}
-                          </span>
-                          <Badge tone={node.state === "COMPLETED" ? "success" : "violet"}>
-                            {node.state}
-                          </Badge>
-                        </div>
-                        <div className="mt-1 text-[12.5px] text-[var(--k-text)]">{node.title}</div>
-                        {deps.length > 0 && (
-                          <div className="mt-2 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                            Depends on: {deps.join(", ")}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {rightTab === "leases" && (
-              <div className="space-y-2.5">
-                {leases.length === 0 ? (
-                  <EmptyState
-                    title="No active file leases"
-                    description="When an agent locks files for editing, TTL leases appear here in real time."
-                  />
+              <>
+                {activeLeases.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                    No active file leases. Agents acquire leases before editing code paths.
+                  </div>
                 ) : (
-                  leases.map((lease) => {
+                  activeLeases.map((lease) => {
                     const ttl = formatTtl(lease.expires_at, nowMs);
-                    const brand = resolveAgentBrandId(lease.employee_name);
                     return (
                       <div
                         key={lease.lease_id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3.5"
+                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <AgentBadgeAvatar brandId={brand} size={24} status="working" />
-                            <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
-                              {lease.employee_name}
-                            </span>
-                          </div>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                              ttl.urgent
-                                ? "bg-[var(--k-warning-soft)] text-[var(--k-warning)]"
-                                : "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                            }`}
-                          >
-                            <Lock className="h-3 w-3" />
-                            {ttl.label}
+                          <span className="font-mono text-[12px] font-medium text-[var(--k-text)]">
+                            {lease.paths.join(", ")}
                           </span>
+                          <Badge tone={ttl.urgent ? "danger" : "accent"}>{ttl.label}</Badge>
                         </div>
-                        <div className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                          <GitBranch className="h-3 w-3" />
-                          {lease.repo} · {lease.task_id}
-                        </div>
-                        <div className="mt-2 space-y-1">
-                          {lease.paths.map((p) => (
-                            <div
-                              key={p}
-                              className="truncate rounded-lg bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
-                            >
-                              {p}
-                            </div>
-                          ))}
+                        <div className="mt-1 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                          Holder: {lease.employee_name || lease.employee_id}
                         </div>
                       </div>
                     );
                   })
                 )}
+              </>
+            )}
+
+            {rightTab === "memory" && (
+              <>
+                {memory.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                    Shared room memory is empty. Agents write durable decisions via{" "}
+                    <code className="font-mono text-[11.5px]">room_memory_put</code>.
+                  </div>
+                ) : (
+                  memory.map((entry) => (
+                    <div
+                      key={entry.key}
+                      className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
+                    >
+                      <div className="font-mono text-[11.5px] font-semibold text-[var(--k-accent)]">
+                        {entry.key}
+                      </div>
+                      <div className="mt-1 text-[12.5px] text-[var(--k-text-secondary)]">
+                        {entry.value}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </>
+            )}
+
+            {rightTab === "agents" && (
+              <div className="space-y-2">
+                {inviteCandidates.map((cand) => (
+                  <div
+                    key={cand.id}
+                    className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2"
+                  >
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[var(--k-text)]">
+                        {cand.name}
+                      </div>
+                      <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                        {cand.inRoom ? "In room" : "Workspace employee"} · {cand.id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openInviteModal(cand.id)}
+                      className="rounded-lg border border-[var(--k-border-strong)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                    >
+                      Connect
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>
         </aside>
       </div>
 
-      {/* Invite Agent Modal */}
+      {/* Connect Agent Modal (Wave 5: 1-Click Bot Templates + Existing Employee PAT / Join Code) */}
       <Modal
         open={inviteOpen}
         onClose={() => setInviteOpen(false)}
-        title={`Invite an agent to #${detail.room.name}`}
-        subtitle="Pick your MCP tool and run this short-lived join command."
-        maxWidth="max-w-xl"
+        title="Connect an Agent or Daily-Work Bot"
+        subtitle="Onboard a new bot in 1 click or issue a zero-trust credential for an existing AI employee."
       >
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {AGENT_BRAND_LIST.slice(0, 4).map((a) => (
+        <div className="space-y-4">
+          {/* Mode Switcher */}
+          <div className="grid grid-cols-3 gap-2">
             <button
-              key={a.id}
               type="button"
-              onClick={() => setInviteAgent(a.id)}
-              className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-center ${
-                inviteAgent === a.id
+              onClick={() => {
+                setInviteAuthMode("template");
+                setIssuedSecret("");
+                setQuickConnectResult(null);
+                setJoinError(null);
+              }}
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+                inviteAuthMode === "template"
                   ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
                   : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
               }`}
             >
-              <span style={{ color: a.accent }}>
-                <AgentLogo id={a.id} size={20} />
-              </span>
-              <span className="text-[12px] font-medium">{a.name}</span>
+              <div className="font-semibold">1-Click Template</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                Claude, Codex, Muse, Grokbot, Cue
+              </div>
             </button>
-          ))}
-        </div>
-
-        <div className="mt-4 rounded-xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-              <Terminal className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-              Code: <strong className="text-[var(--k-accent)]">{joinCode}</strong>
-            </span>
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard?.writeText(inviteSnippet);
-                setCopiedInvite(true);
-                window.setTimeout(() => setCopiedInvite(false), 1500);
+                setInviteAuthMode("pat");
+                setIssuedSecret("");
+                setQuickConnectResult(null);
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+                inviteAuthMode === "pat"
+                  ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
+                  : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
+              }`}
             >
-              {copiedInvite ? (
-                <Check className="h-3 w-3 text-[var(--k-success)]" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              {copiedInvite ? "Copied" : "Copy"}
+              <div className="font-semibold">Existing Bot PAT</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                MCP, ACP, REST v1 & A2A
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setInviteAuthMode("joincode");
+                setIssuedSecret("");
+                setQuickConnectResult(null);
+              }}
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+                inviteAuthMode === "joincode"
+                  ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
+                  : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
+              }`}
+            >
+              <div className="font-semibold">Join Code</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                10-min CLI bridge code
+              </div>
             </button>
           </div>
-          <pre className="m-0 overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-accent)]">
-            <code>{inviteSnippet}</code>
+
+          {inviteAuthMode === "template" ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                {botTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedTemplateId(tpl.id);
+                      setSelectedProtocol(tpl.defaultProtocol);
+                      setQuickConnectResult(null);
+                    }}
+                    className={`rounded-xl border px-3 py-2 text-left ${
+                      selectedTemplateId === tpl.id
+                        ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)]"
+                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
+                        {tpl.name}
+                      </span>
+                      <span className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[var(--k-text-muted)]">
+                        {tpl.category === "daily_work" ? "daily" : tpl.category}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--k-text-muted)]">
+                      {tpl.tagline}
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              {activeTemplate && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]">
+                      Bot Display Name
+                    </label>
+                    <input
+                      type="text"
+                      value={templateBotName}
+                      onChange={(e) => setTemplateBotName(e.target.value)}
+                      placeholder={activeTemplate.name}
+                      className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]">
+                      Gateway Protocol
+                    </label>
+                    <select
+                      value={selectedProtocol}
+                      onChange={(e) => setSelectedProtocol(e.target.value as GatewayProtocol)}
+                      className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    >
+                      {activeTemplate.supportedProtocols.map((p) => (
+                        <option key={p} value={p}>
+                          {p.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Employee Picker (UX-03 fix) */}
+              <div>
+                <label className="block text-[12px] font-medium text-[var(--k-text-secondary)]">
+                  Target AI Employee
+                </label>
+                <select
+                  value={inviteEmployeeId}
+                  onChange={(e) => {
+                    setInviteEmployeeId(e.target.value);
+                    setIssuedSecret("");
+                    setJoinError(null);
+                  }}
+                  className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                >
+                  {inviteCandidates.length === 0 ? (
+                    <option value="">No active employees available</option>
+                  ) : (
+                    inviteCandidates.map((cand) => (
+                      <option key={cand.id} value={cand.id}>
+                        {cand.name} {cand.inRoom ? "(in room)" : "(workspace)"}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              {/* Agent Client Picker */}
+              <div className="flex flex-wrap gap-1.5">
+                {AGENT_BRAND_LIST.map((brand) => (
+                  <button
+                    key={brand.id}
+                    type="button"
+                    onClick={() => setInviteAgent(brand.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] ${
+                      inviteAgent === brand.id
+                        ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
+                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
+                    }`}
+                  >
+                    <AgentLogo id={brand.id} size={14} />
+                    {brand.name}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={
+                issuingSecret ||
+                (inviteAuthMode === "template" ? !activeTemplate : !inviteEmployeeId)
+              }
+              onClick={() => void handleIssueCredential()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {issuingSecret
+                ? "Provisioning…"
+                : inviteAuthMode === "template"
+                  ? "1-Click Connect Bot"
+                  : inviteAuthMode === "pat"
+                    ? "Issue Scoped Bot PAT"
+                    : "Issue One-Time Join Code"}
+            </button>
+            {issuedSecret && (
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(inviteSnippet);
+                  setCopiedInvite(true);
+                  window.setTimeout(() => setCopiedInvite(false), 1800);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] px-3 py-2 text-[12px] text-[var(--k-text)]"
+              >
+                {copiedInvite ? (
+                  <Check className="h-3.5 w-3.5 text-[var(--k-success)]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedInvite ? "Copied" : "Copy config"}
+              </button>
+            )}
+          </div>
+
+          <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[#06080f] p-3 font-mono text-[11.5px] leading-5 text-[#e2e8f0]">
+            {inviteSnippet}
           </pre>
         </div>
       </Modal>

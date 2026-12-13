@@ -116,6 +116,26 @@
     {
       "name": "0029_oauth_pending_logins.sql",
       "sha256": "dc98a2b2570fa8c92c52f9254127493667ccc6b3add3b3d80790c5c8bb1f1a26"
+    },
+    {
+      "name": "0030_core_integrity_and_indexes.sql",
+      "sha256": "a1c35fb9dbab5ec0af789189a1cce61d4dc7fa3d9ecc56b43c346cb1c4a5b6c6"
+    },
+    {
+      "name": "0031_universal_gateway_tokens_webhooks_a2a.sql",
+      "sha256": "3ef91184350f36db1f3e2ebfa3330d7714269e647955d275c88d215dcc948256"
+    },
+    {
+      "name": "0032_human_memberships_and_email_otp.sql",
+      "sha256": "5f1dcbf746c44d5e3701b5e392f8a71d4f84555ca431e6a9039efe78147d261b"
+    },
+    {
+      "name": "0033_v7_audit_hardening.sql",
+      "sha256": "e27d758fa6e72ff6c1f54c2d9453f55d4758c9bd42b94d7fdfb076c3c2ffdf56"
+    },
+    {
+      "name": "0034_v7_v6_compat_and_hardening.sql",
+      "sha256": "aadd4b78bfb5e274f04b10f186a2003aa2dcf95c00f988da7738c931b48b2c9e"
     }
   ]
 }

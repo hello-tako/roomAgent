@@ -1,0 +1,101 @@
+name: deploy-staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_surfaces:
+        description: "Deploy staging surfaces (api, landing, web, admin)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - api
+          - landing
+          - web
+          - admin
+      dry_run:
+        description: "Dry-run only (bundle & config check without pushing to Cloudflare)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  staging-preflight-and-deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Guard allowed staging branches
+        run: |
+          case "${GITHUB_REF}" in
+            refs/heads/main|refs/heads/v7/*)
+              echo "Allowed staging deploy ref: ${GITHUB_REF}"
+              ;;
+            *)
+              echo "Ref ${GITHUB_REF} is not allowed for staging deploy (must be main or v7/*)." >&2
+              exit 1
+              ;;
+          esac
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify immutable invariants, D1 manifest, typecheck & tests
+        run: |
+          node handoff/c1-a2/operator/secret-safety.mjs
+          node handoff/c1-a2/operator/c1-runner.mjs --verify-bundle
+          python3 scripts/d1_preflight.py manifest
+          python3 scripts/d1_preflight.py config
+          python3 scripts/test-migrations.py
+          pnpm typecheck
+          pnpm test
+      - name: Build Kumiro staging frontend surfaces
+        env:
+          VITE_BRAND_ENV: staging-kumiro
+          VITE_ENABLE_SIGNUP: "true"
+        run: |
+          pnpm --filter @ai-company/landing build
+          pnpm --filter @ai-company/web build
+          pnpm --filter @ai-company/admin build
+      - name: Apply staging D1 migrations before API deploy
+        if: ${{ inputs.dry_run == false && (inputs.deploy_surfaces == 'all' || inputs.deploy_surfaces == 'api') }}
+        env:
+          # Uses a staging-scoped Cloudflare API token stored in GitHub Environment secrets
+          # (Cloudflare Workers deploy does not support GitHub OIDC federation directly).
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_STAGING_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          pnpm --filter @ai-company/api exec wrangler d1 migrations apply kumiro-db --remote --config wrangler.kumiro.staging.jsonc
+      - name: Deploy or dry-run staging Workers (never touches prod or legacy apps/api/wrangler.jsonc)
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_STAGING_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          TARGETS="${{ inputs.deploy_surfaces }}"
+          if [ "$TARGETS" = "all" ]; then
+            APPS="api landing web admin"
+          else
+            APPS="$TARGETS"
+          fi
+          for app in $APPS; do
+            CFG="../$app/wrangler.kumiro.staging.jsonc"
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config "$CFG" --outdir "$RUNNER_TEMP/staging-$app"
+            else
+              pnpm --filter @ai-company/api exec wrangler deploy --config "$CFG"
+            fi
+          done

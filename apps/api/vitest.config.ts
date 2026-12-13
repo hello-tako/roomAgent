@@ -22,6 +22,8 @@ export default defineConfig(async () => {
             // Enabled exclusively in this disposable Worker to test audited one-use RPC.
             PLATFORM_BREAK_GLASS: "enabled",
             LOCAL_PRODUCT_FIXTURE: "enabled",
+            // Enable V7 gateway routes in vitest; dedicated tests also verify V7_GATEWAY_ENABLED=0.
+            V7_GATEWAY_ENABLED: "1",
           },
         },
       }),

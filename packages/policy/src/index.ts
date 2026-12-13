@@ -13,16 +13,20 @@ export {
   type SystemRoleCode,
 } from "./role-templates";
 export {
+  HUMAN_ROLE_PERMISSIONS,
   actorPermissions,
   decideAuthorization,
+  isHumanWorkspaceRole,
   requiredPermission,
   rolesConflict,
   type ActorType,
   type AuthorityBlock,
   type AuthorityDecision,
   type AuthorityEmployee,
+  type AuthorityHumanMember,
   type AuthoritySnapshot,
   type AuthorizationCommand,
   type DecisionReason,
+  type HumanWorkspaceRole,
 } from "./authority";
 export { RECOVERY, recoverStalled, breakerAfter } from "./recovery-config";

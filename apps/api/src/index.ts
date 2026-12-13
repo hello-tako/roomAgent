@@ -2,7 +2,7 @@ import { registerKumiroBootstrapRoutes } from "./kumiro-bootstrap-route";
 import { accessConfig, verifyApplicationAccess } from "./access-jwt";
 import { registerWaitlist } from "./public-waitlist";
 import { registerPlatformAdmin } from "./platform-admin";
-import { controls, recordHealth } from "./platform-control";
+import { bumped, controls, digest, recordHealth } from "./platform-control";
 import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono } from "hono";
@@ -21,8 +21,18 @@ import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
+import { registerGatewayTokenRoutes } from "./gateway-auth";
+import { registerMcpOAuthRoutes } from "./mcp-oauth-route";
+import { registerWebhookRoutes } from "./webhooks-route";
+import { registerV1RestRoutes } from "./v1-rest-route";
+import { registerA2ARoutes } from "./a2a-route";
+import { registerAcpRoutes } from "./acp-route";
+import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
+import { registerEmailOtpRoutes } from "./email-otp-route";
+import { registerHumanMemberRoutes } from "./members-route";
+import { requireV7Gateway } from "./v7-flag";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
-import { checkFeature, checkResourceLimit, denialBody } from "./entitlements";
+import { checkResourceLimit, denialBody } from "./entitlements";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -104,15 +114,6 @@ app.use("*", async (c, next) => {
       );
     }
   }
-  if (identityPath?.[1]) {
-    const feature = /\/approve-merge$/.test(c.req.path)
-      ? "approve_merge"
-      : /\/rooms\/[^/]+\/memory(?:\/|$)/.test(c.req.path)
-        ? "room_memory"
-        : null;
-    const denial = feature ? await checkFeature(c.env, identityPath[1], feature) : null;
-    if (denial) return c.json(denialBody(requestId, denial), 402);
-  }
   const startedAt = Date.now();
   await next();
   await recordHttpRequest(c.env, {
@@ -159,7 +160,7 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
       404,
     );
   }
-  if (c.req.header("Upgrade") !== "websocket") {
+  if ((c.req.header("Upgrade") ?? "").toLowerCase() !== "websocket") {
     return c.json(
       {
         error: {
@@ -170,6 +171,26 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
       },
       426,
     );
+  }
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws", 60)) {
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many socket requests.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  const roomExists = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM rooms WHERE org_id = ? AND id = ? AND status = 'active'`,
+  )
+    .bind(orgId, roomId)
+    .first<{ ok: number }>();
+  if (!roomExists) {
+    return c.json(notFoundBody(requestId, "Room was not found."), 404);
   }
   const stub = c.env.ROOM.getByName(`room:${orgId}:${roomId}`);
   return stub.fetch(c.req.raw);
@@ -417,6 +438,12 @@ app.post("/orgs/:orgId/join", async (c) => {
   }
   const record = body as Record<string, unknown>;
   const employeeId = record.employee_id;
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
+    return c.json(
+      { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
+      429,
+    );
+  }
   const code = record.code;
   if (typeof employeeId !== "string" || !isId(employeeId, "emp")) {
     return c.json(notFoundBody(requestId, "Employee was not found."), 404);
@@ -424,10 +451,17 @@ app.post("/orgs/:orgId/join", async (c) => {
   if (typeof code !== "string" || !/^[0-9a-f]{64}$/.test(code)) {
     return c.json(invalidBody(requestId), 400);
   }
-  const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
-    excludeEmployeeId: employeeId,
-  });
-  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  const matchingCode = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM join_codes WHERE org_id = ? AND employee_id = ? AND code_hash = ?`,
+  )
+    .bind(orgId, employeeId, await sha256Hex(code))
+    .first<{ ok: number }>();
+  if (matchingCode) {
+    const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
+      excludeEmployeeId: employeeId,
+    });
+    if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  }
   const result = await c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).redeem({
     orgId,
     employeeId,
@@ -456,7 +490,7 @@ app.post("/orgs/:orgId/join", async (c) => {
 
 app.post("/join", async (c) => {
   const requestId = c.get("requestId");
-  if (!chargeAnonymousJoin()) {
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
     return c.json(
       {
         error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId },
@@ -473,7 +507,7 @@ app.post("/join", async (c) => {
 
 app.post("/j/:token", async (c) => {
   const requestId = c.get("requestId");
-  if (!chargeAnonymousJoin()) {
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
     return c.json(
       { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
       429,
@@ -519,7 +553,7 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
   if (!isId(orgId, "org") || !isId(employeeId, "emp")) {
     return c.json(notFoundBody(requestId, "Employee was not found."), 404);
   }
-  if (c.req.header("Upgrade") !== "websocket") {
+  if ((c.req.header("Upgrade") ?? "").toLowerCase() !== "websocket") {
     return c.json(
       {
         error: {
@@ -530,6 +564,26 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
       },
       426,
     );
+  }
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws", 60)) {
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many socket requests.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  const empExists = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM employees WHERE org_id = ? AND id = ? AND status = 'active'`,
+  )
+    .bind(orgId, employeeId)
+    .first<{ ok: number }>();
+  if (!empExists) {
+    return c.json(notFoundBody(requestId, "Employee was not found."), 404);
   }
   const stub = c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`);
   return stub.fetch(c.req.raw);
@@ -550,6 +604,35 @@ registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
+// H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
+for (const pattern of [
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-authorization-server",
+  "/oauth/mcp/*",
+  "/v1/*",
+  "/acp/*",
+  "/orgs/:orgId/tokens",
+  "/orgs/:orgId/tokens/*",
+  "/orgs/:orgId/webhooks",
+  "/orgs/:orgId/webhooks/*",
+  "/orgs/:orgId/inbound-hooks",
+  "/orgs/:orgId/inbound-hooks/*",
+  "/orgs/:orgId/a2a",
+  "/orgs/:orgId/acp",
+  "/orgs/:orgId/agents/:employeeId/.well-known/agent-card.json",
+]) {
+  app.use(pattern, requireV7Gateway);
+}
+
+registerGatewayTokenRoutes(app);
+registerMcpOAuthRoutes(app);
+registerWebhookRoutes(app);
+registerV1RestRoutes(app);
+registerA2ARoutes(app);
+registerAcpRoutes(app);
+registerBotAndPlaybookRoutes(app);
+registerEmailOtpRoutes(app);
+registerHumanMemberRoutes(app);
 
 app.notFound((c) =>
   c.json(
@@ -606,20 +689,15 @@ function invalidBody(requestId: string) {
   };
 }
 
-const joinCharges = new Map<string, { started: number; count: number }>();
-
-function chargeAnonymousJoin(): boolean {
-  const now = Date.now();
-  const current = joinCharges.get("join");
-  if (!current || now - current.started >= 10_000) {
-    joinCharges.set("join", { started: now, count: 1 });
-    return true;
-  }
-  if (current.count >= 20) {
-    return false;
-  }
-  current.count += 1;
-  return true;
+async function rateLimitedByIp(
+  db: D1Database,
+  cfIp: string | undefined,
+  prefix: string,
+  cap: number,
+): Promise<boolean> {
+  if (!cfIp) return false;
+  const ip = cfIp.split(",", 1)[0]?.trim() || "unknown";
+  return bumped(db, `${prefix}:${await digest(`${prefix}:${ip}`)}`, cap, 1);
 }
 
 async function joinCodeFromBody(c: {
@@ -703,5 +781,7 @@ export default {
     ctx.waitUntil(sweepRecovery(env, event.scheduledTime));
   },
   fetch: app.fetch.bind(app),
-  queue: handleQueue,
+  queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {
+    return handleQueue(batch, env, ctx);
+  },
 };

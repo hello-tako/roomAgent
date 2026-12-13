@@ -1,4 +1,5 @@
 import { isId } from "@ai-company/domain";
+import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
 
 export async function resolveHttpPrincipal(
   env: Env,
@@ -12,7 +13,19 @@ export async function resolveHttpPrincipal(
   actorType: "human" | "employee" | null;
   actorId: string | null;
 }> {
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  if (isGatewayBearerToken(token)) {
+    const gw = await resolveGatewayPrincipal(env, authorization, orgId, scope || undefined);
+    if (gw.decision === "ALLOW") {
+      return {
+        decision: "ALLOW",
+        reason: "ALLOWED",
+        actorType: gw.actorType,
+        actorId: gw.actorId,
+      };
+    }
+    return { decision: "DENY", reason: gw.reason, actorType: null, actorId: null };
+  }
   if (/^hum_[0-9a-f]{64}$/.test(token)) {
     const verified = await env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
       orgId,

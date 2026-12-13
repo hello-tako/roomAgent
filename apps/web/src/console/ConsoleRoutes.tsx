@@ -4,6 +4,8 @@ import { BillingPage, SettingsPage } from "./BillingAndSettingsPages";
 import { CheckoutPage } from "./CheckoutPage";
 import { ConsoleLayout } from "./ConsoleLayout";
 import { OnboardingPage } from "./OnboardingPage";
+import { OverviewPage } from "./OverviewPage";
+import { McpDeviceApprovePage, McpOAuthConsentPage } from "./McpOAuthConsentPage";
 import { ApprovalsPage, AuditPage, PullRequestsPage } from "./PullRequestsAndGovernancePages";
 import { RoomPage } from "./RoomPage";
 import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
@@ -16,9 +18,12 @@ export default function ConsoleRoutes() {
       <Route path="auth/callback" element={<AuthCallbackPage />} />
       <Route path="onboarding" element={<OnboardingPage />} />
       <Route path="checkout" element={<CheckoutPage />} />
+      <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
+      <Route path="device" element={<McpDeviceApprovePage />} />
 
       <Route element={<ConsoleLayout />}>
-        <Route index element={<Navigate to="rooms" replace />} />
+        <Route index element={<Navigate to="overview" replace />} />
+        <Route path="overview" element={<OverviewPage />} />
         <Route path="rooms" element={<RoomPage />} />
         <Route path="rooms/:roomId" element={<RoomPage />} />
         <Route path="tasks" element={<TasksPage />} />
@@ -30,7 +35,7 @@ export default function ConsoleRoutes() {
         <Route path="settings" element={<SettingsPage />} />
       </Route>
 
-      <Route path="*" element={<Navigate to="rooms" replace />} />
+      <Route path="*" element={<Navigate to="overview" replace />} />
     </Routes>
   );
 }

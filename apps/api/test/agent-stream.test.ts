@@ -369,7 +369,6 @@ describe("V2.3a agent real-time push stream", () => {
     expect(replacement.decision).toBe("ALLOW");
     const live = await connectStream(studio.org.id, a.employee.id, replacement.token!);
     try {
-      old.socket.send("pong");
       expect((await old.closed).code).toBe(4001);
       live.socket.send(JSON.stringify({ type: "ping" }));
       await vi.waitFor(() => expect(live.frames.some((frame) => frame.type === "pong")).toBe(true));

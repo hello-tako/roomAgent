@@ -62,7 +62,7 @@ export function tokenizeCommandTemplate(template: string): string[] {
 export function buildAgentArgv(
   template: string | readonly string[],
   promptFilePath: string,
-): { command: string; args: string[] } {
+): { command: string; args: string[]; useStdin: boolean } {
   const rawTokens =
     typeof template === "string" ? tokenizeCommandTemplate(template) : [...template];
   if (rawTokens.length === 0) {
@@ -78,10 +78,6 @@ export function buildAgentArgv(
     return token;
   });
 
-  if (!replaced) {
-    resolved.push(promptFilePath);
-  }
-
   const command = resolved[0];
   if (!command) {
     throw new Error("Agent command executable cannot be empty.");
@@ -90,6 +86,7 @@ export function buildAgentArgv(
   return {
     command,
     args: resolved.slice(1),
+    useStdin: !replaced,
   };
 }
 
@@ -157,6 +154,7 @@ export interface RunAgentOptions {
   cwd: string;
   timeoutMs: number;
   logFilePath: string;
+  stdinContent?: string;
   extraSecrets?: readonly string[];
   renewIntervalMs?: number;
   onRenewLease?: () => Promise<void>;
@@ -190,12 +188,16 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
     ...(options.envAllowlist ? { allowlist: options.envAllowlist } : {}),
   });
 
+  const hasStdin = options.stdinContent !== undefined;
   const child = spawn(options.command, [...options.args], {
     cwd: options.cwd,
     shell: false,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
     env: childEnv,
   });
+  if (hasStdin && child.stdin) {
+    child.stdin.end(options.stdinContent);
+  }
 
   const stdoutRedactor = createRedactingTransform(secrets);
   const stderrRedactor = createRedactingTransform(secrets);
