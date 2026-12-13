@@ -21,6 +21,12 @@ export const LANDING_ROUTES = [
 function discovery(site: string): Plugin {
   return {
     name: "kumiro-landing-discovery",
+    transformIndexHtml(html) {
+      if (/rel=["']canonical["']/i.test(html)) {
+        return html;
+      }
+      return html.replace("</head>", `    <link rel="canonical" href="${site}/" />\n  </head>`);
+    },
     generateBundle() {
       const urls = LANDING_ROUTES.map(
         (p) => `  <url><loc>${site}${p === "/" ? "/" : p}</loc></url>`,

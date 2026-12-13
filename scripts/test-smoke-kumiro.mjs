@@ -27,12 +27,12 @@ test("CLI ignores credentials and arbitrary URL overrides in default offline mod
       env: { MCP_URL: "https://not-a-target.invalid", ...example() },
       encoding: "utf8",
     });
-    assert.match(output, /OFFLINE fixture \(no network\): 6\/6/);
+    assert.match(output, /OFFLINE fixture \(no network\): 7\/7/);
     assert.match(output, /Authenticated MCP: not run/);
   }
 });
-test("public checks reject wrong canonical, weak HSTS, wrong redirect, Access lookalike, unhealthy backend, open MCP", async () => {
-  assert.equal((await publicChecks(urls, team, offlineTransport)).length, 6);
+test("public checks reject wrong canonical, broken SPA subroute, weak HSTS, wrong redirect, Access lookalike, broken console, unhealthy backend, open MCP", async () => {
+  assert.equal((await publicChecks(urls, team, offlineTransport)).length, 7);
   for (const [target, fn] of [
     [
       urls.SITE_URL + "/",
@@ -43,6 +43,10 @@ test("public checks reject wrong canonical, weak HSTS, wrong redirect, Access lo
             "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
           },
         }),
+    ],
+    [
+      urls.SITE_URL + "/pricing",
+      () => new R("Not found", { status: 404, headers: { "content-type": "text/html" } }),
     ],
     [
       urls.SITE_URL + "/",
@@ -66,8 +70,12 @@ test("public checks reject wrong canonical, weak HSTS, wrong redirect, Access lo
         }),
     ],
     [
-      urls.CONSOLE_URL + "/",
+      urls.ADMIN_URL + "/",
       () => new R(null, { status: 302, headers: { location: team + "/unrelated" } }),
+    ],
+    [
+      urls.CONSOLE_URL + "/",
+      () => new R(null, { status: 500, headers: { "content-type": "text/html" } }),
     ],
     [urls.API_URL + "/healthz", () => R.json({ ok: false })],
     [urls.API_URL + "/mcp", () => R.json({ ok: true })],
@@ -76,6 +84,10 @@ test("public checks reject wrong canonical, weak HSTS, wrong redirect, Access lo
       publicChecks(urls, team, (u, opts) => (target === u ? fn() : offlineTransport(u, opts))),
       /FAIL/,
     );
+  await assert.rejects(
+    publicChecks(urls, team, offlineTransport, { consoleRequiresAccess: true }),
+    /FAIL CONSOLE_URL/,
+  );
 });
 test("reject missing credentials and wildcard/path/PR outside designated fixture", () => {
   for (const [key, value] of [

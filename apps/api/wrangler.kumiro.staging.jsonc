@@ -4,6 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-10-08",
   "workers_dev": true,
+  "keep_vars": true,
   "routes": [{ "pattern": "api-staging.kumiro.dev", "custom_domain": true }],
   "vars": {
     "ENV": "staging-kumiro",

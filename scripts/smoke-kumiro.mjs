@@ -39,7 +39,18 @@ export function offlineTransport(url, { method, redirect, headers }) {
       status: 301,
       headers: { location: fixture.SITE_URL + u.pathname + u.search },
     });
-  if ([fixture.CONSOLE_URL, fixture.ADMIN_URL].includes(u.origin))
+  if (u.origin === fixture.SITE_URL && u.pathname === "/pricing")
+    return new globalThis.Response("<!doctype html><html><body>Pricing</body></html>", {
+      headers: {
+        "content-type": "text/html",
+        "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
+      },
+    });
+  if (u.origin === fixture.CONSOLE_URL && u.pathname === "/")
+    return new globalThis.Response("<!doctype html><html><body>Console</body></html>", {
+      headers: { "content-type": "text/html" },
+    });
+  if (u.origin === fixture.ADMIN_URL)
     return new globalThis.Response(null, {
       status: 302,
       headers: { location: fixtureTeam + "/cdn-cgi/access/login/" + u.hostname },
@@ -88,7 +99,8 @@ function redir(response, origin) {
     return false;
   }
 }
-export async function publicChecks(urls, accessTeam, get) {
+export async function publicChecks(urls, accessTeam, get, options = {}) {
+  const consoleRequiresAccess = options.consoleRequiresAccess === true;
   const report = [];
   const check = async (name, fn) => {
     try {
@@ -111,16 +123,29 @@ export async function publicChecks(urls, accessTeam, get) {
       canonical(await r.text(), urls.SITE_URL + "/")
     );
   });
+  await check("landing SPA subroute /pricing returns HTML", async () => {
+    const r = await get(urls.SITE_URL + "/pricing", requestOpts());
+    return r.status === 200 && /^text\/html\b/i.test(r.headers.get("content-type") || "");
+  });
   await check("www permanent redirect preserves path and query", async () => {
     const suffix = "/robots.txt?smoke=1",
       r = await get(wwwOrigin(urls.SITE_URL) + suffix, requestOpts());
     return r.status === 301 && r.headers.get("location") === urls.SITE_URL + suffix;
   });
-  for (const which of ["CONSOLE_URL", "ADMIN_URL"])
-    await check(which + " requires team Access login", async () => {
-      const r = await get(urls[which] + "/", requestOpts());
-      return r.status === 302 && redir(r, accessTeam);
-    });
+  await check(
+    consoleRequiresAccess
+      ? "CONSOLE_URL requires team Access login"
+      : "CONSOLE_URL serves public OAuth console HTML",
+    async () => {
+      const r = await get(urls.CONSOLE_URL + "/", requestOpts());
+      if (consoleRequiresAccess) return r.status === 302 && redir(r, accessTeam);
+      return r.status === 200 && /^text\/html\b/i.test(r.headers.get("content-type") || "");
+    },
+  );
+  await check("ADMIN_URL requires team Access login", async () => {
+    const r = await get(urls.ADMIN_URL + "/", requestOpts());
+    return r.status === 302 && redir(r, accessTeam);
+  });
   await check("public API health", async () => {
     const r = await get(urls.API_URL + "/healthz", requestOpts());
     const b = await r.json();
@@ -354,7 +379,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       v.live ? fetch : offlineTransport,
     );
     console.log(
-      `${v.live ? "LIVE" : "OFFLINE fixture (no network)"}: ${checks.length}/6 public routing assertions passed.`,
+      `${v.live ? "LIVE" : "OFFLINE fixture (no network)"}: ${checks.length}/7 public routing assertions passed.`,
     );
     if (cfg) {
       const auth = await authChecks(cfg);
