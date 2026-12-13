@@ -166,6 +166,50 @@ function buildOpenApiSpec(baseUrl: string): Record<string, unknown> {
           responses: { "200": { description: "Task transitioned" } },
         },
       },
+      "/v1/bot-templates": {
+        get: {
+          operationId: "listBotTemplates",
+          summary:
+            "List curated coding and daily-work bot templates (Claude, Codex, Gemini, Muse, Grokbot, Cue).",
+          responses: { "200": { description: "Curated bot templates" } },
+        },
+      },
+      "/v1/playbooks": {
+        get: {
+          operationId: "listPlaybooks",
+          summary: "List built-in daily-work and engineering room playbooks.",
+          responses: { "200": { description: "Built-in playbooks" } },
+        },
+      },
+      "/v1/orgs/{orgId}/bots/quick-connect": {
+        post: {
+          operationId: "quickConnectBot",
+          summary:
+            "One-click zero-trust bot onboarding: hires employee, assigns least-privilege role, joins room, and issues scoped PAT.",
+          parameters: [{ name: "orgId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "201": { description: "Bot provisioned with protocol connection bundle" } },
+        },
+      },
+      "/v1/orgs/{orgId}/rooms/{roomId}/playbooks/{playbookId}/run": {
+        post: {
+          operationId: "runRoomPlaybook",
+          summary:
+            "Execute a curated room playbook to create structured tasks/DAG and post kickoff announcement.",
+          parameters: [
+            { name: "orgId", in: "path", required: true, schema: { type: "string" } },
+            { name: "roomId", in: "path", required: true, schema: { type: "string" } },
+            { name: "playbookId", in: "path", required: true, schema: { type: "string" } },
+          ],
+          responses: { "201": { description: "Playbook tasks created" } },
+        },
+      },
+      "/acp/v1/capabilities": {
+        get: {
+          operationId: "getAcpCapabilities",
+          summary: "Discover Agent Client Protocol (ACP) 2-way JSON-RPC 2.0 gateway capabilities.",
+          responses: { "200": { description: "ACP capabilities" } },
+        },
+      },
     },
   };
 }

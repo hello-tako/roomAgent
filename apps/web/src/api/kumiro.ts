@@ -1379,3 +1379,103 @@ export async function listRoomMemoryEntries(
     return [];
   }
 }
+
+/* ---------- Wave 5: Bot Templates, Quick-Connect & Daily Playbooks ---------- */
+
+export type GatewayProtocol = "mcp" | "acp" | "a2a" | "rest" | "webhook" | "ws";
+
+export interface BotTemplateItem {
+  id: string;
+  name: string;
+  category: "coding" | "daily_work" | "universal";
+  tagline: string;
+  description: string;
+  defaultRole: string;
+  recommendedScopes: string[];
+  defaultProtocol: GatewayProtocol;
+  supportedProtocols: GatewayProtocol[];
+  capabilities: string[];
+}
+
+export interface RoomPlaybookItem {
+  id: string;
+  name: string;
+  category: "daily_work" | "engineering";
+  description: string;
+  recommendedTemplates: string[];
+  announcement: string;
+  steps: Array<{ key: string; title: string; objective: string; dependsOnKeys: string[] }>;
+}
+
+export interface QuickConnectBotResponse {
+  template_id: string;
+  employee: { id: string; display_name: string; status: string; role: string };
+  room_id: string | null;
+  token_id: string;
+  token: string;
+  token_prefix: string;
+  scopes: string[];
+  expires_at: string;
+  protocol: GatewayProtocol;
+  connection: {
+    protocol: string;
+    endpoint: string;
+    auth_header: string;
+    mcp_json?: string;
+    acp_config?: Record<string, unknown>;
+    a2a_agent_card_url?: string;
+    rest_openapi_url?: string;
+    ws_stream_url?: string;
+    webhook_endpoint?: string;
+  };
+}
+
+export function listBotTemplates(category?: "coding" | "daily_work" | "universal") {
+  const qs = category ? `?category=${encodeURIComponent(category)}` : "";
+  return requestJson<{ templates: BotTemplateItem[] }>(`/v1/bot-templates${qs}`, { auth: false });
+}
+
+export function quickConnectBot(
+  orgId: string,
+  input: {
+    template_id: string;
+    display_name?: string;
+    room_id?: string | null;
+    protocol?: GatewayProtocol;
+    expires_in_days?: number;
+  },
+) {
+  return requestJson<QuickConnectBotResponse>(
+    `/v1/orgs/${encodeURIComponent(orgId)}/bots/quick-connect`,
+    {
+      method: "POST",
+      body: input,
+    },
+  );
+}
+
+export function listPlaybooks(category?: "daily_work" | "engineering") {
+  const qs = category ? `?category=${encodeURIComponent(category)}` : "";
+  return requestJson<{ playbooks: RoomPlaybookItem[] }>(`/v1/playbooks${qs}`, { auth: false });
+}
+
+export function runRoomPlaybook(
+  orgId: string,
+  roomId: string,
+  playbookId: string,
+  context?: string,
+) {
+  return requestJson<{
+    playbook_id: string;
+    playbook_name: string;
+    room_id: string;
+    tasks: Array<{ key: string; task_id: string; title: string; state: string }>;
+    announcement_seq: number | null;
+  }>(
+    `/v1/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/playbooks/${encodeURIComponent(playbookId)}/run`,
+    {
+      method: "POST",
+      body: context ? { context } : {},
+    },
+  );
+}

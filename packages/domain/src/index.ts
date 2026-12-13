@@ -137,3 +137,20 @@ export {
 export { redactSecrets } from "./redact";
 
 export { BRAND, brandUrls, origins, type BrandEnvironment } from "./brand";
+
+export {
+  BOT_TEMPLATES,
+  DAILY_PLAYBOOKS,
+  buildQuickConnectBundle,
+  getBotTemplate,
+  getRoomPlaybook,
+  isGatewayProtocol,
+  type BotCategory,
+  type BotSystemRole,
+  type BotTemplate,
+  type GatewayProtocol,
+  type PlaybookTaskStep,
+  type QuickConnectBundle,
+  type QuickConnectBundleInput,
+  type RoomPlaybook,
+} from "./bot-templates";

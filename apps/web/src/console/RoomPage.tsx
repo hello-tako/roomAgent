@@ -37,17 +37,25 @@ import {
   getRoom,
   issueAgentBotPat,
   issueAgentJoinCode,
+  listBotTemplates,
   listEmployees,
   listLeases,
+  listPlaybooks,
   listRoomEvents,
   listRoomMemoryEntries,
   listTasks,
   postRoomMessage,
+  quickConnectBot,
+  runRoomPlaybook,
+  type BotTemplateItem,
   type EmployeeSummary,
+  type GatewayProtocol,
   type LeaseItem,
+  type QuickConnectBotResponse,
   type RoomDetailResponse,
   type RoomEvent,
   type RoomMemoryEntry,
+  type RoomPlaybookItem,
   type TaskListItem,
 } from "../api/kumiro";
 import { CONSOLE_API_URL } from "../api/origin";
@@ -90,9 +98,13 @@ type TimelineFilter = "all" | "messages" | "tasks" | "leases";
 
 const SLASH_COMMANDS = [
   { cmd: "/task ", hint: "Create a room task (e.g. /task Audit auth middleware)" },
+  { cmd: "/playbook daily-standup-digest", hint: "Run Daily Standup Digest playbook" },
+  { cmd: "/playbook research-brief-pipeline", hint: "Run Research & Fact-Check Brief DAG" },
+  { cmd: "/playbook meeting-to-action-items", hint: "Extract action items from discussion" },
+  { cmd: "/playbook pr-review-triage", hint: "Run PR Security & Quality Triage DAG" },
   { cmd: "/pause", hint: "Emergency pause all room activity" },
   { cmd: "/resume", hint: "Resume paused room" },
-  { cmd: "/invite", hint: "Open agent connection & token modal" },
+  { cmd: "/invite", hint: "Open agent connection & 1-click bot template modal" },
 ] as const;
 
 export function RoomPage() {
@@ -123,11 +135,22 @@ export function RoomPage() {
   const [mobileTab, setMobileTab] = useState<"timeline" | "agents" | "panel">("timeline");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Invite / Connect Agent Modal (UX-03 fixed: explicit employee selection + Bot PAT mode)
+  // Wave 5: Bot Templates + Playbooks state
+  const [botTemplates, setBotTemplates] = useState<BotTemplateItem[]>([]);
+  const [playbooks, setPlaybooks] = useState<RoomPlaybookItem[]>([]);
+  const [runningPlaybookId, setRunningPlaybookId] = useState<string | null>(null);
+
+  // Invite / Connect Agent Modal (UX-03 fixed + Wave 5 1-Click Bot Template Quick-Connect)
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteAgent, setInviteAgent] = useState<AgentBrandId>("claude");
   const [inviteEmployeeId, setInviteEmployeeId] = useState<string>("");
-  const [inviteAuthMode, setInviteAuthMode] = useState<"pat" | "joincode">("pat");
+  const [inviteAuthMode, setInviteAuthMode] = useState<"template" | "pat" | "joincode">("template");
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("muse");
+  const [selectedProtocol, setSelectedProtocol] = useState<GatewayProtocol>("mcp");
+  const [templateBotName, setTemplateBotName] = useState<string>("");
+  const [quickConnectResult, setQuickConnectResult] = useState<QuickConnectBotResponse | null>(
+    null,
+  );
   const [issuedSecret, setIssuedSecret] = useState("");
   const [issuingSecret, setIssuingSecret] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -208,6 +231,16 @@ export function RoomPage() {
     void loadRoom();
   }, [loadRoom]);
 
+  useEffect(() => {
+    void Promise.all([
+      listBotTemplates().catch(() => ({ templates: [] as BotTemplateItem[] })),
+      listPlaybooks().catch(() => ({ playbooks: [] as RoomPlaybookItem[] })),
+    ]).then(([tRes, pRes]) => {
+      setBotTemplates(tRes.templates);
+      setPlaybooks(pRes.playbooks);
+    });
+  }, []);
+
   const lastSeq = events.length ? (events[events.length - 1]?.seq ?? 0) : 0;
 
   const mergeIncomingEvents = useCallback((incoming: RoomEvent[]) => {
@@ -253,16 +286,76 @@ export function RoomPage() {
   const openInviteModal = (preferredEmployeeId?: string) => {
     setInviteOpen(true);
     setIssuedSecret("");
+    setQuickConnectResult(null);
     setJoinError(null);
     setCopiedInvite(false);
-    const chosen = preferredEmployeeId ?? inviteCandidates[0]?.id ?? "";
-    setInviteEmployeeId(chosen);
-    if (!chosen) {
-      setJoinError("Hire an AI employee first in Agents before issuing credentials.");
+    if (preferredEmployeeId) {
+      setInviteAuthMode("pat");
+      setInviteEmployeeId(preferredEmployeeId);
+    } else {
+      setInviteAuthMode("template");
+      const chosen = inviteCandidates[0]?.id ?? "";
+      setInviteEmployeeId(chosen);
+    }
+  };
+
+  const activeTemplate = useMemo(
+    () => botTemplates.find((t) => t.id === selectedTemplateId) ?? botTemplates[0] ?? null,
+    [botTemplates, selectedTemplateId],
+  );
+
+  const handleQuickConnectTemplate = async () => {
+    if (!orgId || !activeTemplate) return;
+    setIssuingSecret(true);
+    setJoinError(null);
+    setQuickConnectResult(null);
+    try {
+      const res = await quickConnectBot(orgId, {
+        template_id: activeTemplate.id,
+        display_name: templateBotName.trim() || activeTemplate.name,
+        room_id: activeRoomId || null,
+        protocol: selectedProtocol,
+        expires_in_days: 90,
+      });
+      setQuickConnectResult(res);
+      setIssuedSecret(res.token);
+      await refreshSidePanels();
+      pushToast({
+        tone: "success",
+        title: `${res.employee.display_name} connected via ${res.protocol.toUpperCase()}`,
+      });
+    } catch (err) {
+      setJoinError(err instanceof Error ? err.message : "Quick-connect failed.");
+    } finally {
+      setIssuingSecret(false);
+    }
+  };
+
+  const handleRunPlaybook = async (playbookId: string, context?: string) => {
+    if (!orgId || !activeRoomId) return;
+    setRunningPlaybookId(playbookId);
+    try {
+      const res = await runRoomPlaybook(orgId, activeRoomId, playbookId, context);
+      await refreshSidePanels();
+      pushToast({
+        tone: "success",
+        title: `Playbook "${res.playbook_name}" launched (${res.tasks.length} tasks)`,
+      });
+    } catch (err) {
+      pushToast({
+        tone: "error",
+        title: err instanceof Error ? err.message : "Failed to run playbook",
+      });
+    } finally {
+      setRunningPlaybookId(null);
     }
   };
 
   const handleIssueCredential = async () => {
+    if (inviteAuthMode === "template") {
+      await handleQuickConnectTemplate();
+      return;
+    }
     if (!orgId || !inviteEmployeeId) {
       setJoinError("Select a target AI employee first.");
       return;
@@ -321,6 +414,12 @@ export function RoomPage() {
           });
           await refreshSidePanels();
           pushToast({ tone: "success", title: "Task created from /task command" });
+        }
+      } else if (body.startsWith("/playbook ")) {
+        const rest = body.slice(10).trim();
+        const [pbId, ...ctxParts] = rest.split(/\s+/);
+        if (pbId) {
+          await handleRunPlaybook(pbId, ctxParts.join(" ").trim() || undefined);
         }
       } else if (body === "/pause" || body === "/resume") {
         await applyRoomControl(orgId, activeRoomId, body === "/pause" ? "pause" : "resume");
@@ -386,6 +485,35 @@ export function RoomPage() {
   }, [events, timelineFilter]);
 
   const inviteSnippet = useMemo(() => {
+    if (inviteAuthMode === "template") {
+      if (!quickConnectResult) {
+        return (
+          joinError ??
+          "Pick any Coding Agent or Daily-Work Bot template (Claude, Codex, Gemini, Muse, Grokbot, Cue) and click 1-Click Connect."
+        );
+      }
+      const conn = quickConnectResult.connection;
+      if (quickConnectResult.protocol === "mcp" && conn.mcp_json) {
+        return conn.mcp_json;
+      }
+      if (quickConnectResult.protocol === "acp" && conn.acp_config) {
+        return JSON.stringify(conn.acp_config, null, 2);
+      }
+      return JSON.stringify(
+        {
+          protocol: quickConnectResult.protocol,
+          employee_id: quickConnectResult.employee.id,
+          role: quickConnectResult.employee.role,
+          endpoint: conn.endpoint,
+          authorization: conn.auth_header,
+          a2a_agent_card_url: conn.a2a_agent_card_url,
+          rest_openapi_url: conn.rest_openapi_url,
+          ws_stream_url: conn.ws_stream_url,
+        },
+        null,
+        2,
+      );
+    }
     if (!issuedSecret) {
       return (
         joinError ??
@@ -406,7 +534,7 @@ export function RoomPage() {
       return JSON.stringify(mcpConfig, null, 2);
     }
     return AGENT_BRANDS[inviteAgent].mcpSnippet(issuedSecret, detail?.room.name ?? "Room");
-  }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError]);
+  }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError, quickConnectResult]);
 
   const presenceMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -838,10 +966,32 @@ export function RoomPage() {
           <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
             {rightTab === "tasks" && (
               <>
+                {playbooks.length > 0 && (
+                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5">
+                    <div className="mb-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[var(--k-text-muted)]">
+                      1-Click Room Playbooks
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {playbooks.map((pb) => (
+                        <button
+                          key={pb.id}
+                          type="button"
+                          disabled={runningPlaybookId !== null}
+                          onClick={() => void handleRunPlaybook(pb.id)}
+                          title={pb.description}
+                          className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
+                        >
+                          {runningPlaybookId === pb.id ? "Launching…" : pb.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {tasks.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
                     No tasks in this room yet. Type{" "}
-                    <code className="font-mono text-[11.5px]">/task ...</code> in the composer.
+                    <code className="font-mono text-[11.5px]">/task ...</code> or launch a playbook
+                    above.
                   </div>
                 ) : (
                   tasks.map((task) => (
@@ -988,47 +1138,41 @@ export function RoomPage() {
         </aside>
       </div>
 
-      {/* Connect Agent Modal (UX-03 fixed: explicit employee selector + Bot PAT / Join Code) */}
+      {/* Connect Agent Modal (Wave 5: 1-Click Bot Templates + Existing Employee PAT / Join Code) */}
       <Modal
         open={inviteOpen}
         onClose={() => setInviteOpen(false)}
-        title="Connect an Agent to This Room"
-        subtitle="Select the exact AI employee identity and issue a zero-trust credential."
+        title="Connect an Agent or Daily-Work Bot"
+        subtitle="Onboard a new bot in 1 click or issue a zero-trust credential for an existing AI employee."
       >
         <div className="space-y-4">
-          {/* Employee Picker (UX-03 fix) */}
-          <div>
-            <label className="block text-[12px] font-medium text-[var(--k-text-secondary)]">
-              Target AI Employee
-            </label>
-            <select
-              value={inviteEmployeeId}
-              onChange={(e) => {
-                setInviteEmployeeId(e.target.value);
+          {/* Mode Switcher */}
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setInviteAuthMode("template");
                 setIssuedSecret("");
+                setQuickConnectResult(null);
                 setJoinError(null);
               }}
-              className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+                inviteAuthMode === "template"
+                  ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
+                  : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
+              }`}
             >
-              {inviteCandidates.length === 0 ? (
-                <option value="">No active employees available</option>
-              ) : (
-                inviteCandidates.map((cand) => (
-                  <option key={cand.id} value={cand.id}>
-                    {cand.name} {cand.inRoom ? "(in room)" : "(workspace)"}
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-
-          {/* Auth Mode Toggle */}
-          <div className="grid grid-cols-2 gap-2">
+              <div className="font-semibold">1-Click Template</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                Claude, Codex, Muse, Grokbot, Cue
+              </div>
+            </button>
             <button
               type="button"
               onClick={() => {
                 setInviteAuthMode("pat");
                 setIssuedSecret("");
+                setQuickConnectResult(null);
               }}
               className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
                 inviteAuthMode === "pat"
@@ -1036,9 +1180,9 @@ export function RoomPage() {
                   : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
               }`}
             >
-              <div className="font-semibold">Scoped Bot PAT (Recommended)</div>
-              <div className="mt-0.5 text-[11px] text-[var(--k-text-muted)]">
-                Single Authorization header · MCP, REST v1 & A2A
+              <div className="font-semibold">Existing Bot PAT</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                MCP, ACP, REST v1 & A2A
               </div>
             </button>
             <button
@@ -1046,6 +1190,7 @@ export function RoomPage() {
               onClick={() => {
                 setInviteAuthMode("joincode");
                 setIssuedSecret("");
+                setQuickConnectResult(null);
               }}
               className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
                 inviteAuthMode === "joincode"
@@ -1053,45 +1198,146 @@ export function RoomPage() {
                   : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
               }`}
             >
-              <div className="font-semibold">One-Time Join Code</div>
-              <div className="mt-0.5 text-[11px] text-[var(--k-text-muted)]">
-                10-minute code for legacy CLI bridge
+              <div className="font-semibold">Join Code</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                10-min CLI bridge code
               </div>
             </button>
           </div>
 
-          {/* Agent Client Picker */}
-          <div className="flex flex-wrap gap-1.5">
-            {AGENT_BRAND_LIST.map((brand) => (
-              <button
-                key={brand.id}
-                type="button"
-                onClick={() => setInviteAgent(brand.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] ${
-                  inviteAgent === brand.id
-                    ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
-                    : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
-                }`}
-              >
-                <AgentLogo id={brand.id} size={14} />
-                {brand.name}
-              </button>
-            ))}
-          </div>
+          {inviteAuthMode === "template" ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                {botTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedTemplateId(tpl.id);
+                      setSelectedProtocol(tpl.defaultProtocol);
+                      setQuickConnectResult(null);
+                    }}
+                    className={`rounded-xl border px-3 py-2 text-left ${
+                      selectedTemplateId === tpl.id
+                        ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)]"
+                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
+                        {tpl.name}
+                      </span>
+                      <span className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[var(--k-text-muted)]">
+                        {tpl.category === "daily_work" ? "daily" : tpl.category}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--k-text-muted)]">
+                      {tpl.tagline}
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              {activeTemplate && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]">
+                      Bot Display Name
+                    </label>
+                    <input
+                      type="text"
+                      value={templateBotName}
+                      onChange={(e) => setTemplateBotName(e.target.value)}
+                      placeholder={activeTemplate.name}
+                      className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]">
+                      Gateway Protocol
+                    </label>
+                    <select
+                      value={selectedProtocol}
+                      onChange={(e) => setSelectedProtocol(e.target.value as GatewayProtocol)}
+                      className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    >
+                      {activeTemplate.supportedProtocols.map((p) => (
+                        <option key={p} value={p}>
+                          {p.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Employee Picker (UX-03 fix) */}
+              <div>
+                <label className="block text-[12px] font-medium text-[var(--k-text-secondary)]">
+                  Target AI Employee
+                </label>
+                <select
+                  value={inviteEmployeeId}
+                  onChange={(e) => {
+                    setInviteEmployeeId(e.target.value);
+                    setIssuedSecret("");
+                    setJoinError(null);
+                  }}
+                  className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                >
+                  {inviteCandidates.length === 0 ? (
+                    <option value="">No active employees available</option>
+                  ) : (
+                    inviteCandidates.map((cand) => (
+                      <option key={cand.id} value={cand.id}>
+                        {cand.name} {cand.inRoom ? "(in room)" : "(workspace)"}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              {/* Agent Client Picker */}
+              <div className="flex flex-wrap gap-1.5">
+                {AGENT_BRAND_LIST.map((brand) => (
+                  <button
+                    key={brand.id}
+                    type="button"
+                    onClick={() => setInviteAgent(brand.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] ${
+                      inviteAgent === brand.id
+                        ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
+                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
+                    }`}
+                  >
+                    <AgentLogo id={brand.id} size={14} />
+                    {brand.name}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
 
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={!inviteEmployeeId || issuingSecret}
+              disabled={
+                issuingSecret ||
+                (inviteAuthMode === "template" ? !activeTemplate : !inviteEmployeeId)
+              }
               onClick={() => void handleIssueCredential()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
             >
               <KeyRound className="h-3.5 w-3.5" />
               {issuingSecret
-                ? "Issuing…"
-                : inviteAuthMode === "pat"
-                  ? "Issue Scoped Bot PAT"
-                  : "Issue One-Time Join Code"}
+                ? "Provisioning…"
+                : inviteAuthMode === "template"
+                  ? "1-Click Connect Bot"
+                  : inviteAuthMode === "pat"
+                    ? "Issue Scoped Bot PAT"
+                    : "Issue One-Time Join Code"}
             </button>
             {issuedSecret && (
               <button

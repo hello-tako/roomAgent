@@ -26,6 +26,8 @@ import { registerMcpOAuthRoutes } from "./mcp-oauth-route";
 import { registerWebhookRoutes } from "./webhooks-route";
 import { registerV1RestRoutes } from "./v1-rest-route";
 import { registerA2ARoutes } from "./a2a-route";
+import { registerAcpRoutes } from "./acp-route";
+import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
 
@@ -604,6 +606,8 @@ registerMcpOAuthRoutes(app);
 registerWebhookRoutes(app);
 registerV1RestRoutes(app);
 registerA2ARoutes(app);
+registerAcpRoutes(app);
+registerBotAndPlaybookRoutes(app);
 
 app.notFound((c) =>
   c.json(
