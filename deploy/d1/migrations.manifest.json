@@ -120,6 +120,10 @@
     {
       "name": "0030_core_integrity_and_indexes.sql",
       "sha256": "a1c35fb9dbab5ec0af789189a1cce61d4dc7fa3d9ecc56b43c346cb1c4a5b6c6"
+    },
+    {
+      "name": "0031_universal_gateway_tokens_webhooks_a2a.sql",
+      "sha256": "3ef91184350f36db1f3e2ebfa3330d7714269e647955d275c88d215dcc948256"
     }
   ]
 }

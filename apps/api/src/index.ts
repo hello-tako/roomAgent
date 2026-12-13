@@ -21,6 +21,11 @@ import { registerAgentStreamRoutes } from "./agent-stream-route";
 import { applyCors, originDecision, securityHeaders } from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
+import { registerGatewayTokenRoutes } from "./gateway-auth";
+import { registerMcpOAuthRoutes } from "./mcp-oauth-route";
+import { registerWebhookRoutes } from "./webhooks-route";
+import { registerV1RestRoutes } from "./v1-rest-route";
+import { registerA2ARoutes } from "./a2a-route";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
 
@@ -594,6 +599,11 @@ registerAgentStreamRoutes(app);
 registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
+registerGatewayTokenRoutes(app);
+registerMcpOAuthRoutes(app);
+registerWebhookRoutes(app);
+registerV1RestRoutes(app);
+registerA2ARoutes(app);
 
 app.notFound((c) =>
   c.json(

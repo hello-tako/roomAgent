@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { reconnectDelayMs } from "@ai-company/agent-client";
 import { extractSecretValues, type BridgeConfig } from "./config.js";
@@ -1075,7 +1075,7 @@ export class RoomAgentBridge {
       state = acked.state.toUpperCase();
     }
 
-    if (state === "ACKNOWLEDGED" || state === "REVISION_REQUIRED") {
+    if (state === "ACKNOWLEDGED" || state === "REVISION") {
       const started = await this.client.taskUpdate({
         task_id: task.task_id,
         transition: "start",
@@ -1192,7 +1192,8 @@ export class RoomAgentBridge {
       if (!template) {
         throw new Error(`Agent "${this.config.agent}" is not configured.`);
       }
-      const { command, args } = buildAgentArgv(template, promptFilePath);
+      const { command, args, useStdin } = buildAgentArgv(template, promptFilePath);
+      const stdinContent = useStdin ? readFileSync(promptFilePath, "utf8") : undefined;
       const logFilePath = resolve(worktree.worktreePath, ".roomagent", "agent.log");
 
       await this.safeRoomSay(
@@ -1207,6 +1208,7 @@ export class RoomAgentBridge {
         cwd: worktree.worktreePath,
         timeoutMs: this.config.agentTimeoutMs,
         logFilePath,
+        ...(stdinContent !== undefined ? { stdinContent } : {}),
         extraSecrets: this.secrets,
         envDenylist: this.config.agentEnvDenylist,
         envAllowlist: this.config.agentEnvAllowlist,

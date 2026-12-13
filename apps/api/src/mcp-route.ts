@@ -1,4 +1,5 @@
 import { checkFeature, checkResourceLimit, meterToolCall } from "./entitlements";
+import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
 import { gateModernMcpRequest } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
 import { bumped, controls, digest } from "./platform-control";
@@ -207,6 +208,7 @@ interface AuthenticatedEmployee {
   sessionId: string;
   roles: string[];
   permissions: Set<string>;
+  authKind?: "agent_session" | "gateway_token";
 }
 
 function isAuthenticatedEmployee(value: unknown): value is AuthenticatedEmployee {
@@ -476,13 +478,36 @@ async function resolveMcpEmployee(
   const hasAuthHeader = authorization !== undefined && authorization.length > 0;
   const hasEmpHeader = headerEmployeeId !== undefined && headerEmployeeId.length > 0;
 
+  const bearerCandidate = authorization?.startsWith("Bearer ")
+    ? authorization.slice("Bearer ".length).trim()
+    : "";
+  if (isGatewayBearerToken(bearerCandidate)) {
+    const gw = await resolveGatewayPrincipal(env, authorization);
+    if (gw.decision !== "ALLOW" || gw.actorType !== "employee") {
+      return { state: "invalid" };
+    }
+    return {
+      state: "joined",
+      employee: {
+        orgId: gw.orgId,
+        employeeId: gw.actorId,
+        displayName: gw.displayName,
+        token: bearerCandidate,
+        sessionId: gw.tokenId,
+        roles: gw.roles,
+        permissions: gw.permissions,
+        authKind: "gateway_token",
+      },
+    };
+  }
+
   let token: string;
   let employeeId: string;
   if (hasAuthHeader || hasEmpHeader) {
     if (!authorization?.startsWith("Bearer ") || !headerEmployeeId) {
       return { state: "invalid" };
     }
-    token = authorization.slice("Bearer ".length).trim();
+    token = bearerCandidate;
     employeeId = headerEmployeeId.trim();
   } else if (fallback.present) {
     if (!fallback.value) {
@@ -801,6 +826,11 @@ async function verifyEmployeeScope(
   employee: AuthenticatedEmployee,
   scope: string,
 ): Promise<{ ok: true } | { ok: false; code: McpErrorCode; message: string }> {
+  if (employee.authKind === "gateway_token") {
+    return employee.permissions.has(scope)
+      ? { ok: true }
+      : { ok: false, code: "FORBIDDEN", message: `Token lacks ${scope} scope.` };
+  }
   const verified = await env.AGENT.getByName(
     `agent:${employee.orgId}:${employee.employeeId}`,
   ).verify({

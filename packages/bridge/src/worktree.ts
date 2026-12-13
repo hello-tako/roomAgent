@@ -1,5 +1,12 @@
 import { execFile } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { normalizeRepoSlug } from "@ai-company/domain";
@@ -234,15 +241,24 @@ export interface ChangedFilesResult {
   hasUncommittedChanges: boolean;
 }
 
+async function runGitRaw(args: readonly string[], cwd: string): Promise<string> {
+  const { stdout } = await execFileAsync("git", [...args], {
+    cwd,
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return stdout;
+}
+
 export async function getChangedFiles(input: {
   worktreePath: string;
   baseSha: string;
 }): Promise<ChangedFilesResult> {
-  const committedOut = await runGit(
-    ["diff", "--name-status", "-M", `${input.baseSha}...HEAD`],
+  // Use --raw -z to inspect git file modes (reject mode 120000 symlinks) and NUL-delimited paths.
+  const rawDiff = await runGitRaw(
+    ["diff", "--raw", "-z", "-M", `${input.baseSha}...HEAD`],
     input.worktreePath,
   );
-  const statusOut = await runGit(["status", "--porcelain"], input.worktreePath);
+  const statusRaw = await runGitRaw(["status", "--porcelain=v1", "-z"], input.worktreePath);
 
   const set = new Set<string>();
   const addPath = (raw: string | undefined) => {
@@ -253,31 +269,57 @@ export async function getChangedFiles(input: {
     }
   };
 
-  for (const line of committedOut.split(/\r?\n/)) {
-    if (!line.trim()) {
-      continue;
-    }
-    const parts = line.split("\t");
-    const status = parts[0] ?? "";
+  const diffTokens = rawDiff.split("\0");
+  for (let i = 0; i < diffTokens.length; i += 1) {
+    const header = diffTokens[i];
+    if (!header || !header.startsWith(":")) continue;
+    // Format: :<oldMode> <newMode> <oldSha> <newSha> <status>
+    const meta = header.slice(1).split(" ");
+    const newMode = meta[1] ?? "";
+    const status = meta[4] ?? "";
+    const firstPath = diffTokens[i + 1];
+    i += 1;
+    let secondPath: string | undefined;
     if (status.startsWith("R") || status.startsWith("C")) {
-      addPath(parts[1]);
-      addPath(parts[2]);
-    } else {
-      addPath(parts[1]);
+      secondPath = diffTokens[i + 1];
+      i += 1;
     }
+    if (newMode === "120000") {
+      throw new Error(`SYMLINK_NOT_ALLOWED: ${secondPath ?? firstPath ?? "unknown"}`);
+    }
+    addPath(firstPath);
+    if (secondPath) addPath(secondPath);
   }
 
   let hasUncommittedChanges = false;
-  for (const rawLine of statusOut.split(/\r?\n/)) {
-    if (!rawLine.trim()) {
-      continue;
+  const statusTokens = statusRaw.split("\0");
+  for (let i = 0; i < statusTokens.length; i += 1) {
+    const entry = statusTokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const primaryPath = entry.slice(3);
+    const paths = [primaryPath];
+    if (xy.includes("R") || xy.includes("C")) {
+      const origPath = statusTokens[i + 1];
+      if (origPath) paths.push(origPath);
+      i += 1;
     }
-    const rawPath = rawLine.slice(3).trim();
-    const candidates = rawPath.includes(" -> ") ? rawPath.split(" -> ") : [rawPath];
-    for (const candidate of candidates) {
+    for (const candidate of paths) {
       const normalized = normalizeRepoRelativePath(candidate);
       if (normalized && !normalized.startsWith(".roomagent/")) {
         hasUncommittedChanges = true;
+        const fullPath = resolve(input.worktreePath, normalized);
+        if (existsSync(fullPath)) {
+          try {
+            if (lstatSync(fullPath).isSymbolicLink()) {
+              throw new Error(`SYMLINK_NOT_ALLOWED: ${normalized}`);
+            }
+          } catch (err) {
+            if (err instanceof Error && err.message.startsWith("SYMLINK_NOT_ALLOWED")) {
+              throw err;
+            }
+          }
+        }
         set.add(normalized);
       }
     }
