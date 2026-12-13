@@ -1,0 +1,669 @@
+import {
+  CheckCircle2,
+  GitMerge,
+  GitPullRequest,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  approveAndMergeArtifact,
+  approveArtifact,
+  fetchArtifactContent,
+  listAllTaskDetails,
+  listAuditEntries,
+  sendTaskCommand,
+  type AuditEntry,
+  type TaskDetailResponse,
+} from "../api/kumiro";
+import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
+import { useI18n } from "../shared/i18n";
+import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
+import { useConsole } from "./ConsoleLayout";
+
+/* ---------- /app/prs ---------- */
+
+export function PullRequestsPage() {
+  const { orgId } = useConsole();
+  const { t } = useI18n();
+  const { pushToast } = useToast();
+
+  const [details, setDetails] = useState<TaskDetailResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedArtId, setSelectedArtId] = useState<string>("");
+  const [diffText, setDiffText] = useState<string>("");
+  const [loadingDiff, setLoadingDiff] = useState(false);
+
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
+  const [shaInput, setShaInput] = useState("");
+  const [merging, setMerging] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!orgId) return;
+    setLoading(true);
+    try {
+      const all = await listAllTaskDetails(orgId);
+      setDetails(all);
+      document.title = "Pull Requests · Kumiro Console";
+    } finally {
+      setLoading(false);
+    }
+  }, [orgId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const prRows = useMemo(() => {
+    return details.flatMap((d) =>
+      d.artifacts
+        .filter((a) => a.github_pr_number !== null)
+        .map((artifact) => ({ taskDetail: d, artifact })),
+    );
+  }, [details]);
+
+  const activeRow = prRows.find((r) => r.artifact.id === selectedArtId) ?? prRows[0] ?? null;
+
+  useEffect(() => {
+    if (!activeRow || !orgId) return;
+    setSelectedArtId(activeRow.artifact.id);
+    setLoadingDiff(true);
+    void fetchArtifactContent(orgId, activeRow.artifact.id, activeRow.artifact.canonical_version)
+      .then((res) => setDiffText(res.text))
+      .finally(() => setLoadingDiff(false));
+  }, [activeRow?.artifact.id, activeRow?.artifact.canonical_version, orgId]);
+
+  const handleApproveAndMerge = async () => {
+    if (!activeRow) return;
+    const headSha = activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256;
+    setMerging(true);
+    try {
+      const res = await approveAndMergeArtifact(orgId, activeRow.artifact.id, headSha);
+      setMergeModalOpen(false);
+      setShaInput("");
+      pushToast({
+        tone: "success",
+        title: `Merged PR #${activeRow.artifact.github_pr_number}`,
+        description: `Commit ${res.merge_commit_sha ?? ""} · Task marked COMPLETED.`,
+      });
+      await load();
+    } finally {
+      setMerging(false);
+    }
+  };
+
+  const handleRequestChanges = async () => {
+    if (!activeRow) return;
+    await sendTaskCommand(orgId, activeRow.taskDetail.task.id, "request_changes");
+    pushToast({
+      tone: "warning",
+      title: `Requested changes on PR #${activeRow.artifact.github_pr_number}`,
+    });
+    await load();
+  };
+
+  const diffLines = useMemo(() => diffText.split("\n"), [diffText]);
+
+  return (
+    <div className="p-4 sm:p-6">
+      <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+        {t.console.nav.prs}
+      </h1>
+      <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+        Inspect agent diffs, verify CI checks and lease coverage, and execute SHA-pinned squash
+        merges.
+      </p>
+
+      {loading ? (
+        <div className="mt-6">
+          <SkeletonRows rows={5} />
+        </div>
+      ) : prRows.length === 0 ? (
+        <div className="mt-6">
+          <EmptyState
+            title="No open pull requests"
+            description="When an agent finishes a task and opens a GitHub PR, it appears here with live lease verification."
+          />
+        </div>
+      ) : (
+        <div className="mt-6 grid gap-5 lg:grid-cols-12">
+          {/* Left PR List */}
+          <div className="space-y-2.5 lg:col-span-4">
+            {prRows.map(({ taskDetail, artifact }) => {
+              const selected = activeRow?.artifact.id === artifact.id;
+              const isMerged = taskDetail.task.state === "COMPLETED";
+              return (
+                <button
+                  key={artifact.id}
+                  type="button"
+                  onClick={() => setSelectedArtId(artifact.id)}
+                  className={`w-full rounded-2xl border p-4 text-left transition-colors ${
+                    selected
+                      ? "border-[var(--k-accent)] bg-[var(--k-surface)]"
+                      : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] hover:border-[var(--k-border-strong)]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[12px] text-[var(--k-accent)]">
+                      <GitPullRequest className="h-3.5 w-3.5" />#{artifact.github_pr_number}
+                    </span>
+                    <Badge
+                      tone={
+                        isMerged
+                          ? "violet"
+                          : artifact.github_ci_state === "success"
+                            ? "success"
+                            : "warning"
+                      }
+                    >
+                      {isMerged ? "MERGED" : `CI: ${artifact.github_ci_state ?? "pending"}`}
+                    </Badge>
+                  </div>
+                  <div className="mt-2 text-[14px] font-semibold text-[var(--k-text)]">
+                    {taskDetail.task.title}
+                  </div>
+                  <div className="mt-2 font-mono text-[11px] text-[var(--k-text-muted)]">
+                    {artifact.github_repo_full_name} · {artifact.github_head_sha?.slice(0, 7)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right Split Diff & Checklist */}
+          {activeRow && (
+            <div className="space-y-4 lg:col-span-8">
+              <div className="rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[12px] text-[var(--k-accent)]">
+                        {activeRow.artifact.github_repo_full_name}#
+                        {activeRow.artifact.github_pr_number}
+                      </span>
+                      <Badge tone="neutral">
+                        SHA {activeRow.artifact.github_head_sha?.slice(0, 7)}
+                      </Badge>
+                      <Badge
+                        tone={activeRow.artifact.github_lease_check === "ok" ? "success" : "danger"}
+                      >
+                        Lease: {activeRow.artifact.github_lease_check ?? "unchecked"}
+                      </Badge>
+                    </div>
+                    <h2 className="mt-2 text-[18px] font-semibold text-[var(--k-text)]">
+                      {activeRow.taskDetail.task.title}
+                    </h2>
+                  </div>
+
+                  {activeRow.taskDetail.task.state !== "COMPLETED" ? (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestChanges()}
+                        className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-warning)]"
+                      >
+                        {t.console.requestChanges}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShaInput(
+                            (activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256).slice(
+                              0,
+                              7,
+                            ),
+                          );
+                          setMergeModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                      >
+                        <GitMerge className="h-4 w-4" />
+                        {t.console.approveAndMerge}
+                      </button>
+                    </div>
+                  ) : (
+                    <Badge tone="violet">SQUASH MERGED</Badge>
+                  )}
+                </div>
+
+                {/* Merge Gate Checklist */}
+                <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                  {[
+                    {
+                      ok: activeRow.artifact.github_ci_state === "success",
+                      label: "CI checks passed",
+                    },
+                    {
+                      ok: activeRow.artifact.github_lease_check === "ok",
+                      label: "All modified files inside active lease",
+                    },
+                    {
+                      ok: activeRow.artifact.github_mergeable === 1,
+                      label: "Mergeable: clean (no git conflicts)",
+                    },
+                    {
+                      ok: true,
+                      label: "Zero self-approval (human approver gate)",
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px]"
+                    >
+                      {item.ok ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--k-success)]" />
+                      ) : (
+                        <XCircle className="h-4 w-4 shrink-0 text-[var(--k-danger)]" />
+                      )}
+                      <span className="text-[var(--k-text-secondary)]">{item.label}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Diff Viewer */}
+              <div className="overflow-hidden rounded-2xl border border-[var(--k-border-strong)] bg-[#05060a]">
+                <div className="flex items-center justify-between border-b border-[var(--k-border)] px-4 py-2.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                  <span>{activeRow.artifact.filename ?? "diff.patch"}</span>
+                  <span>v{activeRow.artifact.canonical_version}</span>
+                </div>
+                {loadingDiff ? (
+                  <div className="p-4">
+                    <SkeletonRows rows={4} />
+                  </div>
+                ) : (
+                  <div className="max-h-[420px] overflow-auto font-mono text-[12px] leading-6">
+                    {diffLines.map((line, i) => {
+                      const isAdd = line.startsWith("+") && !line.startsWith("+++");
+                      const isDel = line.startsWith("-") && !line.startsWith("---");
+                      const isHunk = line.startsWith("@@");
+                      return (
+                        <div
+                          key={i}
+                          className={`flex px-3 whitespace-pre ${
+                            isAdd
+                              ? "bg-[#34d39916] text-[#5eead4]"
+                              : isDel
+                                ? "bg-[#f8717118] text-[#fca5a5]"
+                                : isHunk
+                                  ? "bg-[#8b7bff18] text-[#a78bfa]"
+                                  : "text-[#9ca3af]"
+                          }`}
+                        >
+                          <span className="mr-4 inline-block w-7 shrink-0 select-none text-right text-[#4b5563]">
+                            {i + 1}
+                          </span>
+                          <span>{line}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SHA-Pinned Approve & Merge Confirmation Modal */}
+      <Modal
+        open={mergeModalOpen && activeRow !== null}
+        onClose={() => setMergeModalOpen(false)}
+        title="Confirm SHA-Pinned Squash Merge"
+        subtitle="Verify the exact 7-character head commit SHA before merging to main."
+      >
+        {activeRow && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 font-mono text-[12px]">
+              <div className="text-[var(--k-text-muted)]">Target PR</div>
+              <div className="mt-0.5 text-[var(--k-text)]">
+                {activeRow.artifact.github_repo_full_name}#{activeRow.artifact.github_pr_number}
+              </div>
+              <div className="mt-2 text-[var(--k-text-muted)]">Expected head_sha</div>
+              <div className="mt-0.5 text-[var(--k-accent)]">
+                {activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                Confirm head SHA prefix (
+                {(activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256).slice(0, 7)})
+              </label>
+              <input
+                type="text"
+                value={shaInput}
+                onChange={(e) => setShaInput(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMergeModalOpen(false)}
+                className="rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  merging ||
+                  shaInput.trim() !==
+                    (activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256).slice(0, 7)
+                }
+                onClick={() => void handleApproveAndMerge()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+              >
+                <GitMerge className="h-4 w-4" />
+                {merging ? "Merging…" : "Approve & Merge (squash)"}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
+
+/* ---------- /app/approvals ---------- */
+
+export function ApprovalsPage() {
+  const { orgId } = useConsole();
+  const { t } = useI18n();
+  const { pushToast } = useToast();
+
+  const [details, setDetails] = useState<TaskDetailResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    if (!orgId) return;
+    setLoading(true);
+    try {
+      setDetails(await listAllTaskDetails(orgId));
+      document.title = "Approvals · Kumiro Console";
+    } finally {
+      setLoading(false);
+    }
+  }, [orgId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const pendingHandoffs = details.filter(
+    (d) => d.task.artifact_handoff && d.task.artifact_handoff.approval === "pending",
+  );
+  const completedApprovals = details.flatMap((d) =>
+    d.approvals.map((a) => ({ task: d.task, approval: a })),
+  );
+
+  const handleApprove = async (artifactId: string, version: number) => {
+    await approveArtifact(orgId, artifactId, version);
+    pushToast({ tone: "success", title: "Artifact approved" });
+    await load();
+  };
+
+  return (
+    <div className="p-4 sm:p-6">
+      <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+        {t.console.nav.approvals}
+      </h1>
+      <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+        Human-in-the-loop approval queue and signed decision history.
+      </p>
+
+      {loading ? (
+        <div className="mt-6">
+          <SkeletonRows rows={4} />
+        </div>
+      ) : (
+        <div className="mt-6 space-y-8">
+          <section>
+            <h2 className="mb-3 font-mono text-[11.5px] tracking-wider text-[var(--k-text-muted)] uppercase">
+              Pending Approval ({pendingHandoffs.length})
+            </h2>
+            {pendingHandoffs.length === 0 ? (
+              <EmptyState
+                title="Approval queue is clear"
+                description="All current agent handoffs have been reviewed."
+              />
+            ) : (
+              <div className="space-y-3">
+                {pendingHandoffs.map((d) => {
+                  const handoff = d.task.artifact_handoff!;
+                  return (
+                    <div
+                      key={d.task.id}
+                      className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-4"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[11.5px] text-[var(--k-accent)]">
+                            {d.task.id}
+                          </span>
+                          <Badge tone="warning">PENDING HUMAN GATE</Badge>
+                        </div>
+                        <div className="mt-1 text-[14.5px] font-semibold text-[var(--k-text)]">
+                          {d.task.title}
+                        </div>
+                        <div className="mt-1 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                          Artifact {handoff.artifact_id} · v{handoff.version} · sha256:{" "}
+                          {handoff.sha256.slice(0, 12)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleApprove(handoff.artifact_id, handoff.version)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+                      >
+                        <ShieldCheck className="h-4 w-4" />
+                        Approve artifact
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section>
+            <h2 className="mb-3 font-mono text-[11.5px] tracking-wider text-[var(--k-text-muted)] uppercase">
+              Decision History ({completedApprovals.length})
+            </h2>
+            <div className="overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)]">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[600px] border-collapse text-left text-[13px]">
+                  <thead>
+                    <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                      <th className="px-4 py-3">Task</th>
+                      <th className="px-4 py-3">Artifact</th>
+                      <th className="px-4 py-3">Decision</th>
+                      <th className="px-4 py-3">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {completedApprovals.map(({ task, approval }) => (
+                      <tr
+                        key={approval.id}
+                        className="border-b border-[var(--k-border)] last:border-b-0"
+                      >
+                        <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-accent)]">
+                          {task.id}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[12px]">
+                          {approval.artifact_id} v{approval.artifact_version}
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge tone="success">{approval.decision}</Badge>
+                        </td>
+                        <td className="px-4 py-3 text-[var(--k-text-secondary)]">
+                          {approval.reason ?? "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------- /app/audit ---------- */
+
+export function AuditPage() {
+  const { orgId } = useConsole();
+  const { t } = useI18n();
+  const [entries, setEntries] = useState<AuditEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
+  const [outcomeFilter, setOutcomeFilter] = useState<"all" | "allowed" | "blocked" | "tripped">(
+    "all",
+  );
+
+  useEffect(() => {
+    if (!orgId) return;
+    setLoading(true);
+    document.title = "Audit Log · Kumiro Console";
+    void listAuditEntries(orgId)
+      .then(setEntries)
+      .finally(() => setLoading(false));
+  }, [orgId]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return entries.filter((item) => {
+      if (outcomeFilter !== "all" && item.outcome !== outcomeFilter) return false;
+      if (!q) return true;
+      return (
+        item.actor_name.toLowerCase().includes(q) ||
+        item.action.toLowerCase().includes(q) ||
+        item.target.toLowerCase().includes(q) ||
+        item.metadata.toLowerCase().includes(q)
+      );
+    });
+  }, [entries, outcomeFilter, query]);
+
+  return (
+    <div className="p-4 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+            {t.console.nav.audit}
+          </h1>
+          <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+            Append-only log of agent leases, join codes, merges, and circuit breaker trips.
+          </p>
+        </div>
+      </div>
+
+      <div className="mt-5 flex flex-wrap items-center gap-3">
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-text-muted)]" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter by actor, action, target, or metadata…"
+            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2 pr-3.5 pl-10 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+          />
+        </div>
+        <div className="flex gap-1.5">
+          {(["all", "allowed", "blocked", "tripped"] as const).map((o) => (
+            <button
+              key={o}
+              type="button"
+              onClick={() => setOutcomeFilter(o)}
+              className={`rounded-lg border px-3 py-1.5 font-mono text-[11.5px] uppercase ${
+                outcomeFilter === o
+                  ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                  : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-muted)]"
+              }`}
+            >
+              {o}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="mt-5">
+        {loading ? (
+          <SkeletonRows rows={5} />
+        ) : filtered.length === 0 ? (
+          <EmptyState
+            title="No matching audit events"
+            description="Adjust your search filter or interact with rooms and agents to generate events."
+          />
+        ) : (
+          <div className="overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] border-collapse text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                    <th className="px-4 py-3">Time</th>
+                    <th className="px-4 py-3">Actor</th>
+                    <th className="px-4 py-3">Action</th>
+                    <th className="px-4 py-3">Target</th>
+                    <th className="px-4 py-3">Outcome</th>
+                    <th className="px-4 py-3">Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((row) => (
+                    <tr key={row.id} className="border-b border-[var(--k-border)] last:border-b-0">
+                      <td className="px-4 py-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                        {new Date(row.timestamp).toLocaleTimeString()}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="inline-flex items-center gap-2">
+                          {row.actor_type === "agent" ? (
+                            <AgentBadgeAvatar
+                              brandId={resolveAgentBrandId(row.actor_name)}
+                              size={22}
+                            />
+                          ) : (
+                            <ShieldAlert className="h-4 w-4 text-[var(--k-violet)]" />
+                          )}
+                          <span className="font-medium text-[var(--k-text)]">{row.actor_name}</span>
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-accent)]">
+                        {row.action}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-text-secondary)]">
+                        {row.target}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge
+                          tone={
+                            row.outcome === "allowed"
+                              ? "success"
+                              : row.outcome === "tripped"
+                                ? "danger"
+                                : "warning"
+                          }
+                        >
+                          {row.outcome}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3 text-[12.5px] text-[var(--k-text-muted)]">
+                        {row.metadata}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

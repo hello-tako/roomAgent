@@ -1,47 +1,29 @@
-import "../../../packages/brand/src/tokens.css";
-import "@fontsource/inter/400.css";
-import "@fontsource/inter/500.css";
-import "@fontsource/inter/600.css";
-import "@fontsource/inter/700.css";
-import "@fontsource/jetbrains-mono/400.css";
-import "@fontsource/jetbrains-mono/500.css";
-import "@fontsource/jetbrains-mono/600.css";
-import * as Tooltip from "@radix-ui/react-tooltip";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import { BrowserRouter } from "react-router-dom";
-import { App } from "./App";
-import { ThemeProvider } from "./lib/theme";
-import { ToastProvider } from "./lib/toast";
-import "./styles.css";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
+import "./shared/tokens.css";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: false,
-      refetchOnWindowFocus: false,
-    },
-  },
+import { StrictMode, type ComponentType } from "react";
+import { createRoot } from "react-dom/client";
+import { reportBackgroundError } from "./shared/ui";
+
+// A failed background request must surface as a message, never as an uncaught error.
+window.addEventListener("unhandledrejection", (event) => {
+  event.preventDefault();
+  console.error("Unhandled request error", event.reason);
+  reportBackgroundError(event.reason);
 });
 
-const root = document.getElementById("root");
-if (!root) {
-  throw new Error("Root element not found.");
-}
+// Each build ships one surface; the other import is dropped at build time.
+const surface: Promise<{ default: ComponentType }> =
+  import.meta.env.VITE_SURFACE === "landing" ? import("./LandingApp") : import("./ConsoleApp");
 
-createRoot(root).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <ToastProvider>
-          <Tooltip.Provider delayDuration={250}>
-            <BrowserRouter>
-              <App />
-            </BrowserRouter>
-          </Tooltip.Provider>
-        </ToastProvider>
-      </ThemeProvider>
-    </QueryClientProvider>
-  </StrictMode>,
-);
+const rootEl = document.getElementById("root");
+if (rootEl) {
+  void surface.then(({ default: Surface }) => {
+    createRoot(rootEl).render(
+      <StrictMode>
+        <Surface />
+      </StrictMode>,
+    );
+  });
+}

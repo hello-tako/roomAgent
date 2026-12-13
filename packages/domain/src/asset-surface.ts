@@ -27,12 +27,17 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
     "base-uri 'none'",
     "frame-ancestors 'none'",
     "object-src 'none'",
-    "script-src 'self'",
+    // Cloudflare Web Analytics (zone auto-injected beacon).
+    "script-src 'self' https://static.cloudflareinsights.com",
     "style-src 'self'",
     "style-src-attr 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
-    "connect-src 'self' " + urls.API_URL + " " + websocket.origin,
+    "connect-src 'self' " +
+      urls.API_URL +
+      " " +
+      websocket.origin +
+      " https://cloudflareinsights.com",
     "form-action 'self'",
     "frame-src 'none'",
   ].join("; ");

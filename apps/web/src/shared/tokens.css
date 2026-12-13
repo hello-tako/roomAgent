@@ -1,0 +1,220 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --k-bg: #07080c;
+  --k-bg-elevated: #0d1018;
+  --k-surface: #121622;
+  --k-surface-glass: rgba(18, 22, 34, 0.72);
+  --k-header-bg: rgba(7, 8, 12, 0.94);
+  --k-hover: rgba(255, 255, 255, 0.05);
+  --k-active: rgba(45, 226, 196, 0.1);
+  --k-border: rgba(255, 255, 255, 0.08);
+  --k-border-strong: rgba(255, 255, 255, 0.16);
+  --k-text: #f3f5f8;
+  --k-text-secondary: #b2bac9;
+  --k-text-muted: #7a8499;
+  --k-accent: #2de2c4;
+  --k-accent-fg: #051613;
+  --k-accent-soft: rgba(45, 226, 196, 0.12);
+  --k-accent-border: rgba(45, 226, 196, 0.34);
+  --k-violet: #8b7bff;
+  --k-violet-soft: rgba(139, 123, 255, 0.14);
+  --k-violet-border: rgba(139, 123, 255, 0.36);
+  --k-success: #34d399;
+  --k-success-soft: rgba(52, 211, 153, 0.12);
+  --k-warning: #fbbf24;
+  --k-warning-soft: rgba(251, 191, 36, 0.12);
+  --k-danger: #f87171;
+  --k-danger-soft: rgba(248, 113, 113, 0.12);
+  --k-radius-md: 14px;
+  --k-radius-lg: 18px;
+  --k-radius-xl: 20px;
+  --k-shadow-card: 0 12px 36px rgba(0, 0, 0, 0.42);
+  --k-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.65);
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --k-bg: #f6f8fb;
+  --k-bg-elevated: #ffffff;
+  --k-surface: #ffffff;
+  --k-surface-glass: rgba(255, 255, 255, 0.85);
+  --k-header-bg: rgba(246, 248, 251, 0.95);
+  --k-hover: rgba(15, 23, 42, 0.045);
+  --k-active: rgba(13, 148, 136, 0.1);
+  --k-border: rgba(15, 23, 42, 0.09);
+  --k-border-strong: rgba(15, 23, 42, 0.18);
+  --k-text: #0f172a;
+  --k-text-secondary: #334155;
+  --k-text-muted: #64748b;
+  --k-accent: #0d9488;
+  --k-accent-fg: #ffffff;
+  --k-accent-soft: rgba(13, 148, 136, 0.1);
+  --k-accent-border: rgba(13, 148, 136, 0.3);
+  --k-violet: #6d5ce7;
+  --k-violet-soft: rgba(109, 92, 231, 0.1);
+  --k-violet-border: rgba(109, 92, 231, 0.28);
+  --k-success: #059669;
+  --k-success-soft: rgba(5, 150, 105, 0.1);
+  --k-warning: #d97706;
+  --k-warning-soft: rgba(217, 119, 6, 0.1);
+  --k-danger: #dc2626;
+  --k-danger-soft: rgba(220, 38, 38, 0.1);
+  --k-shadow-card: 0 10px 28px rgba(15, 23, 42, 0.06);
+  --k-shadow-modal: 0 20px 56px rgba(15, 23, 42, 0.16);
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--k-bg);
+    color: var(--k-text);
+    font-family:
+      "Geist Variable",
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--k-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Subtle ambient mesh background for landing & satellite pages */
+.k-mesh-bg {
+  background-image:
+    radial-gradient(60% 45% at 20% 0%, rgba(45, 226, 196, 0.11), transparent 70%),
+    radial-gradient(55% 45% at 85% 15%, rgba(139, 123, 255, 0.14), transparent 72%),
+    radial-gradient(40% 35% at 50% 100%, rgba(45, 226, 196, 0.06), transparent 75%);
+}
+
+.k-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.k-glass {
+  background: var(--k-surface-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+/* Infinite smooth agent marquee */
+@keyframes k-marquee {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.k-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: k-marquee 34s linear infinite;
+}
+
+.k-marquee-track:hover {
+  animation-play-state: paused;
+}
+
+/* Radar pulse for onboarding waiting state */
+@keyframes k-radar {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.75;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.k-radar-ring {
+  animation: k-radar 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Subtle animated CTA shader gradient */
+@keyframes k-shader-shift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.k-shader-cta {
+  background: linear-gradient(
+    125deg,
+    rgba(45, 226, 196, 0.16),
+    rgba(139, 123, 255, 0.22),
+    rgba(12, 16, 26, 0.92),
+    rgba(45, 226, 196, 0.18)
+  );
+  background-size: 240% 240%;
+  animation: k-shader-shift 14s ease infinite;
+}
+
+@keyframes k-skeleton {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.k-skeleton {
+  border-radius: 10px;
+  background: var(--k-hover);
+  animation: k-skeleton 1.5s ease-in-out infinite;
+}
+
+@keyframes k-confetti-drop {
+  0% {
+    transform: translateY(-10px) rotate(0deg) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(110px) rotate(320deg) scale(0.7);
+    opacity: 0;
+  }
+}
+
+.k-confetti-piece {
+  animation: k-confetti-drop 1.4s cubic-bezier(0.2, 0.7, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-marquee-track,
+  .k-radar-ring,
+  .k-shader-cta,
+  .k-skeleton,
+  .k-confetti-piece {
+    animation: none !important;
+  }
+}

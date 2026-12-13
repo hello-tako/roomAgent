@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" fill="none">
+  <defs>
+    <linearGradient id="k-apple-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14192a" />
+      <stop offset="100%" stop-color="#07080c" />
+    </linearGradient>
+    <linearGradient id="k-apple-stroke" x1="36" y1="32" x2="148" y2="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2de2c4" />
+      <stop offset="100%" stop-color="#8b7bff" />
+    </linearGradient>
+  </defs>
+  <rect width="180" height="180" rx="40" fill="url(#k-apple-bg)" />
+  <rect x="44" y="38" width="24" height="104" rx="12" fill="url(#k-apple-stroke)" />
+  <path d="M128 40L76 90L132 140" stroke="url(#k-apple-stroke)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="132" cy="48" r="10" fill="#2de2c4" />
+</svg>

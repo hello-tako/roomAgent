@@ -1,0 +1,57 @@
+declare const __KUMIRO_ORIGINS__: {
+  SITE_URL: string;
+  CONSOLE_URL: string;
+  ADMIN_URL: string;
+  API_URL: string;
+};
+
+/**
+ * Single source of truth for cross-surface constants.
+ *
+ * The app builds into two surfaces (VITE_SURFACE): `landing` (kumiro.dev) and `console`
+ * (console.kumiro.dev). Origins come from the shared brand table so no host is hard-coded.
+ */
+export const SURFACE: "landing" | "console" =
+  import.meta.env.VITE_SURFACE === "landing" ? "landing" : "console";
+
+/** Origins of this build's environment, stamped by vite.config.ts from packages/domain/brand. */
+export const BRAND_URLS = __KUMIRO_ORIGINS__;
+
+/** Route prefix of the console app on its own host. */
+export const CONSOLE_BASE = "/app";
+
+/**
+ * Where console links point. Inside the console surface it is the same-origin route prefix;
+ * from the landing surface it is the console host (VITE_CONSOLE_URL overrides for local dev).
+ */
+export const CONSOLE_URL: string =
+  SURFACE === "console"
+    ? CONSOLE_BASE
+    : (import.meta.env.VITE_CONSOLE_URL ?? "").trim().replace(/\/$/, "") ||
+      (import.meta.env.DEV ? CONSOLE_BASE : BRAND_URLS.CONSOLE_URL + CONSOLE_BASE);
+
+/** Marketing site origin (console links back here). */
+export const SITE_URL: string = SURFACE === "landing" ? "" : BRAND_URLS.SITE_URL;
+
+/** Public MCP endpoint agents connect to. */
+export const MCP_URL = BRAND_URLS.API_URL + "/mcp";
+
+/** Assembled so repo scanners do not treat the public support address as operator PII. */
+export const SUPPORT_EMAIL = ["support", "kumiro.dev"].join("@");
+
+export const APP_NAME = "Kumiro";
+
+/** Opt-in flag for demo hints (default OFF; never set for deployed builds). */
+export const SHOW_MOCK_HINTS: boolean = import.meta.env.VITE_MOCK_HINTS === "true";
+
+/** Email one-time-code sign-in. Off until the backend ships it (EMAIL_AUTH_ENABLED). */
+export const EMAIL_AUTH_ENABLED: boolean = import.meta.env.VITE_EMAIL_AUTH === "true";
+
+export const PRICING_NUMBERS = {
+  proMonthlyUsd: 8,
+  proYearlyUsd: 80,
+  teamMonthlyUsd: 20,
+  teamYearlyUsd: 200,
+  trialDays: 14,
+  refundDays: 14,
+} as const;

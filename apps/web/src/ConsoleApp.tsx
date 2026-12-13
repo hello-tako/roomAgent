@@ -1,0 +1,43 @@
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { AppShell } from "./App";
+import ConsoleRoutes from "./console/ConsoleRoutes";
+import { CONSOLE_BASE } from "./shared/constants";
+
+/**
+ * Paths used before the console moved under /app (the billing provider's return URL is
+ * `/billing?checkout=…`, older OAuth returns use `/auth/callback`). Keep their query.
+ */
+const LEGACY = [
+  "login",
+  "signup",
+  "auth/callback",
+  "onboarding",
+  "checkout",
+  "billing",
+  "rooms/*",
+  "tasks",
+  "agents",
+  "prs",
+  "approvals",
+  "audit",
+  "settings",
+];
+
+function Legacy() {
+  const location = useLocation();
+  return <Navigate to={CONSOLE_BASE + location.pathname + location.search} replace />;
+}
+
+export default function ConsoleApp() {
+  return (
+    <AppShell>
+      <Routes>
+        <Route path={`${CONSOLE_BASE}/*`} element={<ConsoleRoutes />} />
+        {LEGACY.map((p) => (
+          <Route key={p} path={"/" + p} element={<Legacy />} />
+        ))}
+        <Route path="*" element={<Navigate to={CONSOLE_BASE} replace />} />
+      </Routes>
+    </AppShell>
+  );
+}
