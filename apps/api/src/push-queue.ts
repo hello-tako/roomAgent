@@ -540,6 +540,17 @@ export function registerPushTargetRoutes(app: ApiApp): void {
         "Oversized dead-letter reference payloads cannot be replayed without full payload.",
       );
     }
+    if (isBridgeReplay) {
+      const rec = parsed as { body?: unknown; body_redacted?: unknown };
+      if (rec.body_redacted === true || typeof rec.body !== "string" || !rec.body.trim()) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "Redacted chat-bridge dead-letter payloads cannot be replayed.",
+        );
+      }
+    }
     await c.env.AGENT_DELIVERY.send({
       ...(parsed as Record<string, unknown>),
       attempt: 1,

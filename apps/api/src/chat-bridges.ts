@@ -1,6 +1,5 @@
 import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Hono } from "hono";
-import { randomHex } from "./gateway-auth";
 import {
   backoffDelaySeconds,
   jsonErr,
@@ -10,6 +9,7 @@ import {
   recordPushDeadLetter,
 } from "./push-queue";
 import { saveParticipantMode } from "./sse-stream";
+import { isV7GatewayEnabled } from "./v7-flag";
 import {
   fetchWithTimeout,
   hmacSha256Hex,
@@ -24,12 +24,15 @@ export type ChatBridgePlatform = "telegram" | "slack" | "discord" | "zalo";
 const PLATFORMS = new Set<ChatBridgePlatform>(["telegram", "slack", "discord", "zalo"]);
 const retryable = (st: number | null) => st === null || st === 408 || st === 429 || st >= 500;
 const SQL = {
-  getByOrg: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, status FROM chat_app_bridges WHERE org_id = ? AND id = ?`,
-  getHook: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, status FROM chat_app_bridges WHERE id = ? AND platform = ? AND status = 'active'`,
-  listRoom: `SELECT id, room_id, employee_id, platform, external_channel_id, bot_token_hint, status, created_at, updated_at FROM chat_app_bridges WHERE org_id = ? AND room_id = ? ORDER BY created_at DESC`,
+  getByOrg: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, allow_agent_trigger, status FROM chat_app_bridges WHERE org_id = ? AND id = ?`,
+  getHook: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, allow_agent_trigger, status FROM chat_app_bridges WHERE id = ? AND platform = ? AND status = 'active'`,
+  listRoom: `SELECT id, room_id, employee_id, platform, external_channel_id, bot_token_hint, allow_agent_trigger, status, created_at, updated_at FROM chat_app_bridges WHERE org_id = ? AND room_id = ? ORDER BY created_at DESC`,
   memOk: `SELECT 1 AS ok FROM room_memberships WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
   delBridge: `DELETE FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND id = ?`,
-  upsert: `INSERT INTO chat_app_bridges (id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, bot_token_hint, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, platform, external_channel_id, employee_id) DO UPDATE SET room_id = excluded.room_id, bot_token_enc = excluded.bot_token_enc, webhook_secret_enc = excluded.webhook_secret_enc, bot_token_hint = excluded.bot_token_hint, status = 'active', updated_at = excluded.updated_at RETURNING id`,
+  upsert: `INSERT INTO chat_app_bridges (id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, bot_token_hint, allow_agent_trigger, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, platform, external_channel_id, employee_id) DO UPDATE SET room_id = excluded.room_id, bot_token_enc = excluded.bot_token_enc, webhook_secret_enc = excluded.webhook_secret_enc, bot_token_hint = excluded.bot_token_hint, allow_agent_trigger = excluded.allow_agent_trigger, status = 'active', updated_at = excluded.updated_at RETURNING id`,
+  claimInbound: `INSERT OR IGNORE INTO chat_bridge_inbound_messages (org_id, bridge_id, platform, external_message_id, room_seq, created_at) VALUES (?, ?, ?, ?, NULL, ?)`,
+  setInboundSeq: `UPDATE chat_bridge_inbound_messages SET room_seq = ? WHERE org_id = ? AND bridge_id = ? AND external_message_id = ?`,
+  releaseInbound: `DELETE FROM chat_bridge_inbound_messages WHERE org_id = ? AND bridge_id = ? AND external_message_id = ?`,
 } as const;
 
 export interface ChatBridgeQueueJob {
@@ -40,7 +43,7 @@ export interface ChatBridgeQueueJob {
   employee_id: string;
   seq: number;
   event_id: string;
-  actor_type: "human" | "employee";
+  actor_type: "human" | "employee" | "system" | "external_chat";
   actor_id: string;
   body: string;
   attempt: number;
@@ -51,6 +54,22 @@ export const isChatBridgeJob = (b: unknown): b is ChatBridgeQueueJob =>
     b && typeof b === "object" && (b as { kind?: string }).kind === "v7_chat_bridge_outbound",
   );
 
+export function sanitizeChatBridgeDeadLetterPayload(job: ChatBridgeQueueJob) {
+  return {
+    kind: job.kind,
+    org_id: job.org_id,
+    room_id: job.room_id,
+    bridge_id: job.bridge_id,
+    employee_id: job.employee_id,
+    seq: job.seq,
+    event_id: job.event_id,
+    actor_type: job.actor_type,
+    actor_id: job.actor_id,
+    attempt: job.attempt,
+    body_redacted: true as const,
+  };
+}
+
 interface BridgeRow {
   id: string;
   org_id: string;
@@ -60,6 +79,7 @@ interface BridgeRow {
   external_channel_id: string;
   bot_token_enc: string;
   webhook_secret_enc: string;
+  allow_agent_trigger: number;
   status: string;
 }
 
@@ -104,6 +124,8 @@ export async function executeChatBridgeJob(
   const b = await env.DB.prepare(SQL.getByOrg).bind(job.org_id, job.bridge_id).first<BridgeRow>();
   if (!b || b.status !== "active") return { outcome: "skipped" as const };
   if (job.actor_type === "employee" && job.actor_id === b.employee_id)
+    return { outcome: "skipped" as const };
+  if (job.actor_type === "external_chat" && job.actor_id.endsWith(`:${b.id}`))
     return { outcome: "skipped" as const };
 
   const token = await revealSigningSecret(env, b.bot_token_enc);
@@ -168,29 +190,48 @@ export async function executeChatBridgeJob(
     attempts: job.attempt,
     httpStatus,
     error: errMsg,
-    payload: { ...job, body: job.body.slice(0, 500) },
+    payload: sanitizeChatBridgeDeadLetterPayload(job),
   });
   return { outcome: "dead_letter" as const, httpStatus };
 }
 
+function isFreshUnixTimestamp(raw: unknown, nowMs = Date.now()): boolean {
+  const n = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : Number.NaN;
+  if (!Number.isFinite(n) || n <= 0) return false;
+  const tsMs = n > 1e12 ? n : n * 1000;
+  return Math.abs(nowMs - tsMs) <= 300_000;
+}
+
 function parseInboundMessage(p: ChatBridgePlatform, ch: string, j: Record<string, unknown>) {
-  const skip = { ignore: true, sender: "", text: "", key: "" };
-  const okMsg = (sender: string, text: unknown, key: string) =>
-    typeof text === "string" && text.trim()
-      ? { ignore: false, sender, text: text.trim(), key }
-      : null;
+  const skip = { ignore: true as const, sender: "", text: "", externalId: "" };
+  const okMsg = (sender: string, text: unknown, externalId: string) =>
+    typeof text === "string" && text.trim() && externalId
+      ? { ignore: false as const, sender, text: text.trim(), externalId }
+      : skip;
+
   if (p === "telegram") {
-    const m = (j.message ?? j.edited_message ?? null) as Record<string, unknown> | null;
+    // Ignore edited updates rather than re-posting duplicate room messages.
+    if (j.edited_message !== undefined && j.message === undefined) return skip;
+    const m = (j.message ?? null) as Record<string, unknown> | null;
     if (!m) return skip;
     const f = (m.from ?? {}) as { is_bot?: boolean; username?: string; first_name?: string };
     const chat = (m.chat ?? {}) as { id?: unknown };
-    if (f.is_bot || String(chat.id ?? "") !== ch) return skip;
+    const msgId = m.message_id;
+    if (
+      f.is_bot ||
+      String(chat.id ?? "") !== ch ||
+      (typeof msgId !== "number" && typeof msgId !== "string") ||
+      !String(msgId).trim()
+    ) {
+      return skip;
+    }
     return okMsg(
       f.username || f.first_name || "tg_user",
       m.text ?? m.caption,
-      `chb_tg_${String(j.update_id ?? randomHex(6))}`,
+      `tg:${ch}:${String(msgId).trim()}`,
     );
   }
+
   if (p === "slack") {
     const ev = (j.event ?? null) as Record<string, unknown> | null;
     if (
@@ -198,41 +239,66 @@ function parseInboundMessage(p: ChatBridgePlatform, ch: string, j: Record<string
       (ev.type !== "message" && ev.type !== "app_mention") ||
       ev.bot_id ||
       ev.subtype === "bot_message" ||
-      String(ev.channel ?? "") !== ch
-    )
+      String(ev.channel ?? "") !== ch ||
+      typeof ev.ts !== "string" ||
+      !ev.ts.trim()
+    ) {
       return skip;
+    }
+    // Share dedupe key between `message` and `app_mention` using Slack's canonical event `ts`.
     return okMsg(
       typeof ev.user === "string" ? ev.user : "slack_user",
       ev.text,
-      `chb_sl_${String(j.event_id ?? randomHex(6))}`,
+      `sl:${ch}:${ev.ts.trim()}`,
     );
   }
+
   if (p === "discord") {
     const a = (j.author ?? {}) as { bot?: boolean; username?: string };
-    if (a.bot || String(j.channel_id ?? "") !== ch) return skip;
-    return okMsg(a.username || "dc_user", j.content, `chb_dc_${String(j.id ?? randomHex(6))}`);
+    const id = j.id;
+    if (
+      a.bot ||
+      String(j.channel_id ?? "") !== ch ||
+      (typeof id !== "number" && typeof id !== "string") ||
+      !String(id).trim()
+    ) {
+      return skip;
+    }
+    return okMsg(a.username || "dc_user", j.content, `dc:${ch}:${String(id).trim()}`);
   }
+
   const sender = (j.sender ?? {}) as { id?: unknown };
   if (j.event_name !== "user_send_text" || String(sender.id ?? "") !== ch) return skip;
   const msg = (j.message ?? {}) as { text?: unknown; msg_id?: unknown };
-  return okMsg(
-    String(sender.id ?? "zalo_user"),
-    msg.text,
-    `chb_zl_${String(msg.msg_id ?? randomHex(6))}`,
-  );
+  if (
+    (typeof msg.msg_id !== "string" && typeof msg.msg_id !== "number") ||
+    !String(msg.msg_id).trim()
+  ) {
+    return skip;
+  }
+  return okMsg(String(sender.id ?? "zalo_user"), msg.text, `zl:${ch}:${String(msg.msg_id).trim()}`);
 }
 
 export function registerChatBridgeRoutes(app: ApiApp): void {
   app.get("/orgs/:orgId/rooms/:roomId/chat-bridges", async (c) => {
+    if (!isV7GatewayEnabled(c.env)) return jsonErr(c, 404, "NOT_FOUND", "Not found.");
     const actor = await requireHumanManager(c);
     if (!actor.ok) return actor.response;
     const roomId = c.req.param("roomId");
     if (!isId(roomId, "room")) return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-    const rows = await c.env.DB.prepare(SQL.listRoom).bind(actor.orgId, roomId).all();
-    return c.json({ bridges: rows.results ?? [] });
+    const rows = await c.env.DB.prepare(SQL.listRoom)
+      .bind(actor.orgId, roomId)
+      .all<Record<string, unknown>>();
+    return c.json({
+      bridges: (rows.results ?? []).map((r) => ({
+        ...r,
+        allow_agent_trigger: Boolean(r.allow_agent_trigger),
+      })),
+    });
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/chat-bridges", async (c) => {
+    if (!isV7GatewayEnabled(c.env)) return jsonErr(c, 404, "NOT_FOUND", "Not found.");
     const actor = await requireHumanManager(c);
     if (!actor.ok) return actor.response;
     const roomId = c.req.param("roomId");
@@ -246,13 +312,15 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
       typeof body.external_channel_id === "string" ? body.external_channel_id.trim() : "";
     const botToken = typeof body.bot_token === "string" ? body.bot_token.trim() : "";
     const sec = typeof body.webhook_secret === "string" ? body.webhook_secret.trim() : "";
+    const allowAgentTrigger = body.allow_agent_trigger === true ? 1 : 0;
     if (
       !PLATFORMS.has(platform) ||
       !isId(empId, "emp") ||
       chId.length < 1 ||
       chId.length > 128 ||
       !botToken ||
-      sec.length < 8
+      sec.length < 8 ||
+      (body.allow_agent_trigger !== undefined && typeof body.allow_agent_trigger !== "boolean")
     ) {
       return jsonErr(
         c,
@@ -266,14 +334,14 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
       .first<{ ok: number }>();
     if (!mem) return jsonErr(c, 404, "NOT_FOUND", "Agent is not an active member of this room.");
 
-    const envExt = c.env as Env & { ENV?: string; WEBHOOK_ENCRYPTION_KEY?: string };
-    const hosted = envExt.ENV === "prod-kumiro" || envExt.ENV === "staging-kumiro";
-    if (hosted && (!envExt.WEBHOOK_ENCRYPTION_KEY || envExt.WEBHOOK_ENCRYPTION_KEY.length < 16)) {
+    const encKey =
+      (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY?.trim() ?? "";
+    if (encKey.length < 16) {
       return jsonErr(
         c,
         503,
-        "CHAT_BRIDGE_ENCRYPTION_NOT_CONFIGURED",
-        "Encryption key is not configured.",
+        "ENCRYPTION_KEY_REQUIRED",
+        "WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required when V7_GATEWAY_ENABLED=1.",
       );
     }
     const hint = botToken.length > 4 ? `...${botToken.slice(-4)}` : "****";
@@ -281,6 +349,14 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
     const now = new Date().toISOString();
     const tokEnc = await protectSigningSecret(c.env, botToken);
     const secEnc = await protectSigningSecret(c.env, sec);
+    if (!tokEnc.startsWith("enc:") || !secEnc.startsWith("enc:")) {
+      return jsonErr(
+        c,
+        503,
+        "ENCRYPTION_KEY_REQUIRED",
+        "Refusing unencrypted bot_token or webhook_secret storage.",
+      );
+    }
     const row = await c.env.DB.prepare(SQL.upsert)
       .bind(
         id,
@@ -292,6 +368,7 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
         tokEnc,
         secEnc,
         hint,
+        allowAgentTrigger,
         actor.userId,
         now,
         now,
@@ -309,6 +386,7 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
         platform,
         external_channel_id: chId,
         bot_token_hint: hint,
+        allow_agent_trigger: Boolean(allowAgentTrigger),
         status: "active",
         webhook_url,
       },
@@ -317,6 +395,7 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
   });
 
   app.delete("/orgs/:orgId/rooms/:roomId/chat-bridges/:bridgeId", async (c) => {
+    if (!isV7GatewayEnabled(c.env)) return jsonErr(c, 404, "NOT_FOUND", "Not found.");
     const actor = await requireHumanManager(c);
     if (!actor.ok) return actor.response;
     const bridgeId = c.req.param("bridgeId");
@@ -328,6 +407,7 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
   });
 
   app.post("/v1/bridges/:platform/:bridgeId/webhook", async (c) => {
+    if (!isV7GatewayEnabled(c.env)) return jsonErr(c, 404, "NOT_FOUND", "Not found.");
     const platform = c.req.param("platform") as ChatBridgePlatform;
     const bridgeId = c.req.param("bridgeId");
     if (!PLATFORMS.has(platform)) return jsonErr(c, 404, "NOT_FOUND", "Bridge was not found.");
@@ -345,9 +425,9 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
     const hdr = (name: string) => c.req.header(name) ?? "";
     let verified = false;
     let j: Record<string, unknown> | null = null;
-    if (platform === "telegram")
+    if (platform === "telegram") {
       verified = timingSafeEqualHex(hdr("x-telegram-bot-api-secret-token"), secret);
-    else if (platform === "slack") {
+    } else if (platform === "slack") {
       const ts = Number(hdr("x-slack-request-timestamp"));
       if (Number.isInteger(ts) && Math.abs(Math.floor(Date.now() / 1000) - ts) <= 300) {
         verified = timingSafeEqualHex(
@@ -355,19 +435,18 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
           hdr("x-slack-signature").toLowerCase(),
         );
       }
-    } else if (platform === "discord")
+    } else if (platform === "discord") {
       verified = timingSafeEqualHex(hdr("x-kumiro-bridge-secret"), secret);
-    else {
-      verified = timingSafeEqualHex(hdr("x-kumiro-bridge-secret"), secret);
-      const zSig = hdr("x-zevent-signature").toLowerCase();
-      if (!verified && zSig) {
-        try {
-          j = JSON.parse(rawBody) as Record<string, unknown>;
+    } else {
+      try {
+        j = JSON.parse(rawBody) as Record<string, unknown>;
+        const zSig = hdr("x-zevent-signature").toLowerCase();
+        if (j && !Array.isArray(j) && isFreshUnixTimestamp(j.timestamp) && zSig) {
           const exp = `mac=${await sha256Hex(`${String(j.app_id ?? "")}${rawBody}${String(j.timestamp ?? "")}${secret}`)}`;
           verified = timingSafeEqualHex(zSig, exp.toLowerCase());
-        } catch {
-          verified = false;
         }
+      } catch {
+        verified = false;
       }
     }
     if (!verified)
@@ -386,26 +465,43 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
       return c.json({ challenge: j.challenge });
 
     const parsed = parseInboundMessage(platform, b.external_channel_id, j);
-    if (!parsed || parsed.ignore) return c.json({ ok: true, ignored: true });
-    const idempotencyKey = parsed.key
-      .replace(/[^A-Za-z0-9_-]/g, "_")
-      .padEnd(10, "0")
-      .slice(0, 64);
+    if (parsed.ignore) return c.json({ ok: true, ignored: true });
+
+    const claim = await c.env.DB.prepare(SQL.claimInbound)
+      .bind(b.org_id, b.id, platform, parsed.externalId, new Date().toISOString())
+      .run();
+    if (!claim.meta.changes) {
+      return c.json({ ok: true, duplicate: true });
+    }
+
+    const digest = await sha256Hex(`${b.id}:${parsed.externalId}`);
+    const idempotencyKey = `chb_${digest.slice(0, 40)}`;
     const stub = c.env.ROOM.getByName(`room:${b.org_id}:${b.room_id}`);
-    const actor = {
+    const posted = await stub.postExternalBridgeMessage({
       orgId: b.org_id,
       roomId: b.room_id,
-      actorType: "employee" as const,
-      actorId: b.employee_id,
-    };
-    const posted = await stub.postMessage({
-      ...actor,
+      bridgeId: b.id,
+      platform,
+      externalSender: parsed.sender,
+      employeeId: b.employee_id,
+      allowAgentTrigger: Boolean(b.allow_agent_trigger),
       body: `[${platform}/${parsed.sender}]: ${parsed.text}`.slice(0, 1950),
       idempotencyKey,
     });
-    if (posted.decision !== "ALLOW")
+    if (posted.decision !== "ALLOW") {
+      await c.env.DB.prepare(SQL.releaseInbound)
+        .bind(b.org_id, b.id, parsed.externalId)
+        .run()
+        .catch(() => {});
       return jsonErr(c, 400, posted.reason, "Failed to post message to room.");
-    await stub.heartbeat({ ...actor, state: "online", deliveryMode: "push" }).catch(() => {});
-    return c.json({ ok: true, seq: posted.event?.seq ?? null });
+    }
+    const seq = posted.event?.seq ?? null;
+    if (seq !== null) {
+      await c.env.DB.prepare(SQL.setInboundSeq)
+        .bind(seq, b.org_id, b.id, parsed.externalId)
+        .run()
+        .catch(() => {});
+    }
+    return c.json({ ok: true, seq });
   });
 }

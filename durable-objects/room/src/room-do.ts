@@ -42,7 +42,20 @@ interface RoomEnv {
 }
 
 type RoomActorType = "human" | "employee";
-type EventActorType = RoomActorType | "system";
+type EventActorType = RoomActorType | "system" | "external_chat";
+
+export interface RoomExternalBridgeMessageCommand {
+  orgId: string;
+  roomId: string;
+  bridgeId: string;
+  platform: "telegram" | "slack" | "discord" | "zalo";
+  externalSender: string;
+  employeeId: string;
+  allowAgentTrigger: boolean;
+  body: string;
+  idempotencyKey: string;
+  mentionsJson?: string | null;
+}
 
 interface ActorCommand {
   orgId: string;
@@ -1289,13 +1302,37 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
     }
+    let actorRole: string | null = null;
+    let replyDepth = 0;
+    if (command.actorType === "human") {
+      const described = await this.env.ORGANIZATION.getByName(`org:${command.orgId}`).describeActor(
+        {
+          orgId: command.orgId,
+          actorType: "human",
+          actorId: command.actorId,
+        },
+      );
+      if (described.decision === "ALLOW") {
+        actorRole = described.owner ? "owner" : (described.roles[0] ?? "member");
+      }
+    } else if (command.actorType === "employee") {
+      this.ensureRoomStateRow();
+      const prevRow = this.ctx.storage.sql
+        .exec<{ consecutive_agent_turns: number }>(
+          `SELECT consecutive_agent_turns FROM room_state WHERE id = 1`,
+        )
+        .toArray()[0];
+      replyDepth = (prevRow?.consecutive_agent_turns ?? 0) + 1;
+    }
     const data: RoomData = {
       actor_id: command.actorId,
       actor_type: command.actorType,
       body,
       idempotency_key: key,
+      reply_depth: replyDepth,
       at: new Date(nowMs).toISOString(),
     };
+    if (actorRole !== null) data.actor_role = actorRole;
     if (mentionsJson !== null) data.mentions_json = mentionsJson;
     if (replyToSeq !== null) data.reply_to_seq = replyToSeq;
     if (taskId !== null) data.task_id = taskId;
@@ -1317,15 +1354,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
-        const wakeTargets = await this.recordInitialDeliveries(
-          command.orgId,
-          command.roomId,
-          command.actorType,
-          command.actorId,
-          published.event,
-          mentionsJson,
-          nowMs,
-        );
+        const allowAgentWakes = !(command.actorType === "employee" && replyDepth >= 2);
+        const wakeTargets = allowAgentWakes
+          ? await this.recordInitialDeliveries(
+              command.orgId,
+              command.roomId,
+              command.actorType,
+              command.actorId,
+              published.event,
+              mentionsJson,
+              nowMs,
+            )
+          : [];
         await this.enqueueAgentWakes(
           command.orgId,
           command.roomId,
@@ -1335,6 +1375,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           command.actorType,
           command.actorId,
           typeof published.event.data.body === "string" ? published.event.data.body : "",
+          { allowAgentWakes },
         );
       }
       this.ctx.waitUntil(
@@ -1352,10 +1393,119 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return published;
   }
 
+  async postExternalBridgeMessage(
+    command: RoomExternalBridgeMessageCommand,
+  ): Promise<RoomMutation> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      command.orgId !== bound.orgId ||
+      command.roomId !== bound.roomId ||
+      !(await this.roomExists(bound))
+    ) {
+      return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
+    }
+    const auth = await this.env.ORGANIZATION.getByName(`org:${command.orgId}`).authorize({
+      orgId: command.orgId,
+      actorType: "employee",
+      actorId: command.employeeId,
+      action: "room.message.send",
+      resourceType: "room",
+      resourceId: command.roomId,
+    });
+    if (auth.decision === "DENY") {
+      return { ...deny(auth.reason, this.seq()), event: null, duplicate: false };
+    }
+    const membership = await this.activeMembership(
+      command.orgId,
+      command.roomId,
+      command.employeeId,
+    );
+    if (!membership) {
+      return { ...deny("NOT_MEMBER", this.seq()), event: null, duplicate: false };
+    }
+    const body = messageBody(command.body);
+    const key = idempotencyKey(command.idempotencyKey);
+    if (!body || !key) {
+      return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
+    }
+    const externalActorId = `bridge:${command.platform}:${command.bridgeId}`;
+    const existing = this.findIdempotent(externalActorId, key);
+    if (existing) {
+      return { ...allow(existing.seq), event: existing, duplicate: true };
+    }
+    const nowMs = Date.now();
+    const allowTrigger = Boolean(command.allowAgentTrigger);
+    const mentionsJson = command.mentionsJson ?? null;
+    const data: RoomData = {
+      actor_id: externalActorId,
+      actor_type: "external_chat",
+      bridge_id: command.bridgeId,
+      platform: command.platform,
+      external_sender: command.externalSender,
+      bridge_employee_id: command.employeeId,
+      bridge_allow_agent_trigger: allowTrigger,
+      reply_depth: 0,
+      body,
+      idempotency_key: key,
+      at: new Date(nowMs).toISOString(),
+    };
+    if (mentionsJson !== null) data.mentions_json = mentionsJson;
+    const published = await this.publish({
+      type: "message.created",
+      actorType: "external_chat",
+      actorId: externalActorId,
+      idempotencyKey: key,
+      data,
+      orgId: command.orgId,
+      roomId: command.roomId,
+    });
+    if (published.decision === "ALLOW" && !published.duplicate && published.event) {
+      this.resetTurnCap();
+      await this.maybeSummaryDue(command.orgId, command.roomId);
+      if (this.isV7Enabled()) {
+        const wakeTargets = allowTrigger
+          ? await this.recordInitialDeliveries(
+              command.orgId,
+              command.roomId,
+              "external_chat",
+              externalActorId,
+              published.event,
+              mentionsJson,
+              nowMs,
+            )
+          : [];
+        await this.enqueueAgentWakes(
+          command.orgId,
+          command.roomId,
+          wakeTargets,
+          published.event.seq,
+          published.event.event_id,
+          "external_chat",
+          externalActorId,
+          typeof published.event.data.body === "string" ? published.event.data.body : "",
+          { sourceBridgeId: command.bridgeId, allowAgentWakes: allowTrigger },
+        );
+      }
+      this.ctx.waitUntil(
+        this.pushRoomMessageToMembers(
+          command.orgId,
+          command.roomId,
+          "external_chat",
+          externalActorId,
+          published.event,
+        ).catch(() => {
+          console.warn("room.message notification fanout failed");
+        }),
+      );
+    }
+    return published;
+  }
+
   private async pushRoomMessageToMembers(
     orgId: string,
     roomId: string,
-    actorType: RoomActorType,
+    actorType: EventActorType,
     actorId: string,
     event: RoomEnvelope | null,
   ): Promise<void> {
@@ -1381,6 +1531,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
       task_id: typeof event.data.task_id === "string" ? event.data.task_id : null,
       at: typeof event.data.at === "string" ? event.data.at : new Date().toISOString(),
     };
+    if (typeof event.data.actor_role === "string") payload.actor_role = event.data.actor_role;
+    if (typeof event.data.reply_depth === "number") payload.reply_depth = event.data.reply_depth;
+    if (typeof event.data.bridge_id === "string") payload.bridge_id = event.data.bridge_id;
+    if (typeof event.data.bridge_allow_agent_trigger === "boolean") {
+      payload.bridge_allow_agent_trigger = event.data.bridge_allow_agent_trigger;
+    }
     const deliveries = await Promise.allSettled(
       targets.map((employeeId) =>
         this.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).pushStreamEvent({
@@ -2524,7 +2680,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     orgId: string;
     roomId: string;
     type: string;
-    actorType: RoomActorType;
+    actorType: EventActorType;
     actorId: string;
     idempotencyKey: string;
     data: RoomData;
@@ -3219,7 +3375,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private async recordInitialDeliveries(
     orgId: string,
     roomId: string,
-    actorType: RoomActorType,
+    actorType: EventActorType,
     actorId: string,
     event: RoomEnvelope,
     mentionsJson: string | null,
@@ -3248,7 +3404,12 @@ export class RoomDO extends DurableObject<RoomEnv> {
         mentioned = [];
       }
     }
-    const targets = mentioned.length > 0 ? mentioned : actorType === "human" ? active : [];
+    const targets =
+      mentioned.length > 0
+        ? mentioned
+        : actorType === "human" || actorType === "external_chat"
+          ? active
+          : [];
     if (targets.length === 0) return [];
     const [modeMap, presRows] = await Promise.all([
       this.loadParticipantModes(orgId, roomId),
@@ -3284,9 +3445,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
     targets: string[],
     seq: number,
     eventId: string,
-    actorType: RoomActorType,
+    actorType: EventActorType,
     actorId: string,
     body: string,
+    options?: { sourceBridgeId?: string; allowAgentWakes?: boolean },
   ): Promise<void> {
     if (
       !this.env.AGENT_DELIVERY ||
@@ -3303,6 +3465,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           .all<{ id: string; employee_id: string }>();
         for (const b of bridges.results ?? []) {
           if (actorType === "employee" && b.employee_id === actorId) continue;
+          if (options?.sourceBridgeId && b.id === options.sourceBridgeId) continue;
           await this.env.AGENT_DELIVERY.send({
             kind: "v7_chat_bridge_outbound",
             org_id: orgId,
@@ -3318,7 +3481,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           });
         }
       }
-      if (targets.length === 0) return;
+      if (options?.allowAgentWakes === false || targets.length === 0) return;
       const ph = targets.map(() => "?").join(",");
       const pushRows = await this.env.DB.prepare(
         `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,

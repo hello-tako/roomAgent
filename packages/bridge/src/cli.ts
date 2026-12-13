@@ -20,13 +20,13 @@ const USAGE = `Usage: kumiro-bridge <command> [options]
 Commands:
   join --code <code> --name <name> [--url <url>] [--config <path>]
       Redeem a one-time join code and save session to ~/.config/roomagent/bridge.json (0600).
-  run [--config <path>]
+  run [--config <path>] [--allow-autonomous]
       Start the bridge loop: claim assigned tasks, run agent in isolated worktrees, open PRs.
   status [--config <path>]
       Show current session identity, rooms, active leases, and tracked tasks.
   logout [--config <path>]
       Revoke the session on the server (session_end) and delete the local session file.
-  service <install|uninstall|status> [--agent <claude|codex|gemini>] [--reply-messages] [--dry-run]
+  service <install|uninstall|status> [--agent <claude|codex|gemini>] [--reply-messages] [--allow-autonomous] [--dry-run]
       Install/manage auto-starting daemon (launchd on macOS, systemd --user on Linux).
 `;
 
@@ -219,6 +219,12 @@ export async function runCli(
           });
         }
         const cliPath = resolve(process.argv[1] ?? "dist/cli.js");
+        const allowAutonomous = subFlags["allow-autonomous"] === true;
+        if (allowAutonomous) {
+          io.stderr(
+            "WARNING: Autonomous mode enabled — local CLI agent may execute commands or edit files without confirmation.",
+          );
+        }
         const out = installBridgeService({
           ...(platArg ? { platform: platArg } : {}),
           ...(homeDir ? { homeDir } : {}),
@@ -229,6 +235,7 @@ export async function runCli(
           ...(urlOverride ? { url: urlOverride } : {}),
           ...(flagString(subFlags, "agent") ? { agent: flagString(subFlags, "agent")! } : {}),
           replyMessages: subFlags["reply-messages"] === true,
+          ...(allowAutonomous ? { executionMode: "autonomous" as const } : {}),
           execute: !dryRun,
         });
         io.stdout(JSON.stringify({ ok: true, dry_run: dryRun, ...out }, null, 2));
@@ -257,6 +264,13 @@ export async function runCli(
 
     if (command === "run") {
       const config = loadConfig({ configPath, env, requireUrl: false });
+      const executionMode =
+        flags["allow-autonomous"] === true ? "autonomous" : (config.executionMode ?? "readonly");
+      if (executionMode === "autonomous") {
+        io.stderr(
+          "WARNING: Autonomous mode active — local CLI agent may execute commands or edit files without confirmation.",
+        );
+      }
       const session = loadSession(config.sessionPath);
       if (!session) {
         io.stderr(
@@ -264,7 +278,11 @@ export async function runCli(
         );
         return 1;
       }
-      const effectiveConfig = config.url ? config : { ...config, url: session.url };
+      const effectiveConfig = {
+        ...config,
+        url: config.url || session.url,
+        executionMode,
+      };
       const bridge = new RoomAgentBridge({ config: effectiveConfig, session });
 
       const onSignal = () => {

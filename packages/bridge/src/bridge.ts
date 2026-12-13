@@ -2,8 +2,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { reconnectDelayMs } from "@ai-company/agent-client";
-import { runChatReplyTurn, shouldReplyToRoomMessage } from "./chat-reply.js";
-import { extractSecretValues, type BridgeConfig } from "./config.js";
+import { RoomReplyGuard, runChatReplyTurn, shouldReplyToRoomMessage } from "./chat-reply.js";
+import { assertAgentCommandAllowed, extractSecretValues, type BridgeConfig } from "./config.js";
 import { openPullRequest } from "./github-pr.js";
 import { checkDiffAgainstLease, extractLeasePathsWithSource } from "./lease-guard.js";
 import {
@@ -212,6 +212,7 @@ export class RoomAgentBridge {
   private resolveInitialStreamAttempt: (() => void) | null = null;
   private readonly seenMessageSeqs = new Set<string>();
   private readonly replyChainByRoom = new Map<string, Promise<void>>();
+  private readonly replyGuard = new RoomReplyGuard();
 
   constructor(options: RoomAgentBridgeOptions) {
     this.summarizeRoom = options.summarizeRoom;
@@ -338,6 +339,16 @@ export class RoomAgentBridge {
     this.logger.info(
       `Initialized employee=${this.session.employee_id} rooms=${this.roomIds.join(",")} repo=${this.repoFullName ?? "(unset)"} branch=${this.defaultBranch}`,
     );
+    const tpl = this.config.agents[this.config.agent];
+    if (tpl) {
+      const checkArgv = Array.isArray(tpl) ? tpl : tpl.split(/\s+/);
+      assertAgentCommandAllowed(checkArgv, this.config.executionMode ?? "readonly");
+    }
+    if ((this.config.executionMode ?? "readonly") === "autonomous") {
+      this.logger.warn(
+        "WARNING: Bridge is running in autonomous executionMode; unattended local commands/edits are enabled.",
+      );
+    }
     if (this.config.replyToMessages) {
       for (const roomId of this.roomIds) {
         await this.client
@@ -763,6 +774,9 @@ export class RoomAgentBridge {
       const body = typeof data.body === "string" ? data.body : "";
       const actorType = typeof data.actor_type === "string" ? data.actor_type : "";
       const actorId = typeof data.actor_id === "string" ? data.actor_id : "";
+      const actorRole = typeof data.actor_role === "string" ? data.actor_role : undefined;
+      const bridgeAllowAgentTrigger = data.bridge_allow_agent_trigger === true;
+      const replyDepth = typeof data.reply_depth === "number" ? data.reply_depth : undefined;
       if (!roomId || typeof rawSeq !== "number" || rawSeq < 1) return;
       const key = `${roomId}:${rawSeq}`;
       if (this.seenMessageSeqs.has(key)) return;
@@ -771,17 +785,34 @@ export class RoomAgentBridge {
         const first = this.seenMessageSeqs.values().next().value;
         if (first) this.seenMessageSeqs.delete(first);
       }
+      this.replyGuard.observeRoomEvent(roomId, actorType);
       const trigger = this.config.replyTrigger ?? "mention";
       if (
         !shouldReplyToRoomMessage({
           body,
           actorType,
           actorId,
+          actorRole,
+          bridgeAllowAgentTrigger,
+          allowExternalChatTrigger: this.config.allowExternalChatTrigger,
+          allowAllRoomMembersTrigger: this.config.allowAllRoomMembersTrigger,
+          replyDepth,
+          maxReplyDepth: this.config.replyMaxDepth ?? 2,
           employeeId: this.session.employee_id,
           displayName: this.session.display_name,
           trigger,
         })
       ) {
+        return;
+      }
+      const guard = this.replyGuard.canTriggerAndRecord({
+        roomId,
+        actorType,
+        maxDepth: this.config.replyMaxDepth ?? 2,
+        maxPerMinute: this.config.replyRateLimitPerMinute ?? 6,
+      });
+      if (!guard.allowed) {
+        this.logger.warn(`Bridge reply suppressed (${roomId}#${rawSeq}): ${guard.reason}`);
         return;
       }
       const agentTemplate = this.config.agents[this.config.agent];
@@ -797,6 +828,7 @@ export class RoomAgentBridge {
             body,
             employeeId: this.session.employee_id,
             agentTemplate,
+            executionMode: this.config.executionMode ?? "readonly",
             cwd: this.config.repoPath,
             timeoutMs: Math.min(this.config.agentTimeoutMs, 180_000),
             secrets: this.secrets,

@@ -15,7 +15,11 @@ import {
   SECURITY_EVIDENCE_EVENT,
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
-import { executeChatBridgeJob, isChatBridgeJob } from "../chat-bridges";
+import {
+  executeChatBridgeJob,
+  isChatBridgeJob,
+  sanitizeChatBridgeDeadLetterPayload,
+} from "../chat-bridges";
 import { executeHostedRunnerJob } from "../hosted-runner";
 import {
   enqueueDomainPushJobs,
@@ -222,7 +226,7 @@ async function consumeDeadLetter(
         attempts: Math.max(j.attempt, message.attempts || 1),
         httpStatus: null,
         error: "QUEUE_MAX_RETRIES",
-        payload: j,
+        payload: isBridge ? sanitizeChatBridgeDeadLetterPayload(j) : j,
       },
       false,
     ).catch(() => {});

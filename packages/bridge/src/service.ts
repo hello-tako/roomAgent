@@ -32,6 +32,8 @@ export function renderLaunchdPlist(i: ServiceTemplateInput): string {
 </dict></plist>\n`;
 }
 
+const q = (s: string) => s.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+
 export function renderSystemdUnit(i: ServiceTemplateInput): string {
   const envs = Object.entries(i.env ?? {})
     .map(([k, v]) => `\nEnvironment="${k}=${v.replaceAll('"', '\\"')}"`)
@@ -43,11 +45,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${i.nodePath} ${i.cliPath} run --config ${i.configPath}
+ExecStart="${q(i.nodePath)}" "${q(i.cliPath)}" run --config "${q(i.configPath)}"
 Restart=always
 RestartSec=5
-StandardOutput=append:${i.logPath}
-StandardError=append:${i.logPath}${envs}
+StandardOutput=append:"${q(i.logPath)}"
+StandardError=append:"${q(i.logPath)}"${envs}
 
 [Install]
 WantedBy=default.target\n`;
@@ -68,6 +70,7 @@ export interface InstallServiceOptions {
   agent?: string;
   replyMessages?: boolean;
   replyTrigger?: "mention" | "all";
+  executionMode?: "readonly" | "autonomous";
   execute?: boolean;
 }
 
@@ -89,6 +92,7 @@ export function installBridgeService(opts: InstallServiceOptions) {
   if (opts.agent) cfg.agent = opts.agent;
   if (opts.replyMessages !== undefined) cfg.replyToMessages = opts.replyMessages;
   if (opts.replyTrigger) cfg.replyTrigger = opts.replyTrigger;
+  if (opts.executionMode) cfg.executionMode = opts.executionMode;
   mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 });
   writeFileSync(configPath, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
 

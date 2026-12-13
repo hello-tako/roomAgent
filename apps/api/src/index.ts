@@ -644,6 +644,7 @@ for (const pattern of [
   "/orgs/:orgId/push-dead-letters/*",
   "/orgs/:orgId/rooms/:roomId/chat-bridges",
   "/orgs/:orgId/rooms/:roomId/chat-bridges/*",
+  "/v1/bridges/*",
   "/orgs/:orgId/a2a",
   "/orgs/:orgId/acp",
   "/orgs/:orgId/agents/:employeeId/.well-known/agent-card.json",

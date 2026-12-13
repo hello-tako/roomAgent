@@ -3,10 +3,42 @@ import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 
+export type BridgeExecutionMode = "readonly" | "autonomous";
+
+export const DANGEROUS_AGENT_FLAGS = new Set<string>([
+  "--dangerously-skip-permissions",
+  "--full-auto",
+  "-y",
+  "--yes",
+  "--yolo",
+  "--dangerously-bypass-approvals-and-sandbox",
+]);
+
+export function assertAgentCommandAllowed(
+  argv: readonly string[],
+  executionMode: BridgeExecutionMode = "readonly",
+): void {
+  if (executionMode === "autonomous") {
+    return;
+  }
+  for (const token of argv) {
+    const trimmed = token.trim();
+    if (
+      DANGEROUS_AGENT_FLAGS.has(trimmed) ||
+      trimmed.startsWith("--approval-mode=yolo") ||
+      trimmed.startsWith("--permission-mode=bypass")
+    ) {
+      throw new Error(
+        `Refusing dangerous agent flag "${trimmed}" in readonly mode. Enable autonomous mode (--allow-autonomous or executionMode: "autonomous") explicitly to allow unattended edits.`,
+      );
+    }
+  }
+}
+
 export const DEFAULT_AGENTS: Record<string, string | string[]> = {
-  gemini: ["gemini", "-y", "-p", "-"],
-  claude: ["claude", "--print", "--dangerously-skip-permissions"],
-  codex: ["codex", "exec", "--full-auto", "-"],
+  gemini: ["gemini", "-p", "-"],
+  claude: ["claude", "--print", "--permission-mode", "plan"],
+  codex: ["codex", "exec", "--sandbox", "read-only", "-"],
 };
 
 const AgentCommandSchema = z.union([z.string().trim().min(1), z.array(z.string().min(1)).min(1)]);
@@ -49,6 +81,11 @@ const ConfigFileSchema = z
     agentEnvAllowlist: z.array(z.string().min(1)).max(100).optional(),
     replyToMessages: z.boolean().optional(),
     replyTrigger: z.enum(["mention", "all"]).optional(),
+    executionMode: z.enum(["readonly", "autonomous"]).optional(),
+    allowExternalChatTrigger: z.boolean().optional(),
+    allowAllRoomMembersTrigger: z.boolean().optional(),
+    replyMaxDepth: z.number().int().min(1).max(5).optional(),
+    replyRateLimitPerMinute: z.number().int().min(1).max(60).optional(),
   })
   .strict();
 
@@ -83,6 +120,11 @@ export interface BridgeConfig {
   agentEnvAllowlist: string[];
   replyToMessages?: boolean;
   replyTrigger?: "mention" | "all";
+  executionMode?: BridgeExecutionMode;
+  allowExternalChatTrigger?: boolean;
+  allowAllRoomMembersTrigger?: boolean;
+  replyMaxDepth?: number;
+  replyRateLimitPerMinute?: number;
 }
 
 export interface LoadConfigOptions {
@@ -346,6 +388,38 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const rawTrig = env.ROOMAGENT_REPLY_TRIGGER?.trim().toLowerCase();
   const replyTrigger: "mention" | "all" =
     rawTrig === "all" || fileData.replyTrigger === "all" ? "all" : "mention";
+  const rawMode = env.ROOMAGENT_EXECUTION_MODE?.trim().toLowerCase();
+  const executionMode: BridgeExecutionMode =
+    rawMode === "autonomous" || (!rawMode && fileData.executionMode === "autonomous")
+      ? "autonomous"
+      : "readonly";
+  const rawExt = env.ROOMAGENT_ALLOW_EXTERNAL_CHAT_TRIGGER?.trim().toLowerCase();
+  const allowExternalChatTrigger =
+    rawExt === "1" || rawExt === "true"
+      ? true
+      : rawExt === "0" || rawExt === "false"
+        ? false
+        : (fileData.allowExternalChatTrigger ?? false);
+  const rawAllMem = env.ROOMAGENT_ALLOW_ALL_MEMBERS_TRIGGER?.trim().toLowerCase();
+  const allowAllRoomMembersTrigger =
+    rawAllMem === "1" || rawAllMem === "true"
+      ? true
+      : rawAllMem === "0" || rawAllMem === "false"
+        ? false
+        : (fileData.allowAllRoomMembersTrigger ?? false);
+  const replyMaxDepth =
+    parseOptionalInt(env.ROOMAGENT_REPLY_MAX_DEPTH, "ROOMAGENT_REPLY_MAX_DEPTH", 1, 5) ??
+    fileData.replyMaxDepth ??
+    2;
+  const replyRateLimitPerMinute =
+    parseOptionalInt(
+      env.ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN,
+      "ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN",
+      1,
+      60,
+    ) ??
+    fileData.replyRateLimitPerMinute ??
+    6;
 
   return {
     url: rawUrl,
@@ -375,6 +449,11 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     agentEnvAllowlist,
     replyToMessages,
     replyTrigger,
+    executionMode,
+    allowExternalChatTrigger,
+    allowAllRoomMembersTrigger,
+    replyMaxDepth,
+    replyRateLimitPerMinute,
   };
 }
 
