@@ -10,6 +10,7 @@ import {
   createId,
   isArtifactFilename,
   isId,
+  isV7GatewayEnabled,
   isReviewResult,
   parseDomainEvent,
   sameSecret,
@@ -29,6 +30,7 @@ interface RoomAuthorityStub {
 }
 
 interface ArtifactEnv {
+  V7_GATEWAY_ENABLED?: string;
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   ROOM?: DurableObjectNamespace;
@@ -1002,6 +1004,44 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     }
     const artifact = this.artifactById(version.artifact_id);
     return allowed(version, artifact?.canonical_version ?? version.version, false);
+  }
+
+  async purgeRoomArtifacts(orgId: string, roomId: string, cutoff: number) {
+    if (
+      !isV7GatewayEnabled(this.env) ||
+      this.bound()?.orgId !== orgId ||
+      !(await this.env.DB.prepare(
+        "SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=? AND started_ms<=?+2592000000",
+      )
+        .bind(orgId, roomId, cutoff)
+        .first())
+    )
+      return false;
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      for (const table of ["event_outbox", "governance_outbox"]) {
+        sql.exec(`DELETE FROM ${table} WHERE json_extract(body,'$.room_id')=?`, roomId);
+      }
+      // A reserved upload can have a version and command before the first committed artifact.
+      for (const table of [
+        "upload_capabilities",
+        "download_capabilities",
+        "governance_commands",
+        "governance_reviews",
+        "governance_approvals",
+        "artifact_commands",
+      ]) {
+        sql.exec(
+          `DELETE FROM ${table} WHERE artifact_id IN (
+          SELECT id FROM artifacts WHERE room_id=? UNION SELECT artifact_id FROM artifact_versions WHERE room_id=?)`,
+          roomId,
+          roomId,
+        );
+      }
+      sql.exec("DELETE FROM artifact_versions WHERE room_id=?", roomId);
+      sql.exec("DELETE FROM artifacts WHERE room_id=?", roomId);
+    });
+    return true;
   }
 
   async alarm(): Promise<void> {

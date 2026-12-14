@@ -72,8 +72,8 @@ async function vapid(env: Env) {
   return { key, publicKey, sub: VAPID_SUBJECT };
 }
 
-function telegram(db: D1Database, org: string, room: string, user: string, id: string) {
-  return db
+async function telegram(db: D1Database, org: string, room: string, user: string, id: string) {
+  const bridge = await db
     .prepare(
       `SELECT b.external_channel_id,b.bot_token_enc FROM chat_app_bridges b
     JOIN room_memberships m ON m.org_id=b.org_id AND m.room_id=b.room_id AND m.employee_id=b.employee_id
@@ -83,6 +83,13 @@ function telegram(db: D1Database, org: string, room: string, user: string, id: s
     )
     .bind(org, room, user, id)
     .first<{ external_channel_id: string; bot_token_enc: string }>();
+  // Telegram private chats use positive user IDs. Reject groups, channels and
+  // aliases both at opt-in and when revalidating existing subscriptions.
+  return bridge &&
+    /^[1-9]\d{0,15}$/.test(bridge.external_channel_id) &&
+    Number(bridge.external_channel_id) < 2 ** 52
+    ? bridge
+    : null;
 }
 
 export function registerRoomNotifications(app: ApiApp) {
@@ -260,15 +267,43 @@ async function deliver(env: Env, job: Job) {
   return res.status >= 500 || [408, 429].includes(res.status) ? "queued" : "failed";
 }
 
+const leaseMs = 120_000;
+const retentionMs = 7 * 86_400_000;
+const perUser = 4;
+const perRoom = 8;
+
 export async function dispatchRoomNotifications(env: Env, nowMs: number) {
-  if (!isV7GatewayEnabled(env)) return;
-  // Atomically lease a bounded page. Fence late acknowledgments with the attempt number.
+  if (!isV7GatewayEnabled(env) || !Number.isSafeInteger(nowMs)) return;
+  // Acknowledgments preserve due_ms = lease start + 2 minutes. A retry cannot
+  // overwrite an attempt inside the rolling minute. Count in-flight leases too.
+  // Rank eligible jobs before LIMIT, taking one turn per org per round and
+  // preferring the least recently served orgs when a page can't fit them all.
   const { results } = await env.DB.prepare(
-    `UPDATE room_notification_jobs SET attempts=attempts+1,due_ms=?
-    WHERE id IN (SELECT id FROM room_notification_jobs WHERE status='queued' AND due_ms<=?
-      ORDER BY due_ms,id LIMIT 12) RETURNING id,attempts,org_id,room_id,user_id,channel,event`,
+    `WITH recent AS MATERIALIZED (
+       SELECT user_id,room_id FROM room_notification_jobs WHERE attempts>0 AND due_ms>?1
+     ), users AS (
+       SELECT id,org_id,room_id,
+         ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id) + COALESCE(u.used,0) AS user_slot
+       FROM room_notification_jobs
+       LEFT JOIN (SELECT user_id,COUNT(*) AS used FROM recent GROUP BY user_id) u USING(user_id)
+       WHERE status='queued' AND due_ms<=?2
+     ), rooms_due AS (
+       SELECT id,org_id,
+         ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY id) + COALESCE(r.used,0) AS room_slot
+       FROM users
+       LEFT JOIN (SELECT room_id,COUNT(*) AS used FROM recent GROUP BY room_id) r USING(room_id)
+       WHERE user_slot<=?3
+     ), turns AS (
+       SELECT id,org_id,ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY id) AS turn
+       FROM rooms_due WHERE room_slot<=?4
+     )
+     UPDATE room_notification_jobs SET attempts=attempts+1,due_ms=?5
+     WHERE id IN (SELECT id FROM turns t ORDER BY turn,
+       (SELECT MAX(j.due_ms) FROM room_notification_jobs j WHERE j.org_id=t.org_id AND j.attempts>0),
+       id LIMIT 12)
+     RETURNING id,attempts,org_id,room_id,user_id,channel,event`,
   )
-    .bind(nowMs + 120000, nowMs)
+    .bind(nowMs + leaseMs - 60_000, nowMs, perUser, perRoom, nowMs + leaseMs)
     .all<Job>();
   for (const job of results) {
     const status = job.attempts > 3 ? "failed" : await deliver(env, job).catch(() => "queued");
@@ -276,4 +311,13 @@ export async function dispatchRoomNotifications(env: Env, nowMs: number) {
       .bind(status === "queued" && job.attempts >= 3 ? "failed" : status, job.id, job.attempts)
       .run();
   }
+  // Preserve recent deduplication keys and never sweep a queued retry or lease.
+  await env.DB.prepare(
+    `DELETE FROM room_notification_jobs WHERE id IN (
+       SELECT id FROM room_notification_jobs
+       WHERE status IN ('sent','stubbed','cancelled','failed') AND due_ms<=?
+       ORDER BY status,due_ms,id LIMIT 100)`,
+  )
+    .bind(nowMs - retentionMs)
+    .run();
 }

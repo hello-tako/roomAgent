@@ -1677,7 +1677,33 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   async exportRoomEvents(actor: ActorCommand, after: number, end: number | null, since: string) {
-    if (!this.isV7Enabled() || (await this.openMember(actor))) throw new Error("FORBIDDEN");
+    const bound = this.bound();
+    if (
+      !this.isV7Enabled() ||
+      actor.actorType !== "human" ||
+      !bound ||
+      bound.orgId !== actor.orgId ||
+      bound.roomId !== actor.roomId ||
+      !(await this.env.DB.prepare(
+        `SELECT 1 FROM rooms r JOIN organizations o ON o.id=r.org_id AND o.status='active'
+         WHERE r.org_id=? AND r.id=? AND o.created_by_user_id=?
+           AND (r.deleted_at_ms IS NULL OR r.deleted_at_ms>?)
+           AND NOT EXISTS (SELECT 1 FROM room_purge_jobs WHERE org_id=r.org_id AND room_id=r.id)`,
+      )
+        .bind(actor.orgId, actor.roomId, actor.actorId, Date.now() - 30 * 86400000)
+        .first()) ||
+      (
+        await this.env.ORGANIZATION.getByName(`org:${actor.orgId}`).authorize({
+          orgId: actor.orgId,
+          actorId: actor.actorId,
+          actorType: actor.actorType,
+          action: "agent.remove",
+          resourceType: "room",
+          resourceId: actor.roomId,
+        })
+      ).decision !== "ALLOW"
+    )
+      throw new Error("FORBIDDEN");
     const through = end ?? this.seq();
     const events = this.sqlAll<{ seq: number; type: string; body: string; created_at: string }>(
       `SELECT seq,type,body,created_at FROM events
@@ -1693,24 +1719,32 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { events, through };
   }
 
+  async resumeRestoredRoom(input: BoundRoom) {
+    const bound = this.bound();
+    if (
+      this.isV7Enabled() &&
+      bound?.orgId === input.orgId &&
+      bound.roomId === input.roomId &&
+      (await this.roomExists(bound))
+    )
+      await this.refreshAuthAlarm();
+  }
+
   async closeArchivedRoom(input: BoundRoom, purgeAtMs?: number) {
     const bound = this.bound();
     if (!this.isV7Enabled() || bound?.orgId !== input.orgId || bound.roomId !== input.roomId)
       return false;
     const row = await this.env.DB.prepare(
-      "SELECT deleted_at_ms FROM rooms WHERE org_id=? AND id=? AND status='archived'",
+      `SELECT 1 FROM rooms WHERE org_id=? AND id=? AND status='archived' AND
+       (? IS NULL OR EXISTS (SELECT 1 FROM claimed_room_purges WHERE org_id=rooms.org_id AND room_id=rooms.id AND started_ms<=?))`,
     )
-      .bind(input.orgId, input.roomId)
-      .first<{ deleted_at_ms: number | null }>();
+      .bind(input.orgId, input.roomId, purgeAtMs ?? null, purgeAtMs ?? null)
+      .first();
     if (!row) return false;
     this.notifyWaiters();
     for (const ws of this.ctx.getWebSockets()) ws.close(1000, "Room archived");
     await this.ctx.storage.deleteAlarm();
-    if (purgeAtMs !== undefined) {
-      if (row.deleted_at_ms === null || !(row.deleted_at_ms + 30 * 86400000 <= purgeAtMs))
-        return false;
-      await this.ctx.storage.deleteAll();
-    }
+    if (purgeAtMs !== undefined) await this.ctx.storage.deleteAll();
     return true;
   }
 
@@ -3830,8 +3864,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
       });
       if (applied) {
         await this.project(bound.orgId, bound.roomId, applied);
-        await notifyRoom(this.env.DB, bound.orgId, bound.roomId, "sla", applied.envelope.event_id);
         this.broadcast(applied.envelope);
+        try {
+          await notifyRoom(
+            this.env.DB,
+            bound.orgId,
+            bound.roomId,
+            "sla",
+            applied.envelope.event_id,
+          );
+        } catch {
+          console.warn(JSON.stringify({ event: "room.sla_notification_failed", seq }));
+        }
       }
     }
     return { breached, reassigned };

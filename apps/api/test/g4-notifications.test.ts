@@ -1,8 +1,13 @@
 import { notifyRoom } from "@ai-company/room";
-import { env } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildTaskEvent, createId } from "@ai-company/domain";
-import { createMessageBatch } from "cloudflare:test";
+import {
+  createExecutionContext,
+  createMessageBatch,
+  createScheduledController,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { handleQueue } from "../src/events/consumer";
 import { executeHostedRunnerJob } from "../src/hosted-runner";
 import type { HostedRunnerQueueJob } from "../src/push-queue";
@@ -141,12 +146,125 @@ it("fans out once per event, user and channel and rechecks consent and membershi
   expect(network).not.toHaveBeenCalled();
 });
 
+it("runs notification delivery on the shared minute cron only with V7 enabled", async () => {
+  const s = await seed();
+  await s.request("PUT", { email: true });
+  await notifyRoom(db, s.orgId, s.roomId, "sla", "placeholder-cron");
+  const tick = async (bindings: Env) => {
+    const ctx = createExecutionContext();
+    const event = createScheduledController({ cron: "* * * * *", scheduledTime: now });
+    worker.scheduled(event, bindings, ctx);
+    await waitOnExecutionContext(ctx);
+  };
+  await tick(off);
+  expect(await s.jobs()).toMatchObject([{ status: "queued", attempts: 0 }]);
+  await tick(env);
+  expect(await s.jobs()).toMatchObject([{ status: "stubbed", attempts: 1 }]);
+});
+
+it("shares the rolling user limit across rooms and overlapping ticks without spending retry attempts", async () => {
+  const s = await seed();
+  const second = await s.store.createRoom(s.orgId, {
+    name: "placeholder-second",
+    departmentId: null,
+  });
+  for (const roomId of [s.roomId, second.id]) {
+    const path = s.base.replace(s.roomId, roomId) + "/ops/notifications";
+    expect((await s.request("PUT", { email: true }, undefined, settings(), path)).status).toBe(200);
+    for (let i = 0; i < 3; i++) await notifyRoom(db, s.orgId, roomId, "sla", `placeholder-${i}`);
+  }
+  const tick = (offset: number) => dispatchRoomNotifications(env, now + offset);
+  await Promise.all([tick(0), tick(0)]);
+  await tick(59_999);
+  const jobs = await s.jobs();
+  expect(jobs.filter((j) => j.status === "stubbed")).toHaveLength(4);
+  expect(jobs.filter((j) => j.status === "queued" && j.attempts === 0)).toHaveLength(2);
+  await tick(60_000);
+  expect((await s.jobs()).every((j) => j.status === "stubbed" && j.attempts === 1)).toBe(true);
+});
+
+it("caps the room across its subscribers and leaves capacity for another room", async () => {
+  const s = await seed();
+  for (let i = 0; i < 3; i++) {
+    const { id, token } = await s.member();
+    await db
+      .prepare("INSERT INTO room_roles VALUES(?,?,'human',?,'member')")
+      .bind(s.orgId, s.roomId, id)
+      .run();
+    expect((await s.request("PUT", { email: true }, token)).status).toBe(200);
+  }
+  for (let i = 0; i < 5; i++) await notifyRoom(db, s.orgId, s.roomId, "sla", `placeholder-${i}`);
+  const second = await s.store.createRoom(s.orgId, {
+    name: "placeholder-second",
+    departmentId: null,
+  });
+  const path = s.base.replace(s.roomId, second.id) + "/ops/notifications";
+  expect((await s.request("PUT", { email: true }, undefined, settings(), path)).status).toBe(200);
+  await notifyRoom(db, s.orgId, second.id, "completed", "placeholder-other");
+  await Promise.all([dispatchRoomNotifications(env, now), dispatchRoomNotifications(env, now)]);
+  const jobs = await s.jobs();
+  expect(jobs.filter((j) => j.event === "sla" && j.status === "stubbed")).toHaveLength(8);
+  expect(jobs.at(-1)).toMatchObject({ event: "completed", status: "stubbed" });
+  await dispatchRoomNotifications(env, now + 60_000);
+  expect((await s.jobs()).every((j) => j.attempts === 1)).toBe(true);
+});
+
+it("gives each org one turn before seconds and rotates when more than a page is due", async () => {
+  const orgs = [];
+  for (let i = 0; i < 13; i++) {
+    const s = await seed();
+    orgs.push(s);
+    await s.request("PUT", { email: true });
+    for (let k = 0; k < 3; k++) await notifyRoom(db, s.orgId, s.roomId, "sla", `placeholder-${k}`);
+  }
+  await dispatchRoomNotifications(env, now);
+  const counts = await Promise.all(
+    orgs.map(async (s) => (await s.jobs()).filter((j) => j.attempts).length),
+  );
+  expect(counts).toEqual([...Array(12).fill(1), 0]);
+  await dispatchRoomNotifications(env, now + 60_000);
+  expect((await orgs[12]!.jobs())[0]).toMatchObject({ status: "stubbed", attempts: 1 });
+});
+
+it("bounds terminal job cleanup, retaining queued work and recent deduplication keys", async () => {
+  const s = await seed();
+  await s.request("PUT", { email: true });
+  const send = () => notifyRoom(db, s.orgId, s.roomId, "completed", "placeholder-recent");
+  await send();
+  await dispatchRoomNotifications(env, now);
+  await db
+    .prepare(
+      `WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<101)
+    INSERT INTO room_notification_jobs(org_id,room_id,user_id,channel,revision,event,key_hash,status,attempts,due_ms)
+    SELECT org_id,room_id,user_id,channel,revision,'sla','placeholder-old-'||i,
+      CASE i%4 WHEN 0 THEN 'sent' WHEN 1 THEN 'failed' WHEN 2 THEN 'cancelled' ELSE 'stubbed' END,1,1
+    FROM room_notification_preferences, ids WHERE room_id=?`,
+    )
+    .bind(s.roomId)
+    .run();
+  await notifyRoom(db, s.orgId, s.roomId, "approval", "placeholder-queued");
+  await db
+    .prepare("UPDATE room_notification_jobs SET due_ms=? WHERE room_id=? AND status='queued'")
+    .bind(now + 120_000, s.roomId)
+    .run();
+  await dispatchRoomNotifications(off, now);
+  expect(await s.jobs()).toHaveLength(103);
+  await dispatchRoomNotifications(env, now);
+  expect(await s.jobs()).toHaveLength(3);
+  await dispatchRoomNotifications(env, now);
+  await send();
+  expect(await s.jobs()).toMatchObject([
+    { event: "completed", status: "stubbed" },
+    { event: "approval", status: "queued" },
+  ]);
+});
+
 it("uses only the creator's active room Telegram bridge, retries and fences concurrent dispatch", async () => {
   const s = await seed();
   const bridge = {
     platform: "telegram",
     employee_id: await s.agent(),
-    external_channel_id: "placeholder-chat",
+    external_channel_id: "123456789",
     bot_token: "placeholder-bot",
     webhook_secret: "placeholder-hook",
   };
@@ -177,7 +295,7 @@ it("uses only the creator's active room Telegram bridge, retries and fences conc
     "https://api.telegram.org/botplaceholder-bot/sendMessage",
   );
   expect(JSON.parse(String(network.mock.calls[0]?.[1].body))).toEqual({
-    chat_id: "placeholder-chat",
+    chat_id: "123456789",
     text: `Kumiro · Approval requested · ${s.roomId}`,
   });
   await run(now + 120000);
@@ -187,6 +305,37 @@ it("uses only the creator's active room Telegram bridge, retries and fences conc
   await run(now + 240000);
   expect((await s.jobs())[1]?.status).toBe("cancelled");
   expect(network).toHaveBeenCalledTimes(2);
+});
+
+it("rejects shared Telegram chats at opt-in and cancels legacy group targets before delivery", async () => {
+  const s = await seed();
+  const created = await s.request(
+    "POST",
+    {
+      platform: "telegram",
+      employee_id: await s.agent(),
+      external_channel_id: "123456789",
+      bot_token: "placeholder-bot",
+      webhook_secret: "placeholder-hook",
+    },
+    undefined,
+    settings(),
+    s.base + "/chat-bridges",
+  );
+  const { id } = await created.json<{ id: string }>();
+  const subscribe = () => s.request("PUT", { telegram: id });
+  expect((await subscribe()).status).toBe(200);
+  await notifyRoom(db, s.orgId, s.roomId, "sla", "placeholder-legacy");
+  for (const chat of ["@placeholder", "0", "-123", "-100123456789"]) {
+    await db
+      .prepare("UPDATE chat_app_bridges SET external_channel_id=? WHERE id=?")
+      .bind(chat, id)
+      .run();
+    expect((await subscribe()).status).toBe(404);
+  }
+  await dispatchRoomNotifications(settings(), now);
+  expect(await s.jobs()).toMatchObject([{ status: "cancelled" }]);
+  expect(network).not.toHaveBeenCalled();
 });
 
 it("encrypts the subscription and sends a decryptable, VAPID signed Web Push", async () => {
@@ -276,6 +425,62 @@ it("encrypts the subscription and sends a decryptable, VAPID signed Web Push", a
   expect(await (await s.request("GET", undefined, undefined, e)).json()).toMatchObject({
     web_push: false,
   });
+});
+
+it("broadcasts an SLA breach to a live socket even when enqueue fails", async () => {
+  const s = await seed();
+  const actorId = await s.agent();
+  const stub = roomStub(s.orgId, s.roomId);
+  const scope = { orgId: s.orgId, roomId: s.roomId };
+  expect((await s.request("PUT", { email: true })).status).toBe(200);
+  const response = await exports.default.fetch(`https://api.kumiro.test${s.base}/socket`, {
+    headers: { upgrade: "WebSocket" },
+  });
+  const sock = response.webSocket!;
+  sock.accept();
+  const frames: string[] = [];
+  sock.addEventListener("message", (ev) => {
+    frames.push(JSON.parse(String(ev.data)).type);
+  });
+  sock.send(
+    JSON.stringify({
+      v: 1,
+      type: "session.hello",
+      last_seen_seq: 0,
+      data: { actor_type: "human", token: s.ownerToken },
+    }),
+  );
+  try {
+    await vi.waitFor(() => expect(frames).toContain("session.ready"));
+    await stub.heartbeat({
+      ...scope,
+      actorId,
+      actorType: "employee",
+      state: "online",
+      deliveryMode: "stream",
+    });
+    await stub.postMessage({
+      ...s.owner,
+      roomId: s.roomId,
+      body: "placeholder-sla",
+      mentionsJson: JSON.stringify([actorId]),
+      idempotencyKey: "placeholder-sla",
+    });
+    await db
+      .prepare(
+        `CREATE TRIGGER placeholder_sla_error BEFORE INSERT ON room_notification_jobs
+      WHEN NEW.event='sla' BEGIN SELECT RAISE(ABORT, 'placeholder-error'); END`,
+      )
+      .run();
+    const check = () => stub.checkDeliverySla({ ...scope, nowMs: Date.now() + 60_000 });
+    expect((await check()).breached).toBe(1);
+    await vi.waitFor(() => expect(frames).toContain("delivery.sla_breached"));
+    expect((await check()).breached).toBe(0);
+    expect(await s.jobs()).toEqual([]);
+  } finally {
+    sock.close();
+    await db.prepare("DROP TRIGGER IF EXISTS placeholder_sla_error").run();
+  }
 });
 
 it("fans out from a pending approval, an SLA breach and a completed task once", async () => {

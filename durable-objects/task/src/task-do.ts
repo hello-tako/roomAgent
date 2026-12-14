@@ -2748,7 +2748,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       !isV7GatewayEnabled(this.env) ||
       this.bound()?.orgId !== orgId ||
       !(await this.env.DB.prepare(
-        "SELECT 1 FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
+        "SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=? AND started_ms<=?+2592000000",
       )
         .bind(orgId, roomId, cutoff)
         .first())
@@ -2776,13 +2776,14 @@ export class TaskDO extends DurableObject<TaskEnv> {
           roomId,
         );
       sql.exec(
-        "DELETE FROM tasks WHERE room_id=? AND id NOT IN (SELECT depends_on FROM task_dependencies)",
+        "DELETE FROM task_dependencies WHERE depends_on IN (SELECT id FROM tasks WHERE room_id=?)",
         roomId,
       );
       sql.exec(
-        "UPDATE tasks SET title='[deleted]',objective='',pause_reason=NULL WHERE room_id=?",
+        "DELETE FROM dag_waivers WHERE parent_id IN (SELECT id FROM tasks WHERE room_id=?)",
         roomId,
       );
+      sql.exec("DELETE FROM tasks WHERE room_id=?", roomId);
     });
     return true;
   }

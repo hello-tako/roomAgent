@@ -1,11 +1,14 @@
 import { isId } from "@ai-company/domain";
-import { enforcementEnabled, resolveEntitlement } from "./entitlements";
+import type { Context } from "hono";
+import { checkResourceLimit, enforcementEnabled, resolveEntitlement } from "./entitlements";
+import { resolveHttpPrincipal } from "./http-principal";
 import { controls } from "./platform-control";
-import { recordRoomActivity, roomAccess, type ApiApp, type RoomActor } from "./room-access";
+import { recordRoomActivity, type ApiApp, type RoomActor } from "./room-access";
 import { authorizeRoomAction } from "./room-approvals";
 import { isV7GatewayEnabled } from "./v7-flag";
 
 const day = 86_400_000;
+const retention = 30 * day;
 const base = "/orgs/:orgId/rooms/:roomId/ops";
 const sections = {
   members: `SELECT employee_id,joined_at FROM room_memberships
@@ -18,6 +21,51 @@ const sections = {
   artifacts: `SELECT id,task_id,canonical_version,updated_at FROM artifacts
     WHERE org_id=? AND room_id=? ORDER BY id`,
 };
+
+// Normal roomAccess deliberately hides archives. Only this lifecycle gate admits them.
+async function ownerAccess(
+  c: Context<{ Bindings: Env; Variables: { requestId: string } }>,
+  action: string,
+): Promise<RoomActor | Response> {
+  const orgId = c.req.param("orgId");
+  const roomId = c.req.param("roomId");
+  const missing = () => c.json({ error: { code: "NOT_FOUND" } }, 404);
+  const denied = () => c.json({ error: { code: "FORBIDDEN" } }, 403);
+  if (!isV7GatewayEnabled(c.env) || !isId(orgId, "org") || !isId(roomId, "room")) return missing();
+  const bearer = c.req.header("authorization");
+  if (bearer && !bearer.startsWith("Bearer hum_")) return denied();
+  const auth = await resolveHttpPrincipal(c.env, orgId, bearer, undefined, "agent.remove");
+  if (auth.reason === "SESSION_INVALID") return c.json({ error: { code: "SESSION_INVALID" } }, 401);
+  if (auth.reason === "TENANT_BOUNDARY") return missing();
+  const { actorId, actorType } = auth;
+  if (auth.decision !== "ALLOW" || !actorId || actorType !== "human") return denied();
+  const room = await c.env.DB.prepare(
+    `SELECT o.created_by_user_id AS owner,r.status,r.deleted_at_ms FROM rooms r
+     JOIN organizations o ON o.id=r.org_id AND o.status='active'
+     WHERE r.org_id=? AND r.id=? AND (r.deleted_at_ms IS NULL OR r.deleted_at_ms>?)
+       AND NOT EXISTS (SELECT 1 FROM room_purge_jobs WHERE org_id=r.org_id AND room_id=r.id)`,
+  )
+    .bind(orgId, roomId, Date.now() - retention)
+    .first<{ owner: string; status: string; deleted_at_ms: number | null }>();
+  if (!room) return missing();
+  if (room.owner !== actorId) return denied();
+  if (
+    action !== "export" &&
+    (action === "restore" ? room.deleted_at_ms === null : room.status !== "active")
+  )
+    return missing();
+  const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+    orgId,
+    actorType,
+    actorId,
+    action: "agent.remove",
+    resourceType: "room",
+    resourceId: roomId,
+  });
+  return permission.decision === "ALLOW"
+    ? { orgId, roomId, actorId, actorType, role: "owner" }
+    : denied();
+}
 
 // Indent user text as Markdown code so embedded HTML, links and headings stay inert.
 function markdownRow(record: Record<string, unknown>) {
@@ -34,7 +82,7 @@ function markdownRow(record: Record<string, unknown>) {
 async function* exportData(env: Env, actor: RoomActor, markdown: boolean) {
   const { orgId, roomId } = actor;
   const room = await env.DB.prepare(
-    "SELECT id,org_id,name,created_at FROM rooms WHERE org_id=? AND id=? AND status='active'",
+    "SELECT id,org_id,name,created_at FROM rooms WHERE org_id=? AND id=?",
   )
     .bind(orgId, roomId)
     .first();
@@ -69,52 +117,58 @@ async function* exportData(env: Env, actor: RoomActor, markdown: boolean) {
 
 export function registerRoomLifecycle(app: ApiApp) {
   app.get(`${base}/export`, async (c) => {
-    const actor = await roomAccess(c);
-    if (actor instanceof Response) return actor;
-    const format = c.req.query("format") ?? "json";
-    if (format !== "json" && format !== "markdown")
-      return c.json({ error: { code: "INVALID_INPUT" } }, 400);
-    const markdown = format === "markdown";
-    const data = exportData(c.env, actor, markdown);
-    const first = await data.next();
-    await recordRoomActivity(c.env.DB, actor, "room.export", format);
-    const encoder = new TextEncoder();
-    return new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(encoder.encode(first.value ?? ""));
-        },
-        async pull(controller) {
-          const next = await data.next();
-          if (next.done) controller.close();
-          else controller.enqueue(encoder.encode(next.value));
-        },
-        async cancel() {
-          await data.return();
-        },
-      }),
-      {
+    try {
+      const actor = await ownerAccess(c, "export");
+      if (actor instanceof Response) return actor;
+      const format = c.req.query("format") ?? "json";
+      if (format !== "json" && format !== "markdown")
+        return c.json({ error: { code: "INVALID_INPUT" } }, 400);
+      const markdown = format === "markdown";
+      // Commit headers only after the last page succeeds. Bound memory per request.
+      const chunks = [];
+      const encoder = new TextEncoder();
+      let bytes = 0;
+      for await (const page of exportData(c.env, actor, markdown)) {
+        const chunk = encoder.encode(page);
+        bytes += chunk.byteLength;
+        if (bytes > 8 * 1024 * 1024) return c.json({ error: { code: "EXPORT_TOO_LARGE" } }, 413);
+        chunks.push(chunk);
+      }
+      await recordRoomActivity(c.env.DB, actor, "room.export", format);
+      return new Response(new Blob(chunks), {
         headers: {
           "Content-Type": `${markdown ? "text/markdown" : "application/json"}; charset=utf-8`,
           "Content-Disposition": `attachment; filename="${actor.roomId}.${markdown ? "md" : "json"}"`,
           "Cache-Control": "private, no-store",
           "X-Content-Type-Options": "nosniff",
         },
-      },
-    );
+      });
+    } catch {
+      return c.json({ error: { code: "EXPORT_FAILED" } }, 503);
+    }
   });
 
-  for (const action of ["archive", "delete"] as const) {
+  for (const action of ["archive", "delete", "restore"] as const) {
     app.post(`${base}/${action}`, async (c) => {
-      const actor = await roomAccess(c, "agent.remove");
+      const actor = await ownerAccess(c, action);
       if (actor instanceof Response) return actor;
-      if (
-        actor.actorType !== "human" ||
-        actor.role !== "owner" ||
-        !c.req.header("authorization")?.startsWith("Bearer hum_")
-      )
-        return c.json({ error: { code: "FORBIDDEN" } }, 403);
       const { orgId, roomId, actorId } = actor;
+      const stub = c.env.ROOM.getByName(`room:${orgId}:${roomId}`);
+      if (action === "restore") {
+        const quota = await checkResourceLimit(c.env, orgId, "rooms");
+        if (quota) return c.json({ error: quota }, 402);
+        const result = await c.env.DB.prepare(
+          `UPDATE rooms SET status='active', deleted_at_ms=NULL WHERE org_id=? AND id=? AND status='archived'
+           AND deleted_at_ms>max(?,CAST(unixepoch('subsec')*1000 AS INTEGER)-2592000000)
+           AND NOT EXISTS (SELECT 1 FROM room_purge_jobs WHERE org_id=rooms.org_id AND room_id=rooms.id)
+           AND EXISTS (SELECT 1 FROM organizations WHERE id=? AND created_by_user_id=? AND status='active')`,
+        )
+          .bind(orgId, roomId, Date.now() - retention, orgId, actorId)
+          .run();
+        if (!result.meta.changes) return c.json({ error: { code: "NOT_FOUND" } }, 404);
+        await stub.resumeRestoredRoom({ orgId, roomId });
+        return c.json({ status: "active" });
+      }
       if (
         action === "delete" &&
         !(await authorizeRoomAction(c.env, {
@@ -134,39 +188,88 @@ export function registerRoomLifecycle(app: ApiApp) {
         .bind(deleted, orgId, roomId, orgId, actorId)
         .run();
       if (!result.meta.changes) return c.json({ error: { code: "NOT_FOUND" } }, 404);
-      await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).closeArchivedRoom({ orgId, roomId });
+      await stub.closeArchivedRoom({ orgId, roomId });
       return c.json(
         deleted === null
           ? { status: "archived" }
-          : { status: "deleted", deleted_at_ms: deleted, purge_at_ms: deleted + 30 * day },
+          : { status: "deleted", deleted_at_ms: deleted, purge_at_ms: deleted + retention },
       );
     });
   }
 }
 
+async function cleanExternalStores(
+  env: Env,
+  orgId: string,
+  roomId: string,
+  nowMs: number,
+  cursor: string,
+) {
+  const cutoff = nowMs - retention;
+  const agents = await env.DB.prepare(
+    "SELECT id FROM employees WHERE org_id=? AND id>? ORDER BY id LIMIT 21",
+  )
+    .bind(orgId, cursor)
+    .all<{ id: string }>();
+  // Former members may still have inbox deliveries. Check the entire org in bounded pages.
+  for (const { id } of agents.results.slice(0, 20)) {
+    if (!(await env.AGENT.getByName(`agent:${orgId}:${id}`).purgeRoomInbox(orgId, roomId, cutoff)))
+      throw new Error("Agent cleanup refused");
+    cursor = id;
+  }
+  if (agents.results.length > 20) return cursor;
+  const room = env.ROOM.getByName(`room:${orgId}:${roomId}`);
+  if (
+    !(await room.closeArchivedRoom({ orgId, roomId }, nowMs)) ||
+    !(await env.TASK.getByName(`tasks:${orgId}`).purgeRoomTasks(orgId, roomId, cutoff)) ||
+    !(await env.ARTIFACT.getByName(`artifacts:${orgId}`).purgeRoomArtifacts(
+      orgId,
+      roomId,
+      cutoff,
+    )) ||
+    !(await env.ORGANIZATION.getByName(`org:${orgId}`).purgeRoomBlocks(orgId, roomId, cutoff))
+  )
+    throw new Error("Room cleanup refused");
+  const prefix = `org/${orgId}/project/${roomId}/`;
+  const page = await env.ARTIFACTS.list({ prefix, limit: 500 });
+  if (page.objects.length) await env.ARTIFACTS.delete(page.objects.map(({ key }) => key));
+  return page.truncated ? cursor : null;
+}
+
 export async function purgeDeletedRooms(env: Env, nowMs: number) {
   if (!isV7GatewayEnabled(env) || !Number.isSafeInteger(nowMs)) return 0;
-  const cutoff = nowMs - 30 * day;
+  const cutoff = nowMs - retention;
   const due = await env.DB.prepare(
-    `SELECT org_id,id FROM rooms WHERE status='archived' AND deleted_at_ms<=?
-     ORDER BY deleted_at_ms LIMIT 10`,
+    `SELECT r.org_id,r.id FROM rooms r LEFT JOIN room_purge_jobs j ON j.org_id=r.org_id AND j.room_id=r.id
+     WHERE r.status='archived' AND r.deleted_at_ms<=? AND coalesce(j.due_ms,0)<=?
+     ORDER BY coalesce(j.due_ms,r.deleted_at_ms+2592000000),r.id LIMIT 10`,
   )
-    .bind(cutoff)
+    .bind(cutoff, nowMs)
     .all<{ org_id: string; id: string }>();
   let count = 0;
   for (const { org_id: orgId, id: roomId } of due.results) {
-    if (!isId(orgId, "org") || !isId(roomId, "room")) continue;
     try {
-      // Leave the indexed tombstone until both external stores are clean. Large rooms
-      // drain one bounded R2 batch per sweep, always from the start of the prefix.
-      const stub = env.ROOM.getByName(`room:${orgId}:${roomId}`);
-      if (!(await stub.closeArchivedRoom({ orgId, roomId }, nowMs))) continue;
-      if (!(await env.TASK.getByName(`tasks:${orgId}`).purgeRoomTasks(orgId, roomId, cutoff)))
+      // Claim before external I/O. Even a crashed Worker leaves a bounded retry delay.
+      const job = await env.DB.prepare(
+        `INSERT INTO room_purge_jobs(org_id,room_id,started_ms,due_ms)
+         SELECT org_id,id,?,? FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?
+         ON CONFLICT(org_id,room_id) DO UPDATE SET attempts=min(attempts+1,7),
+           due_ms=?+60000*(1 << min(attempts,6)) WHERE due_ms<=?
+         RETURNING after_employee`,
+      )
+        .bind(nowMs, nowMs + 60000, orgId, roomId, cutoff, nowMs, nowMs)
+        .first<{ after_employee: string }>();
+      if (!job) continue;
+      if (!isId(orgId, "org") || !isId(roomId, "room")) throw new Error("Invalid room identity");
+      const cursor = await cleanExternalStores(env, orgId, roomId, nowMs, job.after_employee);
+      if (cursor !== null) {
+        await env.DB.prepare(
+          "UPDATE room_purge_jobs SET after_employee=?,attempts=0,due_ms=? WHERE org_id=? AND room_id=?",
+        )
+          .bind(cursor, nowMs + 60000, orgId, roomId)
+          .run();
         continue;
-      const prefix = `org/${orgId}/project/${roomId}/artifact/`;
-      const page = await env.ARTIFACTS.list({ prefix, limit: 500 });
-      if (page.objects.length) await env.ARTIFACTS.delete(page.objects.map(({ key }) => key));
-      if (page.truncated) continue;
+      }
       const result = await env.DB.prepare(
         "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
       )
