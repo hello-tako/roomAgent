@@ -906,7 +906,7 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     expect(afterKick.status).toBe(401);
   });
 
-  it("enforces 6-message agent turn cap (reset by human) and 20/min per-agent rate limit", async () => {
+  it("enforces configured 6-message agent turn cap (reset by human) and 20/min per-agent rate limit", async () => {
     const { store, org } = await createStudio("MCP M3 Anti-Loop");
     const roomTurn = await store.createRoom(org.id, { name: "turn-cap-room", departmentId: null });
     const roomRate = await store.createRoom(org.id, {
@@ -917,6 +917,13 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
     await assignRoleAndJoin(store, org, agent.id, "employee", roomTurn.id);
     await assignRoleAndJoin(store, org, agent.id, "employee", roomRate.id);
 
+    await roomStub(org.id, roomTurn.id).configureLimits({
+      orgId: org.id,
+      roomId: roomTurn.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      turnCap: 6,
+    });
     const session = await openRoleSession(org, agent.id);
     const headers = authHeaders(session.token, agent.id);
 

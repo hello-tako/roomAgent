@@ -84,6 +84,7 @@ export interface RoomControlCommand extends ActorCommand {
 }
 
 export interface RoomLimitsCommand extends ActorCommand {
+  resumeTurns?: boolean;
   turnCap?: number;
   turnCapCooldownMs?: number;
   agentRatePerMin?: number;
@@ -777,8 +778,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (command.action === "resume") {
       this.ensureRoomStateRow();
       this.ctx.storage.sql.exec(
-        `UPDATE room_state SET state = 'active', paused_by = NULL, paused_at = NULL, consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
+        `UPDATE room_state SET state = 'active', paused_by = NULL, paused_at = NULL WHERE id = 1`,
       );
+      this.resetTurnCap();
       const applied = this.append({
         type: "room.resumed",
         actorType: "human",
@@ -944,6 +946,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
     };
   }
 
+  async turnStatus(command: ActorCommand) {
+    if (await this.openMember(command)) return null;
+    return this.readTurns(Date.now());
+  }
+
   async configureLimits(command: RoomLimitsCommand): Promise<RoomDecision> {
     if (command.actorType !== "human") {
       return deny("NO_PERMISSION", this.seq());
@@ -951,6 +958,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const opened = await this.open(command, "agent.remove");
     if (opened.decision === "DENY") {
       return opened;
+    }
+    const actor = await this.env.ORGANIZATION.getByName(`org:${command.orgId}`).describeActor({
+      orgId: command.orgId,
+      actorId: command.actorId,
+      actorType: "human",
+    });
+    if (actor.decision !== "ALLOW" || !actor.owner) return deny("NO_PERMISSION", this.seq());
+    if (command.resumeTurns) {
+      this.resetTurnCap();
+      return allow(this.seq());
     }
     const current = this.roomConfig();
     const turnCap = command.turnCap ?? current.turnCap;
@@ -1350,7 +1367,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           retryAfterMs: rateLimit.retryAfterMs,
         };
       }
-      if (this.isTurnCapTripped(nowMs)) {
+      if (this.readTurns(nowMs).reason) {
         return { ...deny("TURN_CAP", this.seq()), event: null, duplicate: false };
       }
       const agent = await this.env.AGENT.getByName(
@@ -1389,13 +1406,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
         actorRole = described.owner ? "owner" : (described.roles[0] ?? "member");
       }
     } else if (command.actorType === "employee") {
-      this.ensureRoomStateRow();
-      const prevRow = this.ctx.storage.sql
-        .exec<{ consecutive_agent_turns: number }>(
-          `SELECT consecutive_agent_turns FROM room_state WHERE id = 1`,
-        )
-        .toArray()[0];
-      replyDepth = (prevRow?.consecutive_agent_turns ?? 0) + 1;
+      // Recheck after the remote agent/task calls. No intervening await before append.
+      const state = this.readTurns(Date.now());
+      if (state.reason) return { ...deny("TURN_CAP", this.seq()), event: null, duplicate: false };
+      replyDepth = state.turns + 1;
     }
     const data: RoomData = {
       actor_id: command.actorId,
@@ -1420,14 +1434,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
       roomId: command.roomId,
     });
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
-      if (command.actorType === "employee") {
-        this.recordAgentMessageMetrics(command.actorId, nowMs);
-      } else {
-        this.resetTurnCap();
-      }
       await this.maybeSummaryDue(command.orgId, command.roomId);
-      const allowAgentWakes = !(command.actorType === "employee" && replyDepth >= 2);
       if (this.isV7Enabled()) {
+        const allowAgentWakes = published.event.data.agent_turn_paused !== true;
         const wakeTargets =
           allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
             ? targets
@@ -1537,9 +1546,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
       roomId: command.roomId,
     });
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
-      if (allowTrigger) {
-        this.resetTurnCap();
-      }
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
         const wakeTargets = allowTrigger && mentionsJson !== null ? targets : [];
@@ -3103,6 +3109,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         muted_by TEXT NOT NULL,
         muted_at TEXT NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS turn_history (turn INTEGER PRIMARY KEY, actor TEXT NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS room_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         turn_cap INTEGER NOT NULL DEFAULT 6,
@@ -3176,7 +3183,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       )
       .toArray()[0];
     return {
-      turnCap: row?.turn_cap ?? 6,
+      turnCap: row?.turn_cap ?? (this.isV7Enabled() ? 16 : 6),
       turnCapCooldownMs: row?.turn_cap_cooldown_ms ?? 600_000,
       agentRatePerMin: row?.agent_rate_per_min ?? 20,
     };
@@ -3205,37 +3212,45 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { limited: false, retryAfterMs: 0 };
   }
 
-  private isTurnCapTripped(nowMs: number): boolean {
+  private alternatingLoop() {
+    const actors = this.sqlAll<{ actor: string }>(
+      "SELECT actor FROM turn_history ORDER BY turn",
+    ).map((row) => row.actor);
+    return (
+      actors.length === 6 &&
+      actors[0] !== actors[1] &&
+      actors.every((actor, i) => actor === actors[i % 2])
+    );
+  }
+
+  private readTurns(nowMs: number) {
     this.ensureRoomStateRow();
-    const config = this.roomConfig();
+    const { turnCap, turnCapCooldownMs } = this.roomConfig();
     const row = this.ctx.storage.sql
       .exec<{ consecutive_agent_turns: number; turn_cap_tripped_at: number | null }>(
         `SELECT consecutive_agent_turns, turn_cap_tripped_at FROM room_state WHERE id = 1`,
       )
-      .toArray()[0];
-    if (!row) {
-      return false;
-    }
-    if (
-      row.turn_cap_tripped_at !== null &&
-      nowMs - row.turn_cap_tripped_at >= config.turnCapCooldownMs
-    ) {
+      .one();
+    let turns = row.consecutive_agent_turns;
+    let tripped = row.turn_cap_tripped_at;
+    if (tripped !== null && nowMs - tripped >= turnCapCooldownMs) {
       this.resetTurnCap();
-      return false;
+      turns = 0;
+      tripped = null;
     }
-    if (row.consecutive_agent_turns >= config.turnCap) {
-      if (row.turn_cap_tripped_at === null) {
-        this.ctx.storage.sql.exec(
-          `UPDATE room_state SET turn_cap_tripped_at = ? WHERE id = 1`,
-          nowMs,
-        );
-      }
-      return true;
+    if (tripped === null && turns >= turnCap) {
+      tripped = nowMs;
+      this.ctx.storage.sql.exec("UPDATE room_state SET turn_cap_tripped_at=? WHERE id=1", tripped);
     }
-    return false;
+    return {
+      turn_cap: turnCap,
+      turns,
+      reason: tripped === null ? null : this.alternatingLoop() ? "AGENT_LOOP" : "TURN_CAP",
+      cooldown_until: tripped === null ? null : new Date(tripped + turnCapCooldownMs).toISOString(),
+    };
   }
 
-  private recordAgentMessageMetrics(employeeId: string, nowMs: number): void {
+  private recordAgentMessageMetrics(employeeId: string, nowMs: number): boolean {
     this.ensureRoomStateRow();
     this.ctx.storage.sql.exec(
       `INSERT INTO agent_rate_events (employee_id, created_at_ms) VALUES (?, ?)`,
@@ -3249,15 +3264,23 @@ export class RoomDO extends DurableObject<RoomEnv> {
       )
       .toArray()[0];
     const nextTurns = (row?.consecutive_agent_turns ?? 0) + 1;
-    const trippedAt = nextTurns >= config.turnCap ? nowMs : null;
+    this.ctx.storage.sql.exec("DELETE FROM turn_history WHERE turn <= ?", nextTurns - 6);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO turn_history(turn,actor) VALUES (?,?)",
+      nextTurns,
+      employeeId,
+    );
+    const trippedAt = nextTurns >= config.turnCap || this.alternatingLoop() ? nowMs : null;
     this.ctx.storage.sql.exec(
       `UPDATE room_state SET consecutive_agent_turns = ?, turn_cap_tripped_at = ? WHERE id = 1`,
       nextTurns,
       trippedAt,
     );
+    return trippedAt !== null;
   }
 
   private resetTurnCap(): void {
+    this.ctx.storage.sql.exec("DELETE FROM turn_history");
     this.ensureRoomStateRow();
     this.ctx.storage.sql.exec(
       `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
@@ -3302,6 +3325,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
         if (existing) {
           return;
         }
+      }
+      // Count only durable, non-duplicate messages, before projection can yield.
+      if (input.type === "message.created") {
+        if (input.actorType === "employee") {
+          if (this.recordAgentMessageMetrics(input.actorId, Date.now()))
+            input.data.agent_turn_paused = true;
+        } else if (input.actorType === "human" || input.data.bridge_allow_agent_trigger === true)
+          this.resetTurnCap();
       }
       const next = this.seq() + 1;
       const eventId = createId("evt");

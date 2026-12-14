@@ -812,7 +812,7 @@ export class RoomAgentBridge {
           allowExternalChatTrigger: this.config.allowExternalChatTrigger,
           allowAllRoomMembersTrigger: this.config.allowAllRoomMembersTrigger,
           replyDepth,
-          maxReplyDepth: this.config.replyMaxDepth ?? 2,
+          maxReplyDepth: this.config.replyMaxDepth ?? 4,
           employeeId: this.session.employee_id,
           displayName: this.session.display_name,
           trigger,
@@ -823,7 +823,7 @@ export class RoomAgentBridge {
       const guard = this.replyGuard.canTriggerAndRecord({
         roomId,
         actorType,
-        maxDepth: this.config.replyMaxDepth ?? 2,
+        maxDepth: this.config.replyMaxDepth ?? 4,
         maxPerMinute: this.config.replyRateLimitPerMinute ?? 6,
       });
       if (!guard.allowed) {
