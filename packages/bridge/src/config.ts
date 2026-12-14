@@ -3,10 +3,103 @@ import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 
+export type BridgeExecutionMode = "readonly" | "autonomous";
+
+export const DANGEROUS_AGENT_FLAGS = new Set<string>([
+  "--dangerously-skip-permissions",
+  "--full-auto",
+  "-y",
+  "--yes",
+  "--yolo",
+  "--dangerously-bypass-approvals-and-sandbox",
+]);
+
+// null denotes a switch that takes no value. Match the exact executable passed to spawn.
+interface ReadonlyProfile {
+  modeFlag: string;
+  flags: ReadonlyMap<string, readonly string[] | null>;
+}
+const approvalValues = ["untrusted", "on-request", "on-failure"];
+const readonlyProfiles = new Map<string, ReadonlyProfile>([
+  [
+    "claude",
+    {
+      modeFlag: "--permission-mode",
+      flags: new Map<string, string[] | null>([
+        ["--print", null],
+        ["-p", null],
+        ["--permission-mode", ["plan"]],
+        ["--output-format", ["text", "json"]],
+      ]),
+    },
+  ],
+  [
+    "codex",
+    {
+      modeFlag: "--sandbox",
+      flags: new Map([
+        ["--sandbox", ["read-only"]],
+        ["--ask-for-approval", approvalValues],
+        ["-a", approvalValues],
+      ]),
+    },
+  ],
+  [
+    "gemini",
+    {
+      modeFlag: "--approval-mode",
+      flags: new Map([
+        ["-p", ["-"]],
+        ["--prompt", ["-"]],
+        ["--approval-mode", ["plan", "default"]],
+      ]),
+    },
+  ],
+]);
+
+export function assertAgentCommandAllowed(
+  argv: readonly string[],
+  executionMode: BridgeExecutionMode = "readonly",
+): void {
+  if (executionMode === "autonomous") return;
+  const cli = argv[0] ?? "";
+  const profile = readonlyProfiles.get(cli);
+  if (!profile) throw new Error("Only claude, codex and gemini are supported in readonly mode.");
+  const { flags, modeFlag } = profile;
+  let hasMode = false;
+  const start = cli === "codex" && argv[1] === "exec" ? 2 : 1;
+  for (let i = start; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (cli === "codex" && token === "-" && i === argv.length - 1) continue;
+    const eq = token.indexOf("=");
+    const name = eq < 0 ? token : token.slice(0, eq);
+    const flag = cli === "codex" && name === "-s" ? modeFlag : name;
+    const allowed = flags.get(flag);
+    if (allowed === undefined || (allowed === null && eq >= 0)) {
+      const label = /^-{1,2}[a-zA-Z-]+$/.test(flag) ? flag : `argument ${i}`;
+      throw new Error(`Unsupported ${cli} ${label} in readonly mode.`);
+    }
+    if (allowed === null) continue;
+    const value = eq < 0 ? argv[++i] : token.slice(eq + 1);
+    if (!value || !allowed.includes(value)) {
+      throw new Error(`${cli} ${flag} in readonly mode requires one of: ${allowed.join(", ")}.`);
+    }
+    if (flag === modeFlag) {
+      if (hasMode) throw new Error(`Duplicate ${cli} ${modeFlag} in readonly mode.`);
+      hasMode = true;
+    }
+  }
+  if (!hasMode) {
+    throw new Error(
+      `${cli} in readonly mode requires ${modeFlag} ${flags.get(modeFlag)!.join(" or ")}.`,
+    );
+  }
+}
+
 export const DEFAULT_AGENTS: Record<string, string | string[]> = {
-  gemini: ["gemini", "-y", "-p", "-"],
-  claude: ["claude", "--print", "--dangerously-skip-permissions"],
-  codex: ["codex", "exec", "--full-auto", "-"],
+  gemini: ["gemini", "--approval-mode", "plan", "-p", "-"],
+  claude: ["claude", "--print", "--permission-mode", "plan"],
+  codex: ["codex", "exec", "--sandbox", "read-only", "-"],
 };
 
 const AgentCommandSchema = z.union([z.string().trim().min(1), z.array(z.string().min(1)).min(1)]);
@@ -47,6 +140,13 @@ const ConfigFileSchema = z
     extraHeaderEnv: z.record(z.string().min(1), z.string().min(1)).optional(),
     agentEnvDenylist: z.array(z.string().min(1)).max(100).optional(),
     agentEnvAllowlist: z.array(z.string().min(1)).max(100).optional(),
+    replyToMessages: z.boolean().optional(),
+    replyTrigger: z.enum(["mention", "all"]).optional(),
+    executionMode: z.enum(["readonly", "autonomous"]).optional(),
+    allowExternalChatTrigger: z.boolean().optional(),
+    allowAllRoomMembersTrigger: z.boolean().optional(),
+    replyMaxDepth: z.number().int().min(1).max(5).optional(),
+    replyRateLimitPerMinute: z.number().int().min(1).max(60).optional(),
   })
   .strict();
 
@@ -79,6 +179,13 @@ export interface BridgeConfig {
   extraHeaders: Record<string, string>;
   agentEnvDenylist: string[];
   agentEnvAllowlist: string[];
+  replyToMessages?: boolean;
+  replyTrigger?: "mention" | "all";
+  executionMode?: BridgeExecutionMode;
+  allowExternalChatTrigger?: boolean;
+  allowAllRoomMembersTrigger?: boolean;
+  replyMaxDepth?: number;
+  replyRateLimitPerMinute?: number;
 }
 
 export interface LoadConfigOptions {
@@ -332,6 +439,48 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const rawGhAuth = env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "";
   const githubToken = rawGhAuth.trim() || null;
 
+  const rawReplyEnv = env.ROOMAGENT_REPLY_MESSAGES?.trim().toLowerCase();
+  const replyToMessages =
+    rawReplyEnv === "1" || rawReplyEnv === "true"
+      ? true
+      : rawReplyEnv === "0" || rawReplyEnv === "false"
+        ? false
+        : (fileData.replyToMessages ?? false);
+  const rawTrig = env.ROOMAGENT_REPLY_TRIGGER?.trim().toLowerCase();
+  const replyTrigger: "mention" | "all" =
+    rawTrig === "all" || fileData.replyTrigger === "all" ? "all" : "mention";
+  const executionMode = env.ROOMAGENT_EXECUTION_MODE ?? fileData.executionMode ?? "readonly";
+  if (executionMode !== "readonly" && executionMode !== "autonomous") {
+    throw new Error("ROOMAGENT_EXECUTION_MODE must be exactly readonly or autonomous.");
+  }
+  const rawExt = env.ROOMAGENT_ALLOW_EXTERNAL_CHAT_TRIGGER?.trim().toLowerCase();
+  const allowExternalChatTrigger =
+    rawExt === "1" || rawExt === "true"
+      ? true
+      : rawExt === "0" || rawExt === "false"
+        ? false
+        : (fileData.allowExternalChatTrigger ?? false);
+  const rawAllMem = env.ROOMAGENT_ALLOW_ALL_MEMBERS_TRIGGER?.trim().toLowerCase();
+  const allowAllRoomMembersTrigger =
+    rawAllMem === "1" || rawAllMem === "true"
+      ? true
+      : rawAllMem === "0" || rawAllMem === "false"
+        ? false
+        : (fileData.allowAllRoomMembersTrigger ?? false);
+  const replyMaxDepth =
+    parseOptionalInt(env.ROOMAGENT_REPLY_MAX_DEPTH, "ROOMAGENT_REPLY_MAX_DEPTH", 1, 5) ??
+    fileData.replyMaxDepth ??
+    2;
+  const replyRateLimitPerMinute =
+    parseOptionalInt(
+      env.ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN,
+      "ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN",
+      1,
+      60,
+    ) ??
+    fileData.replyRateLimitPerMinute ??
+    6;
+
   return {
     url: rawUrl,
     repoPath,
@@ -358,6 +507,13 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     extraHeaders: parseExtraHeadersFromEnv(env, fileData.extraHeaderEnv),
     agentEnvDenylist,
     agentEnvAllowlist,
+    replyToMessages,
+    replyTrigger,
+    executionMode,
+    allowExternalChatTrigger,
+    allowAllRoomMembersTrigger,
+    replyMaxDepth,
+    replyRateLimitPerMinute,
   };
 }
 

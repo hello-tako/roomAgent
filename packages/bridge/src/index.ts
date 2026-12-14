@@ -3,6 +3,8 @@ export type { BridgeLogger, FilteredBridgeEvents, RoomAgentBridgeOptions } from 
 export { runCli } from "./cli.js";
 export type { CliIo } from "./cli.js";
 export {
+  assertAgentCommandAllowed,
+  DANGEROUS_AGENT_FLAGS,
   DEFAULT_AGENTS,
   defaultConfigDir,
   defaultConfigPath,
@@ -11,7 +13,12 @@ export {
   extractSecretValues,
   loadConfig,
 } from "./config.js";
-export type { BridgeConfig, BridgeConfigFile, LoadConfigOptions } from "./config.js";
+export type {
+  BridgeConfig,
+  BridgeConfigFile,
+  BridgeExecutionMode,
+  LoadConfigOptions,
+} from "./config.js";
 export { openPullRequest } from "./github-pr.js";
 export type { OpenPullRequestInput, PullRequestResult } from "./github-pr.js";
 export {
@@ -92,3 +99,19 @@ export type {
   AcpJsonRpcResponse,
   AcpPromptEnvelopeInput,
 } from "./acp-adapter.js";
+export {
+  formatUntrustedRoomPrompt,
+  RoomReplyGuard,
+  runChatReplyTurn,
+  shouldReplyToRoomMessage,
+} from "./chat-reply.js";
+export type { ChatReplyTurnOptions, ShouldReplyInput } from "./chat-reply.js";
+export {
+  bridgeServiceStatus,
+  installBridgeService,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  serviceUnitPath,
+  uninstallBridgeService,
+} from "./service.js";
+export type { InstallServiceOptions, ServicePlatform, ServiceTemplateInput } from "./service.js";

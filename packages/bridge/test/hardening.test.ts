@@ -23,20 +23,20 @@ afterEach(() => {
 });
 
 describe("Wave 3B Bridge Hardening", () => {
-  it("delivers prompts via stdin for DEFAULT_AGENTS and preserves {prompt_file} for custom templates", () => {
+  it("delivers prompts via stdin for safe readonly DEFAULT_AGENTS and preserves {prompt_file} for custom templates", () => {
     const gemini = buildAgentArgv(DEFAULT_AGENTS.gemini!, "/tmp/prompt.md");
     expect(gemini.command).toBe("gemini");
-    expect(gemini.args).toEqual(["-y", "-p", "-"]);
+    expect(gemini.args).toEqual(["--approval-mode", "plan", "-p", "-"]);
     expect(gemini.useStdin).toBe(true);
 
     const claude = buildAgentArgv(DEFAULT_AGENTS.claude!, "/tmp/prompt.md");
     expect(claude.command).toBe("claude");
-    expect(claude.args).toEqual(["--print", "--dangerously-skip-permissions"]);
+    expect(claude.args).toEqual(["--print", "--permission-mode", "plan"]);
     expect(claude.useStdin).toBe(true);
 
     const codex = buildAgentArgv(DEFAULT_AGENTS.codex!, "/tmp/prompt.md");
     expect(codex.command).toBe("codex");
-    expect(codex.args).toEqual(["exec", "--full-auto", "-"]);
+    expect(codex.args).toEqual(["exec", "--sandbox", "read-only", "-"]);
     expect(codex.useStdin).toBe(true);
 
     const custom = buildAgentArgv("node worker.js --file {prompt_file}", "/tmp/prompt.md");

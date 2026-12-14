@@ -273,6 +273,36 @@ export class BridgeMcpClient {
     });
   }
 
+  async roomAck(input: {
+    room_id: string;
+    seq: number;
+    status: "seen" | "working" | "done" | "failed";
+    detail?: string;
+  }): Promise<{ ok: boolean; status: string }> {
+    return this.callTool<{ ok: boolean; status: string }>("room_ack", {
+      room_id: input.room_id,
+      seq: input.seq,
+      status: input.status,
+      ...(input.detail ? { detail: input.detail.slice(0, 500) } : {}),
+    });
+  }
+
+  async roomHeartbeat(input: {
+    room_id: string;
+    state?: "online" | "idle" | "overloaded" | "offline";
+    active_work_count?: number;
+    delivery_mode?: "push" | "stream" | "bridge" | "hosted_runner" | "manual";
+  }): Promise<{ ok: boolean; state: string }> {
+    return this.callTool<{ ok: boolean; state: string }>("room_heartbeat", {
+      room_id: input.room_id,
+      state: input.state ?? "online",
+      ...(input.active_work_count !== undefined
+        ? { active_work_count: input.active_work_count }
+        : {}),
+      ...(input.delivery_mode ? { delivery_mode: input.delivery_mode } : {}),
+    });
+  }
+
   async taskList(input: {
     room_id: string;
     state?: string;

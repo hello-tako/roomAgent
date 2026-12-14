@@ -671,6 +671,26 @@ describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", 
     expect(Date.now() - start).toBeLessThan(1000);
   });
 
+  it("bounds early cancellations per room and keeps the most recently refreshed IDs", async () => {
+    const { stub, base, agents } = await seed("placeholder-burst", ["placeholder-agent"]);
+    const actor = { ...base, actorType: "employee" as const, actorId: agents[0]!.emp.id };
+    await runInDurableObject(stub, async (inst) => {
+      const cancel = (waiterId: string) => inst.cancelWaiter({ ...actor, waiterId });
+      const cache = inst["cancelledWaiters"];
+      for (let i = 0; i < 256; i++) await cancel(`placeholder-${i}`);
+      expect(cache.size).toBe(256);
+      await cancel("placeholder-0");
+      await cancel("placeholder-256");
+      await cancel("placeholder-".repeat(256));
+      expect(cache.size).toBe(256);
+      const prefix = `employee:${actor.actorId}:placeholder-`;
+      expect(cache.has(`${prefix}0`)).toBe(true);
+      expect(cache.has(`${prefix}1`)).toBe(false);
+      expect(cache.has(`${prefix}2`)).toBe(true);
+      expect(cache.has(`${prefix}256`)).toBe(true);
+    });
+  });
+
   it("scopes early cancellation to the actor and expires it after 60 seconds", async () => {
     const { stub, base, agents } = await seed("placeholder-ttl", [
       "placeholder-a",

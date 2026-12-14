@@ -40,6 +40,7 @@ function makeConfig(
     worktreeDir: fixture.worktreeDir,
     maxConcurrent: 2,
     agent: "mock",
+    executionMode: "autonomous",
     agents: {
       mock: `${process.execPath} ${MOCK_AGENT_SCRIPT} ${agentMode} {prompt_file}`,
     },

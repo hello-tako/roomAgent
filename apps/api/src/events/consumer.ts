@@ -15,6 +15,11 @@ import {
   SECURITY_EVIDENCE_EVENT,
   notifyProductionTaskEvidence,
 } from "../production-task-workflow";
+import {
+  executeChatBridgeJob,
+  isChatBridgeJob,
+  sanitizeChatBridgeDeadLetterPayload,
+} from "../chat-bridges";
 import { executeHostedRunnerJob } from "../hosted-runner";
 import {
   enqueueDomainPushJobs,
@@ -112,6 +117,10 @@ async function consumeDelivery(message: Message<unknown>, env: EventBindings): P
     if (isV7GatewayEnabled(env)) await executeHostedRunnerJob(env, message.body);
     return;
   }
+  if (isChatBridgeJob(message.body)) {
+    if (isV7GatewayEnabled(env)) await executeChatBridgeJob(env, message.body);
+    return;
+  }
   await bumpEventCounter(env, "agent");
   if (await takeEventFault(env, FAULT_AGENT)) {
     throw new EventDeliveryError("AGENT_DELIVERY_TIMEOUT");
@@ -198,21 +207,26 @@ async function consumeDeadLetter(
 ): Promise<void> {
   await bumpEventCounter(env, "dlq");
   if (isPushDeadLetterNotice(message.body)) return;
-  if (isPushDeliveryJob(message.body) || isHostedRunnerJob(message.body)) {
+  if (
+    isPushDeliveryJob(message.body) ||
+    isHostedRunnerJob(message.body) ||
+    isChatBridgeJob(message.body)
+  ) {
     const j = message.body;
     const isPush = isPushDeliveryJob(j);
+    const isBridge = isChatBridgeJob(j);
     await recordPushDeadLetter(
       env,
       {
         orgId: j.org_id,
-        jobKind: isPush ? j.job_kind : "hosted_runner",
-        targetId: isPush ? j.target_id : j.employee_id,
-        eventId: isPush ? j.event_id : j.trigger_event_id,
+        jobKind: isPush ? j.job_kind : isBridge ? "chat_bridge" : "hosted_runner",
+        targetId: isPush ? j.target_id : isBridge ? j.bridge_id : j.employee_id,
+        eventId: isPush ? j.event_id : isBridge ? j.event_id : j.trigger_event_id,
         eventType: isPush ? j.event_type : "room.message.created",
         attempts: Math.max(j.attempt, message.attempts || 1),
         httpStatus: null,
         error: "QUEUE_MAX_RETRIES",
-        payload: j,
+        payload: isBridge ? sanitizeChatBridgeDeadLetterPayload(j) : j,
       },
       false,
     ).catch(() => {});

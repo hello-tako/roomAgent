@@ -84,6 +84,29 @@ describe("config parsing", () => {
     });
   });
 
+  it("requires an exact execution mode and defaults to readonly Gemini", () => {
+    const homeDir = makeTempDir("bridge-mode-");
+    const defaults = loadConfig({ homeDir, env: {} });
+    expect(defaults.executionMode).toBe("readonly");
+    expect(defaults.agent).toBe("gemini");
+    expect(defaults.agents[defaults.agent]).toEqual([
+      "gemini",
+      "--approval-mode",
+      "plan",
+      "-p",
+      "-",
+    ]);
+    const configPath = join(homeDir, "bridge.config.json");
+    writeFileSync(configPath, JSON.stringify({ executionMode: "autonomous" }));
+    const load = (mode: string) =>
+      loadConfig({ configPath, env: { ROOMAGENT_EXECUTION_MODE: mode } });
+    expect(load("readonly").executionMode).toBe("readonly");
+    expect(load("autonomous").executionMode).toBe("autonomous");
+    for (const mode of ["", "AUTONOMOUS", " autonomous ", "placeholder-unknown"]) {
+      expect(() => load(mode)).toThrow(/ROOMAGENT_EXECUTION_MODE/);
+    }
+  });
+
   it("rejects invalid ROOMAGENT_URL and out-of-range concurrency", () => {
     const dir = makeTempDir("bridge-cfg-bad-");
     expect(() =>
