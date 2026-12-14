@@ -2743,6 +2743,50 @@ export class TaskDO extends DurableObject<TaskEnv> {
     };
   }
 
+  async purgeRoomTasks(orgId: string, roomId: string, cutoff: number) {
+    if (
+      !isV7GatewayEnabled(this.env) ||
+      this.bound()?.orgId !== orgId ||
+      !(await this.env.DB.prepare(
+        "SELECT 1 FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
+      )
+        .bind(orgId, roomId, cutoff)
+        .first())
+    )
+      return false;
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("DELETE FROM dag_requests WHERE json_extract(id,'$[1]')=?", roomId);
+      sql.exec(
+        "DELETE FROM lease_commands WHERE lease_id IN (SELECT id FROM leases WHERE room_id=?)",
+        roomId,
+      );
+      sql.exec("DELETE FROM leases WHERE room_id=?", roomId);
+      sql.exec("DELETE FROM event_outbox WHERE json_extract(body,'$.room_id')=?", roomId);
+      for (const table of [
+        "dag_nodes",
+        "dag_waivers",
+        "task_dependencies",
+        "task_commands",
+        "ack_projection_outbox",
+        "task_agent_messages",
+      ])
+        sql.exec(
+          `DELETE FROM ${table} WHERE task_id IN (SELECT id FROM tasks WHERE room_id=?)`,
+          roomId,
+        );
+      sql.exec(
+        "DELETE FROM tasks WHERE room_id=? AND id NOT IN (SELECT depends_on FROM task_dependencies)",
+        roomId,
+      );
+      sql.exec(
+        "UPDATE tasks SET title='[deleted]',objective='',pause_reason=NULL WHERE room_id=?",
+        roomId,
+      );
+    });
+    return true;
+  }
+
   private async roomExists(orgId: string, roomId: string): Promise<boolean> {
     const row = await this.env.DB.prepare(
       `SELECT id FROM rooms WHERE org_id = ? AND id = ? AND status = 'active'`,

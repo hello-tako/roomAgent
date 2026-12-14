@@ -1,4 +1,4 @@
-export { RoomDO } from "./room-do";
+export { RoomDO, notifyRoom } from "./room-do";
 export type {
   RoomDecision,
   RoomLog,

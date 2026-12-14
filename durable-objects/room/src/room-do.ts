@@ -321,6 +321,24 @@ function allow(seq: number): RoomDecision {
   return { decision: "ALLOW", reason: "ALLOWED", seq };
 }
 
+// The caller owns the V7 gate. No event body, address or bearer capability in jobs.
+export async function notifyRoom(
+  db: D1Database,
+  orgId: string,
+  roomId: string,
+  event: "sla" | "approval" | "completed",
+  key: string,
+) {
+  await db
+    .prepare(
+      `INSERT INTO room_notification_jobs(org_id,room_id,user_id,channel,revision,event,key_hash)
+    SELECT org_id,room_id,user_id,channel,revision,?,? FROM active_room_notifications
+    WHERE org_id=? AND room_id=? ON CONFLICT DO NOTHING`,
+    )
+    .bind(event, await sha256Hex(key), orgId, roomId)
+    .run();
+}
+
 export class RoomDO extends DurableObject<RoomEnv> {
   private readonly waiters = new Set<() => void>();
   private readonly waitersById = new Map<string, () => void>();
@@ -1642,6 +1660,58 @@ export class RoomDO extends DurableObject<RoomEnv> {
       orgId: command.orgId,
       roomId: command.roomId,
     });
+  }
+
+  async summaryMessages(actor: ActorCommand, day: string): Promise<RoomLog> {
+    if (!this.isV7Enabled() || (await this.openMember(actor, "room.message.send")))
+      return { ...deny("FORBIDDEN", 0), events: [] };
+    const rows = this.sqlAll<StoredEvent>(
+      `SELECT seq,event_id,type,body FROM events WHERE type='message.created' AND created_at>=? AND created_at<? ORDER BY seq DESC LIMIT 100`,
+      day,
+      day + "Z",
+    );
+    return {
+      ...allow(this.seq()),
+      events: rows.reverse().map((r) => envelope(r.type, r.event_id, r.seq, parseData(r.body))),
+    };
+  }
+
+  async exportRoomEvents(actor: ActorCommand, after: number, end: number | null, since: string) {
+    if (!this.isV7Enabled() || (await this.openMember(actor))) throw new Error("FORBIDDEN");
+    const through = end ?? this.seq();
+    const events = this.sqlAll<{ seq: number; type: string; body: string; created_at: string }>(
+      `SELECT seq,type,body,created_at FROM events
+       WHERE seq>? AND seq<=? AND created_at>=? ORDER BY seq LIMIT 100`,
+      after,
+      through,
+      since,
+    ).map(({ body, ...event }) => {
+      const data = parseData(body);
+      delete data.idempotency_key;
+      return { ...event, data };
+    });
+    return { events, through };
+  }
+
+  async closeArchivedRoom(input: BoundRoom, purgeAtMs?: number) {
+    const bound = this.bound();
+    if (!this.isV7Enabled() || bound?.orgId !== input.orgId || bound.roomId !== input.roomId)
+      return false;
+    const row = await this.env.DB.prepare(
+      "SELECT deleted_at_ms FROM rooms WHERE org_id=? AND id=? AND status='archived'",
+    )
+      .bind(input.orgId, input.roomId)
+      .first<{ deleted_at_ms: number | null }>();
+    if (!row) return false;
+    this.notifyWaiters();
+    for (const ws of this.ctx.getWebSockets()) ws.close(1000, "Room archived");
+    await this.ctx.storage.deleteAlarm();
+    if (purgeAtMs !== undefined) {
+      if (row.deleted_at_ms === null || !(row.deleted_at_ms + 30 * 86400000 <= purgeAtMs))
+        return false;
+      await this.ctx.storage.deleteAll();
+    }
+    return true;
   }
 
   async eventsSince(command: RoomReadCommand): Promise<RoomLog> {
@@ -3760,6 +3830,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       });
       if (applied) {
         await this.project(bound.orgId, bound.roomId, applied);
+        await notifyRoom(this.env.DB, bound.orgId, bound.roomId, "sla", applied.envelope.event_id);
         this.broadcast(applied.envelope);
       }
     }
