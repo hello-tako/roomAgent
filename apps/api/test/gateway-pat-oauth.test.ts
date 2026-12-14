@@ -75,14 +75,22 @@ describe("B3 OAuth scope boundaries", () => {
     });
   }
 
-  async function fixture() {
+  async function fixture(legacy = false) {
     const ws = await setupWorkspace("Scope Example");
     const client = await post("/oauth/mcp/register", {
       client_name: "Example client",
       redirect_uris: [redirect_uri],
     });
     expect(client.status).toBe(201);
-    const { client_id } = await client.json<{ client_id: string }>();
+    const registration = await client.json<{ client_id: string }>();
+    const client_id = legacy
+      ? `cli_${crypto.randomUUID().replaceAll("-", "")}`
+      : registration.client_id;
+    if (legacy) {
+      await env.DB.prepare("UPDATE mcp_oauth_clients SET client_id = ? WHERE client_id = ?")
+        .bind(client_id, registration.client_id)
+        .run();
+    }
     const code_verifier = "v".repeat(48);
     const request = {
       client_id,
@@ -139,7 +147,7 @@ describe("B3 OAuth scope boundaries", () => {
     expect((await me.json<{ scopes: string[] }>()).scopes).toEqual(scope.split(" ").sort());
   }
 
-  function tool(pair: Pair, name: string, args: Record<string, unknown>) {
+  function tool(pair: Pick<Pair, "access_token">, name: string, args: Record<string, unknown>) {
     return post(
       "/mcp",
       {
@@ -202,6 +210,101 @@ describe("B3 OAuth scope boundaries", () => {
   it("honors a narrower token request on code exchange", async () => {
     const { exchange } = await fixture();
     await expectScopes(await exchange({ scopes: roomScope.split(" ") }, "room.read"), "room.read");
+  });
+
+  it.each([true, false])(
+    "retains room_say when a legacy client omits scope (browser=%s)",
+    async (browser) => {
+      const { ws, start, exchange } = await fixture(true);
+      if (browser) expect((await start()).status).toBe(302);
+      const pair = await exchange({});
+      await expectScopes(pair, roomScope);
+      const rotated = await refresh(pair);
+      expect(rotated.status).toBe(200);
+      const response = await tool(await rotated.json<Pair>(), "room_say", {
+        room_id: ws.room.id,
+        text: "placeholder-reply",
+        idempotency_key: "placeholder-legacy",
+      });
+      expect(await response.json()).toMatchObject({
+        result: { structuredContent: { seq: expect.any(Number) } },
+      });
+    },
+  );
+
+  it("keeps an existing empty OAuth grant empty on access and refresh", async () => {
+    const { exchange, client_id, ws } = await fixture(true);
+    const pair = await exchange({});
+    const updated = await env.DB.prepare(
+      "UPDATE gateway_tokens SET scopes_json = '[]' WHERE client_id = ?",
+    )
+      .bind(client_id)
+      .run();
+    expect(updated.meta.changes).toBe(2);
+    const me = await exports.default.fetch(`${api}/v1/me`, {
+      headers: { authorization: `Bearer ${pair.access_token}` },
+    });
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({ scopes: [] });
+    const reply = await tool(pair, "room_say", {
+      room_id: ws.room.id,
+      text: "placeholder-reply",
+      idempotency_key: "placeholder-empty",
+    });
+    expect(reply.status).toBe(403);
+    expect(await reply.json()).toMatchObject({ error: { data: { code: "insufficient_scope" } } });
+    const rotated = await refresh(pair);
+    expect(rotated.status).toBe(400);
+    expect(await rotated.json()).toMatchObject({ error: "invalid_scope" });
+  });
+
+  it("lets a bridge reply to a room using a PAT issued without scopes", async () => {
+    const ws = await setupWorkspace("placeholder-bridge");
+    const issued = await post(
+      `/orgs/${ws.org.id}/tokens`,
+      { employee_id: ws.employee.id, name: "placeholder-bridge" },
+      ws.humanToken,
+    );
+    expect(issued.status).toBe(201);
+    const { token } = await issued.json<{ token: string }>();
+    const stub = roomStub(ws.org.id, ws.room.id);
+    const owner = {
+      orgId: ws.org.id,
+      roomId: ws.room.id,
+      actorType: "human" as const,
+      actorId: ws.org.createdByUserId,
+    };
+    const { event } = await stub.postMessage({
+      ...owner,
+      body: `@${ws.employee.id}`,
+      idempotencyKey: "placeholder-question",
+    });
+    const wait = await tool({ access_token: token }, "room_wait", {
+      room_id: ws.room.id,
+      since_seq: event!.seq - 1,
+      timeout_ms: 1000,
+    });
+    expect(await wait.json()).toMatchObject({
+      result: {
+        structuredContent: {
+          events: expect.arrayContaining([expect.objectContaining({ seq: event!.seq })]),
+        },
+      },
+    });
+    const reply = await tool({ access_token: token }, "room_say", {
+      room_id: ws.room.id,
+      text: "placeholder-bridge-reply",
+      reply_to_seq: event!.seq,
+      idempotency_key: "placeholder-bridge-say",
+    });
+    expect(await reply.json()).toMatchObject({
+      result: { structuredContent: { seq: expect.any(Number) } },
+    });
+    expect(
+      (await stub.history(owner)).events.some(
+        (e) => e.data.actor_id === ws.employee.id && e.data.body === "placeholder-bridge-reply",
+      ),
+    ).toBe(true);
   });
 
   it("uses a read-only default for an omitted request", async () => {

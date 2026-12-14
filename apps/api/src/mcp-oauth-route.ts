@@ -7,6 +7,12 @@ type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
+// Version server-issued registration IDs so the default survives restarts and rollback.
+const CLIENT_PREFIX = "cli_v2_";
+function initialScope(clientId: string) {
+  return clientId.startsWith(CLIENT_PREFIX) ? "room.read" : "room.read room.message.send";
+}
+
 const DCR_TTL_DAYS = 7;
 const AUTH_CODE_TTL_SEC = 300;
 const DEVICE_CODE_TTL_SEC = 600;
@@ -365,7 +371,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const clientId = createId("cli");
+    const clientId = `${CLIENT_PREFIX}${randomHex(16)}`;
     const now = new Date();
     const createdAt = now.toISOString();
     const expiresAt = new Date(now.getTime() + DCR_TTL_DAYS * 86_400_000).toISOString();
@@ -455,7 +461,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const requested = parseScope(scope ?? "room.read");
+    const requested = parseScope(scope ?? initialScope(clientId));
     if (!requested || (c.req.queries("scope")?.length ?? 0) > 1) return invalidScope(c);
     // Keep the original request server-side. Reloads can repeat the same request,
     // but cannot overwrite its scope, redirect URI or expiry.
@@ -646,7 +652,18 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     }
     const original = pending ? storedScopes(pending.scopes_json) : undefined;
     if (original === null) return invalidScope(c);
-    const scopes = await consentScopes(c.env, orgId, employeeId, verified.userId, rec, original);
+    const defaults =
+      !pending && rec.scope === undefined && rec.scopes === undefined
+        ? initialScope(clientId).split(" ")
+        : undefined;
+    const scopes = await consentScopes(
+      c.env,
+      orgId,
+      employeeId,
+      verified.userId,
+      rec,
+      original ?? defaults,
+    );
     if (!scopes) return c.json({ error: "access_denied" }, 403);
     if (!scopes.length) return invalidScope(c);
 
@@ -732,7 +749,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     const deviceCode = `kmr_dev_${randomHex(24)}`;
     const userCode = formatUserCode();
-    const scopes = parseScope(body?.scope ?? "room.read");
+    const scopes = parseScope(body?.scope ?? initialScope(clientId));
     if (!scopes) return invalidScope(c);
     const expiresAt = new Date(Date.now() + DEVICE_CODE_TTL_SEC * 1000).toISOString();
 
@@ -824,11 +841,17 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const nowIso = new Date().toISOString();
     const userCodeHash = await sha256Hex(userCode);
     const grant = await c.env.DB.prepare(
-      `SELECT id, scopes_json, status, expires_at FROM mcp_oauth_grants
+      `SELECT id, client_id, scopes_json, status, expires_at FROM mcp_oauth_grants
        WHERE grant_kind = 'device_code' AND user_code_hash = ?`,
     )
       .bind(userCodeHash)
-      .first<{ id: string; scopes_json: string; status: string; expires_at: string }>();
+      .first<{
+        id: string;
+        client_id: string;
+        scopes_json: string;
+        status: string;
+        expires_at: string;
+      }>();
 
     if (!grant || grant.status !== "pending" || grant.expires_at <= nowIso) {
       return c.json(
@@ -847,7 +870,10 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       return c.json({ ok: true, status: "denied" });
     }
 
-    const original = storedScopes(grant.scopes_json);
+    const original =
+      grant.scopes_json === "[]" && !grant.client_id.startsWith(CLIENT_PREFIX)
+        ? initialScope(grant.client_id).split(" ")
+        : storedScopes(grant.scopes_json);
     if (!original) return invalidScope(c);
     const chosenScopes = await consentScopes(
       c.env,
