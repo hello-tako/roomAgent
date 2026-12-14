@@ -55,6 +55,13 @@ describe("screenwriting regions and Fountain export", () => {
     },
   );
 
+  it("separates parenthesized speech from a real direction", () => {
+    const dialogue = [{ ...speech, parenthetical: "quietly", line: " (placeholder-line) " }];
+    expect(fountain("placeholder-title", [{ ...scene, dialogue }])).toContain(
+      "(quietly)\n\u200b(placeholder-line)\n",
+    );
+  });
+
   it("forces each action paragraph and places an optional parenthetical under its cue", () => {
     const extended = {
       ...scene,
