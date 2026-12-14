@@ -35,6 +35,12 @@ export {
   screenwritingPlaybook,
   designPlaybook,
   contentPlaybook,
+  specialistInstructions,
   type SpecialistTeam,
+  type SpecialistReview,
+  type ScreenwritingInput,
+  type DesignInput,
+  type DesignOption,
+  type ContentInput,
 } from "./specialist-playbooks";
 export const NATIVE_PROVIDER_STATUS = "unimplemented" as const;
