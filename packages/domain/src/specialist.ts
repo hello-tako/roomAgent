@@ -51,18 +51,13 @@ function file(v: unknown): v is FileRef {
 }
 
 function figma(v: unknown): boolean {
-  if (!line(v, 2048)) return false;
-  try {
-    const url = new URL(v);
-    return (
-      ["https://www.figma.com", "https://figma.com"].includes(url.origin) &&
-      !url.username &&
-      !url.password &&
-      /^\/(design|file|proto|board)\/[a-zA-Z0-9_-]+(\/|$)/.test(url.pathname)
-    );
-  } catch {
-    return false;
-  }
+  return (
+    line(v, 2048) &&
+    /^https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\/[A-Za-z0-9_-]+(?:[/?#][^\s\\]*)?$/u.test(
+      v,
+    ) &&
+    !/\/(?:\.|%2e){1,2}(?:[/?#]|$)/i.test(v)
+  );
 }
 
 const coordinate = (v: unknown) => typeof v === "number" && v >= 0 && v <= 1;
