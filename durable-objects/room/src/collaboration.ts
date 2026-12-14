@@ -7,6 +7,7 @@ import {
   createDraft,
   encode,
   materialize,
+  packDraft,
   restore,
   size,
   sync,
@@ -52,7 +53,7 @@ type Metadata = {
   canonical_version: number;
   approved_version: number | null;
 };
-type Draft = Metadata & { state: ArrayBuffer };
+type Draft = Metadata & { state: ArrayBuffer; epoch: number };
 type Proposal = {
   id: string;
   region_id: string;
@@ -62,8 +63,18 @@ type Proposal = {
   status: "pending" | "accepted" | "rejected";
   decided_by: string | null;
 };
-type Lease = { region_id: string; actor_id: string; generation: number; expires_at: number };
-type Version = {
+type Lease = {
+  region_id: string;
+  actor_id: string;
+  generation: number;
+  expires_at: number;
+  renewals: number;
+  started_at: number;
+};
+type VersionRow = {
+  contributors: string | null;
+  proposal_authors: string | null;
+  approved_role: string | null;
   version: number;
   seq: number;
   sha256: string;
@@ -73,6 +84,14 @@ type Version = {
   comment: string | null;
   approved_by: string | null;
 };
+function exposeVersion({ contributors, proposal_authors, ...row }: VersionRow) {
+  return {
+    ...row,
+    contributors: contributors === null ? null : (JSON.parse(contributors) as string[]),
+    proposal_authors: JSON.parse(proposal_authors ?? "[]") as string[],
+  };
+}
+type Version = ReturnType<typeof exposeVersion>;
 export type ArtifactSnapshot = {
   version: Version;
   regions: Region[];
@@ -80,7 +99,8 @@ export type ArtifactSnapshot = {
   title: string;
 };
 const metadata = "id,type,title,seq,canonical_version,approved_version";
-const versionFields = "version,seq,sha256,actor_id,review,reviewed_by,comment,approved_by";
+const versionFields =
+  "version,seq,sha256,actor_id,review,reviewed_by,comment,approved_by,contributors,proposal_authors,approved_role";
 const proposalFields = "id,region_id,before,after,actor_id,status,decided_by";
 function found<T>(value: T | undefined): T {
   if (!value) throw new ArtifactError(404, "NOT_FOUND");
@@ -114,7 +134,24 @@ export class Collaboration {
         PRIMARY KEY(draft,id));
       CREATE TABLE IF NOT EXISTS draft_versions (
         draft TEXT,version INTEGER,seq INTEGER,sha256 TEXT,actor_id TEXT,review TEXT,reviewed_by TEXT,
-        comment TEXT,approved_by TEXT,PRIMARY KEY(draft,version),UNIQUE(draft,seq))`);
+        comment TEXT,approved_by TEXT,PRIMARY KEY(draft,version),UNIQUE(draft,seq));
+      CREATE TABLE IF NOT EXISTS draft_edits (
+        draft TEXT,actor TEXT,proposal INTEGER,PRIMARY KEY(draft,actor));
+      CREATE TABLE IF NOT EXISTS retired_snapshots (draft TEXT,hash TEXT,PRIMARY KEY(draft,hash));`);
+    // Existing RoomDOs can wake with the earlier draft schema.
+    if (
+      !this.sql.exec("SELECT 1 FROM pragma_table_info('drafts') WHERE name='epoch'").toArray()
+        .length
+    ) {
+      storage.transactionSync(() =>
+        this.sql.exec(`ALTER TABLE drafts ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE region_leases ADD COLUMN renewals INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE region_leases ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE draft_versions ADD COLUMN contributors TEXT;
+        ALTER TABLE draft_versions ADD COLUMN proposal_authors TEXT;
+        ALTER TABLE draft_versions ADD COLUMN approved_role TEXT;`),
+      );
+    }
   }
 
   private load(id: string) {
@@ -142,13 +179,13 @@ export class Collaboration {
       .toArray();
     const proposals = [...pending, ...closed.slice(0, 8)].sort((a, b) => a.cursor - b.cursor);
     const history = this.sql
-      .exec<Version>(
+      .exec<VersionRow>(
         `SELECT ${versionFields} FROM draft_versions WHERE draft=? AND version<? ORDER BY version DESC LIMIT 51`,
         meta.id,
         beforeVersion,
       )
       .toArray();
-    const versions = history.slice(0, 50).reverse();
+    const versions = history.slice(0, 50).reverse().map(exposeVersion);
     return {
       artifact: {
         ...meta,
@@ -161,20 +198,36 @@ export class Collaboration {
     };
   }
 
-  private save(draft: Draft, doc: Y.Doc) {
+  private save(draft: Draft, doc: Y.Doc, author: string, proposal: boolean) {
     validate(draft.type, materialize(doc));
-    this.sql.exec("UPDATE drafts SET state=?,seq=seq+1 WHERE id=?", encode(doc), draft.id);
+    const packed = packDraft(doc);
+    this.sql.exec(
+      "UPDATE drafts SET state=?,seq=seq+1,epoch=epoch+? WHERE id=?",
+      packed.bytes,
+      Number(packed.compacted),
+      draft.id,
+    );
+    this.sql.exec(
+      `INSERT INTO draft_edits VALUES (?,?,?) ON CONFLICT(draft,actor)
+      DO UPDATE SET proposal=max(proposal,excluded.proposal)`,
+      draft.id,
+      author,
+      Number(proposal),
+    );
+    return packed;
   }
 
   private version(id: string, n: number) {
-    return found(
-      this.sql
-        .exec<Version>(
-          `SELECT ${versionFields} FROM draft_versions WHERE draft=? AND version=?`,
-          id,
-          n,
-        )
-        .toArray()[0],
+    return exposeVersion(
+      found(
+        this.sql
+          .exec<VersionRow>(
+            `SELECT ${versionFields} FROM draft_versions WHERE draft=? AND version=?`,
+            id,
+            n,
+          )
+          .toArray()[0],
+      ),
     );
   }
 
@@ -225,21 +278,59 @@ export class Collaboration {
     } catch {
       throw new ArtifactError(503, "SNAPSHOT_UNAVAILABLE");
     }
-    return this.storage.transactionSync(() => {
+    const result = this.storage.transactionSync(() => {
       const now = this.load(id);
       if (now.seq !== seq) conflict("STALE_DRAFT");
       if (now.canonical_version !== latest) return replay(now.canonical_version);
+      // Freeze attribution independently of proposal pagination and retention.
+      const edits = this.sql
+        .exec<{ actor: string; proposal: number }>(
+          "SELECT actor,proposal FROM draft_edits WHERE draft=? ORDER BY actor",
+          id,
+        )
+        .toArray();
       this.sql.exec(
-        `INSERT INTO draft_versions(draft,version,seq,sha256,actor_id) VALUES (?,?,?,?,?)`,
+        `INSERT INTO draft_versions(draft,version,seq,sha256,actor_id,contributors,proposal_authors) VALUES (?,?,?,?,?,?,?)`,
         id,
         latest + 1,
         seq,
         sha256,
         actor,
+        JSON.stringify(edits.map((e) => e.actor)),
+        JSON.stringify(edits.filter((e) => e.proposal).map((e) => e.actor)),
       );
+      this.sql.exec("DELETE FROM draft_edits WHERE draft=?", id);
       this.sql.exec("UPDATE drafts SET canonical_version=? WHERE id=?", latest + 1, id);
+      // Keep the latest 50 revisions plus all approved versions. Retire only
+      // unreferenced objects. An interrupted R2 cleanup is retried on submit.
+      const old = this.sql
+        .exec<{ sha256: string }>(
+          `DELETE FROM draft_versions WHERE draft=? AND version<=? AND approved_by IS NULL RETURNING sha256`,
+          id,
+          latest + 1 - 50,
+        )
+        .toArray();
+      for (const row of old)
+        this.sql.exec("INSERT OR IGNORE INTO retired_snapshots VALUES (?,?)", id, row.sha256);
       return { version: this.version(id, latest + 1) };
     });
+    const retired = this.sql
+      .exec<{ hash: string }>(
+        `SELECT hash FROM retired_snapshots WHERE draft=? AND NOT EXISTS
+      (SELECT 1 FROM draft_versions WHERE draft=? AND sha256=hash) LIMIT 8`,
+        id,
+        id,
+      )
+      .toArray();
+    for (const { hash } of retired) {
+      try {
+        await this.bucket.delete(this.key(draft, hash));
+      } catch {
+        break;
+      }
+      this.sql.exec("DELETE FROM retired_snapshots WHERE draft=? AND hash=?", id, hash);
+    }
+    return result;
   }
 
   private decideVersion(draft: Draft, { op, version: n, body }: ArtifactCommand) {
@@ -247,6 +338,9 @@ export class Collaboration {
     const version = this.version(id, n);
     const { actorId, role } = this.actor;
     permit(actorId !== version.actor_id);
+    // Legacy snapshots without complete attribution remain readable only.
+    if (op === "approve" || body.verdict === "PASS")
+      permit(version.contributors !== null && !version.contributors.includes(actorId));
     if (n !== draft.canonical_version || version.approved_by) conflict("VERSION_CLOSED");
     if (op === "review") {
       const { verdict, comment } = body;
@@ -262,13 +356,14 @@ export class Collaboration {
         n,
       );
     } else {
-      permit(role === "owner" || role === "approver");
+      permit((role === "owner" || role === "approver") && version.reviewed_by !== actorId);
       if (version.review !== "PASS" || body.sha256 !== version.sha256)
         conflict("APPROVAL_MISMATCH");
       this.storage.transactionSync(() => {
         this.sql.exec(
-          "UPDATE draft_versions SET approved_by=? WHERE draft=? AND version=?",
+          "UPDATE draft_versions SET approved_by=?,approved_role=? WHERE draft=? AND version=?",
           actorId,
+          role,
           id,
           n,
         );
@@ -286,7 +381,7 @@ export class Collaboration {
     const text = found(doc.getMap<Y.Text>("regions").get(region_id));
     const prev = this.sql
       .exec<Lease>(
-        "SELECT region_id,actor_id,generation,expires_at FROM region_leases WHERE draft=? AND region_id=?",
+        "SELECT region_id,actor_id,generation,expires_at,renewals,started_at FROM region_leases WHERE draft=? AND region_id=?",
         id,
         region_id,
       )
@@ -304,29 +399,39 @@ export class Collaboration {
         actor_id: actorId,
         generation: (prev?.generation ?? 0) + 1,
         expires_at: now + 60000,
+        started_at: now,
+        renewals: 0,
       };
       this.sql.exec(
-        "INSERT OR REPLACE INTO region_leases VALUES (?,?,?,?,?)",
+        "INSERT OR REPLACE INTO region_leases VALUES (?,?,?,?,?,?,?)",
         id,
         region_id,
         actorId,
         lease.generation,
         lease.expires_at,
+        lease.renewals,
+        lease.started_at,
       );
       return { lease };
     }
-    if (!active || prev.actor_id !== actorId || generation !== prev.generation)
+    const revoke = op === "lease" && action === "revoke";
+    if (revoke) permit(this.actor.role === "owner" && this.actor.actorType === "human");
+    if (!active || (!revoke && prev.actor_id !== actorId) || generation !== prev.generation)
       conflict("LEASE_LOST");
     if (op === "lease") {
-      check(action === "renew" || action === "release");
-      const expires_at = action === "renew" ? now + 60000 : 0;
+      check(revoke || action === "renew" || action === "release");
+      const renewals = prev.renewals + Number(action === "renew");
+      if (action === "renew" && (renewals > 4 || now >= prev.started_at + 300000))
+        conflict("LEASE_LIMIT");
+      const expires_at = action === "renew" ? Math.min(now + 60000, prev.started_at + 300000) : 0;
       this.sql.exec(
-        "UPDATE region_leases SET expires_at=? WHERE draft=? AND region_id=?",
+        "UPDATE region_leases SET expires_at=?,renewals=? WHERE draft=? AND region_id=?",
         expires_at,
+        renewals,
         id,
         region_id,
       );
-      return { lease: { ...prev, expires_at } };
+      return { lease: { ...prev, expires_at, renewals } };
     }
     check(typeof before === "string" && typeof after === "string" && before !== after);
     if (before !== text.toString()) conflict("STALE_PROPOSAL");
@@ -351,7 +456,8 @@ export class Collaboration {
         id,
       )
       .one().bytes;
-    if (used > 524288) throw new ArtifactError(413, "PROPOSAL_LIMIT");
+    if (used + size(before) + size(after) + 256 > 524288)
+      throw new ArtifactError(413, "PROPOSAL_LIMIT");
     const proposal = {
       id: crypto.randomUUID(),
       region_id,
@@ -395,7 +501,7 @@ export class Collaboration {
           text.delete(0, text.length);
           text.insert(0, p.after);
         });
-        this.save(draft, doc);
+        this.save(draft, doc, p.actor_id, true);
       }
       this.sql.exec(
         "UPDATE proposals SET status=?,decided_by=? WHERE draft=? AND id=?",
@@ -403,6 +509,12 @@ export class Collaboration {
         this.actor.actorId,
         id,
         proposalId,
+      );
+      this.sql.exec(
+        `DELETE FROM proposals WHERE draft=? AND rowid IN
+        (SELECT rowid FROM proposals WHERE draft=? AND status!='pending' ORDER BY rowid DESC LIMIT -1 OFFSET 64)`,
+        id,
+        id,
       );
     });
     return this.detail(this.load(id));
@@ -412,7 +524,8 @@ export class Collaboration {
     const { op, body, id, version } = command;
     const human = this.actor.actorType === "human";
     if (["sync", "create", "decision", "approve"].includes(op)) permit(human);
-    if (op === "propose" || op === "lease") permit(!human);
+    if (op === "propose" || op === "lease")
+      permit(!human || (op === "lease" && body.action === "revoke"));
     if (op === "list") {
       const rows = this.sql
         .exec<Metadata & { cursor: number }>(
@@ -448,9 +561,20 @@ export class Collaboration {
     if (op === "approve" || op === "review") return this.decideVersion(draft, command);
     const doc = restore(new Uint8Array(draft.state));
     if (op === "sync") {
+      if (
+        (body.update !== undefined || body.state_vector !== undefined) &&
+        (body.epoch ?? 0) !== draft.epoch
+      )
+        conflict("RESYNC_REQUIRED");
       const { changed, ...delta } = sync(doc, body);
-      if (changed) this.save(draft, doc);
-      return { ...delta, seq: draft.seq + Number(changed) };
+      const packed =
+        changed &&
+        this.storage.transactionSync(() => this.save(draft, doc, this.actor.actorId, false));
+      if (packed && packed.compacted) {
+        const { state_vector, update } = sync(restore(packed.bytes), {});
+        return { state_vector, update, reset: true, epoch: draft.epoch + 1, seq: draft.seq + 1 };
+      }
+      return { ...delta, epoch: draft.epoch, seq: draft.seq + Number(changed) };
     }
     if (op === "decision") return this.decideProposal(draft, doc, command);
     return this.agentEdit(draft, doc, command);

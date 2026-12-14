@@ -293,6 +293,194 @@ it("rejects expired leases, readonly agents and attempts to approve failed revie
     .bind(orgId, roomId, b.employee)
     .run();
   await api(lease, { region_id }, b, 403);
+  for (const path of ["", url, url + "/versions/1"]) await api(path, undefined, b);
+});
+
+it("advances the stored epoch on compaction and requires a fresh client state", async () => {
+  const { orgId, roomId, url, api, artifact } = await setup();
+  const path = url + "/sync";
+  const base = await api(path, {});
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, unpack(base.update));
+  const text = doc.getMap<Y.Text>("regions").get(artifact.regions[0]!.id)!;
+  doc.transact(() => {
+    for (let i = 0; i < 12000; i++) {
+      doc.clientID = 0xf0000000 + i;
+      text.insert(0, "x-");
+      text.delete(1, 1);
+    }
+  });
+  const bytes = Y.encodeStateAsUpdate(doc);
+  expect(bytes.length).toBeGreaterThan(512 * 1024 * 0.6);
+  await runInDurableObject(roomStub(orgId, roomId), (_, state) => {
+    state.storage.sql.exec("UPDATE drafts SET state=? WHERE id=?", bytes, artifact.id);
+  });
+  const vector = Y.encodeStateVector(doc);
+  doc.clientID = 0xe0000000;
+  text.insert(0, "!");
+  const reset = await api(path, { update: pack(Y.encodeStateAsUpdate(doc, vector)), epoch: 0 });
+  expect(reset).toMatchObject({ reset: true, epoch: 1, seq: 2 });
+  const stale = await api(path, { epoch: 0, state_vector: base.state_vector }, undefined, 409);
+  expect(stale).toMatchObject({ error: { code: "RESYNC_REQUIRED" } });
+  await api(path, { update: base.update }, undefined, 409);
+  const fresh = await api(path, {});
+  expect(fresh).toMatchObject({ epoch: 1, seq: 2, update: reset.update });
+  await api(path, { epoch: 1, state_vector: fresh.state_vector });
+  expect((await api(url)).artifact.regions[0]).toEqual({
+    id: artifact.regions[0]!.id,
+    text: text.toString(),
+  });
+});
+
+it("freezes accepted contributors across pages and separates author, reviewer and approver", async () => {
+  const { agent, api, url, artifact, owner } = await setup();
+  const writer = await agent("manager");
+  const submitter = await agent("employee");
+  const reviewer = await agent("manager");
+  const region_id = artifact.regions[0]!.id;
+  await api(url + "/lease", { region_id }, writer);
+  const base = url + "/proposals";
+  const propose = async (before: string, after: string) =>
+    (await api(base, { region_id, generation: 1, before, after }, writer)).proposal.id;
+  const decision = (id: string, decision: string) => api(`${base}/${id}/decision`, { decision });
+  const first = await propose("Chào", "Welcome");
+  const { artifact: edited } = await decision(first, "accept");
+  for (let i = 0; i < 9; i++) await decision(await propose("Welcome", String(i)), "reject");
+  expect((await api(url)).artifact.proposals.map((p) => p.id)).not.toContain(first);
+  const versions = url + "/versions";
+  const { version } = await api(versions, { seq: edited.seq }, submitter);
+  expect(version).toMatchObject({
+    contributors: [writer.employee],
+    proposal_authors: [writer.employee],
+  });
+  await api(versions + "/1/review", { verdict: "PASS" }, writer, 403);
+  await api(versions + "/1/review", { verdict: "PASS" }, reviewer);
+  await api(versions + "/1/approve", { sha256: version.sha256 });
+  expect((await api(versions + "/1")).version).toMatchObject({
+    approved_by: owner.actorId,
+    approved_role: "owner",
+    contributors: [writer.employee],
+  });
+  const next = await decision(await propose("Welcome", "Again"), "accept");
+  const v2 = (await api(versions, { seq: next.artifact.seq }, submitter)).version;
+  await api(versions + "/2/review", { verdict: "PASS" });
+  await api(versions + "/2/approve", { sha256: v2.sha256 }, undefined, 403);
+});
+
+it("binds human sync attribution to the committed revision and rejects self approval", async () => {
+  const { agent, api, url, artifact, owner } = await setup();
+  const writer = await agent("employee"),
+    reviewer = await agent("manager");
+  const base = await api(url + "/sync", {});
+  const client = new Y.Doc();
+  Y.applyUpdate(client, unpack(base.update));
+  client.getMap<Y.Text>("regions").get(artifact.regions[0]!.id)!.insert(0, "Hi ");
+  const update = pack(Y.encodeStateAsUpdate(client, unpack(base.state_vector)));
+  const { seq } = await api(url + "/sync", { update });
+  const { version } = await api(url + "/versions", { seq }, writer);
+  expect(version).toMatchObject({ contributors: [owner.actorId], proposal_authors: [] });
+  await api(url + "/versions/1/review", { verdict: "PASS" }, undefined, 403);
+  await api(url + "/versions/1/review", { verdict: "PASS" }, reviewer);
+  await api(url + "/versions/1/approve", { sha256: version.sha256 }, undefined, 403);
+});
+
+it("bounds lease renewals, lets only the owner revoke and fences older generations", async () => {
+  const { agent, api, url, artifact } = await setup();
+  const a = await agent("employee"),
+    b = await agent("manager");
+  const lease = url + "/lease",
+    region_id = artifact.regions[0]!.id;
+  const target = { region_id, generation: 1 };
+  await api(lease, { region_id }, a);
+  for (let i = 0; i < 4; i++) await api(lease, { ...target, action: "renew" }, a);
+  await api(lease, { ...target, action: "renew" }, a, 409);
+  await api(lease, { ...target, action: "revoke" }, b, 403);
+  await api(lease, { ...target, action: "revoke" });
+  expect((await api(lease, { region_id }, b)).lease.generation).toBe(2);
+  await api(lease, { ...target, action: "revoke" }, undefined, 409);
+  await api(lease, { ...target, action: "renew" }, a, 409);
+});
+
+it("charges the incoming UTF-8 proposal before admission, preserving idempotent retries", async () => {
+  const { agent, api, url, artifact, orgId, roomId } = await setup();
+  const a = await agent("employee"),
+    region_id = artifact.regions[0]!.id;
+  await api(url + "/lease", { region_id }, a);
+  const edit = { region_id, generation: 1, before: "Chào", after: "à" };
+  const path = url + "/proposals";
+  await runInDurableObject(roomStub(orgId, roomId), (_, state) => {
+    const sql = state.storage.sql;
+    for (let i = 0; i < 16; i++)
+      sql.exec(
+        "INSERT INTO proposals VALUES (?,?,?,?,?,?,'pending',NULL)",
+        artifact.id,
+        `seed-${i}`,
+        region_id,
+        "",
+        "x".repeat(32768 - 256 - (i === 0 ? 263 : 0)),
+        a.employee,
+      );
+  });
+  await api(path, { ...edit, after: "àx" }, a, 413);
+  const { proposal } = await api(path, edit, a);
+  expect((await api(path, edit, a)).proposal.id).toBe(proposal.id);
+  await api(path, { ...edit, after: "x" }, a, 413);
+});
+
+it("prunes old decisions and unapproved revisions without deleting approved snapshots", async () => {
+  const { agent, api, url, artifact, orgId, roomId } = await setup();
+  const a = await agent("employee"),
+    b = await agent("manager");
+  const versions = url + "/versions";
+  const { version } = await api(versions, { seq: 1 }, a);
+  await api(versions + "/1/review", { verdict: "PASS" }, b);
+  await api(versions + "/1/approve", { sha256: version.sha256 });
+  const region_id = artifact.regions[0]!.id;
+  const oldHash = "a".repeat(64);
+  const key = `org/${orgId}/project/${roomId}/artifact/collab/${artifact.id}/${oldHash}.yjs`;
+  await env.ARTIFACTS.put(key, "placeholder-retired");
+  await runInDurableObject(roomStub(orgId, roomId), (_, state) => {
+    const sql = state.storage.sql;
+    for (let n = 2; n <= 51; n++)
+      sql.exec(
+        "INSERT INTO draft_versions(draft,version,seq,sha256,actor_id) VALUES (?,?,?,?,?)",
+        artifact.id,
+        n,
+        n,
+        oldHash.slice(0, 63) + (n === 2 ? "a" : "b"),
+        a.employee,
+      );
+    sql.exec("UPDATE drafts SET canonical_version=51,seq=51 WHERE id=?", artifact.id);
+    for (let i = 0; i < 64; i++)
+      sql.exec(
+        "INSERT INTO proposals VALUES (?,?,?,?,?,?,'rejected',NULL)",
+        artifact.id,
+        `seed-${i}`,
+        region_id,
+        "a",
+        "b",
+        a.employee,
+      );
+  });
+  await api(url + "/lease", { region_id }, a);
+  const { proposal } = await api(
+    url + "/proposals",
+    { region_id, generation: 1, before: "Chào", after: "Hi" },
+    a,
+  );
+  await api(`${url}/proposals/${proposal.id}/decision`, { decision: "accept" });
+  await api(versions, { seq: 52 }, a);
+  expect((await api(versions + "/1")).version.sha256).toBe(version.sha256);
+  await api(versions + "/2", undefined, undefined, 404);
+  expect(await env.ARTIFACTS.head(key)).toBeNull();
+  expect(
+    await runInDurableObject(
+      roomStub(orgId, roomId),
+      (_, state) =>
+        state.storage.sql.exec("SELECT COUNT(*) n FROM proposals WHERE draft=?", artifact.id).one()
+          .n,
+    ),
+  ).toBe(64);
 });
 
 it("rejects invalid drafts, verifies R2 snapshots on read and purges both stores", async () => {
