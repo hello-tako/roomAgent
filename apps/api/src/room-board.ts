@@ -144,6 +144,7 @@ export function registerRoomBoard(app: ApiApp): void {
         orgId,
         roomId,
         expectedRoomId: roomId,
+        ...(input.status ? { requestedState: input.status } : {}),
         actorType,
         actorId,
         taskId,
@@ -159,7 +160,14 @@ export function registerRoomBoard(app: ApiApp): void {
         if (code === "TENANT_BOUNDARY" || code === "ROOM_MISMATCH") return missing();
         return c.json(
           { error: { code } },
-          code === "INVALID_TRANSITION" || code === "INVALID_INPUT" ? 400 : 403,
+          [
+            "INVALID_TRANSITION",
+            "INVALID_INPUT",
+            "DEPENDENCY_PENDING",
+            "DEPENDENCY_NOT_COMPLETED",
+          ].includes(code)
+            ? 400
+            : 403,
         );
       }
       status = result.state;

@@ -1320,7 +1320,10 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
       const dependsOn = Array.isArray(depends)
         ? depends.filter((item): item is string => typeof item === "string")
         : [];
-      if (Array.isArray(depends) && dependsOn.length !== depends.length) {
+      if (
+        depends !== undefined &&
+        (!Array.isArray(depends) || dependsOn.length !== depends.length)
+      ) {
         return failure(400, "INVALID_INPUT", "Dependencies are not valid.");
       }
       if (actor.actorType === "employee") {

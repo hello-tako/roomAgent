@@ -179,7 +179,7 @@ describe("Wave 5: ACP 2-way protocol, Bot Templates 1-Click Quick-Connect & Dail
     expect(runBody.playbook_id).toBe("research-brief-pipeline");
     expect(runBody.tasks).toHaveLength(2);
     expect(runBody.tasks[0]?.key).toBe("research");
-    expect(runBody.tasks[1]?.key).toBe("brief");
+    expect(runBody.tasks[1]).toMatchObject({ key: "brief", state: "BLOCKED" });
     expect(runBody.announcement_seq).toBeGreaterThan(0);
   });
 });

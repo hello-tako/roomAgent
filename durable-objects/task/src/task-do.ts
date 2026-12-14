@@ -141,6 +141,7 @@ export interface TaskCommand {
   roomId: string | null;
   dependsOn: string[];
   expectedRoomId?: string | null;
+  requestedState?: TaskState;
   completionPolicy?: TaskCompletionPolicy;
   submittedHandoff?: HandoffRef & { kind: "file" | "github_pr"; prHead?: string };
   expectedHandoff?: HandoffRef;
@@ -221,7 +222,16 @@ const PERMISSION: Record<TaskCommandName, string> = {
 };
 
 const ASSIGNEE_COMMANDS = new Set<TaskCommandName>(["ack", "start", "submit"]);
-const DEPENDENCY_COMMANDS = new Set<TaskCommandName>(["start", "submit", "complete"]);
+const DEPENDENCY_COMMANDS = new Set<TaskCommandName>([
+  "resume",
+  "deliver",
+  "ack",
+  "start",
+  "submit",
+  "request_revision",
+  "approve",
+  "complete",
+]);
 const RETRY_DELAYS_MS = [1_000, 5_000, 15_000, 60_000, 300_000] as const;
 
 interface OutboxRow extends Record<string, string | number | null | ArrayBuffer> {
@@ -409,6 +419,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         if (this.taskById(next.id)?.version === next.version) this.writeRow(task);
         throw e;
       }
+      await this.propagateDag(input.orgId, task.id, next.state);
       await this.releaseAllActiveTaskLeases(input.orgId, task.id);
       const data = {
         task_id: task.id,
@@ -432,7 +443,6 @@ export class TaskDO extends DurableObject<TaskEnv> {
           eventKey: `task:${task.id}:${next.version}`,
           outcome: "failure",
         });
-        await this.propagateDag(input.orgId, task.id, next.state);
       }
       return { changed: true };
     });
@@ -661,7 +671,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
   private pendingParents(id: string): string[] {
     return this.ctx.storage.sql
       .exec<{ id: string }>(
-        "SELECT t.id FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on WHERE d.task_id=? AND t.state!='COMPLETED' AND NOT EXISTS (SELECT 1 FROM dag_waivers w WHERE w.task_id=d.task_id AND w.parent_id=t.id) ORDER BY t.id",
+        "SELECT d.depends_on AS id FROM task_dependencies d LEFT JOIN tasks t ON t.id=d.depends_on WHERE d.task_id=? AND t.state IS NOT 'COMPLETED' AND NOT EXISTS (SELECT 1 FROM dag_waivers w WHERE w.task_id=d.task_id AND w.parent_id=d.depends_on) ORDER BY d.depends_on",
         id,
       )
       .toArray()
@@ -712,22 +722,37 @@ export class TaskDO extends DurableObject<TaskEnv> {
       await this.notifyAgentStream(
         orgId,
         row.assignee_id,
-        state === "CANCELLED" ? "task.cancelled" : "task.updated",
+        state === "CANCELLED"
+          ? "task.cancelled"
+          : state === "QUEUED"
+            ? "task.assigned"
+            : "task.updated",
         data,
       );
   }
 
+  private async releaseDependencies(orgId: string, row: TaskRow): Promise<void> {
+    if (row.human_review_required) await this.setGraphState(orgId, row, "PAUSED", row.pause_reason);
+    else await this.setGraphState(orgId, row, "QUEUED", null);
+  }
+
   private async propagateDag(orgId: string, id: string, state: string): Promise<void> {
-    if (!this.isDagNode(id) || !["COMPLETED", "FAILED", "CANCELLED"].includes(state)) return;
+    if (!["COMPLETED", "FAILED", "CANCELLED"].includes(state)) return;
     const children = this.ctx.storage.sql
       .exec<{ task_id: string }>("SELECT task_id FROM task_dependencies WHERE depends_on=?", id)
       .toArray();
     for (const { task_id } of children) {
-      const row = this.taskById(task_id);
-      if (!row || row.state !== "BLOCKED") continue;
-      if (state !== "COMPLETED") await this.setGraphState(orgId, row, "BLOCKED", "UPSTREAM_FAILED");
-      else if (!this.pendingParents(row.id).length)
-        await this.setGraphState(orgId, row, "QUEUED", null);
+      // A concurrent assignment or second parent completion must see the latest child.
+      await this.withTaskLock(task_id, async () => {
+        const row = this.taskById(task_id);
+        if (!row || row.state !== "BLOCKED") return;
+        const pending = this.pendingParents(row.id);
+        if (!pending.length) {
+          await this.releaseDependencies(orgId, row);
+        } else if (!row.human_review_required && state !== "COMPLETED" && pending.includes(id)) {
+          await this.setGraphState(orgId, row, "BLOCKED", "UPSTREAM_FAILED");
+        }
+      });
     }
   }
 
@@ -752,30 +777,34 @@ export class TaskDO extends DurableObject<TaskEnv> {
     });
     if (auth.decision !== "ALLOW") return { reason: auth.reason };
     if (input.action === "unblock") {
-      if (row.state === "QUEUED") return { reason: "ALLOWED", affected: [row.id] };
-      if (row.state !== "BLOCKED") return { reason: "INVALID_TRANSITION" };
-      const blockers = this.pendingParents(row.id);
-      // A manager may explicitly waive terminal failed/cancelled parents, but never unfinished work.
-      const remaining = blockers.filter(
-        (id) => !["FAILED", "CANCELLED"].includes(this.taskById(id)?.state ?? ""),
-      );
-      if (remaining.length) return { reason: "DEPENDENCY_PENDING", blocked_by: remaining };
-      if (blockers.length)
-        await this.env.DB.batch(
-          blockers.map((id) =>
-            this.env.DB.prepare(
-              "INSERT OR IGNORE INTO task_dependency_waivers(org_id,task_id,parent_id) VALUES(?,?,?)",
-            ).bind(input.orgId, row.id, id),
-          ),
+      return this.withTaskLock(input.taskId, async () => {
+        const row = this.taskById(input.taskId);
+        if (!row) return { reason: "NOT_FOUND" };
+        if (row.state === "QUEUED") return { reason: "ALLOWED", affected: [row.id] };
+        if (row.state !== "BLOCKED") return { reason: "INVALID_TRANSITION" };
+        const blockers = this.pendingParents(row.id);
+        // A manager may explicitly waive terminal failed/cancelled parents, but never unfinished work.
+        const remaining = blockers.filter(
+          (id) => !["FAILED", "CANCELLED"].includes(this.taskById(id)?.state ?? ""),
         );
-      for (const id of blockers)
-        this.ctx.storage.sql.exec(
-          "INSERT OR IGNORE INTO dag_waivers(task_id,parent_id) VALUES(?,?)",
-          row.id,
-          id,
-        );
-      await this.setGraphState(input.orgId, row, "QUEUED", null);
-      return { reason: "ALLOWED", affected: [row.id] };
+        if (remaining.length) return { reason: "DEPENDENCY_PENDING", blocked_by: remaining };
+        if (blockers.length)
+          await this.env.DB.batch(
+            blockers.map((id) =>
+              this.env.DB.prepare(
+                "INSERT OR IGNORE INTO task_dependency_waivers(org_id,task_id,parent_id) VALUES(?,?,?)",
+              ).bind(input.orgId, row.id, id),
+            ),
+          );
+        for (const id of blockers)
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO dag_waivers(task_id,parent_id) VALUES(?,?)",
+            row.id,
+            id,
+          );
+        await this.releaseDependencies(input.orgId, row);
+        return { reason: "ALLOWED", affected: [row.id] };
+      });
     }
     const ids = this.ctx.storage.sql
       .exec<{ id: string }>(
@@ -785,9 +814,17 @@ export class TaskDO extends DurableObject<TaskEnv> {
       .toArray()
       .map((x) => x.id);
     for (const id of ids) {
-      const t = this.taskById(id);
-      if (t && !["FAILED", "CANCELLED", "COMPLETED"].includes(t.state))
-        await this.setGraphState(input.orgId, t, "CANCELLED", "SUBTREE_CANCELLED");
+      await this.withTaskLock(id, async () => {
+        const t = this.taskById(id);
+        if (t && !["FAILED", "CANCELLED", "COMPLETED"].includes(t.state)) {
+          await this.setGraphState(input.orgId, t, "CANCELLED", "SUBTREE_CANCELLED");
+        }
+      });
+    }
+    // Standalone children are outside the plan and keep their dependency edges.
+    for (const id of ids) {
+      if (this.taskById(id)?.state === "CANCELLED")
+        await this.propagateDag(input.orgId, id, "CANCELLED");
     }
     return { reason: "ALLOWED", affected: ids };
   }
@@ -823,7 +860,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
       return denied("INVALID_INPUT");
     }
     if (command.command === "create") {
-      return this.create(command);
+      const taskId = createId("task");
+      // Hold the child lock through D1 insert so parent propagation cannot race it.
+      return this.withTaskLock(taskId, () => this.create(command, taskId));
     }
     return this.withTaskLock(command.taskId, () => this.mutate(command));
   }
@@ -880,6 +919,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
           return denied("ROOM_PAUSED", current);
         }
       }
+      const pending = this.pendingParents(current.id);
+      if (pending.length) return this.dependencyDenial(current, pending);
       const replay = this.replay(assignCommand);
       if (replay) {
         if (replay.decision === "ALLOW") {
@@ -891,21 +932,11 @@ export class TaskDO extends DurableObject<TaskEnv> {
         }
         return replay;
       }
-      const dag = this.isDagNode(current.id);
-      if (dag) {
-        const pending = this.pendingParents(current.id);
-        if (pending.length) return { ...denied("DEPENDENCY_PENDING", current), blockedBy: pending };
-      }
       if (
-        (current.state !== "CREATED" &&
-          !((dag || current.pause_reason === "STALLED") && current.state === "QUEUED")) ||
+        (current.state !== "CREATED" && current.state !== "QUEUED") ||
         current.assignee_id !== null
       ) {
         return denied("INVALID_TRANSITION", current);
-      }
-      const dependency = dag ? null : this.dependencyBlock(current.id);
-      if (dependency) {
-        return denied(dependency, current);
       }
       const assigned = await this.assign(assignCommand, current);
       if (assigned.decision !== "ALLOW" || assigned.state !== "QUEUED") {
@@ -998,7 +1029,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (this.commandByKey(command)) {
       return denied("IDEMPOTENCY_MISMATCH", current);
     }
-    if (["COMPLETED", "CANCELLED", "FAILED", "PAUSED"].includes(current.state)) {
+    if (["COMPLETED", "CANCELLED", "FAILED", "PAUSED", "BLOCKED"].includes(current.state)) {
       return denied(current.pause_reason ?? "TASK_NOT_ACTIVE", current);
     }
 
@@ -1043,7 +1074,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       if (fresh.assignee_id !== input.employeeId) {
         return { kind: "denied" as const, reason: "NOT_ASSIGNEE", task: fresh };
       }
-      if (["COMPLETED", "CANCELLED", "FAILED", "PAUSED"].includes(fresh.state)) {
+      if (["COMPLETED", "CANCELLED", "FAILED", "PAUSED", "BLOCKED"].includes(fresh.state)) {
         return {
           kind: "denied" as const,
           reason: fresh.pause_reason ?? "TASK_NOT_ACTIVE",
@@ -1655,6 +1686,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       )
         return denied("NO_PERMISSION", current);
       if (current.state === "COMPLETED") {
+        await this.propagateDag(input.orgId, current.id, current.state);
         await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
         return allowed(current, "ALLOWED", true);
       }
@@ -1662,6 +1694,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
         return denied("INVALID_TRANSITION", current);
       }
 
+      const pending = this.pendingParents(current.id);
+      if (pending.length) return this.dependencyDenial(current, pending);
       const handoffRow = await this.env.DB.prepare(
         `SELECT artifact_version, sha256
          FROM typed_task_handoffs
@@ -1710,12 +1744,6 @@ export class TaskDO extends DurableObject<TaskEnv> {
         if (!current) return denied("TENANT_BOUNDARY");
       }
 
-      const dependency = this.isDagNode(current.id)
-        ? this.pendingParents(current.id).length
-          ? "DEPENDENCY_PENDING"
-          : null
-        : this.dependencyBlock(current.id);
-      if (dependency) return denied(dependency, current);
       const command = commandFor("complete");
       const completed = await this.transition(command, current, {
         state: "COMPLETED",
@@ -2038,7 +2066,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { notified };
   }
 
-  private async create(command: TaskCommand): Promise<TaskResult> {
+  private async create(command: TaskCommand, taskId: string): Promise<TaskResult> {
     const decision = await this.authorize(command, "task.create", command.orgId, null);
     if (decision.decision === "DENY") {
       return denied(decision.reason);
@@ -2082,23 +2110,25 @@ export class TaskDO extends DurableObject<TaskEnv> {
     if (command.roomId && !(await this.roomExists(command.orgId, command.roomId))) {
       return denied("TENANT_BOUNDARY");
     }
+    const budgetExceeded = await this.budgetExceeded(command, null, null);
+    // Read parents after the final await, in the same turn as inserting the edges.
+    let blocker: string | null = null;
     for (const dep of command.dependsOn) {
-      if (!this.taskById(dep)) {
-        return denied("TENANT_BOUNDARY");
-      }
+      const parent = this.taskById(dep);
+      if (!parent || parent.room_id !== command.roomId) return denied("TENANT_BOUNDARY");
+      if (parent.state === "FAILED" || parent.state === "CANCELLED") blocker = "UPSTREAM_FAILED";
+      else if (parent.state !== "COMPLETED") blocker ??= "DEPENDENCY_PENDING";
     }
-    const taskId = createId("task");
     if (dependencyCycle(this.dependencyMap(), taskId, command.dependsOn)) {
       return denied("DEPENDENCY_CYCLE");
     }
-    const budgetExceeded = await this.budgetExceeded(command, null, null);
     const completionPolicy = command.completionPolicy ?? "NONE";
     const at = new Date().toISOString();
     const row: TaskRow = {
       id: taskId,
       title,
       objective,
-      state: budgetExceeded ? "PAUSED" : "CREATED",
+      state: blocker ? "BLOCKED" : budgetExceeded ? "PAUSED" : "CREATED",
       creator_type: command.actorType,
       creator_id: command.actorId,
       assignee_id: null,
@@ -2107,7 +2137,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       correlation_id: createId("corr"),
       handoff_count: 0,
       human_review_required: budgetExceeded ? 1 : 0,
-      pause_reason: budgetExceeded ? "BUDGET_GUARD" : null,
+      pause_reason: budgetExceeded ? "BUDGET_GUARD" : blocker,
       version: 1,
       created_at: at,
       updated_at: at,
@@ -2203,6 +2233,13 @@ export class TaskDO extends DurableObject<TaskEnv> {
         return denied(evidenceFailure, current);
       }
     }
+    if (command.requestedState === "QUEUED" || DEPENDENCY_COMMANDS.has(command.command)) {
+      const pending = this.pendingParents(current.id);
+      if (pending.length) {
+        if (command.requestedState === "QUEUED") return denied("INVALID_TRANSITION", current);
+        return this.dependencyDenial(current, pending);
+      }
+    }
     const replay = this.replay(command);
     if (replay) {
       if (replay.taskId !== current.id) return denied("IDEMPOTENCY_MISMATCH", current);
@@ -2227,6 +2264,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
       }
       if (replay.decision === "ALLOW") {
         await this.publishStaged(command);
+        // A prior completion may have committed before its children were projected.
+        await this.propagateDag(command.orgId, current.id, current.state);
         if (command.command === "ack" && replay.state === "ACKNOWLEDGED") {
           await this.projectAgentAcknowledgement(command.taskId);
         }
@@ -2251,16 +2290,6 @@ export class TaskDO extends DurableObject<TaskEnv> {
       (command.actorType !== "employee" || current.assignee_id !== command.actorId)
     ) {
       return denied("NOT_ASSIGNEE", current);
-    }
-    if (DEPENDENCY_COMMANDS.has(command.command)) {
-      const dependency = this.isDagNode(current.id)
-        ? this.pendingParents(current.id).length
-          ? "DEPENDENCY_PENDING"
-          : null
-        : this.dependencyBlock(current.id);
-      if (dependency) {
-        return denied(dependency, current);
-      }
     }
     if (command.command !== "assign" && (await this.budgetExceeded(command, current, null))) {
       const paused = await this.transition(command, current, {
@@ -2296,6 +2325,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         await this.projectAgentAcknowledgement(current.id);
       }
       if (result.state && ["CANCELLED", "COMPLETED", "FAILED"].includes(result.state)) {
+        await this.propagateDag(command.orgId, current.id, result.state);
         await this.releaseAllActiveTaskLeases(command.orgId, current.id);
       } else if (
         command.command === "assign" &&
@@ -2349,7 +2379,6 @@ export class TaskDO extends DurableObject<TaskEnv> {
           outcome: result.state === "FAILED" ? "failure" : "success",
         });
       }
-      if (result.state) await this.propagateDag(command.orgId, current.id, result.state);
       const streamTarget = command.command === "assign" ? command.assigneeId : current.assignee_id;
       if (streamTarget && result.state) {
         const streamType =
@@ -2410,6 +2439,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
   private async assign(command: TaskCommand, current: TaskRow): Promise<TaskResult> {
     if (!command.assigneeId || !isId(command.assigneeId, "emp")) {
       return denied("INVALID_INPUT", current);
+    }
+    if (current.state === "BLOCKED" && current.human_review_required) {
+      return denied(current.pause_reason ?? "LOOP_GUARD", current);
     }
     const next = nextTaskState(current.state, "assign");
     if (!next) {
@@ -2476,7 +2508,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       assigneeId: command.assigneeId,
       handoffCount: handoff,
       humanReviewRequired: 0,
-      pauseReason: null,
+      pauseReason: next === "BLOCKED" ? current.pause_reason : null,
       reason: "ALLOWED",
     });
   }
@@ -2557,7 +2589,8 @@ export class TaskDO extends DurableObject<TaskEnv> {
       }
       const row: TaskRow = {
         ...fresh,
-        state: change.state,
+        // A budget/loop guard still requires review after the dependencies clear.
+        state: change.state === "PAUSED" && fresh.state === "BLOCKED" ? "BLOCKED" : change.state,
         assignee_id: change.assigneeId,
         handoff_count: change.handoffCount,
         human_review_required: change.humanReviewRequired,
@@ -2647,23 +2680,10 @@ export class TaskDO extends DurableObject<TaskEnv> {
     return { decision: decision.decision, reason: decision.reason };
   }
 
-  private dependencyBlock(taskId: string): string | null {
-    const rows = this.ctx.storage.sql
-      .exec<{ depends_on: string }>(
-        `SELECT depends_on FROM task_dependencies WHERE task_id = ?`,
-        taskId,
-      )
-      .toArray();
-    for (const row of rows) {
-      const dep = this.taskById(row.depends_on);
-      if (!dep) {
-        return "TENANT_BOUNDARY";
-      }
-      if (dep.state !== "COMPLETED") {
-        return "DEPENDENCY_NOT_COMPLETED";
-      }
-    }
-    return null;
+  private dependencyDenial(task: TaskRow, pending: string[]): TaskResult {
+    // Keep the legacy task_claim error contract for standalone tasks.
+    const reason = this.isDagNode(task.id) ? "DEPENDENCY_PENDING" : "DEPENDENCY_NOT_COMPLETED";
+    return { ...denied(reason, task), blockedBy: pending };
   }
 
   private dependencyMap(): Map<string, readonly string[]> {
@@ -2688,6 +2708,14 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
     if (row.command_name !== command.command) {
       return denied("IDEMPOTENCY_MISMATCH");
+    }
+    // Old receipts may predate the dependency repair. Keep their audit history intact.
+    if (
+      row.decision === "ALLOW" &&
+      (command.command === "create" || command.command === "assign")
+    ) {
+      const current = this.taskById(row.task_id);
+      if (current?.state === "BLOCKED") return allowed(current, row.reason, true);
     }
     return {
       decision: row.decision === "ALLOW" ? "ALLOW" : "DENY",
@@ -2944,7 +2972,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
         fresh.version !== before.version ||
         fresh.room_id !== command.expectedRoomId ||
         fresh.assignee_id !== command.actorId ||
-        ["COMPLETED", "CANCELLED", "FAILED", "PAUSED"].includes(fresh.state)
+        ["COMPLETED", "CANCELLED", "FAILED", "PAUSED", "BLOCKED"].includes(fresh.state)
       ) {
         return false;
       }
@@ -3770,6 +3798,20 @@ export class TaskDO extends DurableObject<TaskEnv> {
       depends_on TEXT NOT NULL,
       PRIMARY KEY (task_id, depends_on)
     )`);
+    this.ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS dependency_children ON task_dependencies(depends_on)",
+    );
+    // Mirror D1 migration 0049 for existing authoritative local rows on activation.
+    this.ctx.storage.sql.exec(`WITH pending AS (
+      SELECT d.task_id, MAX(p.state IN ('FAILED','CANCELLED')) AS failed
+      FROM task_dependencies d JOIN tasks p ON p.id=d.depends_on
+      LEFT JOIN dag_waivers w ON w.task_id=d.task_id AND w.parent_id=d.depends_on
+      WHERE p.state!='COMPLETED' AND w.parent_id IS NULL GROUP BY d.task_id
+    )
+    UPDATE tasks SET state='BLOCKED',
+      pause_reason=CASE WHEN pending.failed THEN 'UPSTREAM_FAILED' ELSE 'DEPENDENCY_PENDING' END
+    FROM pending WHERE tasks.id=pending.task_id
+      AND tasks.state IN ('CREATED','QUEUED','DELIVERED','ACKNOWLEDGED')`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS event_outbox (
       event_id TEXT PRIMARY KEY,
       actor_type TEXT NOT NULL,
