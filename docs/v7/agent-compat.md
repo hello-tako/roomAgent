@@ -31,7 +31,24 @@ Xem [kết nối Hark](connect-hark.md) để chọn đường vào. Quyền tru
 
 ## Quan sát staging khi đã được phê duyệt
 
-`node scripts/g7-staging.mjs` chỉ nhận biến môi trường. Không truyền đối số, không có chế độ prod, không đọc file cấu hình. Chỉ dùng khi có phép chạy staging và có sẵn room thử nghiệm, ngân sách, agent và kênh thử riêng. **Mỗi tin thử có thể gọi model tính phí và chuyển tin ra kênh ngoài.** Mặc định chỉ GET và mở socket phòng với `session.hello`. Chỉ sau khi được duyệt chi phí và gửi ra kênh thử riêng mới đặt thêm `G7_SEND` bằng chuỗi `<G7_ROOM_ID>/<G7_RUN>` đã thay cả hai giá trị. Khi đó script tự gửi tin theo mẫu dưới đây, mỗi lần cách nhau ít nhất 30 giây. Hết hạn một mẫu hoặc agent báo lỗi thì vẫn gửi mẫu kế tiếp. Script dừng gửi nếu mất socket, phiên bị từ chối, dữ liệu không khớp hoặc không xác nhận được POST mới. Không thử gửi lại. Không gửi thủ công cùng lúc. Script không tạo fixture khác, ACK thay agent, đổi flag, tạo bot hoặc ghi file. Máy chủ có thể ghi hoạt động truy cập. Khi gateway tắt, thiếu route, quyền hoặc mode, không có đường dự phòng sang V6.
+`node scripts/g7-staging.mjs --gates=1,2,3,4,5` chọn các cổng cần chạy. Bỏ `--gates` để chạy cả năm. Có thể chọn một cổng hoặc một tập con như `--gates=3,5`. Không ghi khoảng trắng, lặp số hoặc truyền token qua dòng lệnh. Cấu hình qua môi trường, không đọc file và không có chế độ prod. Chỉ chạy khi đã được phép dùng staging. Dùng dữ liệu công khai `placeholder-` trong room thử riêng.
+
+**Mỗi tin thử có thể gọi model tính phí và chuyển tin ra kênh ngoài.** Mặc định chỉ GET và mở socket với `session.hello` nếu chọn cổng 2. Hai cách ghi có xác nhận riêng là `G7_SEND` cho cổng 2 và `--seed` kèm `G7_SEED` cho cổng 4. Script không ACK thay agent, đổi flag, tạo bot hoặc ghi file. Khi gateway tắt, thiếu route, quyền hoặc mode, không có đường dự phòng sang V6.
+
+### Chọn cổng và cấu hình tối thiểu
+
+Mọi cổng cần `G7_OBSERVE=staging`. Cổng 1–4 dùng thêm `G7_API_URL`, `G7_ORG_ID`, `G7_ROOM_ID`, `G7_HUMAN_TOKEN`. Khi chọn nhiều cổng, cấp hợp các biến của các hàng tương ứng. Mỗi lệnh dưới đây chạy từ thư mục gốc dự án.
+
+| Lệnh                                           | Biến bổ sung và thao tác                                                                                                                  |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `node scripts/g7-staging.mjs --gates=1`        | `G7_RUN`, `G7_PAT`, `G7_MCP_TOKEN`, `G7_OAUTH_TOKEN`, `G7_PUSH_ID`, `G7_STREAM_ID`. Chuẩn bị tin đánh dấu từ từng client và kênh đã chọn. |
+| `node scripts/g7-staging.mjs --gates=2`        | `G7_RUN` và bốn ID mode. Chọn nguồn gửi bên dưới. Quan sát đủ 30 mẫu mặc định.                                                            |
+| `node scripts/g7-staging.mjs --gates=3`        | `G7_RUN`, `G7_HOSTED_RUNNER_ID`. Chuẩn bị task, ghi chú, ngân sách, lần chạy và audit như mục 3.                                          |
+| `node scripts/g7-staging.mjs --gates=4`        | Đọc ba ID artifact đã duyệt trong mục 4. Không cần `G7_RUN` cho chế độ đọc.                                                               |
+| `node scripts/g7-staging.mjs --gates=4 --seed` | Tạo bộ ba mới theo quy trình bên dưới, không cấp ba ID artifact cũ.                                                                       |
+| `node scripts/g7-staging.mjs --gates=5`        | Chỉ cần `G7_OBSERVE`. Đọc HTML công khai, không gọi API hay mở socket. Kiểm tra trình duyệt riêng theo mục 5.                             |
+
+Khi thiếu token của một hoặc nhiều nhà cung cấp, ví dụ Slack và Discord, chạy `node scripts/g7-staging.mjs --gates=1 --skip-providers=slack,discord`. Danh sách cho phép gồm `telegram`, `slack`, `discord`. Mỗi kênh bỏ qua hiện `"SKIPPED"` trong `evidence` của cổng 1, không bao giờ tính là `pass`. Nếu bỏ cả ba, script không đọc danh sách bridge cho cổng 1. Các kênh còn lại vẫn cần bằng chứng vào phòng. Không tự bỏ qua lỗi, không cần đưa token nhà cung cấp vào script. Tùy chọn này chỉ bỏ kiểm tra, không ngắt bridge và không ngăn chuyển tin ra ngoài.
 
 | Biến                                                                | Giá trị do người vận hành cấp                                                                                                                                                |
 | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -44,13 +61,13 @@ Xem [kết nối Hark](connect-hark.md) để chọn đường vào. Quyền tru
 | `G7_OAUTH_TOKEN`                                                    | OAuth access token của employee connector thứ năm, có quyền đọc room                                                                                                         |
 | `G7_PUSH_ID`, `G7_STREAM_ID`, `G7_HOSTED_RUNNER_ID`, `G7_BRIDGE_ID` | Bốn employee khác nhau (`emp_` + 32 ký tự hex thường), có membership và presence đúng mode từ trước khi đo                                                                   |
 | `G7_RUN`                                                            | Nhãn công khai mới cho mỗi lượt, 12–48 ký tự `a-z`, `0-9`, `-`                                                                                                               |
-| `G7_SAMPLES`                                                        | Tùy chọn, số nguyên 20–100, mặc định 50 kích thích chung cho cả bốn mode                                                                                                     |
+| `G7_SAMPLES`                                                        | Tùy chọn, số nguyên 20–100, mặc định 30 kích thích chung cho cả bốn mode                                                                                                     |
 
-Cấp bốn token khác nhau từ nơi quản lý bí mật, không kèm `Bearer`. Không lưu token, raw frame, header hoặc nội dung tin vào báo cáo. Mỗi GET và bắt tay socket có hạn 10 giây. HTTP từ chối chuyển hướng, kể cả trang đăng nhập Access. Dùng môi trường staging đã cấp quyền phù hợp. Không hạ lớp bảo vệ để chạy test.
+Dùng token riêng cho từng danh tính cần đo, không kèm `Bearer`. Không lưu token, raw frame, header hoặc nội dung tin vào báo cáo. Mỗi yêu cầu HTTP và bắt tay socket có hạn 10 giây. HTTP từ chối chuyển hướng, kể cả trang đăng nhập Access. Dùng môi trường staging đã cấp quyền phù hợp. Không hạ lớp bảo vệ để chạy test.
 
 ## Bằng chứng theo cổng
 
-Thay `<run>` bằng `G7_RUN`. Chuẩn bị bằng chứng của cổng 1, 3 và 4 trước khi quan sát. Script kiểm tra cả trang console rồi chờ bài đo trực tiếp ở cổng 2. Các probe báo lỗi độc lập khi có thể.
+Thay `<run>` bằng `G7_RUN`, ví dụ `placeholder-run`. Chuẩn bị dữ liệu cho các cổng đã chọn. Nếu chọn nhiều cổng, cổng 2 luôn chạy cuối. Các probe báo lỗi độc lập khi có thể.
 
 1. **Chung phòng.** Trong 100 sự kiện mới nhất, coding agent, connector và bot PAT mỗi bên gửi đúng `G7-<run>` qua client của mình. Telegram, Slack và Discord cũng chuyển cùng nội dung vào phòng. Script đối chiếu OpenAPI, OAuth discovery, danh tính, membership, lịch sử REST, phát lại cùng sự kiện qua hai phiên MCP SSE, Agent Card và từng bridge đang hoạt động. Cần bổ sung bằng chứng onboarding, gửi/nhận từ từng client thật, chiều ra từng kênh, và giao dịch A2A có `task_id` thuộc room. Chỉ đọc Agent Card chưa chứng minh việc tạo task.
 2. **Tự thức.** Dùng quy trình đo bên dưới. Giữ log riêng của từng transport để xác nhận đường nhận và việc agent trả lời tự động. Receipt mang danh tính employee, không chỉ ra tiến trình nào đã ACK. Chỉ bật một cơ chế tự trả lời cho mỗi employee được đo.
@@ -64,9 +81,25 @@ Thay `<run>` bằng `G7_RUN`. Chuẩn bị bằng chứng của cổng 1, 3 và 
 
 5. **UX.** Kiểm tra HTML console có viewport, root, module và thẻ `kumiro-ui` của bản dựng V7. Cần bằng chứng trình duyệt trên UI V7 đã triển khai cho đăng nhập đến agent đầu ≤3 bước, agent tiếp ≤2, cách kết nối đúng theo logo, chat, bảng, artifact, trạng thái/seen, VI/EN và Safari dịch trang. Lưu ảnh và số đo `scrollWidth <= clientWidth` ở 375, 390, 430 px và desktop. HTML V6, trang đăng nhập hay mockup đều không chứng minh cổng này.
 
-### Đo từ lúc tạo tin đến `seen`
+### Cổng 4 · Tạo dữ liệu qua API
 
-Đợi stderr `G7 observer ready`. Một nguồn kích thích bên ngoài đã được phê duyệt dùng cùng danh tính người quan sát gửi đúng mẫu dưới đây, thay ID bằng giá trị đầy đủ, `n` từ 1 đến `G7_SAMPLES` theo thứ tự, không thêm số 0 phía trước. Không nhắc lại để thúc agent. Để tránh giới hạn runner 3 lượt/phút/phòng, dùng phòng yên tĩnh, cách nhau khoảng 30 giây. Không gửi bù khi thiếu phản hồi. Tổng cửa sổ quan sát là 60 giây × số mẫu.
+Chỉ chạy trên bản staging có API specialist G5, trong phòng thử riêng, với quyền ghi và duyệt dữ liệu `placeholder-` đã được cấp. Dùng `--gates=4 --seed` và đặt `G7_SEED` chính xác bằng `<G7_ROOM_ID>/<G7_RUN>` sau khi thay cả hai giá trị. Chọn nhãn mới mỗi lần. Bỏ các biến ID artifact của chế độ đọc. Riêng `G7_SEED` không kích hoạt ghi.
+
+- Dùng `G7_HUMAN_TOKEN` của owner hoặc approver có quyền đọc thành viên org, đọc phòng, tạo, sửa và duyệt artifact. Danh tính này chấp nhận đề xuất, duyệt phiên bản và đăng lịch nội bộ.
+- Dùng `G7_AUTHOR1_ID`, `G7_AUTHOR1_TOKEN`, `G7_AUTHOR2_ID`, `G7_AUTHOR2_TOKEN` cho hai employee có `artifact.read` và `artifact.create`. Dùng `G7_REVIEWER_ID`, `G7_REVIEWER_TOKEN` cho employee QA có `artifact.read` và `artifact.review`. Cả ba phải là thành viên khác nhau, ID `emp_` + 32 ký tự hex thường. Script gửi ID employee cùng phiên tương ứng qua `x-employee-id`.
+- Sau khi kiểm tra membership, script tạo lần lượt `screenwriting`, `design`, `content` qua `/ops/artifacts`. Mỗi tác giả lấy lease cho một vùng, gửi đề xuất rồi nhả lease. Sau hai quyết định chấp nhận, tác giả đầu gửi phiên bản. Phiên QA đọc lại hai vùng trước khi gửi `PASS`. Phiên người duyệt đọc lại nội dung, tác giả, người phản biện và SHA-256 trước khi duyệt bằng đúng hash.
+- Script kiểm tra `/versions/1/fountain` có đủ hai cảnh và lời thoại. Với design, script tải một brief và hai PNG một điểm ảnh qua `/artifacts` của phòng, kiểm tra `/versions/1/board` có đúng tác giả, tệp và ghim nhận xét. Với content, script gọi `/versions/1/publish` cho hai mục đã đến hạn rồi kiểm tra `/versions/1/calendar` có đủ biên nhận `published`, `destination=local`. Không đăng lên mạng xã hội.
+- `evidence.seeded` lưu ID từng bản nháp đã tạo. Nếu lỗi, dừng tại bước đó, kiểm tra dữ liệu tạo dở trong phòng trước khi thử lại. Không tự xóa hay tiếp tục bản nháp cũ. Để đọc lại, bỏ `--seed`, cấp ba ID trả về cho các biến tương ứng ở mục 4. Chế độ đọc chỉ kiểm tra lịch sử và bản đã duyệt. Quyết định trong seed do script tạo, vẫn cần bằng chứng con người phản biện, duyệt và đồng bộ trực tiếp.
+
+### Cổng 2 · Đo từ lúc tạo tin đến `seen`
+
+Mặc định script chờ nguồn gửi bên ngoài. Chọn một trong các cách sau cho cả chuỗi, không trộn nguồn giữa các mẫu.
+
+- Đặt `G7_SENDER_ID` bằng ID `usr_` + 32 ký tự hex thường của người gửi độc lập trong phòng. ID này phải khác người quan sát. `evidence.source` là `external_human`. Nếu không đặt biến nguồn nào, có thể dùng client ngoài với cùng danh tính người quan sát (`passive_human`).
+- Đặt `G7_SOURCE_BRIDGE_ID` bằng ID `chb_` + 32 ký tự hex thường của một bridge Telegram, Slack hoặc Discord đang hoạt động trong phòng, có `allow_agent_trigger=true`. Dùng một người gửi duy nhất trên kênh đó. Script đối chiếu bridge, platform, employee và giữ cố định người gửi từ tin khớp đầu tiên. Báo cáo chỉ nêu tên platform. Đây là phép đo từ khi phòng nhận tin, không tính thời gian vận chuyển trước khi tin vào phòng.
+- Chỉ khi được duyệt chi phí và gửi ra kênh thử, đặt `G7_SEND` bằng `<G7_ROOM_ID>/<G7_RUN>` để chính script gửi (`observer_post`). Không đặt biến nguồn khác, không gửi thủ công. Mỗi POST cách nhau ít nhất 30 giây. Mẫu hết hạn hoặc ACK lỗi vẫn được ghi nhận và tiếp tục. Mất socket, phiên bị từ chối, dữ liệu không khớp hoặc không xác nhận được POST mới sẽ dừng gửi. Không tự thử lại.
+
+Với nguồn ngoài, đợi stderr `G7 observer ready` rồi gửi đúng mẫu dưới đây, thay ID bằng giá trị đầy đủ, `n` từ 1 đến `G7_SAMPLES` theo thứ tự, không thêm số 0 phía trước. Không tự thêm tiền tố kênh. Để tránh giới hạn runner 3 lượt/phút/phòng, dùng phòng yên tĩnh, cách nhau khoảng 30 giây. Không gửi bù khi thiếu phản hồi. Tổng cửa sổ quan sát là 60 giây × số mẫu.
 
 ```text
 G7 <run> <n> @<push_id> @<stream_id> @<hosted_runner_id> @<bridge_id>
@@ -79,6 +112,6 @@ G7 <run> <n> @<push_id> @<stream_id> @<hosted_runner_id> @<bridge_id>
 
 ## Đọc kết quả
 
-Stdout là một báo cáo JSON gồm năm cổng. `failed` chỉ ra lỗi probe hoặc thiếu fixture. `blocked` nghĩa là còn thiếu bằng chứng, kể cả khi các kiểm tra con đã thành công. Hiện chỉ phép đo cổng 2 có thể trả `pass`. Bốn cổng còn lại giữ `blocked` khi đạt các điều kiện sơ bộ. Không có biến môi trường để tự xác nhận. `ok=false` và mã thoát khác 0 cho đến khi mọi cổng có kiểm tra đầy đủ.
+Stdout là một báo cáo JSON chỉ gồm các cổng được chọn, xếp theo số cổng. `failed` chỉ ra lỗi probe hoặc thiếu fixture. `blocked` nghĩa là còn thiếu bằng chứng, kể cả khi các kiểm tra con đã thành công. Hiện chỉ phép đo cổng 2 có thể trả `pass`. Bốn cổng còn lại giữ `blocked` khi đạt các điều kiện sơ bộ. Không có biến môi trường để tự xác nhận. `ok=true` và mã thoát 0 chỉ khi mọi cổng được chọn đều `pass`. Kết quả riêng cổng 2 không chứng minh cả năm cổng.
 
 Khi có phép chạy thật, lưu riêng bản build/SHA, thời gian UTC, nhãn lượt, báo cáo đã kiểm tra, bằng chứng client và kết quả CI đúng SHA. Chỉ cập nhật từng ô ma trận có bằng chứng. Quyết định lên prod còn cần đủ bằng chứng staging thật cả năm cổng, audit Hark không còn HIGH và phê duyệt rõ ràng của chủ dự án.
