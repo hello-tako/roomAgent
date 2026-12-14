@@ -8,6 +8,7 @@ import {
   readJsonObj,
   recordPushDeadLetter,
 } from "./push-queue";
+import { externalApproval } from "./room-approvals";
 import { saveParticipantMode } from "./sse-stream";
 import { isV7GatewayEnabled } from "./v7-flag";
 import {
@@ -122,6 +123,7 @@ export async function executeChatBridgeJob(
   fetcher: typeof fetch = fetch,
   timeoutMs = 5_000,
 ) {
+  if (!isV7GatewayEnabled(env)) return { outcome: "skipped" as const };
   const b = await env.DB.prepare(SQL.getByOrg).bind(job.org_id, job.bridge_id).first<BridgeRow>();
   if (!b || b.status !== "active") return { outcome: "skipped" as const };
   if (job.actor_type === "employee" && job.actor_id === b.employee_id)
@@ -129,6 +131,20 @@ export async function executeChatBridgeJob(
   if (job.actor_type === "external_chat" && job.actor_id.endsWith(`:${b.id}`))
     return { outcome: "skipped" as const };
 
+  if (b.room_id !== job.room_id || b.employee_id !== job.employee_id)
+    return { outcome: "skipped" as const };
+  let allowRetry;
+  if (job.actor_type === "employee") {
+    const destination = await sha256Hex(JSON.stringify([b.external_channel_id, b.bot_token_enc]));
+    allowRetry = await externalApproval(
+      env,
+      job,
+      job.room_id,
+      job.actor_id,
+      `${b.platform}:${b.id}:${job.seq}:${destination}`,
+    );
+    if (!allowRetry) return { outcome: "approval_required" as const };
+  }
   const token = await revealSigningSecret(env, b.bot_token_enc);
   const truncatedBody =
     job.body.length > 1800 ? `${job.body.slice(0, 1785)}… [truncated]` : job.body;
@@ -180,6 +196,7 @@ export async function executeChatBridgeJob(
     job.attempt < MAX_PUSH_ATTEMPTS
   ) {
     const delaySeconds = backoffDelaySeconds(job.attempt);
+    await allowRetry?.();
     await env.AGENT_DELIVERY.send({ ...job, attempt: job.attempt + 1 }, { delaySeconds });
     return { outcome: "retried" as const, httpStatus, delaySeconds };
   }

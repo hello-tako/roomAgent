@@ -29,6 +29,8 @@ import { registerA2ARoutes } from "./a2a-route";
 import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
 import { registerEmailOtpRoutes } from "./email-otp-route";
+import { registerRoomApprovals } from "./room-approvals";
+import { registerRoomBudget } from "./room-budget";
 import { registerRoomRoles } from "./room-access";
 import { registerRoomBoard } from "./room-board";
 import { registerRoomTemplates } from "./room-templates";
@@ -670,6 +672,8 @@ registerPushTargetRoutes(app);
 registerHostedRunnerRoutes(app);
 registerChatBridgeRoutes(app);
 registerRoomRoles(app);
+registerRoomApprovals(app);
+registerRoomBudget(app);
 registerRoomBoard(app);
 registerRoomTemplates(app);
 

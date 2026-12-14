@@ -1,6 +1,8 @@
 import { isId, redactSecrets, sha256Hex, type DomainEvent } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
+import { isV7GatewayEnabled } from "./v7-flag";
+import { externalApproval } from "./room-approvals";
 import {
   assertSafeWebhookUrl,
   CIRCUIT_BREAKER_THRESHOLD,
@@ -269,6 +271,7 @@ export async function executePushDeliveryJob(
   timeoutMs = 5_000,
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ) {
+  if (!isV7GatewayEnabled(env)) return { outcome: "skipped" as const };
   let url: string;
   let secretEnc: string | null = null;
   let fails = 0;
@@ -316,6 +319,24 @@ export async function executePushDeliveryJob(
       payload: job,
     });
 
+  let allowRetry;
+  const roomId = job.room_id ?? job.payload.room_id;
+  if (typeof roomId === "string" && job.payload.actor_type === "employee") {
+    if (
+      typeof job.payload.actor_id !== "string" ||
+      (job.payload.room_id && job.payload.room_id !== roomId)
+    )
+      return { outcome: "skipped" as const };
+    const destination = await sha256Hex(JSON.stringify([url, ctxId, secretEnc]));
+    allowRetry = await externalApproval(
+      env,
+      job,
+      roomId,
+      job.payload.actor_id,
+      `${job.job_kind}:${job.target_id}:${job.event_id}:${destination}`,
+    );
+    if (!allowRetry) return { outcome: "approval_required" as const };
+  }
   const nowIso = new Date().toISOString();
   const check = await resolveAndAssertSafeWebhookUrl(url, dnsFetcher);
   if (!check.ok) {
@@ -399,6 +420,7 @@ export async function executePushDeliveryJob(
   await upsertOrgDelivery(env, job, "failed", httpStatus, errMsg, nowIso);
   if (retryable(httpStatus) && job.attempt < MAX_PUSH_ATTEMPTS) {
     const delaySeconds = backoffDelaySeconds(job.attempt);
+    await allowRetry?.();
     await env.AGENT_DELIVERY.send({ ...job, attempt: job.attempt + 1 }, { delaySeconds });
     return { outcome: "retried" as const, httpStatus, delaySeconds };
   }

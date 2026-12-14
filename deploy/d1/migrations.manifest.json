@@ -164,6 +164,14 @@
     {
       "name": "0041_room_board.sql",
       "sha256": "695dcb945931170a6d1208e3d8bc5f52dee760cee5dcc2404d2509023e1c18ff"
+    },
+    {
+      "name": "0042_room_approvals.sql",
+      "sha256": "3930aa8be4fba9ad8049973ed1aeeb5f87c12394d3d687ef6d68732eb5862d44"
+    },
+    {
+      "name": "0043_room_budget.sql",
+      "sha256": "740a14cb4408bc49c6a76f184fcb9037e8a360d6395689f9d514287965713e94"
     }
   ]
 }
