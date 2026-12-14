@@ -34,6 +34,8 @@ export function renderLaunchdPlist(i: ServiceTemplateInput): string {
 
 const literal = (s: string) => s.replaceAll("%", "%%");
 const q = (s: string) => literal(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+// Only ExecStart expands environment references. Keep dollars literal elsewhere.
+const execArg = (s: string) => q(s).replaceAll("$", () => "$$");
 const assertNoControlChars = (label: string, s: string) => {
   if (/[\r\n\0]/.test(s)) throw new Error(`${label} cannot contain control characters.`);
 };
@@ -62,7 +64,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart="${q(i.nodePath)}" "${q(i.cliPath)}" run --config "${q(i.configPath)}"
+ExecStart="${execArg(i.nodePath)}" "${execArg(i.cliPath)}" run --config "${execArg(i.configPath)}"
 Restart=always
 RestartSec=5
 StandardOutput=append:${literal(i.logPath)}

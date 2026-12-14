@@ -15,33 +15,45 @@ export const DANGEROUS_AGENT_FLAGS = new Set<string>([
 ]);
 
 // null denotes a switch that takes no value. Match the exact executable passed to spawn.
+interface ReadonlyProfile {
+  modeFlag: string;
+  flags: ReadonlyMap<string, readonly string[] | null>;
+}
 const approvalValues = ["untrusted", "on-request", "on-failure"];
-const readonlyFlags = new Map<string, ReadonlyMap<string, readonly string[] | null>>([
+const readonlyProfiles = new Map<string, ReadonlyProfile>([
   [
     "claude",
-    new Map<string, string[] | null>([
-      ["--print", null],
-      ["-p", null],
-      ["--permission-mode", ["plan"]],
-      ["--output-format", ["text", "json"]],
-    ]),
+    {
+      modeFlag: "--permission-mode",
+      flags: new Map<string, string[] | null>([
+        ["--print", null],
+        ["-p", null],
+        ["--permission-mode", ["plan"]],
+        ["--output-format", ["text", "json"]],
+      ]),
+    },
   ],
   [
     "codex",
-    new Map([
-      ["--sandbox", ["read-only"]],
-      ["-s", ["read-only"]],
-      ["--ask-for-approval", approvalValues],
-      ["-a", approvalValues],
-    ]),
+    {
+      modeFlag: "--sandbox",
+      flags: new Map([
+        ["--sandbox", ["read-only"]],
+        ["--ask-for-approval", approvalValues],
+        ["-a", approvalValues],
+      ]),
+    },
   ],
   [
     "gemini",
-    new Map([
-      ["-p", ["-"]],
-      ["--prompt", ["-"]],
-      ["--approval-mode", ["plan"]],
-    ]),
+    {
+      modeFlag: "--approval-mode",
+      flags: new Map([
+        ["-p", ["-"]],
+        ["--prompt", ["-"]],
+        ["--approval-mode", ["plan", "default"]],
+      ]),
+    },
   ],
 ]);
 
@@ -51,14 +63,17 @@ export function assertAgentCommandAllowed(
 ): void {
   if (executionMode === "autonomous") return;
   const cli = argv[0] ?? "";
-  const flags = readonlyFlags.get(cli);
-  if (!flags) throw new Error("Only claude, codex and gemini are supported in readonly mode.");
+  const profile = readonlyProfiles.get(cli);
+  if (!profile) throw new Error("Only claude, codex and gemini are supported in readonly mode.");
+  const { flags, modeFlag } = profile;
+  let hasMode = false;
   const start = cli === "codex" && argv[1] === "exec" ? 2 : 1;
   for (let i = start; i < argv.length; i++) {
     const token = argv[i]!;
     if (cli === "codex" && token === "-" && i === argv.length - 1) continue;
     const eq = token.indexOf("=");
-    const flag = eq < 0 ? token : token.slice(0, eq);
+    const name = eq < 0 ? token : token.slice(0, eq);
+    const flag = cli === "codex" && name === "-s" ? modeFlag : name;
     const allowed = flags.get(flag);
     if (allowed === undefined || (allowed === null && eq >= 0)) {
       const label = /^-{1,2}[a-zA-Z-]+$/.test(flag) ? flag : `argument ${i}`;
@@ -69,11 +84,20 @@ export function assertAgentCommandAllowed(
     if (!value || !allowed.includes(value)) {
       throw new Error(`${cli} ${flag} in readonly mode requires one of: ${allowed.join(", ")}.`);
     }
+    if (flag === modeFlag) {
+      if (hasMode) throw new Error(`Duplicate ${cli} ${modeFlag} in readonly mode.`);
+      hasMode = true;
+    }
+  }
+  if (!hasMode) {
+    throw new Error(
+      `${cli} in readonly mode requires ${modeFlag} ${flags.get(modeFlag)!.join(" or ")}.`,
+    );
   }
 }
 
 export const DEFAULT_AGENTS: Record<string, string | string[]> = {
-  gemini: ["gemini", "-p", "-"],
+  gemini: ["gemini", "--approval-mode", "plan", "-p", "-"],
   claude: ["claude", "--print", "--permission-mode", "plan"],
   codex: ["codex", "exec", "--sandbox", "read-only", "-"],
 };
@@ -425,11 +449,10 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const rawTrig = env.ROOMAGENT_REPLY_TRIGGER?.trim().toLowerCase();
   const replyTrigger: "mention" | "all" =
     rawTrig === "all" || fileData.replyTrigger === "all" ? "all" : "mention";
-  const rawMode = env.ROOMAGENT_EXECUTION_MODE?.trim().toLowerCase();
-  const executionMode: BridgeExecutionMode =
-    rawMode === "autonomous" || (!rawMode && fileData.executionMode === "autonomous")
-      ? "autonomous"
-      : "readonly";
+  const executionMode = env.ROOMAGENT_EXECUTION_MODE ?? fileData.executionMode ?? "readonly";
+  if (executionMode !== "readonly" && executionMode !== "autonomous") {
+    throw new Error("ROOMAGENT_EXECUTION_MODE must be exactly readonly or autonomous.");
+  }
   const rawExt = env.ROOMAGENT_ALLOW_EXTERNAL_CHAT_TRIGGER?.trim().toLowerCase();
   const allowExternalChatTrigger =
     rawExt === "1" || rawExt === "true"

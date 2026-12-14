@@ -275,6 +275,8 @@ const WS_AUTH_TIMEOUT_MS = 10_000;
 const MAX_WAITERS = 50;
 const MAX_WAITERS_PER_ACTOR = 4;
 const CANCELLED_WAITER_TTL_MS = 60_000;
+const MAX_CANCELLED_WAITERS = 256;
+const MAX_CANCELLED_WAITER_KEY_LENGTH = 256; // Actor prefix plus a gateway-generated UUID.
 const MIN_WAIT_TIMEOUT_MS = 100;
 const MAX_WAIT_TIMEOUT_MS = 50_000;
 const MODE_PRIORITY: Record<DeliveryMode, number> = {
@@ -3737,11 +3739,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
       wake();
       return { cancelled: true };
     }
-    if (this.isV7Enabled()) {
+    if (this.isV7Enabled() && key.length <= MAX_CANCELLED_WAITER_KEY_LENGTH) {
       // Cancellation can arrive while waitEvents is still checking membership.
       const now = Date.now();
       this.pruneCancelledWaiters(now);
       this.cancelledWaiters.delete(key);
+      if (this.cancelledWaiters.size >= MAX_CANCELLED_WAITERS) {
+        // Evict the oldest cancellation first, even during a burst within the TTL.
+        this.cancelledWaiters.delete(this.cancelledWaiters.keys().next().value!);
+      }
       this.cancelledWaiters.set(key, now + CANCELLED_WAITER_TTL_MS);
     }
     return { cancelled: false };

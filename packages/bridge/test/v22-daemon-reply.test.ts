@@ -95,12 +95,32 @@ describe("Bridge V2.2: non-interactive chat reply, hardening & service installer
     expect(() => assertAgentCommandAllowed(argv)).toThrow(/readonly mode/);
   });
 
+  it.each([
+    ["claude", "--print", "--output-format=json"],
+    ["codex", "exec", "-a", "on-request", "-"],
+    ["gemini", "-p", "-"],
+    ["claude", "--permission-mode=plan", "--permission-mode", "plan"],
+    ["codex", "exec", "--sandbox=read-only", "-s", "read-only", "-"],
+    ["gemini", "--approval-mode", "default", "--approval-mode=plan"],
+    ["claude", "--permission-mode=Plan"],
+    ["codex", "exec", "--sandbox=read-only ", "-"],
+    ["gemini", "--approval-mode=plan=default"],
+    ["gemini", "--approval-mode=auto_edit"],
+    ["claude", "--permission-mode=plan", "--allowedTools", "Bash"],
+    ["codex", "-s=read-only", "--profile", "placeholder-profile"],
+    ["gemini", "--approval-mode=plan", "--yolo=true"],
+  ])("rejects missing, repeated, inexact or overridden modes for %s %s", (...argv) => {
+    expect(() => assertAgentCommandAllowed(argv)).toThrow(/readonly mode/);
+  });
+
   it("accepts the built-in commands and readonly aliases", () => {
     for (const template of Object.values(DEFAULT_AGENTS)) {
       assertAgentCommandAllowed(typeof template === "string" ? template.split(/\s+/) : template);
     }
     assertAgentCommandAllowed(["codex", "exec", "-s=read-only", "-"]);
+    assertAgentCommandAllowed(["codex", "exec", "-s", "read-only", "-"]);
     assertAgentCommandAllowed(["gemini", "--approval-mode=plan", "-p", "-"]);
+    assertAgentCommandAllowed(["gemini", "--approval-mode", "default", "--prompt=-"]);
     assertAgentCommandAllowed(["claude", "-p", "--permission-mode=plan"]);
   });
 
@@ -121,6 +141,21 @@ describe("Bridge V2.2: non-interactive chat reply, hardening & service installer
     expect(match("@H.ark!", "H.ark")).toBe(true);
     expect(match("@HXark!", "H.ark")).toBe(false);
     expect(match("placeholder-id!")).toBe(true);
+  });
+
+  it("doubles dollars only in systemd ExecStart arguments", () => {
+    const unit = renderSystemdUnit({
+      nodePath: "/${HOME}/node",
+      cliPath: "/$CLI/%%/bridge.js",
+      configPath: "/$$/${CONFIG} file",
+      logPath: "/$LOG/bridge.log",
+      env: { LABEL: "placeholder-${USER}" },
+    });
+    expect(unit).toContain(
+      'ExecStart="/$${HOME}/node" "/$$CLI/%%%%/bridge.js" run --config "/$$$$/$${CONFIG} file"',
+    );
+    expect(unit).toContain("StandardOutput=append:/$LOG/bridge.log");
+    expect(unit).toContain('Environment="LABEL=placeholder-${USER}"');
   });
 
   it("escapes systemd specifiers and rejects multiline environment entries", () => {

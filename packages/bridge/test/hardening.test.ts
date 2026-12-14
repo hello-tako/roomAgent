@@ -26,7 +26,7 @@ describe("Wave 3B Bridge Hardening", () => {
   it("delivers prompts via stdin for safe readonly DEFAULT_AGENTS and preserves {prompt_file} for custom templates", () => {
     const gemini = buildAgentArgv(DEFAULT_AGENTS.gemini!, "/tmp/prompt.md");
     expect(gemini.command).toBe("gemini");
-    expect(gemini.args).toEqual(["-p", "-"]);
+    expect(gemini.args).toEqual(["--approval-mode", "plan", "-p", "-"]);
     expect(gemini.useStdin).toBe(true);
 
     const claude = buildAgentArgv(DEFAULT_AGENTS.claude!, "/tmp/prompt.md");
