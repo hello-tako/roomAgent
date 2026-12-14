@@ -31,4 +31,10 @@ export interface AgentSession {
   expiresAt: string;
 }
 
+export {
+  screenwritingPlaybook,
+  designPlaybook,
+  contentPlaybook,
+  type SpecialistTeam,
+} from "./specialist-playbooks";
 export const NATIVE_PROVIDER_STATUS = "unimplemented" as const;

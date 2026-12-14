@@ -14,6 +14,7 @@ const routes = [
   ["GET", "/:id/versions/:version", "snapshot"],
   ["POST", "/:id/versions/:version/review", "review"],
   ["POST", "/:id/versions/:version/approve", "approve"],
+  ["POST", "/:id/versions/:version/publish", "publish"],
 ] as const;
 
 function call(env: Env, actor: RoomActor, command: ArtifactCommand) {
@@ -39,7 +40,7 @@ export function registerRoomArtifacts(app: ApiApp) {
       const actor = await roomAccess(c, artifactScopes[op]);
       if (actor instanceof Response) return actor;
       if (
-        ["sync", "create", "decision", "approve"].includes(op) &&
+        ["sync", "create", "decision", "approve", "publish"].includes(op) &&
         !c.req.header("authorization")?.startsWith("Bearer hum_")
       )
         return c.json({ error: { code: "FORBIDDEN" } }, 403);

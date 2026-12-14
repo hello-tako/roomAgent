@@ -1,3 +1,4 @@
+import { designBoard, publications, publish } from "./specialist";
 import { createId } from "@ai-company/domain";
 import type * as Y from "yjs";
 import {
@@ -35,6 +36,7 @@ export const artifactScopes = {
   submit: "artifact.create",
   review: "artifact.review",
   approve: "artifact.approve",
+  publish: "artifact.approve",
 } as const;
 export type ArtifactCommand = {
   op: keyof typeof artifactScopes;
@@ -95,6 +97,8 @@ type Version = ReturnType<typeof exposeVersion>;
 export type ArtifactSnapshot = {
   version: Version;
   regions: Region[];
+  cards?: Awaited<ReturnType<typeof designBoard>>;
+  publications?: ReturnType<typeof publications>;
   type: ArtifactType;
   title: string;
 };
@@ -122,9 +126,13 @@ export class Collaboration {
     private storage: DurableObjectStorage,
     private bucket: R2Bucket,
     private actor: CollaborationActor,
+    private db: D1Database,
   ) {
     this.sql = storage.sql;
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS drafts (
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS publications (
+      draft TEXT,version INTEGER,region_id TEXT,channel TEXT,published_at TEXT,actor_id TEXT,
+      PRIMARY KEY(draft,version,region_id));
+      CREATE TABLE IF NOT EXISTS drafts (
       id TEXT PRIMARY KEY,type TEXT,title TEXT,seq INTEGER,canonical_version INTEGER DEFAULT 0,
       approved_version INTEGER,state BLOB);
       CREATE TABLE IF NOT EXISTS region_leases (
@@ -242,9 +250,14 @@ export class Collaboration {
     const state = await object?.arrayBuffer();
     if (!state || (await digest(state)) !== version.sha256)
       throw new ArtifactError(503, "SNAPSHOT_UNAVAILABLE");
+    const regions = materialize(restore(new Uint8Array(state)));
     return {
       version,
-      regions: materialize(restore(new Uint8Array(state))),
+      regions,
+      ...(draft.type === "design"
+        ? { cards: await designBoard(this.db, this.actor, regions) }
+        : {}),
+      ...(draft.type === "content" ? { publications: publications(this.sql, draft.id, n) } : {}),
       type: draft.type,
       title: draft.title,
     };
@@ -261,7 +274,9 @@ export class Collaboration {
       return { version };
     };
     if (latest && this.version(id, latest).seq === seq) return replay(latest);
-    validate(draft.type, materialize(restore(new Uint8Array(state))));
+    const regions = materialize(restore(new Uint8Array(state)));
+    validate(draft.type, regions);
+    if (draft.type === "design") await designBoard(this.db, this.actor, regions);
     const sha256 = await digest(state);
     // Conditional, content-addressed writes are retryable even after a lost ACK.
     // R2 validates the supplied checksum. Never advance SQLite on write failure.
@@ -555,6 +570,11 @@ export class Collaboration {
       return this.detail(this.load(newId));
     }
     const draft = this.load(id);
+    if (op === "publish") {
+      permit(human && (this.actor.role === "owner" || this.actor.role === "approver"));
+      check(draft.type === "content");
+      return publish(this.sql, this.actor, id, await this.snapshot(draft, version), body);
+    }
     if (op === "get") return this.detail(draft, command.before, command.beforeVersion);
     if (op === "submit") return this.submit(draft, body.seq);
     if (op === "snapshot") return this.snapshot(draft, version);

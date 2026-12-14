@@ -1680,7 +1680,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!this.isV7Enabled() || (await this.openMember(actor, artifactScopes[command.op])))
       return { status: 403, error: { code: "FORBIDDEN" } } as const;
     try {
-      const service = new Collaboration(this.ctx.storage, this.env.ARTIFACTS, actor);
+      const service = new Collaboration(this.ctx.storage, this.env.ARTIFACTS, actor, this.env.DB);
       return { status: 200, data: await service.execute(command) } as const;
     } catch (e) {
       if (e instanceof ArtifactError) return { status: e.status, error: { code: e.message } };
