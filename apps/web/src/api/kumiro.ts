@@ -39,12 +39,14 @@ export { onUnauthorized, subscribeSession };
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly reasons: readonly string[];
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, reasons: string[] = []) {
     // The code is part of the visible text so a screenshot of any error names its cause.
     super(message.includes(code) ? message : `${message} (${code})`);
     this.status = status;
     this.code = code;
+    this.reasons = reasons;
   }
 }
 
@@ -159,14 +161,14 @@ export async function requestJson<T>(
       parsed && typeof parsed === "object" && "error" in parsed
         ? (parsed as { error?: { code?: string; message?: string; reasons?: unknown } }).error
         : undefined;
-    const reasonsText =
-      Array.isArray(errObj?.reasons) && errObj.reasons.length > 0
-        ? errObj.reasons.filter((item): item is string => typeof item === "string").join(", ")
-        : undefined;
+    const reasons = Array.isArray(errObj?.reasons)
+      ? errObj.reasons.filter((item): item is string => typeof item === "string")
+      : [];
     throw new ApiError(
       response.status,
       errObj?.code ?? "REQUEST_FAILED",
-      errObj?.message ?? reasonsText ?? `Request failed (${response.status})`,
+      errObj?.message ?? (reasons.join(", ") || `Request failed (${response.status})`),
+      reasons,
     );
   }
   return parsed as T;

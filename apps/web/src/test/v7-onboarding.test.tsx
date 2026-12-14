@@ -178,6 +178,29 @@ it("opts in to translation only on the Studio root", async () => {
   expect(translated.map((node) => node.attributes.class)).toEqual(["v7"]);
 });
 
+it.each(["getter", "write"])(
+  "connects with a blocked storage %s and reuses the mounted retry key",
+  async (phase) => {
+    const view = await open();
+    const blocked = () => {
+      throw new Error("Storage blocked");
+    };
+    if (phase === "getter") Object.defineProperty(window, "sessionStorage", { get: blocked });
+    else window.sessionStorage.setItem = blocked;
+    post.mockImplementationOnce(blocked);
+    await view.click("Claude");
+    expect(view.text()).toContain("Try again");
+    await view.click("Claude");
+    expect(view.text()).toContain(`${url}/connect`);
+    const keys = post.mock.calls
+      .filter(([path]) => path === "/rooms")
+      .map(([, init]) => new Headers(init.headers).get("x-idempotency-key"));
+    expect(keys[0]).toBeTruthy();
+    expect(keys).toEqual([keys[0], keys[0]]);
+    expect(post.mock.calls.at(-1)?.[0]).toBe(`/rooms/${room.id}/members`);
+  },
+);
+
 it.each(["read", "cleanup"])(
   "keeps connecting when storage fails during resume %s",
   async (phase) => {

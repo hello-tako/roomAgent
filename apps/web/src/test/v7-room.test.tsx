@@ -117,7 +117,7 @@ afterEach(async () => {
   vi.resetAllMocks();
 });
 
-it("calls only the latest room refresh on focus after a rerender", async () => {
+it("refreshes only the latest room on focus and removes the listener on unmount", async () => {
   vi.mocked(useRoomSocket).mockReturnValue({ status: "live", reconnectNow: vi.fn() });
   const show = (refresh: () => void) =>
     act(async () => {
@@ -142,6 +142,9 @@ it("calls only the latest room refresh on focus after a rerender", async () => {
     window.dispatchEvent(new Event("focus"));
   });
   expect(previous).not.toHaveBeenCalled();
+  expect(latest).toHaveBeenCalledOnce();
+  await act(async () => root.render(null));
+  window.dispatchEvent(new Event("focus"));
   expect(latest).toHaveBeenCalledOnce();
 });
 
