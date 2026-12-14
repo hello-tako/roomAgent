@@ -1,3 +1,5 @@
+import { specialistRegions } from "@ai-company/domain";
+
 export const artifactTypes = ["document", "screenwriting", "design", "content"] as const;
 export type ArtifactType = (typeof artifactTypes)[number];
 
@@ -7,5 +9,5 @@ export function validArtifactRegions(
   type: ArtifactType,
   regions: readonly { id: string; text: string }[],
 ): boolean {
-  return artifactTypes.includes(type) && regions.length > 0;
+  return type === "document" ? regions.length > 0 : specialistRegions(type, regions) !== null;
 }
