@@ -4,6 +4,7 @@ import { collect, p95, series } from "./g7-staging.mjs";
 
 const id = (kind, n) => `${kind}_${n.toString(16).padStart(32, "0")}`;
 const human = id("usr", 1),
+  approver = id("usr", 2),
   org = id("org", 1),
   room = id("room", 1);
 const agents = {
@@ -143,11 +144,29 @@ function fixtures() {
       { id: id("task", 2) },
     ],
   };
+  const humans = [
+    { user_id: human, role: "owner", status: "active" },
+    { user_id: approver, role: "member", status: "active" },
+  ];
+  const audit = [
+    { id: 2, actor_id: human, action: "board.update", subject: task.task_id },
+    { id: 1, actor_id: human, action: "role.approver", subject: approver },
+  ];
   const details = {};
   for (const [i, type] of ["screenwriting", "design", "content"].entries()) {
     const team = [agents.push, agents.stream];
-    const author = { actor_id: agents.push, reviewed_by: agents.stream, approved_by: human };
-    const version = { ...author, version: 1, seq: 3, sha256: "a".repeat(64), review: "PASS" };
+    const version = {
+      actor_id: agents.push,
+      reviewed_by: agents.hosted_runner,
+      approved_by: human,
+      approved_role: "owner",
+      contributors: [...team],
+      proposal_authors: [...team],
+      version: 1,
+      seq: 3,
+      sha256: "a".repeat(64),
+      review: "PASS",
+    };
     const regions = team.map((id) => ({ id, text: marker }));
     const accepted = (id) => ({ actor_id: id, region_id: id, status: "accepted", after: marker });
     details[id("art", i + 1)] = {
@@ -162,7 +181,7 @@ function fixtures() {
       proposals: team.map(accepted),
     };
   }
-  return { snapshot, bridges, events, task, details };
+  return { snapshot, bridges, events, task, details, humans, audit };
 }
 
 const json = (data) => globalThis.Response.json(data);
@@ -206,10 +225,11 @@ function mock(onReady = (send) => populate(send)) {
       const auth = options.headers.authorization;
       const replacement = io.override?.(path, options);
       if (replacement) return replacement;
-      if (path.endsWith("/audit"))
-        return json({
-          events: [{ actor_id: human, action: "board.update", subject: task.task_id }],
-        });
+      if (path === `/v1/orgs/${org}/members`) return json({ members: data.humans });
+      if (path === `/orgs/${org}/rooms/${room}/ops/audit`) {
+        const before = Number(new URL(url).searchParams.get("before") ?? Number.MAX_SAFE_INTEGER);
+        return json({ events: data.audit.filter((e) => e.id < before).slice(0, 100) });
+      }
       if (path.endsWith("/snapshot")) return json(snapshot);
       if (path === "/v1/openapi.json")
         return json({
@@ -602,6 +622,144 @@ test("identity, mode, cross-version approvals, DAG and chat fixtures are checked
     ],
   );
   assert.equal(io.url, undefined);
+});
+
+test("version authors survive more than eight closed proposals and pruning", async () => {
+  const { io, data } = mock();
+  const screen = data.details[env.G7_SCREENWRITING_ID];
+  const design = data.details[env.G7_DESIGN_ID];
+  const content = data.details[env.G7_CONTENT_ID];
+  const recent = Array.from({ length: 8 }, (_, i) => ({
+    ...screen.proposals[0],
+    id: `closed-${i}`,
+    status: "rejected",
+  }));
+  screen.proposals.unshift(...recent);
+  design.proposals = recent;
+  content.proposals = [];
+  const v = screen.versions[0];
+  v.actor_id = approver;
+  v.proposal_authors.push(connector);
+  v.contributors.push(connector, agents.bridge);
+  io.override = (path) =>
+    path.endsWith(`${screen.id}/versions/1`) &&
+    json({
+      type: screen.type,
+      title: screen.title,
+      version: {
+        ...v,
+        contributors: [...v.contributors].reverse(),
+        proposal_authors: [...v.proposal_authors].reverse(),
+      },
+    });
+  const gate = (await collect(env, io)).gates[3];
+  assert.equal(gate.status, "blocked", gate.error);
+  assert.deepEqual(gate.evidence, { screenwriting: true, design: true, content: true });
+});
+
+test("only distinct joined employee proposal authors count, even with matching visible proposals", async () => {
+  for (const changes of [
+    { proposal_authors: [agents.push] },
+    { proposal_authors: [agents.push, agents.push] },
+    { proposal_authors: [agents.push, approver], contributors: [agents.push, approver] },
+    { proposal_authors: [agents.push, id("emp", 99)], contributors: [agents.push, id("emp", 99)] },
+    { contributors: [agents.push] },
+    { contributors: undefined },
+    { proposal_authors: undefined },
+    { review: "FAIL" },
+  ]) {
+    const { io, data } = mock();
+    Object.assign(data.details[env.G7_DESIGN_ID].versions[0], changes);
+    const gate = (await collect(env, io)).gates[3];
+    assert.equal(gate.error, "design_version_review_approval", JSON.stringify(changes));
+  }
+});
+
+test("review and approval are independent of the submitter, all contributors and each other", async () => {
+  const authors = [agents.push, agents.stream];
+  for (const changes of [
+    { reviewed_by: agents.stream },
+    { contributors: [...authors, agents.hosted_runner] },
+    { actor_id: agents.hosted_runner },
+    { reviewed_by: id("emp", 99) },
+    { reviewed_by: id("usr", 99) },
+    { reviewed_by: human },
+    { actor_id: human },
+    { contributors: [...authors, human] },
+    { approved_by: agents.bridge },
+    { approved_role: null },
+    { approved_role: "member" },
+    { approved_role: undefined },
+    { approved_by: approver, approved_role: "owner" },
+    { approved_by: id("usr", 99) },
+  ]) {
+    const { io, data } = mock();
+    Object.assign(data.details[env.G7_CONTENT_ID].versions[0], changes);
+    const gate = (await collect(env, io)).gates[3];
+    assert.equal(gate.error, "content_version_review_approval", JSON.stringify(changes));
+  }
+});
+
+test("version history must agree with the snapshot on authors, edits and approval role", async () => {
+  for (const changes of [
+    { contributors: [agents.push, agents.stream, agents.bridge] },
+    { proposal_authors: [agents.push, agents.bridge] },
+    { proposal_authors: [agents.push, agents.push] },
+    { approved_role: "approver" },
+    { approved_by: approver },
+    { sha256: "b".repeat(64) },
+  ]) {
+    const { io, data } = mock();
+    const a = data.details[env.G7_SCREENWRITING_ID];
+    const version = { ...a.versions[0] };
+    Object.assign(a.versions[0], changes);
+    a.versions.push({ ...version, version: 2 });
+    io.override = (path) =>
+      path.endsWith(`${a.id}/versions/1`) && json({ type: a.type, title: a.title, version });
+    const gate = (await collect(env, io)).gates[3];
+    assert.equal(gate.error, "screenwriting_version_review_approval", JSON.stringify(changes));
+  }
+});
+
+test("active room approvers and human reviewers use the latest role across audit pages", async () => {
+  const { io, data, calls } = mock();
+  data.audit.unshift(...Array.from({ length: 100 }, (_, i) => ({ ...data.audit[0], id: 102 - i })));
+  data.audit.unshift({ id: 103, actor_id: human, action: "role.member", subject: human });
+  Object.assign(data.details[env.G7_SCREENWRITING_ID].versions[0], {
+    approved_by: approver,
+    approved_role: "approver",
+  });
+  data.details[env.G7_CONTENT_ID].versions[0].reviewed_by = approver;
+  const gate = (await collect(env, io)).gates[3];
+  assert.equal(gate.status, "blocked", gate.error);
+  assert.ok(gate.evidence.content);
+  assert.ok(calls.some((call) => call.url.endsWith("/ops/audit?before=4")));
+  assert.equal(
+    calls.find((call) => call.url.endsWith(`/v1/orgs/${org}/members`)).headers.authorization,
+    `Bearer ${env.G7_HUMAN_TOKEN}`,
+  );
+});
+
+test("inactive humans, missing room grants, demotions and revocations invalidate approval", async () => {
+  for (const scenario of [
+    "owner inactive",
+    "approver inactive",
+    "no grant",
+    "role.member",
+    "role.removed",
+  ]) {
+    const { io, data } = mock();
+    const v = data.details[env.G7_SCREENWRITING_ID].versions[0];
+    if (scenario === "owner inactive") data.humans[0].status = "removed";
+    else {
+      Object.assign(v, { approved_by: approver, approved_role: "approver" });
+      if (scenario === "approver inactive") data.humans[1].status = "removed";
+      else if (scenario === "no grant") data.audit.pop();
+      else data.audit.unshift({ id: 3, actor_id: human, action: scenario, subject: approver });
+    }
+    const gate = (await collect(env, io)).gates[3];
+    assert.equal(gate.error, "screenwriting_version_review_approval", scenario);
+  }
 });
 
 test("a mismatched review and a classic console cannot stand in for V7 evidence", async () => {

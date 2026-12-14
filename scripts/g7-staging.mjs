@@ -623,8 +623,70 @@ async function operations(c, get, snapshot, evidence) {
   evidence.notification_preferences = true;
 }
 
+const actorId = (value) => id(value, "emp") || id(value, "usr");
+
+function sameAuthors(snapshot, history) {
+  if (!Array.isArray(snapshot) || !Array.isArray(history)) return false;
+  const authors = new Set(snapshot);
+  return (
+    authors.size === snapshot.length &&
+    authors.size === history.length &&
+    authors.size === new Set(history).size &&
+    history.every((author) => actorId(author) && authors.has(author))
+  );
+}
+
+function matchesHistory(v, versions) {
+  const rows = versions.filter((r) => r.version === v.version);
+  if (rows.length !== 1) return false;
+  const [row] = rows;
+  return (
+    ["seq", "sha256", "actor_id", "reviewed_by", "review", "approved_by", "approved_role"].every(
+      (key) => row[key] === v[key],
+    ) &&
+    sameAuthors(v.contributors, row.contributors) &&
+    sameAuthors(v.proposal_authors, row.proposal_authors)
+  );
+}
+
+// Room roles have no list endpoint. Read the newest assignment per human, paging
+// backwards only as needed. A template creator starts as a member.
+function roomRoles(c, get) {
+  const roles = new Map();
+  let before = Number.MAX_SAFE_INTEGER;
+  return async (user) => {
+    while (!roles.has(user) && before) {
+      const query = before === Number.MAX_SAFE_INTEGER ? "" : `?before=${before}`;
+      const { events } = await get(`${c.base}/ops/audit${query}`, c.human);
+      for (const { action, subject, actor_id } of events) {
+        if (action === "room.create_from_template" && !roles.has(actor_id))
+          roles.set(actor_id, "member");
+        if (action.startsWith("role.") && !roles.has(subject)) roles.set(subject, action.slice(5));
+      }
+      if (events.length < 100) before = 0;
+      else {
+        const cursor = events.at(-1).id;
+        check(positive(cursor) && cursor < before, "invalid_audit_cursor");
+        before = cursor;
+      }
+    }
+    return roles.get(user);
+  };
+}
+
 async function collaboration(c, get, snapshot, evidence) {
   const joined = members(c, snapshot);
+  const { members: humans } = await get(`/v1/orgs/${c.org}/members`, c.human);
+  const active = new Map(
+    humans.filter((m) => m.status === "active").map((m) => [m.user_id, m.role]),
+  );
+  const role = roomRoles(c, get);
+  const employee = (author) => id(author, "emp") && joined.has(author);
+  async function reviewer(user) {
+    if (employee(user)) return true;
+    if (!id(user, "usr") || !active.has(user)) return false;
+    return active.get(user) === "owner" || ["member", "approver"].includes(await role(user));
+  }
   for (const [kind, artifactId] of Object.entries(c.artifacts)) {
     check(id(artifactId, "art"), `${kind}_id`);
     const path = `${c.base}/ops/artifacts/${artifactId}`;
@@ -635,32 +697,31 @@ async function collaboration(c, get, snapshot, evidence) {
       `${kind}_approval`,
     );
     const revision = `${path}/versions/${n}`;
-    const { version: v, regions, type, title } = await get(revision, c.human);
-    const team = [v.actor_id, v.reviewed_by];
+    const { version: v, type, title } = await get(revision, c.human);
+    // Closed proposals can be truncated or pruned. Only the immutable version
+    // attributes accepted work and sync edits to this specific submission.
     check(
       type === kind &&
         title === a.title &&
         v.version === n &&
         v.seq === a.seq &&
         v.review === "PASS" &&
-        id(v.approved_by, "usr") &&
         /^[a-f0-9]{64}$/.test(v.sha256) &&
-        a.versions.some((r) =>
-          ["version", "seq", "sha256", "actor_id", "reviewed_by", "review", "approved_by"].every(
-            (key) => r[key] === v[key],
-          ),
-        ) &&
-        team[0] !== team[1] &&
-        team.every(
-          (emp) =>
-            joined.has(emp) &&
-            a.proposals.some(
-              (p) =>
-                p.actor_id === emp &&
-                p.status === "accepted" &&
-                regions.some((r) => r.id === p.region_id && r.text === p.after),
-            ),
-        ),
+        matchesHistory(v, a.versions) &&
+        actorId(v.actor_id) &&
+        v.proposal_authors.every((author) => v.contributors.includes(author)) &&
+        v.proposal_authors.filter(employee).length >= 2 &&
+        v.reviewed_by !== v.actor_id &&
+        !v.contributors.includes(v.reviewed_by) &&
+        (await reviewer(v.reviewed_by)) &&
+        id(v.approved_by, "usr") &&
+        v.approved_by !== v.reviewed_by &&
+        v.approved_by !== v.actor_id &&
+        !v.contributors.includes(v.approved_by) &&
+        active.has(v.approved_by) &&
+        (v.approved_role === "owner"
+          ? active.get(v.approved_by) === "owner"
+          : v.approved_role === "approver" && (await role(v.approved_by)) === "approver"),
       `${kind}_version_review_approval`,
     );
     evidence[kind] = true;
