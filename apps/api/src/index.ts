@@ -35,6 +35,7 @@ import { registerRoomNotifications, dispatchRoomNotifications } from "./room-not
 import { registerRoomApprovals } from "./room-approvals";
 import { registerRoomTurns } from "./room-turns";
 import { registerRoomBudget } from "./room-budget";
+import { registerRoomArtifacts } from "./room-artifacts";
 import { registerRoomRoles } from "./room-access";
 import { registerRoomBoard } from "./room-board";
 import { registerRoomTemplates } from "./room-templates";
@@ -676,6 +677,7 @@ registerPushTargetRoutes(app);
 registerHostedRunnerRoutes(app);
 registerChatBridgeRoutes(app);
 registerRoomRoles(app);
+registerRoomArtifacts(app);
 registerRoomApprovals(app);
 registerRoomBudget(app);
 registerRoomTurns(app);

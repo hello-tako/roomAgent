@@ -9,6 +9,13 @@ import {
   type TaskCommandName,
 } from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
+import { ArtifactError } from "./artifact-draft";
+import {
+  Collaboration,
+  artifactScopes,
+  type ArtifactCommand,
+  type CollaborationActor,
+} from "./collaboration";
 import type { TaskDO } from "@ai-company/task";
 import {
   employeeFrom,
@@ -40,6 +47,7 @@ interface MemoryRow {
   superseded_by: string | null;
 }
 interface RoomEnv {
+  ARTIFACTS: R2Bucket;
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   AGENT: DurableObjectNamespace<AgentDO>;
@@ -1666,6 +1674,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
       orgId: command.orgId,
       roomId: command.roomId,
     });
+  }
+
+  async collaborate(actor: CollaborationActor, command: ArtifactCommand) {
+    if (!this.isV7Enabled() || (await this.openMember(actor, artifactScopes[command.op])))
+      return { status: 403, error: { code: "FORBIDDEN" } } as const;
+    try {
+      const service = new Collaboration(this.ctx.storage, this.env.ARTIFACTS, actor);
+      return { status: 200, data: await service.execute(command) } as const;
+    } catch (e) {
+      if (e instanceof ArtifactError) return { status: e.status, error: { code: e.message } };
+      throw e;
+    }
   }
 
   async summaryMessages(actor: ActorCommand, day: string): Promise<RoomLog> {
