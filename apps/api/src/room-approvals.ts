@@ -90,7 +90,9 @@ export async function managedRoomAction(env: Env, input: RoomAction, interactive
   if (!isV7GatewayEnabled(env)) return true;
   const { orgId, roomId, actorId } = input;
   const room = await env.DB.prepare(
-    `SELECT p.room_id,
+    `SELECT (EXISTS(SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id) OR
+        EXISTS(SELECT 1 FROM room_activity WHERE org_id=r.org_id AND room_id=r.id
+          AND action='role.removed')) AS managed,
        (o.created_by_user_id=? OR EXISTS (SELECT 1 FROM room_roles rr
           JOIN organization_human_memberships h ON h.org_id=rr.org_id AND h.user_id=rr.actor_id
           WHERE rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type='human'
@@ -101,13 +103,12 @@ export async function managedRoomAction(env: Env, input: RoomAction, interactive
               SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id
                 AND actor_id=m.employee_id AND role='agent_readonly'))) AS allowed
      FROM rooms r JOIN organizations o ON o.id=r.org_id
-     LEFT JOIN room_approval_policy p ON p.org_id=r.org_id AND p.room_id=r.id
      WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active'`,
   )
     .bind(actorId, actorId, actorId, orgId, roomId)
-    .first<{ room_id: string | null; allowed: number }>();
+    .first<{ managed: number; allowed: number }>();
   if (!room) return null;
-  if (interactive && input.action === "merge" && !room.room_id) return true;
+  if (interactive && input.action === "merge" && !room.managed) return true;
   return room.allowed ? authorizeRoomAction(env, input) : null;
 }
 
@@ -146,9 +147,10 @@ export async function externalApproval(
   const now = new Date().toISOString();
   // NULL = consumed, negative = sending, positive = next allowed attempt, zero = finished.
   // Recover the previous attempt too if publishing its retry crashed.
-  const key = [orgId, roomId, actorId, target, hash, cutoff()];
+  // Expiry applies to first consumption. Retries resume the same unfinished delivery.
+  const key = [orgId, roomId, actorId, target, hash];
   const match = `org_id=? AND room_id=? AND actor_id=? AND action='external' AND target=?
-    AND job_hash=? AND status='consumed' AND created_at>?`;
+    AND job_hash=? AND status='consumed'`;
   const row = await env.DB.prepare(
     `UPDATE room_approvals SET retry_attempt=?,dispatched_at=? WHERE ${match}
       AND (retry_attempt IS NULL OR retry_attempt=? OR (retry_attempt IN (?,?) AND dispatched_at<?)) RETURNING id`,

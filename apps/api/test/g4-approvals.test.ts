@@ -76,7 +76,7 @@ async function setup() {
   const user = await store.createHumanUser({ displayName: "placeholder-delegate" });
   await stub.upsertHumanMember({ ...owner, targetUserId: user.id, role: "member" });
   const delegate = await token(user.id);
-  const role = (role: string) => api(`roles/${user.id}`, { role });
+  const role = (role: string | null) => api(`roles/${user.id}`, { role });
   return {
     store,
     org,
@@ -193,11 +193,11 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
     const blocked = { error: { code: "MERGE_BLOCKED", reasons: ["APPROVAL_REQUIRED"] } };
     // A non-owner with V6 artifact.approve keeps that right in a role-less room.
     await a.api(policy, outbound);
+    await a.api(policy, enable);
     await request(env, a.delegate);
     expect(merge).toHaveBeenCalledOnce();
     expect(await a.list()).toEqual([]);
     merge.mockClear();
-    await a.api(policy, enable);
     await a.role("approver");
     expect(await request()).toEqual(blocked);
     const path = decision((await a.list())[0]!.id);
@@ -213,6 +213,8 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
     await change("a");
     await request();
     expect(merge).toHaveBeenCalledTimes(1);
+    expect(await request()).toEqual(blocked);
+    expect((await a.role(null)).status).toBe(200);
     expect(await request()).toEqual(blocked);
     await request(off);
     expect(merge).toHaveBeenCalledTimes(2);
@@ -578,7 +580,8 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
   expect(retry).toHaveBeenCalledWith({ delaySeconds: 16 });
   expect(ack).not.toHaveBeenCalled();
   await sql(
-    "UPDATE room_approvals SET dispatched_at='2000-01-01T00:00:00.000Z' WHERE id=?",
+    `UPDATE room_approvals SET created_at='2000-01-01T00:00:00.000Z',
+      consumed_at='2000-01-01T01:00:00.000Z', dispatched_at='2000-01-01T01:00:01.000Z' WHERE id=?`,
     row.id,
   );
   const outcomes = await Promise.allSettled([deliver(), deliver()]);
