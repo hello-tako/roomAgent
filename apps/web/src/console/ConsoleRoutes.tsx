@@ -1,4 +1,6 @@
+import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
+import { V7_UI } from "../shared/constants";
 import { AuthCallbackPage, AuthPage } from "./AuthFlowPages";
 import { BillingPage, SettingsPage } from "./BillingAndSettingsPages";
 import { CheckoutPage } from "./CheckoutPage";
@@ -10,22 +12,32 @@ import { ApprovalsPage, AuditPage, PullRequestsPage } from "./PullRequestsAndGov
 import { RoomPage } from "./RoomPage";
 import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
 
+const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
+const studio = Studio && (
+  <Suspense>
+    <Studio />
+  </Suspense>
+);
+
 export default function ConsoleRoutes() {
   return (
     <Routes>
-      <Route path="signup" element={<AuthPage mode="signup" />} />
-      <Route path="login" element={<AuthPage mode="login" />} />
+      <Route path="signup" element={studio ?? <AuthPage mode="signup" />} />
+      <Route path="login" element={studio ?? <AuthPage mode="login" />} />
       <Route path="auth/callback" element={<AuthCallbackPage />} />
-      <Route path="onboarding" element={<OnboardingPage />} />
+      <Route path="onboarding" element={studio ?? <OnboardingPage />} />
+      {studio && <Route index element={studio} />}
+      {studio && <Route path="rooms/:roomId?" element={studio} />}
+      {studio && <Route path="rooms/:roomId/connect" element={studio} />}
       <Route path="checkout" element={<CheckoutPage />} />
       <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
       <Route path="device" element={<McpDeviceApprovePage />} />
 
       <Route element={<ConsoleLayout />}>
-        <Route index element={<Navigate to="overview" replace />} />
+        {!studio && <Route index element={<Navigate to="overview" replace />} />}
         <Route path="overview" element={<OverviewPage />} />
-        <Route path="rooms" element={<RoomPage />} />
-        <Route path="rooms/:roomId" element={<RoomPage />} />
+        {!studio && <Route path="rooms" element={<RoomPage />} />}
+        <Route path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"} element={<RoomPage />} />
         <Route path="tasks" element={<TasksPage />} />
         <Route path="agents" element={<AgentsPage />} />
         <Route path="prs" element={<PullRequestsPage />} />
