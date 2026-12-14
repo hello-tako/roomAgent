@@ -208,7 +208,7 @@ it("binds approval to job and configuration, ignoring transport attempts", async
   expect(a.provider).toHaveBeenCalledOnce();
 });
 
-it("preserves failed spend on replay and requires a new decision per billable retry", async () => {
+it("refunds failed calls without usage and requires a new decision for the next call", async () => {
   const a = await setup();
   await a.configure();
   await a.api("budget", { ...cap, approval_threshold_cents: 0 });
@@ -226,10 +226,59 @@ it("preserves failed spend on replay and requires a new decision per billable re
   const usage = async () =>
     (await (await a.api("usage")).json<{ room: { cost_cents: number } }>()).room;
   const first = await usage();
-  expect(first.cost_cents).toBeGreaterThan(0);
+  expect(first.cost_cents).toBe(0);
   expect((await a.run(a.queued.shift()!)).outcome).toBe("approval_required");
   expect(a.provider).toHaveBeenCalledTimes(1);
   expect((await resume()).outcome).toBe("completed");
   expect((await usage()).cost_cents).toBeCloseTo(first.cost_cents + 0.075, 4);
   expect(a.provider).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a runner approval tied to its original chat even after 13 new messages", async () => {
+  const a = await setup();
+  await a.configure();
+  await a.api("budget", { ...cap, approval_threshold_cents: 0 });
+  expect((await a.run()).outcome).toBe("approval_required");
+  const { approvals } = await (await a.api("approvals")).json<{ approvals: { id: string }[] }>();
+  for (let i = 0; i < 13; i++) {
+    const res = await a.stub.postMessage({
+      ...a.owner,
+      roomId: a.roomId,
+      idempotencyKey: `placeholder-extra-${i}`,
+      body: `placeholder-later-${i}`,
+    });
+    expect(res.decision).toBe("ALLOW");
+  }
+  expect(
+    (await a.api(`approvals/${approvals[0]!.id}/decision`, { decision: "approve" })).status,
+  ).toBe(200);
+  const provider = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    expect(String(init?.body)).toContain(a.job.body);
+    expect(String(init?.body)).not.toContain("placeholder-later");
+    return a.provider();
+  });
+  expect((await executeHostedRunnerJob(a.e, a.queued[0]!, provider)).outcome).toBe("completed");
+  expect(provider).toHaveBeenCalledOnce();
+});
+
+it("starts a new monthly allowance without moving prior costs, including a previously capped job", async () => {
+  const a = await setup();
+  await a.configure();
+  await a.api("budget", { monthly_budget_cents: 2 });
+  expect((await a.run()).outcome).toBe("completed");
+  const next = { ...a.job, trigger_seq: a.job.trigger_seq + 1 };
+  await env.DB.prepare("UPDATE hosted_runner_runs SET estimated_cost_cents=2 WHERE room_id=?")
+    .bind(a.roomId)
+    .run();
+  expect((await a.run(next)).outcome).toBe("budget_exceeded");
+  await env.DB.prepare("UPDATE hosted_runner_runs SET period_key='2001-12' WHERE room_id=?")
+    .bind(a.roomId)
+    .run();
+  expect((await a.run({ ...next, replay: true })).outcome).toBe("completed");
+  expect(await (await a.api("usage?period_key=2001-12")).json()).toMatchObject({
+    room: { runs: 1, cost_cents: 2 },
+  });
+  expect(await (await a.api("usage")).json()).toMatchObject({
+    room: { runs: 1, cost_cents: 0.075 },
+  });
 });

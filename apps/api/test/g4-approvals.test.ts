@@ -1,10 +1,17 @@
-import { createId } from "@ai-company/domain";
+import { buildTaskEvent, createId } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { expect, it, vi } from "vitest";
+import { dispatchA2APushNotifications } from "../src/a2a-route";
+import { handleQueue } from "../src/events/consumer";
+import { dispatchOrgWebhooks } from "../src/webhooks-route";
 import { executeChatBridgeJob, type ChatBridgeQueueJob } from "../src/chat-bridges";
 import { GitHubClient } from "../src/github-client";
 import worker from "../src/index";
-import { executePushDeliveryJob, type PushDeliveryQueueJob } from "../src/push-queue";
+import {
+  enqueueDomainPushJobs,
+  executePushDeliveryJob,
+  type PushDeliveryQueueJob,
+} from "../src/push-queue";
 import { authorizeRoomAction } from "../src/room-approvals";
 import { createStudio, hire, openBrowserSession, organizationStub, taskStub } from "./helpers";
 
@@ -14,6 +21,7 @@ const policy = "approval-policy";
 const decision = (id: string) => `approvals/${id}/decision`;
 const approve = { decision: "approve" };
 const enable = { enabled: true };
+const outbound = { require_outbound_approval: true };
 const sql = (query: string, ...args: string[]) =>
   db
     .prepare(query)
@@ -89,7 +97,6 @@ async function setup() {
 
 it("requires an exact approved head for managed merges and leaves V6 merge behavior intact", async () => {
   const a = await setup();
-  await a.api(policy, enable);
   const { orgId, roomId, owner, actorId } = a;
   const task = await taskStub(orgId).execute({
     ...owner,
@@ -154,7 +161,7 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
       state: "open",
     });
   });
-  const request = async (bindings: Env = env) => {
+  const request = async (bindings: Env = env, bearer = a.auth) => {
     const e = Object.create(bindings, {
       GITHUB_APP_ID: { value: "placeholder-app" },
       GITHUB_APP_PRIVATE_KEY: { value: "placeholder-key" },
@@ -171,7 +178,7 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
         {
           method: "POST",
           headers: {
-            authorization: `Bearer ${a.auth}`,
+            authorization: `Bearer ${bearer}`,
             "x-idempotency-key": "placeholder-merge",
             "content-type": "application/json",
           },
@@ -184,8 +191,18 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
   };
   try {
     const blocked = { error: { code: "MERGE_BLOCKED", reasons: ["APPROVAL_REQUIRED"] } };
+    // A non-owner with V6 artifact.approve keeps that right in a role-less room.
+    await a.api(policy, outbound);
+    await request(env, a.delegate);
+    expect(merge).toHaveBeenCalledOnce();
+    expect(await a.list()).toEqual([]);
+    merge.mockClear();
+    await a.api(policy, enable);
+    await a.role("approver");
     expect(await request()).toEqual(blocked);
-    await a.api(decision((await a.list())[0]!.id), approve);
+    const path = decision((await a.list())[0]!.id);
+    expect((await a.api(path, approve)).status).toBe(403);
+    expect((await a.api(path, approve, a.delegate)).status).toBe(200);
     const change = async (char: string) => {
       sha = char.repeat(40);
       await sql("UPDATE artifact_github_state SET head_sha=? WHERE artifact_id=?", sha, artifact);
@@ -213,7 +230,9 @@ it("isolates all approval routes by flag, organization and active room membershi
   expect(await authorizeRoomAction(a.e, input)).toBe(false);
   const id = (await a.list())[0]!.id;
   for (const [route, body] of [
+    [policy, undefined],
     [policy, enable],
+    [policy, outbound],
     ["approvals", undefined],
     [decision(id), approve],
   ] as const) {
@@ -299,7 +318,6 @@ it("binds the runner to the actor, target and exact payload and consumes only on
 it("stops rejected agent bridge jobs, then requeues only approved content and channel", async () => {
   const a = await setup();
   const { e, orgId, actorId, roomId, api } = a;
-  // Even without custom roles, employee messages must wait for human review.
   const bridgeId = crypto.randomUUID();
   const emp = (await hire(a.store, orgId, "placeholder-bot")).id;
   await sql(
@@ -328,6 +346,9 @@ it("stops rejected agent bridge jobs, then requeues only approved content and ch
   const deliver = (j = job) => executeChatBridgeJob(e, j, send);
   expect((await executeChatBridgeJob(off, job, send)).outcome).toBe("skipped");
   expect(await a.list()).toEqual([]);
+  expect((await deliver()).outcome).toBe("delivered");
+  send.mockClear();
+  expect((await api(policy, outbound)).status).toBe(200);
   expect((await deliver()).outcome).toBe("approval_required");
   const path = decision((await a.list())[0]!.id);
   expect((await api(path, { decision: "reject" })).status).toBe(200);
@@ -361,6 +382,11 @@ it("stops rejected agent bridge jobs, then requeues only approved content and ch
 it("gates room webhooks before DNS, preserves one backoff retry and binds the destination", async () => {
   const a = await setup();
   await a.role("approver");
+  expect(await (await a.api(policy)).json()).toEqual({
+    enabled: true,
+    require_outbound_approval: false,
+  });
+  expect((await a.api(policy, outbound, a.delegate)).status).toBe(403);
   const id = crypto.randomUUID();
   await sql(
     `INSERT INTO webhook_endpoints (id,org_id,url,signing_secret,created_by,created_at,updated_at) VALUES (?,?,'https://placeholder-hook.test','placeholder-key',?,datetime('now'),datetime('now'))`,
@@ -385,6 +411,11 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
     .fn(async () => new Response("ok"))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
   const deliver = (j = job) => executePushDeliveryJob(a.e, j, send, 5000, dns);
+  expect((await deliver()).outcome).toBe("retried");
+  send.mockClear().mockResolvedValueOnce(new Response(null, { status: 503 }));
+  dns.mockClear();
+  expect(await a.list()).toEqual([]);
+  await a.api(policy, outbound);
   expect((await deliver()).outcome).toBe("approval_required");
   expect((await executePushDeliveryJob(off, job, send, 5000, dns)).outcome).toBe("skipped");
   expect(dns).not.toHaveBeenCalled();
@@ -401,5 +432,205 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
   expect(
     (await deliver({ ...job, payload: { actor_type: "human", actor_id: a.owner.actorId } }))
       .outcome,
-  ).toBe("delivered");
+  ).toBe("approval_required");
+  const direct = await dispatchOrgWebhooks(
+    a.e,
+    a.orgId,
+    job.event_type,
+    "placeholder-direct",
+    { ...job.payload, room_id: a.roomId },
+    send,
+  );
+  expect(direct).toMatchObject({ attempted: 0, blocked: 1 });
+  expect(send).toHaveBeenCalledTimes(2);
+  await a.api(policy, { require_outbound_approval: false });
+  expect(await (await a.api(policy)).json()).toEqual({
+    enabled: true,
+    require_outbound_approval: false,
+  });
+  expect((await deliver({ ...job, delivery_id: "placeholder-new" })).outcome).toBe("delivered");
+});
+
+it("expires pending and approved requests at 24h and permits a fresh decision", async () => {
+  const a = await setup();
+  const run = () =>
+    authorizeRoomAction(a.e, { ...a.owner, roomId: a.roomId, action: "delete", target: a.roomId });
+  const age = async () => {
+    const { id } = (await a.list())[0]!;
+    await sql(
+      "UPDATE room_approvals SET created_at=? WHERE id=?",
+      new Date(Date.now() - 86_400_000).toISOString(),
+      id,
+    );
+    expect((await a.list())[0]?.status).toBe("expired");
+    return decision(id);
+  };
+  expect(await run()).toBe(false);
+  expect((await a.api(await age(), approve)).status).toBe(409);
+  expect(await run()).toBe(false);
+  expect((await a.api(decision((await a.list())[0]!.id), approve)).status).toBe(200);
+  await age();
+  expect(await run()).toBe(false);
+  expect((await a.list())[0]?.status).toBe("pending");
+});
+
+it("gates actual linked A2A pushes before DNS, recovers a crash after consume and deduplicates sends", async () => {
+  const a = await setup();
+  const rpc = async (method: string, params: unknown) => {
+    const res = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${a.orgId}/a2a`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${a.auth}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }),
+      a.e,
+    );
+    expect(res.status).toBe(200);
+    return (await res.json<{ result: { id: string; task_id: string } }>()).result;
+  };
+  const { id, task_id } = await rpc("message/send", {
+    room_id: a.roomId,
+    employee_id: a.actorId,
+    message: { parts: [{ text: "placeholder-task" }] },
+  });
+  expect(task_id).toBeTruthy();
+  await rpc("tasks/pushNotificationConfig/set", {
+    id,
+    pushNotificationConfig: { url: "https://placeholder-a2a.test/push" },
+  });
+  const event = buildTaskEvent({
+    ...a.owner,
+    command: "create",
+    roomId: null,
+    taskId: task_id,
+    idempotencyKey: "placeholder-key",
+    occurredAt: new Date().toISOString(),
+    fromState: null,
+    state: "CREATED",
+    assigneeId: null,
+    handoffCount: 0,
+    humanReviewRequired: 0,
+    pauseReason: null,
+    version: 1,
+  });
+  await enqueueDomainPushJobs(a.e, event);
+  const job = a.invoke.mock.calls[0]![0] as PushDeliveryQueueJob;
+  expect(job.job_kind).toBe("a2a_push");
+  const dns = vi.fn(async () => Response.json({ Answer: [] }));
+  const send = vi.fn(async () => new Response("ok"));
+  const deliver = (j = job) => executePushDeliveryJob(a.e, j, send, 5000, dns);
+  expect((await deliver()).outcome).toBe("delivered");
+  send.mockClear();
+  dns.mockClear();
+  await a.api(policy, outbound);
+  expect((await deliver()).outcome).toBe("approval_required");
+  expect(dns).not.toHaveBeenCalled();
+  // Creating the linked task also emits a separate event on the background queue.
+  const pending = async (eventId: string) =>
+    (await a.list()).filter(
+      (r) => r.status === "pending" && r.target.startsWith(`a2a_push:${id}:${eventId}:`),
+    );
+  const queued = await pending(job.event_id);
+  expect(queued).toHaveLength(1);
+  const row = queued[0]!;
+  expect(
+    await dispatchA2APushNotifications(
+      a.e,
+      a.orgId,
+      task_id,
+      "task.updated",
+      { actor_id: a.actorId },
+      send,
+    ),
+  ).toEqual({ attempted: 0, delivered: 0 });
+  expect(await pending(job.event_id)).toHaveLength(1);
+  expect(await pending(`${task_id}:task.updated`)).toHaveLength(1);
+  await a.api(decision(row.id), approve);
+  expect(a.invoke).toHaveBeenLastCalledWith(job);
+  // Simulate process death immediately after claiming the approved job, before network I/O.
+  expect(
+    await authorizeRoomAction(a.e, {
+      ...a.owner,
+      roomId: a.roomId,
+      action: "external",
+      target: row.target,
+      job,
+    }),
+  ).toBe(true);
+  expect((await deliver({ ...job, delivery_id: "placeholder-different" })).outcome).toBe(
+    "approval_required",
+  );
+  expect(send).not.toHaveBeenCalled();
+  await sql(
+    "UPDATE room_approvals SET retry_attempt=-1,dispatched_at=? WHERE id=?",
+    new Date().toISOString(),
+    row.id,
+  );
+  const retry = vi.fn(),
+    ack = vi.fn();
+  await handleQueue(
+    {
+      queue: "placeholder-agent-delivery",
+      messages: [{ body: job, retry, ack }],
+    } as unknown as MessageBatch<unknown>,
+    a.e,
+  );
+  expect(retry).toHaveBeenCalledWith({ delaySeconds: 16 });
+  expect(ack).not.toHaveBeenCalled();
+  await sql(
+    "UPDATE room_approvals SET dispatched_at='2000-01-01T00:00:00.000Z' WHERE id=?",
+    row.id,
+  );
+  const outcomes = await Promise.allSettled([deliver(), deliver()]);
+  expect(outcomes).toContainEqual(
+    expect.objectContaining({
+      status: "fulfilled",
+      value: expect.objectContaining({ outcome: "delivered" }),
+    }),
+  );
+  await deliver();
+  expect(send).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledWith(
+    "https://placeholder-a2a.test/push",
+    expect.objectContaining({
+      headers: expect.objectContaining({ "x-kumiro-delivery": job.delivery_id }),
+    }),
+  );
+});
+
+it("keeps employee-triggered agent wakes independent of outbound policy", async () => {
+  const a = await setup();
+  const id = crypto.randomUUID();
+  await sql(
+    `INSERT INTO agent_push_targets (id,org_id,employee_id,kind,url,signing_secret,status,created_by_user_id,created_at,updated_at)
+    VALUES (?,?,?,'webhook','https://placeholder-agent.test','placeholder-key','active',?,datetime('now'),datetime('now'))`,
+    id,
+    a.orgId,
+    a.actorId,
+    a.owner.actorId,
+  );
+  const job: PushDeliveryQueueJob = {
+    kind: "v7_push_delivery",
+    job_kind: "agent_push",
+    org_id: a.orgId,
+    room_id: a.roomId,
+    target_id: id,
+    event_id: "placeholder-event",
+    delivery_id: "placeholder-wake",
+    event_type: "room.message.created",
+    payload: { actor_type: "employee", actor_id: a.actorId },
+    attempt: 1,
+  };
+  const wake = () =>
+    executePushDeliveryJob(
+      a.e,
+      job,
+      async () => new Response("ok"),
+      5000,
+      async () => Response.json({ Answer: [] }),
+    );
+  expect((await wake()).outcome).toBe("delivered");
+  await a.api(policy, outbound);
+  expect((await wake()).outcome).toBe("delivered");
+  expect(await a.list()).toEqual([]);
 });

@@ -29,6 +29,7 @@ import {
   isPushDeliveryJob,
   recordPushDeadLetter,
 } from "../push-queue";
+import { DeliveryInProgress } from "../room-approvals";
 import { isV7GatewayEnabled } from "../v7-flag";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
@@ -46,6 +47,10 @@ export async function handleQueue(
       await dispatch(batch.queue, message, env);
       message.ack();
     } catch (error) {
+      if (error instanceof DeliveryInProgress) {
+        message.retry({ delaySeconds: 16 });
+        continue;
+      }
       noteFailure(batch.queue, error);
       message.retry();
     }

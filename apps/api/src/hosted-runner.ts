@@ -77,7 +77,7 @@ const SQL = {
   reclaimRun: `UPDATE hosted_runner_runs
     SET status = 'running', estimated_cost_cents = estimated_cost_cents + ?, error_code = NULL, created_at = ?, completed_at = NULL,
         provider=?, model=?, period_key=?
-    WHERE id = ? AND status = ? AND created_at=? AND (period_key=? OR status='budget_exceeded')
+    WHERE id = ? AND status = ? AND created_at=? AND (period_key=? OR status='budget_exceeded' OR (status='failed' AND estimated_cost_cents=0))
       AND (SELECT COUNT(*) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) < ?
       AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?
       AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?`,
@@ -371,7 +371,13 @@ export async function executeHostedRunnerJob(
       monthly_budget_cents: number;
       summary_employee_id: string | null;
     }>();
-  const hist = await stub.history({ ...actor, limit: 12 });
+  // Freeze context at the triggering message. Synthetic daily jobs carry their snapshot cursor on resume.
+  const beforeSeq = job.trigger_seq > 0 ? job.trigger_seq + 1 : job.context_before_seq;
+  const hist = await stub.history({
+    ...actor,
+    limit: 12,
+    ...(beforeSeq != null ? { beforeSeq } : {}),
+  });
   if (hist.decision !== "ALLOW") return { outcome: "skipped" as const };
   const lines = hist.events
     .filter((e) => e.type === "message.created" && typeof e.data.body === "string")
@@ -401,28 +407,16 @@ export async function executeHostedRunnerJob(
       (existing?.status === "running" && Date.parse(existing.created_at) + STALE_RUNNER_MS > nowMs)
     )
       return { outcome: "duplicate" as const };
-    const digest = await sha256Hex(
-      JSON.stringify([
-        runKey,
-        // A separately billable retry needs a fresh decision. Mere redelivery does not.
-        existing?.created_at,
-        job.trigger_event_id,
-        job.actor_type,
-        job.actor_id,
-        job.body,
-        reservedCents,
-        runner,
-        policy,
-        prompt,
-      ]),
-    );
+    // The canonical job already binds the trigger, sender and message. Recheck price,
+    // runner and budget revision, and require a new decision for a billable retry.
+    const digest = await sha256Hex(JSON.stringify([existing?.created_at, runner, policy]));
     const approved = await authorizeRoomAction(env, {
       orgId: job.org_id,
       roomId: job.room_id,
       actorId: job.employee_id,
       action: "runner",
       target: `${reservedCents}c:seq${job.trigger_seq}:${digest}`,
-      job,
+      job: job.trigger_seq > 0 ? job : { ...job, context_before_seq: beforeSeq ?? hist.seq + 1 },
     });
     if (!approved) return { outcome: "approval_required" as const };
   }
@@ -538,22 +532,27 @@ export async function executeHostedRunnerJob(
   await ack("seen");
   await ack("working", `Running ${runner.provider}/${runner.model}`);
 
-  const apiKey = await revealSigningSecret(env, runner.api_key_enc);
-  const res = await callByok(
-    runner.provider,
-    runner.model,
-    runner.base_url,
-    apiKey,
-    runner.system_prompt,
-    prompt,
-    runner.max_tokens,
-    fetcher,
-    timeoutMs,
-    dnsFetcher,
+  const res = await revealSigningSecret(env, runner.api_key_enc).then(
+    (apiKey) =>
+      callByok(
+        runner.provider,
+        runner.model,
+        runner.base_url,
+        apiKey,
+        runner.system_prompt,
+        prompt,
+        runner.max_tokens,
+        fetcher,
+        timeoutMs,
+        dnsFetcher,
+      ),
+    () => errRes("RUNNER_KEY_UNAVAILABLE"),
   );
   const settledCost =
     res.pt === 0 && res.ct === 0
-      ? reservedCents
+      ? res.ok
+        ? reservedCents
+        : 0
       : estimateRunnerCostCents(runner.provider, runner.model, res.pt, res.ct);
   let errMsg = res.error,
     httpStatus = res.status;

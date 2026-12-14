@@ -133,18 +133,15 @@ export async function executeChatBridgeJob(
 
   if (b.room_id !== job.room_id || b.employee_id !== job.employee_id)
     return { outcome: "skipped" as const };
-  let allowRetry;
-  if (job.actor_type === "employee") {
-    const destination = await sha256Hex(JSON.stringify([b.external_channel_id, b.bot_token_enc]));
-    allowRetry = await externalApproval(
-      env,
-      job,
-      job.room_id,
-      job.actor_id,
-      `${b.platform}:${b.id}:${job.seq}:${destination}`,
-    );
-    if (!allowRetry) return { outcome: "approval_required" as const };
-  }
+  const destination = await sha256Hex(JSON.stringify([b.external_channel_id, b.bot_token_enc]));
+  const approval = await externalApproval(
+    env,
+    job,
+    job.room_id,
+    job.actor_id,
+    `${b.platform}:${b.id}:${job.seq}:${destination}`,
+  );
+  if (!approval) return { outcome: "approval_required" as const };
   const token = await revealSigningSecret(env, b.bot_token_enc);
   const truncatedBody =
     job.body.length > 1800 ? `${job.body.slice(0, 1785)}… [truncated]` : job.body;
@@ -187,6 +184,7 @@ export async function executeChatBridgeJob(
       .ackDelivery({ ...actor, seq: job.seq, status, ...(detail ? { detail } : {}) })
       .catch(() => {});
   if (ok) {
+    await approval.finish?.();
     await ack("done");
     return { outcome: "delivered" as const, httpStatus };
   }
@@ -196,10 +194,11 @@ export async function executeChatBridgeJob(
     job.attempt < MAX_PUSH_ATTEMPTS
   ) {
     const delaySeconds = backoffDelaySeconds(job.attempt);
-    await allowRetry?.();
+    await approval.finish?.(true);
     await env.AGENT_DELIVERY.send({ ...job, attempt: job.attempt + 1 }, { delaySeconds });
     return { outcome: "retried" as const, httpStatus, delaySeconds };
   }
+  await approval.finish?.();
   await ack("failed", redactSecrets(errMsg).slice(0, 200));
   await recordPushDeadLetter(env, {
     orgId: job.org_id,
