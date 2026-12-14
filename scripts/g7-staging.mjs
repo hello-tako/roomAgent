@@ -35,7 +35,7 @@ function config(env) {
   );
   const ids = Object.values(agents);
   check(ids.every((x) => id(x, "emp")) && new Set(ids).size === 4, "invalid_or_reused_agents");
-  const samples = env.G7_SAMPLES ?? "20";
+  const samples = env.G7_SAMPLES ?? "50";
   check(/^(?:[2-9]\d|100)$/.test(samples), "invalid_G7_SAMPLES");
   const send = env.G7_SEND;
   check(send === undefined || send === `${room}/${run}`, "invalid_G7_SEND");
@@ -106,56 +106,81 @@ function stimulus({ agents, run }, index) {
 
 // delivery.updated is transient. A REST snapshot may already say working/done.
 // Keep the first observed seen per (room socket, trigger seq, event ID, employee).
+const sampleMs = 30000;
 export function series({ agents, run, samples }, human, head) {
-  const rows = [];
+  const rows = Array.from({ length: samples }, () => ({
+    seen: {},
+    errors: {},
+    replies: new Set(),
+    done: new Set(),
+  }));
+  let count = 0,
+    lastSeq = head,
+    failure;
+  function missing(row, mode) {
+    if (!row.seq) return "trigger";
+    if (row.seen[mode] === undefined) return "seen";
+    if (!row.replies.has(mode)) return "reply";
+    if (!row.done.has(mode)) return "done";
+  }
+  function fail(row, mode, code) {
+    row.errors[mode] ??= code;
+    failure ??= code.startsWith("timeout") ? "incomplete_observation" : `${mode}_${code}`;
+  }
+  function expire(n) {
+    const row = rows[n - 1];
+    count = Math.max(count, n);
+    for (const mode of Object.keys(modes)) {
+      const field = missing(row, mode);
+      if (field) fail(row, mode, `timeout_${field}`);
+    }
+  }
   const target = new Map(Object.entries(agents).map(([mode, emp]) => [emp, mode]));
   const prefix = `G7 ${run} `;
-  const expected = new Map();
   function confirm(n, event) {
-    if (rows[n - 1]) check(rows[n - 1].event === event, "unexpected_trigger_id");
-    expected.set(n, event);
+    const row = rows[n - 1];
+    if (row.event) check(row.event === event, "unexpected_trigger_id");
+    row.expected = event;
   }
   function accept({ type, data, seq, event_id }) {
     if (type === "message.created" && data.actor_type === "human" && data.body.startsWith(prefix)) {
-      const index = rows.length + 1;
-      if (expected.has(index)) check(expected.get(index) === event_id, "unexpected_trigger_id");
+      const index = Number(data.body.slice(prefix.length).split(" ")[0]);
+      const row = rows[index - 1];
       check(
-        data.actor_id === human && data.body === stimulus({ agents, run }, index),
+        row && data.actor_id === human && data.body === stimulus({ agents, run }, index),
         "unexpected_trigger",
       );
+      if (row.expected) check(row.expected === event_id, "unexpected_trigger_id");
+      if (index <= count && !row.seq && row.expected) return; // Expired before socket echo.
+      check(index > count, "unexpected_trigger");
       check(
         positive(seq) &&
-          seq > (rows.at(-1)?.seq ?? head) &&
+          seq > lastSeq &&
           id(event_id, "evt") &&
           !rows.some((r) => r.event === event_id),
         "replayed_trigger",
       );
-      rows.push({
-        seq,
-        event: event_id,
-        at: timestamp(data.at),
-        seen: {},
-        replies: new Set(),
-        done: new Set(),
-      });
-      return;
+      while (count < index - 1) expire(count + 1);
+      Object.assign(row, { seq, event: event_id, at: timestamp(data.at) });
+      lastSeq = seq;
+      count = index;
+      return index;
     }
     if (type === "delivery.updated") {
       const mode = target.get(data.employee_id);
       const row = rows.find((r) => r.seq === data.target_seq);
-      if (!row || !mode) return;
+      if (!row?.seq || !mode) return;
       check(row.event === data.target_event_id, "receipt_event_mismatch");
-      check(data.status !== "failed", `${mode}_failed`);
-      if (data.status === "delivered") return;
+      if (row.errors[mode] || data.status === "delivered") return;
+      if (data.status === "failed") return fail(row, mode, "failed");
       const ms = timestamp(data.at) - row.at;
       check(ms >= 0, "negative_latency");
+      if (ms >= sampleMs && missing(row, mode)) return fail(row, mode, "timeout_ack");
       if (data.status === "seen") {
         row.seen[mode] ??= ms;
       } else {
-        check(
-          ["working", "done"].includes(data.status) && row.seen[mode] <= ms,
-          `${mode}_missing_seen`,
-        );
+        check(["working", "done"].includes(data.status), "invalid_status");
+        if (!(row.seen[mode] <= ms)) return fail(row, mode, "missing_seen");
         if (data.status === "done") row.done.add(mode);
       }
     }
@@ -166,20 +191,23 @@ export function series({ agents, run, samples }, human, head) {
           ? data.idempotency_key === `brg_${r.seq}_${data.actor_id.slice(-12)}`
           : data.reply_to_seq === r.seq,
       );
-      if (!row) return;
+      if (!row?.seq || row.errors[mode]) return;
+      if (row.seen[mode] === undefined) return fail(row, mode, "missing_seen");
       check(
         mode !== "hosted_runner" ||
           data.idempotency_key === `hrun_${row.seq}_${data.actor_id.slice(-16)}`,
         "runner_reply_mismatch",
       );
+      const ms = timestamp(data.at) - row.at;
       check(
         positive(seq) &&
           seq > row.seq &&
           id(event_id, "evt") &&
           data.body.trim() &&
-          timestamp(data.at) >= row.at + row.seen[mode],
+          ms >= row.seen[mode],
         "invalid_reply",
       );
+      if (ms >= sampleMs && !row.replies.has(mode)) return fail(row, mode, "timeout_reply");
       row.replies.add(mode);
     }
   }
@@ -188,28 +216,43 @@ export function series({ agents, run, samples }, human, head) {
       const seen_ms = rows.map((r) => r.seen[mode] ?? null);
       const replies = rows.filter((r) => r.replies.has(mode)).length;
       const done = rows.filter((r) => r.done.has(mode)).length;
-      const complete = rows.length === samples && !seen_ms.includes(null);
-      const p95_ms = complete ? p95(seen_ms) : null;
+      const outcomes = rows.map(
+        (r) =>
+          r.errors[mode] ??
+          (missing(r, mode) ? "incomplete" : r.seen[mode] >= limit_ms ? "slow" : "ok"),
+      );
+      const p95_ms =
+        seen_ms.includes(null) || rows.some((r) => r.errors[mode]) ? null : p95(seen_ms);
       return {
         mode,
         limit_ms,
         seen_ms,
+        outcomes,
         replies,
         done,
         p95_ms,
-        within_limit: complete && p95_ms < limit_ms,
+        within_limit:
+          p95_ms !== null && replies === samples && done === samples && p95_ms < limit_ms,
       };
     });
   }
+  const complete = (r) => r.replies.size === 4 && r.done.size === 4;
   return {
     accept,
     summary,
     confirm,
-    count: () => rows.length,
-    completedCount: () => rows.filter((r) => r.replies.size === 4 && r.done.size === 4).length,
-    triggers: () => rows.map(({ seq, at }) => ({ seq, at: new Date(at).toISOString() })),
-    complete: () =>
-      rows.length === samples && rows.every((r) => r.replies.size === 4 && r.done.size === 4),
+    expire,
+    failure: () => failure,
+    count: () => count,
+    completedCount: () => rows.filter(complete).length,
+    triggers: () =>
+      rows
+        .slice(0, count)
+        .map(({ seq, at }) => (seq ? { seq, at: new Date(at).toISOString() } : null)),
+    complete: () => rows.every(complete) && !failure,
+    settled: () =>
+      count === samples &&
+      rows.every((r) => Object.keys(modes).every((m) => r.errors[m] || !missing(r, m))),
   };
 }
 
@@ -220,12 +263,14 @@ async function observe(c, head, io, evidence, timeoutMs) {
     timer,
     sent = 0,
     confirmed = 0;
-  async function drive() {
+  const deadlines = [];
+  async function drive(schedule) {
     for (let n = 1; n <= c.samples; n++) {
-      if (n > 1) await io.pause(30000, undefined, { signal: stop.signal });
+      if (n > 1) await io.pause(sampleMs, undefined, { signal: stop.signal });
       if (stop.signal.aborted) return;
-      check(tracker.completedCount() === n - 1, "prior_sample_incomplete");
+      if (n > 1) tracker.expire(n - 1);
       sent = n;
+      schedule(n);
       const res = await io.fetch(c.api + c.base + "/messages", {
         method: "POST",
         redirect: "error",
@@ -252,6 +297,17 @@ async function observe(c, head, io, evidence, timeoutMs) {
   try {
     await new Promise((resolve, reject) => {
       const fail = (code) => reject(new EvidenceError(code));
+      const finish = () => {
+        if ((!c.send || confirmed === c.samples) && tracker.settled()) resolve();
+      };
+      function schedule(n) {
+        deadlines.push(
+          setTimeout(() => {
+            tracker.expire(n);
+            finish();
+          }, io.sampleMs ?? sampleMs),
+        );
+      }
       timer = setTimeout(() => fail("socket_handshake_timeout"), 10000);
       ws.onclose = ws.onerror = () => fail("socket_lost");
       ws.onopen = () => {
@@ -285,16 +341,17 @@ async function observe(c, head, io, evidence, timeoutMs) {
             );
             tracker = series(c, user, frame.seq);
             clearTimeout(timer);
-            timer = setTimeout(() => fail("incomplete_observation"), timeoutMs);
+            timer = setTimeout(() => {
+              for (let n = 1; n <= c.samples; n++) tracker.expire(n);
+              fail(tracker.failure() ?? "incomplete_observation");
+            }, timeoutMs);
             io.ready();
-            if (c.send)
-              drive().then(() => {
-                if (tracker.complete()) resolve();
-              }, reject);
+            if (c.send) drive(schedule).then(finish, reject);
           } else if (tracker) {
-            tracker.accept(frame);
+            const index = tracker.accept(frame);
             if (c.send) check(tracker.count() <= sent, "unrequested_trigger");
-            if ((!c.send || confirmed === c.samples) && tracker.complete()) resolve();
+            else if (index) schedule(index);
+            finish();
           }
         } catch (error) {
           fail(reason(error));
@@ -303,6 +360,7 @@ async function observe(c, head, io, evidence, timeoutMs) {
     });
   } finally {
     clearTimeout(timer);
+    deadlines.forEach(clearTimeout);
     stop.abort();
     ws.onmessage = ws.onopen = ws.onerror = ws.onclose = null;
     ws.close();
@@ -311,6 +369,7 @@ async function observe(c, head, io, evidence, timeoutMs) {
       evidence.metrics = tracker.summary();
     }
   }
+  if (tracker.failure()) throw new EvidenceError(tracker.failure());
   check(
     evidence.metrics.every((m) => m.within_limit),
     "p95_threshold",

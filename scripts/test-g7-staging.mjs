@@ -64,8 +64,10 @@ const receipt = (n, employee_id, ms, status = "seen") => ({
 function populate(
   send,
   latency = (mode, n) => (n === 20 ? 22000 : mode === "bridge" ? 14999 : 9999),
+  first = 1,
+  last = 50,
 ) {
-  for (let n = 1; n <= 20; n++) {
+  for (let n = first; n <= last; n++) {
     send(trigger(n));
     let offset = 0;
     for (const [mode, emp] of Object.entries(agents)) {
@@ -339,8 +341,8 @@ test("sending needs the exact room and run, and stops at any failed preflight", 
   assert.ok(calls.every((r) => r.method === "GET"));
 });
 
-test("active sampling checks real receipts before the next stimulus and never retries a duplicate", async () => {
-  for (const duplicate of [false, true]) {
+test("active sampling keeps its cadence through timeouts and failures, never retrying a duplicate", async () => {
+  for (const scenario of ["pass", "duplicate", "mixed"]) {
     let emit;
     const { io } = mock((send) => {
       emit = send;
@@ -355,20 +357,49 @@ test("active sampling checks real receipts before the next stimulus and never re
       assert.equal(options.redirect, "error");
       assert.equal(options.headers["x-idempotency-key"], `g7_${run}_${n}`);
       assert.equal(JSON.parse(options.body).body, trigger(n).data.body);
-      if (duplicate) return json({ duplicate: true });
+      if (scenario === "duplicate") return json({ duplicate: true });
       await Promise.resolve(); // Let the mock socket finish its session.ready callback.
-      populate((frame) => {
-        if (Math.floor(frame.seq / 10) === n) emit(frame);
-      });
+      if (scenario === "mixed") {
+        if (n === 2) populate(emit, undefined, 1, 1); // Late echo of a confirmed POST.
+        if (n === 3) emit(receipt(2, agents.stream, 2));
+      }
+      populate(
+        (frame) => {
+          const d = frame.data;
+          if (scenario === "mixed") {
+            if (n === 1 || (n === 2 && d.employee_id === agents.stream)) return;
+            if (n === 3 && d.status === "working" && d.employee_id === agents.push)
+              d.status = "failed";
+            if (n === 4 && d.actor_id === agents.bridge) return;
+            if (n === 20 && d.status === "done" && d.employee_id === agents.hosted_runner) return;
+          }
+          emit(frame);
+        },
+        undefined,
+        n,
+        n,
+      );
       return globalThis.Response.json({ event: trigger(n), duplicate: false }, { status: 201 });
     };
-    const report = await collect({ ...env, G7_SEND: `${room}/${run}` }, io);
-    assert.equal(
-      report.gates[1].status,
-      duplicate ? "failed" : "pass",
-      `${report.gates[1].error}, posts=${posts.length}`,
-    );
-    assert.equal(posts.length, duplicate ? 1 : 20);
+    io.sampleMs = 5;
+    const options = { ...env, G7_SEND: `${room}/${run}` };
+    if (scenario === "mixed") options.G7_SAMPLES = "20";
+    const report = await collect(options, io);
+    const gate = report.gates[1];
+    assert.equal(gate.status, scenario === "pass" ? "pass" : "failed", gate.error);
+    assert.equal(posts.length, scenario === "duplicate" ? 1 : scenario === "mixed" ? 20 : 50);
+    if (scenario === "mixed") {
+      const [push, stream, runner, bridge] = gate.evidence.metrics;
+      assert.equal(gate.evidence.triggers[0], null);
+      assert.equal(stream.outcomes[0], "timeout_trigger");
+      assert.equal(stream.outcomes[1], "missing_seen");
+      assert.equal(stream.seen_ms[1], null);
+      assert.equal(push.outcomes[2], "failed");
+      assert.equal(bridge.outcomes[3], "timeout_reply");
+      assert.equal(runner.outcomes[19], "timeout_done");
+      assert.equal(push.outcomes[19], "slow");
+      assert.ok(gate.evidence.metrics.every((m) => m.p95_ms === null && !m.within_limit));
+    }
     assert.ok(!JSON.stringify(report).includes(env.G7_HUMAN_TOKEN));
   }
 });
@@ -390,7 +421,10 @@ test("all five probes run offline, partial product evidence stays blocked", asyn
     two.evidence.metrics.map((m) => m.p95_ms),
     [9999, 9999, 9999, 14999],
   );
-  assert.equal(two.evidence.triggers.length, 20);
+  assert.equal(two.evidence.triggers.length, 50);
+  assert.ok(
+    two.evidence.metrics.every((m) => m.outcomes[19] === "slow" && m.seen_ms[19] === 22000),
+  );
   assert.equal(io.readyCount, 1);
   assert.equal(io.closed, true);
   assert.equal(io.url, `wss://api-staging.kumiro.dev/orgs/${org}/rooms/${room}/socket`);
@@ -409,6 +443,44 @@ test("all five probes run offline, partial product evidence stays blocked", asyn
       assert.equal(call.headers.authorization, undefined);
   }
   assert.ok(!JSON.stringify(report).includes("placeholder-"));
+});
+
+test("one failed or timed out sample cannot hide behind 49 good samples", async () => {
+  const { io } = mock((send) =>
+    populate(
+      (f) => {
+        if (f.data.employee_id === agents.stream && f.seq === 11) f.data.status = "failed";
+        send(f);
+      },
+      (mode, n) => (mode === "bridge" && n === 2 ? 30000 : 1),
+    ),
+  );
+  const gate = (await collect(env, io)).gates[1];
+  assert.equal(gate.error, "stream_failed");
+  const [push, stream, runner, bridge] = gate.evidence.metrics;
+  assert.ok(push.within_limit && runner.within_limit);
+  assert.equal(stream.outcomes[0], "failed");
+  assert.equal(bridge.outcomes[1], "timeout_ack");
+  for (const m of [stream, bridge]) {
+    assert.equal(m.outcomes.filter((x) => x === "ok").length, 49);
+    assert.equal(m.p95_ms, null);
+    assert.equal(m.within_limit, false);
+  }
+});
+
+test("a skipped passive trigger leaves a gap without shifting later samples", async () => {
+  const { io } = mock((send) =>
+    populate((f) => {
+      if (f.seq !== 20) send(f);
+    }),
+  );
+  const gate = (await collect(env, io)).gates[1];
+  assert.equal(gate.error, "incomplete_observation");
+  assert.equal(gate.evidence.triggers[1], null);
+  for (const m of gate.evidence.metrics) {
+    assert.deepEqual(m.outcomes.slice(0, 3), ["ok", "timeout_trigger", "ok"]);
+    assert.equal(m.p95_ms, null);
+  }
 });
 
 test("strict limits for each mode, including exact equality", async () => {
