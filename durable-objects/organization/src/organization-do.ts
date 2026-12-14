@@ -201,6 +201,31 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return locked;
   }
 
+  async purgeRoomBlocks(orgId: string, roomId: string, cutoff: number) {
+    if (
+      !isV7GatewayEnabled(this.env) ||
+      this.boundary(orgId) ||
+      !(await this.env.DB.prepare(
+        "SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=? AND started_ms<=?+2592000000",
+      )
+        .bind(orgId, roomId, cutoff)
+        .first())
+    )
+      return false;
+    const blocks = await this.env.DB.prepare(
+      "SELECT id FROM room_purge_blocks WHERE org_id=? AND room_id=?",
+    )
+      .bind(orgId, roomId)
+      .all<{ id: string }>();
+    this.ctx.storage.transactionSync(() => {
+      for (const { id } of blocks.results) {
+        this.ctx.storage.sql.exec("DELETE FROM security_overrides WHERE block_id=?", id);
+        this.ctx.storage.sql.exec("DELETE FROM security_blocks WHERE id=?", id);
+      }
+    });
+    return true;
+  }
+
   async authorize(command: AuthorizeCommand): Promise<AuthorityDecision> {
     const boundary = this.boundary(command.orgId);
     if (boundary) {

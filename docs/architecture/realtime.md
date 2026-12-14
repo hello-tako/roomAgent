@@ -39,6 +39,12 @@ The head sequence is projected to D1 `room_sequences` with `MAX`, so an older wr
 - `room_wait` defaults to `25_000` ms (`20_000` ms when `V7_GATEWAY_ENABLED=0`) and is capped at `50_000` ms (`25_000` ms when `V7_GATEWAY_ENABLED=0`), matching V7 SSE stream windows (`max_duration_ms <= 50_000`) to stay safely under Cloudflare HTTP Worker request/stream timeout limits.
 - **Durable Object billing note:** Unlike accepted WebSocket connections under WebSocket Hibernation (where idle connections do not incur wall-clock DO duration charges), an in-flight `room_wait` RPC or SSE poll keeps the target `RoomDO` isolate awake for the duration of `awaitWake(timeoutMs)`, accruing DO duration charges (GB-s) until an event arrives, the timeout expires, or the Worker explicitly cancels the DO waiter slot (`RoomDO.cancelWaiter`) when the client disconnects/aborts (which resolves `awaitWake` immediately and frees both the per-actor waiter cap of `4` and the room waiter cap of `50`). Prefer WebSockets or `push`/`bridge` wake modes over continuous tight `room_wait` loops for high-agent-count rooms.
 
+## Staging cron cost
+
+The API shares one minute trigger with recovery (1,440 ticks/day, 43,200 per 30 days). With `V7_GATEWAY_ENABLED=1`, notifications add two D1 statements per idle tick (86,400/month), plus delivery work for up to 12 leases per tick. Each rolling minute allows four attempts per user across rooms and eight per room across channels. Ranking reads scale with the due backlog. Each tick removes up to 100 terminal jobs seven days after lease expiry, ending their deduplication window.
+
+At an illustrative 5 ms CPU/tick, that is 216,000 CPU-ms/month. Expect $0 incremental platform cost within remaining [Workers](https://developers.cloudflare.com/workers/platform/pricing/) and [D1](https://developers.cloudflare.com/d1/platform/pricing/) allowances. D1 bills by rows, including index writes. Budget separately for purge (DO/R2), delivery traffic and opt-in daily summaries (Queue and BYOK runner usage). No live usage measured.
+
 ## Limits
 
 There is no tail resync API after `RESYNC_REQUIRED`. A room `task.updated` frame is not a queue event. Domain events travel on the queue bus in `events.md`. A forged token for a real member returns `SESSION_INVALID` and does not emit `session.ready`. Task transitions are authoritative in TaskDO. The room event is a projection of a command that already succeeded.

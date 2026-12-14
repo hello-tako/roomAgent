@@ -1,8 +1,9 @@
 import { mentionsEmployee, resolveRoomMentions } from "@ai-company/domain";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { assertAgentCommandAllowed, type BridgeExecutionMode } from "./config.js";
 import type { BridgeMcpClient } from "./mcp-client.js";
 import { redactSecrets } from "./redact.js";
@@ -180,57 +181,63 @@ export async function runChatReplyTurn(
       })
       .catch(() => {});
 
+  const fail = async (reason: string) => {
+    await ack("failed", reason);
+    return { replied: false, reason };
+  };
+  const say = (text: string) =>
+    opts.client.roomSay({
+      room_id: opts.roomId,
+      text,
+      idempotency_key: `brg_${opts.seq}_${opts.employeeId.slice(-12)}`.replace(
+        /[^A-Za-z0-9_-]/g,
+        "_",
+      ),
+    });
+
   await beat(1);
   await ack("seen");
   await ack("working", "Running local CLI agent");
   try {
     const argv = buildAgentArgv(opts.agentTemplate, promptPath);
-    assertAgentCommandAllowed([argv.command, ...argv.args], opts.executionMode ?? "readonly");
+    try {
+      assertAgentCommandAllowed([argv.command, ...argv.args], opts.executionMode ?? "readonly");
+    } catch {
+      return await fail("Agent command blocked in readonly mode.");
+    }
     const res = await (opts.runProcess ?? runAgentProcess)({
       command: argv.command,
       args: argv.args,
       cwd: opts.cwd,
       timeoutMs: opts.timeoutMs,
       logFilePath: logPath,
+      stdoutLimit: 64 * 1024,
       ...(argv.useStdin ? { stdinContent: prompt } : {}),
       extraSecrets: secrets,
       ...(opts.envDenylist ? { envDenylist: opts.envDenylist } : {}),
       ...(opts.envAllowlist ? { envAllowlist: opts.envAllowlist } : {}),
     });
-    if (res.timedOut || res.aborted || res.exitCode !== 0) {
-      const reason = res.timedOut
-        ? "CLI_TIMEOUT"
-        : res.aborted
-          ? "CLI_ABORTED"
-          : `CLI_EXIT_${String(res.exitCode)}`;
-      await ack("failed", reason);
-      return { replied: false, reason };
-    }
-    const raw = readFileSync(res.logFilePath, "utf8")
-      .split(/\r?\n/)
-      .filter((l) => !l.startsWith("[bridge] "))
-      .join("\n")
-      .trim();
-    const reply = redactSecrets(raw, secrets).slice(0, 1900);
-    if (!reply) {
-      await ack("failed", "EMPTY_CLI_OUTPUT");
-      return { replied: false, reason: "EMPTY_CLI_OUTPUT" };
-    }
+    if (res.timedOut) return await fail("CLI_TIMEOUT");
+    if (res.aborted) return await fail("CLI_ABORTED");
 
-    const idempotency_key = `brg_${opts.seq}_${opts.employeeId.slice(-12)}`.replace(
-      /[^A-Za-z0-9_-]/g,
-      "_",
-    );
-    await opts.client.roomSay({ room_id: opts.roomId, text: reply, idempotency_key });
+    // Never read the diagnostic log, even when a runner returns no stdout.
+    const clean = stripVTControlCharacters(res.stdout ?? "")
+      .replace(/\r\n/g, "\n")
+      .replace(/(?!\n)\p{Cc}/gu, "")
+      .trim();
+    const reply = redactSecrets(clean, secrets).slice(0, 1900);
+    if (!reply && res.hasStderr) {
+      await say("The local agent couldn't produce a reply.");
+    }
+    if (res.exitCode !== 0) return await fail(`CLI_EXIT_${String(res.exitCode)}`);
+    if (!reply) return await fail("EMPTY_CLI_OUTPUT");
+
+    await say(reply);
     await ack("done");
     return { replied: true };
-  } catch (err) {
-    const reason = redactSecrets(err instanceof Error ? err.message : String(err), secrets).slice(
-      0,
-      200,
-    );
-    await ack("failed", reason);
-    return { replied: false, reason };
+  } catch {
+    // Runner and transport errors may embed stderr. Only report a stable public reason.
+    return await fail("CLI_REPLY_FAILED");
   } finally {
     await beat(0);
     for (const p of [promptPath, logPath]) {

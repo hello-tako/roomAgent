@@ -155,6 +155,8 @@ export interface RunAgentOptions {
   timeoutMs: number;
   logFilePath: string;
   stdinContent?: string;
+  /** Optionally retain a bounded prefix of redacted stdout separately from the local log. */
+  stdoutLimit?: number;
   extraSecrets?: readonly string[];
   renewIntervalMs?: number;
   onRenewLease?: () => Promise<void>;
@@ -171,6 +173,8 @@ export interface RunAgentResult {
   timedOut: boolean;
   aborted: boolean;
   logFilePath: string;
+  stdout?: string;
+  hasStderr?: boolean;
 }
 
 export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgentResult> {
@@ -201,6 +205,21 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
 
   const stdoutRedactor = createRedactingTransform(secrets);
   const stderrRedactor = createRedactingTransform(secrets);
+  const stdoutLimit = options.stdoutLimit ?? 0;
+  let stdout = "";
+  let hasStderr = false;
+  if (stdoutLimit > 0) {
+    // Keep the streams distinct for chat. Only the local log receives both streams.
+    child.stdout?.setEncoding("utf8");
+    stdoutRedactor.on("data", (chunk: Buffer) => {
+      if (stdout.length < stdoutLimit) {
+        stdout += chunk.toString("utf8").slice(0, stdoutLimit - stdout.length);
+      }
+    });
+    stderrRedactor.on("data", (chunk: Buffer) => {
+      if (!hasStderr && chunk.toString("utf8").trim()) hasStderr = true;
+    });
+  }
   child.stdout?.pipe(stdoutRedactor).pipe(logStream, { end: false });
   child.stderr?.pipe(stderrRedactor).pipe(logStream, { end: false });
 
@@ -281,6 +300,7 @@ export async function runAgentProcess(options: RunAgentOptions): Promise<RunAgen
           timedOut,
           aborted,
           logFilePath: options.logFilePath,
+          ...(stdoutLimit > 0 ? { stdout, hasStderr } : {}),
         });
       });
     });

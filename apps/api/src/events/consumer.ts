@@ -1,3 +1,4 @@
+import { notifyRoom } from "@ai-company/room";
 import { parseDomainEvent, redactSecrets, type DomainEvent } from "@ai-company/domain";
 import {
   AGENT_DELIVERY_QUEUE,
@@ -109,6 +110,8 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   }
   // V7/G2: Enqueue outbound webhooks, A2A push & assignee wakes onto AGENT_DELIVERY (zero waitUntil).
   if (isV7GatewayEnabled(env)) {
+    if (event.type === "task.completed" && event.room_id)
+      await notifyRoom(env.DB, event.org_id, event.room_id, "completed", event.event_id);
     await enqueueDomainPushJobs(env, event);
   }
 }

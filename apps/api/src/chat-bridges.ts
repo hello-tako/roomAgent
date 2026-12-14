@@ -85,7 +85,7 @@ interface BridgeRow {
   status: string;
 }
 
-function buildOutboundRequest(
+export function buildOutboundRequest(
   p: ChatBridgePlatform,
   ch: string,
   tok: string,

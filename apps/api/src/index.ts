@@ -29,6 +29,9 @@ import { registerA2ARoutes } from "./a2a-route";
 import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
 import { registerEmailOtpRoutes } from "./email-otp-route";
+import { runDailySummaries } from "./room-summaries";
+import { registerRoomLifecycle, purgeDeletedRooms } from "./room-lifecycle";
+import { registerRoomNotifications, dispatchRoomNotifications } from "./room-notifications";
 import { registerRoomApprovals } from "./room-approvals";
 import { registerRoomBudget } from "./room-budget";
 import { registerRoomRoles } from "./room-access";
@@ -38,7 +41,7 @@ import { registerChatBridgeRoutes } from "./chat-bridges";
 import { registerHostedRunnerRoutes } from "./hosted-runner";
 import { registerHumanMemberRoutes } from "./members-route";
 import { registerPushTargetRoutes } from "./push-queue";
-import { requireV7Gateway } from "./v7-flag";
+import { isV7GatewayEnabled, requireV7Gateway } from "./v7-flag";
 import { correlationIdFrom, recordHttpRequest } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
 
@@ -674,6 +677,8 @@ registerChatBridgeRoutes(app);
 registerRoomRoles(app);
 registerRoomApprovals(app);
 registerRoomBudget(app);
+registerRoomNotifications(app);
+registerRoomLifecycle(app);
 registerRoomBoard(app);
 registerRoomTemplates(app);
 
@@ -822,6 +827,11 @@ async function redeemJoin(
 export default {
   scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(sweepRecovery(env, event.scheduledTime));
+    if (isV7GatewayEnabled(env)) {
+      ctx.waitUntil(dispatchRoomNotifications(env, event.scheduledTime));
+      ctx.waitUntil(purgeDeletedRooms(env, event.scheduledTime));
+      ctx.waitUntil(runDailySummaries(env, event.scheduledTime));
+    }
   },
   fetch: app.fetch.bind(app),
   queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {

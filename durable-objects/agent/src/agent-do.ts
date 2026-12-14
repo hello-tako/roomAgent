@@ -1,6 +1,13 @@
 import { RECOVERY, breakerAfter } from "@ai-company/policy";
 import { DurableObject } from "cloudflare:workers";
-import { createId, isId, randomSecret, sameSecret, sha256Hex } from "@ai-company/domain";
+import {
+  createId,
+  isId,
+  isV7GatewayEnabled,
+  randomSecret,
+  sameSecret,
+  sha256Hex,
+} from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
 import {
   agentEnvelope,
@@ -13,6 +20,7 @@ import {
 } from "./protocol";
 
 interface AgentEnv {
+  V7_GATEWAY_ENABLED?: string;
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   TASK: DurableObjectNamespace;
@@ -923,6 +931,33 @@ export class AgentDO extends DurableObject<AgentEnv> {
       currentTaskId: meta?.current_task_id ?? null,
       pending: this.pendingCount(),
     };
+  }
+
+  async purgeRoomInbox(orgId: string, roomId: string, cutoff: number) {
+    if (
+      !isV7GatewayEnabled(this.env) ||
+      this.bound()?.orgId !== orgId ||
+      !(await this.env.DB.prepare(
+        "SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=? AND started_ms<=?+2592000000",
+      )
+        .bind(orgId, roomId, cutoff)
+        .first())
+    )
+      return false;
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec(
+        `UPDATE meta SET current_task_id=NULL WHERE current_task_id IN (
+        SELECT task_id FROM inbox WHERE room_id=? UNION SELECT task_id FROM accepted_tasks WHERE room_id=?)`,
+        roomId,
+        roomId,
+      );
+      sql.exec("DELETE FROM stream_events WHERE json_extract(data_json,'$.room_id')=?", roomId);
+      sql.exec("DELETE FROM work_ack_retries WHERE room_id=?", roomId);
+      sql.exec("DELETE FROM accepted_tasks WHERE room_id=?", roomId);
+      sql.exec("DELETE FROM inbox WHERE room_id=?", roomId);
+    });
+    return true;
   }
 
   async enqueue(command: InboxCommand): Promise<InboxResult> {
