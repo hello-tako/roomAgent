@@ -29,7 +29,6 @@ function config(env) {
       new Set(tokens).size === 4,
     "invalid_credentials",
   );
-  const [human, pat, oauth, mcp] = tokens;
   const agents = Object.fromEntries(
     Object.keys(modes).map((mode) => [mode, env[`G7_${mode.toUpperCase()}_ID`]]),
   );
@@ -45,12 +44,17 @@ function config(env) {
     org,
     room,
     run,
-    human,
-    pat,
-    oauth,
-    mcp,
+    human: tokens[0],
+    pat: tokens[1],
+    oauth: tokens[2],
+    mcp: tokens[3],
     agents,
     samples: Number(samples),
+    artifacts: {
+      screenwriting: env.G7_SCREENWRITING_ID,
+      design: env.G7_DESIGN_ID,
+      content: env.G7_CONTENT_ID,
+    },
     base: `/orgs/${org}/rooms/${room}`,
   };
 }
@@ -236,7 +240,6 @@ export function series({ agents, run, samples }, human, head) {
       };
     });
   }
-  const complete = (r) => r.replies.size === 4 && r.done.size === 4;
   return {
     accept,
     summary,
@@ -244,12 +247,10 @@ export function series({ agents, run, samples }, human, head) {
     expire,
     failure: () => failure,
     count: () => count,
-    completedCount: () => rows.filter(complete).length,
     triggers: () =>
       rows
         .slice(0, count)
         .map(({ seq, at }) => (seq ? { seq, at: new Date(at).toISOString() } : null)),
-    complete: () => rows.every(complete) && !failure,
     settled: () =>
       count === samples &&
       rows.every((r) => Object.keys(modes).every((m) => r.errors[m] || !missing(r, m))),
@@ -533,7 +534,8 @@ async function gateway(c, get, snapshot, evidence) {
 
 async function operations(c, get, snapshot, evidence) {
   const joined = members(c, snapshot);
-  const { tasks } = await get(c.base + "/ops/board", c.human);
+  const ops = (path) => get(`${c.base}/ops/${path}`, c.human);
+  const { tasks } = await ops("board");
   const task = tasks.find((t) => t.title === `G7-${c.run}`);
   check(
     task &&
@@ -552,13 +554,13 @@ async function operations(c, get, snapshot, evidence) {
   );
   timestamp(task.due_at);
   evidence.board_dependency = true;
-  const { notes } = await get(c.base + `/ops/notes?q=G7-${c.run}`, c.human);
+  const { notes } = await ops(`notes?q=G7-${c.run}`);
   check(
     notes.some((n) => n.id && n.body === `G7-${c.run}`),
     "note_search",
   );
   evidence.search = true;
-  const audit = await get(c.base + "/ops/audit", c.human);
+  const audit = await ops("audit");
   check(
     audit.events.some(
       (e) =>
@@ -569,9 +571,8 @@ async function operations(c, get, snapshot, evidence) {
     "board_audit",
   );
   evidence.board_audit = true;
-  const ops = c.base + "/ops/";
-  const { budget } = await get(ops + "budget", c.human);
-  const { room, agents, period_key } = await get(ops + "usage", c.human);
+  const { budget } = await ops("budget");
+  const { room, agents, period_key } = await ops("usage");
   const cents = budget?.monthly_budget_cents;
   check(Number.isSafeInteger(cents) && cents > 0, "room_budget_required");
   check(/^\d{4}-(0[1-9]|1[0-2])$/.test(period_key) && Array.isArray(agents), "invalid_usage");
@@ -600,7 +601,7 @@ async function operations(c, get, snapshot, evidence) {
   }
   check(room.cost_cents <= cents, "room_budget_exceeded");
   evidence.room_usage = true;
-  const { approvals } = await get(ops + "approvals", c.human);
+  const { approvals } = await ops("approvals");
   check(
     approvals.some(
       (a) =>
@@ -612,7 +613,7 @@ async function operations(c, get, snapshot, evidence) {
     "missing_runner_approval",
   );
   evidence.runner_approval = true;
-  const prefs = await get(ops + "notifications", c.human);
+  const prefs = await ops("notifications");
   check(
     typeof prefs.email === "boolean" &&
       typeof prefs.web_push === "boolean" &&
@@ -624,47 +625,42 @@ async function operations(c, get, snapshot, evidence) {
 
 async function collaboration(c, get, snapshot, evidence) {
   const joined = members(c, snapshot);
-  for (const kind of ["screenwriting", "design", "content"]) {
-    const task = snapshot.tasks.find((t) => t.title === `G7-${c.run}-${kind}`);
-    check(id(task?.id, "task"), `${kind}_task`);
-    const detail = await get(`/orgs/${c.org}/tasks/${task.id}`, c.human);
+  for (const [kind, artifactId] of Object.entries(c.artifacts)) {
+    check(id(artifactId, "art"), `${kind}_id`);
+    const path = `${c.base}/ops/artifacts/${artifactId}`;
+    const { artifact: a } = await get(path, c.human);
+    const n = a.canonical_version;
     check(
-      detail.task.room_id === c.room &&
-        detail.task.id === task.id &&
-        detail.task.title === task.title,
-      "wrong_task",
+      a.id === artifactId && a.type === kind && positive(n) && a.approved_version === n,
+      `${kind}_approval`,
     );
+    const revision = `${path}/versions/${n}`;
+    const { version: v, regions, type, title } = await get(revision, c.human);
+    const team = [v.actor_id, v.reviewed_by];
     check(
-      detail.artifacts.some((a) => {
-        const v = a.canonical_version;
-        const matches = (r) => r.artifact_id === a.id && r.artifact_version === v;
-        return (
-          id(a.id, "art") &&
-          positive(v) &&
-          v >= 2 &&
-          a.creator_type === "employee" &&
-          joined.has(a.creator_id) &&
-          snapshot.artifacts.some(
-            (s) => s.task_id === task.id && s.id === a.id && s.canonical_version === v,
-          ) &&
-          detail.reviews.some(
-            (r) =>
-              matches(r) &&
-              r.result === "PASS" &&
-              r.reviewer_type === "employee" &&
-              joined.has(r.reviewer_id) &&
-              r.reviewer_id !== a.creator_id,
-          ) &&
-          detail.approvals.some(
-            (r) =>
-              matches(r) &&
-              r.actor_type === "human" &&
-              r.kind === "final" &&
-              id(r.actor_id, "usr") &&
-              r.decision === "PASS",
-          )
-        );
-      }),
+      type === kind &&
+        title === a.title &&
+        v.version === n &&
+        v.seq === a.seq &&
+        v.review === "PASS" &&
+        id(v.approved_by, "usr") &&
+        /^[a-f0-9]{64}$/.test(v.sha256) &&
+        a.versions.some((r) =>
+          ["version", "seq", "sha256", "actor_id", "reviewed_by", "review", "approved_by"].every(
+            (key) => r[key] === v[key],
+          ),
+        ) &&
+        team[0] !== team[1] &&
+        team.every(
+          (emp) =>
+            joined.has(emp) &&
+            a.proposals.some(
+              (p) =>
+                p.actor_id === emp &&
+                p.status === "accepted" &&
+                regions.some((r) => r.id === p.region_id && r.text === p.after),
+            ),
+        ),
       `${kind}_version_review_approval`,
     );
     evidence[kind] = true;
@@ -679,14 +675,15 @@ async function consoleShell(c, get, snapshot, evidence) {
       /<script\s+type="module"/i.test(html),
     "missing_console_shell",
   );
-  evidence.shell_only = true;
+  check(/<meta name="kumiro-ui" content="v7"\s*\/?>/.test(html), "missing_v7_build");
+  evidence.v7_build = true;
 }
 
 const gates = [
   ["agents", gateway, "client_onboarding_outbound_chat_and_a2a_roundtrip_unverified"],
   ["wake", automation, null],
   ["operations", operations, "operations_mutations_notifications_budget_and_lifecycle_unverified"],
-  ["collaboration", collaboration, "v7_leases_crdt_and_specialized_playbooks_pending"],
+  ["collaboration", collaboration, "live_lease_sync_and_specialist_views_unverified"],
   ["ux", consoleShell, "v7_onboarding_layout_and_browser_checks_pending"],
 ];
 

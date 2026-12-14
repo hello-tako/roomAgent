@@ -25,6 +25,9 @@ const env = {
   G7_OAUTH_TOKEN: "placeholder-oauth",
   G7_MCP_TOKEN: "placeholder-mcp",
   G7_RUN: run,
+  G7_SCREENWRITING_ID: id("art", 1),
+  G7_DESIGN_ID: id("art", 2),
+  G7_CONTENT_ID: id("art", 3),
   G7_PUSH_ID: agents.push,
   G7_STREAM_ID: agents.stream,
   G7_HOSTED_RUNNER_ID: agents.hosted_runner,
@@ -139,30 +142,24 @@ function fixtures() {
       { id: task.task_id, state: task.status, assignee_id: task.assignee_id },
       { id: id("task", 2) },
     ],
-    artifacts: [],
   };
   const details = {};
-  for (const [i, kind] of ["screenwriting", "design", "content"].entries()) {
-    const task_id = id("task", 3 + i),
-      artifact_id = id("art", 1 + i);
-    const ref = { artifact_id, artifact_version: 2 };
-    const entry = { id: task_id, title: `${marker}-${kind}`, room_id: room };
-    snapshot.tasks.push(entry);
-    snapshot.artifacts.push({ id: artifact_id, canonical_version: 2, task_id });
-    details[task_id] = {
-      task: entry,
-      artifacts: [
-        {
-          id: artifact_id,
-          canonical_version: 2,
-          creator_type: "employee",
-          creator_id: agents.push,
-        },
-      ],
-      reviews: [{ ...ref, reviewer_type: "employee", reviewer_id: agents.stream, result: "PASS" }],
-      approvals: [
-        { ...ref, actor_type: "human", actor_id: human, decision: "PASS", kind: "final" },
-      ],
+  for (const [i, type] of ["screenwriting", "design", "content"].entries()) {
+    const team = [agents.push, agents.stream];
+    const author = { actor_id: agents.push, reviewed_by: agents.stream, approved_by: human };
+    const version = { ...author, version: 1, seq: 3, sha256: "a".repeat(64), review: "PASS" };
+    const regions = team.map((id) => ({ id, text: marker }));
+    const accepted = (id) => ({ actor_id: id, region_id: id, status: "accepted", after: marker });
+    details[id("art", i + 1)] = {
+      id: id("art", i + 1),
+      type,
+      title: marker,
+      seq: 3,
+      canonical_version: 1,
+      approved_version: 1,
+      versions: [version],
+      regions,
+      proposals: team.map(accepted),
     };
   }
   return { snapshot, bridges, events, task, details };
@@ -281,17 +278,25 @@ function mock(onReady = (send) => populate(send)) {
         });
       if (path.endsWith("/notifications"))
         return json({ email: true, web_push: false, telegram: false });
+      if (path.includes("/ops/artifacts/")) {
+        const [key, , n] = path.split("/ops/artifacts/")[1].split("/");
+        const artifact = details[key];
+        if (!n) return json({ artifact });
+        assert.equal(n, "1");
+        const version = artifact.versions[0];
+        return json({ ...artifact, version });
+      }
       if (path.endsWith("/board")) return json({ tasks: [task] });
       if (path.endsWith("/notes"))
         return json({ notes: [{ id: "placeholder-note", body: marker }] });
-      if (path.includes("/tasks/")) return json(details[path.split("/").at(-1)]);
+
       if (path.endsWith("/runner"))
         return json({ runner: { employee_id: agents.hosted_runner, status: "active" } });
       if (path.endsWith("/push-targets"))
         return json({ targets: [{ status: "active", kind: "webhook" }] });
       if (path === "/app/")
         return text(
-          '<meta name="viewport" content="width=device-width"><div id="root"></div><script type="module"></script>',
+          '<meta name="viewport" content="width=device-width"><meta name="kumiro-ui" content="v7"><div id="root"></div><script type="module"></script>',
           "text/html",
         );
       throw new Error("unexpected request");
@@ -416,7 +421,7 @@ test("all five probes run offline, partial product evidence stays blocked", asyn
   assert.ok(
     one.evidence.discord && one.evidence.coding && one.evidence.connector && one.evidence.a2a_card,
   );
-  assert.ok(three.evidence.search && four.evidence.content && five.evidence.shell_only);
+  assert.ok(three.evidence.search && four.evidence.content && five.evidence.v7_build);
   assert.deepEqual(
     two.evidence.metrics.map((m) => m.p95_ms),
     [9999, 9999, 9999, 14999],
@@ -508,7 +513,7 @@ test("only first actual seen for exact event, sequence and employee counts", () 
   tracker.accept(receipt(1, agents.push, 60));
   tracker.accept(receipt(1, agents.push, 600, "done"));
   assert.equal(tracker.summary()[0].p95_ms, 50);
-  assert.equal(tracker.complete(), false);
+  assert.equal(tracker.settled(), false);
 });
 
 test("missing or malformed receipts, replay, failed and rejected sessions fail closed", async () => {
@@ -583,7 +588,7 @@ test("identity, mode, cross-version approvals, DAG and chat fixtures are checked
   data.bridges[0].room_id = id("room", 2);
   data.snapshot.presence[2].delivery_mode = "manual";
   data.task.blocked_by = [];
-  data.details[id("task", 3)].approvals[0].artifact_version = 1;
+  data.details[id("art", 1)].approved_version = 2;
   io.override = (path) => path === "/app/" && text("<html></html>", "text/html");
   const report = await collect(env, io);
   assert.deepEqual(
@@ -592,11 +597,30 @@ test("identity, mode, cross-version approvals, DAG and chat fixtures are checked
       "telegram_inbound",
       "hosted_runner_membership_or_mode",
       "board_fixture",
-      "screenwriting_version_review_approval",
+      "screenwriting_approval",
       "missing_console_shell",
     ],
   );
   assert.equal(io.url, undefined);
+});
+
+test("a mismatched review and a classic console cannot stand in for V7 evidence", async () => {
+  const { io, data } = mock();
+  const { title, type, regions, versions } = data.details[env.G7_DESIGN_ID];
+  const version = { ...versions[0], reviewed_by: agents.bridge };
+  data.details[env.G7_DESIGN_ID].proposals[1].actor_id = agents.bridge;
+  io.override = (path) => {
+    if (path.endsWith(`${env.G7_DESIGN_ID}/versions/1`))
+      return json({ title, type, regions, version });
+    if (path === "/app/")
+      return text(
+        '<meta name="viewport" content="width=device-width"><div id="root"></div><script type="module"></script>',
+        "text/html",
+      );
+  };
+  const { gates } = await collect(env, io);
+  assert.equal(gates[3].error, "design_version_review_approval");
+  assert.equal(gates[4].error, "missing_v7_build");
 });
 
 test("operations require matching cost totals, runner approval and notification settings", async () => {
