@@ -1,4 +1,4 @@
-import { specialistRegions, type FileRef } from "@ai-company/domain";
+import { artifactObjectKey, specialistRegions, type FileRef } from "@ai-company/domain";
 import { ArtifactError, check, conflict, type Region } from "./artifact-draft";
 import type { ArtifactSnapshot, CollaborationActor } from "./collaboration";
 
@@ -12,7 +12,13 @@ type Asset = FileRef & {
 
 // Resolve immutable references together. Never accept storage keys, media types or
 // agent attribution supplied by a draft. A missing or foreign file looks identical.
-export async function designBoard(db: D1Database, actor: CollaborationActor, regions: Region[]) {
+export async function designBoard(
+  db: D1Database,
+  bucket: R2Bucket,
+  actor: CollaborationActor,
+  regions: Region[],
+  version?: ArtifactSnapshot["version"],
+) {
   const board = specialistRegions("design", regions);
   check(board?.type === "design");
   const key = (file: FileRef) => `${file.artifact_id}:${file.version}`;
@@ -30,12 +36,20 @@ export async function designBoard(db: D1Database, actor: CollaborationActor, reg
     )
     .bind(JSON.stringify([...refs.values()]), actor.orgId, actor.roomId)
     .all<Asset>();
-  const assets = new Map(rows.results.map((asset) => [key(asset), asset]));
-  if (assets.size !== refs.size) throw new ArtifactError(404, "FILE_NOT_FOUND");
-  const resolve = (file: FileRef) => assets.get(key(file))!;
+  // D1 metadata can outlive the object. Probe only distinct, room-scoped versions.
+  const assets = new Map<string, Asset>();
+  await Promise.all(
+    rows.results.map(async (asset) => {
+      const path = artifactObjectKey(actor.orgId, actor.roomId, asset.artifact_id, asset.version);
+      if (await bucket.head(path)) assets.set(key(asset), asset);
+    }),
+  );
+  const approved = version?.approved_by && version.review === "PASS";
+  if (!approved && assets.size !== refs.size) throw new ArtifactError(404, "FILE_NOT_FOUND");
+  const resolve = (file: FileRef) => assets.get(key(file)) ?? { ...file, missing: true as const };
   return board.cards.map((card) => {
     const image = resolve(card.image);
-    check(image.media_type.startsWith("image/"), "IMAGE_REQUIRED");
+    check("missing" in image || image.media_type.startsWith("image/"), "IMAGE_REQUIRED");
     return { ...card, image, attachments: card.attachments.map(resolve) };
   });
 }

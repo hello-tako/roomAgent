@@ -255,7 +255,7 @@ export class Collaboration {
       version,
       regions,
       ...(draft.type === "design"
-        ? { cards: await designBoard(this.db, this.actor, regions) }
+        ? { cards: await designBoard(this.db, this.bucket, this.actor, regions, version) }
         : {}),
       ...(draft.type === "content" ? { publications: publications(this.sql, draft.id, n) } : {}),
       type: draft.type,
@@ -276,7 +276,7 @@ export class Collaboration {
     if (latest && this.version(id, latest).seq === seq) return replay(latest);
     const regions = materialize(restore(new Uint8Array(state)));
     validate(draft.type, regions);
-    if (draft.type === "design") await designBoard(this.db, this.actor, regions);
+    if (draft.type === "design") await designBoard(this.db, this.bucket, this.actor, regions);
     const sha256 = await digest(state);
     // Conditional, content-addressed writes are retryable even after a lost ACK.
     // R2 validates the supplied checksum. Never advance SQLite on write failure.

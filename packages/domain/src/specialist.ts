@@ -3,7 +3,7 @@ import { isId } from "./ids";
 export type Scene = {
   heading: string;
   action: string;
-  dialogue: { character: string; line: string }[];
+  dialogue: { character: string; parenthetical?: string; line: string }[];
 };
 export type FileRef = { artifact_id: string; version: number };
 export type DesignCard = {
@@ -28,12 +28,17 @@ function scene(v: unknown): v is Scene {
   return (
     fields(v, ["heading", "action", "dialogue"]) &&
     line(v.heading, 180) &&
-    line(v.action, 4000) &&
+    typeof v.action === "string" &&
+    v.action.length <= 4000 &&
+    line(v.action.replace(/\r?\n/g, " "), 4000) &&
     Array.isArray(v.dialogue) &&
     v.dialogue.length <= 128 &&
     v.dialogue.every(
       (d: unknown) =>
-        fields(d, ["character", "line"]) && line(d.character, 80) && line(d.line, 2000),
+        fields(d, ["character", "parenthetical", "line"]) &&
+        line(d.character, 80) &&
+        (d.parenthetical === undefined || line(d.parenthetical, 240)) &&
+        line(d.line, 2000),
     )
   );
 }
@@ -56,6 +61,7 @@ function figma(v: unknown): boolean {
     /^https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\/[A-Za-z0-9_-]+(?:[/?#][^\s\\]*)?$/u.test(
       v,
     ) &&
+    !/%(?:2f|22|27|3c|3e)|["'<>]/i.test(v) &&
     !/\/(?:\.|%2e){1,2}(?:[/?#]|$)/i.test(v)
   );
 }
@@ -123,14 +129,24 @@ export function specialistRegions(type: string, regions: readonly Region[]) {
   return null;
 }
 
+function fountainText(text: string): string {
+  // Escaping the star alone leaves a literal */ for comment scanners.
+  return text.trim().replace(/[\\*_[\]]|(?<=\*)\//g, "\\$&");
+}
+
 export function fountain(title: string, scenes: Scene[]): string {
-  const blocks = ["Title: " + title.replace(/\s+/g, " ").trim()];
+  const blocks = ["Title: " + fountainText(title.replace(/\s+/g, " "))];
   for (const s of scenes) {
-    const heading = s.heading.trim().toUpperCase();
+    const heading = fountainText(s.heading.toUpperCase());
     blocks.push(/^(INT|EXT|INT\.\/EXT|I\/E|EST)\. /u.test(heading) ? heading : `.${heading}`);
-    blocks.push(`!${s.action.trim()}`);
-    for (const d of s.dialogue)
-      blocks.push(`@${d.character.trim().toUpperCase()}\n${d.line.trim()}`);
+    for (const paragraph of s.action.split(/\r?\n/)) {
+      if (paragraph.trim()) blocks.push(`!${fountainText(paragraph)}`);
+    }
+    for (const d of s.dialogue) {
+      const cue = `@${fountainText(d.character.toUpperCase())}`;
+      const direction = d.parenthetical ? `(${fountainText(d.parenthetical)})\n` : "";
+      blocks.push(`${cue}\n${direction}${fountainText(d.line)}`);
+    }
   }
   return blocks.join("\n\n") + "\n";
 }
