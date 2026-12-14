@@ -646,7 +646,8 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       roomId: room.id,
       body: "Four",
       idempotencyKey: "g2_run_4",
-      mentionsJson: JSON.stringify([emp.id]),
+      // Both jobs below must be eligible before their respective spending checks.
+      mentionsJson: JSON.stringify([emp.id, emp2.id]),
     });
     expect(
       (

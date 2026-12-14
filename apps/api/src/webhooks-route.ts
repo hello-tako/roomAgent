@@ -1096,6 +1096,7 @@ export function registerWebhookRoutes(app: ApiApp): void {
       actorType: "human",
       actorId: hook.created_by,
       body: `[${hook.name}] ${text}`.slice(0, 2000),
+      messagePrefix: `[${hook.name}] `,
       idempotencyKey,
     });
     if (posted.decision !== "ALLOW" || !posted.event) {

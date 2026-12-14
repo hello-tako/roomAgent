@@ -1,5 +1,5 @@
 import { authorizeRoomAction } from "./room-approvals";
-import { redactSecrets, sha256Hex } from "@ai-company/domain";
+import { redactSecrets, resolveRoomMentions, sha256Hex } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Hono } from "hono";
 import { resolveEntitlement, type Entitlement } from "./entitlements";
@@ -379,6 +379,26 @@ export async function executeHostedRunnerJob(
     ...(beforeSeq != null ? { beforeSeq } : {}),
   });
   if (hist.decision !== "ALLOW") return { outcome: "skipped" as const };
+  // Retries and approval resumes must respect the stored audience, even if a job
+  // was queued before targeting was fixed. Daily summaries have no message trigger.
+  if (job.trigger_seq > 0) {
+    const trigger = hist.events.find(
+      (e) => e.seq === job.trigger_seq && e.type === "message.created",
+    );
+    const raw = trigger?.data.mentions_json;
+    let audience: unknown;
+    try {
+      audience =
+        typeof raw === "string"
+          ? JSON.parse(raw)
+          : resolveRoomMentions(String(trigger?.data.body ?? job.body), []);
+    } catch {
+      audience = [];
+    }
+    if (audience !== null && (!Array.isArray(audience) || !audience.includes(job.employee_id))) {
+      return { outcome: "skipped" as const, reason: "NOT_ADDRESSED" };
+    }
+  }
   const lines = hist.events
     .filter((e) => e.type === "message.created" && typeof e.data.body === "string")
     .map((e) => `[seq ${e.seq} ${String(e.data.actor_id ?? "")}]: ${String(e.data.body)}`);

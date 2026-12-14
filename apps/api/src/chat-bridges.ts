@@ -1,4 +1,4 @@
-import { isId, mentionsEmployee, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Hono } from "hono";
 import {
   backoffDelaySeconds,
@@ -29,7 +29,7 @@ const SQL = {
   getHook: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, allow_agent_trigger, status FROM chat_app_bridges WHERE id = ? AND platform = ? AND status = 'active'`,
   listRoom: `SELECT id, room_id, employee_id, platform, external_channel_id, bot_token_hint, allow_agent_trigger, status, created_at, updated_at FROM chat_app_bridges WHERE org_id = ? AND room_id = ? ORDER BY created_at DESC`,
   memOk: `SELECT 1 AS ok FROM room_memberships WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
-  activeRoomEmps: `SELECT m.employee_id, e.display_name FROM room_memberships m JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'`,
+
   delBridge: `DELETE FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND id = ?`,
   upsert: `INSERT INTO chat_app_bridges (id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, bot_token_hint, allow_agent_trigger, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, platform, external_channel_id, employee_id) DO UPDATE SET room_id = excluded.room_id, bot_token_enc = excluded.bot_token_enc, webhook_secret_enc = excluded.webhook_secret_enc, bot_token_hint = excluded.bot_token_hint, allow_agent_trigger = excluded.allow_agent_trigger, status = 'active', updated_at = excluded.updated_at RETURNING id`,
   claimInbound: `INSERT OR IGNORE INTO chat_bridge_inbound_messages (org_id, bridge_id, platform, external_message_id, room_seq, created_at) VALUES (?, ?, ?, ?, NULL, ?)`,
@@ -505,12 +505,6 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
 
     const digest = await sha256Hex(`${b.id}:${parsed.externalId}`);
     const idempotencyKey = `chb_${digest.slice(0, 40)}`;
-    const activeEmps = await c.env.DB.prepare(SQL.activeRoomEmps)
-      .bind(b.org_id, b.room_id)
-      .all<{ employee_id: string; display_name: string }>();
-    const mentions = (activeEmps.results ?? [])
-      .filter((m) => mentionsEmployee(parsed.text, m.employee_id, m.display_name))
-      .map((m) => m.employee_id);
     const stub = c.env.ROOM.getByName(`room:${b.org_id}:${b.room_id}`);
     let posted: Awaited<ReturnType<typeof stub.postExternalBridgeMessage>>;
     try {
@@ -524,7 +518,6 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
         allowAgentTrigger: Boolean(b.allow_agent_trigger),
         body: `[${platform}/${parsed.sender}]: ${parsed.text}`.slice(0, 1950),
         idempotencyKey,
-        ...(mentions.length > 0 ? { mentionsJson: JSON.stringify(mentions) } : {}),
       });
     } catch {
       await c.env.DB.prepare(SQL.releaseInbound)

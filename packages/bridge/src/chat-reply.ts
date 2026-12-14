@@ -1,4 +1,4 @@
-import { mentionsEmployee } from "@ai-company/domain";
+import { mentionsEmployee, resolveRoomMentions } from "@ai-company/domain";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ const MANAGER_ROLES = new Set(["owner", "manager", "admin"]);
 
 export interface ShouldReplyInput {
   body: string;
+  mentions?: readonly string[];
   actorType: string;
   actorId: string;
   actorRole?: string;
@@ -30,21 +31,25 @@ export interface ShouldReplyInput {
   trigger: "mention" | "all";
 }
 
-function isMentioned(
-  input: Pick<ShouldReplyInput, "body" | "employeeId" | "displayName">,
-): boolean {
-  return mentionsEmployee(input.body, input.employeeId, input.displayName);
-}
-
 export function shouldReplyToRoomMessage(input: ShouldReplyInput): boolean {
   if (!input.body.trim() || input.actorType === "system") return false;
   if (input.actorType === "employee" && input.actorId === input.employeeId) return false;
+
+  // room_wait replays the entire room, even if the agent stream was targeted.
+  const addressed =
+    input.mentions ??
+    resolveRoomMentions(input.body, [
+      { id: input.employeeId, displayName: input.displayName ?? "" },
+    ]);
+  if (addressed !== null && !addressed.includes(input.employeeId)) return false;
+  const mentioned =
+    addressed !== null || mentionsEmployee(input.body, input.employeeId, input.displayName);
 
   if (input.actorType === "external_chat") {
     if (input.bridgeAllowAgentTrigger !== true || input.allowExternalChatTrigger !== true) {
       return false;
     }
-    return input.trigger === "all" ? true : isMentioned(input);
+    return input.trigger === "all" || mentioned;
   }
 
   if (input.actorType === "human") {
@@ -52,7 +57,7 @@ export function shouldReplyToRoomMessage(input: ShouldReplyInput): boolean {
       const role = input.actorRole?.trim().toLowerCase() ?? "";
       if (!MANAGER_ROLES.has(role)) return false;
     }
-    return input.trigger === "all" ? true : isMentioned(input);
+    return input.trigger === "all" || mentioned;
   }
 
   if (input.actorType === "employee") {
@@ -60,7 +65,7 @@ export function shouldReplyToRoomMessage(input: ShouldReplyInput): boolean {
     const depth = input.replyDepth ?? 1;
     if (depth >= maxDepth) return false;
     // Never auto-reply to another agent under trigger="all"; require explicit mention.
-    return isMentioned(input);
+    return mentioned;
   }
 
   return false;

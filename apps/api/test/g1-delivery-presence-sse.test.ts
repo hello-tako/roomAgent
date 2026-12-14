@@ -104,6 +104,243 @@ async function seed(title: string, names: string[]) {
   return { org, store, owner, room, tok, agents, stub, post, base };
 }
 
+describe("B1 room mention routing", () => {
+  async function fixture() {
+    const s = await seed("placeholder-routing", [
+      "placeholder Runner",
+      "placeholder Push",
+      "placeholder Stream",
+    ]);
+    const [runner, push, stream] = s.agents.map((a) => a.emp.id) as [string, string, string];
+    await env.DB.prepare(
+      `INSERT INTO hosted_agent_runners (id,org_id,employee_id,provider,model,api_key_enc,api_key_hint,system_prompt,max_tokens,monthly_budget_cents,status,created_by_user_id,created_at,updated_at)
+      VALUES (?,?,?,'openai','placeholder-model','placeholder-value','placeholder-hint','',500,1000,'active',?,datetime('now'),datetime('now'))`,
+    )
+      .bind(crypto.randomUUID(), s.org.id, runner, s.owner.actorId)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO agent_push_targets (id,org_id,employee_id,kind,url,signing_secret,status,created_by_user_id,created_at,updated_at)
+      VALUES (?,?,?,'webhook','https://placeholder-agent.test','placeholder-value','active',?,datetime('now'),datetime('now'))`,
+    )
+      .bind(crypto.randomUUID(), s.org.id, push, s.owner.actorId)
+      .run();
+    const jobs: string[] = [],
+      streams: string[] = [];
+    // Observe the room's own bindings. Replacing the HTTP worker's queue misses DO sends.
+    await runInDurableObject(s.stub, (room) => {
+      const original = room["env"];
+      Object.defineProperty(room, "env", {
+        configurable: true,
+        value: Object.create(original, {
+          AGENT_DELIVERY: {
+            value: {
+              send: async (job: { kind: string; employee_id: string }) => {
+                jobs.push(`${job.kind}:${job.employee_id}`);
+              },
+            },
+          },
+          AGENT: {
+            value: {
+              getByName: (name: string) => ({
+                snapshot: (input: { orgId: string; employeeId: string }) =>
+                  original.AGENT.getByName(name).snapshot(input),
+                pushStreamEvent: async (frame: { type: string; employeeId: string }) => {
+                  if (frame.type === "room.message") streams.push(frame.employeeId);
+                },
+              }),
+            },
+          },
+        }),
+      });
+    });
+    const recipients = async (seq: number) =>
+      (await s.stub.listDeliveries({ ...s.owner, ...s.base, seq })).deliveries
+        .map((d) => d.employeeId)
+        .sort();
+    return { ...s, runner, push, stream, jobs, streams, recipients };
+  }
+
+  it.each(["console", "REST human", "REST employee"])(
+    "%s queues only the addressed runner and excludes other agent streams",
+    async (route) => {
+      const s = await fixture();
+      const consolePost = route === "console";
+      const path = `${consolePost ? `/orgs/${s.org.id}` : "/v1"}/rooms/${s.room.id}/messages`;
+      let gateway = s.agents[2]!.pat;
+      if (route === "REST human") {
+        gateway = `kmr_at_${await sha256Hex(`placeholder-${s.org.id}`)}`;
+        await env.DB.prepare(
+          `INSERT INTO gateway_tokens (id,org_id,actor_type,actor_id,token_kind,name,token_hash,token_prefix,scopes_json,created_by_user_id,created_at)
+          VALUES (?,?,'human',?,'oauth_access','placeholder-human',?,?,'["room.message.send"]',?,datetime('now'))`,
+        )
+          .bind(
+            crypto.randomUUID(),
+            s.org.id,
+            s.owner.actorId,
+            await sha256Hex(gateway),
+            gateway.slice(0, 12),
+            s.owner.actorId,
+          )
+          .run();
+      }
+      const response = await api(
+        v7(),
+        path,
+        consolePost ? s.tok : gateway,
+        "POST",
+        consolePost
+          ? { body: "@PLACEHOLDER-runner, placeholder-text" }
+          : { text: "(@placeholder RUNNER) `@placeholder-push`" },
+        { "x-idempotency-key": "placeholder-route" },
+      );
+      expect(response.status).toBe(201);
+      const result = await response.json<{ event?: { seq: number }; seq: number }>();
+      const seq = result.event?.seq ?? result.seq;
+      expect.soft(s.jobs).toEqual([`v7_hosted_runner:${s.runner}`]);
+      expect.soft(s.streams).toEqual([s.runner]);
+      expect.soft(await s.recipients(seq)).toEqual([s.runner]);
+      const message = (await s.stub.history({ ...s.owner, ...s.base })).events.find(
+        (e) => e.seq === seq,
+      );
+      expect(message?.data.mentions_json).toBe(JSON.stringify([s.runner]));
+    },
+  );
+
+  it("never widens unknown, cross-organization, muted or reserved addresses", async () => {
+    const s = await fixture();
+    const other = await createStudio("placeholder-other");
+    const outsider = await hire(other.store, other.org.id, "placeholder-away");
+    await s.stub.applyControl({
+      ...s.owner,
+      ...s.base,
+      action: "mute_agent",
+      employeeId: s.runner,
+    });
+    for (const body of [
+      "@placeholder-away",
+      `@${outsider.id}`,
+      "@all",
+      "@HERE",
+      "@placeholder-runner",
+    ]) {
+      const result = await s.stub.postMessage({
+        ...s.owner,
+        ...s.base,
+        body,
+        idempotencyKey: crypto.randomUUID(),
+      });
+      expect(result.decision).toBe("ALLOW");
+      expect.soft(await s.recipients(result.event!.seq)).toEqual([]);
+    }
+    expect.soft(s.jobs).toEqual([]);
+    expect(s.streams).toEqual([]);
+  });
+
+  it("keeps a missed explicit mention from escalating to a paid runner", async () => {
+    const s = await fixture();
+    await s.stub.configureSla({ ...s.owner, ...s.base, autoReassign: true, seenSlaSeconds: 15 });
+    for (const [actorId, deliveryMode] of [
+      [s.stream, "stream"],
+      [s.runner, "hosted_runner"],
+    ] as const) {
+      await s.stub.heartbeat({
+        ...s.base,
+        actorType: "employee",
+        actorId,
+        deliveryMode,
+        state: "online",
+      });
+    }
+    await s.stub.postMessage({
+      ...s.base,
+      ...s.owner,
+      body: "@placeholder-stream",
+      idempotencyKey: "placeholder-sla",
+    });
+    expect(await s.stub.checkDeliverySla({ ...s.base, nowMs: Date.now() + 20_000 })).toEqual({
+      breached: 1,
+      reassigned: 0,
+    });
+    expect(s.jobs).toEqual([]);
+    expect(s.streams).toEqual([s.stream]);
+  });
+
+  it("suppresses agent streams when the published turn pauses the room", async () => {
+    const s = await fixture();
+    const { event } = await s.stub.postMessage({
+      ...s.owner,
+      ...s.base,
+      body: "@placeholder-unknown",
+      idempotencyKey: "placeholder-paused",
+    });
+    await runInDurableObject(s.stub, async (room) => {
+      await room["pushRoomMessageToMembers"](
+        s.org.id,
+        s.room.id,
+        "employee",
+        s.stream,
+        { ...event!, data: { body: "@placeholder-runner", agent_turn_paused: true } },
+        [s.runner],
+      );
+    });
+    expect(s.streams).toEqual([]);
+  });
+
+  it("preserves ordinary human fanout and idempotency", async () => {
+    const s = await fixture();
+    const input = {
+      ...s.owner,
+      ...s.base,
+      body: "placeholder-chat",
+      idempotencyKey: "placeholder-duplicate",
+    };
+    const first = await s.stub.postMessage(input);
+    expect((await s.stub.postMessage(input)).duplicate).toBe(true);
+    const all = [s.runner, s.push, s.stream].sort();
+    expect(await s.recipients(first.event!.seq)).toEqual(all);
+    expect(s.streams.sort()).toEqual(all);
+    expect(s.jobs.sort()).toEqual([`v7_hosted_runner:${s.runner}`, `v7_push_delivery:${s.push}`]);
+  });
+
+  it("merges MCP aliases with validated explicit IDs and ignores code and email", async () => {
+    const s = await fixture();
+    const response = await mcp(v7(), s.agents[2]!.pat, "room_say", {
+      room_id: s.room.id,
+      text: "@placeholder-Runner placeholder@placeholder-push.test ```\n@placeholder Push\n```",
+      mentions: ["placeholder-Runner", `emp_${"0".repeat(32)}`],
+      idempotency_key: "placeholder-mcp",
+    });
+    const result = await response.json<{ result: { structuredContent: { mentions: string[] } } }>();
+    expect.soft(result.result.structuredContent.mentions).toEqual([s.runner]);
+    expect.soft(s.jobs).toEqual([`v7_hosted_runner:${s.runner}`]);
+    expect(s.streams).toEqual([s.runner]);
+  });
+
+  it("respects external trigger opt-in and ignores the decorated sender", async () => {
+    const s = await fixture();
+    const input = {
+      ...s.base,
+      bridgeId: "placeholder-bridge",
+      employeeId: s.stream,
+      platform: "discord" as const,
+      externalSender: "@placeholder-push",
+      body: "[discord/@placeholder-push]: @placeholder-RUNNER",
+    };
+    for (const allowAgentTrigger of [false, true]) {
+      const result = await s.stub.postExternalBridgeMessage({
+        ...input,
+        allowAgentTrigger,
+        idempotencyKey: crypto.randomUUID(),
+      });
+      expect
+        .soft(await s.recipients(result.event!.seq))
+        .toEqual(allowAgentTrigger ? [s.runner] : []);
+    }
+    expect.soft(s.jobs).toEqual([`v7_hosted_runner:${s.runner}`]);
+    expect(s.streams).toEqual([s.runner]);
+  });
+});
+
 describe("G1: Delivery receipts, presence heartbeat, SLA, room_wait 50s & SSE", () => {
   it("gates REST, GET/DELETE /mcp, MCP tools, and RoomDO (deliveries, SLA, decay, WS) when V7=0", async () => {
     const { org, owner, room, agents, base } = await seed("G1 Gate", ["GateBot"]);

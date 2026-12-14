@@ -107,6 +107,24 @@ async function setup() {
   };
 }
 
+it("skips a delayed job when the stored message excludes this runner", async () => {
+  const s = await setup();
+  await s.configure();
+  const { event } = await s.stub.postMessage({
+    ...s.owner,
+    roomId: s.roomId,
+    body: "@here",
+    idempotencyKey: "placeholder-here",
+  });
+  const result = await s.run({
+    ...s.job,
+    trigger_seq: event!.seq,
+    trigger_event_id: event!.event_id,
+  });
+  expect(result.outcome).toBe("skipped");
+  expect(s.provider).not.toHaveBeenCalled();
+});
+
 it("isolates budget and usage by org, room membership and V7 gate", async () => {
   const a = await setup(),
     b = await setup();
