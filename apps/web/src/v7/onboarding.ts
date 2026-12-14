@@ -19,6 +19,14 @@ export async function readSeats(org: string) {
   return employees.filter((employee) => employee.status !== "suspended");
 }
 
+function clearMarker(slot: string) {
+  try {
+    window.sessionStorage.removeItem(slot);
+  } catch {
+    // Storage can become unavailable while a request is in flight.
+  }
+}
+
 // Preserve the server's idempotency key across a reload while a write is in flight.
 // Only successful writes clear it. The room and employee lists remain authoritative.
 async function retryable<T>(scope: string, fallback: string, write: (key: string) => Promise<T>) {
@@ -32,7 +40,7 @@ async function retryable<T>(scope: string, fallback: string, write: (key: string
     return write(key);
   }
   const result = await write(key);
-  window.sessionStorage.removeItem(slot);
+  clearMarker(slot);
   return result;
 }
 
@@ -57,8 +65,10 @@ export async function connectSeat(
   const scope = `${org}.${room}.agent`;
   const slot = `kumiro.connect.${scope}`;
   let pending: string | null = null;
+  let pendingId: string | null = null;
   try {
     pending = window.sessionStorage.getItem(slot);
+    if (seat && pending) pendingId = window.sessionStorage.getItem(`${slot}.id`);
   } catch {
     // If storage is disabled, the form can still reuse its selected seat.
   }
@@ -73,17 +83,11 @@ export async function connectSeat(
         }
       }),
     ));
-  if (seat && pending && window.sessionStorage.getItem(`${slot}.id`) === agent.id) {
+  if (seat && pending && pendingId === agent.id) {
     await finishOnboardingAgent(org, agent.id, pending);
-    window.sessionStorage.removeItem(slot);
+    clearMarker(slot);
   }
-  if (!seat || pending) {
-    try {
-      window.sessionStorage.removeItem(`${slot}.id`);
-    } catch {
-      /* Storage may be blocked. */
-    }
-  }
+  if (!seat || pending) clearMarker(`${slot}.id`);
   // A failed membership request must retry membership using this exact seat.
   remember(agent);
   await addRoomMember(org, room, agent.id);

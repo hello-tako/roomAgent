@@ -6,6 +6,7 @@ import { ApiError, getRoom, listRoomEvents, normalizeRoomEvent, requestJson } fr
 import { getStoredSession } from "../api/session";
 import { useRoomSocket, type RoomSocketStatus } from "../console/useRoomSocket";
 import { I18nProvider } from "../shared/i18n";
+import Room from "../v7/Room";
 import Studio from "../v7/Studio";
 
 vi.mock(import("../api/kumiro"), async (original) => ({
@@ -114,6 +115,34 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.resetAllMocks();
+});
+
+it("calls only the latest room refresh on focus after a rerender", async () => {
+  vi.mocked(useRoomSocket).mockReturnValue({ status: "live", reconnectNow: vi.fn() });
+  const show = (refresh: () => void) =>
+    act(async () => {
+      root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <Room
+              detail={detail}
+              session={getStoredSession()!}
+              refresh={refresh}
+              onLiveChange={vi.fn()}
+            />
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+  const previous = vi.fn();
+  const latest = vi.fn();
+  await show(previous);
+  await show(latest);
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(previous).not.toHaveBeenCalled();
+  expect(latest).toHaveBeenCalledOnce();
 });
 
 it("names the chat log and composer independently of the placeholder", async () => {

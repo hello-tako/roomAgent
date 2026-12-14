@@ -172,6 +172,40 @@ it("retries just membership after partial creation, then switches apps without s
   ]);
 });
 
+it("opts in to translation only on the Studio root", async () => {
+  const view = await open();
+  const translated = view.all().filter((node) => node.attributes.translate === "yes");
+  expect(translated.map((node) => node.attributes.class)).toEqual(["v7"]);
+});
+
+it.each(["read", "cleanup"])(
+  "keeps connecting when storage fails during resume %s",
+  async (phase) => {
+    seats.mockImplementation(() => page([agent]));
+    const view = await open(`${url}/connect`);
+    const slot = `kumiro.connect.placeholder-org.${room.id}.agent`;
+    storage.set(slot, "pending-key");
+    storage.set(`${slot}.id`, agent.id);
+    if (phase === "read") {
+      window.sessionStorage.getItem = (key) => {
+        if (key === `${slot}.id`) throw new Error("Storage blocked");
+        return storage.get(key) ?? null;
+      };
+    } else {
+      window.sessionStorage.removeItem = () => {
+        throw new Error("Storage blocked");
+      };
+    }
+    await view.click("Claude");
+    expect(post.mock.calls.map(([path]) => path)).toEqual([
+      ...(phase === "cleanup"
+        ? [`/employees/${agent.id}/roles`, `/employees/${agent.id}/runtime-bindings`]
+        : []),
+      `/rooms/${room.id}/members`,
+    ]);
+  },
+);
+
 it("resumes only the partially prepared agent after a reload", async () => {
   post
     .mockReturnValueOnce(Response.json(room))

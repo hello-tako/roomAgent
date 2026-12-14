@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { listRoomEvents, postRoomMessage, requestJson, type RoomEvent } from "../api/kumiro";
 import type { StoredSession } from "../api/session";
@@ -75,10 +75,11 @@ export default function Room({
     onLiveChange(live);
     return () => onLiveChange(false);
   }, [live, onLiveChange]);
+  const onFocus = useEffectEvent(refreshRoom);
   useEffect(() => {
     // Metadata edits and draft proposals don't always emit a socket event.
-    window.addEventListener("focus", refreshRoom);
-    return () => window.removeEventListener("focus", refreshRoom);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, []);
   const tasks = board.data?.tasks ?? [];
   const done = tasks.filter((x) => x.status === "COMPLETED").length;
