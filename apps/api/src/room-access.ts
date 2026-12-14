@@ -52,7 +52,8 @@ export async function roomAccess(
   if (actorType === "employee" ? !row.joined : !isOwner && !(row.active && row.role))
     return denied();
   const role = isOwner ? "owner" : (row.role ?? "member");
-  if (role === "agent_readonly" && scope !== "room.read" && scope !== "task.read") return denied();
+  if (role === "agent_readonly" && !["room.read", "task.read", "artifact.read"].includes(scope))
+    return denied();
   const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType,

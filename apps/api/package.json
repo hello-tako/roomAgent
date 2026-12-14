@@ -19,6 +19,7 @@
     "@ai-company/task": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "hono": "4.10.7",
+    "yjs": "^13.6.33",
     "zod": "3.25.76"
   },
   "devDependencies": {
@@ -26,7 +27,6 @@
     "@types/node": "22.19.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.11",
-    "wrangler": "^4.148.0",
-    "yjs": "^13.6.33"
+    "wrangler": "^4.148.0"
   }
 }
