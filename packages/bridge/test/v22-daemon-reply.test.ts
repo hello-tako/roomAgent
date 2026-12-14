@@ -9,6 +9,7 @@ import {
   renderLaunchdPlist,
   renderSystemdUnit,
   RoomReplyGuard,
+  runAgentProcess,
   runChatReplyTurn,
   runCli,
   shouldReplyToRoomMessage,
@@ -17,6 +18,125 @@ import {
 const tempDirs: string[] = [];
 afterEach(() => {
   for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+describe("B2 chat reply output", () => {
+  const diagnostic = "placeholder-stderr-only: Bearer placeholder-private";
+  const fallback = "The local agent couldn't produce a reply.";
+
+  async function turn({
+    stdout = "",
+    stderr = diagnostic,
+    exitCode = 0,
+    throwAt,
+  }: {
+    stdout?: string;
+    stderr?: string;
+    exitCode?: number;
+    throwAt?: "runner" | "send";
+  }) {
+    const dir = mkdtempSync(join(process.cwd(), "placeholder-reply-"));
+    tempDirs.push(dir);
+    const says: string[] = [];
+    const acks: { status: string; detail?: string }[] = [];
+    let log = "";
+    const result = await runChatReplyTurn({
+      roomId: "placeholder-room",
+      seq: 1,
+      senderId: "placeholder-sender",
+      body: "placeholder-question",
+      employeeId: "placeholder-agent",
+      agentTemplate: DEFAULT_AGENTS.claude!,
+      cwd: dir,
+      promptDir: dir,
+      timeoutMs: 5000,
+      secrets: ["placeholder-redact"],
+      client: {
+        roomAck: async (input) => {
+          acks.push(input);
+          return { ok: true, status: input.status };
+        },
+        roomHeartbeat: async () => ({ ok: true, state: "online" }),
+        roomSay: async ({ text }) => {
+          says.push(text);
+          if (throwAt === "send") throw new Error(diagnostic);
+          return { seq: 2, event_id: "placeholder-event" };
+        },
+      },
+      runProcess: async (options) => {
+        // Supply fixtures through stdin so the command header cannot satisfy log assertions.
+        const res = await runAgentProcess({
+          ...options,
+          command: process.execPath,
+          env: {},
+          args: [
+            "-e",
+            `const data = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+             process.stderr.write(data.stderr);
+             process.stdout.write(data.stdout);
+             process.exitCode = data.exitCode;`,
+          ],
+          stdinContent: JSON.stringify({ stdout, stderr, exitCode }),
+        });
+        log = readFileSync(res.logFilePath, "utf8");
+        if (throwAt === "runner") throw new Error(diagnostic);
+        return res;
+      },
+    });
+    expect(readdirSync(dir)).toEqual([]);
+    expect(JSON.stringify({ says, acks, result })).not.toContain("placeholder-stderr-only");
+    return { says, acks, result, log };
+  }
+
+  it("publishes only stdout while retaining redacted diagnostics in the local log", async () => {
+    const { says, result, log } = await turn({ stdout: "placeholder-answer" });
+    expect(log).toContain("placeholder-stderr-only: Bearer [REDACTED]");
+    expect(log).toContain("placeholder-answer");
+    expect(log).not.toContain("placeholder-private");
+    expect(says).toEqual(["placeholder-answer"]);
+    expect(result).toEqual({ replied: true });
+  });
+
+  it("removes terminal sequences and controls before redaction and the reply limit", async () => {
+    const { says } = await turn({
+      stderr: "",
+      stdout:
+        "\x1b]0;placeholder-title\x07\x1b[32mplaceholder-\x1b[0mredact\r\nhello\0\b\x7f\x85!" +
+        "a".repeat(2000),
+    });
+    expect(says).toEqual(["[REDACTED]\nhello!".padEnd(1900, "a")]);
+  });
+
+  it.each([0, 7])(
+    "sends one generic line for stderr with no usable stdout (exit %i)",
+    async (exitCode) => {
+      const { says, acks, result } = await turn({
+        exitCode,
+        stdout: exitCode ? "" : "\x1b[0m\r\n",
+      });
+      expect(says).toEqual([fallback]);
+      expect(acks.at(-1)?.status).toBe("failed");
+      expect(result).toEqual({
+        replied: false,
+        reason: exitCode ? "CLI_EXIT_7" : "EMPTY_CLI_OUTPUT",
+      });
+    },
+  );
+
+  it("keeps silent exits and partial answers from failed runs out of the room", async () => {
+    expect((await turn({ stderr: "" })).says).toEqual([]);
+    expect((await turn({ stdout: "placeholder-partial", exitCode: 7 })).says).toEqual([]);
+  });
+
+  it.each(["runner", "send"] as const)(
+    "keeps %s exception text out of failed acks and results",
+    async (throwAt) => {
+      const { says, acks, result } = await turn({ throwAt });
+      expect(says).toEqual(throwAt === "send" ? [fallback] : []);
+      expect(acks.at(-1)?.status).toBe("failed");
+      expect(result.replied).toBe(false);
+    },
+  );
 });
 
 describe("Bridge V2.2: non-interactive chat reply, hardening & service installer", () => {
@@ -380,7 +500,6 @@ describe("Bridge V2.2: non-interactive chat reply, hardening & service installer
       agentTemplate: DEFAULT_AGENTS.claude!,
       runProcess: async (options) => {
         expect(options.command).toBe("claude");
-        const { runAgentProcess } = await import("../src/runner.js");
         return runAgentProcess({
           ...options,
           command: process.execPath,
