@@ -470,7 +470,7 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const replyMaxDepth =
     parseOptionalInt(env.ROOMAGENT_REPLY_MAX_DEPTH, "ROOMAGENT_REPLY_MAX_DEPTH", 1, 5) ??
     fileData.replyMaxDepth ??
-    2;
+    4;
   const replyRateLimitPerMinute =
     parseOptionalInt(
       env.ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN,
