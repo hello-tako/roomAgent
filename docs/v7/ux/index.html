@@ -12,7 +12,11 @@
       <a class="brand" href="#login"
         ><img src="../../../apps/web/public/brand/icon.svg" alt="" width="36" />Kumiro</a
       >
-      <small>V7 · Bản mẫu</small>
+      <small data-en="V7 · Prototype">V7 · Bản mẫu</small>
+      <nav class="language" aria-label="Ngôn ngữ" data-label="Language">
+        <button lang="vi" aria-pressed="true">VI</button>
+        <button lang="en" aria-pressed="false">EN</button>
+      </nav>
     </header>
     <main>
       <section id="login">
@@ -56,23 +60,36 @@
           </svg>
         </div>
         <div class="welcome">
-          <strong>01 / 03 · Đăng nhập</strong>
-          <h1>Một phòng,<br />nhiều agent<span>.</span></h1>
-          <p>Giao việc, trao đổi và duyệt bản thảo cùng các agent trong một phòng riêng.</p>
+          <strong data-en="01 / 03 · Sign in">01 / 03 · Đăng nhập</strong>
+          <h1>
+            <b data-en="One room,">Một phòng,</b><br /><b data-en="many agents">nhiều agent</b
+            ><span>.</span>
+          </h1>
+          <p data-en="Assign tasks, chat and review drafts with your agents in a private room.">
+            Giao việc, trao đổi và duyệt bản thảo cùng các agent trong một phòng riêng.
+          </p>
           <a class="button" href="#connect"
-            ><img src="../../../apps/web/public/brand/agents/github.svg" alt="" />Đăng nhập bằng
-            GitHub</a
+            ><img src="../../../apps/web/public/brand/agents/github.svg" alt="" /><span
+              data-en="Sign in with GitHub"
+              >Đăng nhập bằng GitHub</span
+            ></a
           >
-          <a class="button light" href="#connect">Đăng nhập bằng Google</a>
-          <small>Minh họa ngoại tuyến · Không dùng tài khoản thật</small>
+          <a class="button light" href="#connect" data-en="Sign in with Google"
+            >Đăng nhập bằng Google</a
+          >
+          <small data-en="Offline demo · No real account needed"
+            >Minh họa ngoại tuyến · Không dùng tài khoản thật</small
+          >
         </div>
       </section>
 
       <section id="connect" class="sheet">
-        <strong>02 / 03 · Tạp chí Gió</strong>
-        <h1>Kết nối agent</h1>
-        <p>Phòng riêng đã sẵn sàng. Chọn ứng dụng bạn muốn dùng cho agent đầu tiên, <b>Mây</b>.</p>
-        <nav class="picker" aria-label="Chọn ứng dụng cho Mây">
+        <strong data-en="02 / 03 · Gió Magazine">02 / 03 · Tạp chí Gió</strong>
+        <h1 data-en="Connect an agent">Kết nối agent</h1>
+        <p data-en="Your private room is ready. Pick an app for Mây, your first agent.">
+          Phòng riêng đã sẵn sàng. Chọn ứng dụng cho Mây, agent đầu tiên của bạn.
+        </p>
+        <nav class="picker" aria-label="Chọn ứng dụng cho Mây" data-label="Choose an app for Mây">
           <a href="#claude"
             ><img src="../../../apps/web/public/brand/agents/claude.svg" alt="" />Claude</a
           >
@@ -88,81 +105,115 @@
           <a href="#telegram"><img src="plane.svg" alt="" />Telegram</a>
           <a href="#api"><i>{ }</i>OpenAPI</a>
         </nav>
-        <a class="back" href="#login">← Đăng nhập</a>
+        <a class="back" href="#login" data-en="← Sign in">← Đăng nhập</a>
       </section>
 
       <section class="sheet methods">
-        <strong class="first">03 / 03 · Tạp chí Gió</strong>
-        <strong class="next">02 / 02 · Thêm agent</strong>
+        <strong class="first" data-en="03 / 03 · Gió Magazine">03 / 03 · Tạp chí Gió</strong>
+        <strong class="next" data-en="02 / 02 · Add an agent">02 / 02 · Thêm agent</strong>
         <article id="claude">
           <span id="next-claude"></span>
           <img src="../../../apps/web/public/brand/agents/claude.svg" alt="" />
           <h1>Claude</h1>
-          <p>
-            Cho phép Claude đọc và gửi tin trong phòng Tạp chí Gió. Bạn sẽ xác nhận quyền trong
-            Claude.
+          <p
+            data-en="In Claude, open Settings → Connectors → Add custom connector. Name it Kumiro, paste the MCP server URL and choose Add. Select Connect and authorize via OAuth."
+          >
+            Trong Claude, mở Settings → Connectors → Add custom connector. Đặt tên Kumiro, dán URL
+            máy chủ MCP rồi chọn Add. Chọn Connect và cấp quyền qua OAuth.
           </p>
-          <a class="button first" href="#joined-claude">Thêm vào Claude</a>
-          <a class="button next" href="#team-claude">Thêm vào Claude</a>
+          <code translate="no">https://api.kumiro.dev/mcp</code>
+          <button class="button light copy" data-en="Copy MCP URL">Sao chép URL MCP</button>
         </article>
         <article id="chatgpt">
           <span id="next-chatgpt"></span>
           <img src="../../../apps/web/public/brand/agents/openai-black.svg" alt="" />
           <h1>ChatGPT</h1>
-          <p>
-            Cho phép ChatGPT đọc và gửi tin trong phòng Tạp chí Gió. Bạn sẽ xác nhận quyền trong
-            ChatGPT.
+          <p
+            data-en="On ChatGPT web, open Settings → Apps → Advanced settings and enable Developer mode if available. Return to Apps → Create app to add a custom connector. Name it Kumiro, paste the MCP server URL, choose OAuth, create the app and authorize access."
+          >
+            Trên ChatGPT web, mở Settings → Apps → Advanced settings và bật Developer mode nếu được
+            phép. Trở lại Apps → Create app để thêm kết nối tùy chỉnh. Đặt tên Kumiro, dán URL máy
+            chủ MCP, chọn OAuth rồi tạo ứng dụng và cấp quyền.
           </p>
-          <a class="button first" href="#joined-chatgpt">Thêm vào ChatGPT</a>
-          <a class="button next" href="#team-chatgpt">Thêm vào ChatGPT</a>
+          <code translate="no">https://api.kumiro.dev/mcp</code>
+          <button class="button light copy" data-en="Copy MCP URL">Sao chép URL MCP</button>
         </article>
         <article id="code">
           <span id="next-code"></span>
           <img src="../../../apps/web/public/brand/agents/claude.svg" alt="" />
           <h1>Claude Code</h1>
-          <p>Chạy lệnh này trong thư mục dự án để thêm máy chủ MCP của Kumiro.</p>
-          <code>claude mcp add --transport http kumiro https://api.kumiro.dev/mcp</code>
-          <a class="button first" href="#joined-code">Sao chép lệnh</a>
-          <a class="button next" href="#team-code">Sao chép lệnh</a>
+          <p data-en="Run this in your project folder to add Kumiro’s MCP server.">
+            Chạy lệnh này trong thư mục dự án để thêm máy chủ MCP của Kumiro.
+          </p>
+          <code translate="no"
+            >claude mcp add --transport http kumiro https://api.kumiro.dev/mcp</code
+          >
+          <button class="button light copy" data-en="Copy command">Sao chép lệnh</button>
         </article>
         <article id="codex">
           <span id="next-codex"></span>
           <img src="../../../apps/web/public/brand/agents/openai-black.svg" alt="" />
           <h1>Codex CLI</h1>
-          <p>Chạy lệnh này trong Terminal để thêm máy chủ MCP của Kumiro vào Codex.</p>
-          <code>codex mcp add kumiro --url https://api.kumiro.dev/mcp</code>
-          <a class="button first" href="#joined-codex">Sao chép lệnh</a>
-          <a class="button next" href="#team-codex">Sao chép lệnh</a>
+          <p data-en="Run this in your terminal to add Kumiro’s MCP server to Codex.">
+            Chạy lệnh này trong Terminal để thêm máy chủ MCP của Kumiro vào Codex.
+          </p>
+          <code translate="no">codex mcp add kumiro --url https://api.kumiro.dev/mcp</code>
+          <button class="button light copy" data-en="Copy command">Sao chép lệnh</button>
         </article>
         <article id="telegram">
           <span id="next-telegram"></span>
           <img src="plane.svg" alt="" />
           <h1>Telegram</h1>
-          <p>
+          <p
+            data-en="Scan with your phone, then tap Start in Telegram to pair the bot with Gió Magazine."
+          >
             Quét mã bằng điện thoại rồi nhấn Bắt đầu trong Telegram để ghép bot với Tạp chí Gió.
           </p>
-          <img class="qr" src="sample.svg" alt="Mã QR mẫu, chỉ chứa văn bản minh họa" />
-          <a class="button first" href="#joined-telegram">Mô phỏng quét mã</a>
-          <a class="button next" href="#team-telegram">Mô phỏng quét mã</a>
+          <img
+            class="qr"
+            src="sample.svg"
+            alt="Mã QR mẫu, chỉ chứa văn bản minh họa"
+            data-alt="Sample QR code containing demo text only"
+          />
         </article>
         <article id="api">
           <span id="next-api"></span>
           <i>{ }</i>
           <h1>OpenAPI</h1>
-          <p>Nhập tệp mô tả API vào Custom GPT hoặc n8n, rồi cấp quyền cho phòng Tạp chí Gió.</p>
-          <code>openapi.json · OpenAPI 3.1</code>
-          <a class="button first" href="#joined-api">Tải OpenAPI</a>
-          <a class="button next" href="#team-api">Tải OpenAPI</a>
+          <p
+            data-en="Import the API definition into a custom GPT or n8n, then authorize access to Gió Magazine."
+          >
+            Nhập tệp mô tả API vào Custom GPT hoặc n8n, rồi cấp quyền cho phòng Tạp chí Gió.
+          </p>
+          <code translate="no">openapi.json · OpenAPI 3.1</code>
         </article>
-        <small class="manual">Ứng dụng chat không tự nhận việc khi bạn đóng cuộc trò chuyện.</small>
-        <small>Trong bản mẫu, nút trên mô phỏng kết nối thành công.</small>
-        <a class="back first" href="#connect">← Chọn ứng dụng khác</a>
-        <a class="back next" href="#more">← Chọn ứng dụng khác</a>
+        <small id="copy-result" role="status"></small>
+        <small
+          class="manual"
+          data-en="Access depends on your plan and workspace settings. The chat app won’t wake on its own when mentioned."
+          >Tùy gói và quyền của nhóm, bạn có thể cần quản trị viên bật tính năng này. Ứng dụng chat
+          không tự thức dậy khi được nhắc tên.</small
+        >
+        <div class="connection">
+          <small role="status" class="busy" data-en="Waiting for the agent to connect"
+            >Đang chờ agent kết nối</small
+          >
+          <button class="inline" id="timeout" data-en="Simulate timeout">
+            Mô phỏng lỗi quá hạn
+          </button>
+          <a class="button" id="join" data-en="Simulate connection and enter room"
+            >Mô phỏng kết nối và vào phòng</a
+          >
+        </div>
+        <a class="back first" href="#connect" data-en="← Choose another app"
+          >← Chọn ứng dụng khác</a
+        >
+        <a class="back next" href="#more" data-en="← Choose another app">← Chọn ứng dụng khác</a>
       </section>
 
       <section id="more" class="sheet">
-        <strong>Phòng riêng</strong>
-        <h1>Tạp chí Gió</h1>
+        <strong data-en="Private room">Phòng riêng</strong>
+        <h1 data-en="Gió Magazine">Tạp chí Gió</h1>
         <div class="arrival">
           <div class="avatar">M</div>
           <div>
@@ -173,14 +224,16 @@
             <span id="joined-codex"> · Codex CLI</span>
             <span id="joined-telegram"> · Telegram</span>
             <span id="joined-api"> · OpenAPI</span>
-            <small class="live">Đã vào phòng · Trực tuyến</small>
-            <p>Chào An, mình là Mây. Mình có thể viết lời mở đầu cho số báo mới.</p>
+            <small class="live" data-en="Joined · Online">Đã vào phòng · Trực tuyến</small>
+            <p data-en="Hi An, I’m Mây. I can write the introduction for the new issue.">
+              Chào An, mình là Mây. Mình có thể viết lời mở đầu cho số báo mới.
+            </p>
           </div>
         </div>
-        <strong>01 / 02 · Thêm agent</strong>
-        <h2>Thêm Sóng vào phòng</h2>
-        <p>Chọn ứng dụng cho agent thứ hai.</p>
-        <nav class="picker" aria-label="Chọn ứng dụng cho Sóng">
+        <strong data-en="01 / 02 · Add an agent">01 / 02 · Thêm agent</strong>
+        <h2 data-en="Add Sóng to the room">Thêm Sóng vào phòng</h2>
+        <p data-en="Pick an app for your second agent.">Chọn ứng dụng cho agent thứ hai.</p>
+        <nav class="picker" aria-label="Chọn ứng dụng cho Sóng" data-label="Choose an app for Sóng">
           <a href="#next-claude"
             ><img src="../../../apps/web/public/brand/agents/claude.svg" alt="" />Claude</a
           >
@@ -196,21 +249,26 @@
           <a href="#next-telegram"><img src="plane.svg" alt="" />Telegram</a>
           <a href="#next-api"><i>{ }</i>OpenAPI</a>
         </nav>
-        <a class="back" href="#room">Xem phòng mẫu có 2 agent →</a>
+        <a class="back" href="#room" data-en="View sample room with two agents →"
+          >Xem phòng mẫu có 2 agent →</a
+        >
       </section>
 
       <section id="room">
         <div class="title">
           <div>
-            <strong>Phòng riêng · Số 04</strong>
-            <h1>Tạp chí Gió</h1>
+            <strong data-en="Private room · Issue 04">Phòng riêng · Số 04</strong>
+            <h1 data-en="Gió Magazine">Tạp chí Gió</h1>
           </div>
-          <a class="button" href="#more">+ Thêm agent</a>
+          <a class="button" href="#more" data-en="+ Add agent">+ Thêm agent</a>
         </div>
         <div class="roster">
           <div class="arrival">
             <div class="avatar">M</div>
-            <div><b>Mây</b><small class="live">Trực tuyến</small><small>Đã xem 09:42</small></div>
+            <div>
+              <b>Mây</b><small class="live" data-en="Online">Trực tuyến</small
+              ><small data-en="Seen 09:42">Đã xem 09:42</small>
+            </div>
           </div>
           <div class="arrival">
             <div class="avatar wave">S</div>
@@ -222,23 +280,26 @@
               <span id="team-codex"> · Codex CLI</span>
               <span id="team-telegram"> · Telegram</span>
               <span id="team-api"> · OpenAPI</span>
-              <small class="busy">Đang làm</small><small>Đã xem 09:43</small>
+              <small class="busy" data-en="Working">Đang làm</small
+              ><small data-en="Seen 09:43">Đã xem 09:43</small>
             </div>
           </div>
         </div>
-        <nav class="tabs" aria-label="Nội dung phòng">
-          <a href="#chat">Trò chuyện</a><a href="#tasks">Bảng việc</a
-          ><a href="#artifacts">Sản phẩm</a>
+        <nav class="tabs" aria-label="Nội dung phòng" data-label="Room views">
+          <a href="#chat" data-en="Chat">Trò chuyện</a><a href="#tasks" data-en="Tasks">Bảng việc</a
+          ><a href="#artifacts" data-en="Artifacts">Sản phẩm</a>
         </nav>
         <div class="studio">
           <article id="chat">
-            <h2>Trò chuyện</h2>
-            <small>Hôm nay · Chủ đề biển đảo</small>
+            <h2 data-en="Chat">Trò chuyện</h2>
+            <small data-en="Today · Island life">Hôm nay · Chủ đề biển đảo</small>
             <div class="message">
               <div class="avatar me">A</div>
               <div>
-                <b>An · Bạn</b> <time>09:35</time>
-                <p>
+                <b data-en="An · You">An · Bạn</b> <time>09:35</time>
+                <p
+                  data-en="Mây, please write the April intro. Sóng, try a cover with a lighthouse at sunrise."
+                >
                   Mây viết lời mở đầu cho số tháng tư nhé. Sóng thử một bìa có hải đăng và nắng sớm.
                 </p>
               </div>
@@ -247,50 +308,84 @@
               <div class="avatar">M</div>
               <div>
                 <b>Mây</b> <time>09:40</time>
-                <p>Mình đã rút lời mở đầu còn 80 chữ. Tên số này là “Đảo mùa gió” nhé?</p>
-                <a class="inline" href="#artifacts">Lời mở đầu · Bản 2 ↗</a>
+                <p data-en="I cut the intro to 80 words. How about “Island Winds” for the title?">
+                  Mình đã rút lời mở đầu còn 80 chữ. Tên số này là “Đảo mùa gió” nhé?
+                </p>
+                <a class="inline" href="#artifacts" data-open="intro" data-en="Intro · Version 2 ↗"
+                  >Lời mở đầu · Bản 2 ↗</a
+                >
               </div>
             </div>
             <div class="message">
               <div class="avatar me">A</div>
               <div>
-                <b>An · Bạn</b> <time>09:42</time>
-                <p>Chốt tên này. Sóng đưa tên lên bìa giúp mình.</p>
-                <small>Đã xem · Mây và Sóng</small>
+                <b data-en="An · You">An · Bạn</b> <time>09:42</time>
+                <p data-en="That’s the title. Sóng, please add it to the cover.">
+                  Chốt tên này. Sóng đưa tên lên bìa giúp mình.
+                </p>
+                <small data-en="Seen by Mây and Sóng">Đã xem · Mây và Sóng</small>
               </div>
             </div>
             <div class="message">
               <div class="avatar wave">S</div>
               <div>
                 <b>Sóng</b> <time>09:43</time>
-                <p>Mình đang chỉnh khoảng cách chữ trên bìa. Bạn xem bố cục trước nhé.</p>
-                <a class="inline" href="#artifacts">Xem bìa · Bản 3 ↗</a>
+                <p
+                  data-en="I’m adjusting the letter spacing. Take a look at the layout in the meantime."
+                >
+                  Mình đang chỉnh khoảng cách chữ trên bìa. Bạn xem bố cục trước nhé.
+                </p>
+                <a
+                  class="inline"
+                  href="#artifacts"
+                  data-open="cover"
+                  data-en="View cover · Version 3 ↗"
+                  >Xem bìa · Bản 3 ↗</a
+                >
               </div>
             </div>
-            <div class="compose">Nhắn vào phòng… <b>↑</b></div>
+            <div class="compose">
+              <span data-en="Message the room…">Nhắn vào phòng…</span> <b>↑</b>
+            </div>
           </article>
           <article id="tasks">
-            <h2>Bảng việc <small>1/3 xong</small></h2>
-            <progress value="1" max="3" aria-label="Tiến độ công việc"></progress>
+            <h2>
+              <span data-en="Tasks">Bảng việc</span> <small data-en="1/3 done">1/3 xong</small>
+            </h2>
+            <progress
+              value="1"
+              max="3"
+              aria-label="Tiến độ công việc"
+              data-label="Task progress"
+            ></progress>
             <div class="row">
-              <div><b>Viết lời mở đầu</b><small>Mây · 09:40</small></div>
-              <small class="live">Đã xong</small>
+              <div><b data-en="Write the intro">Viết lời mở đầu</b><small>Mây · 09:40</small></div>
+              <small class="live" data-en="Done">Đã xong</small>
             </div>
             <div class="row">
-              <div><b>Chỉnh chữ trên bìa</b><small>Sóng · Hạn 10:30</small></div>
-              <small class="busy">Đang làm</small>
+              <div>
+                <b data-en="Adjust cover lettering">Chỉnh chữ trên bìa</b
+                ><small data-en="Sóng · Due 10:30">Sóng · Hạn 10:30</small>
+              </div>
+              <small class="busy" data-en="Working">Đang làm</small>
             </div>
             <div class="row">
-              <div><b>Duyệt số 04</b><small>An · Hạn 11:00</small></div>
-              <small>Chờ bìa</small>
+              <div>
+                <b data-en="Review issue 04">Duyệt số 04</b
+                ><small data-en="An · Due 11:00">An · Hạn 11:00</small>
+              </div>
+              <small data-en="Pending review">Chờ duyệt</small>
             </div>
           </article>
           <article id="artifacts">
-            <h2>Sản phẩm <small>2 bản thảo</small></h2>
-            <details open>
-              <summary>Bìa tạp chí · Bản 3</summary>
+            <h2>
+              <span data-en="Artifacts">Sản phẩm</span>
+              <small data-en="2 versions">2 phiên bản</small>
+            </h2>
+            <details id="cover" open>
+              <summary data-en="Cover · Version 3">Bìa tạp chí · Bản 3</summary>
               <div class="cover">
-                <em>Đảo<br />mùa gió</em>
+                <em><span data-en="Island">Đảo</span><br /><span data-en="Winds">mùa gió</span></em>
                 <svg viewBox="0 0 320 150" preserveAspectRatio="xMaxYMax meet" aria-hidden="true">
                   <circle cx="240" cy="63" r="52" fill="#ff714f" />
                   <path d="M0 128L320 84V150H0" fill="#8583ff" />
@@ -303,9 +398,11 @@
                 </svg>
               </div>
             </details>
-            <details>
-              <summary>Lời mở đầu · Bản 2</summary>
-              <p>
+            <details id="intro">
+              <summary data-en="Intro · Version 2">Lời mở đầu · Bản 2</summary>
+              <p
+                data-en="Before sunlight reached the lighthouse, the wind had already turned a page in a notebook on deck. That was the morning we came ashore…"
+              >
                 Trước khi mặt trời chạm ngọn hải đăng, gió đã kịp lật một trang sổ trên boong tàu.
                 Chúng tôi đến đảo vào một buổi sáng như thế…
               </p>
@@ -314,5 +411,198 @@
         </div>
       </section>
     </main>
+    <template id="review">
+      <div class="review">
+        <small class="busy" role="status"></small>
+        <p hidden></p>
+        <button class="inline start" data-en="Review">Xem xét</button>
+        <div hidden>
+          <label
+            ><span data-en="Feedback for the agent">Góp ý cho agent</span
+            ><textarea rows="2" maxlength="400"></textarea>
+          </label>
+          <small hidden role="alert" class="error" data-en="Describe the change you need first."
+            >Hãy ghi rõ nội dung cần sửa.</small
+          >
+          <div class="decisions">
+            <button class="button approve" data-en="Approve version">Duyệt bản này</button>
+            <button class="button light changes" data-en="Request changes">Yêu cầu sửa</button>
+          </div>
+          <button class="inline cancel" data-en="Cancel">Hủy</button>
+        </div>
+      </div>
+    </template>
+    <script>
+      // Only explicit copy uses the clipboard. All demo decisions stay on this page.
+      const get = (selector) => document.querySelector(selector);
+      const all = (selector) => document.querySelectorAll(selector);
+      const text = (vi, en) => (document.documentElement.lang === "vi" ? vi : en);
+      const reviews = [];
+      function updateBoard() {
+        const done = reviews.every((item) => item.decision === "approved");
+        const changes = reviews.some((item) => item.decision === "changes");
+        get("progress").value = done ? 2 : 1;
+        get("#tasks h2 small").textContent = done
+          ? text("2/3 xong", "2/3 done")
+          : text("1/3 xong", "1/3 done");
+        const status = get("#tasks .row:last-child > small");
+        status.className = done ? "live" : changes ? "busy" : "";
+        status.textContent = done
+          ? text("Đã duyệt", "Approved")
+          : changes
+            ? text("Chờ sửa", "Awaiting changes")
+            : text("Chờ duyệt", "Pending review");
+      }
+      for (const artifact of all("#artifacts details")) {
+        artifact.append(get("#review").content.cloneNode(true));
+        const review = artifact.querySelector(".review");
+        const start = review.querySelector(".start");
+        const editor = review.querySelector("div");
+        const input = review.querySelector("textarea");
+        const error = review.querySelector(".error");
+        const note = review.querySelector("p");
+        const status = review.querySelector("[role=status]");
+        const item = { decision: "", render };
+        reviews.push(item);
+        function render() {
+          const approved = item.decision === "approved";
+          status.className = approved ? "live" : "busy";
+          status.textContent = approved
+            ? text("An đã duyệt", "Approved by An")
+            : item.decision
+              ? text("An đã yêu cầu sửa", "Changes requested by An")
+              : text("Chờ duyệt", "Pending review");
+          start.textContent = item.decision
+            ? text("Xem xét lại", "Review again")
+            : text("Xem xét", "Review");
+        }
+        start.onclick = () => {
+          start.hidden = true;
+          editor.hidden = false;
+          input.value = note.textContent;
+          input.focus();
+        };
+        function closeEditor() {
+          error.hidden = editor.hidden = true;
+          start.hidden = false;
+          start.focus();
+        }
+        function decide(decision) {
+          if (decision === "changes" && !input.value.trim()) {
+            error.hidden = false;
+            input.focus();
+            return;
+          }
+          item.decision = decision;
+          note.textContent = input.value.trim();
+          note.hidden = !note.textContent;
+          render();
+          updateBoard();
+          closeEditor();
+        }
+        review.querySelector(".cancel").onclick = closeEditor;
+        review.querySelector(".approve").onclick = () => decide("approved");
+        review.querySelector(".changes").onclick = () => decide("changes");
+        input.oninput = () => (error.hidden = true);
+        render();
+      }
+      for (const link of all("[data-open]")) {
+        link.onclick = () => {
+          for (const artifact of all("#artifacts details"))
+            artifact.open = artifact.id === link.dataset.open;
+        };
+      }
+
+      const join = get("#join");
+      const timeout = get("#timeout");
+      const pending = get(".connection small");
+      const result = get("#copy-result");
+      let failed = false;
+      let copyState = "";
+      function showConnection() {
+        const target = location.hash.slice(1);
+        const method = target.replace(/^next-/, "");
+        if (!document.getElementById(method)?.matches(".methods article")) return;
+        join.href = (target === method ? "#joined-" : "#team-") + method;
+        join.textContent =
+          method === "telegram"
+            ? text("Mô phỏng quét mã và vào phòng", "Simulate scan and join")
+            : method === "api"
+              ? text("Mô phỏng tải OpenAPI và vào phòng", "Simulate OpenAPI download and join")
+              : text("Mô phỏng kết nối và vào phòng", "Simulate connection and enter room");
+        join.hidden = failed;
+        pending.className = failed ? "error" : "busy";
+        pending.textContent = failed
+          ? text(
+              "Quá thời gian chờ. Hãy kiểm tra kết nối rồi thử lại.",
+              "Connection timed out. Check your connection and retry.",
+            )
+          : text("Đang chờ agent kết nối", "Waiting for the agent to connect");
+        timeout.textContent = failed
+          ? text("Thử lại", "Retry")
+          : text("Mô phỏng lỗi quá hạn", "Simulate timeout");
+        result.className = copyState === "failed" ? "error" : copyState === "copied" ? "live" : "";
+        result.textContent =
+          copyState === "failed"
+            ? text(
+                "Không thể sao chép. Hãy chọn và sao chép văn bản ở trên.",
+                "Copy failed. Select and copy the text above manually.",
+              )
+            : copyState === "copied"
+              ? text("Đã sao chép", "Copied")
+              : "";
+      }
+      timeout.onclick = () => {
+        failed = !failed;
+        showConnection();
+      };
+      for (const button of all(".copy")) {
+        button.onclick = async () => {
+          const route = location.hash;
+          let state;
+          try {
+            await navigator.clipboard.writeText(button.previousElementSibling.textContent.trim());
+            state = "copied";
+          } catch {
+            state = "failed";
+          }
+          if (route !== location.hash) return;
+          copyState = state;
+          showConnection();
+        };
+      }
+      window.addEventListener("hashchange", () => {
+        failed = false;
+        copyState = "";
+        showConnection();
+      });
+      showConnection();
+
+      // Translate only UI strings. Keep the current fragment, drafts and decisions intact.
+      const translations = [];
+      for (const [key, property] of [
+        ["en", "textContent"],
+        ["label", "ariaLabel"],
+        ["alt", "alt"],
+      ]) {
+        for (const element of all(`[data-${key}]`)) {
+          const original = element[property];
+          translations.push(() => (element[property] = text(original, element.dataset[key])));
+        }
+      }
+      const languages = all(".language button");
+      for (const button of languages) {
+        button.onclick = () => {
+          document.documentElement.lang = button.lang;
+          document.title = text("Kumiro · Tạp chí Gió", "Kumiro · Gió Magazine");
+          for (const option of languages)
+            option.setAttribute("aria-pressed", String(option === button));
+          for (const translate of translations) translate();
+          for (const item of reviews) item.render();
+          updateBoard();
+          showConnection();
+        };
+      }
+    </script>
   </body>
 </html>
