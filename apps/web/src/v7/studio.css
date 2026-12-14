@@ -91,6 +91,7 @@
 /* prettier-ignore */
 .v7 {
   & .title { margin: 24px 0 16px; }
+  & .title .refresh { color: var(--blue); font-size: 13px; margin-left: 12px; min-height: 32px; text-decoration: underline; }
   & .title h1 { font-size: clamp(27px, 7vw, 36px); }
   & .title .button { flex: none; max-width: 44%; font-size: 13px; margin: 0; min-height: 44px; padding: 10px 13px; }
   & .roster { gap: 8px; }
@@ -107,7 +108,13 @@
   & .studio [data-active=false], & #chat h2 { display: none; }
   & #chat > small { text-align: center; }
   & [role=log] { max-height: 48svh; overflow-y: auto; }
-  & .message { align-items: flex-start; margin: 20px 0; }
+  & .message { align-items: flex-start; margin: 20px 0; --k-text: var(--ink); --k-text-secondary: #37364c; --k-text-muted: var(--muted); --k-accent: var(--blue); --k-accent-soft: var(--lilac); }
+  & .message strong { color: inherit; text-transform: none; font-size: inherit; letter-spacing: normal; }
+  & .message a { color: var(--blue); text-decoration: underline; }
+  & .message code { display: inline; padding: 1px 4px; border-radius: 4px; background: var(--lilac); color: var(--ink); font-size: .92em; user-select: text; }
+  & .message pre { overflow-x: auto; }
+  & .message pre code { padding: 0; background: transparent; color: inherit; }
+  & .message div:has(> pre) { --k-text-muted: #cdd3e1; --k-text-secondary: white; }
   & time { display: inline; margin-left: 6px; }
   & .studio p { color: #37364c; margin: 4px 0 10px; white-space: pre-wrap; }
   & .compose { border-radius: 14px; padding: 6px 8px; border: var(--rule); margin-top: 10px; }

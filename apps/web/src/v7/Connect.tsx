@@ -1,16 +1,12 @@
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import {
-  addRoomMember,
-  createOAuthWorkspace,
-  createRoom,
-  prepareOnboardingAgent,
-} from "../api/kumiro";
+import { createOAuthWorkspace } from "../api/kumiro";
 import { apiHref } from "../api/origin";
 import { getStoredSession } from "../api/session";
 import { MCP_URL } from "../shared/constants";
-import { type Detail, roomPath, useAction, useText } from "./common";
+import { type Detail, roomPath, rooms, useAction, useRead, useText } from "./common";
+import { connectSeat, firstRoom, readSeats, type Seat } from "./onboarding";
 import plane from "./plane.svg";
 
 const apps = ["Claude", "ChatGPT", "Claude Code", "Codex CLI", "Telegram", "OpenAPI"];
@@ -23,7 +19,23 @@ function Logo({ app }: { app: string }) {
   );
 }
 
-export default function Connect({ detail, stale }: { detail?: Detail; stale?: boolean }) {
+type ConnectProps = { org?: string; detail?: Detail; stale?: boolean };
+
+export default function Connect(props: ConnectProps) {
+  const { org, detail } = props;
+  // Explicitly adding another member to a populated room is a separate flow.
+  const [first] = useState(!detail?.members.length);
+  if (org && first) return <FirstAgent {...props} org={org} />;
+  return <Picker {...props} seats={[]} />;
+}
+
+function FirstAgent(props: ConnectProps & { org: string }) {
+  const { data, notice } = useRead(() => readSeats(props.org));
+  if (!data) return notice;
+  return <Picker {...props} seats={data} />;
+}
+
+function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
   const t = useText();
   const navigate = useNavigate();
   const { run, busy, notice } = useAction();
@@ -31,11 +43,12 @@ export default function Connect({ detail, stale }: { detail?: Detail; stale?: bo
   const [room, setRoom] = useState(detail?.room.id);
   const initial = useLocation().state as {
     label: string;
-    agent?: { id: string; display_name: string };
+    agent?: Seat;
   } | null;
   const [app, pick] = useState(initial?.label ?? "");
   const [retryKey] = useState(() => crypto.randomUUID());
-  const [seat, setSeat] = useState(initial?.agent);
+  const [seat, setSeat] = useState(initial?.agent ?? (seats.length === 1 ? seats[0] : undefined));
+  const [joined, setJoined] = useState(!!initial?.agent);
   const [next] = useState(!initial && !!detail?.members.length);
   const [copied, copy] = useState(false);
   const [bot, setBot] = useState("");
@@ -74,18 +87,31 @@ export default function Connect({ detail, stale }: { detail?: Detail; stale?: bo
   async function choose(label: string) {
     const org =
       getStoredSession()?.orgId ?? (await createOAuthWorkspace(null, name.trim())).workspace_id;
-    const id = room ?? (await createRoom(org, name.trim())).id;
-    setRoom(id);
+    let id = room;
+    if (!id) {
+      const result = await firstRoom(org, name.trim(), retryKey);
+      if (result.existing) {
+        const [existing] = result.existing;
+        void navigate(result.existing.length === 1 && existing ? roomPath(existing.id) : rooms, {
+          replace: true,
+        });
+        return;
+      }
+      id = result.created.id;
+      setRoom(id);
+    }
     let agent = seat;
-    if (label !== "Telegram" && !agent) {
-      agent = await prepareOnboardingAgent(org, `${label} ${retryKey.slice(0, 4)}`, retryKey);
-      await addRoomMember(org, id, agent.id);
-      setSeat(agent);
+    if (label !== "Telegram" && !joined) {
+      agent = await connectSeat(org, id, label, retryKey, seat, setSeat);
+      setJoined(true);
     }
     pick(label);
     copy(false);
     if (!detail)
-      void navigate(`${roomPath(id)}/connect`, { replace: true, state: { label, agent } });
+      void navigate(`${roomPath(id)}/connect`, {
+        replace: true,
+        state: { label, agent: label === "Telegram" && !joined ? undefined : agent },
+      });
   }
   if (!app)
     return (
@@ -109,8 +135,27 @@ export default function Connect({ detail, stale }: { detail?: Detail; stale?: bo
             />
           </label>
         )}
+        {!!seats.length && !joined && (
+          <label>
+            {t("Dùng agent có sẵn", "Use an existing agent")}
+            <select
+              value={seat?.id ?? ""}
+              disabled={busy}
+              onChange={(event) => setSeat(seats.find((s) => s.id === event.target.value))}
+            >
+              <option value="" disabled>
+                {t("Chọn agent", "Choose an agent")}
+              </option>
+              {seats.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.display_name} ({s.id})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <p>
-          {seat
+          {joined
             ? t("Chọn ứng dụng khác cho cùng agent.", "Choose another app for this agent.")
             : t(
                 "Chọn ứng dụng để thêm agent vào phòng.",
@@ -121,7 +166,9 @@ export default function Connect({ detail, stale }: { detail?: Detail; stale?: bo
           {apps.map((label) => (
             <button
               key={label}
-              disabled={busy || !name.trim()}
+              disabled={
+                busy || stale || !name.trim() || (label !== "Telegram" && seats.length > 0 && !seat)
+              }
               onClick={() => void run(() => choose(label))}
             >
               <Logo app={label} />
@@ -219,7 +266,7 @@ export default function Connect({ detail, stale }: { detail?: Detail; stale?: bo
                       "Run this in your project folder, then sign in to MCP.",
                     )}
             </p>
-            <code>{command}</code>
+            <code translate="no">{command}</code>
             <button
               className="button light copy"
               disabled={busy}

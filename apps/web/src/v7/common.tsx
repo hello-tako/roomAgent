@@ -72,9 +72,11 @@ export function useRead<T>(load: () => Promise<T>, interval = 0) {
     };
   }, [attempt, interval]);
   const notice = failed ? (
-    <button className="error inline" onClick={refresh}>
-      {t("Không tải được · Thử lại", "Couldn’t load · Retry")}
-    </button>
+    <div role="alert">
+      <button className="error inline" onClick={refresh}>
+        {t("Không tải được · Thử lại", "Couldn’t load · Retry")}
+      </button>
+    </div>
   ) : (
     !data && <small role="status">{t("Đang tải…", "Loading…")}</small>
   );

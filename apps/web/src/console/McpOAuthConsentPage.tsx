@@ -1,6 +1,7 @@
 import { ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { allItems, ApiError, listEmployees } from "../api/kumiro";
 import { getHuman, getStoredSession } from "../api/session";
 import { BRAND_URLS, CONSOLE_URL, V7_UI } from "../shared/constants";
 import { Badge } from "../shared/ui";
@@ -11,6 +12,12 @@ type ClientLookupState =
   | { status: "loading" }
   | { status: "verified"; clientName: string }
   | { status: "invalid"; message: string };
+
+async function loadConsentEmployees(orgId: string, signal: AbortSignal) {
+  const employees = await allItems((after) => listEmployees(orgId, after), signal);
+  const selected = !V7_UI || employees.length === 1 ? (employees[0]?.id ?? "") : "";
+  return { employees, selected };
+}
 
 export function McpOAuthConsentPage() {
   const [params] = useSearchParams();
@@ -30,19 +37,23 @@ export function McpOAuthConsentPage() {
   const [clientLookup, setClientLookup] = useState<ClientLookupState>({ status: "loading" });
   const [employeeId, setEmployeeId] = useState("");
   const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
+  const [listStatus, setListStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [attempt, retry] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = V7_UI ? getStoredSession() : getHuman();
+  const session = getStoredSession();
+  const [startedSignedIn] = useState(!!session);
   const returnTarget = `${location.pathname}${location.search}`;
 
   useEffect(() => {
     if (!session) {
-      void navigate(`${CONSOLE_URL}/login?next=${encodeURIComponent(returnTarget)}`, {
+      const reason = startedSignedIn ? "reason=expired&" : "";
+      void navigate(`${CONSOLE_URL}/login?${reason}next=${encodeURIComponent(returnTarget)}`, {
         replace: true,
       });
     }
-  }, [session, navigate, returnTarget]);
+  }, [session, startedSignedIn, navigate, returnTarget]);
 
   useEffect(() => {
     if (!session) return;
@@ -88,53 +99,31 @@ export function McpOAuthConsentPage() {
 
   useEffect(() => {
     if (!session) return;
-    let active = true;
-    fetch(`${API_URL}/orgs/${session.orgId}/employees`, {
-      headers: { authorization: `Bearer ${session.token}` },
-    })
-      .then((r) => {
-        if (r.status === 401 && active) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setEmployees([]);
+    setEmployeeId("");
+    setListStatus("loading");
+    void loadConsentEmployees(session.orgId, signal)
+      .then(({ employees, selected }) => {
+        if (signal.aborted) return;
+        setEmployees(employees);
+        setEmployeeId(selected);
+        setListStatus("ready");
+      })
+      .catch((err: unknown) => {
+        if (signal.aborted) return;
+        if (err instanceof ApiError && err.status === 401) {
           void navigate(
             `${CONSOLE_URL}/login?reason=expired&next=${encodeURIComponent(returnTarget)}`,
             { replace: true },
           );
-          return null;
+          return;
         }
-        return r.ok ? r.json() : null;
-      })
-      .then(
-        async (
-          data: {
-            employees?: typeof employees;
-            items?: typeof employees;
-            next_cursor?: string;
-          } | null,
-        ) => {
-          if (!active || !data) return;
-          const list = (V7_UI ? data.items : data.employees) ?? [];
-          let cursor = V7_UI && data.next_cursor;
-          while (active && cursor) {
-            const page = await fetch(
-              `${API_URL}/orgs/${session.orgId}/employees?after=${encodeURIComponent(cursor)}`,
-              {
-                headers: { authorization: `Bearer ${session.token}` },
-              },
-            );
-            if (!page.ok) throw new Error();
-            const more: { items: typeof employees; next_cursor: string | null } = await page.json();
-            list.push(...more.items);
-            cursor = more.next_cursor ?? undefined;
-          }
-          if (!active) return;
-          setEmployees(list);
-          if (list[0]?.id && (!V7_UI || list.length === 1)) setEmployeeId(list[0].id);
-        },
-      )
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [session?.orgId, session?.token, navigate, returnTarget]);
+        setListStatus("failed");
+      });
+    return () => controller.abort();
+  }, [session, navigate, returnTarget, attempt]);
 
   if (!session) {
     return (
@@ -246,6 +235,18 @@ export function McpOAuthConsentPage() {
           </div>
         </div>
 
+        {listStatus === "loading" && <p role="status">Loading AI employees…</p>}
+        {listStatus === "failed" && (
+          <p role="alert" className="mt-4 text-[var(--k-danger)]">
+            Could not load all AI employees.{" "}
+            <button type="button" className="underline" onClick={() => retry((n) => n + 1)}>
+              Retry
+            </button>
+          </p>
+        )}
+        {listStatus === "ready" && !employees.length && (
+          <p role="status">No AI employees found. Add an agent before authorizing this client.</p>
+        )}
         {employees.length > 0 && (
           <label className="mt-4 block text-[12.5px] text-[var(--k-text-secondary)]">
             AI Employee

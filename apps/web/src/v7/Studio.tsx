@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Link, Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
 import {
   getRoom,
-  listRooms,
   logout,
   onUnauthorized,
   rememberedOAuthProvider,
@@ -15,6 +14,7 @@ import { AgentLogo } from "../shared/agent-logos";
 import { useI18n } from "../shared/i18n";
 import { roomPath, rooms, useRead, useText } from "./common";
 import Connect from "./Connect";
+import { readRooms } from "./onboarding";
 import Room from "./Room";
 import print from "./print.svg";
 import "./studio.css";
@@ -66,15 +66,15 @@ function Login() {
 }
 
 function Directory({ org }: { org: string }) {
-  const { data, notice } = useRead(() => listRooms(org));
+  const { data, notice } = useRead(() => readRooms(org));
   const t = useText();
   if (!data) return notice;
-  if (!data.items.length) return <Connect />;
-  if (data.items.length === 1) return <Navigate replace to={roomPath(data.items[0]!.id)} />;
+  if (!data.length) return <Connect org={org} />;
+  if (data.length === 1) return <Navigate replace to={roomPath(data[0]!.id)} />;
   return (
     <section className="sheet">
       <h1>{t("Chọn phòng", "Choose a room")}</h1>
-      {data.items.map((r) => (
+      {data.map((r) => (
         <Link className="button light" key={r.id} to={roomPath(r.id)}>
           {r.name}
         </Link>
@@ -84,17 +84,26 @@ function Directory({ org }: { org: string }) {
 }
 
 function Current({ org, id, connect }: { org: string; id: string; connect: boolean }) {
-  const { data, notice, refresh, failed } = useRead(() => getRoom(org, id), connect ? 3500 : 10000);
+  const t = useText();
+  const [live, setLive] = useState(false);
+  useEffect(() => {
+    if (connect) setLive(false);
+  }, [connect]);
+  const { data, notice, refresh, failed } = useRead(
+    () => getRoom(org, id),
+    connect ? 3500 : live ? 0 : 10000,
+  );
   const session = getStoredSession();
   if (!session) return <Login />;
   return (
     <>
       {notice}
+      {failed && !data && <Link to={rooms}>{t("Quay lại danh sách phòng", "Back to rooms")}</Link>}
       {data &&
         (connect ? (
-          <Connect detail={data} stale={failed} />
+          <Connect org={org} detail={data} stale={failed} />
         ) : (
-          <Room session={session} detail={data} refresh={refresh} />
+          <Room session={session} detail={data} refresh={refresh} onLiveChange={setLive} />
         ))}
     </>
   );
@@ -111,9 +120,9 @@ export default function Studio() {
     document.title = "Kumiro · Studio";
     return onUnauthorized(() => exit(true));
   }, []);
-  const onboarding = pathname === "/app/onboarding" && (org || rememberedOAuthProvider());
+  const onboarding = /^\/app\/onboarding\/?$/.test(pathname) && !org && rememberedOAuthProvider();
   return (
-    <div className="v7" translate="no" lang={t("vi", "en")}>
+    <div className="v7" lang={t("vi", "en")}>
       <header>
         <Link className="brand" to={rooms}>
           <img src="/brand/icon.svg" width="36" alt="" />
@@ -150,7 +159,7 @@ export default function Studio() {
             connect={/\/connect\/?$/.test(pathname)}
           />
         ) : (
-          <Directory org={org} />
+          <Directory key={org} org={org} />
         )}
       </main>
     </div>

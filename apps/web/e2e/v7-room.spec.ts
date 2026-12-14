@@ -170,6 +170,7 @@ for (const width of [375, 390, 430, 1280])
     };
     await page.goto("/app/login");
     await expect(page.locator('meta[name="kumiro-ui"]')).toHaveAttribute("content", "v7");
+    await expect(page.locator('meta[name="google" i][content="notranslate" i]')).toHaveCount(0);
     await expect(page.locator(".v7 #login")).toBeVisible();
     await capture("login");
     await page.evaluate(
@@ -179,11 +180,41 @@ for (const width of [375, 390, 430, 1280])
     await page.goto(roomPath);
     await expect(page.locator(".roster")).toContainText("Mây");
     await expect(page.locator("#chat")).toContainText("Chào buổi sáng");
-    await capture("room");
+    const roomLabel = page.locator("#room .title strong");
+    const switchLanguage = async (lang: "vi" | "en") => {
+      await page.getByRole("button", { name: lang.toUpperCase(), exact: true }).click();
+      await expect(page.locator("html")).toHaveAttribute("lang", lang);
+      await expect(page.locator(".v7")).toHaveAttribute("lang", lang);
+      await expect(roomLabel).toHaveText(lang === "vi" ? "Phòng riêng" : "Private room");
+    };
+    await expect(roomLabel).toBeVisible();
+    expect(await roomLabel.evaluate((el) => !el.closest('[translate="no" i], .notranslate'))).toBe(
+      true,
+    );
+    if (width >= 900) {
+      await expect(page.locator("#tasks")).toContainText("Phác thảo bìa");
+      await expect(page.locator("#artifacts")).toContainText(artifact.title);
+    }
+    for (const lang of ["vi", "en"] as const) {
+      await switchLanguage(lang);
+      await expect(page.locator("#chat textarea")).toBeVisible();
+      await capture(`room-${lang}`);
+    }
+
+    // Mimic a page translator replacing a React text node before a locale rerender.
+    await roomLabel.evaluate((el) => {
+      const translated = document.createElement("font");
+      translated.textContent = "Salle privée";
+      el.replaceChildren(translated);
+    });
+    await expect(roomLabel).toHaveText("Salle privée");
+    await switchLanguage("vi");
     await page.locator("#chat textarea").fill("Hẹn gặp lại");
     await page.locator("#chat button[type=submit]").click();
     await expect.poll(() => events.length).toBe(2);
-    await page.getByRole("button", { name: "EN", exact: true }).click();
+    await expect(page.locator("#chat")).toContainText("Hẹn gặp lại");
+    await switchLanguage("en");
+    await expect(page.getByTestId("error-boundary")).toHaveCount(0);
     if (width < 900) await page.locator(".tabs button").nth(1).click();
     await expect(page.locator("#tasks")).toContainText("Phác thảo bìa");
     await capture("board-en");
@@ -201,6 +232,7 @@ for (const width of [375, 390, 430, 1280])
     await capture("connect");
     await page.getByRole("button", { name: "Claude", exact: true }).click();
     await expect(page.locator(".methods code")).toContainText("/mcp");
+    await expect(page.locator(".methods code")).toHaveAttribute("translate", "no");
     await capture("connector");
     await page.locator(".methods .back").click();
     await page.getByRole("button", { name: "Telegram", exact: true }).click();
