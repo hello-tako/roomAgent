@@ -152,7 +152,7 @@ export async function resolveGatewayPrincipal(
 
   const heldPermissions = new Set<string>(described.permissions);
   const effectivePermissions = new Set<string>();
-  if (tokenScopes.includes("*")) {
+  if (row.token_kind === "bot_pat" && tokenScopes.includes("*")) {
     for (const perm of heldPermissions) {
       effectivePermissions.add(perm);
     }

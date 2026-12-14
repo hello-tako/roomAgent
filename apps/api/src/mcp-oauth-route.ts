@@ -29,6 +29,113 @@ const SUPPORTED_SCOPES = [
   "artifact.review",
 ];
 
+// RFC 6749 §3.3: only omission selects the documented least-privilege default.
+function scopeList(value: unknown): string[] | null {
+  if (
+    !Array.isArray(value) ||
+    !value.length ||
+    !value.every((s): s is string => typeof s === "string" && SUPPORTED_SCOPES.includes(s))
+  )
+    return null;
+  return [...new Set(value)];
+}
+
+function parseScope(value: unknown): string[] | null {
+  return typeof value === "string" ? scopeList(value.trim().split(/\s+/)) : null;
+}
+
+function storedScopes(json: string): string[] | null {
+  try {
+    return scopeList(JSON.parse(json));
+  } catch {
+    return null;
+  }
+}
+
+function invalidScope(c: Ctx) {
+  return c.json(
+    {
+      error: "invalid_scope",
+      error_description: "Scope is unknown, malformed, or outside the grant.",
+    },
+    400,
+  );
+}
+
+// The console and direct approval clients both return the original S256 challenge.
+async function pkceRequestId(clientId: string, challenge: string) {
+  return `grt_${(await sha256Hex(JSON.stringify([clientId, challenge]))).slice(0, 32)}`;
+}
+
+async function allowedScopes(
+  env: Env,
+  orgId: string,
+  employeeId: string,
+  creatorId: string,
+  requested: string[],
+) {
+  const org = env.ORGANIZATION.getByName(`org:${orgId}`);
+  const [employee, creator] = await Promise.all([
+    org.describeActor({ orgId, actorType: "employee", actorId: employeeId }),
+    org.describeActor({ orgId, actorType: "human", actorId: creatorId }),
+  ]);
+  if (employee.decision !== "ALLOW" || creator.decision !== "ALLOW") return null;
+  // requested has already passed the discovery allowlist, which excludes override.security.
+  return requested.filter(
+    (s) => employee.permissions.includes(s) && creator.permissions.includes(s),
+  );
+}
+
+async function consentScopes(
+  env: Env,
+  orgId: string,
+  employeeId: string,
+  creatorId: string,
+  rec: Record<string, unknown>,
+  original?: string[],
+) {
+  const request = rec.scope === undefined ? original : parseScope(rec.scope);
+  const consent = rec.scopes === undefined ? (request ?? ["room.read"]) : scopeList(rec.scopes);
+  if (request === null || !consent) return [];
+  const selected = (original ?? request ?? consent).filter(
+    (s) => (!request || request.includes(s)) && consent.includes(s),
+  );
+  return allowedScopes(env, orgId, employeeId, creatorId, selected);
+}
+
+async function tokenScopes(
+  env: Env,
+  grant: {
+    scopes_json: string;
+    org_id: string | null;
+    actor_id: string | null;
+    actor_type: string | null;
+    created_by_user_id: string | null;
+  },
+  scope: string | undefined,
+  refresh = false,
+) {
+  const approved = storedScopes(grant.scopes_json);
+  const requested = scope === undefined ? approved : parseScope(scope);
+  if (
+    !approved ||
+    !requested ||
+    !grant.org_id ||
+    grant.actor_type !== "employee" ||
+    !grant.actor_id ||
+    !grant.created_by_user_id
+  )
+    return null;
+  if (refresh && requested.some((s) => !approved.includes(s))) return null;
+  return allowedScopes(
+    env,
+    grant.org_id,
+    grant.actor_id,
+    grant.created_by_user_id,
+    approved.filter((s) => requested.includes(s)),
+  );
+}
+
 function isAllowedRedirectUri(raw: string): boolean {
   if (typeof raw !== "string" || raw.length > 512) return false;
   let parsed: URL;
@@ -78,6 +185,7 @@ async function parseTokenBody(c: Ctx): Promise<Record<string, string> | null> {
       const text = await c.req.text();
       const params = new URLSearchParams(text);
       const out: Record<string, string> = {};
+      if (params.getAll("scope").length > 1) return null;
       for (const [k, v] of params.entries()) out[k] = v;
       return out;
     } catch {
@@ -89,6 +197,7 @@ async function parseTokenBody(c: Ctx): Promise<Record<string, string> | null> {
     if (!json || typeof json !== "object" || Array.isArray(json)) return null;
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(json as Record<string, unknown>)) {
+      if (k === "scope" && typeof v !== "string") return null;
       if (typeof v === "string") out[k] = v;
     }
     return out;
@@ -303,7 +412,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const redirectUri = c.req.query("redirect_uri")?.trim() ?? "";
     const codeChallenge = c.req.query("code_challenge")?.trim() ?? "";
     const codeChallengeMethod = c.req.query("code_challenge_method")?.trim() ?? "";
-    const scope = c.req.query("scope")?.trim() ?? "";
+    const scope = c.req.query("scope");
     const state = c.req.query("state") ?? "";
 
     if (responseType !== "code") {
@@ -346,13 +455,40 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
+    const requested = parseScope(scope ?? "room.read");
+    if (!requested || (c.req.queries("scope")?.length ?? 0) > 1) return invalidScope(c);
+    // Keep the original request server-side. Reloads can repeat the same request,
+    // but cannot overwrite its scope, redirect URI or expiry.
+    const requestId = await pkceRequestId(clientId, codeChallenge);
+    const pending = await c.env.DB.prepare(
+      `INSERT INTO mcp_oauth_grants
+         (id, grant_kind, client_id, code_hash, code_challenge, code_challenge_method,
+          redirect_uri, scopes_json, status, expires_at, created_at)
+       VALUES (?, 'auth_code', ?, ?, ?, 'S256', ?, ?, 'pending', ?, ?)
+       ON CONFLICT(id) DO UPDATE SET id = excluded.id
+       WHERE status = 'pending' AND redirect_uri = excluded.redirect_uri
+         AND scopes_json = excluded.scopes_json AND expires_at > excluded.created_at`,
+    )
+      .bind(
+        requestId,
+        clientId,
+        await sha256Hex(randomHex()),
+        codeChallenge,
+        redirectUri,
+        JSON.stringify(requested),
+        new Date(Date.now() + AUTH_CODE_TTL_SEC * 1000).toISOString(),
+        nowIso,
+      )
+      .run();
+    if (pending.meta.changes !== 1) return c.json({ error: "invalid_request" }, 400);
+
     const webOrigin = (c.env.WEB_ORIGIN || originOf(c)).replace(/\/+$/, "");
     const consentUrl = new URL(`${webOrigin}/app/oauth/mcp/consent`);
     consentUrl.searchParams.set("client_id", client.client_id);
     consentUrl.searchParams.set("redirect_uri", redirectUri);
     consentUrl.searchParams.set("code_challenge", codeChallenge);
     consentUrl.searchParams.set("code_challenge_method", "S256");
-    if (scope) consentUrl.searchParams.set("scope", scope);
+    consentUrl.searchParams.set("scope", requested.join(" "));
     if (state) consentUrl.searchParams.set("state", state);
     return c.redirect(consentUrl.toString(), 302);
   });
@@ -439,16 +575,9 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    if (decision === "deny") {
-      const denyUrl = new URL(redirectUri);
-      denyUrl.searchParams.set("error", "access_denied");
-      if (state !== undefined) denyUrl.searchParams.set("state", state);
-      return c.json({ denied: true, redirect_url: denyUrl.toString() }, 200);
-    }
-
     if (
       !isId(orgId, "org") ||
-      !isId(employeeId, "emp") ||
+      (decision === "approve" && !isId(employeeId, "emp")) ||
       !clientId ||
       !method ||
       codeChallenge.length < 32
@@ -473,6 +602,20 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         401,
       );
     }
+    const requestId = await pkceRequestId(clientId, codeChallenge);
+    if (decision === "deny") {
+      await c.env.DB.prepare(
+        `UPDATE mcp_oauth_grants SET status = 'denied'
+         WHERE id = ? AND redirect_uri = ? AND status = 'pending' AND grant_kind = 'auth_code'`,
+      )
+        .bind(requestId, redirectUri)
+        .run();
+      const denyUrl = new URL(redirectUri);
+      denyUrl.searchParams.set("error", "access_denied");
+      if (state !== undefined) denyUrl.searchParams.set("state", state);
+      return c.json({ denied: true, redirect_url: denyUrl.toString() }, 200);
+    }
+
     const authz = await orgStub.authorize({
       orgId,
       actorType: "human",
@@ -488,71 +631,70 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const [described, creatorDescribed, orgRow] = await Promise.all([
-      orgStub.describeActor({
-        orgId,
-        actorType: "employee",
-        actorId: employeeId,
-      }),
-      orgStub.describeActor({
-        orgId,
-        actorType: "human",
-        actorId: verified.userId,
-      }),
-      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
-        .bind(orgId)
-        .first<{ created_by_user_id: string }>(),
-    ]);
-    if (described.decision !== "ALLOW" || creatorDescribed.decision !== "ALLOW") {
-      return c.json({ error: "access_denied", error_description: "Employee is not active." }, 403);
+    const pending = await c.env.DB.prepare(
+      `SELECT status, redirect_uri, scopes_json, expires_at FROM mcp_oauth_grants WHERE id = ? AND grant_kind = 'auth_code'`,
+    )
+      .bind(requestId)
+      .first<{ status: string; redirect_uri: string; scopes_json: string; expires_at: string }>();
+    if (
+      pending &&
+      (pending.status !== "pending" ||
+        pending.redirect_uri !== redirectUri ||
+        pending.expires_at <= nowIso)
+    ) {
+      return c.json({ error: "invalid_grant" }, 400);
     }
-    const isPrimaryOwner = orgRow?.created_by_user_id === verified.userId;
-    const creatorPerms = new Set<string>(creatorDescribed.permissions);
-    // M1: OAuth scopes = employee permissions ∩ creator permissions (override.security primary-owner only).
-    const allowed = new Set<string>(
-      described.permissions.filter(
-        (p) => creatorPerms.has(p) && (p !== "override.security" || isPrimaryOwner),
-      ),
-    );
-    const requestedScopes =
-      Array.isArray(rec.scopes) && rec.scopes.every((s) => typeof s === "string")
-        ? (rec.scopes as string[])
-        : [...allowed];
-    if (requestedScopes.length === 0 || requestedScopes.some((s) => !allowed.has(s))) {
-      return c.json(
-        {
-          error: "invalid_scope",
-          error_description:
-            "Requested scopes exceed the intersection of employee and creator permissions.",
-        },
-        403,
-      );
-    }
+    const original = pending ? storedScopes(pending.scopes_json) : undefined;
+    if (original === null) return invalidScope(c);
+    const scopes = await consentScopes(c.env, orgId, employeeId, verified.userId, rec, original);
+    if (!scopes) return c.json({ error: "access_denied" }, 403);
+    if (!scopes.length) return invalidScope(c);
 
     const rawCode = `kmr_code_${randomHex(24)}`;
     const codeHash = await sha256Hex(rawCode);
     const expiresAt = new Date(Date.now() + AUTH_CODE_TTL_SEC * 1000).toISOString();
 
-    await c.env.DB.prepare(
-      `INSERT INTO mcp_oauth_grants
-         (id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash,
-          code_challenge, code_challenge_method, redirect_uri, scopes_json, status, expires_at, created_at, created_by_user_id)
-       VALUES (?, 'auth_code', ?, ?, 'employee', ?, ?, ?, 'S256', ?, ?, 'approved', ?, ?, ?)`,
-    )
-      .bind(
-        createId("grt"),
-        clientId,
-        orgId,
-        employeeId,
-        codeHash,
-        codeChallenge,
-        redirectUri,
-        JSON.stringify(requestedScopes),
-        expiresAt,
-        nowIso,
-        verified.userId,
-      )
-      .run();
+    // Preserve direct authenticated POST approvals. A pending GET must be
+    // approved exactly once and cannot race a direct approval for this challenge.
+    const approval = pending
+      ? await c.env.DB.prepare(
+          `UPDATE mcp_oauth_grants SET org_id = ?, actor_type = 'employee', actor_id = ?,
+             code_hash = ?, scopes_json = ?, status = 'approved', expires_at = ?, created_by_user_id = ?
+           WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+        )
+          .bind(
+            orgId,
+            employeeId,
+            codeHash,
+            JSON.stringify(scopes),
+            expiresAt,
+            verified.userId,
+            requestId,
+            nowIso,
+          )
+          .run()
+      : await c.env.DB.prepare(
+          `INSERT INTO mcp_oauth_grants
+             (id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash,
+              code_challenge, code_challenge_method, redirect_uri, scopes_json, status, expires_at, created_at, created_by_user_id)
+           VALUES (?, 'auth_code', ?, ?, 'employee', ?, ?, ?, 'S256', ?, ?, 'approved', ?, ?, ?)
+           ON CONFLICT(id) DO NOTHING`,
+        )
+          .bind(
+            requestId,
+            clientId,
+            orgId,
+            employeeId,
+            codeHash,
+            codeChallenge,
+            redirectUri,
+            JSON.stringify(scopes),
+            expiresAt,
+            nowIso,
+            verified.userId,
+          )
+          .run();
+    if (approval.meta.changes !== 1) return c.json({ error: "invalid_grant" }, 400);
 
     const callbackUrl = new URL(redirectUri);
     callbackUrl.searchParams.set("code", rawCode);
@@ -590,12 +732,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     const deviceCode = `kmr_dev_${randomHex(24)}`;
     const userCode = formatUserCode();
-    const scopes = body?.scope
-      ? body.scope
-          .split(/\s+/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
+    const scopes = parseScope(body?.scope ?? "room.read");
+    if (!scopes) return invalidScope(c);
     const expiresAt = new Date(Date.now() + DEVICE_CODE_TTL_SEC * 1000).toISOString();
 
     await c.env.DB.prepare(
@@ -700,57 +838,29 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     }
 
     if (decision === "deny") {
-      await c.env.DB.prepare(`UPDATE mcp_oauth_grants SET status = 'denied' WHERE id = ?`)
+      const denied = await c.env.DB.prepare(
+        `UPDATE mcp_oauth_grants SET status = 'denied' WHERE id = ? AND status = 'pending'`,
+      )
         .bind(grant.id)
         .run();
+      if (denied.meta.changes !== 1) return c.json({ error: "invalid_grant" }, 400);
       return c.json({ ok: true, status: "denied" });
     }
 
-    const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
-    const [described, creatorDescribed, orgRow] = await Promise.all([
-      orgStub.describeActor({
-        orgId,
-        actorType: "employee",
-        actorId: employeeId,
-      }),
-      orgStub.describeActor({
-        orgId,
-        actorType: "human",
-        actorId: verified.userId,
-      }),
-      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
-        .bind(orgId)
-        .first<{ created_by_user_id: string }>(),
-    ]);
-    if (described.decision !== "ALLOW" || creatorDescribed.decision !== "ALLOW") {
-      return c.json({ error: "access_denied", error_description: "Employee is not active." }, 403);
-    }
-    const isPrimaryOwner = orgRow?.created_by_user_id === verified.userId;
-    const creatorPerms = new Set<string>(creatorDescribed.permissions);
-    const allowed = new Set<string>(
-      described.permissions.filter(
-        (p) => creatorPerms.has(p) && (p !== "override.security" || isPrimaryOwner),
-      ),
+    const original = storedScopes(grant.scopes_json);
+    if (!original) return invalidScope(c);
+    const chosenScopes = await consentScopes(
+      c.env,
+      orgId,
+      employeeId,
+      verified.userId,
+      rec,
+      original,
     );
-    const existingScopes = JSON.parse(grant.scopes_json) as string[];
-    const chosenScopes =
-      Array.isArray(rec.scopes) && rec.scopes.every((s) => typeof s === "string")
-        ? (rec.scopes as string[])
-        : existingScopes.length > 0
-          ? existingScopes
-          : [...allowed];
-    if (chosenScopes.some((s) => !allowed.has(s))) {
-      return c.json(
-        {
-          error: "invalid_scope",
-          error_description:
-            "Requested scopes exceed the intersection of employee and creator permissions.",
-        },
-        403,
-      );
-    }
+    if (!chosenScopes) return c.json({ error: "access_denied" }, 403);
+    if (!chosenScopes.length) return invalidScope(c);
 
-    await c.env.DB.prepare(
+    const approved = await c.env.DB.prepare(
       `UPDATE mcp_oauth_grants
        SET org_id = ?, actor_type = 'employee', actor_id = ?, scopes_json = ?, status = 'approved', created_by_user_id = ?
        WHERE id = ? AND status = 'pending'`,
@@ -758,6 +868,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       .bind(orgId, employeeId, JSON.stringify(chosenScopes), verified.userId, grant.id)
       .run();
 
+    if (approved.meta.changes !== 1) return c.json({ error: "invalid_grant" }, 400);
     return c.json({ ok: true, status: "approved", org_id: orgId, employee_id: employeeId });
   });
 
@@ -832,6 +943,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           400,
         );
       }
+      const scopes = await tokenScopes(c.env, grant, body.scope);
+      if (!scopes?.length) return invalidScope(c);
       const consumed = await c.env.DB.prepare(
         `UPDATE mcp_oauth_grants SET status = 'consumed' WHERE id = ? AND status = 'approved'`,
       )
@@ -848,7 +961,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorType: grant.actor_type,
         actorId: grant.actor_id,
         clientId: grant.client_id,
-        scopes: JSON.parse(grant.scopes_json) as string[],
+        scopes,
         createdByUserId: grant.created_by_user_id,
       });
       c.header("cache-control", "no-store");
@@ -929,6 +1042,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           400,
         );
       }
+      const scopes = await tokenScopes(c.env, grant, body.scope);
+      if (!scopes?.length) return invalidScope(c);
       const consumed = await c.env.DB.prepare(
         `UPDATE mcp_oauth_grants SET status = 'consumed' WHERE id = ? AND status = 'approved'`,
       )
@@ -945,7 +1060,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorType: grant.actor_type,
         actorId: grant.actor_id,
         clientId: grant.client_id,
-        scopes: JSON.parse(grant.scopes_json) as string[],
+        scopes,
         createdByUserId: grant.created_by_user_id,
       });
       c.header("cache-control", "no-store");
@@ -984,6 +1099,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           400,
         );
       }
+      const scopes = await tokenScopes(c.env, row, body.scope, true);
+      if (!scopes?.length) return invalidScope(c);
       // Rotate refresh token atomically
       const revoked = await c.env.DB.prepare(
         `UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
@@ -1001,7 +1118,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorType: row.actor_type,
         actorId: row.actor_id,
         clientId: row.client_id ?? "unknown",
-        scopes: JSON.parse(row.scopes_json) as string[],
+        scopes,
         createdByUserId: row.created_by_user_id,
       });
       c.header("cache-control", "no-store");

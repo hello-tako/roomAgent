@@ -21,7 +21,7 @@ export function McpOAuthConsentPage() {
   const codeChallenge = params.get("code_challenge") ?? "";
   const codeChallengeMethod = params.get("code_challenge_method") ?? "";
   const state = params.get("state") ?? "";
-  const rawScope = params.get("scope") ?? "";
+  const rawScope = params.get("scope") ?? "room.read";
   const scopes = rawScope
     .split(/\s+/)
     .map((s) => s.trim())
@@ -84,7 +84,7 @@ export function McpOAuthConsentPage() {
     return () => {
       active = false;
     };
-  }, [session, clientId, redirectUri]);
+  }, [session?.orgId, session?.token, clientId, redirectUri]);
 
   useEffect(() => {
     if (!session) return;
@@ -157,7 +157,8 @@ export function McpOAuthConsentPage() {
           code_challenge: codeChallenge,
           code_challenge_method: codeChallengeMethod || "S256",
           ...(state ? { state } : {}),
-          ...(scopes.length > 0 ? { scopes } : {}),
+          scope: rawScope,
+          scopes,
         }),
       });
       if (res.status === 401) {
@@ -218,7 +219,7 @@ export function McpOAuthConsentPage() {
                 </Badge>
               ))
             ) : (
-              <span className="text-[var(--k-text-secondary)]">Employee default permissions</span>
+              <span className="text-[var(--k-text-secondary)]">Invalid scope request</span>
             )}
           </div>
         </div>
