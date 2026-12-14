@@ -203,6 +203,16 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
     expect(merge).toHaveBeenCalledOnce();
     expect(await a.list()).toEqual([]);
     merge.mockClear();
+    const noApprover = {
+      error: {
+        code: "MERGE_BLOCKED",
+        reasons: ["APPROVAL_REQUIRED", "NO_INDEPENDENT_APPROVER"],
+        message: expect.stringMatching(/assign another active human member.*approver/i),
+      },
+    };
+    await a.role("member");
+    expect(await request()).toEqual(noApprover);
+    expect(merge).not.toHaveBeenCalled();
     await a.role("approver");
     expect(await request()).toEqual(blocked);
     const path = decision((await a.list())[0]!.id);
@@ -220,7 +230,7 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
     expect(merge).toHaveBeenCalledTimes(1);
     expect(await request()).toEqual(blocked);
     expect((await a.role(null)).status).toBe(200);
-    expect(await request()).toEqual(blocked);
+    expect(await request()).toEqual(noApprover);
     await request(off);
     expect(merge).toHaveBeenCalledTimes(2);
   } finally {
@@ -240,9 +250,17 @@ it("keeps human merges on V6 until an approver or enabled role history exists", 
   };
   const human = () => managedRoomAction(e, input, true);
   const read = async () => (await api(policy)).json();
-  const disabled = { enabled: false, require_outbound_approval: false };
+  const disabled = {
+    enabled: false,
+    merge_approval_required: false,
+    require_outbound_approval: false,
+  };
   expect(await read()).toEqual(disabled);
   expect(await human()).toBe(true);
+  await api(policy, enable);
+  expect(await read()).toEqual({ ...disabled, enabled: true });
+  expect(await human()).toBe(true);
+  await api(policy, { enabled: false });
   expect((await api(policy, { enabled: "false" })).status).toBe(400);
   expect((await a.role("member")).status).toBe(200);
   expect(await read()).toEqual(disabled);
@@ -253,12 +271,14 @@ it("keeps human merges on V6 until an approver or enabled role history exists", 
   await api(policy, { enabled: false });
   expect(await human()).toBe(true);
   await a.role("approver");
-  expect(await read()).toEqual(disabled);
+  expect(await read()).toEqual({ ...disabled, merge_approval_required: true });
   expect(await human()).toBe(false);
   await a.role(null);
+  expect(await read()).toEqual(disabled);
   expect(await human()).toBe(true);
   await sql("DELETE FROM room_activity WHERE org_id=? AND room_id=?", orgId, roomId);
   await api(policy, enable);
+  expect(await read()).toEqual({ ...disabled, enabled: true, merge_approval_required: true });
   expect(await human()).toBe(false);
   await api(policy, { enabled: false });
   expect(await human()).toBe(true);
@@ -310,7 +330,11 @@ it("persists outbound approval independently of the merge switch and audit reten
   await a.api(policy, { ...enable, ...outbound });
   await a.api(policy, { enabled: false });
   await sql("DELETE FROM room_activity WHERE org_id=? AND room_id=?", a.orgId, a.roomId);
-  expect(await (await a.api(policy)).json()).toEqual({ enabled: false, ...outbound });
+  expect(await (await a.api(policy)).json()).toEqual({
+    enabled: false,
+    merge_approval_required: false,
+    ...outbound,
+  });
   expect(await required()).toBe(true);
   await a.api(policy, { require_outbound_approval: false });
   await sql(
@@ -416,9 +440,9 @@ it("binds the runner to the actor, target and exact payload and consumes only on
   await expect(run({ job: { ...job, body: "x".repeat(65536) } })).rejects.toThrow("JOB_TOO_LARGE");
 });
 
-it("stops rejected agent bridge jobs, then requeues only approved content and channel", async () => {
+async function bridgeFixture() {
   const a = await setup();
-  const { e, orgId, actorId, roomId, api } = a;
+  const { orgId, actorId, roomId } = a;
   const bridgeId = crypto.randomUUID();
   const emp = (await hire(a.store, orgId, "placeholder-bot")).id;
   await sql(
@@ -443,6 +467,44 @@ it("stops rejected agent bridge jobs, then requeues only approved content and ch
     seq: 1,
     attempt: 1,
   };
+  return { a, job, bridgeId };
+}
+
+it("dead-letters a delayed chat retry once without storing the message or resending", async () => {
+  const { a, job } = await bridgeFixture();
+  const send = vi.fn(async () => new Response(null, { status: 503 }));
+  const deliver = (attempt: number) => executeChatBridgeJob(a.e, { ...job, attempt }, send);
+  await a.api(policy, outbound);
+  expect((await deliver(1)).outcome).toBe("approval_required");
+  const { id } = (await a.list())[0]!;
+  await a.api(decision(id), approve);
+  expect((await deliver(1)).outcome).toBe("retried");
+  await sql(
+    "UPDATE room_approvals SET consumed_at=? WHERE id=?",
+    new Date(Date.now() - 901_000).toISOString(),
+    id,
+  );
+  expect((await deliver(2)).outcome).toBe("dead_letter");
+  await deliver(2);
+  expect(send).toHaveBeenCalledOnce();
+  const rows = await db
+    .prepare(
+      "SELECT job_kind,last_error,payload_json FROM push_delivery_dead_letters WHERE org_id=?",
+    )
+    .bind(a.orgId)
+    .all();
+  expect(rows.results).toEqual([
+    {
+      job_kind: "chat_bridge",
+      last_error: "APPROVAL_RECOVERY_EXPIRED",
+      payload_json: expect.not.stringContaining(job.body),
+    },
+  ]);
+});
+
+it("stops rejected agent bridge jobs, then requeues only approved content and channel", async () => {
+  const { a, job, bridgeId } = await bridgeFixture();
+  const { e, actorId, api } = a;
   const send = vi.fn(async () => new Response("ok"));
   const deliver = (j = job) => executeChatBridgeJob(e, j, send);
   expect((await executeChatBridgeJob(off, job, send)).outcome).toBe("skipped");
@@ -485,6 +547,7 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
   await a.role("approver");
   expect(await (await a.api(policy)).json()).toEqual({
     enabled: false,
+    merge_approval_required: true,
     require_outbound_approval: false,
   });
   await a.api(policy, enable);
@@ -545,9 +608,36 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
   );
   expect(direct).toMatchObject({ attempted: 0, blocked: 1 });
   expect(send).toHaveBeenCalledTimes(2);
+  const delayed = { ...job, delivery_id: "placeholder-delayed", event_id: "delayed-event" };
+  expect((await deliver(delayed)).outcome).toBe("approval_required");
+  const pending = (await a.list()).find((r) => r.target.includes(":delayed-event:"))!;
+  await a.api(decision(pending.id), approve);
+  send.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  expect((await deliver(delayed)).outcome).toBe("retried");
+  await sql(
+    "UPDATE room_approvals SET consumed_at=? WHERE org_id=? AND status='consumed'",
+    new Date(Date.now() - 901_000).toISOString(),
+    a.orgId,
+  );
+  dns.mockClear();
+  await deliver({ ...job, attempt: 2 }); // already delivered
+  await deliver({ ...delayed, attempt: 3 }); // out of order
+  const retry = { ...delayed, attempt: 2 };
+  expect((await deliver(retry)).outcome).toBe("dead_letter");
+  await deliver(retry);
+  expect(dns).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledTimes(3);
+  const letters = await db
+    .prepare("SELECT event_id,last_error,attempts FROM push_delivery_dead_letters WHERE org_id=?")
+    .bind(a.orgId)
+    .all();
+  expect(letters.results).toEqual([
+    { event_id: delayed.event_id, last_error: "APPROVAL_RECOVERY_EXPIRED", attempts: 2 },
+  ]);
   await a.api(policy, { require_outbound_approval: false });
   expect(await (await a.api(policy)).json()).toEqual({
     enabled: true,
+    merge_approval_required: true,
     require_outbound_approval: false,
   });
   expect((await deliver({ ...job, delivery_id: "placeholder-new" })).outcome).toBe("delivered");
@@ -725,7 +815,8 @@ it.each([
   // A busy claim must stop retrying too, even if its lease is still fresh.
   expect(await claim(1)).toBeNull();
   await first!.finish!(true);
-  expect(await claim(2)).toBeNull();
+  if (consumed >= 900_000) expect(await claim(2)).toEqual({ expiredApprovalId: id });
+  else expect(await claim(2)).toBeNull();
   await sql("UPDATE room_approvals SET dispatched_at=? WHERE id=?", ago(16_000), id);
   expect(await claim(1)).toBeNull();
   await sql("UPDATE room_approvals SET retry_attempt=-1 WHERE id=?", id);

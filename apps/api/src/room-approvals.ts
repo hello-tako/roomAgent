@@ -90,13 +90,29 @@ export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<
   return result?.results[0]?.status === "consumed";
 }
 
+// Human merges use this gate. Agent merges always require an approval.
+const mergeGate = `(EXISTS(SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id
+  AND role='approver') OR (p.enabled=1 AND p.had_roles=1))`;
+
+export async function ownerNeedsApprover(env: Env, orgId: string, roomId: string, actorId: string) {
+  const missing = await env.DB.prepare(
+    `SELECT 1 FROM organizations o WHERE o.id=? AND o.created_by_user_id=? AND NOT EXISTS (
+       SELECT 1 FROM room_roles rr JOIN organization_human_memberships h
+         ON h.org_id=rr.org_id AND h.user_id=rr.actor_id AND h.status='active'
+       WHERE rr.org_id=o.id AND rr.room_id=? AND rr.actor_type='human' AND rr.role='approver'
+         AND rr.actor_id<>o.created_by_user_id)`,
+  )
+    .bind(orgId, actorId, roomId)
+    .first();
+  return !!missing;
+}
+
 // Interactive merge callers have already passed the V6 artifact.approve checks.
 export async function managedRoomAction(env: Env, input: RoomAction, interactive = false) {
   if (!isV7GatewayEnabled(env)) return true;
   const { orgId, roomId, actorId } = input;
   const room = await env.DB.prepare(
-    `SELECT (EXISTS(SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id
-          AND role='approver') OR (p.enabled=1 AND p.had_roles=1)) AS managed,
+    `SELECT ${mergeGate} AS managed,
        (o.created_by_user_id=? OR EXISTS (SELECT 1 FROM room_roles rr
           JOIN organization_human_memberships h ON h.org_id=rr.org_id AND h.user_id=rr.actor_id
           WHERE rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type='human'
@@ -153,17 +169,12 @@ export async function externalApproval(
   // Negative = sending, positive = next allowed attempt, zero = finished.
   // A crash publishing the next attempt can redeliver its predecessor after the lease.
   // Both claim and busy checks must stop at the same deadline, including legacy NULL claims.
-  const key = [
-    orgId,
-    roomId,
-    actorId,
-    target,
-    hash,
-    cutoff(),
-    new Date(Date.now() - EXTERNAL_RECOVERY_MS).toISOString(),
-  ];
-  const match = `org_id=? AND room_id=? AND actor_id=? AND action='external' AND target=?
-    AND job_hash=? AND status='consumed' AND created_at>? AND consumed_at>?`;
+  const identity = [orgId, roomId, actorId, target, hash];
+  const consumed = `org_id=? AND room_id=? AND actor_id=? AND action='external' AND target=?
+    AND job_hash=? AND status='consumed'`;
+  const recoveryCutoff = new Date(Date.now() - EXTERNAL_RECOVERY_MS).toISOString();
+  const key = [...identity, cutoff(), recoveryCutoff];
+  const match = `${consumed} AND created_at>? AND consumed_at>?`;
   const row = await env.DB.prepare(
     `UPDATE room_approvals SET retry_attempt=?,dispatched_at=? WHERE ${match}
       AND (COALESCE(retry_attempt,1)=? OR (retry_attempt IN (?,?) AND dispatched_at<?)) RETURNING id`,
@@ -179,6 +190,16 @@ export async function externalApproval(
     )
     .first<{ id: string }>();
   if (!row) {
+    // Only the expected queued retry can time out. Pending approvals, completed
+    // deliveries and stale copies of earlier attempts must not create a DLQ entry.
+    if (attempt > 1) {
+      const expired = await env.DB.prepare(
+        `SELECT id FROM room_approvals WHERE ${consumed} AND retry_attempt=? AND consumed_at<=?`,
+      )
+        .bind(...identity, attempt, recoveryCutoff)
+        .first<{ id: string }>();
+      if (expired) return { expiredApprovalId: expired.id };
+    }
     const busy = await env.DB.prepare(
       `SELECT 1 FROM room_approvals WHERE ${match} AND retry_attempt IN (?,?)`,
     )
@@ -204,12 +225,16 @@ export function registerRoomApprovals(app: ApiApp) {
     const actor = await roomAccess(c);
     if (actor instanceof Response) return actor;
     const row = await c.env.DB.prepare(
-      `SELECT enabled,require_outbound_approval AS required FROM room_approval_policy
-       WHERE org_id=? AND room_id=?`,
+      `SELECT p.enabled,p.require_outbound_approval AS required,${mergeGate} AS managed
+       FROM rooms r ${policyJoin} WHERE r.org_id=? AND r.id=?`,
     )
       .bind(actor.orgId, actor.roomId)
       .first();
-    return c.json({ enabled: !!row?.enabled, require_outbound_approval: !!row?.required });
+    return c.json({
+      enabled: !!row?.enabled,
+      merge_approval_required: !!row?.managed,
+      require_outbound_approval: !!row?.required,
+    });
   });
   app.put(`${base}/approval-policy`, async (c) => {
     const actor = await roomAccess(c, "agent.invite");

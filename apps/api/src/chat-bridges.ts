@@ -142,6 +142,27 @@ export async function executeChatBridgeJob(
     `${b.platform}:${b.id}:${job.seq}:${destination}`,
   );
   if (!approval) return { outcome: "approval_required" as const };
+  const deadLetter = async (
+    httpStatus: number | null,
+    error: string,
+    expiredApprovalId?: string,
+  ) => {
+    await recordPushDeadLetter(env, {
+      orgId: job.org_id,
+      jobKind: "chat_bridge",
+      targetId: b.id,
+      eventId: job.event_id,
+      eventType: "room.message.created",
+      attempts: job.attempt,
+      httpStatus,
+      error,
+      payload: sanitizeChatBridgeDeadLetterPayload(job),
+      ...(expiredApprovalId ? { expiredApprovalId } : {}),
+    });
+    return { outcome: "dead_letter" as const, httpStatus };
+  };
+  if (approval.expiredApprovalId)
+    return deadLetter(null, "APPROVAL_RECOVERY_EXPIRED", approval.expiredApprovalId);
   const token = await revealSigningSecret(env, b.bot_token_enc);
   const truncatedBody =
     job.body.length > 1800 ? `${job.body.slice(0, 1785)}… [truncated]` : job.body;
@@ -200,18 +221,7 @@ export async function executeChatBridgeJob(
   }
   await approval.finish?.();
   await ack("failed", redactSecrets(errMsg).slice(0, 200));
-  await recordPushDeadLetter(env, {
-    orgId: job.org_id,
-    jobKind: "chat_bridge",
-    targetId: b.id,
-    eventId: job.event_id,
-    eventType: "room.message.created",
-    attempts: job.attempt,
-    httpStatus,
-    error: errMsg,
-    payload: sanitizeChatBridgeDeadLetterPayload(job),
-  });
-  return { outcome: "dead_letter" as const, httpStatus };
+  return deadLetter(httpStatus, errMsg);
 }
 
 function isFreshUnixTimestamp(raw: unknown, nowMs = Date.now()): boolean {

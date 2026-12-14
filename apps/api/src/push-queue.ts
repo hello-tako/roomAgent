@@ -139,13 +139,15 @@ export async function recordPushDeadLetter(
     httpStatus: number | null;
     error: string;
     payload: unknown;
+    expiredApprovalId?: string;
   },
   emitQueue = true,
 ): Promise<string> {
-  const id = makeG2Id("pdl");
+  // Queue redelivery must not duplicate a recovery timeout or its DLQ notice.
+  const id = i.expiredApprovalId ? `pdl_${i.expiredApprovalId}` : makeG2Id("pdl");
   const now = new Date().toISOString();
   const payloadJson = serializeDeadLetterPayload(i.payload);
-  await env.DB.prepare(SQL.insDl)
+  const inserted = await env.DB.prepare(`${SQL.insDl} ON CONFLICT(id) DO NOTHING`)
     .bind(
       id,
       i.orgId,
@@ -160,7 +162,7 @@ export async function recordPushDeadLetter(
       now,
     )
     .run();
-  if (emitQueue) {
+  if (emitQueue && inserted.meta.changes) {
     await env.DEAD_LETTER.send({
       kind: "v7_push_dead_letter",
       dead_letter_id: id,
@@ -351,8 +353,9 @@ export async function executePushDeliveryJob(
     fails = r.consecutive_failures;
   }
 
-  const dl = (st: number | null, err: string) =>
+  const dl = (st: number | null, err: string, expiredApprovalId?: string) =>
     recordPushDeadLetter(env, {
+      ...(expiredApprovalId ? { expiredApprovalId } : {}),
       orgId: job.org_id,
       jobKind: job.job_kind,
       targetId: job.target_id,
@@ -377,6 +380,10 @@ export async function executePushDeliveryJob(
       `${job.job_kind}:${job.target_id}:${job.event_id}:${destination}`,
     );
     if (!approval) return { outcome: "approval_required" as const };
+    if (approval.expiredApprovalId) {
+      await dl(null, "APPROVAL_RECOVERY_EXPIRED", approval.expiredApprovalId);
+      return { outcome: "dead_letter" as const, httpStatus: null };
+    }
   }
   const nowIso = new Date().toISOString();
   const check = await resolveAndAssertSafeWebhookUrl(url, dnsFetcher);
