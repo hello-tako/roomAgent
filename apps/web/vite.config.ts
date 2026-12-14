@@ -11,17 +11,24 @@ const api = "http://127.0.0.1:8787";
  * surface is dropped at build time, so the console never ships the Three.js hero.
  */
 /** The console is private: keep it out of search indexes. */
-const consoleNoIndex: Plugin = {
-  name: "kumiro-console-noindex",
-  transformIndexHtml(html) {
-    return process.env.VITE_SURFACE === "landing"
-      ? html
-      : html.replace("<head>", '<head>\n    <meta name="robots" content="noindex, nofollow" />');
-  },
-};
+function consoleNoIndex(): Plugin {
+  let tags = "";
+  return {
+    name: "kumiro-console-noindex",
+    configResolved({ env }) {
+      if (env.VITE_SURFACE === "landing") return;
+      tags = '<meta name="robots" content="noindex, nofollow" />';
+      if (["1", "true"].includes(env.VITE_V7_UI_ENABLED ?? ""))
+        tags += '\n    <meta name="kumiro-ui" content="v7" />';
+    },
+    transformIndexHtml(html) {
+      return tags ? html.replace("<head>", `<head>\n    ${tags}`) : html;
+    },
+  };
+}
 
 export default defineConfig(({ command }) => ({
-  plugins: [react(), tailwindcss(), consoleNoIndex],
+  plugins: [react(), tailwindcss(), consoleNoIndex()],
   // Only this build's origins are compiled in (not the whole brand table).
   define: {
     __KUMIRO_ORIGINS__: JSON.stringify(

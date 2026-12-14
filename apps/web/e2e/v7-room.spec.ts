@@ -169,6 +169,7 @@ for (const width of [375, 390, 430, 1280])
       });
     };
     await page.goto("/app/login");
+    await expect(page.locator('meta[name="kumiro-ui"]')).toHaveAttribute("content", "v7");
     await expect(page.locator(".v7 #login")).toBeVisible();
     await capture("login");
     await page.evaluate(
