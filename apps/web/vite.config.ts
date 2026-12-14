@@ -13,15 +13,24 @@ const api = "http://127.0.0.1:8787";
 /** The console is private: keep it out of search indexes. */
 function consoleNoIndex(): Plugin {
   let tags = "";
+  let studio = false;
   return {
     name: "kumiro-console-noindex",
     configResolved({ env }) {
       if (env.VITE_SURFACE === "landing") return;
       tags = '<meta name="robots" content="noindex, nofollow" />';
-      if (["1", "true"].includes(env.VITE_V7_UI_ENABLED ?? ""))
-        tags += '\n    <meta name="kumiro-ui" content="v7" />';
+      studio = ["1", "true"].includes(env.VITE_V7_UI_ENABLED ?? "");
+      if (studio) tags += '\n    <meta name="kumiro-ui" content="v7" />';
     },
     transformIndexHtml(html) {
+      // Document-level opt-outs override Studio's translate="yes" in browser translators.
+      if (studio) {
+        html = html
+          .replace(/<meta name="google" content="notranslate"\s*\/?>/, "")
+          .replace(/<(?:html\b|body\b|div id="root")[^>]*>/g, (tag) =>
+            tag.replace(' translate="no"', "").replace(/\bnotranslate\b/, ""),
+          );
+      }
       return tags ? html.replace("<head>", `<head>\n    ${tags}`) : html;
     },
   };
