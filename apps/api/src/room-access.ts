@@ -110,11 +110,12 @@ export function registerRoomRoles(app: ApiApp) {
       return c.json({ error: { code: "INVALID_INPUT" } }, 400);
     const { orgId, roomId } = actor;
     if (role === null) {
-      await c.env.DB.prepare(
+      const removed = await c.env.DB.prepare(
         "DELETE FROM room_roles WHERE org_id=? AND room_id=? AND actor_type='human' AND actor_id=?",
       )
         .bind(orgId, roomId, id)
         .run();
+      if (!removed.meta.changes) return c.json({ actor_id: id, role });
     } else {
       const membership = employee
         ? "SELECT 1 FROM room_memberships WHERE org_id=? AND room_id=? AND employee_id=? AND status='active'"

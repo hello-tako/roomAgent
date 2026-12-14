@@ -1,5 +1,6 @@
 import { sha256Hex } from "@ai-company/domain";
-import { recordRoomActivity, roomAccess, type ApiApp } from "./room-access";
+import { MAX_PUSH_ATTEMPTS } from "./push-queue";
+import { roomAccess, type ApiApp } from "./room-access";
 import { isV7GatewayEnabled } from "./v7-flag";
 
 interface RoomAction {
@@ -28,8 +29,11 @@ function canonicalJob(json: string) {
 }
 
 const cutoff = () => new Date(Date.now() - 86_400_000).toISOString();
-const outbound = `(SELECT subject FROM room_activity WHERE org_id=r.org_id AND room_id=r.id
-  AND action='approval.policy.outbound' ORDER BY id DESC LIMIT 1)='true'`;
+// Five attempts normally need 75s of backoff. Allow queue delays and crash recovery,
+// but never extend the original request deadline by renewing a delivery lease.
+const EXTERNAL_RECOVERY_MS = 15 * 60_000;
+const SEND_LEASE_MS = 15_000;
+const policyJoin = `LEFT JOIN room_approval_policy p ON p.org_id=r.org_id AND p.room_id=r.id`;
 
 // Internal callers supply the concrete action. There is no client-created grant or job.
 export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<boolean> {
@@ -47,7 +51,8 @@ export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<
        AND NOT EXISTS (SELECT 1 FROM room_approvals a WHERE a.org_id=r.org_id AND a.room_id=r.id
          AND a.actor_id=? AND a.action=? AND a.target=? AND a.job_hash=? AND a.job_hash!=''
          AND a.status IN ('consumed','rejected'))
-     ON CONFLICT DO UPDATE SET status='consumed', consumed_at=excluded.created_at, job_json=NULL
+     ON CONFLICT DO UPDATE SET status='consumed', consumed_at=excluded.created_at, job_json=NULL,
+       retry_attempt=CASE WHEN excluded.action='external' THEN json_extract(excluded.job_json,'$.attempt') END
      WHERE room_approvals.status='approved' AND room_approvals.created_at>?
        AND (room_approvals.action!='merge' OR room_approvals.actor_id!=room_approvals.decided_by) AND EXISTS (
        SELECT 1 FROM organizations o WHERE o.id=room_approvals.org_id AND
@@ -90,9 +95,8 @@ export async function managedRoomAction(env: Env, input: RoomAction, interactive
   if (!isV7GatewayEnabled(env)) return true;
   const { orgId, roomId, actorId } = input;
   const room = await env.DB.prepare(
-    `SELECT (EXISTS(SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id) OR
-        EXISTS(SELECT 1 FROM room_activity WHERE org_id=r.org_id AND room_id=r.id
-          AND action='role.removed')) AS managed,
+    `SELECT (EXISTS(SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id
+          AND role='approver') OR (p.enabled=1 AND p.had_roles=1)) AS managed,
        (o.created_by_user_id=? OR EXISTS (SELECT 1 FROM room_roles rr
           JOIN organization_human_memberships h ON h.org_id=rr.org_id AND h.user_id=rr.actor_id
           WHERE rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type='human'
@@ -102,11 +106,11 @@ export async function managedRoomAction(env: Env, input: RoomAction, interactive
             AND m.status='active' AND e.status='active' AND NOT EXISTS (
               SELECT 1 FROM room_roles WHERE org_id=r.org_id AND room_id=r.id
                 AND actor_id=m.employee_id AND role='agent_readonly'))) AS allowed
-     FROM rooms r JOIN organizations o ON o.id=r.org_id
+     FROM rooms r JOIN organizations o ON o.id=r.org_id ${policyJoin}
      WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active'`,
   )
     .bind(actorId, actorId, actorId, orgId, roomId)
-    .first<{ managed: number; allowed: number }>();
+    .first<{ managed: number | null; allowed: number }>();
   if (!room) return null;
   if (interactive && input.action === "merge" && !room.managed) return true;
   return room.allowed ? authorizeRoomAction(env, input) : null;
@@ -115,8 +119,8 @@ export async function managedRoomAction(env: Env, input: RoomAction, interactive
 export async function requiresOutboundApproval(env: Env, orgId: string, roomId: string) {
   if (!isV7GatewayEnabled(env)) return false;
   const room = await env.DB.prepare(
-    `SELECT ${outbound} AS required FROM rooms r JOIN organizations o ON o.id=r.org_id
-    WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active'`,
+    `SELECT p.require_outbound_approval AS required FROM rooms r JOIN organizations o ON o.id=r.org_id
+    ${policyJoin} WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active'`,
   )
     .bind(orgId, roomId)
     .first<{ required: number | null }>();
@@ -138,6 +142,7 @@ export async function externalApproval(
   const required = await requiresOutboundApproval(env, orgId, roomId);
   if (required === null) return null;
   if (!required) return {};
+  if (!Number.isInteger(attempt) || attempt < 1 || attempt > MAX_PUSH_ATTEMPTS) return null;
   const input = { orgId, roomId, actorId, action: "external" as const, job, target };
   const result = actorId.startsWith("emp_")
     ? await managedRoomAction(env, input)
@@ -145,15 +150,23 @@ export async function externalApproval(
   if (result === null) return null;
   const hash = await sha256Hex(canonicalJob(JSON.stringify(job)));
   const now = new Date().toISOString();
-  // NULL = consumed, negative = sending, positive = next allowed attempt, zero = finished.
-  // Recover the previous attempt too if publishing its retry crashed.
-  // Expiry applies to first consumption. Retries resume the same unfinished delivery.
-  const key = [orgId, roomId, actorId, target, hash];
+  // Negative = sending, positive = next allowed attempt, zero = finished.
+  // A crash publishing the next attempt can redeliver its predecessor after the lease.
+  // Both claim and busy checks must stop at the same deadline, including legacy NULL claims.
+  const key = [
+    orgId,
+    roomId,
+    actorId,
+    target,
+    hash,
+    cutoff(),
+    new Date(Date.now() - EXTERNAL_RECOVERY_MS).toISOString(),
+  ];
   const match = `org_id=? AND room_id=? AND actor_id=? AND action='external' AND target=?
-    AND job_hash=? AND status='consumed'`;
+    AND job_hash=? AND status='consumed' AND created_at>? AND consumed_at>?`;
   const row = await env.DB.prepare(
     `UPDATE room_approvals SET retry_attempt=?,dispatched_at=? WHERE ${match}
-      AND (retry_attempt IS NULL OR retry_attempt=? OR (retry_attempt IN (?,?) AND dispatched_at<?)) RETURNING id`,
+      AND (COALESCE(retry_attempt,1)=? OR (retry_attempt IN (?,?) AND dispatched_at<?)) RETURNING id`,
   )
     .bind(
       -attempt,
@@ -162,7 +175,7 @@ export async function externalApproval(
       attempt,
       -attempt,
       attempt + 1,
-      new Date(Date.now() - 15_000).toISOString(),
+      new Date(Date.now() - SEND_LEASE_MS).toISOString(),
     )
     .first<{ id: string }>();
   if (!row) {
@@ -191,8 +204,8 @@ export function registerRoomApprovals(app: ApiApp) {
     const actor = await roomAccess(c);
     if (actor instanceof Response) return actor;
     const row = await c.env.DB.prepare(
-      `SELECT ${outbound} AS required, EXISTS(SELECT 1 FROM room_approval_policy
-      WHERE org_id=r.org_id AND room_id=r.id) AS enabled FROM rooms r WHERE r.org_id=? AND r.id=?`,
+      `SELECT enabled,require_outbound_approval AS required FROM room_approval_policy
+       WHERE org_id=? AND room_id=?`,
     )
       .bind(actor.orgId, actor.roomId)
       .first();
@@ -206,25 +219,64 @@ export function registerRoomApprovals(app: ApiApp) {
     const body = await c.req
       .json<{ enabled?: unknown; require_outbound_approval?: unknown }>()
       .catch(() => null);
+    const enabled = body?.enabled;
     const required = body?.require_outbound_approval;
     if (
-      (body?.enabled === undefined && required === undefined) ||
-      (body?.enabled !== undefined && body.enabled !== true) ||
+      (enabled === undefined && required === undefined) ||
+      (enabled !== undefined && typeof enabled !== "boolean") ||
       (required !== undefined && typeof required !== "boolean")
     )
       return c.json({ error: { code: "INVALID_INPUT" } }, 400);
-    if (body?.enabled) {
-      const change = await c.env.DB.prepare(
-        "INSERT INTO room_approval_policy VALUES (?,?) ON CONFLICT DO NOTHING",
-      )
-        .bind(actor.orgId, actor.roomId)
-        .run();
-      if (change.meta.changes)
-        await recordRoomActivity(c.env.DB, actor, "approval.policy.enabled", actor.roomId);
-    }
+    const { orgId, roomId, actorId } = actor;
+    const db = c.env.DB;
+    const changes = [];
+    if (enabled !== undefined)
+      changes.push(
+        db
+          .prepare(
+            `INSERT INTO room_activity(org_id,room_id,actor_id,action,subject)
+           SELECT ?,?,?,?,? WHERE COALESCE((SELECT enabled FROM room_approval_policy
+             WHERE org_id=? AND room_id=?),0)<>?`,
+          )
+          .bind(
+            orgId,
+            roomId,
+            actorId,
+            enabled ? "approval.policy.enabled" : "approval.policy.disabled",
+            roomId,
+            orgId,
+            roomId,
+            Number(enabled),
+          ),
+      );
     if (required !== undefined)
-      await recordRoomActivity(c.env.DB, actor, "approval.policy.outbound", String(required));
-    return c.json({ enabled: body?.enabled, require_outbound_approval: required });
+      changes.push(
+        db
+          .prepare(
+            `INSERT INTO room_activity(org_id,room_id,actor_id,action,subject)
+           VALUES (?,?,?,'approval.policy.outbound',?)`,
+          )
+          .bind(orgId, roomId, actorId, String(required)),
+      );
+    // Merge and outbound are independent opt-ins. Partial updates preserve the other switch.
+    const merge = enabled === undefined ? null : Number(enabled);
+    const outbound = required === undefined ? null : Number(required);
+    changes.push(
+      db
+        .prepare(
+          `INSERT INTO room_approval_policy(org_id,room_id,enabled,require_outbound_approval)
+         VALUES (?,?,COALESCE(?,0),COALESCE(?,0)) ON CONFLICT(org_id,room_id) DO UPDATE SET
+         enabled=COALESCE(?,enabled),require_outbound_approval=COALESCE(?,require_outbound_approval)
+         RETURNING enabled,require_outbound_approval`,
+        )
+        .bind(orgId, roomId, merge, outbound, merge, outbound),
+    );
+    const results = await db.batch<{ enabled: number; require_outbound_approval: number }>(changes);
+    const row = results.at(-1)!.results[0]!;
+    return c.json({
+      enabled: !!row.enabled,
+      require_outbound_approval: !!row.require_outbound_approval,
+    });
   });
 
   app.get(`${base}/approvals`, async (c) => {

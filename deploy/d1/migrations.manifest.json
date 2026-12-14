@@ -172,6 +172,26 @@
     {
       "name": "0043_room_budget.sql",
       "sha256": "740a14cb4408bc49c6a76f184fcb9037e8a360d6395689f9d514287965713e94"
+    },
+    {
+      "name": "0044_room_lifecycle.sql",
+      "sha256": "221a044662b9e51ab2e387c72b07eb31ff3ca49c2c166c669e3cd4253a3e25f5"
+    },
+    {
+      "name": "0045_room_notifications.sql",
+      "sha256": "32413c4cc0f6e41367cc7e876181ea9611d9b70386f9a2de13a7c89192cf24e4"
+    },
+    {
+      "name": "0046_room_restore.sql",
+      "sha256": "0f06f50ed823e180428cc7854866b8f0ddb4abd072a1df4519c48e863d2fbd9e"
+    },
+    {
+      "name": "0047_room_notify_limits.sql",
+      "sha256": "7d5995e0f2b5ca20442de6fb4899c84d889e612257dd9fc0facbc2f256e0fed5"
+    },
+    {
+      "name": "0048_room_approval_policy.sql",
+      "sha256": "c48503016bfe573d5a4d31871472e624c2eabc2a7759da62c763faf44ad66985"
     }
   ]
 }

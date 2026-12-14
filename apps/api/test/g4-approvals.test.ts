@@ -12,7 +12,12 @@ import {
   executePushDeliveryJob,
   type PushDeliveryQueueJob,
 } from "../src/push-queue";
-import { authorizeRoomAction } from "../src/room-approvals";
+import {
+  authorizeRoomAction,
+  externalApproval,
+  managedRoomAction,
+  requiresOutboundApproval,
+} from "../src/room-approvals";
 import { createStudio, hire, openBrowserSession, organizationStub, taskStub } from "./helpers";
 
 const db = env.DB;
@@ -223,6 +228,100 @@ it("requires an exact approved head for managed merges and leaves V6 merge behav
   }
 });
 
+it("keeps human merges on V6 until an approver or enabled role history exists", async () => {
+  const a = await setup();
+  const { orgId, roomId, e, api } = a;
+  const input = {
+    orgId,
+    roomId,
+    actorId: a.owner.actorId,
+    action: "merge" as const,
+    target: "placeholder-head",
+  };
+  const human = () => managedRoomAction(e, input, true);
+  const read = async () => (await api(policy)).json();
+  const disabled = { enabled: false, require_outbound_approval: false };
+  expect(await read()).toEqual(disabled);
+  expect(await human()).toBe(true);
+  expect((await api(policy, { enabled: "false" })).status).toBe(400);
+  expect((await a.role("member")).status).toBe(200);
+  expect(await read()).toEqual(disabled);
+  expect(await human()).toBe(true);
+  expect(await a.list()).toEqual([]);
+  await api(policy, enable);
+  expect(await human()).toBe(false);
+  await api(policy, { enabled: false });
+  expect(await human()).toBe(true);
+  await a.role("approver");
+  expect(await read()).toEqual(disabled);
+  expect(await human()).toBe(false);
+  await a.role(null);
+  expect(await human()).toBe(true);
+  await sql("DELETE FROM room_activity WHERE org_id=? AND room_id=?", orgId, roomId);
+  await api(policy, enable);
+  expect(await human()).toBe(false);
+  await api(policy, { enabled: false });
+  expect(await human()).toBe(true);
+});
+
+it("ignores nonexistent removals and audit history when deciding owner-only merges", async () => {
+  const a = await setup();
+  const { orgId, roomId, api } = a;
+  const removals = async () =>
+    (await (await api("audit")).json<{ events: { action: string }[] }>()).events.filter(
+      (e) => e.action === "role.removed",
+    );
+  await api(policy, enable);
+  expect((await a.role(null)).status).toBe(200);
+  expect(await removals()).toHaveLength(0);
+  await sql(
+    `INSERT INTO room_activity(org_id,room_id,actor_id,action,subject) VALUES (?,?,?,'role.removed',?)`,
+    orgId,
+    roomId,
+    a.owner.actorId,
+    a.user.id,
+  );
+  const input = { ...a.owner, roomId, action: "merge" as const, target: "placeholder-head" };
+  expect(await managedRoomAction(a.e, input, true)).toBe(true);
+  expect(await a.list()).toEqual([]);
+  await a.role("member");
+  await a.role(null);
+  await a.role(null);
+  expect(await removals()).toHaveLength(2); // One seeded legacy event and one actual deletion.
+  expect(await managedRoomAction(a.e, input, true)).toBe(false);
+});
+
+it("requires an agent merge approval even without explicit roles or an enabled policy", async () => {
+  const a = await setup();
+  const { orgId, roomId, actorId, e } = a;
+  const agent = () =>
+    managedRoomAction(e, { orgId, roomId, actorId, action: "merge", target: "placeholder-head" });
+  expect(await agent()).toBe(false);
+  expect((await a.api(decision((await a.list())[0]!.id), approve)).status).toBe(200);
+  expect(await agent()).toBe(true);
+  expect(await agent()).toBe(false);
+  await a.api(`roles/${actorId}`, { role: "agent_readonly" });
+  expect(await agent()).toBeNull();
+});
+
+it("persists outbound approval independently of the merge switch and audit retention", async () => {
+  const a = await setup();
+  const required = () => requiresOutboundApproval(a.e, a.orgId, a.roomId);
+  await a.api(policy, { ...enable, ...outbound });
+  await a.api(policy, { enabled: false });
+  await sql("DELETE FROM room_activity WHERE org_id=? AND room_id=?", a.orgId, a.roomId);
+  expect(await (await a.api(policy)).json()).toEqual({ enabled: false, ...outbound });
+  expect(await required()).toBe(true);
+  await a.api(policy, { require_outbound_approval: false });
+  await sql(
+    `INSERT INTO room_activity(org_id,room_id,actor_id,action,subject) VALUES (?,?,?,'approval.policy.outbound','true')`,
+    a.orgId,
+    a.roomId,
+    a.owner.actorId,
+  );
+  expect(await required()).toBe(false);
+});
+
 it("isolates all approval routes by flag, organization and active room membership", async () => {
   const a = await setup(),
     b = await setup();
@@ -385,9 +484,10 @@ it("gates room webhooks before DNS, preserves one backoff retry and binds the de
   const a = await setup();
   await a.role("approver");
   expect(await (await a.api(policy)).json()).toEqual({
-    enabled: true,
+    enabled: false,
     require_outbound_approval: false,
   });
+  await a.api(policy, enable);
   expect((await a.api(policy, outbound, a.delegate)).status).toBe(403);
   const id = crypto.randomUUID();
   await sql(
@@ -580,8 +680,8 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
   expect(retry).toHaveBeenCalledWith({ delaySeconds: 16 });
   expect(ack).not.toHaveBeenCalled();
   await sql(
-    `UPDATE room_approvals SET created_at='2000-01-01T00:00:00.000Z',
-      consumed_at='2000-01-01T01:00:00.000Z', dispatched_at='2000-01-01T01:00:01.000Z' WHERE id=?`,
+    "UPDATE room_approvals SET dispatched_at=? WHERE id=?",
+    new Date(Date.now() - 16_000).toISOString(),
     row.id,
   );
   const outcomes = await Promise.allSettled([deliver(), deliver()]);
@@ -599,6 +699,70 @@ it("gates actual linked A2A pushes before DNS, recovers a crash after consume an
       headers: expect.objectContaining({ "x-kumiro-delivery": job.delivery_id }),
     }),
   );
+});
+
+it.each([
+  { age: 86_400_000, consumed: 60_000, reason: "24h request lifetime" },
+  { age: 1_800_000, consumed: 900_000, reason: "15m recovery window" },
+])("stops all consumed external claims at the $reason", async ({ age, consumed }) => {
+  const a = await setup();
+  await a.api(policy, outbound);
+  const job = { org_id: a.orgId, attempt: 1, delivery_id: "placeholder-delivery" };
+  const claim = (attempt: number) =>
+    externalApproval(a.e, { ...job, attempt }, a.roomId, a.owner.actorId, "placeholder-hook");
+  expect(await claim(1)).toBeNull();
+  const { id } = (await a.list())[0]!;
+  expect((await a.api(decision(id), approve)).status).toBe(200);
+  const first = await claim(1);
+  expect(first?.finish).toBeDefined();
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  await sql(
+    "UPDATE room_approvals SET created_at=?,consumed_at=? WHERE id=?",
+    ago(age),
+    ago(consumed),
+    id,
+  );
+  // A busy claim must stop retrying too, even if its lease is still fresh.
+  expect(await claim(1)).toBeNull();
+  await first!.finish!(true);
+  expect(await claim(2)).toBeNull();
+  await sql("UPDATE room_approvals SET dispatched_at=? WHERE id=?", ago(16_000), id);
+  expect(await claim(1)).toBeNull();
+  await sql("UPDATE room_approvals SET retry_attempt=-1 WHERE id=?", id);
+  expect(await claim(1)).toBeNull();
+  await sql("UPDATE room_approvals SET retry_attempt=NULL WHERE id=?", id);
+  expect(await claim(1)).toBeNull();
+  expect(await a.list()).toEqual([expect.objectContaining({ id, status: "consumed" })]);
+});
+
+it("limits retries to attempts 1 through 5 and recovers an unpublished retry for the same delivery", async () => {
+  const a = await setup();
+  await a.api(policy, outbound);
+  const claim = (attempt: number, delivery_id = "placeholder-delivery") => {
+    const job = { org_id: a.orgId, attempt, delivery_id };
+    return externalApproval(a.e, job, a.roomId, a.owner.actorId, "placeholder-hook");
+  };
+  for (const attempt of [-1, 0, 1.5, 6]) expect(await claim(attempt)).toBeNull();
+  expect(await a.list()).toEqual([]);
+  expect(await claim(1)).toBeNull();
+  const { id } = (await a.list())[0]!;
+  await a.api(decision(id), approve);
+  const first = await claim(1);
+  await first!.finish!(true);
+  expect(await claim(3)).toBeNull();
+  await sql(
+    "UPDATE room_approvals SET dispatched_at=? WHERE id=?",
+    new Date(Date.now() - 16_000).toISOString(),
+    id,
+  );
+  expect(await claim(1, "placeholder-other")).toBeNull();
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const retry = await claim(attempt);
+    expect(retry?.finish).toBeDefined();
+    await retry!.finish!(attempt < 5);
+  }
+  expect(await claim(5)).toBeNull();
+  expect(await claim(1)).toBeNull();
 });
 
 it("keeps employee-triggered agent wakes independent of outbound policy", async () => {
