@@ -1435,8 +1435,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
     });
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
+      const allowAgentWakes = published.event.data.agent_turn_paused !== true;
       if (this.isV7Enabled()) {
-        const allowAgentWakes = published.event.data.agent_turn_paused !== true;
         const wakeTargets =
           allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
             ? targets
