@@ -149,7 +149,10 @@ export function fountain(title: string, scenes: Scene[]): string {
     for (const d of s.dialogue) {
       const cue = `@${fountainText(d.character.toUpperCase())}`;
       const direction = d.parenthetical ? `(${fountainText(d.parenthetical)})\n` : "";
-      blocks.push(`${cue}\n${direction}${fountainText(d.line)}`);
+      // Fountain treats a whole line in parentheses as a direction. Keep the
+      // visible text intact while separating the opening bracket from column 1.
+      const line = fountainText(d.line).replace(/^\(.*\)$/u, "\u200b$&");
+      blocks.push(`${cue}\n${direction}${line}`);
     }
   }
   return blocks.join("\n\n") + "\n";
