@@ -1,0 +1,686 @@
+import { setTimeout as pause } from "node:timers/promises";
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const modes = { push: 10000, stream: 10000, hosted_runner: 10000, bridge: 15000 };
+const consoleOrigin = "https://console-staging.kumiro.dev";
+const id = (value, prefix) =>
+  typeof value === "string" && new RegExp(`^${prefix}_[0-9a-f]{32}$`).test(value);
+const positive = (n) => Number.isSafeInteger(n) && n > 0;
+class EvidenceError extends Error {}
+function check(condition, code) {
+  if (!condition) throw new EvidenceError(code);
+}
+const reason = (error) =>
+  error instanceof EvidenceError ? error.message : "transport_or_schema_error";
+
+function config(env) {
+  check(env.G7_OBSERVE === "staging", "set_G7_OBSERVE");
+  const api = env.G7_API_URL;
+  check(api === "https://api-staging.kumiro.dev", "invalid_G7_API_URL");
+  const org = env.G7_ORG_ID,
+    room = env.G7_ROOM_ID,
+    run = env.G7_RUN;
+  check(id(org, "org") && id(room, "room"), "invalid_org_or_room");
+  check(typeof run === "string" && /^[a-z0-9-]{12,48}$/.test(run), "invalid_G7_RUN");
+  const tokens = [env.G7_HUMAN_TOKEN, env.G7_PAT, env.G7_OAUTH_TOKEN, env.G7_MCP_TOKEN];
+  check(
+    tokens.every((t) => typeof t === "string" && /^[\w.-]{12,256}$/.test(t)) &&
+      new Set(tokens).size === 4,
+    "invalid_credentials",
+  );
+  const [human, pat, oauth, mcp] = tokens;
+  const agents = Object.fromEntries(
+    Object.keys(modes).map((mode) => [mode, env[`G7_${mode.toUpperCase()}_ID`]]),
+  );
+  const ids = Object.values(agents);
+  check(ids.every((x) => id(x, "emp")) && new Set(ids).size === 4, "invalid_or_reused_agents");
+  const samples = env.G7_SAMPLES ?? "20";
+  check(/^(?:[2-9]\d|100)$/.test(samples), "invalid_G7_SAMPLES");
+  const send = env.G7_SEND;
+  check(send === undefined || send === `${room}/${run}`, "invalid_G7_SEND");
+  return {
+    send: Boolean(send),
+    api,
+    org,
+    room,
+    run,
+    human,
+    pat,
+    oauth,
+    mcp,
+    agents,
+    samples: Number(samples),
+    base: `/orgs/${org}/rooms/${room}`,
+  };
+}
+
+// Only GETs to fixed staging origins. Never expose a response, a header or a native error.
+function reader(c, request) {
+  return async (path, token, type = "application/json", extra = {}) => {
+    const web = type === "text/html";
+    check(!web || !token, "unexpected_console_auth");
+    const headers = { accept: type, ...extra };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const signal = AbortSignal.timeout(10000);
+    try {
+      const res = await request((web ? consoleOrigin : c.api) + path, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal,
+        cache: "no-store",
+      });
+      check(res.status === 200 && !res.redirected, `http_${Number(res.status)}`);
+      check(res.headers.get("content-type")?.split(";")[0] === type, "unexpected_content_type");
+      const data = type === "application/json" ? await res.json() : await res.text();
+      check(data && !data.error, "invalid_response");
+      return data;
+    } catch (error) {
+      if (error instanceof EvidenceError) throw error;
+      throw new EvidenceError(
+        signal.aborted || error?.name === "TimeoutError"
+          ? "request_timeout"
+          : "request_or_decode_error",
+      );
+    }
+  };
+}
+
+function timestamp(value) {
+  const ms = Date.parse(value);
+  check(Number.isFinite(ms) && new Date(ms).toISOString() === value, "invalid_timestamp");
+  return ms;
+}
+
+export function p95(values) {
+  check(values.length && values.every((x) => Number.isSafeInteger(x) && x >= 0), "invalid_samples");
+  return [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
+}
+
+function stimulus({ agents, run }, index) {
+  return `G7 ${run} ${index} ${Object.values(agents)
+    .map((emp) => `@${emp}`)
+    .join(" ")}`;
+}
+
+// delivery.updated is transient. A REST snapshot may already say working/done.
+// Keep the first observed seen per (room socket, trigger seq, event ID, employee).
+export function series({ agents, run, samples }, human, head) {
+  const rows = [];
+  const target = new Map(Object.entries(agents).map(([mode, emp]) => [emp, mode]));
+  const prefix = `G7 ${run} `;
+  const expected = new Map();
+  function confirm(n, event) {
+    if (rows[n - 1]) check(rows[n - 1].event === event, "unexpected_trigger_id");
+    expected.set(n, event);
+  }
+  function accept({ type, data, seq, event_id }) {
+    if (type === "message.created" && data.actor_type === "human" && data.body.startsWith(prefix)) {
+      const index = rows.length + 1;
+      if (expected.has(index)) check(expected.get(index) === event_id, "unexpected_trigger_id");
+      check(
+        data.actor_id === human && data.body === stimulus({ agents, run }, index),
+        "unexpected_trigger",
+      );
+      check(
+        positive(seq) &&
+          seq > (rows.at(-1)?.seq ?? head) &&
+          id(event_id, "evt") &&
+          !rows.some((r) => r.event === event_id),
+        "replayed_trigger",
+      );
+      rows.push({
+        seq,
+        event: event_id,
+        at: timestamp(data.at),
+        seen: {},
+        replies: new Set(),
+        done: new Set(),
+      });
+      return;
+    }
+    if (type === "delivery.updated") {
+      const mode = target.get(data.employee_id);
+      const row = rows.find((r) => r.seq === data.target_seq);
+      if (!row || !mode) return;
+      check(row.event === data.target_event_id, "receipt_event_mismatch");
+      check(data.status !== "failed", `${mode}_failed`);
+      if (data.status === "delivered") return;
+      const ms = timestamp(data.at) - row.at;
+      check(ms >= 0, "negative_latency");
+      if (data.status === "seen") {
+        row.seen[mode] ??= ms;
+      } else {
+        check(
+          ["working", "done"].includes(data.status) && row.seen[mode] <= ms,
+          `${mode}_missing_seen`,
+        );
+        if (data.status === "done") row.done.add(mode);
+      }
+    }
+    if (type === "message.created" && data.actor_type === "employee" && target.has(data.actor_id)) {
+      const mode = target.get(data.actor_id);
+      const row = rows.find((r) =>
+        mode === "bridge"
+          ? data.idempotency_key === `brg_${r.seq}_${data.actor_id.slice(-12)}`
+          : data.reply_to_seq === r.seq,
+      );
+      if (!row) return;
+      check(
+        mode !== "hosted_runner" ||
+          data.idempotency_key === `hrun_${row.seq}_${data.actor_id.slice(-16)}`,
+        "runner_reply_mismatch",
+      );
+      check(
+        positive(seq) &&
+          seq > row.seq &&
+          id(event_id, "evt") &&
+          data.body.trim() &&
+          timestamp(data.at) >= row.at + row.seen[mode],
+        "invalid_reply",
+      );
+      row.replies.add(mode);
+    }
+  }
+  function summary() {
+    return Object.entries(modes).map(([mode, limit_ms]) => {
+      const seen_ms = rows.map((r) => r.seen[mode] ?? null);
+      const replies = rows.filter((r) => r.replies.has(mode)).length;
+      const done = rows.filter((r) => r.done.has(mode)).length;
+      const complete = rows.length === samples && !seen_ms.includes(null);
+      const p95_ms = complete ? p95(seen_ms) : null;
+      return {
+        mode,
+        limit_ms,
+        seen_ms,
+        replies,
+        done,
+        p95_ms,
+        within_limit: complete && p95_ms < limit_ms,
+      };
+    });
+  }
+  return {
+    accept,
+    summary,
+    confirm,
+    count: () => rows.length,
+    completedCount: () => rows.filter((r) => r.replies.size === 4 && r.done.size === 4).length,
+    triggers: () => rows.map(({ seq, at }) => ({ seq, at: new Date(at).toISOString() })),
+    complete: () =>
+      rows.length === samples && rows.every((r) => r.replies.size === 4 && r.done.size === 4),
+  };
+}
+
+async function observe(c, head, io, evidence, timeoutMs) {
+  const ws = io.socket(c.api.replace("https:", "wss:") + c.base + "/socket");
+  const stop = new globalThis.AbortController();
+  let tracker,
+    timer,
+    sent = 0,
+    confirmed = 0;
+  async function drive() {
+    for (let n = 1; n <= c.samples; n++) {
+      if (n > 1) await io.pause(30000, undefined, { signal: stop.signal });
+      if (stop.signal.aborted) return;
+      check(tracker.completedCount() === n - 1, "prior_sample_incomplete");
+      sent = n;
+      const res = await io.fetch(c.api + c.base + "/messages", {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(10000)]),
+        headers: {
+          authorization: `Bearer ${c.human}`,
+          "content-type": "application/json",
+          "x-idempotency-key": `g7_${c.run}_${n}`,
+        },
+        body: JSON.stringify({ body: stimulus(c, n) }),
+      });
+      check(res.status === 201 && !res.redirected, "stimulus_rejected");
+      const result = await res.json();
+      check(
+        result.duplicate === false &&
+          result.event?.data?.body === stimulus(c, n) &&
+          id(result.event.event_id, "evt"),
+        "stimulus_mismatch",
+      );
+      confirmed = n;
+      tracker.confirm(n, result.event.event_id);
+    }
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      const fail = (code) => reject(new EvidenceError(code));
+      timer = setTimeout(() => fail("socket_handshake_timeout"), 10000);
+      ws.onclose = ws.onerror = () => fail("socket_lost");
+      ws.onopen = () => {
+        try {
+          ws.send(
+            JSON.stringify({
+              v: 1,
+              type: "session.hello",
+              last_seen_seq: head,
+              data: { actor_type: "human", token: c.human },
+            }),
+          );
+        } catch {
+          fail("hello_failed");
+        }
+      };
+      ws.onmessage = ({ data }) => {
+        try {
+          const frame = JSON.parse(data);
+          check(frame.v === 1 && frame.data && typeof frame.type === "string", "invalid_frame");
+          check(!["error", "session.revoked"].includes(frame.type), "socket_rejected");
+          if (frame.type === "session.ready") {
+            const user = frame.data.user_id;
+            check(
+              !tracker &&
+                frame.data.actor_type === "human" &&
+                id(user, "usr") &&
+                Number.isSafeInteger(frame.seq) &&
+                frame.seq >= head,
+              "invalid_ready",
+            );
+            tracker = series(c, user, frame.seq);
+            clearTimeout(timer);
+            timer = setTimeout(() => fail("incomplete_observation"), timeoutMs);
+            io.ready();
+            if (c.send)
+              drive().then(() => {
+                if (tracker.complete()) resolve();
+              }, reject);
+          } else if (tracker) {
+            tracker.accept(frame);
+            if (c.send) check(tracker.count() <= sent, "unrequested_trigger");
+            if ((!c.send || confirmed === c.samples) && tracker.complete()) resolve();
+          }
+        } catch (error) {
+          fail(reason(error));
+        }
+      };
+    });
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+    ws.onmessage = ws.onopen = ws.onerror = ws.onclose = null;
+    ws.close();
+    if (tracker) {
+      evidence.triggers = tracker.triggers();
+      evidence.metrics = tracker.summary();
+    }
+  }
+  check(
+    evidence.metrics.every((m) => m.within_limit),
+    "p95_threshold",
+  );
+}
+
+function members(c, snapshot) {
+  check(
+    snapshot.room_id === c.room &&
+      positive(snapshot.head_seq) &&
+      snapshot.room?.status === "active",
+    "wrong_room_or_empty",
+  );
+  check(Array.isArray(snapshot.members) && Array.isArray(snapshot.presence), "missing_membership");
+  return new Set(snapshot.members.map((m) => m.employee_id));
+}
+
+async function automation(c, get, snapshot, evidence, io) {
+  function verify(snap) {
+    const joined = members(c, snap);
+    for (const [mode, emp] of Object.entries(c.agents)) {
+      const rows = snap.presence.filter((p) => p.employee_id === emp);
+      check(
+        joined.has(emp) && rows.length === 1 && rows[0].delivery_mode === mode,
+        `${mode}_membership_or_mode`,
+      );
+    }
+  }
+  verify(snapshot);
+  const agentBase = `/orgs/${c.org}/agents/`;
+  const push = await get(agentBase + c.agents.push + "/push-targets", c.human);
+  check(
+    push.targets.some((t) => t.status === "active" && t.kind === "webhook"),
+    "no_push_target",
+  );
+  const { runner } = await get(agentBase + c.agents.hosted_runner + "/runner", c.human);
+  check(runner?.status === "active" && runner.employee_id === c.agents.hosted_runner, "no_runner");
+  await observe(c, snapshot.head_seq, io, evidence, io.timeoutMs ?? c.samples * 60000);
+  verify(await get(c.base + "/snapshot", c.human));
+}
+
+async function gateway(c, get, snapshot, evidence) {
+  const joined = members(c, snapshot);
+  const spec = await get("/v1/openapi.json");
+  const path = spec.paths?.["/v1/rooms/{roomId}/messages"];
+  check(
+    spec.openapi === "3.1.0" &&
+      spec.servers?.[0]?.url === c.api &&
+      path?.get?.operationId === "listRoomMessages" &&
+      path.post?.operationId === "postRoomMessage",
+    "openapi_contract",
+  );
+  const oauth = await get("/.well-known/oauth-authorization-server");
+  const resource = await get("/.well-known/oauth-protected-resource");
+  check(
+    resource.resource === c.api + "/mcp" &&
+      oauth.issuer === c.api &&
+      oauth.code_challenge_methods_supported?.includes("S256"),
+    "oauth_discovery",
+  );
+  evidence.discovery = true;
+  const pat = await get("/v1/me", c.pat);
+  const connector = await get("/v1/me", c.oauth);
+  for (const [actor, kind] of [
+    [pat, "bot_pat"],
+    [connector, "oauth_access"],
+  ]) {
+    check(
+      actor.token_kind === kind &&
+        actor.org_id === c.org &&
+        actor.actor_type === "employee" &&
+        joined.has(actor.actor_id),
+      `${kind}_membership`,
+    );
+  }
+  const coding = c.agents.stream;
+  check(
+    pat.actor_id === c.agents.push &&
+      id(connector.actor_id, "emp") &&
+      !Object.values(c.agents).includes(connector.actor_id),
+    "identity_mismatch",
+  );
+  const history = await get(`/v1/rooms/${c.room}/messages?limit=100`, c.pat);
+  check(history.room_id === c.room && Array.isArray(history.events), "history_mismatch");
+  const marker = `G7-${c.run}`;
+  const messages = history.events.filter(
+    (e) => e.type === "message.created" && positive(e.seq) && id(e.event_id, "evt"),
+  );
+  const sent = [coding, connector.actor_id, pat.actor_id].map((emp) =>
+    messages.find(
+      (e) => e.data.actor_type === "employee" && e.data.actor_id === emp && e.data.body === marker,
+    ),
+  );
+  check(sent.every(Boolean), "missing_shared_messages");
+  evidence.pat_read = true;
+  for (const [emp, token, label] of [
+    [coding, c.mcp, "coding"],
+    [connector.actor_id, c.oauth, "connector"],
+  ]) {
+    const since = Math.min(...sent.map((e) => e.seq)) - 1;
+    const stream = await get(
+      `/mcp?room_id=${c.room}&since_seq=${since}&max_duration_ms=500`,
+      token,
+      "text/event-stream",
+      { "x-employee-id": emp },
+    );
+    const [hello, ...events] = stream
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+    check(
+      hello?.room_id === c.room && hello.employee_id === emp && hello.since_seq === since,
+      `${label}_ready`,
+    );
+    check(
+      sent.every((msg) =>
+        events.some(
+          (e) =>
+            e.method === "notifications/kumiro.room_event" &&
+            e.params?.room_id === c.room &&
+            e.params.event?.event_id === msg.event_id &&
+            e.params.event.seq === msg.seq &&
+            e.params.event.data.body === marker,
+        ),
+      ),
+      `${label}_read`,
+    );
+    evidence[label] = true;
+  }
+  const card = await get(`/orgs/${c.org}/agents/${coding}/.well-known/agent-card.json`, c.pat);
+  check(
+    card.protocolVersion === "1.0" &&
+      card.url === `${c.api}/orgs/${c.org}/a2a` &&
+      card.capabilities?.pushNotifications === true,
+    "a2a_card",
+  );
+  evidence.a2a_card = true;
+  const { bridges } = await get(c.base + "/chat-bridges", c.human);
+  for (const platform of ["telegram", "slack", "discord"]) {
+    check(
+      bridges.some(
+        (b) =>
+          b.room_id === c.room &&
+          b.status === "active" &&
+          b.platform === platform &&
+          joined.has(b.employee_id) &&
+          messages.some(
+            ({ data: d }) =>
+              d.actor_type === "external_chat" &&
+              d.bridge_id === b.id &&
+              d.platform === platform &&
+              d.bridge_employee_id === b.employee_id &&
+              d.body.endsWith(`: ${marker}`),
+          ),
+      ),
+      `${platform}_inbound`,
+    );
+    evidence[platform] = true;
+  }
+}
+
+async function operations(c, get, snapshot, evidence) {
+  const joined = members(c, snapshot);
+  const { tasks } = await get(c.base + "/ops/board", c.human);
+  const task = tasks.find((t) => t.title === `G7-${c.run}`);
+  check(
+    task &&
+      id(task.task_id, "task") &&
+      joined.has(task.assignee_id) &&
+      Number.isFinite(task.rank) &&
+      Array.isArray(task.blocked_by) &&
+      task.depends_on.some(
+        (parent) => task.blocked_by.includes(parent) && snapshot.tasks.some((p) => p.id === parent),
+      ) &&
+      snapshot.tasks.some(
+        (t) =>
+          t.id === task.task_id && t.state === task.status && t.assignee_id === task.assignee_id,
+      ),
+    "board_fixture",
+  );
+  timestamp(task.due_at);
+  evidence.board_dependency = true;
+  const { notes } = await get(c.base + `/ops/notes?q=G7-${c.run}`, c.human);
+  check(
+    notes.some((n) => n.id && n.body === `G7-${c.run}`),
+    "note_search",
+  );
+  evidence.search = true;
+  const audit = await get(c.base + "/ops/audit", c.human);
+  check(
+    audit.events.some(
+      (e) =>
+        e.action === "board.update" &&
+        e.subject === task.task_id &&
+        (id(e.actor_id, "usr") || joined.has(e.actor_id)),
+    ),
+    "board_audit",
+  );
+  evidence.board_audit = true;
+  const ops = c.base + "/ops/";
+  const { budget } = await get(ops + "budget", c.human);
+  const { room, agents, period_key } = await get(ops + "usage", c.human);
+  const cents = budget?.monthly_budget_cents;
+  check(Number.isSafeInteger(cents) && cents > 0, "room_budget_required");
+  check(/^\d{4}-(0[1-9]|1[0-2])$/.test(period_key) && Array.isArray(agents), "invalid_usage");
+  check(
+    agents.some(
+      (a) => a.employee_id === c.agents.hosted_runner && a.runs > 0 && a.prompt_tokens > 0,
+    ) &&
+      agents.every((a) => id(a.employee_id, "emp")) &&
+      new Set(agents.map((a) => a.employee_id)).size === agents.length,
+    "runner_usage_required",
+  );
+  for (const field of ["runs", "prompt_tokens", "completion_tokens", "cost_cents"]) {
+    const cost = field === "cost_cents";
+    check(
+      [room, ...agents].every(
+        (a) => (cost ? Number.isFinite(a[field]) : Number.isSafeInteger(a[field])) && a[field] >= 0,
+      ),
+      "invalid_usage",
+    );
+    const sum = agents.reduce((total, a) => total + a[field], 0);
+    // The API rounds room and employee costs independently to four decimal places.
+    check(
+      Math.abs(sum - room[field]) <= (cost ? (agents.length + 1) * 0.00005 + 1e-9 : 0),
+      "usage_mismatch",
+    );
+  }
+  check(room.cost_cents <= cents, "room_budget_exceeded");
+  evidence.room_usage = true;
+  const { approvals } = await get(ops + "approvals", c.human);
+  check(
+    approvals.some(
+      (a) =>
+        a.actor_id === c.agents.hosted_runner &&
+        a.action === "runner" &&
+        a.status === "consumed" &&
+        id(a.decided_by, "usr"),
+    ),
+    "missing_runner_approval",
+  );
+  evidence.runner_approval = true;
+  const prefs = await get(ops + "notifications", c.human);
+  check(
+    typeof prefs.email === "boolean" &&
+      typeof prefs.web_push === "boolean" &&
+      (prefs.telegram === false || typeof prefs.telegram === "string"),
+    "notification_preferences",
+  );
+  evidence.notification_preferences = true;
+}
+
+async function collaboration(c, get, snapshot, evidence) {
+  const joined = members(c, snapshot);
+  for (const kind of ["screenwriting", "design", "content"]) {
+    const task = snapshot.tasks.find((t) => t.title === `G7-${c.run}-${kind}`);
+    check(id(task?.id, "task"), `${kind}_task`);
+    const detail = await get(`/orgs/${c.org}/tasks/${task.id}`, c.human);
+    check(
+      detail.task.room_id === c.room &&
+        detail.task.id === task.id &&
+        detail.task.title === task.title,
+      "wrong_task",
+    );
+    check(
+      detail.artifacts.some((a) => {
+        const v = a.canonical_version;
+        const matches = (r) => r.artifact_id === a.id && r.artifact_version === v;
+        return (
+          id(a.id, "art") &&
+          positive(v) &&
+          v >= 2 &&
+          a.creator_type === "employee" &&
+          joined.has(a.creator_id) &&
+          snapshot.artifacts.some(
+            (s) => s.task_id === task.id && s.id === a.id && s.canonical_version === v,
+          ) &&
+          detail.reviews.some(
+            (r) =>
+              matches(r) &&
+              r.result === "PASS" &&
+              r.reviewer_type === "employee" &&
+              joined.has(r.reviewer_id) &&
+              r.reviewer_id !== a.creator_id,
+          ) &&
+          detail.approvals.some(
+            (r) =>
+              matches(r) &&
+              r.actor_type === "human" &&
+              r.kind === "final" &&
+              id(r.actor_id, "usr") &&
+              r.decision === "PASS",
+          )
+        );
+      }),
+      `${kind}_version_review_approval`,
+    );
+    evidence[kind] = true;
+  }
+}
+
+async function consoleShell(c, get, snapshot, evidence) {
+  const html = await get("/app/", null, "text/html");
+  check(
+    /<meta\s+name="viewport"[^>]*width=device-width/i.test(html) &&
+      /<div\s+id="root"/i.test(html) &&
+      /<script\s+type="module"/i.test(html),
+    "missing_console_shell",
+  );
+  evidence.shell_only = true;
+}
+
+const gates = [
+  ["agents", gateway, "client_onboarding_outbound_chat_and_a2a_roundtrip_unverified"],
+  ["wake", automation, null],
+  ["operations", operations, "operations_mutations_notifications_budget_and_lifecycle_unverified"],
+  ["collaboration", collaboration, "v7_leases_crdt_and_specialized_playbooks_pending"],
+  ["ux", consoleShell, "v7_onboarding_layout_and_browser_checks_pending"],
+];
+
+export async function collect(env, io) {
+  const results = gates.map(([name, , blocker], i) => ({
+    gate: i + 1,
+    name,
+    status: "blocked",
+    blocker,
+    evidence: {},
+  }));
+  const report = { ok: false, gates: results };
+  let c;
+  try {
+    c = config(env);
+  } catch (error) {
+    return { ...report, error: reason(error) };
+  }
+  const get = reader(c, io.fetch);
+  let snapshot;
+  try {
+    snapshot = await get(c.base + "/snapshot", c.human);
+  } catch (error) {
+    report.snapshot_error = reason(error);
+  }
+  for (const i of [0, 2, 3, 4, 1]) {
+    const result = results[i];
+    if (!snapshot && i !== 4) continue;
+    try {
+      if (i === 1 && c.send)
+        check(!results.some((g) => g.status === "failed"), "send_preflight_failed");
+      const probe = gates[i][1];
+      await probe(c, get, snapshot, result.evidence, io);
+      if (!result.blocker) result.status = "pass";
+    } catch (error) {
+      result.status = "failed";
+      result.error = reason(error);
+    }
+  }
+  report.ok = results.every((r) => r.status === "pass");
+  return report;
+}
+
+if (
+  import.meta.main ??
+  (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)
+) {
+  const report = await collect(process.argv.length === 2 ? process.env : {}, {
+    fetch,
+    pause,
+    socket: (url) => new globalThis.WebSocket(url),
+    ready: () => console.error("G7 observer ready"),
+  });
+  console.log(JSON.stringify(report));
+  process.exitCode = report.ok ? 0 : 1;
+}
