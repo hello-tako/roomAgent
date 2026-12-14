@@ -26,6 +26,7 @@ const env = {
   G7_OAUTH_TOKEN: "placeholder-oauth",
   G7_MCP_TOKEN: "placeholder-mcp",
   G7_RUN: run,
+  G7_SAMPLES: "50", // Keep the original long-run regressions independent of the default.
   G7_SCREENWRITING_ID: id("art", 1),
   G7_DESIGN_ID: id("art", 2),
   G7_CONTENT_ID: id("art", 3),
@@ -324,6 +325,450 @@ function mock(onReady = (send) => populate(send)) {
   };
   return { io, data, calls };
 }
+
+const common = {
+  G7_OBSERVE: "staging",
+  G7_API_URL: env.G7_API_URL,
+  G7_HUMAN_TOKEN: env.G7_HUMAN_TOKEN,
+  G7_ROOM_ID: room,
+  G7_ORG_ID: org,
+  G7_RUN: run,
+};
+const wake = {
+  ...common,
+  G7_PUSH_ID: agents.push,
+  G7_STREAM_ID: agents.stream,
+  G7_HOSTED_RUNNER_ID: agents.hosted_runner,
+  G7_BRIDGE_ID: agents.bridge,
+};
+
+test("--gates isolates requests and required settings, including a public console-only run", async () => {
+  for (const [selection, options, evidence] of [
+    ["5", { G7_OBSERVE: "staging" }, "v7_build"],
+    ["3,5", { ...common, G7_HOSTED_RUNNER_ID: agents.hosted_runner }, "board_dependency"],
+    [
+      "4",
+      {
+        ...common,
+        G7_RUN: undefined,
+        G7_SCREENWRITING_ID: env.G7_SCREENWRITING_ID,
+        G7_DESIGN_ID: env.G7_DESIGN_ID,
+        G7_CONTENT_ID: env.G7_CONTENT_ID,
+      },
+      "design",
+    ],
+    [
+      "1",
+      { ...env, G7_BRIDGE_ID: undefined, G7_SAMPLES: "invalid", G7_HOSTED_RUNNER_ID: undefined },
+      "coding",
+    ],
+  ]) {
+    const { io, calls } = mock();
+    const report = await collect(options, io, [`--gates=${selection}`]);
+    assert.deepEqual(
+      report.gates.map((r) => r.gate),
+      selection.split(",").map(Number),
+    );
+    assert.equal(report.gates[0].evidence[evidence], true, report.error);
+    assert.equal(io.url, undefined);
+    assert.equal(
+      calls.filter((r) => r.url.endsWith("/snapshot")).length,
+      selection === "5" ? 0 : 1,
+    );
+    assert.equal(
+      calls.filter((r) => r.url.endsWith("/app/")).length,
+      Number(selection.includes("5")),
+    );
+    assert.ok(!report.ok && calls.every((r) => r.method === "GET"));
+  }
+});
+
+test("bad or conflicting command options fail before IO", async () => {
+  for (const args of [
+    ["--gates="],
+    ["--gates=0"],
+    ["--gates=1,1"],
+    ["--gates=1, 2"],
+    ["--gates=2", "--gates=3"],
+    ["--skip-providers=zalo"],
+    ["--gates=2", "--skip-providers=slack"],
+    ["--seed"],
+    ["--prod"],
+    ["--gates=4", "--seed"],
+  ]) {
+    const { io, calls } = mock();
+    const result = await collect(env, io, args);
+    assert.ok(result.error && !result.ok, args.join(" "));
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("provider skips are explicit SKIPPED, never inferred from missing evidence", async () => {
+  for (const skip of [["slack"], ["telegram", "slack", "discord"]]) {
+    const { io, calls, data } = mock();
+    data.bridges.splice(1, 1);
+    const result = await collect(env, io, ["--gates=1", `--skip-providers=${skip}`]);
+    const gate = result.gates[0];
+    assert.equal(gate.status, "blocked");
+    for (const name of skip) assert.equal(gate.evidence[name], "SKIPPED");
+    assert.equal(
+      calls.some((c) => c.url.endsWith("/chat-bridges")),
+      skip.length < 3,
+    );
+    if (skip.length === 1) assert.equal(gate.evidence.discord, true);
+    assert.equal(result.ok, false);
+  }
+  const { io, data } = mock();
+  data.bridges.length = 0;
+  const [gate] = (await collect(env, io, ["--gates=1", "--skip-providers=discord"])).gates;
+  assert.equal(gate.error, "telegram_inbound");
+  assert.equal(gate.evidence.discord, "SKIPPED");
+});
+
+test("gate 2 defaults to 30 passive samples from the configured external human", async () => {
+  for (const sender of [approver, human]) {
+    const { io, calls } = mock((send) =>
+      populate(
+        (f) => {
+          if (f.data.actor_type === "human") f.data.actor_id = sender;
+          send(f);
+        },
+        undefined,
+        1,
+        30,
+      ),
+    );
+    const report = await collect({ ...wake, G7_SENDER_ID: approver }, io, ["--gates=2"]);
+    const gate = report.gates[0];
+    if (sender === human) assert.equal(gate.error, "unexpected_trigger");
+    else {
+      assert.equal(gate.status, "pass", gate.error);
+      assert.equal(gate.evidence.triggers.length, 30);
+      assert.deepEqual(
+        gate.evidence.metrics.map((m) => m.p95_ms),
+        [9999, 9999, 9999, 14999],
+      );
+      assert.equal(gate.evidence.source, "external_human");
+    }
+    assert.ok(calls.every((c) => c.method === "GET"));
+    assert.ok(!JSON.stringify(report).includes(approver));
+  }
+});
+
+test("external sender cannot be the observer or be combined with active sends", async () => {
+  const { io, calls } = mock((send) => populate(send, undefined, 1, 30));
+  for (const extra of [{ G7_SEND: `${room}/${run}` }, { G7_SOURCE_BRIDGE_ID: id("chb", 1) }]) {
+    const report = await collect({ ...wake, G7_SENDER_ID: approver, ...extra }, io, ["--gates=2"]);
+    assert.equal(report.error, "invalid_source");
+    assert.equal(calls.length, 0);
+  }
+  const report = await collect({ ...wake, G7_SENDER_ID: human }, io, ["--gates=2"]);
+  assert.equal(report.gates[0].error, "sender_is_observer");
+  assert.equal(io.readyCount, 0);
+});
+
+test("external chat samples bind active trigger-enabled bridge, actor, sender and exact marker", async () => {
+  const bridge = id("chb", 1);
+  for (const change of [
+    "none",
+    "disabled",
+    "actor_id",
+    "bridge_id",
+    "bridge_employee_id",
+    "platform",
+    "external_sender",
+    "bridge_allow_agent_trigger",
+    "body",
+  ]) {
+    const { io, data } = mock((send) =>
+      populate(
+        (f) => {
+          const d = f.data;
+          if (d.actor_type === "human") {
+            Object.assign(d, {
+              actor_type: "external_chat",
+              actor_id: `bridge:telegram:${bridge}`,
+              bridge_id: bridge,
+              platform: "telegram",
+              bridge_employee_id: connector,
+              external_sender: "placeholder-sender",
+              bridge_allow_agent_trigger: true,
+              body: `[telegram/placeholder-sender]: ${d.body}`,
+            });
+            if (f.seq === 20 && change in d) {
+              d[change] = "placeholder-other";
+              if (change === "external_sender")
+                d.body = d.body.replace("placeholder-sender", d[change]);
+            }
+          }
+          send(f);
+        },
+        undefined,
+        1,
+        30,
+      ),
+    );
+    Object.assign(data.bridges[0], { id: bridge, allow_agent_trigger: change !== "disabled" });
+    io.timeoutMs = 15;
+    const report = await collect({ ...wake, G7_SOURCE_BRIDGE_ID: bridge }, io, ["--gates=2"]);
+    const gate = report.gates[0];
+    assert.equal(gate.status, change === "none" ? "pass" : "failed", change);
+    if (change === "none") {
+      assert.equal(gate.evidence.source, "telegram");
+      assert.equal(gate.evidence.metrics[3].p95_ms, 14999);
+    }
+    if (change === "disabled") assert.equal(io.url, undefined);
+    assert.ok(!JSON.stringify(report).includes("placeholder-sender"));
+  }
+});
+
+const seedEnv = {
+  ...common,
+  G7_SEED: `${room}/${run}`,
+  G7_AUTHOR1_ID: agents.push,
+  G7_AUTHOR1_TOKEN: "placeholder-author1",
+  G7_AUTHOR2_ID: agents.stream,
+  G7_AUTHOR2_TOKEN: "placeholder-author2",
+  G7_REVIEWER_ID: agents.hosted_runner,
+  G7_REVIEWER_TOKEN: "placeholder-reviewer",
+};
+const seedArgs = ["--gates=4", "--seed"];
+
+test("seed is scoped to the room/run and four separate principals before writes", async () => {
+  for (const changes of [
+    { G7_SEED: "yes" },
+    { G7_REVIEWER_ID: agents.push },
+    { G7_AUTHOR2_TOKEN: seedEnv.G7_REVIEWER_TOKEN },
+    { G7_AUTHOR1_TOKEN: undefined },
+    { G7_REVIEWER_ID: id("emp", 99) },
+    { G7_DESIGN_ID: env.G7_DESIGN_ID },
+  ]) {
+    const { io, calls } = mock();
+    const report = await collect({ ...seedEnv, ...changes }, io, seedArgs);
+    assert.ok(report.error || report.gates[0].error);
+    assert.ok(calls.every((c) => c.method === "GET"));
+  }
+});
+
+// Stateful room facade. The only way to populate version history is through the API writes.
+function seedRoom(fault) {
+  const { io, calls, data } = mock();
+  if (fault === "empty") data.snapshot.head_seq = 0;
+  const base = `/orgs/${org}/rooms/${room}`;
+  const drafts = [],
+    files = new Map(),
+    publications = [],
+    releases = [],
+    approvals = [];
+  const team = [agents.push, agents.stream, agents.hosted_runner];
+  const uuid = (i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+  const resolve = (ref) => files.get(ref.artifact_id);
+  io.override = (path, options) => {
+    const { headers, method, body } = options;
+    const emp = headers["x-employee-id"];
+    const token =
+      [seedEnv.G7_AUTHOR1_TOKEN, seedEnv.G7_AUTHOR2_TOKEN, seedEnv.G7_REVIEWER_TOKEN][
+        team.indexOf(emp)
+      ] ?? common.G7_HUMAN_TOKEN;
+    assert.equal(headers.authorization, `Bearer ${token}`);
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal);
+    if (path === `${base}/artifacts`) {
+      assert.equal(method, "POST");
+      assert.ok(headers["x-idempotency-key"] && headers["x-filename"].startsWith("placeholder-"));
+      const media_type = headers["content-type"];
+      if (emp) {
+        assert.equal(media_type, "image/png");
+        assert.equal(Buffer.from(body).subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+      } else assert.equal(media_type, "text/plain");
+      const ref = { artifact_id: id("art", 100 + files.size), version: 1 };
+      files.set(ref.artifact_id, {
+        ...ref,
+        media_type,
+        creator_type: emp ? "employee" : "human",
+        creator_id: emp ?? human,
+      });
+      return globalThis.Response.json({ ...ref, canonical_version: 1 }, { status: 201 });
+    }
+    if (!path.startsWith(`${base}/ops/artifacts`)) return;
+    const [, key, op, num, action] = path.slice(`${base}/ops/artifacts`.length).split("/");
+    const input = method === "POST" ? JSON.parse(body) : undefined;
+    if (!key) {
+      if (!input) return json({ artifacts: [] });
+      assert.equal(emp, undefined);
+      const draft = {
+        ...input,
+        id: id("art", drafts.length + 1),
+        seq: 1,
+        versions: [],
+        proposals: [],
+        canonical_version: 0,
+        regions: input.regions.map((r, i) => ({ ...r, id: uuid(i + 1) })),
+      };
+      drafts.push(draft);
+      return json({ artifact: draft });
+    }
+    const a = drafts.find((d) => d.id === key);
+    if (!op) return json({ artifact: a });
+    const { regions, type, title } = a;
+    if (op === "lease") {
+      assert.equal(emp, team[regions.findIndex((r) => r.id === input.region_id)]);
+      if (input.action === "release") releases.push(input.generation);
+      return json({ lease: { ...input, actor_id: emp, generation: 7 } });
+    }
+    if (op === "proposals" && !num) {
+      assert.equal(input.generation, 7);
+      assert.equal(input.before, regions.find((r) => r.id === input.region_id).text);
+      if (fault === "proposal")
+        return new globalThis.Response(seedEnv.G7_AUTHOR1_TOKEN, { status: 409 });
+      const proposal = {
+        ...input,
+        id: uuid(10 + a.proposals.length),
+        actor_id: emp,
+        status: "pending",
+      };
+      a.proposals.push(proposal);
+      return json({ proposal });
+    }
+    if (op === "proposals" && action === "decision") {
+      assert.equal(emp, undefined);
+      assert.deepEqual(input, { decision: "accept" });
+      const p = a.proposals.find((p) => p.id === num);
+      p.status = "accepted";
+      regions.find((r) => r.id === p.region_id).text = p.after;
+      a.seq++;
+      return json({ artifact: a });
+    }
+    assert.equal(op, "versions");
+    if (!num) {
+      assert.equal(emp, team[0]);
+      assert.deepEqual(input, { seq: 3 });
+      const authors = a.proposals.map((p) => p.actor_id);
+      a.canonical_version = 1;
+      a.versions.push({
+        seq: a.seq,
+        actor_id: emp,
+        version: 1,
+        sha256: "a".repeat(64),
+        contributors: authors,
+        proposal_authors: authors,
+        approved_by: null,
+        reviewed_by: null,
+        review: null,
+        approved_role: null,
+      });
+      return json({ version: a.versions[0] });
+    }
+    assert.equal(num, "1");
+    const [version] = a.versions;
+    if (!action) {
+      if (fault === "snapshot") return json({ type, title, version, regions: [] });
+      return json({ type, title, version, regions });
+    }
+    if (action === "review") {
+      assert.equal(emp, team[2]);
+      assert.equal(input.verdict, "PASS");
+      Object.assign(version, {
+        review: input.verdict,
+        reviewed_by: fault === "review" ? team[0] : emp,
+        comment: input.comment,
+      });
+      return json({ version });
+    }
+    assert.equal(emp, undefined);
+    if (action === "approve") {
+      assert.deepEqual(input, { sha256: version.sha256 });
+      approvals.push(type);
+      a.approved_version = 1;
+      Object.assign(version, { approved_by: human, approved_role: "owner" });
+      return json({ version });
+    }
+    assert.equal(version.approved_by, human);
+    const rows = regions.map((r) => ({ ...JSON.parse(r.text), region_id: r.id }));
+    if (action === "fountain") {
+      const lines = rows.flatMap((r) => [
+        r.heading.toUpperCase(),
+        `!${r.action}`,
+        ...r.dialogue.map((d) => `@${d.character.toUpperCase()}\n${d.line}`),
+      ]);
+      return text(
+        fault === "fountain"
+          ? "placeholder-empty"
+          : [`Title: ${title}`, ...lines].join("\n\n") + "\n",
+        "text/plain",
+      );
+    }
+    if (action === "board") {
+      const cards = rows.map((r) => ({
+        ...r,
+        image: resolve(r.image),
+        attachments: r.attachments.map(resolve),
+      }));
+      if (fault === "board") cards[1].comments = [];
+      return json({ title, version, cards });
+    }
+    if (action === "publish") {
+      assert.equal(input.sha256, version.sha256);
+      const row = rows.find((r) => r.region_id === input.region_id);
+      assert.ok(Date.parse(row.scheduled_at) < Date.now());
+      const publication = {
+        region_id: row.region_id,
+        channel: row.channel,
+        actor_id: human,
+        published_at: at(0),
+      };
+      publications.push(publication);
+      return json({ destination: "local", version: 1, sha256: version.sha256, publication });
+    }
+    assert.equal(action, "calendar");
+    return json({
+      title,
+      version,
+      destination: "local",
+      posts: rows.map((r) => ({
+        ...r,
+        status: fault === "calendar" ? "approved" : "published",
+        publication: publications.find((p) => p.region_id === r.region_id),
+      })),
+    });
+  };
+  return { io, calls, drafts, files, approvals, releases, publications };
+}
+
+test("seed works in a fresh room without a chat event and tracks remaining evidence", async () => {
+  const { io } = seedRoom("empty");
+  const [gate] = (await collect(seedEnv, io, seedArgs)).gates;
+  assert.ok(gate.evidence.content, gate.error);
+  assert.equal(gate.blocker, "live_sync_and_human_review_unverified");
+});
+
+test("API seed creates and reads all three approved specialist views with separate identities", async () => {
+  const { io, calls, drafts, files, approvals, releases, publications } = seedRoom();
+  const result = await collect(seedEnv, io, seedArgs);
+  const [gate] = result.gates;
+  assert.equal(gate.status, "blocked", gate.error ?? result.error);
+  assert.deepEqual(approvals, ["screenwriting", "design", "content"]);
+  assert.equal(files.size, 3);
+  assert.equal(publications.length, 2);
+  assert.deepEqual(releases, Array(6).fill(7));
+  for (const d of drafts) {
+    assert.equal(gate.evidence[d.type], true);
+    assert.equal(gate.evidence.seeded[d.type], d.id);
+    assert.ok(calls.some((c) => c.url.endsWith(`/ops/artifacts/${d.id}`) && c.method === "GET"));
+  }
+  assert.ok(!JSON.stringify(result).includes("placeholder-"));
+});
+
+test("seed releases leases on failure and stops before unsafe approval or false view evidence", async () => {
+  for (const fault of ["proposal", "snapshot", "review", "fountain", "board", "calendar"]) {
+    const { io, approvals, releases } = seedRoom(fault);
+    const result = await collect(seedEnv, io, seedArgs);
+    assert.equal(result.gates[0].status, "failed", fault);
+    if (fault === "proposal") assert.deepEqual(releases, [7]);
+    if (["proposal", "snapshot", "review"].includes(fault)) assert.equal(approvals.length, 0);
+    assert.ok(!JSON.stringify(result).includes("placeholder-"));
+  }
+});
 
 test("nearest-rank p95 sorts numerically without mutating the sample", () => {
   const a = [1000, ...Array(18).fill(9), 20];

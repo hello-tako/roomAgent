@@ -1,3 +1,4 @@
+import { seedSpecialist } from "./g7-seed.mjs";
 import { setTimeout as pause } from "node:timers/promises";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -14,32 +15,104 @@ function check(condition, code) {
 const reason = (error) =>
   error instanceof EvidenceError ? error.message : "transport_or_schema_error";
 
-function config(env) {
+const providers = ["telegram", "slack", "discord"];
+function options(args) {
+  let selected,
+    skip,
+    seed = false;
+  for (const arg of args) {
+    if (arg.startsWith("--gates=") && !selected) {
+      const list = arg.slice(8);
+      check(/^[1-5](,[1-5])*$/.test(list), "invalid_gates");
+      selected = list.split(",").map(Number);
+      check(new Set(selected).size === selected.length, "duplicate_gate");
+    } else if (arg.startsWith("--skip-providers=") && !skip) {
+      skip = arg.slice("--skip-providers=".length).split(",");
+      check(
+        skip.every((p) => providers.includes(p)) && new Set(skip).size === skip.length,
+        "invalid_providers",
+      );
+    } else if (arg === "--seed" && !seed) seed = true;
+    else throw new EvidenceError("invalid_options");
+  }
+  selected ??= [1, 2, 3, 4, 5];
+  check(!skip || selected.includes(1), "skip_requires_gate_1");
+  check(!seed || (selected.length === 1 && selected[0] === 4), "seed_requires_gate_4_only");
+  return { selected, skip: skip ?? [], seed };
+}
+
+function config(env, { selected, skip, seed }) {
+  const needs = (n) => selected.includes(n);
   check(env.G7_OBSERVE === "staging", "set_G7_OBSERVE");
+  if (selected.length === 1 && needs(5)) return {};
   const api = env.G7_API_URL;
   check(api === "https://api-staging.kumiro.dev", "invalid_G7_API_URL");
   const org = env.G7_ORG_ID,
     room = env.G7_ROOM_ID,
     run = env.G7_RUN;
   check(id(org, "org") && id(room, "room"), "invalid_org_or_room");
-  check(typeof run === "string" && /^[a-z0-9-]{12,48}$/.test(run), "invalid_G7_RUN");
-  const tokens = [env.G7_HUMAN_TOKEN, env.G7_PAT, env.G7_OAUTH_TOKEN, env.G7_MCP_TOKEN];
-  check(
-    tokens.every((t) => typeof t === "string" && /^[\w.-]{12,256}$/.test(t)) &&
-      new Set(tokens).size === 4,
-    "invalid_credentials",
-  );
+  if (seed || needs(1) || needs(2) || needs(3))
+    check(typeof run === "string" && /^[a-z0-9-]{12,48}$/.test(run), "invalid_G7_RUN");
+  const tokens = [env.G7_HUMAN_TOKEN];
+  if (needs(1)) tokens.push(env.G7_PAT, env.G7_OAUTH_TOKEN, env.G7_MCP_TOKEN);
   const agents = Object.fromEntries(
     Object.keys(modes).map((mode) => [mode, env[`G7_${mode.toUpperCase()}_ID`]]),
   );
-  const ids = Object.values(agents);
-  check(ids.every((x) => id(x, "emp")) && new Set(ids).size === 4, "invalid_or_reused_agents");
-  const samples = env.G7_SAMPLES ?? "50";
-  check(/^(?:[2-9]\d|100)$/.test(samples), "invalid_G7_SAMPLES");
-  const send = env.G7_SEND;
-  check(send === undefined || send === `${room}/${run}`, "invalid_G7_SEND");
+  const ids = needs(2)
+    ? Object.values(agents)
+    : [
+        ...(needs(1) ? [agents.push, agents.stream] : []),
+        ...(needs(3) ? [agents.hosted_runner] : []),
+      ];
+  const artifacts = {
+    screenwriting: env.G7_SCREENWRITING_ID,
+    design: env.G7_DESIGN_ID,
+    content: env.G7_CONTENT_ID,
+  };
+  let team;
+  if (seed) {
+    check(
+      env.G7_SEED === `${room}/${run}` && Object.values(artifacts).every((v) => v === undefined),
+      "invalid_G7_SEED",
+    );
+    team = ["AUTHOR1", "AUTHOR2", "REVIEWER"].map((role) => ({
+      id: env[`G7_${role}_ID`],
+      token: env[`G7_${role}_TOKEN`],
+    }));
+    for (const member of team) {
+      ids.push(member.id);
+      tokens.push(member.token);
+    }
+  }
+  check(
+    tokens.every((t) => typeof t === "string" && /^[\w.-]{12,256}$/.test(t)) &&
+      new Set(tokens).size === tokens.length,
+    "invalid_credentials",
+  );
+  check(
+    ids.every((x) => id(x, "emp")) && new Set(ids).size === ids.length,
+    "invalid_or_reused_agents",
+  );
+  const samples = env.G7_SAMPLES ?? "30";
+  const send = needs(2) && env.G7_SEND !== undefined;
+  const sender = env.G7_SENDER_ID,
+    sourceBridge = env.G7_SOURCE_BRIDGE_ID;
+  if (needs(2)) {
+    check(/^(?:[2-9]\d|100)$/.test(samples), "invalid_G7_SAMPLES");
+    check(!send || env.G7_SEND === `${room}/${run}`, "invalid_G7_SEND");
+    check(
+      (sender === undefined || id(sender, "usr")) &&
+        (sourceBridge === undefined || id(sourceBridge, "chb")) &&
+        [send, sender, sourceBridge].filter(Boolean).length <= 1,
+      "invalid_source",
+    );
+  }
   return {
-    send: Boolean(send),
+    send,
+    sender,
+    sourceBridge,
+    skip,
+    team,
     api,
     org,
     room,
@@ -50,11 +123,7 @@ function config(env) {
     mcp: tokens[3],
     agents,
     samples: Number(samples),
-    artifacts: {
-      screenwriting: env.G7_SCREENWRITING_ID,
-      design: env.G7_DESIGN_ID,
-      content: env.G7_CONTENT_ID,
-    },
+    artifacts,
     base: `/orgs/${org}/rooms/${room}`,
   };
 }
@@ -111,7 +180,8 @@ function stimulus({ agents, run }, index) {
 // delivery.updated is transient. A REST snapshot may already say working/done.
 // Keep the first observed seen per (room socket, trigger seq, event ID, employee).
 const sampleMs = 30000;
-export function series({ agents, run, samples }, human, head) {
+export function series({ agents, run, samples, source, sender }, human, head) {
+  let externalSender;
   const rows = Array.from({ length: samples }, () => ({
     seen: {},
     errors: {},
@@ -147,13 +217,37 @@ export function series({ agents, run, samples }, human, head) {
     row.expected = event;
   }
   function accept({ type, data, seq, event_id }) {
+    let body;
     if (type === "message.created" && data.actor_type === "human" && data.body.startsWith(prefix)) {
-      const index = Number(data.body.slice(prefix.length).split(" ")[0]);
-      const row = rows[index - 1];
+      check(!source && data.actor_id === (sender ?? human), "unexpected_trigger");
+      body = data.body;
+    }
+    if (
+      source &&
+      type === "message.created" &&
+      data.actor_type === "external_chat" &&
+      data.body.includes(prefix)
+    ) {
+      const label = `[${source.platform}/${data.external_sender}]: `;
       check(
-        row && data.actor_id === human && data.body === stimulus({ agents, run }, index),
+        data.bridge_id === source.id &&
+          data.platform === source.platform &&
+          data.actor_id === `bridge:${source.platform}:${source.id}` &&
+          data.bridge_employee_id === source.employee_id &&
+          data.bridge_allow_agent_trigger === true &&
+          typeof data.external_sender === "string" &&
+          data.external_sender.trim() &&
+          (!externalSender || externalSender === data.external_sender) &&
+          data.body.startsWith(label + prefix),
         "unexpected_trigger",
       );
+      externalSender = data.external_sender;
+      body = data.body.slice(label.length);
+    }
+    if (body) {
+      const index = Number(body.slice(prefix.length).split(" ")[0]);
+      const row = rows[index - 1];
+      check(row && body === stimulus({ agents, run }, index), "unexpected_trigger");
       if (row.expected) check(row.expected === event_id, "unexpected_trigger_id");
       if (index <= count && !row.seq && row.expected) return; // Expired before socket echo.
       check(index > count, "unexpected_trigger");
@@ -340,6 +434,7 @@ async function observe(c, head, io, evidence, timeoutMs) {
                 frame.seq >= head,
               "invalid_ready",
             );
+            check(c.sender !== user, "sender_is_observer");
             tracker = series(c, user, frame.seq);
             clearTimeout(timer);
             timer = setTimeout(() => {
@@ -377,10 +472,10 @@ async function observe(c, head, io, evidence, timeoutMs) {
   );
 }
 
-function members(c, snapshot) {
+function members(c, snapshot, allowEmpty = false) {
   check(
     snapshot.room_id === c.room &&
-      positive(snapshot.head_seq) &&
+      (positive(snapshot.head_seq) || (allowEmpty && snapshot.head_seq === 0)) &&
       snapshot.room?.status === "active",
     "wrong_room_or_empty",
   );
@@ -408,6 +503,22 @@ async function automation(c, get, snapshot, evidence, io) {
   );
   const { runner } = await get(agentBase + c.agents.hosted_runner + "/runner", c.human);
   check(runner?.status === "active" && runner.employee_id === c.agents.hosted_runner, "no_runner");
+  if (c.sourceBridge) {
+    const { bridges } = await get(c.base + "/chat-bridges", c.human);
+    c.source = bridges.find((b) => b.id === c.sourceBridge);
+    check(
+      c.source?.status === "active" &&
+        c.source.room_id === c.room &&
+        c.source.allow_agent_trigger === true &&
+        providers.includes(c.source.platform) &&
+        !c.skip.includes(c.source.platform) &&
+        members(c, snapshot).has(c.source.employee_id),
+      "invalid_source_bridge",
+    );
+  }
+  evidence.source =
+    c.source?.platform ??
+    (c.send ? "observer_post" : c.sender ? "external_human" : "passive_human");
   await observe(c, snapshot.head_seq, io, evidence, io.timeoutMs ?? c.samples * 60000);
   verify(await get(c.base + "/snapshot", c.human));
 }
@@ -508,8 +619,10 @@ async function gateway(c, get, snapshot, evidence) {
     "a2a_card",
   );
   evidence.a2a_card = true;
+  const required = providers.filter((p) => !c.skip.includes(p));
+  if (!required.length) return;
   const { bridges } = await get(c.base + "/chat-bridges", c.human);
-  for (const platform of ["telegram", "slack", "discord"]) {
+  for (const platform of required) {
     check(
       bridges.some(
         (b) =>
@@ -674,8 +787,8 @@ function roomRoles(c, get) {
   };
 }
 
-async function collaboration(c, get, snapshot, evidence) {
-  const joined = members(c, snapshot);
+async function collaboration(c, get, snapshot, evidence, io) {
+  const joined = members(c, snapshot, true);
   const { members: humans } = await get(`/v1/orgs/${c.org}/members`, c.human);
   const active = new Map(
     humans.filter((m) => m.status === "active").map((m) => [m.user_id, m.role]),
@@ -687,7 +800,22 @@ async function collaboration(c, get, snapshot, evidence) {
     if (!id(user, "usr") || !active.has(user)) return false;
     return active.get(user) === "owner" || ["member", "approver"].includes(await role(user));
   }
-  for (const [kind, artifactId] of Object.entries(c.artifacts)) {
+  if (c.team) {
+    check(
+      c.team.every(({ id }) => employee(id)),
+      "seed_membership",
+    );
+    evidence.seeded = {};
+  }
+  for (const kind of Object.keys(c.artifacts)) {
+    const artifactId = c.team
+      ? await seedSpecialist(
+          c,
+          kind,
+          { get, request: io.fetch, check, id, sameAuthors },
+          evidence.seeded,
+        )
+      : c.artifacts[kind];
     check(id(artifactId, "art"), `${kind}_id`);
     const path = `${c.base}/ops/artifacts/${artifactId}`;
     const { artifact: a } = await get(path, c.human);
@@ -748,36 +876,47 @@ const gates = [
   ["ux", consoleShell, "v7_onboarding_layout_and_browser_checks_pending"],
 ];
 
-export async function collect(env, io) {
-  const results = gates.map(([name, , blocker], i) => ({
-    gate: i + 1,
-    name,
-    status: "blocked",
-    blocker,
-    evidence: {},
-  }));
-  const report = { ok: false, gates: results };
+export async function collect(env, io, args = []) {
+  const report = { ok: false, gates: [] };
   let c;
   try {
-    c = config(env);
+    const opts = options(args);
+    report.gates = gates.flatMap(([name, , blocker], i) =>
+      opts.selected.includes(i + 1)
+        ? [
+            {
+              gate: i + 1,
+              name,
+              status: "blocked",
+              blocker,
+              evidence: i === 0 ? Object.fromEntries(opts.skip.map((p) => [p, "SKIPPED"])) : {},
+            },
+          ]
+        : [],
+    );
+    c = config(env, opts);
   } catch (error) {
     return { ...report, error: reason(error) };
   }
+  const results = report.gates;
   const get = reader(c, io.fetch);
   let snapshot;
-  try {
-    snapshot = await get(c.base + "/snapshot", c.human);
-  } catch (error) {
-    report.snapshot_error = reason(error);
+  if (results.some((r) => r.gate !== 5)) {
+    try {
+      snapshot = await get(c.base + "/snapshot", c.human);
+    } catch (error) {
+      report.snapshot_error = reason(error);
+    }
   }
   for (const i of [0, 2, 3, 4, 1]) {
-    const result = results[i];
-    if (!snapshot && i !== 4) continue;
+    const result = results.find((r) => r.gate === i + 1);
+    if (!result || (!snapshot && i !== 4)) continue;
     try {
       if (i === 1 && c.send)
         check(!results.some((g) => g.status === "failed"), "send_preflight_failed");
       const probe = gates[i][1];
       await probe(c, get, snapshot, result.evidence, io);
+      if (c.team) result.blocker = "live_sync_and_human_review_unverified";
       if (!result.blocker) result.status = "pass";
     } catch (error) {
       result.status = "failed";
@@ -792,12 +931,16 @@ if (
   import.meta.main ??
   (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)
 ) {
-  const report = await collect(process.argv.length === 2 ? process.env : {}, {
-    fetch,
-    pause,
-    socket: (url) => new globalThis.WebSocket(url),
-    ready: () => console.error("G7 observer ready"),
-  });
+  const report = await collect(
+    process.env,
+    {
+      fetch,
+      pause,
+      socket: (url) => new globalThis.WebSocket(url),
+      ready: () => console.error("G7 observer ready"),
+    },
+    process.argv.slice(2),
+  );
   console.log(JSON.stringify(report));
   process.exitCode = report.ok ? 0 : 1;
 }
