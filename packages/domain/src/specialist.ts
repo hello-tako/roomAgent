@@ -24,10 +24,13 @@ const fields = (v: unknown, keys: string[]): v is Fields =>
 const line = (v: unknown, max: number): v is string =>
   typeof v === "string" && v.length <= max && !!v.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v);
 
+// Fountain's forced heading marker must be followed by a letter or number.
+const sceneHeading = (v: unknown): v is string => line(v, 180) && /^[\p{L}\p{N}]/u.test(v);
+
 function scene(v: unknown): v is Scene {
   return (
     fields(v, ["heading", "action", "dialogue"]) &&
-    line(v.heading, 180) &&
+    sceneHeading(v.heading) &&
     typeof v.action === "string" &&
     v.action.length <= 4000 &&
     line(v.action.replace(/\r?\n/g, " "), 4000) &&
@@ -137,6 +140,7 @@ function fountainText(text: string): string {
 export function fountain(title: string, scenes: Scene[]): string {
   const blocks = ["Title: " + fountainText(title.replace(/\s+/g, " "))];
   for (const s of scenes) {
+    if (!sceneHeading(s.heading)) throw new Error("Invalid scene heading");
     const heading = fountainText(s.heading.toUpperCase());
     blocks.push(/^(INT|EXT|INT\.\/EXT|I\/E|EST)\. /u.test(heading) ? heading : `.${heading}`);
     for (const paragraph of s.action.split(/\r?\n/)) {

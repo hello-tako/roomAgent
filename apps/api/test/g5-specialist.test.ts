@@ -184,6 +184,43 @@ it("exports both agents’ scenes as Fountain only after human approval", async 
   expect((await human(`${run.revision}/board`)).status).toBe(404);
 });
 
+it("rejects punctuation-led scenes on creation and edit and exports distinct Unicode and numeric headings", async () => {
+  const { human, team, b } = await setup();
+  const input = screenplay();
+  const [first, second] = input.assignments;
+  first.initial.heading = "Đêm bên sông";
+  second.initial.heading = "2 ngày sau";
+  const invalid = (heading: string) => JSON.stringify({ ...second.initial, heading });
+  const creation = await human(
+    base,
+    post({
+      type: "screenwriting",
+      title: input.title,
+      regions: [{ text: JSON.stringify(first.initial) }, { text: invalid(".X") }],
+    }),
+  );
+  expect(creation.status).toBe(400);
+  expect(await creation.json()).toMatchObject({ error: { code: "INVALID_REGIONS" } });
+
+  const run = await screenwritingPlaybook(team, input);
+  expect(run.script).toContain("\n\n.ĐÊM BÊN SÔNG\n\n!Lan lights a lantern.");
+  expect(run.script).toContain("Còn ai bên kia không?\n\n.2 NGÀY SAU\n\n!A second lantern");
+
+  const path = `${base}/${run.artifactId}`;
+  const { id: region_id, text: before } = run.regions[1]!;
+  const { lease } = await (
+    await b.send(`${path}/lease`, post({ region_id }))
+  ).json<{
+    lease: { generation: number };
+  }>();
+  const edit = await b.send(
+    `${path}/proposals`,
+    post({ region_id, generation: lease.generation, before, after: invalid("…X") }),
+  );
+  expect(edit.status).toBe(400);
+  expect(await edit.json()).toMatchObject({ error: { code: "INVALID_REGIONS" } });
+});
+
 it("resolves both agents’ design options, versioned image pins and brief from the room", async () => {
   const { team, history, a, b, human, room, transport } = await setup();
   const run = await designPlaybook(team, poster());

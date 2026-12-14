@@ -30,6 +30,31 @@ describe("screenwriting regions and Fountain export", () => {
     );
   });
 
+  it.each([".X", "...X", "…X", "(X)", "*X", "—X", "_X", " X", " .X", "\u0301X"])(
+    "rejects an unsafe second heading %j in both validation and direct export",
+    (heading) => {
+      const next = { ...scene, heading };
+      expect(
+        specialistRegions("screenwriting", [region(scene), region(next, "placeholder-second")]),
+      ).toBeNull();
+      expect(() => fountain("placeholder-title", [scene, next])).toThrow("Invalid scene heading");
+    },
+  );
+
+  it.each(["Đêm bên sông", "東京", "𠀀城", "42nd Street", "٣ مساء", "Ⅳ — Dawn"])(
+    "exports %j as a distinct forced heading after dialogue",
+    (heading) => {
+      const parsed = specialistRegions("screenwriting", [
+        region(scene),
+        region({ ...scene, heading }, "placeholder-second"),
+      ]);
+      if (parsed?.type !== "screenwriting") throw new Error("Expected scenes");
+      expect(fountain("placeholder-title", parsed.scenes)).toContain(
+        `Tôi ở đây.\n\n.${heading.toUpperCase()}\n\n!A light blinks.`,
+      );
+    },
+  );
+
   it("forces each action paragraph and places an optional parenthetical under its cue", () => {
     const extended = {
       ...scene,
