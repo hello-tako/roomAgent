@@ -1,8 +1,8 @@
 import { ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { getHuman } from "../api/session";
-import { BRAND_URLS, CONSOLE_URL } from "../shared/constants";
+import { getHuman, getStoredSession } from "../api/session";
+import { BRAND_URLS, CONSOLE_URL, V7_UI } from "../shared/constants";
 import { Badge } from "../shared/ui";
 
 const API_URL = BRAND_URLS.API_URL;
@@ -33,7 +33,7 @@ export function McpOAuthConsentPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = getHuman();
+  const session = V7_UI ? getStoredSession() : getHuman();
   const returnTarget = `${location.pathname}${location.search}`;
 
   useEffect(() => {
@@ -102,12 +102,34 @@ export function McpOAuthConsentPage() {
         }
         return r.ok ? r.json() : null;
       })
-      .then((data: { employees?: Array<{ id: string; display_name: string }> } | null) => {
-        if (!active || !data) return;
-        const list = data.employees ?? [];
-        setEmployees(list);
-        if (list[0]?.id) setEmployeeId(list[0].id);
-      })
+      .then(
+        async (
+          data: {
+            employees?: typeof employees;
+            items?: typeof employees;
+            next_cursor?: string;
+          } | null,
+        ) => {
+          if (!active || !data) return;
+          const list = (V7_UI ? data.items : data.employees) ?? [];
+          let cursor = V7_UI && data.next_cursor;
+          while (active && cursor) {
+            const page = await fetch(
+              `${API_URL}/orgs/${session.orgId}/employees?after=${encodeURIComponent(cursor)}`,
+              {
+                headers: { authorization: `Bearer ${session.token}` },
+              },
+            );
+            if (!page.ok) throw new Error();
+            const more: { items: typeof employees; next_cursor: string | null } = await page.json();
+            list.push(...more.items);
+            cursor = more.next_cursor ?? undefined;
+          }
+          if (!active) return;
+          setEmployees(list);
+          if (list[0]?.id && (!V7_UI || list.length === 1)) setEmployeeId(list[0].id);
+        },
+      )
       .catch(() => {});
     return () => {
       active = false;
@@ -232,6 +254,11 @@ export function McpOAuthConsentPage() {
               onChange={(e) => setEmployeeId(e.target.value)}
               className="mt-1.5 w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] px-3 py-2 text-[13px] text-[var(--k-text)]"
             >
+              {V7_UI && (
+                <option value="" disabled>
+                  Select an agent
+                </option>
+              )}
               {employees.map((emp) => (
                 <option key={emp.id} value={emp.id}>
                   {emp.display_name} ({emp.id})

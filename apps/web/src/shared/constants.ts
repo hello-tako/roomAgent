@@ -17,6 +17,9 @@ export const SURFACE: "landing" | "console" =
 /** Origins of this build's environment, stamped by vite.config.ts from packages/domain/brand. */
 export const BRAND_URLS = __KUMIRO_ORIGINS__;
 
+const uiFlag = import.meta.env.VITE_V7_UI_ENABLED;
+export const V7_UI = uiFlag === "1" || uiFlag === "true";
+
 /** Route prefix of the console app on its own host. */
 export const CONSOLE_BASE = "/app";
 
