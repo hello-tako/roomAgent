@@ -389,6 +389,7 @@ async function authorizeMergeActor(
     action: "artifact.approve",
     resourceType: "artifact",
     resourceId: artifact.artifact_id,
+    writeRoomId: artifact.room_id,
     creatorId: artifact.creator_id,
   });
   if (authority.decision !== "ALLOW") {

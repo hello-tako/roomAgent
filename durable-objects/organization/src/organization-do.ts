@@ -1,5 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
-import { DomainError, createId, isId, randomSecret, sha256Hex } from "@ai-company/domain";
+import {
+  isV7GatewayEnabled,
+  DomainError,
+  createId,
+  isId,
+  randomSecret,
+  sha256Hex,
+} from "@ai-company/domain";
 import {
   actorPermissions,
   decideAuthorization,
@@ -17,6 +24,22 @@ import {
 
 interface OrganizationEnv {
   DB: D1Database;
+  V7_GATEWAY_ENABLED?: string;
+}
+
+export async function isRoomReadonly(
+  env: OrganizationEnv,
+  orgId: string,
+  roomId: string,
+  employeeId: string,
+) {
+  if (!isV7GatewayEnabled(env)) return false;
+  return !!(await env.DB.prepare(
+    `SELECT 1 FROM room_roles WHERE org_id=? AND room_id=? AND actor_type='employee'
+     AND actor_id=? AND role='agent_readonly'`,
+  )
+    .bind(orgId, roomId, employeeId)
+    .first());
 }
 
 const OWNER_ONLY_PERMISSIONS = new Set([
@@ -39,6 +62,7 @@ export interface AuthorizeCommand extends ActorCommand {
   resourceId: string;
   creatorId?: string | null;
   implementationActorId?: string | null;
+  writeRoomId?: string | null;
 }
 
 export interface AssignRoleCommand extends ActorCommand {
@@ -187,6 +211,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     }
     if (await this.isOrgLocked(command.orgId)) {
       return deny("NO_PERMISSION", this.snapshot().policyVersion);
+    }
+    const { orgId, actorType, actorId, action, resourceType, resourceId } = command;
+    if (actorType === "employee" && isV7GatewayEnabled(this.env)) {
+      let roomId = command.writeRoomId;
+      if (resourceType === "room" && !action.endsWith(".read")) roomId = resourceId;
+      // Workflow RPCs only carry a task ID. TaskDO supplies its own canonical room.
+      if (resourceType === "task" && roomId === undefined && !action.endsWith(".read")) {
+        roomId = await this.env.DB.prepare("SELECT room_id FROM tasks WHERE org_id=? AND id=?")
+          .bind(orgId, resourceId)
+          .first<string>("room_id");
+      }
+      if (roomId && (await isRoomReadonly(this.env, orgId, roomId, actorId)))
+        return deny("NO_PERMISSION", this.policyVersion());
     }
     return decideAuthorization(this.snapshot(), command);
   }

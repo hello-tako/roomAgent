@@ -1,4 +1,5 @@
 import { isId, sha256Hex } from "@ai-company/domain";
+import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
@@ -172,6 +173,18 @@ export function registerA2ARoutes(app: ApiApp): void {
     }
 
     const nowIso = new Date().toISOString();
+    // A2A persists its own records even when no canonical task is created.
+    if (principal.actorType === "employee" && method !== "tasks/get") {
+      const roomId =
+        method === "message/send"
+          ? typeof params.room_id === "string" && isId(params.room_id, "room") && params.room_id
+          : typeof params.id === "string" &&
+            (await c.env.DB.prepare("SELECT room_id FROM a2a_tasks WHERE org_id=? AND id=?")
+              .bind(orgId, params.id.trim())
+              .first<string>("room_id"));
+      if (roomId && (await isRoomReadonly(c.env, orgId, roomId, principal.actorId)))
+        return rpcErr(rpcId, -32001, "NO_PERMISSION", 403);
+    }
 
     if (method === "message/send") {
       const employeeId =

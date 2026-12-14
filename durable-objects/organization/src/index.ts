@@ -1,4 +1,4 @@
-export { OrganizationDO } from "./organization-do";
+export { OrganizationDO, isRoomReadonly } from "./organization-do";
 export type {
   AssignRoleCommand,
   AuthorizeCommand,

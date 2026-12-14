@@ -118,9 +118,7 @@ export function planForProduct(env: unknown, productId: unknown): PaidPlanCode |
   return null;
 }
 
-export function flagOn(value: unknown): boolean {
-  return value === "1";
-}
+export { flagOn } from "@ai-company/domain";
 
 export function parseLimits(raw: unknown, fallback: PlanLimits): PlanLimits {
   if (typeof raw !== "string") return fallback;

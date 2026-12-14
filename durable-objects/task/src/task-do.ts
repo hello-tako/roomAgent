@@ -21,6 +21,7 @@ import {
   globListsOverlap,
   isChangedPath,
   isId,
+  isV7GatewayEnabled,
   isLeaseGlob,
   isRepoSlug,
   isTaskCommand,
@@ -37,7 +38,7 @@ import {
   type TaskCompletionPolicy,
   type TaskState,
 } from "@ai-company/domain";
-import type { OrganizationDO } from "@ai-company/organization";
+import { isRoomReadonly, type OrganizationDO } from "@ai-company/organization";
 
 interface RoomAuthorityStub {
   isMember(input: { orgId: string; roomId: string; employeeId: string }): Promise<{
@@ -117,6 +118,7 @@ type LeaseCommandRow = {
 };
 
 interface TaskEnv {
+  V7_GATEWAY_ENABLED?: string;
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   AGENT: DurableObjectNamespace<AgentDO>;
@@ -1231,6 +1233,7 @@ export class TaskDO extends DurableObject<TaskEnv> {
       action: "task.accept",
       resourceType: "task",
       resourceId: input.taskId,
+      writeRoomId: task.room_id,
       creatorId: null,
     });
     if (authz.decision === "DENY") {
@@ -1395,6 +1398,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
       action: "task.accept",
       resourceType: "task",
       resourceId: input.leaseId,
+      writeRoomId: isV7GatewayEnabled(this.env)
+        ? (this.leaseById(input.leaseId)?.room_id ?? null)
+        : null,
       creatorId: null,
     });
     if (authz.decision === "DENY") {
@@ -1523,6 +1529,9 @@ export class TaskDO extends DurableObject<TaskEnv> {
       action: "task.accept",
       resourceType: "task",
       resourceId: input.leaseId,
+      writeRoomId: isV7GatewayEnabled(this.env)
+        ? (this.leaseById(input.leaseId)?.room_id ?? null)
+        : null,
       creatorId: null,
     });
     if (authz.decision === "DENY") {
@@ -1639,6 +1648,12 @@ export class TaskDO extends DurableObject<TaskEnv> {
 
       let current = this.taskById(input.taskId);
       if (!current) return denied("TENANT_BOUNDARY");
+      if (
+        input.actorType === "employee" &&
+        current.room_id &&
+        (await isRoomReadonly(this.env, input.orgId, current.room_id, input.actorId))
+      )
+        return denied("NO_PERMISSION", current);
       if (current.state === "COMPLETED") {
         await this.releaseTaskLeasesAfterGitHubMerge(input.orgId, input.taskId, input.repo);
         return allowed(current, "ALLOWED", true);
@@ -2623,6 +2638,10 @@ export class TaskDO extends DurableObject<TaskEnv> {
       action,
       resourceType,
       resourceId,
+      writeRoomId:
+        isV7GatewayEnabled(this.env) && command.command !== "create" && command.taskId
+          ? this.taskById(command.taskId)?.room_id
+          : command.roomId,
       creatorId,
     });
     return { decision: decision.decision, reason: decision.reason };

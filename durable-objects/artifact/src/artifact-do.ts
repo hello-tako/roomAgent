@@ -625,6 +625,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       command,
       existing ? "artifact.modify" : "artifact.create",
       existing?.id ?? command.orgId,
+      roomId,
       existing?.creator_id ?? null,
     );
     if (decision.decision === "DENY") {
@@ -835,6 +836,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       command,
       existing ? "artifact.modify" : "artifact.create",
       existing?.id ?? command.orgId,
+      roomId,
       existing?.creator_id ?? null,
     );
     if (decision.decision === "DENY") {
@@ -910,6 +912,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       command,
       command.artifactId ? "artifact.modify" : "artifact.create",
       version.artifact_id,
+      version.room_id,
       artifact?.creator_id ?? null,
     );
     if (decision.decision === "DENY") return decision.reason;
@@ -1045,6 +1048,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       command,
       "artifact.read",
       artifact.id,
+      null,
       artifact.creator_id,
     );
     if (decision.decision === "DENY") {
@@ -1278,6 +1282,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       command,
       "artifact.review",
       artifact.id,
+      artifact.room_id,
       artifact.creator_id,
     );
     if (decision.decision === "DENY") {
@@ -1786,6 +1791,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
     command: Actor,
     action: string,
     resourceId: string,
+    writeRoomId: string | null,
     creatorId: string | null,
     implementationActorId: string | null = null,
   ): Promise<{ decision: "ALLOW" | "DENY"; reason: string; policy_version: number }> {
@@ -1796,6 +1802,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       action,
       resourceType: "artifact",
       resourceId,
+      writeRoomId,
       creatorId,
       implementationActorId,
     });
@@ -2176,6 +2183,7 @@ export class ArtifactDO extends DurableObject<ArtifactEnv> {
       command,
       action,
       artifact.id,
+      artifact.room_id,
       kind === "security" ? null : artifact.creator_id,
       kind === "security" ? artifact.creator_id : null,
     );

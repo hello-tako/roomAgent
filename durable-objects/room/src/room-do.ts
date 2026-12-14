@@ -626,7 +626,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
   async leave(command: RoomMembershipCommand): Promise<RoomMutation> {
     const self = command.actorType === "employee" && command.actorId === command.employeeId;
-    const opened = await this.open(command, self ? "room.read" : "agent.remove");
+    const opened = await this.open(command, self ? "room.read" : "agent.remove", true);
     if (opened.decision === "DENY") {
       return { ...opened, event: null, duplicate: false };
     }
@@ -2709,7 +2709,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
   }
 
-  private async open(command: ActorCommand, action: string): Promise<RoomDecision> {
+  private async open(command: ActorCommand, action: string, write = false): Promise<RoomDecision> {
     const bound = this.bound();
     if (!bound || command.orgId !== bound.orgId || command.roomId !== bound.roomId) {
       return deny("TENANT_BOUNDARY", this.seq());
@@ -2725,6 +2725,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       actorType: command.actorType,
       actorId: command.actorId,
       action,
+      writeRoomId: write ? command.roomId : null,
       resourceType: "room",
       resourceId: command.roomId,
     });

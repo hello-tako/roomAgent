@@ -1,3 +1,11 @@
+export function flagOn(value: unknown): boolean {
+  return value === "1";
+}
+
+export function isV7GatewayEnabled(env: { V7_GATEWAY_ENABLED?: string }): boolean {
+  return flagOn(env.V7_GATEWAY_ENABLED);
+}
+
 export const RUNTIME_TYPES = ["MUSE_BROWSER", "CUE", "A2A", "API", "BROWSER"] as const;
 export type RuntimeType = (typeof RUNTIME_TYPES)[number];
 

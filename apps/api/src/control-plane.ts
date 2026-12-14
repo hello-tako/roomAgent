@@ -2176,7 +2176,7 @@ async function closeEmployeeSockets(
   ]);
 }
 
-async function requireHuman(
+export async function requireHuman(
   c: Ctx,
   permission: string | null,
 ): Promise<{ ok: true; human: HumanActor; orgId: string } | { ok: false; response: Response }> {

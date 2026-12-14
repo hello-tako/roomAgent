@@ -29,6 +29,9 @@ import { registerA2ARoutes } from "./a2a-route";
 import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
 import { registerEmailOtpRoutes } from "./email-otp-route";
+import { registerRoomRoles } from "./room-access";
+import { registerRoomBoard } from "./room-board";
+import { registerRoomTemplates } from "./room-templates";
 import { registerChatBridgeRoutes } from "./chat-bridges";
 import { registerHostedRunnerRoutes } from "./hosted-runner";
 import { registerHumanMemberRoutes } from "./members-route";
@@ -642,6 +645,8 @@ for (const pattern of [
   "/orgs/:orgId/agents/:employeeId/runner",
   "/orgs/:orgId/push-dead-letters",
   "/orgs/:orgId/push-dead-letters/*",
+  "/orgs/:orgId/rooms/:roomId/ops/*",
+  "/orgs/:orgId/room-templates/:template",
   "/orgs/:orgId/rooms/:roomId/chat-bridges",
   "/orgs/:orgId/rooms/:roomId/chat-bridges/*",
   "/v1/bridges/*",
@@ -664,6 +669,9 @@ registerHumanMemberRoutes(app);
 registerPushTargetRoutes(app);
 registerHostedRunnerRoutes(app);
 registerChatBridgeRoutes(app);
+registerRoomRoles(app);
+registerRoomBoard(app);
+registerRoomTemplates(app);
 
 app.notFound((c) =>
   c.json(

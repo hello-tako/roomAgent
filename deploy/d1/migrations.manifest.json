@@ -156,6 +156,14 @@
     {
       "name": "0039_g3_dlq_kind_and_sweep_index.sql",
       "sha256": "e19fa2dfed56144ebb040a6ea20464b17dc20be344fabcb02e23ae2afda3aa75"
+    },
+    {
+      "name": "0040_runner_sweep.sql",
+      "sha256": "2c8db8de040ceb3c16c16efaac050b90c45ea7132814d4daf6ba2fcc912434ed"
+    },
+    {
+      "name": "0041_room_board.sql",
+      "sha256": "695dcb945931170a6d1208e3d8bc5f52dee760cee5dcc2404d2509023e1c18ff"
     }
   ]
 }
