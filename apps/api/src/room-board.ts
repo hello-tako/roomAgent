@@ -40,6 +40,9 @@ const moves: Partial<Record<TaskState, [TaskCommandName, string]>> = {
   CANCELLED: ["cancel", "task.cancel"],
 };
 
+const otherWriteScopes = new Set(Object.values(moves).map(([, scope]) => scope));
+otherWriteScopes.delete("task.assign");
+
 const eligibleHuman = `EXISTS (
   SELECT 1 FROM organizations o WHERE o.id=? AND o.status='active' AND
   (o.created_by_user_id=? OR EXISTS (
@@ -83,6 +86,14 @@ export function registerRoomBoard(app: ApiApp): void {
   });
 
   app.put(`${board}/:taskId`, async (c) => {
+    // A writer may have only one scope (e.g. task.accept). Check for any board
+    // write permission before reading, then enforce the exact move below.
+    let writer = await roomAccess(c, "task.assign");
+    for (const scope of otherWriteScopes) {
+      if (!(writer instanceof Response) || writer.status !== 403) break;
+      writer = await roomAccess(c, scope);
+    }
+    if (writer instanceof Response) return writer;
     const raw = await limitedBody(c.req.raw);
     let body: unknown;
     try {

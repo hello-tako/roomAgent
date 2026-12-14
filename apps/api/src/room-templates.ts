@@ -1,4 +1,5 @@
-import { createId, isId } from "@ai-company/domain";
+import { createId } from "@ai-company/domain";
+import { requireHuman } from "./control-plane";
 import {
   checkFeature,
   checkResourceLimit,
@@ -7,7 +8,6 @@ import {
   enforcementEnabled,
   resolveEntitlement,
 } from "./entitlements";
-import { resolveHttpPrincipal } from "./http-principal";
 import { controls } from "./platform-control";
 import { roomAccess, type ApiApp } from "./room-access";
 
@@ -51,34 +51,11 @@ export function registerRoomTemplates(app: ApiApp) {
     const { orgId, template } = c.req.param();
     const preset = templates.get(template);
     const missing = () => c.json({ error: { code: "NOT_FOUND" } }, 404);
-    const denied = () => c.json({ error: { code: "FORBIDDEN" } }, 403);
-    if (!preset || !isId(orgId, "org")) return missing();
-    const auth = await resolveHttpPrincipal(
-      c.env,
-      orgId,
-      c.req.header("authorization"),
-      c.req.header("x-employee-id"),
-      "room.message.send",
-    );
-    const { actorType, actorId } = auth;
-    if (auth.decision !== "ALLOW" || !actorType || !actorId) {
-      if (auth.reason === "TENANT_BOUNDARY") return missing();
-      return auth.reason === "SESSION_INVALID"
-        ? c.json({ error: { code: "SESSION_INVALID" } }, 401)
-        : denied();
-    }
+    if (!preset) return missing();
+    const actor = await requireHuman(c, "agent.invite");
+    if (!actor.ok) return actor.response;
+    const actorId = actor.human.userId;
     const org = c.env.ORGANIZATION.getByName(`org:${orgId}`);
-    const principal = { orgId, actorType, actorId };
-    const actor = await org.describeActor(principal);
-    if (actor.decision !== "ALLOW" || !(actor.owner || actor.roles.includes("manager")))
-      return denied();
-    const permission = await org.authorize({
-      ...principal,
-      action: "room.message.send",
-      resourceType: "organization",
-      resourceId: orgId,
-    });
-    if (permission.decision !== "ALLOW") return denied();
     if ((await org.chargeControlPlane({ orgId, actorId })).decision !== "ALLOW")
       return c.json({ error: { code: "RATE_LIMITED" } }, 429);
 
@@ -96,6 +73,20 @@ export function registerRoomTemplates(app: ApiApp) {
       AND (? IS NULL OR (SELECT COUNT(*) FROM rooms WHERE org_id=? AND status='active') < ?)`,
         )
         .bind(id, preset.name, now, orgId, limit, orgId, limit),
+      // The primary owner already has access. Other creators need an explicit room role.
+      db
+        .prepare(
+          `INSERT INTO room_roles(org_id,room_id,actor_type,actor_id,role)
+           SELECT r.org_id,r.id,'human',?,'member' FROM rooms r JOIN organizations o ON o.id=r.org_id
+           WHERE r.org_id=? AND r.id=? AND o.created_by_user_id<>?`,
+        )
+        .bind(actorId, orgId, id, actorId),
+      db
+        .prepare(
+          `INSERT INTO room_activity(org_id,room_id,actor_id,action,subject)
+           SELECT org_id,id,?,'room.create_from_template',? FROM rooms WHERE org_id=? AND id=?`,
+        )
+        .bind(actorId, template, orgId, id),
     ];
     const memory =
       (!plan || plan.limits.features.includes("room_memory")) && (await controls(db, orgId)).memory;

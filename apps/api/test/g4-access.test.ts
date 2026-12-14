@@ -1,3 +1,4 @@
+import { createId } from "@ai-company/domain";
 import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { expect, it } from "vitest";
@@ -27,7 +28,7 @@ it("isolates room operations before reading request bodies", async () => {
   const role = await store.getRoleByCode(org.id, "employee");
   await stub.adoptEmployee({ ...owner, employeeId: emp.id });
   await stub.assignRole({ ...owner, employeeId: emp.id, roleId: role!.id });
-  const session = await openBrowserSession(org, emp.id, ["room.read", "task.read"]);
+  const session = await openBrowserSession(org, emp.id, ["room.read", "task.read", "task.accept"]);
   const send = (
     method: string,
     path: string,
@@ -54,11 +55,32 @@ it("isolates room operations before reading request bodies", async () => {
     expect((await send(method, path, other.id)).status, path).toBe(404);
     expect((await send(method, path, room.id, session.token)).status, path).toBe(403);
   }
+  const deniedUpdate = async (roomId: string, bearer: string, status: number, enabled = "1") => {
+    const req = new Request(
+      `https://placeholder-api.test/orgs/${org.id}/rooms/${roomId}/ops/board/${createId("task")}`,
+      {
+        method: "PUT",
+        headers: { authorization: `Bearer ${bearer}`, "x-employee-id": emp.id },
+        body: JSON.stringify({ status: "ACKNOWLEDGED" }),
+      },
+    );
+    const res = await worker.fetch(
+      req,
+      Object.create(env, { V7_GATEWAY_ENABLED: { value: enabled } }),
+      createExecutionContext(),
+    );
+    expect(res.status).toBe(status);
+    expect(req.bodyUsed).toBe(false);
+  };
+  await deniedUpdate(room.id, token, 404, "0");
+  await deniedUpdate(other.id, token, 404);
+  await deniedUpdate(room.id, session.token, 403);
   const setRole = (role: string) => send("PUT", `roles/${emp.id}`, room.id, token, "1", { role });
   expect((await setRole("agent_readonly")).status).toBe(404);
   await roomStub(org.id, room.id).join({ ...owner, roomId: room.id, employeeId: emp.id });
   expect((await setRole("approver")).status).toBe(400);
   expect((await setRole("agent_readonly")).status).toBe(200);
+  await deniedUpdate(room.id, session.token, 403);
   expect((await send("GET", "board", room.id, session.token)).status).toBe(200);
   expect((await setRole("member")).status).toBe(200);
   expect((await send("GET", "audit", room.id, session.token)).status).toBe(403);

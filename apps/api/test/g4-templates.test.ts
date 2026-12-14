@@ -47,7 +47,15 @@ async function setup() {
     const { token } = await openBrowserSession(org, employee.id);
     return { authorization: `Bearer ${token}`, "x-employee-id": employee.id };
   }
-  return { org, owner, request, agent };
+  async function human(role: "admin" | "member" | "viewer") {
+    const { id } = await store.createHumanUser({ displayName: `placeholder-${role}` });
+    const added = await stub.upsertHumanMember({ ...owner, targetUserId: id, role });
+    expect(added.decision).toBe("ALLOW");
+    const login = await stub.issueHumanSession({ ...owner, actorId: id, ttlSeconds: 3600 });
+    expect(login.decision).toBe("ALLOW");
+    return { id, headers: { authorization: `Bearer ${login.token}` } };
+  }
+  return { org, owner, request, agent, human, headers };
 }
 
 it("seeds each template with a searchable brief in its own room", async () => {
@@ -81,35 +89,80 @@ it("matches literal LIKE characters and excludes superseded notes", async () => 
   const old = await room.note({ ...note, idempotencyKey: "placeholder-old" });
   const current = await room.note({
     ...note,
-    body: "placeholder_new%!",
+    body: 'placeholder_new%! "OR" (a+b)* : -x 100%_!',
     supersedes: old.id!,
     idempotencyKey: "placeholder-new",
   });
   expect(current.decision).toBe("ALLOW");
   const search = (q: string) => request(`rooms/${id}/ops/notes?q=${encodeURIComponent(q)}`);
-  expect(await (await search("%")).json()).toMatchObject({ notes: [{ id: current.id }] });
-  expect(await (await search("_new%!")).json()).toMatchObject({ notes: [{ id: current.id }] });
-  for (const q of [" ", "x".repeat(81)]) expect((await search(q)).status).toBe(400);
+  for (const q of ["%", "_", "!", "%!", "_new%!", '"OR"', "(a+b)*", ": -x", "100%_!"]) {
+    expect(await (await search(q)).json(), q).toMatchObject({ notes: [{ id: current.id }] });
+  }
+  expect(await (await search('" OR rollback OR "')).json()).toEqual({ notes: [] });
+  for (const q of [" ", "\0", "x".repeat(81)]) expect((await search(q)).status).toBe(400);
 });
 
-it("rejects disabled, anonymous, cross-org and ordinary employee creation, allows managers", async () => {
-  const { request, agent, org } = await setup();
+it("requires a human session with agent.invite, even for manager and executive agents", async () => {
+  const { request, agent, human, org } = await setup();
   const other = await createStudio("placeholder-other");
   const path = "room-templates/dev";
   expect((await request(path, { enabled: "0" })).status).toBe(404);
   expect((await request(path, { headers: {} })).status).toBe(401);
   expect((await request(path, { orgId: other.org.id })).status).toBe(401);
-  expect((await request(path, { headers: await agent("employee") })).status).toBe(403);
+  for (const role of ["employee", "manager", "executive"]) {
+    expect((await request(path, { headers: await agent(role) })).status, role).toBe(401);
+  }
+  for (const role of ["member", "viewer"] as const) {
+    expect((await request(path, await human(role))).status, role).toBe(403);
+  }
   expect((await request("room-templates/unknown")).status).toBe(404);
   const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM rooms WHERE org_id IN (?,?)")
     .bind(org.id, other.org.id)
     .first("n");
   expect(count).toBe(0);
-  const headers = await agent("manager");
-  expect((await request(path, { headers })).status).toBe(201);
   await env.DB.prepare("UPDATE organizations SET status='suspended' WHERE id=?").bind(org.id).run();
   expect((await request(path)).status).toBe(401);
-  expect((await request(path, { headers })).status).toBe(404);
+});
+
+it("admits an admin to their new room only and records creation for the owner", async () => {
+  const { request, human } = await setup();
+  const admin = await human("admin");
+  const existing = await (await request("room-templates/dev")).json<{ id: string }>();
+  const created = await request("room-templates/design", admin);
+  expect(created.status).toBe(201);
+  const { id } = await created.json<{ id: string }>();
+  expect((await request(`rooms/${existing.id}/ops/board`, admin)).status).toBe(403);
+  expect((await request(`rooms/${id}/ops/board`, admin)).status).toBe(200);
+  expect((await request(`rooms/${id}/ops/notes?q=prototype`, admin)).status).toBe(200);
+  expect((await request(`rooms/${id}/ops/audit`, admin)).status).toBe(403);
+  expect(await (await request(`rooms/${id}/ops/audit`)).json()).toMatchObject({
+    events: [{ actor_id: admin.id, action: "room.create_from_template", subject: "design" }],
+  });
+});
+
+it("keeps V6 human room creation available when templates are disabled", async () => {
+  const { request, org, headers } = await setup();
+  expect((await request("room-templates/dev", { enabled: "0" })).status).toBe(404);
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+      method: "POST",
+      headers: {
+        ...headers,
+        "content-type": "application/json",
+        "x-idempotency-key": "placeholder-room",
+      },
+      body: JSON.stringify({ name: "placeholder-room", department_id: null }),
+    }),
+    Object.create(env, { V7_GATEWAY_ENABLED: { value: "0" } }),
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  expect(res.status).toBe(201);
+  const activity = await env.DB.prepare("SELECT COUNT(*) AS n FROM room_activity WHERE org_id=?")
+    .bind(org.id)
+    .first("n");
+  expect(activity).toBe(0);
 });
 
 it("finds older notes and caps the result size", async () => {
@@ -129,7 +182,7 @@ it("finds older notes and caps the result size", async () => {
 });
 
 it("reserves the last room once and respects the memory entitlement", async () => {
-  const { request } = await setup();
+  const { request, org } = await setup();
   const create = () => request("room-templates/dev", { billing: "1" });
   const first = await create();
   expect(first.status).toBe(201);
@@ -140,4 +193,10 @@ it("reserves the last room once and respects the memory entitlement", async () =
   expect(await pair.find((res) => res.status === 402)!.json()).toMatchObject({
     error: { code: "PLAN_LIMIT_REACHED", resource: "rooms" },
   });
+  const events = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM room_activity WHERE org_id=? AND action='room.create_from_template'",
+  )
+    .bind(org.id)
+    .first("n");
+  expect(events).toBe(2);
 });

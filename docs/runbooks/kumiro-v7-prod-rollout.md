@@ -5,6 +5,7 @@
 - Migration `0030_core_integrity_and_indexes.sql` rebuilds `artifact_github_state` with `org_id TEXT NOT NULL` and `UNIQUE (org_id, repo_full_name, pr_number)`, and adds a partial unique index `billing_checkout_active_org_idx` on `billing_checkout_requests (org_id) WHERE status = 'pending'`.
 - Migration `0033_v7_audit_hardening.sql` adds a non-unique lookup index on `(repo_full_name, pr_number)` plus audit/OTP/invite tables. That non-unique index alone does **not** satisfy V6's `ON CONFLICT(repo_full_name, pr_number)` clause or omitted `org_id`.
 - Migration `0034_v7_v6_compat_and_hardening.sql` restores full backward compatibility for V6 Worker (`8068e819`) on the `0001–0034` schema by adding `UNIQUE INDEX artifact_github_state_repo_pr_uq (repo_full_name, pr_number)` alongside `UNIQUE (org_id, repo_full_name, pr_number)`, allowing `org_id` to be omitted on V6 `INSERT` and auto-populating it from `artifacts.org_id` via trigger while preserving tenant-mismatch guards.
+- Migration `0040_runner_sweep.sql` is an intentional no-op after `0039_g3_dlq_kind_and_sweep_index.sql`. Both use `CREATE INDEX IF NOT EXISTS` for `hosted_runner_runs_status_created_idx` on `(status, created_at)`. Keep both entries in the migration manifest.
 
 ### Operational Notes
 

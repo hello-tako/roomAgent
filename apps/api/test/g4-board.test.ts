@@ -1,7 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { testStore } from "./helpers";
+import { createStudio, organizationStub, testStore } from "./helpers";
 import { fixtureWithSession } from "./task-plan-fixture";
 
 async function setup() {
@@ -137,6 +137,68 @@ describe("G4 room board", () => {
     expect((await put(parent, { assignee_id: outsider.id })).status).toBe(404);
     expect((await put(parent, { rank: 3, status: "COMPLETED" })).status).toBe(400);
     expect(await list()).toEqual(before);
+  });
+
+  it("keeps board reads, moves and metadata within the task's room and organization", async () => {
+    const { parent, orgId, fixture, humanHeaders, list } = await setup();
+    const before = await list();
+    const foreign = await createStudio("placeholder-foreign");
+    const { id } = await foreign.store.createRoom(foreign.org.id, {
+      name: "placeholder-room",
+      departmentId: null,
+    });
+    for (const roomId of [fixture.rooms[1]!.id, id]) {
+      const url = `https://example.test/orgs/${orgId}/rooms/${roomId}/ops/board`;
+      const board = await SELF.fetch(url, { headers: humanHeaders });
+      expect(board.status).toBe(roomId === id ? 404 : 200);
+      if (board.ok) {
+        const { tasks } = await board.json<{ tasks: { task_id: string }[] }>();
+        expect(tasks.map((task) => task.task_id)).not.toContain(parent);
+      }
+      const res = await SELF.fetch(`${url}/${parent}`, {
+        method: "PUT",
+        headers: { ...humanHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ status: "CANCELLED", rank: 12 }),
+      });
+      expect(res.status).toBe(404);
+    }
+    expect(await list()).toEqual(before);
+  });
+
+  it("allows room approvers to approve, but only the owner can set roles", async () => {
+    const { orgId, fixture, ops, parent, put, humanHeaders, agentHeaders, emp } = await setup();
+    const stub = organizationStub(orgId);
+    const owner = { orgId, actorType: "human" as const, actorId: fixture.human.user_id };
+    const { id } = await testStore().createHumanUser({ displayName: "placeholder-admin" });
+    const added = await stub.upsertHumanMember({ ...owner, targetUserId: id, role: "admin" });
+    expect(added.decision).toBe("ALLOW");
+    const login = await stub.issueHumanSession({ ...owner, actorId: id, ttlSeconds: 3600 });
+    const headers = { authorization: `Bearer ${login.token}` };
+    const setRole = (role: string | null, auth = humanHeaders, target = id) =>
+      SELF.fetch(`${ops}/roles/${target}`, {
+        method: "PUT",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ role }),
+      });
+    const read = async (path: string) => (await SELF.fetch(`${ops}/${path}`, { headers })).status;
+    expect(await read("board")).toBe(403);
+    expect((await setRole("member")).status).toBe(200);
+    expect(await read("board")).toBe(200);
+    expect(await read("audit")).toBe(403);
+    expect((await setRole("agent_readonly", headers, emp.id)).status).toBe(403);
+    expect((await put(parent, { assignee_id: emp.id }, headers)).status).toBe(200);
+    expect((await put(parent, { status: "DELIVERED" })).status).toBe(200);
+    for (const status of ["ACKNOWLEDGED", "WORKING", "REVIEW"]) {
+      expect((await put(parent, { status }, agentHeaders)).status).toBe(200);
+    }
+    expect((await put(parent, { status: "APPROVED" }, headers)).status).toBe(403);
+    expect((await setRole("approver")).status).toBe(200);
+    expect(await read("audit")).toBe(200);
+    expect((await setRole("agent_readonly", headers, emp.id)).status).toBe(403);
+    expect((await put(parent, { status: "APPROVED" }, headers)).status).toBe(200);
+    expect((await setRole(null)).status).toBe(200);
+    expect(await read("board")).toBe(403);
+    expect(await read("audit")).toBe(403);
   });
 
   it("requires both active workspace membership and explicit room membership for other humans", async () => {
