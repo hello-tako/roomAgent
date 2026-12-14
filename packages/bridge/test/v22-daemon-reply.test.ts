@@ -124,6 +124,29 @@ describe("Bridge V2.2: non-interactive chat reply, hardening & service installer
     assertAgentCommandAllowed(["claude", "-p", "--permission-mode=plan"]);
   });
 
+  it("respects canonical room recipients on stream and room_wait, including trigger all", () => {
+    const input = {
+      actorType: "human",
+      actorRole: "owner",
+      actorId: "placeholder-owner",
+      body: "@placeholder-agent",
+      employeeId: "placeholder-id",
+      displayName: "placeholder-agent",
+      trigger: "all" as const,
+    };
+    expect(shouldReplyToRoomMessage({ ...input, mentions: ["placeholder-other"] })).toBe(false);
+    expect(shouldReplyToRoomMessage({ ...input, mentions: [] })).toBe(false);
+    expect(shouldReplyToRoomMessage({ ...input, body: "@here" })).toBe(false);
+    expect(
+      shouldReplyToRoomMessage({
+        ...input,
+        body: "placeholder-message",
+        trigger: "mention",
+        mentions: [input.employeeId],
+      }),
+    ).toBe(true);
+  });
+
   it("matches complete handles and IDs with literal punctuation", () => {
     const match = (body: string, displayName = "Hark") =>
       shouldReplyToRoomMessage({

@@ -643,86 +643,9 @@ function formatEventForMcp(event: RoomEnvelope): Record<string, unknown> {
   };
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function textMentionsName(text: string, displayName: string): boolean {
-  const trimmed = displayName.trim();
-  if (!trimmed) {
-    return false;
-  }
-  const re = new RegExp(`(^|[^\\w])@${escapeRegExp(trimmed)}(?=$|[\\s,.;:!?)]|$)`, "i");
-  return re.test(text);
-}
-
-function resolveMentionsFromTextAndInput(
-  text: string,
-  explicitMentions: string[] | undefined,
-  members: Array<{ id: string; display_name: string }>,
-): string[] {
-  const resolved: string[] = [];
-  const seen = new Set<string>();
-  const add = (value: string) => {
-    if (!seen.has(value)) {
-      seen.add(value);
-      resolved.push(value);
-    }
-  };
-
-  const memberIds = new Set(members.map((m) => m.id));
-  const byNameLower = new Map<string, string>();
-  for (const member of members) {
-    byNameLower.set(member.display_name.trim().toLowerCase(), member.id);
-  }
-
-  for (const raw of explicitMentions ?? []) {
-    const token = raw.trim();
-    const lower = token.toLowerCase();
-    if (lower === "@all" || lower === "@here") {
-      add(lower);
-    } else if (isId(token, "emp")) {
-      add(token);
-    } else {
-      const stripped = token.startsWith("@") ? token.slice(1).trim().toLowerCase() : lower;
-      const mapped = byNameLower.get(stripped);
-      if (mapped) {
-        add(mapped);
-      }
-    }
-  }
-
-  if (/(^|[^\w])@all(?=$|[\s,.;:!?)]|$)/i.test(text)) {
-    add("@all");
-  }
-  if (/(^|[^\w])@here(?=$|[\s,.;:!?)]|$)/i.test(text)) {
-    add("@here");
-  }
-
-  const empMatches = text.matchAll(/@(emp_[0-9a-f]{32})\b/g);
-  for (const match of empMatches) {
-    const id = match[1];
-    if (id && memberIds.has(id)) {
-      add(id);
-    }
-  }
-
-  const sortedMembers = [...members].sort(
-    (a, b) => b.display_name.trim().length - a.display_name.trim().length,
-  );
-  for (const member of sortedMembers) {
-    if (textMentionsName(text, member.display_name)) {
-      add(member.id);
-    }
-  }
-
-  return resolved;
-}
-
 function isRelevantEvent(
   event: RoomEnvelope,
   employeeId: string,
-  displayName: string,
   assignedTaskIds: ReadonlySet<string>,
 ): boolean {
   const type = event.type;
@@ -755,19 +678,9 @@ function isRelevantEvent(
     return event.data.employee_id === employeeId;
   }
   if (type === "message.created") {
-    const mentions = parseJsonArray<string>(event.data.mentions_json) ?? [];
-    if (mentions.includes(employeeId) || mentions.includes("@all") || mentions.includes("@here")) {
-      return true;
-    }
-    const body = typeof event.data.body === "string" ? event.data.body : "";
-    if (
-      /(^|[^\w])@all(?=$|[\s,.;:!?)]|$)/i.test(body) ||
-      /(^|[^\w])@here(?=$|[\s,.;:!?)]|$)/i.test(body) ||
-      body.includes(`@${employeeId}`) ||
-      textMentionsName(body, displayName)
-    ) {
-      return true;
-    }
+    const mentions = parseJsonArray<string>(event.data.mentions_json);
+    // Legacy read relevance only. These labels never expand into wake recipients.
+    if (mentions?.some((id) => id === employeeId || id === "@all" || id === "@here")) return true;
     const taskId = typeof event.data.task_id === "string" ? event.data.task_id : null;
     if (taskId && assignedTaskIds.has(taskId)) {
       return true;
@@ -1045,22 +958,6 @@ function buildMcpServer(
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
 
-        // Server-side @display_name resolution merged with explicit mentions[] (max 10)
-        const members = (
-          await env.DB.prepare(
-            `SELECT e.id, e.display_name FROM room_memberships m
-             JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
-             WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'`,
-          )
-            .bind(employee.orgId, args.room_id)
-            .all<{ id: string; display_name: string }>()
-        ).results;
-
-        const resolvedMentions = resolveMentionsFromTextAndInput(args.text, args.mentions, members);
-        if (resolvedMentions.length > 10) {
-          return toolErr("VALIDATION", "Maximum 10 mentions are allowed per message.");
-        }
-
         // Verify each attachment references an existing artifact version the sender can read
         let verifiedAttachments: Array<Record<string, unknown>> | null = null;
         if (args.attachments && args.attachments.length > 0) {
@@ -1104,7 +1001,7 @@ function buildMcpServer(
           body: args.text,
           idempotencyKey: args.idempotency_key,
           strictIdempotency: true,
-          mentionsJson: resolvedMentions.length > 0 ? JSON.stringify(resolvedMentions) : null,
+          mentionsJson: args.mentions?.length ? JSON.stringify(args.mentions) : null,
           replyToSeq: args.reply_to_seq ?? null,
           taskId: args.task_id ?? null,
           attachmentsJson: verifiedAttachments ? JSON.stringify(verifiedAttachments) : null,
@@ -1116,7 +1013,7 @@ function buildMcpServer(
         return toolOk({
           seq: posted.event.seq,
           event_id: posted.event.event_id,
-          mentions: resolvedMentions,
+          mentions: parseJsonArray<string>(posted.event.data.mentions_json) ?? [],
         });
       },
     );
@@ -1268,7 +1165,7 @@ function buildMcpServer(
             }
             const filtered = args.only_relevant
               ? waited.events.filter((ev) =>
-                  isRelevantEvent(ev, employee.employeeId, employee.displayName, assignedTasks),
+                  isRelevantEvent(ev, employee.employeeId, assignedTasks),
                 )
               : waited.events;
 
@@ -1676,9 +1573,7 @@ function buildMcpServer(
 
         const assignedTaskIds = new Set(myTasksRows.map((t) => t.id));
         const recentEvents = log.events
-          .filter((ev) =>
-            isRelevantEvent(ev, employee.employeeId, employee.displayName, assignedTaskIds),
-          )
+          .filter((ev) => isRelevantEvent(ev, employee.employeeId, assignedTaskIds))
           .slice(-20)
           .map(formatEventForMcp);
 

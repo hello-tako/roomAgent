@@ -3,6 +3,7 @@ import { isRoomReadonly } from "@ai-company/organization";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
+import { gateDirectPush } from "./push-queue";
 import { assertSafeWebhookUrl } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -419,13 +420,13 @@ export async function dispatchA2APushNotifications(
   timeoutMs: number = A2A_PUSH_TIMEOUT_MS,
 ): Promise<{ attempted: number; delivered: number }> {
   const rows = await env.DB.prepare(
-    `SELECT id, push_url, context_id, state
+    `SELECT id, push_url, context_id, room_id
      FROM a2a_tasks
      WHERE org_id = ? AND task_id = ? AND push_url IS NOT NULL
      LIMIT 10`,
   )
     .bind(orgId, taskId)
-    .all<{ id: string; push_url: string; context_id: string | null; state: string }>();
+    .all<{ id: string; push_url: string; context_id: string | null; room_id: string | null }>();
 
   const targets = rows.results ?? [];
   let attempted = 0;
@@ -437,6 +438,25 @@ export async function dispatchA2APushNotifications(
     while (cursor < targets.length) {
       const row = targets[cursor++];
       if (!row) break;
+      const outcome = await gateDirectPush(
+        env,
+        orgId,
+        row.room_id ?? (typeof payload.room_id === "string" ? payload.room_id : null),
+        "a2a_push",
+        row.id,
+        typeof payload.event_id === "string" ? payload.event_id : `${taskId}:${eventType}`,
+        eventType,
+        payload,
+        fetcher,
+        timeoutMs,
+      );
+      if (outcome) {
+        if (outcome === "delivered") {
+          attempted++;
+          delivered++;
+        }
+        continue;
+      }
       const safe = assertSafeWebhookUrl(row.push_url);
       if (!safe.ok) continue;
       attempted += 1;

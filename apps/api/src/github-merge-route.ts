@@ -11,6 +11,7 @@ import {
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
 import { checkFeature, denialBody } from "./entitlements";
 import { resolveHttpPrincipal } from "./http-principal";
+import { managedRoomAction, ownerNeedsApprover } from "./room-approvals";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -244,6 +245,45 @@ async function approveAndMerge(
     }
   }
   if (reasons.length > 0) return blocked(c, [...new Set(reasons)]);
+
+  const grant = await managedRoomAction(
+    c.env,
+    {
+      orgId,
+      roomId: artifact.room_id,
+      actorId: actor.actorId,
+      action: "merge",
+      target: JSON.stringify([
+        artifactId,
+        artifact.canonical_version,
+        artifact.installation_id,
+        repo,
+        artifact.pr_number,
+        diff.headSha,
+        "squash",
+      ]),
+    },
+    actor.actorType === "human" && c.req.header("authorization")?.startsWith("Bearer hum_"),
+  );
+  if (grant === null) return error(c, 403, "FORBIDDEN", "Room membership required.");
+  if (!grant) {
+    if (
+      actor.actorType === "human" &&
+      (await ownerNeedsApprover(c.env, orgId, artifact.room_id, actor.actorId))
+    )
+      return c.json(
+        {
+          error: {
+            code: "MERGE_BLOCKED",
+            reasons: ["APPROVAL_REQUIRED", "NO_INDEPENDENT_APPROVER"],
+            message:
+              "Assign another active human member the room approver role, then ask them to approve this merge.",
+          },
+        },
+        409,
+      );
+    return blocked(c, ["APPROVAL_REQUIRED"]);
+  }
 
   const now = new Date().toISOString();
   let reservationChanges: number;

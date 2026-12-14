@@ -1,6 +1,8 @@
 import { isId, redactSecrets, sha256Hex, type DomainEvent } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
+import { isV7GatewayEnabled } from "./v7-flag";
+import { externalApproval, requiresOutboundApproval } from "./room-approvals";
 import {
   assertSafeWebhookUrl,
   CIRCUIT_BREAKER_THRESHOLD,
@@ -43,6 +45,7 @@ export interface HostedRunnerQueueJob {
   employee_id: string;
   trigger_seq: number;
   trigger_event_id: string;
+  context_before_seq?: number;
   actor_type: "human" | "employee";
   actor_id: string;
   body: string;
@@ -136,13 +139,15 @@ export async function recordPushDeadLetter(
     httpStatus: number | null;
     error: string;
     payload: unknown;
+    expiredApprovalId?: string;
   },
   emitQueue = true,
 ): Promise<string> {
-  const id = makeG2Id("pdl");
+  // Queue redelivery must not duplicate a recovery timeout or its DLQ notice.
+  const id = i.expiredApprovalId ? `pdl_${i.expiredApprovalId}` : makeG2Id("pdl");
   const now = new Date().toISOString();
   const payloadJson = serializeDeadLetterPayload(i.payload);
-  await env.DB.prepare(SQL.insDl)
+  const inserted = await env.DB.prepare(`${SQL.insDl} ON CONFLICT(id) DO NOTHING`)
     .bind(
       id,
       i.orgId,
@@ -157,7 +162,7 @@ export async function recordPushDeadLetter(
       now,
     )
     .run();
-  if (emitQueue) {
+  if (emitQueue && inserted.meta.changes) {
     await env.DEAD_LETTER.send({
       kind: "v7_push_dead_letter",
       dead_letter_id: id,
@@ -262,6 +267,38 @@ async function upsertOrgDelivery(
     .run();
 }
 
+// Route opt-in calls from the older direct dispatch helpers through the same queue gate.
+export async function gateDirectPush(
+  env: Env,
+  orgId: string,
+  roomId: string | null,
+  kind: "org_webhook" | "a2a_push",
+  targetId: string,
+  eventId: string,
+  eventType: string,
+  payload: Record<string, unknown>,
+  fetcher: typeof fetch,
+  timeoutMs: number,
+) {
+  if (!roomId || !isV7GatewayEnabled(env)) return;
+  const required = await requiresOutboundApproval(env, orgId, roomId);
+  if (required === false) return;
+  if (required === null) return "skipped";
+  const job: PushDeliveryQueueJob = {
+    kind: "v7_push_delivery",
+    job_kind: kind,
+    org_id: orgId,
+    room_id: roomId,
+    target_id: targetId,
+    delivery_id: await deterministicDeliveryId(eventId, targetId),
+    event_id: eventId,
+    event_type: eventType,
+    payload,
+    attempt: 1,
+  };
+  return (await executePushDeliveryJob(env, job, fetcher, timeoutMs)).outcome;
+}
+
 export async function executePushDeliveryJob(
   env: Env,
   job: PushDeliveryQueueJob,
@@ -269,17 +306,30 @@ export async function executePushDeliveryJob(
   timeoutMs = 5_000,
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ) {
+  if (!isV7GatewayEnabled(env)) return { outcome: "skipped" as const };
   let url: string;
   let secretEnc: string | null = null;
   let fails = 0;
   let ctxId: string | null = null;
+  let roomId = job.room_id ?? job.payload.room_id;
   if (job.job_kind === "a2a_push") {
     const r = await env.DB.prepare(
-      `SELECT push_url, context_id FROM a2a_tasks WHERE org_id = ? AND id = ? AND push_url IS NOT NULL`,
+      `SELECT push_url, context_id, room_id, task_id FROM a2a_tasks WHERE org_id = ? AND id = ? AND push_url IS NOT NULL`,
     )
       .bind(job.org_id, job.target_id)
-      .first<{ push_url: string; context_id: string | null }>();
+      .first<{
+        push_url: string;
+        context_id: string | null;
+        room_id: string | null;
+        task_id: string | null;
+      }>();
     if (!r) return { outcome: "skipped" as const };
+    if (
+      (roomId && r.room_id && r.room_id !== roomId) ||
+      (job.payload.subject_id && r.task_id !== job.payload.subject_id)
+    )
+      return { outcome: "skipped" as const };
+    roomId = r.room_id ?? roomId;
     url = r.push_url;
     ctxId = r.context_id;
   } else {
@@ -303,8 +353,9 @@ export async function executePushDeliveryJob(
     fails = r.consecutive_failures;
   }
 
-  const dl = (st: number | null, err: string) =>
+  const dl = (st: number | null, err: string, expiredApprovalId?: string) =>
     recordPushDeadLetter(env, {
+      ...(expiredApprovalId ? { expiredApprovalId } : {}),
       orgId: job.org_id,
       jobKind: job.job_kind,
       targetId: job.target_id,
@@ -316,9 +367,28 @@ export async function executePushDeliveryJob(
       payload: job,
     });
 
+  let approval;
+  if (typeof roomId === "string" && job.job_kind !== "agent_push") {
+    if (job.payload.room_id && job.payload.room_id !== roomId)
+      return { outcome: "skipped" as const };
+    const destination = await sha256Hex(JSON.stringify([url, ctxId, secretEnc]));
+    approval = await externalApproval(
+      env,
+      job,
+      roomId,
+      typeof job.payload.actor_id === "string" ? job.payload.actor_id : "system",
+      `${job.job_kind}:${job.target_id}:${job.event_id}:${destination}`,
+    );
+    if (!approval) return { outcome: "approval_required" as const };
+    if (approval.expiredApprovalId) {
+      await dl(null, "APPROVAL_RECOVERY_EXPIRED", approval.expiredApprovalId);
+      return { outcome: "dead_letter" as const, httpStatus: null };
+    }
+  }
   const nowIso = new Date().toISOString();
   const check = await resolveAndAssertSafeWebhookUrl(url, dnsFetcher);
   if (!check.ok) {
+    await approval?.finish?.();
     await upsertOrgDelivery(env, job, "blocked_ssrf", null, check.reason, nowIso);
     await dl(null, check.reason);
     return { outcome: "dead_letter" as const, httpStatus: null };
@@ -387,6 +457,7 @@ export async function executePushDeliveryJob(
         ? "agent_push_targets"
         : null;
   if (ok) {
+    await approval?.finish?.();
     await upsertOrgDelivery(env, job, "delivered", httpStatus, null, nowIso);
     if (tbl)
       await env.DB.prepare(
@@ -399,9 +470,11 @@ export async function executePushDeliveryJob(
   await upsertOrgDelivery(env, job, "failed", httpStatus, errMsg, nowIso);
   if (retryable(httpStatus) && job.attempt < MAX_PUSH_ATTEMPTS) {
     const delaySeconds = backoffDelaySeconds(job.attempt);
+    await approval?.finish?.(true);
     await env.AGENT_DELIVERY.send({ ...job, attempt: job.attempt + 1 }, { delaySeconds });
     return { outcome: "retried" as const, httpStatus, delaySeconds };
   }
+  await approval?.finish?.();
   if (tbl) {
     const nextF = fails + 1;
     const nextSt = nextF >= CIRCUIT_BREAKER_THRESHOLD ? "disabled_circuit" : "active";

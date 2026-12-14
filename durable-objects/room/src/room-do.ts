@@ -1,6 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentDO } from "@ai-company/agent";
-import { redactSecrets, createId, isId, sha256Hex, type TaskCommandName } from "@ai-company/domain";
+import {
+  redactSecrets,
+  createId,
+  isId,
+  resolveRoomMentions,
+  sha256Hex,
+  type TaskCommandName,
+} from "@ai-company/domain";
 import type { OrganizationDO } from "@ai-company/organization";
 import type { TaskDO } from "@ai-company/task";
 import {
@@ -141,6 +148,7 @@ export interface RoomMessageCommand extends ActorCommand {
   body: string;
   idempotencyKey: string;
   strictIdempotency?: boolean;
+  messagePrefix?: string;
   mentionsJson?: string | null;
   replyToSeq?: number | null;
   taskId?: string | null;
@@ -1228,6 +1236,49 @@ export class RoomDO extends DurableObject<RoomEnv> {
     await this.pushDagUpdate(orgId, roomId, data, "memory.summary_due");
   }
 
+  private async messageAudience(
+    command: RoomMessageCommand | RoomExternalBridgeMessageCommand,
+    body: string,
+  ) {
+    const prefix =
+      "platform" in command
+        ? `[${command.platform}/${command.externalSender}]: `
+        : command.messagePrefix;
+    const text = prefix && body.startsWith(prefix) ? body.slice(prefix.length) : body;
+    let explicit: string[] = [];
+    if (command.mentionsJson != null) {
+      try {
+        const parsed: unknown = JSON.parse(command.mentionsJson);
+        if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) return null;
+        explicit = parsed;
+      } catch {
+        return null;
+      }
+    }
+    const members = (
+      await this.env.DB.prepare(
+        `SELECT e.id, e.display_name AS displayName FROM room_memberships m
+       JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
+       WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active' AND e.status = 'active'`,
+      )
+        .bind(command.orgId, command.roomId)
+        .all<{ id: string; displayName: string }>()
+    ).results;
+    const mentions = resolveRoomMentions(text, members, explicit);
+    if (mentions && mentions.length > 10) return null;
+    const eligible = (id: string) =>
+      !this.isAgentMuted(id) &&
+      !("actorType" in command && command.actorType === "employee" && id === command.actorId);
+    const recipients = mentions?.filter((id) => id.startsWith("@") || eligible(id)) ?? null;
+    return {
+      mentionsJson: recipients === null ? null : JSON.stringify(recipients),
+      targets:
+        recipients === null
+          ? members.map((m) => m.id).filter(eligible)
+          : recipients.filter((id) => !id.startsWith("@")),
+    };
+  }
+
   async postMessage(command: RoomMessageCommand): Promise<RoomMutation> {
     const opened = await this.open(command, "room.message.send");
     if (opened.decision === "DENY") {
@@ -1242,7 +1293,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!body || !key) {
       return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     }
-    const mentionsJson = command.mentionsJson ?? null;
+    const audience = await this.messageAudience(command, body);
+    if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
+    const { mentionsJson, targets } = audience;
     const replyToSeq = command.replyToSeq ?? null;
     const taskId = command.taskId ?? null;
     const attachmentsJson = command.attachmentsJson ?? null;
@@ -1355,19 +1408,19 @@ export class RoomDO extends DurableObject<RoomEnv> {
         this.resetTurnCap();
       }
       await this.maybeSummaryDue(command.orgId, command.roomId);
+      const allowAgentWakes = !(command.actorType === "employee" && replyDepth >= 2);
       if (this.isV7Enabled()) {
-        const allowAgentWakes = !(command.actorType === "employee" && replyDepth >= 2);
-        const wakeTargets = allowAgentWakes
-          ? await this.recordInitialDeliveries(
-              command.orgId,
-              command.roomId,
-              command.actorType,
-              command.actorId,
-              published.event,
-              mentionsJson,
-              nowMs,
-            )
-          : [];
+        const wakeTargets =
+          allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
+            ? targets
+            : [];
+        await this.recordInitialDeliveries(
+          command.orgId,
+          command.roomId,
+          published.event,
+          wakeTargets,
+          nowMs,
+        );
         await this.enqueueAgentWakes(
           command.orgId,
           command.roomId,
@@ -1387,6 +1440,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           command.actorType,
           command.actorId,
           published.event,
+          allowAgentWakes ? targets : [],
         ).catch(() => {
           console.warn("room.message notification fanout failed");
         }),
@@ -1438,7 +1492,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     const nowMs = Date.now();
     const allowTrigger = Boolean(command.allowAgentTrigger);
-    const mentionsJson = command.mentionsJson ?? null;
+    const audience = await this.messageAudience(command, body);
+    if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
+    const { mentionsJson, targets } = audience;
     const data: RoomData = {
       actor_id: externalActorId,
       actor_type: "external_chat",
@@ -1468,17 +1524,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
-        const wakeTargets = allowTrigger
-          ? await this.recordInitialDeliveries(
-              command.orgId,
-              command.roomId,
-              "external_chat",
-              externalActorId,
-              published.event,
-              mentionsJson,
-              nowMs,
-            )
-          : [];
+        const wakeTargets = allowTrigger && mentionsJson !== null ? targets : [];
+        await this.recordInitialDeliveries(
+          command.orgId,
+          command.roomId,
+          published.event,
+          wakeTargets,
+          nowMs,
+        );
         await this.enqueueAgentWakes(
           command.orgId,
           command.roomId,
@@ -1498,6 +1551,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
           "external_chat",
           externalActorId,
           published.event,
+          allowTrigger ? targets : [],
         ).catch(() => {
           console.warn("room.message notification fanout failed");
         }),
@@ -1511,18 +1565,10 @@ export class RoomDO extends DurableObject<RoomEnv> {
     roomId: string,
     actorType: EventActorType,
     actorId: string,
-    event: RoomEnvelope | null,
+    event: RoomEnvelope,
+    targets: string[],
   ): Promise<void> {
-    if (!event) {
-      return;
-    }
-    await this.ensureMembersHydrated(orgId, roomId);
-    const members = this.ctx.storage.sql
-      .exec<{ employee_id: string }>(`SELECT employee_id FROM members WHERE status = 'active'`)
-      .toArray();
-    const targets = members
-      .map((m) => m.employee_id)
-      .filter((empId) => !(actorType === "employee" && empId === actorId));
+    if (event.data.agent_turn_paused === true) return;
     if (targets.length === 0) {
       return;
     }
@@ -1535,6 +1581,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
       task_id: typeof event.data.task_id === "string" ? event.data.task_id : null,
       at: typeof event.data.at === "string" ? event.data.at : new Date().toISOString(),
     };
+    if (typeof event.data.mentions_json === "string")
+      payload.mentions_json = event.data.mentions_json;
     if (typeof event.data.actor_role === "string") payload.actor_role = event.data.actor_role;
     if (typeof event.data.reply_depth === "number") payload.reply_depth = event.data.reply_depth;
     if (typeof event.data.bridge_id === "string") payload.bridge_id = event.data.bridge_id;
@@ -3380,37 +3428,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private async recordInitialDeliveries(
     orgId: string,
     roomId: string,
-    actorType: EventActorType,
-    actorId: string,
     event: RoomEnvelope,
-    mentionsJson: string | null,
+    targets: string[],
     nowMs: number,
-  ): Promise<string[]> {
-    if (!this.isV7Enabled()) return [];
-    await this.ensureMembersHydrated(orgId, roomId);
-    const active = this.sqlAll<{ employee_id: string }>(
-      `SELECT employee_id FROM members WHERE status = 'active'`,
-    )
-      .map((m) => m.employee_id)
-      .filter((id) => !this.isAgentMuted(id) && !(actorType === "employee" && id === actorId));
-    if (active.length === 0) return [];
-    const activeSet = new Set(active);
-    let mentioned: string[] = [];
-    if (mentionsJson) {
-      try {
-        const parsed = JSON.parse(mentionsJson) as unknown;
-        if (Array.isArray(parsed))
-          mentioned = [
-            ...new Set(
-              parsed.filter((x): x is string => typeof x === "string" && activeSet.has(x)),
-            ),
-          ];
-      } catch {
-        mentioned = [];
-      }
-    }
-    const targets = mentioned.length > 0 ? mentioned : actorType === "human" ? active : [];
-    if (targets.length === 0) return [];
+  ): Promise<void> {
+    if (targets.length === 0) return;
     const [modeMap, presRows] = await Promise.all([
       this.loadParticipantModes(orgId, roomId),
       Promise.resolve(
@@ -3436,7 +3458,6 @@ export class RoomDO extends DurableObject<RoomEnv> {
       });
     }
     await this.refreshAuthAlarm();
-    return targets;
   }
 
   private async enqueueAgentWakes(
@@ -3577,6 +3598,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     employeeId: string,
     seq: number,
     modeMap: Map<string, DeliveryMode>,
+    paid: ReadonlySet<string>,
   ): { employeeId: string; mode: DeliveryMode } | null {
     const sql = `SELECT m.employee_id, COALESCE(p.state, 'offline') AS state, COALESCE(p.active_work_count, 0) AS active_work_count FROM members m LEFT JOIN presence p ON p.employee_id = m.employee_id WHERE m.status = 'active' AND m.employee_id != ? AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.seq = ? AND d.employee_id = m.employee_id)`;
     const rows = this.sqlAll<{ employee_id: string; state: string; active_work_count: number }>(
@@ -3586,7 +3608,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
     )
       .map((c) => ({ ...c, mode: modeMap.get(c.employee_id) ?? "stream" }))
       .filter((c) => {
-        if (this.isAgentMuted(c.employee_id) || c.mode === "manual") return false;
+        if (this.isAgentMuted(c.employee_id) || c.mode === "manual" || paid.has(c.employee_id))
+          return false;
         if (c.state === "overloaded") return false;
         if (c.mode === "hosted_runner" || c.mode === "push") return true;
         return c.state === "online" || c.state === "idle";
@@ -3622,6 +3645,18 @@ export class RoomDO extends DurableObject<RoomEnv> {
     ]);
     const presMap = new Map(presRows.map((p) => [p.employee_id, p.state]));
     const sla = this.readSlaConfig();
+    // Mode is a preference. Even a stream participant can also have a paid runner.
+    const paid = new Set<string>();
+    if (sla.autoReassign === 1) {
+      const runners = await this.env.DB.prepare(
+        `SELECT r.employee_id FROM hosted_agent_runners r JOIN room_memberships m
+         ON r.org_id = m.org_id AND r.employee_id = m.employee_id
+         WHERE r.org_id = ? AND m.room_id = ? AND m.status = 'active' AND r.status = 'active'`,
+      )
+        .bind(bound.orgId, bound.roomId)
+        .all<{ employee_id: string }>();
+      for (const row of runners.results) paid.add(row.employee_id);
+    }
     const at = new Date(nowMs).toISOString();
     let breached = 0;
     let reassigned = 0;
@@ -3649,7 +3684,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         continue;
       }
       const picked =
-        sla.autoReassign === 1 ? this.pickSlaFallback(row.employee_id, row.seq, modeMap) : null;
+        sla.autoReassign === 1
+          ? this.pickSlaFallback(row.employee_id, row.seq, modeMap, paid)
+          : null;
       const fb = picked?.employeeId ?? null;
       this.ctx.storage.sql.exec(updSql, nowMs, fb, at, row.seq, row.employee_id);
       breached += 1;

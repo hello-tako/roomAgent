@@ -1171,9 +1171,9 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
     );
     expect(whTimeoutRes.failed).toBe(1);
     const whDel = await env.DB.prepare(
-      `SELECT last_error FROM webhook_deliveries WHERE endpoint_id = ? ORDER BY created_at DESC LIMIT 1`,
+      `SELECT last_error FROM webhook_deliveries WHERE endpoint_id = ? AND event_id = ?`,
     )
-      .bind(whId)
+      .bind(whId, "evt_timeout_1")
       .first<{ last_error: string }>();
     expect(whDel?.last_error).toBe("WEBHOOK_TIMEOUT");
 

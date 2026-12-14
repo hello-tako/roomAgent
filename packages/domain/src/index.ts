@@ -1,4 +1,4 @@
-export { mentionsEmployee } from "./mention";
+export { mentionsEmployee, resolveRoomMentions } from "./mention";
 export { DomainError } from "./errors";
 export { createId, isId, type IdPrefix } from "./ids";
 export { randomSecret, sameSecret, sha256Hex } from "./secret";

@@ -1,4 +1,5 @@
-import { redactSecrets } from "@ai-company/domain";
+import { authorizeRoomAction } from "./room-approvals";
+import { redactSecrets, resolveRoomMentions, sha256Hex } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Hono } from "hono";
 import { resolveEntitlement, type Entitlement } from "./entitlements";
@@ -54,6 +55,15 @@ export function estimateRunnerCostCents(
   return Number(Math.max(0.01, raw).toFixed(4));
 }
 
+// Compare the policy revision and reserve against current spend in the same write.
+const roomCap = ` AND EXISTS (SELECT 1 FROM rooms r JOIN organizations o ON o.id=r.org_id
+    WHERE r.org_id=? AND r.id=? AND r.status='active' AND o.status='active')
+  AND (SELECT revision FROM room_budgets WHERE org_id=? AND room_id=?) IS ?
+  AND NOT EXISTS (SELECT 1 FROM room_budgets b WHERE b.org_id=? AND b.room_id=?
+    AND b.monthly_budget_cents < ROUND(? + (SELECT COALESCE(SUM(estimated_cost_cents),0)
+      FROM hosted_runner_runs u WHERE u.org_id=b.org_id AND u.room_id=b.room_id
+      AND u.period_key=? AND u.status!='budget_exceeded'),4))`;
+
 const SQL = {
   getActive: `SELECT id, provider, model, base_url, api_key_enc, system_prompt, max_tokens, monthly_budget_cents FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ? AND status = 'active'`,
   getAdmin: `SELECT id, employee_id, provider, model, base_url, api_key_hint, system_prompt, max_tokens, monthly_budget_cents, status, created_at, updated_at FROM hosted_agent_runners WHERE org_id = ? AND employee_id = ?`,
@@ -65,15 +75,16 @@ const SQL = {
       AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?
       AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?`,
   reclaimRun: `UPDATE hosted_runner_runs
-    SET status = 'running', estimated_cost_cents = ?, error_code = NULL, created_at = ?, completed_at = NULL
-    WHERE id = ? AND status = ?
+    SET status = 'running', estimated_cost_cents = estimated_cost_cents + ?, error_code = NULL, created_at = ?, completed_at = NULL,
+        provider=?, model=?, period_key=?
+    WHERE id = ? AND status = ? AND created_at=? AND (period_key=? OR status='budget_exceeded' OR (status='failed' AND estimated_cost_cents=0))
       AND (SELECT COUNT(*) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) < ?
-      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) + ? <= ?
-      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed') AND id != ?) + ? <= ?`,
+      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?
+      AND (SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')) + ? <= ?`,
   getRun: `SELECT id, status, created_at FROM hosted_runner_runs WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
   orgMonthUsage: `SELECT COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cents), 0) AS cost_cents FROM hosted_runner_runs WHERE org_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')`,
   empMonthUsage: `SELECT COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cents), 0) AS cost_cents FROM hosted_runner_runs WHERE org_id = ? AND employee_id = ? AND period_key = ? AND status IN ('running', 'completed', 'failed')`,
-  settleRun: `UPDATE hosted_runner_runs SET status = ?, prompt_tokens = ?, completion_tokens = ?, estimated_cost_cents = ?, error_code = ?, completed_at = ? WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ?`,
+  settleRun: `UPDATE hosted_runner_runs SET status = ?, prompt_tokens = prompt_tokens + ?, completion_tokens = completion_tokens + ?, estimated_cost_cents = ROUND(estimated_cost_cents + ?, 4), error_code = ?, completed_at = ? WHERE org_id = ? AND room_id = ? AND employee_id = ? AND trigger_seq = ? AND status='running' AND created_at=?`,
   upsertRunner: `INSERT INTO hosted_agent_runners (id, org_id, employee_id, provider, model, base_url, api_key_enc, api_key_hint, system_prompt, max_tokens, monthly_budget_cents, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(org_id, employee_id) DO UPDATE SET provider = excluded.provider, model = excluded.model, base_url = excluded.base_url, api_key_enc = excluded.api_key_enc, api_key_hint = excluded.api_key_hint, system_prompt = excluded.system_prompt, max_tokens = excluded.max_tokens, monthly_budget_cents = excluded.monthly_budget_cents, status = excluded.status, updated_at = excluded.updated_at`,
 } as const;
 
@@ -196,6 +207,8 @@ async function callByok(
     );
     if (!res.ok) return errRes(`PROVIDER_HTTP_${res.status}`, res.status);
     const parsed = parseProvider(provider, (await res.json()) as Record<string, unknown>);
+    if (![parsed.pt, parsed.ct].every((n) => Number.isSafeInteger(n) && n >= 0))
+      return errRes("INVALID_USAGE", res.status);
     return parsed.reply
       ? { ok: true as const, status: res.status, ...parsed, error: "" }
       : errRes("EMPTY_MODEL_RESPONSE", res.status, parsed.pt, parsed.ct);
@@ -274,6 +287,7 @@ export async function executeHostedRunnerJob(
   timeoutMs = 25_000,
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ) {
+  if (!isV7GatewayEnabled(env)) return { outcome: "skipped" as const };
   if (job.actor_type === "employee" && job.actor_id === job.employee_id)
     return { outcome: "skipped" as const };
   if (await isRoomReadonly(env, job.org_id, job.room_id, job.employee_id))
@@ -346,14 +360,88 @@ export async function executeHostedRunnerJob(
     periodKey = nowIso.slice(0, 7);
   const runKey = [job.org_id, job.room_id, job.employee_id, job.trigger_seq] as const;
   const caps = hostedRunnerPlanCaps(await resolveEntitlement(env, job.org_id));
+  const room = [job.org_id, job.room_id] as const;
+  const policy = await env.DB.prepare(
+    `SELECT revision,approval_threshold_cents,monthly_budget_cents,summary_employee_id FROM room_budgets WHERE org_id=? AND room_id=?`,
+  )
+    .bind(...room)
+    .first<{
+      revision: string;
+      approval_threshold_cents: number | null;
+      monthly_budget_cents: number;
+      summary_employee_id: string | null;
+    }>();
+  // Freeze context at the triggering message. Synthetic daily jobs carry their snapshot cursor on resume.
+  const beforeSeq = job.trigger_seq > 0 ? job.trigger_seq + 1 : job.context_before_seq;
+  const hist = await stub.history({
+    ...actor,
+    limit: 12,
+    ...(beforeSeq != null ? { beforeSeq } : {}),
+  });
+  if (hist.decision !== "ALLOW") return { outcome: "skipped" as const };
+  // Retries and approval resumes must respect the stored audience, even if a job
+  // was queued before targeting was fixed. Daily summaries have no message trigger.
+  if (job.trigger_seq > 0) {
+    const trigger = hist.events.find(
+      (e) => e.seq === job.trigger_seq && e.type === "message.created",
+    );
+    const raw = trigger?.data.mentions_json;
+    let audience: unknown;
+    try {
+      audience =
+        typeof raw === "string"
+          ? JSON.parse(raw)
+          : resolveRoomMentions(String(trigger?.data.body ?? job.body), []);
+    } catch {
+      audience = [];
+    }
+    if (audience !== null && (!Array.isArray(audience) || !audience.includes(job.employee_id))) {
+      return { outcome: "skipped" as const, reason: "NOT_ADDRESSED" };
+    }
+  }
+  const lines = hist.events
+    .filter((e) => e.type === "message.created" && typeof e.data.body === "string")
+    .map((e) => `[seq ${e.seq} ${String(e.data.actor_id ?? "")}]: ${String(e.data.body)}`);
+  if (!lines.length) lines.push(`[seq ${job.trigger_seq} ${job.actor_id}]: ${job.body}`);
+  const prompt = `Recent room messages:\n${lines.join("\n")}\n\nRespond to seq #${job.trigger_seq}.`;
   const reservedCents = estimateRunnerCostCents(
     runner.provider,
     runner.model,
-    Math.ceil((runner.system_prompt.length + (job.body?.length ?? 0)) / 4) + 128,
+    (policy
+      ? new TextEncoder().encode(runner.system_prompt + prompt).length
+      : Math.ceil((runner.system_prompt.length + (job.body?.length ?? 0)) / 4)) + 128,
     runner.max_tokens,
   );
-
-  const ins = await env.DB.prepare(SQL.reserveRun)
+  const threshold = policy?.approval_threshold_cents;
+  if (
+    policy &&
+    threshold != null &&
+    reservedCents > threshold &&
+    reservedCents <= policy.monthly_budget_cents
+  ) {
+    const existing = await env.DB.prepare(SQL.getRun)
+      .bind(...runKey)
+      .first<{ status: string; created_at: string }>();
+    if (
+      existing?.status === "completed" ||
+      (existing?.status === "running" && Date.parse(existing.created_at) + STALE_RUNNER_MS > nowMs)
+    )
+      return { outcome: "duplicate" as const };
+    // The canonical job already binds the trigger, sender and message. Recheck price,
+    // runner and budget revision, and require a new decision for a billable retry.
+    const digest = await sha256Hex(JSON.stringify([existing?.created_at, runner, policy]));
+    const approved = await authorizeRoomAction(env, {
+      orgId: job.org_id,
+      roomId: job.room_id,
+      actorId: job.employee_id,
+      action: "runner",
+      target: `${reservedCents}c:seq${job.trigger_seq}:${digest}`,
+      job: job.trigger_seq > 0 ? job : { ...job, context_before_seq: beforeSeq ?? hist.seq + 1 },
+    });
+    if (!approved) return { outcome: "approval_required" as const };
+  }
+  const roomArgs = [...room, ...room, policy?.revision ?? null, ...room, reservedCents, periodKey];
+  const ins = await env.DB.prepare(SQL.reserveRun + roomCap)
     .bind(
       makeG2Id("hrun"),
       ...runKey,
@@ -375,6 +463,7 @@ export async function executeHostedRunnerJob(
       periodKey,
       reservedCents,
       runner.monthly_budget_cents,
+      ...roomArgs,
     )
     .run();
 
@@ -390,7 +479,7 @@ export async function executeHostedRunnerJob(
         .run();
       await emitSkip(
         "BUDGET_EXCEEDED",
-        "Hosted runner org or agent monthly budget/run limit reached.",
+        "Hosted runner org, room or agent monthly budget/run limit reached.",
       );
       return { outcome: "budget_exceeded" as const };
     }
@@ -419,33 +508,37 @@ export async function executeHostedRunnerJob(
         (job.attempt > 1 || job.replay === true)) ||
       stale;
     if (!reclaimable) return { outcome: "duplicate" as const };
-    const rec = await env.DB.prepare(SQL.reclaimRun)
+    const rec = await env.DB.prepare(SQL.reclaimRun + roomCap)
       .bind(
         reservedCents,
         nowIso,
+        runner.provider,
+        runner.model,
+        periodKey,
         ex.id,
         ex.status,
+        ex.created_at,
+        periodKey,
         job.org_id,
         periodKey,
         ex.id,
         caps.maxRunsPerMonth,
         job.org_id,
         periodKey,
-        ex.id,
         reservedCents,
         caps.maxBudgetCents,
         job.org_id,
         job.employee_id,
         periodKey,
-        ex.id,
         reservedCents,
         runner.monthly_budget_cents,
+        ...roomArgs,
       )
       .run();
     if (!rec.meta.changes) {
       await emitSkip(
         "BUDGET_EXCEEDED",
-        "Hosted runner org or agent monthly budget/run limit reached on retry/replay.",
+        "Hosted runner org, room or agent monthly budget/run limit reached on retry/replay.",
       );
       return { outcome: "budget_exceeded" as const };
     }
@@ -459,28 +552,27 @@ export async function executeHostedRunnerJob(
   await ack("seen");
   await ack("working", `Running ${runner.provider}/${runner.model}`);
 
-  const apiKey = await revealSigningSecret(env, runner.api_key_enc);
-  const hist = await stub.history({ ...actor, limit: 12 }).catch(() => null);
-  const lines = (hist?.decision === "ALLOW" ? hist.events : [])
-    .filter((e) => e.type === "message.created" && typeof e.data.body === "string")
-    .map((e) => `[seq ${e.seq} ${String(e.data.actor_id ?? "")}]: ${String(e.data.body)}`);
-  if (lines.length === 0) lines.push(`[seq ${job.trigger_seq} ${job.actor_id}]: ${job.body}`);
-
-  const res = await callByok(
-    runner.provider,
-    runner.model,
-    runner.base_url,
-    apiKey,
-    runner.system_prompt,
-    `Recent room messages:\n${lines.join("\n")}\n\nRespond to seq #${job.trigger_seq}.`,
-    runner.max_tokens,
-    fetcher,
-    timeoutMs,
-    dnsFetcher,
+  const res = await revealSigningSecret(env, runner.api_key_enc).then(
+    (apiKey) =>
+      callByok(
+        runner.provider,
+        runner.model,
+        runner.base_url,
+        apiKey,
+        runner.system_prompt,
+        prompt,
+        runner.max_tokens,
+        fetcher,
+        timeoutMs,
+        dnsFetcher,
+      ),
+    () => errRes("RUNNER_KEY_UNAVAILABLE"),
   );
   const settledCost =
-    !res.ok && res.pt === 0 && res.ct === 0
-      ? reservedCents
+    res.pt === 0 && res.ct === 0
+      ? res.ok
+        ? reservedCents
+        : 0
       : estimateRunnerCostCents(runner.provider, runner.model, res.pt, res.ct);
   let errMsg = res.error,
     httpStatus = res.status;
@@ -494,7 +586,16 @@ export async function executeHostedRunnerJob(
     });
     if (posted.decision === "ALLOW") {
       await env.DB.prepare(SQL.settleRun)
-        .bind("completed", res.pt, res.ct, settledCost, null, new Date().toISOString(), ...runKey)
+        .bind(
+          "completed",
+          res.pt,
+          res.ct,
+          settledCost - reservedCents,
+          null,
+          new Date().toISOString(),
+          ...runKey,
+          nowIso,
+        )
         .run();
       await ack("done");
       await beat(0);
@@ -509,10 +610,11 @@ export async function executeHostedRunnerJob(
       "failed",
       res.pt,
       res.ct,
-      settledCost,
+      settledCost - reservedCents,
       errMsg.slice(0, 120),
       new Date().toISOString(),
       ...runKey,
+      nowIso,
     )
     .run();
   const nonRetryableErr =

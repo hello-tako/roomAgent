@@ -1,4 +1,4 @@
-import { isId, mentionsEmployee, redactSecrets, sha256Hex } from "@ai-company/domain";
+import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Hono } from "hono";
 import {
   backoffDelaySeconds,
@@ -8,6 +8,7 @@ import {
   readJsonObj,
   recordPushDeadLetter,
 } from "./push-queue";
+import { externalApproval } from "./room-approvals";
 import { saveParticipantMode } from "./sse-stream";
 import { isV7GatewayEnabled } from "./v7-flag";
 import {
@@ -28,7 +29,7 @@ const SQL = {
   getHook: `SELECT id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, allow_agent_trigger, status FROM chat_app_bridges WHERE id = ? AND platform = ? AND status = 'active'`,
   listRoom: `SELECT id, room_id, employee_id, platform, external_channel_id, bot_token_hint, allow_agent_trigger, status, created_at, updated_at FROM chat_app_bridges WHERE org_id = ? AND room_id = ? ORDER BY created_at DESC`,
   memOk: `SELECT 1 AS ok FROM room_memberships WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
-  activeRoomEmps: `SELECT m.employee_id, e.display_name FROM room_memberships m JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'`,
+
   delBridge: `DELETE FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND id = ?`,
   upsert: `INSERT INTO chat_app_bridges (id, org_id, room_id, employee_id, platform, external_channel_id, bot_token_enc, webhook_secret_enc, bot_token_hint, allow_agent_trigger, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, platform, external_channel_id, employee_id) DO UPDATE SET room_id = excluded.room_id, bot_token_enc = excluded.bot_token_enc, webhook_secret_enc = excluded.webhook_secret_enc, bot_token_hint = excluded.bot_token_hint, allow_agent_trigger = excluded.allow_agent_trigger, status = 'active', updated_at = excluded.updated_at RETURNING id`,
   claimInbound: `INSERT OR IGNORE INTO chat_bridge_inbound_messages (org_id, bridge_id, platform, external_message_id, room_seq, created_at) VALUES (?, ?, ?, ?, NULL, ?)`,
@@ -122,6 +123,7 @@ export async function executeChatBridgeJob(
   fetcher: typeof fetch = fetch,
   timeoutMs = 5_000,
 ) {
+  if (!isV7GatewayEnabled(env)) return { outcome: "skipped" as const };
   const b = await env.DB.prepare(SQL.getByOrg).bind(job.org_id, job.bridge_id).first<BridgeRow>();
   if (!b || b.status !== "active") return { outcome: "skipped" as const };
   if (job.actor_type === "employee" && job.actor_id === b.employee_id)
@@ -129,6 +131,38 @@ export async function executeChatBridgeJob(
   if (job.actor_type === "external_chat" && job.actor_id.endsWith(`:${b.id}`))
     return { outcome: "skipped" as const };
 
+  if (b.room_id !== job.room_id || b.employee_id !== job.employee_id)
+    return { outcome: "skipped" as const };
+  const destination = await sha256Hex(JSON.stringify([b.external_channel_id, b.bot_token_enc]));
+  const approval = await externalApproval(
+    env,
+    job,
+    job.room_id,
+    job.actor_id,
+    `${b.platform}:${b.id}:${job.seq}:${destination}`,
+  );
+  if (!approval) return { outcome: "approval_required" as const };
+  const deadLetter = async (
+    httpStatus: number | null,
+    error: string,
+    expiredApprovalId?: string,
+  ) => {
+    await recordPushDeadLetter(env, {
+      orgId: job.org_id,
+      jobKind: "chat_bridge",
+      targetId: b.id,
+      eventId: job.event_id,
+      eventType: "room.message.created",
+      attempts: job.attempt,
+      httpStatus,
+      error,
+      payload: sanitizeChatBridgeDeadLetterPayload(job),
+      ...(expiredApprovalId ? { expiredApprovalId } : {}),
+    });
+    return { outcome: "dead_letter" as const, httpStatus };
+  };
+  if (approval.expiredApprovalId)
+    return deadLetter(null, "APPROVAL_RECOVERY_EXPIRED", approval.expiredApprovalId);
   const token = await revealSigningSecret(env, b.bot_token_enc);
   const truncatedBody =
     job.body.length > 1800 ? `${job.body.slice(0, 1785)}… [truncated]` : job.body;
@@ -171,6 +205,7 @@ export async function executeChatBridgeJob(
       .ackDelivery({ ...actor, seq: job.seq, status, ...(detail ? { detail } : {}) })
       .catch(() => {});
   if (ok) {
+    await approval.finish?.();
     await ack("done");
     return { outcome: "delivered" as const, httpStatus };
   }
@@ -180,22 +215,13 @@ export async function executeChatBridgeJob(
     job.attempt < MAX_PUSH_ATTEMPTS
   ) {
     const delaySeconds = backoffDelaySeconds(job.attempt);
+    await approval.finish?.(true);
     await env.AGENT_DELIVERY.send({ ...job, attempt: job.attempt + 1 }, { delaySeconds });
     return { outcome: "retried" as const, httpStatus, delaySeconds };
   }
+  await approval.finish?.();
   await ack("failed", redactSecrets(errMsg).slice(0, 200));
-  await recordPushDeadLetter(env, {
-    orgId: job.org_id,
-    jobKind: "chat_bridge",
-    targetId: b.id,
-    eventId: job.event_id,
-    eventType: "room.message.created",
-    attempts: job.attempt,
-    httpStatus,
-    error: errMsg,
-    payload: sanitizeChatBridgeDeadLetterPayload(job),
-  });
-  return { outcome: "dead_letter" as const, httpStatus };
+  return deadLetter(httpStatus, errMsg);
 }
 
 function isFreshUnixTimestamp(raw: unknown, nowMs = Date.now()): boolean {
@@ -479,12 +505,6 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
 
     const digest = await sha256Hex(`${b.id}:${parsed.externalId}`);
     const idempotencyKey = `chb_${digest.slice(0, 40)}`;
-    const activeEmps = await c.env.DB.prepare(SQL.activeRoomEmps)
-      .bind(b.org_id, b.room_id)
-      .all<{ employee_id: string; display_name: string }>();
-    const mentions = (activeEmps.results ?? [])
-      .filter((m) => mentionsEmployee(parsed.text, m.employee_id, m.display_name))
-      .map((m) => m.employee_id);
     const stub = c.env.ROOM.getByName(`room:${b.org_id}:${b.room_id}`);
     let posted: Awaited<ReturnType<typeof stub.postExternalBridgeMessage>>;
     try {
@@ -498,7 +518,6 @@ export function registerChatBridgeRoutes(app: ApiApp): void {
         allowAgentTrigger: Boolean(b.allow_agent_trigger),
         body: `[${platform}/${parsed.sender}]: ${parsed.text}`.slice(0, 1950),
         idempotencyKey,
-        ...(mentions.length > 0 ? { mentionsJson: JSON.stringify(mentions) } : {}),
       });
     } catch {
       await c.env.DB.prepare(SQL.releaseInbound)

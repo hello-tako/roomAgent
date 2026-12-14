@@ -553,7 +553,7 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       )?.estimated_cost_cents,
     ).toBe(0.48);
 
-    // Failed provider run (attempt 1 -> failed) is billed, enters DLQ, and real replay completes it.
+    // Failed provider run without usage releases its reservation, enters DLQ, and real replay completes it.
     const m2 = await stub.postMessage({
       ...owner,
       roomId: room.id,
@@ -569,20 +569,13 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       body: "Retry me",
     };
     expect((await executeHostedRunnerJob(rEnv, job2, fail400, 2000)).outcome).toBe("failed");
-    const expectedReserved = estimateRunnerCostCents(
-      "anthropic",
-      "claude-3-5-haiku",
-      Math.ceil("Retry me".length / 4) + 128,
-      1024,
-    );
-    expect(expectedReserved).toBeGreaterThan(0.01);
     expect(
       await env.DB.prepare(
         `SELECT status, estimated_cost_cents FROM hosted_runner_runs WHERE org_id = ? AND trigger_seq = ?`,
       )
         .bind(org.id, m2.event!.seq)
         .first(),
-    ).toEqual({ status: "failed", estimated_cost_cents: expectedReserved });
+    ).toEqual({ status: "failed", estimated_cost_cents: 0 });
 
     const dlRun = await env.DB.prepare(
       `SELECT id FROM push_delivery_dead_letters WHERE org_id = ? AND job_kind = 'hosted_runner' ORDER BY created_at DESC LIMIT 1`,
@@ -653,7 +646,8 @@ describe("G2: Queue push delivery (retry/backoff/DLQ) and Hosted BYOK Runner", (
       roomId: room.id,
       body: "Four",
       idempotencyKey: "g2_run_4",
-      mentionsJson: JSON.stringify([emp.id]),
+      // Both jobs below must be eligible before their respective spending checks.
+      mentionsJson: JSON.stringify([emp.id, emp2.id]),
     });
     expect(
       (

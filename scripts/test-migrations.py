@@ -116,6 +116,41 @@ class MigrationTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE name = 'human_sessions'"
             ).fetchone())
 
+    def test_0048_imports_only_explicit_policy_settings_and_real_role_history(self):
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if m.name[:4] <= '0010'])
+            populate_0010(db)
+            apply(db, [m for m in MIGRATIONS if '0010' < m.name[:4] < '0048'])
+            for room in ('placeholder-member', 'placeholder-removed', 'placeholder-outbound'):
+                db.execute("""INSERT INTO rooms(id,org_id,name,status,created_at)
+                    VALUES (?,'org_existing',?,'active','2026-10-08')""", (room, room))
+            db.execute("""INSERT INTO room_roles VALUES
+                ('org_existing','placeholder-member','human','placeholder-user','member')""")
+            self.assertEqual(db.execute('SELECT room_id FROM room_approval_policy').fetchall(),
+                             [('placeholder-member',)])
+            db.executemany("""INSERT INTO room_activity(org_id,room_id,actor_id,action,subject)
+                VALUES ('org_existing',?,'placeholder-owner',?,?)""", [
+                ('placeholder-member', 'approval.policy.outbound', 'true'),
+                ('placeholder-member', 'approval.policy.outbound', 'false'),
+                ('placeholder-outbound', 'approval.policy.outbound', 'false'),
+                ('placeholder-outbound', 'approval.policy.outbound', 'true'),
+                ('placeholder-removed', 'approval.policy.enabled', 'placeholder-removed'),
+                ('placeholder-removed', 'role.member', 'placeholder-user'),
+                ('placeholder-removed', 'role.removed', 'placeholder-user'),
+                ('room_existing', 'approval.policy.enabled', 'room_existing'),
+                ('room_existing', 'role.removed', 'placeholder-absent'),
+            ])
+            apply(db, [m for m in MIGRATIONS if m.name[:4] == '0048'])
+            db.execute('DELETE FROM room_activity')
+            self.assertEqual(db.execute("""SELECT room_id,enabled,had_roles,require_outbound_approval
+                FROM room_approval_policy ORDER BY room_id""").fetchall(), [
+                ('placeholder-member', 0, 1, 0),
+                ('placeholder-outbound', 0, 0, 1),
+                ('placeholder-removed', 1, 1, 0),
+                ('room_existing', 1, 0, 0),
+            ])
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
     def test_upgrade_preserves_existing_data(self):
         with database() as db:
             historical = [m for m in MIGRATIONS if int(m.name[:4]) <= 10]

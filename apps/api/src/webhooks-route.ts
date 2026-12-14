@@ -1,6 +1,7 @@
 import { createId, isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
+import { gateDirectPush } from "./push-queue";
 import { bumped } from "./platform-control";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -387,6 +388,25 @@ export async function dispatchOrgWebhooks(
     while (cursor < matching.length) {
       const endpoint = matching[cursor++];
       if (!endpoint) break;
+      const outcome = await gateDirectPush(
+        env,
+        orgId,
+        typeof payload.room_id === "string" ? payload.room_id : null,
+        "org_webhook",
+        endpoint.id,
+        eventId,
+        eventType,
+        payload,
+        fetcher,
+        timeoutMs,
+      );
+      if (outcome) {
+        if (outcome === "delivered") {
+          attempted++;
+          delivered++;
+        } else blocked++;
+        continue;
+      }
       attempted += 1;
       const deliveryId = createId("whd");
       const nowIso = new Date().toISOString();
@@ -1076,6 +1096,7 @@ export function registerWebhookRoutes(app: ApiApp): void {
       actorType: "human",
       actorId: hook.created_by,
       body: `[${hook.name}] ${text}`.slice(0, 2000),
+      messagePrefix: `[${hook.name}] `,
       idempotencyKey,
     });
     if (posted.decision !== "ALLOW" || !posted.event) {

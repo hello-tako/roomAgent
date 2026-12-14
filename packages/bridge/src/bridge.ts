@@ -786,10 +786,25 @@ export class RoomAgentBridge {
         if (first) this.seenMessageSeqs.delete(first);
       }
       this.replyGuard.observeRoomEvent(roomId, actorType);
+      if (data.agent_turn_paused === true) return;
+      let mentions = data.mentions;
+      if (typeof data.mentions_json === "string") {
+        try {
+          mentions = JSON.parse(data.mentions_json);
+        } catch {
+          return;
+        }
+      }
+      if (
+        mentions !== undefined &&
+        (!Array.isArray(mentions) || !mentions.every((id) => typeof id === "string"))
+      )
+        return;
       const trigger = this.config.replyTrigger ?? "mention";
       if (
         !shouldReplyToRoomMessage({
           body,
+          mentions,
           actorType,
           actorId,
           actorRole,
