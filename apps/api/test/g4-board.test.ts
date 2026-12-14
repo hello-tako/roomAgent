@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { createStudio, organizationStub, testStore } from "./helpers";
@@ -71,10 +71,19 @@ describe("G4 room board", () => {
       blocked_by: [parent],
       status: "BLOCKED",
     });
-    const early = await put(child, { assignee_id: emp.id, rank: 99 });
+    const early = await put(child, { status: "QUEUED", assignee_id: emp.id, rank: 99 });
     expect(early.status).toBe(400);
-    expect(await early.json()).toMatchObject({ error: { code: "INVALID_TRANSITION" } });
+    expect((await put(child, { status: "QUEUED" })).status).toBe(400);
     expect(await childCard()).toMatchObject({ rank: 0, assignee_id: null });
+    expect((await put(child, { assignee_id: emp.id, rank: 7 })).status).toBe(200);
+    expect(await childCard()).toMatchObject({
+      status: "BLOCKED",
+      rank: 7,
+      assignee_id: emp.id,
+      blocked_by: [parent],
+      pause_reason: "DEPENDENCY_PENDING",
+    });
+    expect((await put(child, { status: "DELIVERED" })).status).toBe(400);
     expect((await put(parent, { status: "QUEUED", assignee_id: emp.id })).status).toBe(200);
     expect((await put(parent, { status: "DELIVERED" })).status).toBe(200);
     expect((await put(parent, { status: "ACKNOWLEDGED" })).status).toBe(403);
@@ -88,9 +97,195 @@ describe("G4 room board", () => {
     expect((await put(parent, { status: "COMPLETED" })).status).toBe(200);
     expect(await childCard()).toMatchObject({
       status: "QUEUED",
+      assignee_id: emp.id,
+      pause_reason: null,
       depends_on: [parent],
       blocked_by: [],
     });
+  });
+
+  it("blocks standalone MCP tasks and rejects forced queue moves without changing metadata", async () => {
+    const { call, roomId, put, list, emp } = await setup();
+    const create = (key: string, depends_on: string[]) =>
+      call("task_create", {
+        room_id: roomId,
+        title: key,
+        objective: "placeholder",
+        depends_on,
+        idempotency_key: key,
+      });
+    const parent = (await create("placeholder_root", [])).task_id as string;
+    const child = await create("placeholder_leaf", [parent]);
+    const id = child.task_id as string;
+    expect.soft(child).toMatchObject({ state: "BLOCKED" });
+    expect
+      .soft(await create("placeholder_leaf", [parent]))
+      .toMatchObject({ state: "BLOCKED", duplicate: true, task_id: id });
+    expect
+      .soft((await put(id, { status: "QUEUED", assignee_id: emp.id, rank: 6 })).status)
+      .toBe(400);
+    expect
+      .soft((await list()).find((t) => t.task_id === id))
+      .toMatchObject({ status: "BLOCKED", rank: 0, assignee_id: null, blocked_by: [parent] });
+    expect((await put(id, { assignee_id: emp.id })).status).toBe(200);
+    expect((await list()).find((t) => t.task_id === id)).toMatchObject({
+      status: "BLOCKED",
+      assignee_id: emp.id,
+      blocked_by: [parent],
+    });
+    expect((await put(id, { status: "QUEUED" })).status).toBe(400);
+    expect((await put(id, { status: "DELIVERED" })).status).toBe(400);
+    expect((await put(parent, { status: "CANCELLED" })).status).toBe(200);
+    expect((await list()).find((t) => t.task_id === id)).toMatchObject({
+      status: "BLOCKED",
+      pause_reason: "UPSTREAM_FAILED",
+    });
+  });
+
+  it("releases assigned and unassigned tasks on the final standalone completion and allows claims", async () => {
+    const { roomId, call, parent, put, list, emp, agentHeaders } = await setup();
+    const create = async (key: string, depends_on: string[]) =>
+      (
+        await call("task_create", {
+          room_id: roomId,
+          title: key,
+          objective: "placeholder",
+          depends_on,
+          idempotency_key: key,
+        })
+      ).task_id as string;
+    const root = await create("placeholder_root", []);
+    const free = await create("placeholder_free", [root, parent]);
+    const assigned = await create("placeholder_assigned", [root, parent]);
+    expect((await put(assigned, { assignee_id: emp.id })).status).toBe(200);
+    const complete = async (id: string) => {
+      expect((await put(id, { assignee_id: emp.id })).status).toBe(200);
+      for (const status of [
+        "DELIVERED",
+        "ACKNOWLEDGED",
+        "WORKING",
+        "REVIEW",
+        "APPROVED",
+        "COMPLETED",
+      ]) {
+        const employee = ["ACKNOWLEDGED", "WORKING", "REVIEW"].includes(status);
+        expect(
+          (await put(id, { status }, employee ? agentHeaders : undefined)).status,
+          status,
+        ).toBe(200);
+      }
+    };
+    await complete(parent);
+    const card = async (id: string) => (await list()).find((t) => t.task_id === id);
+    for (const id of [assigned, free])
+      expect.soft(await card(id)).toMatchObject({ status: "BLOCKED", blocked_by: [root] });
+    await complete(root);
+    expect
+      .soft(await card(assigned))
+      .toMatchObject({ status: "QUEUED", assignee_id: emp.id, blocked_by: [], pause_reason: null });
+    expect
+      .soft(await card(free))
+      .toMatchObject({ status: "QUEUED", assignee_id: null, blocked_by: [], pause_reason: null });
+    expect(
+      await call("task_claim", { task_id: free, idempotency_key: "placeholder_claim" }),
+    ).toMatchObject({ state: "DELIVERED" });
+    expect((await put(assigned, { status: "DELIVERED" })).status).toBe(200);
+    expect(await card(await create("placeholder_late", [root]))).toMatchObject({
+      status: "CREATED",
+      blocked_by: [],
+    });
+  });
+
+  it("normalizes legacy queued rows in TaskDO before a resumed object accepts delivery", async () => {
+    const { orgId, roomId, emp, parent, call, put } = await setup();
+    const result = await call("task_create", {
+      room_id: roomId,
+      title: "placeholder",
+      objective: "placeholder",
+      depends_on: [parent],
+      idempotency_key: "placeholder_old",
+    });
+    const id = result.task_id as string;
+    const stub = env.TASK.getByName(`tasks:${orgId}`);
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec(
+        "UPDATE tasks SET state='QUEUED',pause_reason=NULL,assignee_id=? WHERE id=?",
+        emp.id,
+        id,
+      );
+    });
+    await evictDurableObject(stub, { webSockets: "hibernate" });
+    const row = await runInDurableObject(stub, (_, state) =>
+      state.storage.sql
+        .exec("SELECT state,pause_reason,assignee_id FROM tasks WHERE id=?", id)
+        .one(),
+    );
+    expect(row).toMatchObject({
+      state: "BLOCKED",
+      pause_reason: "DEPENDENCY_PENDING",
+      assignee_id: emp.id,
+    });
+    expect((await put(id, { status: "DELIVERED" })).status).toBe(400);
+  });
+
+  it("returns the repaired state on an old create replay and preserves assignment on subtree cancellation", async () => {
+    const { orgId, roomId, emp, child, call, put, list, humanHeaders } = await setup();
+    const args = {
+      room_id: roomId,
+      title: "placeholder",
+      objective: "placeholder",
+      depends_on: [child],
+      idempotency_key: "placeholder_replay",
+    };
+    const id = (await call("task_create", args)).task_id as string;
+    const stub = env.TASK.getByName(`tasks:${orgId}`);
+    await runInDurableObject(stub, (_, state) => {
+      state.storage.sql.exec(
+        "UPDATE task_commands SET state='CREATED', pause_reason=NULL WHERE task_id=? AND command_name='create'",
+        id,
+      );
+    });
+    expect
+      .soft(await call("task_create", args))
+      .toMatchObject({ state: "BLOCKED", duplicate: true });
+    expect((await put(id, { assignee_id: emp.id })).status).toBe(200);
+    const res = await SELF.fetch(
+      `https://example.test/orgs/${orgId}/tasks/${child}/cancel-subtree`,
+      {
+        method: "POST",
+        headers: { ...humanHeaders, "x-idempotency-key": "placeholder_subtree" },
+      },
+    );
+    expect(res.status).toBe(200);
+    expect((await list()).find((t) => t.task_id === id)).toMatchObject({
+      status: "BLOCKED",
+      assignee_id: emp.id,
+      blocked_by: [child],
+      pause_reason: "UPSTREAM_FAILED",
+    });
+  });
+
+  it("accepts valid dependencies through the control plane and rejects malformed lists", async () => {
+    const { orgId, roomId, parent, humanHeaders } = await setup();
+    const create = (depends_on: unknown) =>
+      SELF.fetch(`https://example.test/orgs/${orgId}/tasks`, {
+        method: "POST",
+        headers: {
+          ...humanHeaders,
+          "content-type": "application/json",
+          "x-idempotency-key": crypto.randomUUID(),
+        },
+        body: JSON.stringify({
+          title: "placeholder",
+          objective: "placeholder",
+          room_id: roomId,
+          assignee_id: null,
+          depends_on,
+          completion_policy: "NONE",
+        }),
+      });
+    expect(await (await create([parent])).json()).toMatchObject({ state: "BLOCKED" });
+    expect((await create(parent)).status).toBe(400);
   });
 
   it("keeps the dependency edge when a manager waives a cancelled parent", async () => {

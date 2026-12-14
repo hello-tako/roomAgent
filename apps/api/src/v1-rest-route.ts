@@ -753,6 +753,21 @@ export function registerV1RestRoutes(app: ApiApp): void {
     const dependsOn = Array.isArray(rec.depends_on)
       ? rec.depends_on.filter((d): d is string => typeof d === "string")
       : [];
+    if (
+      rec.depends_on !== undefined &&
+      (!Array.isArray(rec.depends_on) || dependsOn.length !== rec.depends_on.length)
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "Dependencies are not valid.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
     if (!isId(roomId, "room") || !title || !objective) {
       return c.json(
         {
