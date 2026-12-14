@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { listRoomEvents, postRoomMessage, requestJson, type RoomEvent } from "../api/kumiro";
 import type { StoredSession } from "../api/session";
+import { RoomMarkdown } from "../console/RoomMarkdown";
 import { useRoomSocket } from "../console/useRoomSocket";
 import { type Detail, roomPath, useAction, useRead, useText } from "./common";
-import Artifacts from "./Artifacts";
+import Artifacts, { useArtifacts } from "./Artifacts";
 
 type Task = {
   task_id: string;
@@ -22,10 +23,12 @@ export default function Room({
   detail,
   refresh,
   session,
+  onLiveChange,
 }: {
   detail: Detail;
   refresh: () => void;
   session: StoredSession;
+  onLiveChange: (live: boolean) => void;
 }) {
   const t = useText();
   const { orgId, user } = session;
@@ -37,10 +40,46 @@ export default function Room({
   const [messages, setMessages] = useState<RoomEvent[]>([]);
   const log = useRef<HTMLDivElement>(null);
   const send = useAction();
+  const history = useRead(() => listRoomEvents(orgId, room.id, Math.max(0, detail.head_seq - 75)));
+  const { status } = useRoomSocket({
+    orgId,
+    roomId: room.id,
+    enabled: !!history.data,
+    lastSeq: history.data?.head_seq ?? 0,
+    onEvents(events) {
+      merge(events);
+      if (events.some((e) => /^(member|agent)\./.test(e.type))) refresh();
+      if (events.some((e) => e.type.startsWith("board."))) board.refresh();
+      if (events.some((e) => e.type.startsWith("artifact."))) artifacts.refresh();
+    },
+    onStateChangeHint(type) {
+      if (type.startsWith("task.") || type.startsWith("lease.")) {
+        board.refresh();
+        artifacts.refresh();
+      } else refresh();
+    },
+  });
+  const live = status === "live";
+  const interval = live ? 0 : 15000;
   const board = useRead(
     () => requestJson<{ tasks: Task[]; next_offset: number | null }>(ops + "/board"),
-    15000,
+    interval,
   );
+  const artifacts = useArtifacts(ops + "/artifacts", interval);
+  function refreshRoom() {
+    refresh();
+    board.refresh();
+    artifacts.refresh();
+  }
+  useEffect(() => {
+    onLiveChange(live);
+    return () => onLiveChange(false);
+  }, [live, onLiveChange]);
+  useEffect(() => {
+    // Metadata edits and draft proposals don't always emit a socket event.
+    window.addEventListener("focus", refreshRoom);
+    return () => window.removeEventListener("focus", refreshRoom);
+  }, []);
   const tasks = board.data?.tasks ?? [];
   const done = tasks.filter((x) => x.status === "COMPLETED").length;
   const change = useAction();
@@ -83,21 +122,13 @@ export default function Room({
       return [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-100);
     });
   }
-  const history = useRead(() => listRoomEvents(orgId, room.id, Math.max(0, detail.head_seq - 75)));
   useEffect(() => {
     if (history.data) merge(history.data.events);
   }, [history.data]);
   useEffect(() => {
-    if (history.data && detail.head_seq > history.data.head_seq + 75) history.refresh();
-  }, [detail.head_seq]);
-  const { status } = useRoomSocket({
-    orgId,
-    roomId: room.id,
-    enabled: !!history.data,
-    lastSeq: history.data?.head_seq ?? 0,
-    onEvents: merge,
-    onStateChangeHint: (type) => (type.startsWith("task.") ? board.refresh() : refresh()),
-  });
+    if (history.data && detail.head_seq > history.data.head_seq + (live ? 75 : 0))
+      history.refresh();
+  }, [detail.head_seq, live]);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [messages.at(-1)?.seq, tab]);
@@ -106,6 +137,9 @@ export default function Room({
       <div className="title">
         <div>
           <strong>{t("Phòng riêng", "Private room")}</strong>
+          <button className="refresh" type="button" onClick={refreshRoom}>
+            {t("Làm mới", "Refresh")}
+          </button>
           <h1>{room.name}</h1>
         </div>
         <Link className="button" to={`${roomPath(room.id)}/connect`}>
@@ -145,7 +179,15 @@ export default function Room({
       </div>
       <nav className="tabs">
         {tabs.map((label, i) => (
-          <button key={i} onClick={() => select(i)} aria-pressed={tab === i}>
+          <button
+            key={i}
+            onClick={() => {
+              select(i);
+              if (i === 1) board.refresh();
+              if (i === 2) artifacts.refresh();
+            }}
+            aria-pressed={tab === i}
+          >
             {label}
           </button>
         ))}
@@ -161,7 +203,7 @@ export default function Room({
                 : t("Đang kết nối…", "Connecting…")}
           </small>
           {history.notice}
-          <div role="log" ref={log}>
+          <div role="log" aria-label={tabs[0]} ref={log}>
             {history.data && !messages.length && (
               <p>{t("Bắt đầu cuộc trò chuyện.", "Start a conversation.")}</p>
             )}
@@ -176,7 +218,11 @@ export default function Room({
                   <div>
                     <b>{sender}</b>
                     <time>{time(e.created_at || String(e.payload?.at ?? ""))}</time>
-                    <p>{e.body}</p>
+                    {e.actor_type === "agent" ? (
+                      <RoomMarkdown text={e.body ?? ""} />
+                    ) : (
+                      <p>{e.body}</p>
+                    )}
                     {!!readers.length && (
                       <small>
                         {t("Đã xem", "Seen by")} · {readers.join(", ")}
@@ -201,6 +247,7 @@ export default function Room({
             <textarea
               maxLength={2000}
               rows={1}
+              aria-label={t("Nhắn vào phòng", "Message the room")}
               placeholder={t("Nhắn vào phòng…", "Message the room…")}
               disabled={send.busy}
               value={draft}
@@ -274,7 +321,7 @@ export default function Room({
           ))}
         </article>
         <article id="artifacts" data-active={tab === 2}>
-          <Artifacts base={ops + "/artifacts"} user={user.id} />
+          <Artifacts base={ops + "/artifacts"} user={user.id} list={artifacts} />
         </article>
       </div>
       <Link className="back" to={`${roomPath(room.id)}/classic`}>

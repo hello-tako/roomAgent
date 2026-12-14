@@ -235,19 +235,24 @@ export interface RoomSummary {
   created_at: string;
 }
 
-export function listRooms(orgId: string) {
+export function listRooms(orgId: string, after?: string) {
   return requestJson<{ items: RoomSummary[]; next_cursor: string | null }>(
-    `/orgs/${encodeURIComponent(orgId)}/rooms?limit=50`,
+    `/orgs/${encodeURIComponent(orgId)}/rooms?limit=50${after ? `&after=${encodeURIComponent(after)}` : ""}`,
   );
 }
 
-export function createRoom(orgId: string, name: string, departmentId: string | null = null) {
+export function createRoom(
+  orgId: string,
+  name: string,
+  departmentId: string | null = null,
+  idempotencyKey = makeIdempotencyKey("room"),
+) {
   return requestJson<{ id: string; name: string; department_id: string | null }>(
     `/orgs/${encodeURIComponent(orgId)}/rooms`,
     {
       method: "POST",
       body: { name, department_id: departmentId },
-      idempotencyKey: makeIdempotencyKey("room"),
+      idempotencyKey,
     },
   );
 }
@@ -377,10 +382,36 @@ export interface EmployeeSummary {
   online: boolean;
 }
 
-export function listEmployees(orgId: string) {
+export function listEmployees(orgId: string, after?: string) {
   return requestJson<{ items: EmployeeSummary[]; next_cursor: string | null }>(
-    `/orgs/${encodeURIComponent(orgId)}/employees?limit=50`,
+    `/orgs/${encodeURIComponent(orgId)}/employees?limit=50${after ? `&after=${encodeURIComponent(after)}` : ""}`,
   );
+}
+
+// A partial directory cannot tell us whether it's safe to create or auto-select a seat.
+export async function allItems<T extends { id: string }>(
+  load: (after?: string) => Promise<{ items: T[]; next_cursor: string | null }>,
+  signal?: AbortSignal,
+): Promise<T[]> {
+  const items: T[] = [];
+  const seen = new Set<string>();
+  let after: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    signal?.throwIfAborted();
+    const result = await load(after);
+    if (!Array.isArray(result?.items) || result.items.some((item) => !item?.id)) {
+      throw new Error("Invalid list response.");
+    }
+    items.push(...result.items);
+    const cursor = result.next_cursor;
+    if (cursor == null) return items;
+    if (typeof cursor !== "string" || !cursor || seen.has(cursor)) {
+      throw new Error("Invalid page cursor.");
+    }
+    seen.add(cursor);
+    after = cursor;
+  }
+  throw new Error("Page limit exceeded.");
 }
 
 export interface EmployeeDetail {
@@ -682,7 +713,12 @@ export function linkRepo(orgId: string, installationId: string, repoFullName: st
   });
 }
 /** Owner-triggered, retryable preparation; no join code is issued by this helper. */
-export async function prepareOnboardingAgent(orgId: string, displayName: string, retryKey: string) {
+export async function prepareOnboardingAgent(
+  orgId: string,
+  displayName: string,
+  retryKey: string,
+  onCreated?: (id: string) => void,
+) {
   if (!/^[a-zA-Z0-9_-]{8,64}$/.test(retryKey)) throw new Error("Invalid retry key");
   const root = `/orgs/${encodeURIComponent(orgId)}/employees`;
   const person = await requestJson<{ id: string; display_name: string; status: string }>(root, {
@@ -690,7 +726,13 @@ export async function prepareOnboardingAgent(orgId: string, displayName: string,
     body: { display_name: displayName },
     idempotencyKey: retryKey + "_agent",
   });
-  const path = root + "/" + encodeURIComponent(person.id);
+  onCreated?.(person.id);
+  await finishOnboardingAgent(orgId, person.id, retryKey);
+  return person;
+}
+
+export async function finishOnboardingAgent(orgId: string, id: string, retryKey: string) {
+  const path = `/orgs/${encodeURIComponent(orgId)}/employees/${encodeURIComponent(id)}`;
   await requestJson(path + "/roles", {
     method: "POST",
     body: { role_code: "employee" },
@@ -701,7 +743,6 @@ export async function prepareOnboardingAgent(orgId: string, displayName: string,
     body: { runtime_type: "API", adapter_type: "webhook", external_ref: null },
     idempotencyKey: retryKey + "_binding",
   });
-  return person;
 }
 
 /* ---------- Billing (apps/api/src/billing-route.ts contract) ---------- */

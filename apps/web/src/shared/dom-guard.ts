@@ -3,8 +3,7 @@
  * their own <font> wrappers. React later calls removeChild/insertBefore on the original nodes,
  * which are no longer children of that parent, and the browser throws NotFoundError
  * (WebKit: "The object can not be found here."), taking the whole app down to the error
- * boundary. The page also opts out of translation (translate="no"), but a user can still force
- * it, so these two calls ignore a node that has already been moved instead of throwing.
+ * boundary. These two calls account for nodes already moved by the translator.
  * See facebook/react#11538.
  */
 export function guardDomAgainstTranslation(): void {

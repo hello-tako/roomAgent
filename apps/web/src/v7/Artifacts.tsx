@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { requestJson } from "../api/kumiro";
 import { useAction, useRead, useText } from "./common";
 
@@ -18,9 +18,16 @@ type Artifact = Item & {
 };
 type Props = { base: string; user: string };
 
-export default function Artifacts({ base, user }: Props) {
+export function useArtifacts(base: string, interval: number) {
+  return useRead(() => requestJson<{ artifacts: Item[] }>(base), interval);
+}
+
+export default function Artifacts({
+  base,
+  user,
+  list,
+}: Props & { list: ReturnType<typeof useArtifacts> }) {
   const t = useText();
-  const list = useRead(() => requestJson<{ artifacts: Item[] }>(base), 15000);
   const items = list.data?.artifacts;
   return (
     <>
@@ -54,20 +61,28 @@ function Entry({ base, user, item, first }: Props & { item: Item; first: boolean
           ? `${t("Bản", "Version")} ${item.canonical_version}`
           : t("Bản nháp", "Draft")}
       </summary>
-      {open && <Document key={item.seq} base={base} user={user} />}
+      {open && <Document item={item} base={base} user={user} />}
     </details>
   );
 }
 
-function Document({ base, user }: Props) {
+function Document({ base, user, item }: Props & { item: Item }) {
   const t = useText();
   const { data, notice, refresh, failed } = useRead(() =>
     requestJson<{ artifact: Artifact }>(base),
   );
+  // Proposals and reviews can change without advancing the draft sequence. Revalidate
+  // open documents on each fresh list result without losing in-progress feedback.
+  const previous = useRef(item);
+  useEffect(() => {
+    if (previous.current !== item) refresh();
+    previous.current = item;
+  }, [item]);
   const action = useAction();
   const a = data?.artifact;
   if (!a || failed) return notice;
   const n = a.canonical_version;
+  const version = a.versions.find((v) => v.version === n);
   return (
     <>
       <small>{t("Bản đang sửa", "Working draft")}</small>
@@ -102,7 +117,13 @@ function Document({ base, user }: Props) {
           </div>
         ))}
       {action.notice}
-      {n > 0 && <Review key={n} base={`${base}/versions/${n}`} user={user} />}
+      {n > 0 && (
+        <Review
+          key={`${n}:${version?.review}:${version?.approved_by}`}
+          base={`${base}/versions/${n}`}
+          user={user}
+        />
+      )}
     </>
   );
 }
