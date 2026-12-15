@@ -400,7 +400,7 @@ describe("B3 OAuth scope boundaries", () => {
     await expectScopes(await res.json<Pair>(), "room.read");
   });
 
-  it("rejects refresh expansion before rotation and keeps a narrowed grant on later rotations", async () => {
+  it("rejects refresh expansion before rotation and preserves the original refresh grant when narrowing access", async () => {
     const { exchange } = await fixture();
     const pair = await exchange({ scopes: roomScope.split(" ") });
     for (const scope of ["room.read task.create", "example.unknown"]) {
@@ -412,8 +412,10 @@ describe("B3 OAuth scope boundaries", () => {
     expect(narrowed.status).toBe(200);
     const next = await narrowed.json<Pair>();
     await expectScopes(next, "room.read");
-    expect((await refresh(next, roomScope)).status).toBe(400);
-    await expectScopes(await (await refresh(next)).json<Pair>(), "room.read");
+    // RFC 6749 §6: narrowing the access token does not permanently shrink the refresh token grant.
+    const restored = await refresh(next, roomScope);
+    expect(restored.status).toBe(200);
+    await expectScopes(await restored.json<Pair>(), roomScope);
   });
 
   it("drops permissions lost before refresh and reports the effective grant", async () => {

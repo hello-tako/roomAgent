@@ -216,6 +216,7 @@ async function mintOAuthTokenPair(
     actorId: string;
     clientId: string;
     scopes: string[];
+    refreshScopes?: string[];
     createdByUserId?: string | null;
   },
 ): Promise<{
@@ -231,7 +232,8 @@ async function mintOAuthTokenPair(
   const createdAt = now.toISOString();
   const accessExp = new Date(now.getTime() + ACCESS_TOKEN_TTL_SEC * 1000).toISOString();
   const refreshExp = new Date(now.getTime() + REFRESH_TOKEN_TTL_SEC * 1000).toISOString();
-  const scopesJson = JSON.stringify(params.scopes);
+  const accessScopesJson = JSON.stringify(params.scopes);
+  const refreshScopesJson = JSON.stringify(params.refreshScopes ?? params.scopes);
   const creatorId = params.createdByUserId ?? null;
 
   await env.DB.batch([
@@ -247,7 +249,7 @@ async function mintOAuthTokenPair(
       params.actorId,
       access.prefix,
       access.hash,
-      scopesJson,
+      accessScopesJson,
       params.clientId,
       accessExp,
       createdAt,
@@ -265,7 +267,7 @@ async function mintOAuthTokenPair(
       params.actorId,
       refresh.prefix,
       refresh.hash,
-      scopesJson,
+      refreshScopesJson,
       params.clientId,
       refreshExp,
       createdAt,
@@ -1115,6 +1117,11 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const scopes = await tokenScopes(c.env, row, body.scope, true);
       if (scopes === "invalid_scope") return invalidScope(c);
       if (!scopes?.length) return c.json({ error: "invalid_grant" }, 400);
+      const refreshScopes =
+        body.scope === undefined ? scopes : await tokenScopes(c.env, row, undefined, true);
+      if (refreshScopes === "invalid_scope" || !refreshScopes?.length) {
+        return c.json({ error: "invalid_grant" }, 400);
+      }
       // Rotate refresh token atomically
       const revoked = await c.env.DB.prepare(
         `UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
@@ -1133,6 +1140,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         actorId: row.actor_id,
         clientId: row.client_id ?? "unknown",
         scopes,
+        refreshScopes,
         createdByUserId: row.created_by_user_id,
       });
       c.header("cache-control", "no-store");
