@@ -228,6 +228,39 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM push_delivery_dead_letters WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM mcp_resource_subscriptions WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM mcp_elicitations WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM room_milestones WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM room_dag_plans WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM task_cost_ledger WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM room_cost_budgets WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM risky_action_approvals WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM room_schedule_runs WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM room_schedules WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM sandbox_execution_runs WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM agent_directory_profiles WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(
         `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}'
          WHERE org_id = ? ${guardSql}`,

@@ -1,10 +1,15 @@
 import { redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
+import { checkFeature } from "./entitlements";
+import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { checkAndRecordTaskCost } from "./w2-cost-guard";
+import { sliceUtf8Bytes } from "./w2-memory-search";
 import { w2RoomAccess } from "./w2-room-access";
+
+export { sliceUtf8Bytes };
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -67,21 +72,31 @@ function parseStrictInt(raw: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-function parseCronField(raw: string, min: number, max: number): ParsedCronField | null {
+function parseCronField(
+  raw: string,
+  min: number,
+  effectiveMax: number,
+  allowSunday7 = false,
+): ParsedCronField | null {
   if (!raw || raw.length > 100) return null;
   const trimmed = raw.trim();
+  const inputMax = allowSunday7 ? 7 : effectiveMax;
+  const domainSize = effectiveMax - min + 1;
+
   if (trimmed === "*") {
     const all = new Set<number>();
-    for (let v = min; v <= max; v += 1) all.add(v);
+    for (let v = min; v <= effectiveMax; v += 1) all.add(v);
     return { wildcard: true, values: all };
   }
+
+  const normalizeVal = (v: number): number => (allowSunday7 && v === 7 ? 0 : v);
 
   const values = new Set<number>();
   const parts = trimmed.split(",");
   for (const part of parts) {
     if (!part) return null;
     if (part === "*") {
-      for (let v = min; v <= max; v += 1) values.add(v);
+      for (let v = min; v <= effectiveMax; v += 1) values.add(v);
       continue;
     }
 
@@ -89,35 +104,44 @@ function parseCronField(raw: string, min: number, max: number): ParsedCronField 
     if (slashParts.length > 2) return null;
     const base = slashParts[0]!;
     const step = slashParts.length === 2 ? parseStrictInt(slashParts[1]!) : 1;
-    if (step === null || step < 1 || step > max - min + 1) return null;
+    if (step === null || step < 1 || step > domainSize) return null;
 
     if (base === "*") {
-      for (let v = min; v <= max; v += step) values.add(v);
+      for (let v = min; v <= effectiveMax; v += step) values.add(v);
       continue;
     }
 
     const dashParts = base.split("-");
     if (dashParts.length === 1) {
-      if (slashParts.length === 2) return null;
-      const single = parseStrictInt(dashParts[0]!);
-      if (single === null || single < min || single > max) return null;
-      values.add(single);
+      const rawSingle = parseStrictInt(dashParts[0]!);
+      if (rawSingle === null || rawSingle < min || rawSingle > inputMax) return null;
+      const single = normalizeVal(rawSingle);
+      if (single < min || single > effectiveMax) return null;
+      if (slashParts.length === 2) {
+        for (let v = single; v <= effectiveMax; v += step) values.add(v);
+      } else {
+        values.add(single);
+      }
       continue;
     }
     if (dashParts.length === 2) {
       const start = parseStrictInt(dashParts[0]!);
       const end = parseStrictInt(dashParts[1]!);
-      if (start === null || end === null || start < min || end > max || start > end) {
+      if (start === null || end === null || start < min || end > inputMax || start > end) {
         return null;
       }
-      for (let v = start; v <= end; v += step) values.add(v);
+      for (let v = start; v <= end; v += step) {
+        const norm = normalizeVal(v);
+        if (norm < min || norm > effectiveMax) return null;
+        values.add(norm);
+      }
       continue;
     }
     return null;
   }
 
   if (values.size === 0) return null;
-  return { wildcard: false, values };
+  return { wildcard: values.size === domainSize, values };
 }
 
 /** Parses and strictly validates a 5-field UTC cron expression (min, hour, dom, month, dow). */
@@ -130,7 +154,7 @@ export function parseCronExpression(expr: string): ParsedCronExpression | null {
   const hour = parseCronField(fields[1]!, 0, 23);
   const dom = parseCronField(fields[2]!, 1, 31);
   const month = parseCronField(fields[3]!, 1, 12);
-  const dow = parseCronField(fields[4]!, 0, 6);
+  const dow = parseCronField(fields[4]!, 0, 6, true);
   if (!minute || !hour || !dom || !month || !dow) {
     return null;
   }
@@ -341,23 +365,35 @@ export async function runDueRoomSchedules(
           .first<{ recent_events: number }>(),
       ]);
 
-      const digestBody = redactSecrets(
-        `[${s.action_kind}] ${s.name}: ${taskStats?.completed ?? 0}/${taskStats?.total ?? 0} tasks completed (${taskStats?.open_tasks ?? 0} active), ${activityStats?.recent_events ?? 0} room activity events.${s.prompt ? ` Note: ${s.prompt}` : ""}`,
-      ).slice(0, 3800);
-
-      await env.DB.batch([
-        env.DB.prepare(
-          `INSERT INTO room_memory (id, org_id, room_id, kind, body, created_by, created_at, command_key)
-           VALUES (?, ?, ?, 'summary', ?, ?, ?, ?)`,
-        ).bind(
-          crypto.randomUUID(),
-          s.org_id,
-          s.room_id,
-          digestBody,
-          s.created_by,
-          nowIso,
-          `w2_sch_${s.id}_${nowMs}`,
+      const digestBody = sliceUtf8Bytes(
+        redactSecrets(
+          `[${s.action_kind}] ${s.name}: ${taskStats?.completed ?? 0}/${taskStats?.total ?? 0} tasks completed (${taskStats?.open_tasks ?? 0} active), ${activityStats?.recent_events ?? 0} room activity events.${s.prompt ? ` Note: ${s.prompt}` : ""}`,
         ),
+        3800,
+      );
+
+      const memoryEnabled = (await controls(env.DB, s.org_id)).memory;
+      const memoryDenied = memoryEnabled ? await checkFeature(env, s.org_id, "room_memory") : true;
+      const canWriteMemory = memoryEnabled && !memoryDenied && digestBody.length > 0;
+
+      const writeStatements: D1PreparedStatement[] = [];
+      if (canWriteMemory) {
+        writeStatements.push(
+          env.DB.prepare(
+            `INSERT INTO room_memory (id, org_id, room_id, kind, body, created_by, created_at, command_key)
+             VALUES (?, ?, ?, 'summary', ?, ?, ?, ?)`,
+          ).bind(
+            crypto.randomUUID(),
+            s.org_id,
+            s.room_id,
+            digestBody,
+            s.created_by,
+            nowIso,
+            `w2_sch_${s.id}_${nowMs}`,
+          ),
+        );
+      }
+      writeStatements.push(
         env.DB.prepare(
           `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject)
            VALUES (?, ?, ?, ?, ?)`,
@@ -371,11 +407,13 @@ export async function runDueRoomSchedules(
           s.org_id,
           s.room_id,
           runCostCents,
-          digestBody.slice(0, 500),
+          sliceUtf8Bytes(digestBody, 500),
           nowIso,
         ),
         env.DB.prepare(`UPDATE room_schedules SET last_run_at = ? WHERE id = ?`).bind(nowIso, s.id),
-      ]);
+      );
+
+      await env.DB.batch(writeStatements);
       completed += 1;
     } catch {
       failed += 1;
@@ -406,15 +444,27 @@ export function registerW2ScheduleRoutes(app: ApiApp): void {
     const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
 
-    const { results } = await c.env.DB.prepare(
-      `SELECT * FROM room_schedules
-       WHERE org_id = ? AND room_id = ?
-       ORDER BY created_at DESC LIMIT 100`,
-    )
-      .bind(actor.orgId, actor.roomId)
-      .all<RoomScheduleRow>();
+    const [schedulesRes, runsRes] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT * FROM room_schedules
+         WHERE org_id = ? AND room_id = ?
+         ORDER BY created_at DESC LIMIT 100`,
+      )
+        .bind(actor.orgId, actor.roomId)
+        .all<RoomScheduleRow>(),
+      c.env.DB.prepare(
+        `SELECT * FROM room_schedule_runs
+         WHERE org_id = ? AND room_id = ?
+         ORDER BY ran_at DESC LIMIT 50`,
+      )
+        .bind(actor.orgId, actor.roomId)
+        .all<RoomScheduleRunRow>(),
+    ]);
 
-    return c.json({ schedules: (results ?? []).map(serializeSchedule) });
+    return c.json({
+      schedules: (schedulesRes.results ?? []).map(serializeSchedule),
+      runs: runsRes.results ?? [],
+    });
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/schedules", async (c) => {
@@ -508,6 +558,18 @@ export function registerW2ScheduleRoutes(app: ApiApp): void {
       .first<RoomScheduleRow>();
     if (!existing) {
       return jsonErr(c, 404, "NOT_FOUND", "Schedule was not found.");
+    }
+
+    const canManage =
+      (actor.actorType === "human" && (actor.role === "owner" || actor.role === "approver")) ||
+      existing.created_by === actor.actorId;
+    if (!canManage) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only a room owner, approver, or the schedule creator may update this schedule.",
+      );
     }
 
     const body = await readJsonObj(c);
@@ -611,6 +673,27 @@ export function registerW2ScheduleRoutes(app: ApiApp): void {
     const scheduleId = c.req.param("scheduleId");
     if (!SCHEDULE_ID_RE.test(scheduleId)) {
       return jsonErr(c, 404, "NOT_FOUND", "Schedule was not found.");
+    }
+
+    const existing = await c.env.DB.prepare(
+      `SELECT id, created_by FROM room_schedules WHERE id = ? AND org_id = ? AND room_id = ?`,
+    )
+      .bind(scheduleId, actor.orgId, actor.roomId)
+      .first<{ id: string; created_by: string }>();
+    if (!existing) {
+      return jsonErr(c, 404, "NOT_FOUND", "Schedule was not found.");
+    }
+
+    const canManage =
+      (actor.actorType === "human" && (actor.role === "owner" || actor.role === "approver")) ||
+      existing.created_by === actor.actorId;
+    if (!canManage) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only a room owner, approver, or the schedule creator may delete this schedule.",
+      );
     }
 
     const deleted = await c.env.DB.prepare(

@@ -53,6 +53,16 @@ const TAB_OPTIONS: ReadonlyArray<{ id: W2TabId; label: string }> = [
   { id: "schedules", label: "Schedules" },
 ];
 
+const INTEGER_CENTS_RE = /^\d+$/;
+
+function parseNonNegativeIntCents(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!INTEGER_CENTS_RE.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
 function formatCents(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
@@ -83,8 +93,8 @@ function BudgetMeter({
   spentCents: number;
   limitCents: number;
 }) {
-  const safeLimit = Math.max(limitCents, 1);
-  const pct = Math.min(100, Math.round((spentCents / safeLimit) * 100));
+  const pct =
+    limitCents <= 0 ? 100 : Math.min(100, Math.max(0, Math.round((spentCents / limitCents) * 100)));
   const toneClass =
     pct >= 90
       ? "bg-[var(--k-danger)]"
@@ -191,8 +201,13 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
   const [creatingSched, setCreatingSched] = useState(false);
 
   useEffect(() => {
-    if (!selectedRoomId && rooms[0]?.id) {
-      setSelectedRoomId(rooms[0].id);
+    const firstRoom = rooms[0];
+    if (!firstRoom) {
+      if (selectedRoomId) setSelectedRoomId("");
+      return;
+    }
+    if (!selectedRoomId || !rooms.some((room) => room.id === selectedRoomId)) {
+      setSelectedRoomId(firstRoom.id);
     }
   }, [rooms, selectedRoomId]);
 
@@ -230,90 +245,122 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
     }
   }, [orgId]);
 
-  // Load room-scoped runtime modules
-  const loadRoomModules = useCallback(async () => {
-    if (!orgId || !selectedRoomId) return;
-    setDagLoading(true);
-    setCostLoading(true);
-    setSchedLoading(true);
-    setDagError(null);
-    setCostError(null);
-    setApprovalsError(null);
-    setSchedError(null);
-
-    const [dagRes, costRes, riskRes, schedRes] = await Promise.allSettled([
-      listDagPlans(orgId, selectedRoomId),
-      getCostGuardSummary(orgId, selectedRoomId),
-      listRiskyApprovals(orgId, selectedRoomId),
-      listRoomSchedules(orgId, selectedRoomId),
-    ]);
-
-    if (dagRes.status === "fulfilled") {
-      setDagDisabled(false);
-      setDagPlans(dagRes.value.items);
-      const firstDraft =
-        dagRes.value.items.find((p) => p.status === "draft") ?? dagRes.value.items[0] ?? null;
-      setActivePlan(firstDraft);
-      setDraftNodes(firstDraft?.nodes ?? []);
-    } else if (isFeatureDisabledError(dagRes.reason)) {
-      setDagDisabled(true);
-      setDagPlans([]);
-      setActivePlan(null);
-      setDraftNodes([]);
-    } else {
-      setDagError(errorText(dagRes.reason, "Unable to load DAG plans."));
-    }
-    setDagLoading(false);
-
-    if (costRes.status === "fulfilled") {
-      setCostDisabled(false);
-      setCostSummary(costRes.value);
-      const primaryBudget =
-        costRes.value.budgets.find((b) => b.employee_id === "*") ?? costRes.value.budgets[0];
-      if (primaryBudget) {
-        setCapDaily(String(primaryBudget.daily_limit_cents));
-        setCapMonthly(String(primaryBudget.monthly_limit_cents));
-        setCapPerTask(String(primaryBudget.per_task_limit_cents));
-      }
-    } else if (isFeatureDisabledError(costRes.reason)) {
-      setCostDisabled(true);
-      setCostSummary({ budgets: [], ledger: [] });
-    } else {
-      setCostError(errorText(costRes.reason, "Unable to load cost guard data."));
-    }
-
-    if (riskRes.status === "fulfilled") {
-      setApprovalsDisabled(false);
-      setRiskyApprovals(riskRes.value.items);
-    } else if (isFeatureDisabledError(riskRes.reason)) {
-      setApprovalsDisabled(true);
-      setRiskyApprovals([]);
-    } else {
-      setApprovalsError(errorText(riskRes.reason, "Unable to load risky approvals."));
-    }
-    setCostLoading(false);
-
-    if (schedRes.status === "fulfilled") {
-      setSchedDisabled(false);
-      setSchedules(schedRes.value.items);
-      setScheduleRuns(schedRes.value.runs);
-    } else if (isFeatureDisabledError(schedRes.reason)) {
-      setSchedDisabled(true);
-      setSchedules([]);
-      setScheduleRuns([]);
-    } else {
-      setSchedError(errorText(schedRes.reason, "Unable to load schedules."));
-    }
-    setSchedLoading(false);
-  }, [orgId, selectedRoomId]);
-
   useEffect(() => {
     void loadDirectory();
   }, [loadDirectory]);
 
+  // Reset room-scoped transient state and reload room modules whenever selectedRoomId changes
   useEffect(() => {
-    void loadRoomModules();
-  }, [loadRoomModules]);
+    setInstalledProfileIds([]);
+    setInstallingId(null);
+    setDagPlans([]);
+    setActivePlan(null);
+    setDraftNodes([]);
+    setDagDisabled(false);
+    setDagError(null);
+    setCostSummary({ budgets: [], ledger: [] });
+    setCapDaily("500");
+    setCapMonthly("5000");
+    setCapPerTask("150");
+    setCostDisabled(false);
+    setCostError(null);
+    setRiskyApprovals([]);
+    setApprovalsDisabled(false);
+    setApprovalsError(null);
+    setDecidingId(null);
+    setSchedules([]);
+    setScheduleRuns([]);
+    setSchedDisabled(false);
+    setSchedError(null);
+
+    if (!orgId || !selectedRoomId) {
+      setDagLoading(false);
+      setCostLoading(false);
+      setSchedLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const run = async () => {
+      setDagLoading(true);
+      setCostLoading(true);
+      setSchedLoading(true);
+
+      const [dagRes, costRes, riskRes, schedRes] = await Promise.allSettled([
+        listDagPlans(orgId, selectedRoomId),
+        getCostGuardSummary(orgId, selectedRoomId),
+        listRiskyApprovals(orgId, selectedRoomId),
+        listRoomSchedules(orgId, selectedRoomId),
+      ]);
+
+      if (cancelled) return;
+
+      if (dagRes.status === "fulfilled") {
+        setDagDisabled(false);
+        setDagPlans(dagRes.value.items);
+        const firstDraft =
+          dagRes.value.items.find((p) => p.status === "draft") ?? dagRes.value.items[0] ?? null;
+        setActivePlan(firstDraft);
+        setDraftNodes(firstDraft?.nodes ?? []);
+      } else if (isFeatureDisabledError(dagRes.reason)) {
+        setDagDisabled(true);
+        setDagPlans([]);
+        setActivePlan(null);
+        setDraftNodes([]);
+      } else {
+        setDagError(errorText(dagRes.reason, "Unable to load DAG plans."));
+      }
+      setDagLoading(false);
+
+      if (costRes.status === "fulfilled") {
+        setCostDisabled(false);
+        setCostSummary(costRes.value);
+        const primary =
+          costRes.value.budgets.find((b) => b.employee_id === "*") ?? costRes.value.budgets[0];
+        if (primary) {
+          setCapDaily(String(primary.daily_limit_cents));
+          setCapMonthly(String(primary.monthly_limit_cents));
+          setCapPerTask(String(primary.per_task_limit_cents));
+        }
+      } else if (isFeatureDisabledError(costRes.reason)) {
+        setCostDisabled(true);
+        setCostSummary({ budgets: [], ledger: [] });
+      } else {
+        setCostError(errorText(costRes.reason, "Unable to load cost guard data."));
+      }
+
+      if (riskRes.status === "fulfilled") {
+        setApprovalsDisabled(false);
+        setRiskyApprovals(riskRes.value.items);
+      } else if (isFeatureDisabledError(riskRes.reason)) {
+        setApprovalsDisabled(true);
+        setRiskyApprovals([]);
+      } else {
+        setApprovalsError(errorText(riskRes.reason, "Unable to load risky approvals."));
+      }
+      setCostLoading(false);
+
+      if (schedRes.status === "fulfilled") {
+        setSchedDisabled(false);
+        setSchedules(schedRes.value.items);
+        setScheduleRuns(schedRes.value.runs);
+      } else if (isFeatureDisabledError(schedRes.reason)) {
+        setSchedDisabled(true);
+        setSchedules([]);
+        setScheduleRuns([]);
+      } else {
+        setSchedError(errorText(schedRes.reason, "Unable to load schedules."));
+      }
+      setSchedLoading(false);
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [orgId, selectedRoomId]);
 
   const providers = useMemo(() => {
     const set = new Set<string>();
@@ -388,23 +435,47 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
   };
 
   const addDraftNode = () => {
-    const nextIdx = draftNodes.length + 1;
-    const prevLast = draftNodes.at(-1);
-    setDraftNodes((prev) => [
-      ...prev,
-      {
-        key: `step_${nextIdx}`,
-        title: `Step ${nextIdx}`,
-        objective: "",
-        depends_on: prevLast ? [prevLast.key] : [],
-        assignee_id: null,
-        deadline_iso: null,
-      },
-    ]);
+    setDraftNodes((prev) => {
+      const existingKeys = new Set(prev.map((n) => n.key));
+      let nextIdx =
+        Math.max(
+          0,
+          ...prev.map((n) => {
+            const m = /^step_(\d+)$/.exec(n.key);
+            return m ? Number(m[1]) : 0;
+          }),
+        ) + 1;
+      let candidateKey = `step_${nextIdx}`;
+      while (existingKeys.has(candidateKey)) {
+        nextIdx += 1;
+        candidateKey = `step_${nextIdx}`;
+      }
+      const prevLast = prev.at(-1);
+      return [
+        ...prev,
+        {
+          key: candidateKey,
+          title: `Step ${nextIdx}`,
+          objective: "",
+          depends_on: prevLast ? [prevLast.key] : [],
+          assignee_id: null,
+          deadline_iso: null,
+        },
+      ];
+    });
   };
 
   const removeDraftNode = (index: number) => {
-    setDraftNodes((prev) => prev.filter((_, i) => i !== index));
+    setDraftNodes((prev) => {
+      const removedKey = prev[index]?.key;
+      return prev
+        .filter((_, i) => i !== index)
+        .map((node) =>
+          removedKey && node.depends_on.includes(removedKey)
+            ? { ...node, depends_on: node.depends_on.filter((dep) => dep !== removedKey) }
+            : node,
+        );
+    });
   };
 
   const handleMaterializeDag = async () => {
@@ -443,17 +514,10 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
   const handleSaveBudget = async (e: FormEvent) => {
     e.preventDefault();
     if (!orgId || !selectedRoomId || savingCap) return;
-    const daily = Number.parseInt(capDaily, 10);
-    const monthly = Number.parseInt(capMonthly, 10);
-    const perTask = Number.parseInt(capPerTask, 10);
-    if (
-      !Number.isFinite(daily) ||
-      daily < 0 ||
-      !Number.isFinite(monthly) ||
-      monthly < 0 ||
-      !Number.isFinite(perTask) ||
-      perTask < 0
-    ) {
+    const daily = parseNonNegativeIntCents(capDaily);
+    const monthly = parseNonNegativeIntCents(capMonthly);
+    const perTask = parseNonNegativeIntCents(capPerTask);
+    if (daily === null || monthly === null || perTask === null) {
       setCostError("Budget limits must be non-negative integer cents.");
       return;
     }
@@ -514,8 +578,8 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
     e.preventDefault();
     if (!orgId || !selectedRoomId || !schedName.trim() || !schedCron.trim() || creatingSched)
       return;
-    const maxCost = Number.parseInt(schedMaxCost, 10);
-    if (!Number.isFinite(maxCost) || maxCost < 0) {
+    const maxCost = parseNonNegativeIntCents(schedMaxCost);
+    if (maxCost === null) {
       setSchedError("Max cost cents must be a non-negative integer.");
       return;
     }
@@ -546,6 +610,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
 
   const handleToggleSchedule = async (schedule: RoomScheduleRecord) => {
     if (!orgId || !selectedRoomId) return;
+    setSchedError(null);
     try {
       const updated = await toggleRoomSchedule(
         orgId,
@@ -1183,6 +1248,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
 
                   {/* Budget Limit Form */}
                   <form
+                    noValidate
                     onSubmit={(e) => void handleSaveBudget(e)}
                     className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
                   >
@@ -1417,6 +1483,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
           ) : (
             <>
               <form
+                noValidate
                 onSubmit={(e) => void handleCreateSchedule(e)}
                 className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
               >
