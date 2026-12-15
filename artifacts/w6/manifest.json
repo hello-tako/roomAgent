@@ -1,0 +1,184 @@
+{
+  "wave": "w6",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w6-design-system-375.png",
+      "viewport": 375,
+      "route": "/app/design-system",
+      "size_bytes": 59787,
+      "sha256": "3487c2ac4d6275c9f7deffc5a0ee48332462aa5c2d9bc251a7efa6b43f5d276b"
+    },
+    {
+      "filename": "w6-hub-375.png",
+      "viewport": 375,
+      "route": "/app/hub",
+      "size_bytes": 43946,
+      "sha256": "203fb3f98f6872fc13a59cfbc583ea7ae9d4bb32ab7e66847cb7b9a12386f422"
+    },
+    {
+      "filename": "w6-onboarding-v2-375.png",
+      "viewport": 375,
+      "route": "/app/onboarding-v2",
+      "size_bytes": 54395,
+      "sha256": "a1f653505047cc6f75c282be0b7ff80b11f90e4078e9cb18080e427285665e02"
+    },
+    {
+      "filename": "w6-persona-creator-375.png",
+      "viewport": 375,
+      "route": "/for/creator",
+      "size_bytes": 52374,
+      "sha256": "04c1df62d207cae62e6003416943e6f0a1afd2916e0c8d1b9a2e0a71ca68905e"
+    },
+    {
+      "filename": "w6-persona-dev-375.png",
+      "viewport": 375,
+      "route": "/for/dev",
+      "size_bytes": 52515,
+      "sha256": "4de9f7abf5a2201bccb9439e57c23ea14d82d6781cb0efabbef383646e2a83fa"
+    },
+    {
+      "filename": "w6-design-system-390.png",
+      "viewport": 390,
+      "route": "/app/design-system",
+      "size_bytes": 62293,
+      "sha256": "387b12c0e26e99502af8c10f977e7dc1894e7962b25e77bdc50c9a5cb4c5ad7d"
+    },
+    {
+      "filename": "w6-hub-390.png",
+      "viewport": 390,
+      "route": "/app/hub",
+      "size_bytes": 44472,
+      "sha256": "bc607e75c58331fc105c9ebde3fedbfe53178ae2eebf605b2ad91b7f855caaab"
+    },
+    {
+      "filename": "w6-onboarding-v2-390.png",
+      "viewport": 390,
+      "route": "/app/onboarding-v2",
+      "size_bytes": 55173,
+      "sha256": "2e438af8a09d0b609fcdd636c78b964320e4d5959b49de552869ee7455a148cb"
+    },
+    {
+      "filename": "w6-persona-creator-390.png",
+      "viewport": 390,
+      "route": "/for/creator",
+      "size_bytes": 52545,
+      "sha256": "7acafc5a74ab7412fc559e4f9de57553e452b3e784de2d0d0889183f043e95ea"
+    },
+    {
+      "filename": "w6-persona-dev-390.png",
+      "viewport": 390,
+      "route": "/for/dev",
+      "size_bytes": 52690,
+      "sha256": "fd4a8e4ef74a39064717299aa3ea0c39f578ba952e23b6cc5b399a3c0bf9a543"
+    },
+    {
+      "filename": "w6-design-system-430.png",
+      "viewport": 430,
+      "route": "/app/design-system",
+      "size_bytes": 67056,
+      "sha256": "15db5631a00446114ea81323f325cef8e5fb49d975a317d34f18738c3a4714a0"
+    },
+    {
+      "filename": "w6-hub-430.png",
+      "viewport": 430,
+      "route": "/app/hub",
+      "size_bytes": 45436,
+      "sha256": "70080d01461e1ec144398ccc71eb36c679c0b899a80771de1b9de97ca1a72f76"
+    },
+    {
+      "filename": "w6-onboarding-v2-430.png",
+      "viewport": 430,
+      "route": "/app/onboarding-v2",
+      "size_bytes": 56295,
+      "sha256": "a8152b0f26f66b7f0ed06ee4c441fec3ccd2603f316ff3e3488ba12352121c19"
+    },
+    {
+      "filename": "w6-persona-creator-430.png",
+      "viewport": 430,
+      "route": "/for/creator",
+      "size_bytes": 58027,
+      "sha256": "dd9b9ed9674dbbe3a60c094544f28366453db9c9a2fc6fd577551b1c178369fa"
+    },
+    {
+      "filename": "w6-persona-dev-430.png",
+      "viewport": 430,
+      "route": "/for/dev",
+      "size_bytes": 52643,
+      "sha256": "1f0a995cec8650e6509a044dd7ee414f2225c92d5e009a663c88047b40372f7b"
+    },
+    {
+      "filename": "w6-design-system-768.png",
+      "viewport": 768,
+      "route": "/app/design-system",
+      "size_bytes": 97018,
+      "sha256": "9a4809dcae35cac5136fe740b47863ca8be643a75df4b184c8c6faa3509c08a4"
+    },
+    {
+      "filename": "w6-hub-768.png",
+      "viewport": 768,
+      "route": "/app/hub",
+      "size_bytes": 72109,
+      "sha256": "26fdfbc46ffc6e2b7853b9b781bb878e66dc829594c50fac41e6e6816dad5ad3"
+    },
+    {
+      "filename": "w6-onboarding-v2-768.png",
+      "viewport": 768,
+      "route": "/app/onboarding-v2",
+      "size_bytes": 58574,
+      "sha256": "acf3439c5336e6812296d3c2ec04db17c39fbf885dcfd090c6a94d66abd4700d"
+    },
+    {
+      "filename": "w6-persona-creator-768.png",
+      "viewport": 768,
+      "route": "/for/creator",
+      "size_bytes": 93122,
+      "sha256": "efc42db7513e156376b277586ecf4bfa8ca8a7420545715ddd43c27ccc5c3f88"
+    },
+    {
+      "filename": "w6-persona-dev-768.png",
+      "viewport": 768,
+      "route": "/for/dev",
+      "size_bytes": 94027,
+      "sha256": "cb98a22a8da6eb404766397aa27126af793825d1c329d5a8ac3529dd0984bc70"
+    },
+    {
+      "filename": "w6-design-system-1280.png",
+      "viewport": 1280,
+      "route": "/app/design-system",
+      "size_bytes": 162748,
+      "sha256": "d1374fd721683da410a335ff162a3fc31d5e9e6b4466ec124ca59cdcd09dbf2b"
+    },
+    {
+      "filename": "w6-hub-1280.png",
+      "viewport": 1280,
+      "route": "/app/hub",
+      "size_bytes": 118613,
+      "sha256": "c1cf4d40b18093d91c02528561d373b2093011b5a478ffbf6150c80d1d17c180"
+    },
+    {
+      "filename": "w6-onboarding-v2-1280.png",
+      "viewport": 1280,
+      "route": "/app/onboarding-v2",
+      "size_bytes": 92180,
+      "sha256": "f0d4064eb189b13031f02ce506889167c589bd70f8712bc796fcb956fec62fa2"
+    },
+    {
+      "filename": "w6-persona-creator-1280.png",
+      "viewport": 1280,
+      "route": "/for/creator",
+      "size_bytes": 96265,
+      "sha256": "cae5b0378dfe4610a42ce7a0fc62b1f4c58dfe589cd421225a2a84fea7a39e06"
+    },
+    {
+      "filename": "w6-persona-dev-1280.png",
+      "viewport": 1280,
+      "route": "/for/dev",
+      "size_bytes": 98331,
+      "sha256": "f93b4330a2d60f4d90c70efe8088f18b1de4dfcd8105a24264123ffa9dd5f51c"
+    }
+  ]
+}

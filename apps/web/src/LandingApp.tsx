@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "./App";
 import {
@@ -12,6 +12,8 @@ import {
 } from "./landing";
 import { SupportPage } from "./landing/SupportPage";
 import { CONSOLE_BASE, CONSOLE_URL } from "./shared/constants";
+
+const W6PersonaRoute = lazy(() => import("./landing/W6PersonaPages"));
 
 const page = (node: ReactNode) => <LandingLayout>{node}</LandingLayout>;
 
@@ -32,6 +34,14 @@ export default function LandingApp() {
         <Route path="/" element={page(<HomePage />)} />
         <Route path="/support" element={page(<SupportPage />)} />
         <Route path="/pricing" element={page(<PricingPage />)} />
+        <Route
+          path="/for/:persona"
+          element={page(
+            <Suspense fallback={null}>
+              <W6PersonaRoute />
+            </Suspense>,
+          )}
+        />
         <Route path="/docs" element={page(<DocsPage />)} />
         <Route path="/security" element={page(<SecurityPage />)} />
         <Route path="/changelog" element={page(<ChangelogPage />)} />

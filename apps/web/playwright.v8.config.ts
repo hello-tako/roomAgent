@@ -16,7 +16,12 @@ export default defineConfig({
   projects: [
     {
       name: "landing",
-      testMatch: ["v8-landing.spec.ts", "v8-motion.spec.ts", "v8-satellites.spec.ts"],
+      testMatch: [
+        "v8-landing.spec.ts",
+        "v8-motion.spec.ts",
+        "v8-satellites.spec.ts",
+        "w6-personas-landing.spec.ts",
+      ],
       use: {
         baseURL: LANDING_URL,
       },
@@ -29,6 +34,7 @@ export default defineConfig({
         "w1-governance-privacy.spec.ts",
         "w2-agent-runtime.spec.ts",
         "w3-collab-artifacts.spec.ts",
+        "w6-ux-console-pwa.spec.ts",
       ],
       use: {
         baseURL: CONSOLE_URL,

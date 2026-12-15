@@ -3,6 +3,7 @@ import {
   Bot,
   CheckSquare,
   ChevronDown,
+  Compass,
   Cpu,
   CreditCard,
   GitPullRequest,
@@ -14,9 +15,11 @@ import {
   LogOut,
   Menu,
   Moon,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Rocket,
   ScrollText,
   Search,
   Settings,
@@ -50,6 +53,7 @@ import {
   type SessionUser,
   type WorkspaceSummary,
 } from "../api/kumiro";
+import { readW6Text } from "../api/w6";
 import { KumiroLogoMark, KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
@@ -79,6 +83,7 @@ export function useConsole(): ConsoleContextValue {
 
 export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const { t, locale } = useI18n();
+  const w6 = readW6Text(t);
   const { theme, toggleTheme } = useTheme();
   const { pushToast } = useToast();
   const location = useLocation();
@@ -98,6 +103,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteIndex, setPaletteIndex] = useState(0);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [newRoomName, setNewRoomName] = useState("");
@@ -295,27 +301,93 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       matchPrefix: `${CONSOLE_URL}/settings`,
       icon: Settings,
     },
+    {
+      label: w6.nav.hub,
+      to: `${CONSOLE_URL}/hub`,
+      matchPrefix: `${CONSOLE_URL}/hub`,
+      icon: Compass,
+    },
+    {
+      label: w6.nav.onboardingV2,
+      to: `${CONSOLE_URL}/onboarding-v2`,
+      matchPrefix: `${CONSOLE_URL}/onboarding-v2`,
+      icon: Rocket,
+    },
+    {
+      label: w6.nav.designSystem,
+      to: `${CONSOLE_URL}/design-system`,
+      matchPrefix: `${CONSOLE_URL}/design-system`,
+      icon: Palette,
+    },
   ];
 
   const paletteItems = useMemo(() => {
-    const base = [
-      ...rooms.map((r) => ({
-        id: r.id,
-        label: `#${r.name}`,
-        group: "Rooms",
-        to: `${CONSOLE_URL}/rooms/${r.id}`,
-      })),
+    const base: Array<{
+      id: string;
+      label: string;
+      keywords?: string;
+      group: string;
+      to: string;
+      action?: () => void;
+    }> = [
+      ...rooms.map((r) => {
+        const slug = (r as RoomSummary & { slug?: string }).slug;
+        return {
+          id: r.id,
+          label: `#${r.name}`,
+          keywords: [r.name, slug, r.id].filter(Boolean).join(" "),
+          group: "Rooms",
+          to: `${CONSOLE_URL}/rooms/${r.id}`,
+        };
+      }),
       ...navItems.map((n) => ({
         id: n.to,
         label: n.label,
+        keywords: n.matchPrefix,
         group: "Navigation",
         to: n.to,
       })),
-      { id: "landing", label: "View Landing Page", group: "Marketing", to: "/" },
+      {
+        id: "new-room",
+        label: "Create New Room",
+        keywords: "new room create channel",
+        group: "Action",
+        to: "",
+        action: () => setNewRoomOpen(true),
+      },
+      {
+        id: "landing",
+        label: "View Landing Page",
+        keywords: "marketing home landing",
+        group: "Marketing",
+        to: "/",
+      },
     ];
     const q = paletteQuery.trim().toLowerCase();
-    return q ? base.filter((b) => b.label.toLowerCase().includes(q)) : base;
+    return q
+      ? base.filter(
+          (b) =>
+            b.label.toLowerCase().includes(q) ||
+            b.group.toLowerCase().includes(q) ||
+            Boolean(b.keywords && b.keywords.toLowerCase().includes(q)),
+        )
+      : base;
   }, [navItems, paletteQuery, rooms]);
+
+  const activatePaletteItem = useCallback(
+    (item: (typeof paletteItems)[number] | undefined) => {
+      if (!item) return;
+      setPaletteOpen(false);
+      setPaletteQuery("");
+      setPaletteIndex(0);
+      if (item.action) {
+        item.action();
+      } else if (item.to) {
+        void navigate(item.to);
+      }
+    },
+    [navigate],
+  );
 
   const ctxValue = useMemo<ConsoleContextValue | null>(
     () =>
@@ -375,7 +447,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               key={item.matchPrefix}
               to={item.to}
               title={collapsed ? item.label : undefined}
-              className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] font-medium transition-colors ${
+              className={`flex min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] font-medium transition-colors lg:min-h-0 ${
                 active
                   ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
                   : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
@@ -449,7 +521,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     <ConsoleContext.Provider value={ctxValue}>
       <div
         translate="no"
-        className="notranslate v8-console flex min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]"
+        className="notranslate v8-console flex min-h-screen overflow-x-hidden bg-[var(--k-bg)] text-[var(--k-text)]"
       >
         {/* Desktop Sidebar */}
         <aside
@@ -468,12 +540,12 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               onClick={() => setMobileMenuOpen(false)}
               aria-hidden="true"
             />
-            <div className="relative z-10 w-64 border-r border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)]">
+            <div className="relative z-10 w-64 max-w-[85vw] border-r border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)]">
               <button
                 type="button"
                 aria-label="Close sidebar"
                 onClick={() => setMobileMenuOpen(false)}
-                className="absolute top-3 right-3 rounded-lg p-1.5 text-[var(--k-text-muted)]"
+                className="absolute top-2.5 right-2.5 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg p-1.5 text-[var(--k-text-muted)]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -485,29 +557,29 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         {/* Main Column */}
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Top Bar */}
-          <header className="sticky top-0 z-40 flex h-14 items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/90 px-3 backdrop-blur-md sm:px-5">
+          <header className="sticky top-0 z-40 flex h-14 min-w-0 items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/90 px-3 backdrop-blur-md sm:px-5">
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
                 aria-label="Open menu"
                 onClick={() => setMobileMenuOpen(true)}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--k-border)] text-[var(--k-text)] lg:hidden"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-[var(--k-border)] text-[var(--k-text)] lg:hidden"
               >
                 <Menu className="h-4 w-4" />
               </button>
 
               {/* Workspace Switcher */}
-              <div className="relative">
+              <div className="relative min-w-0">
                 <button
                   type="button"
                   onClick={() => setWsMenuOpen((v) => !v)}
-                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-border-strong)]"
+                  className="inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-border-strong)] sm:min-h-0"
                 >
-                  <span className="h-2 w-2 rounded-full bg-[var(--k-accent)]" />
-                  <span className="max-w-[140px] truncate sm:max-w-[200px]">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--k-accent)]" />
+                  <span className="max-w-[105px] truncate sm:max-w-[200px]">
                     {activeWorkspace.name}
                   </span>
-                  <ChevronDown className="h-3.5 w-3.5 text-[var(--k-text-muted)]" />
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--k-text-muted)]" />
                 </button>
                 {wsMenuOpen && (
                   <div className="absolute top-11 left-0 z-50 w-64 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2 shadow-[var(--k-shadow-card)]">
@@ -549,12 +621,12 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               </kbd>
             </button>
 
-            <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 aria-label="Open command palette"
                 onClick={() => setPaletteOpen(true)}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--k-border)] text-[var(--k-text-secondary)] md:hidden"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] text-[var(--k-text-secondary)] md:hidden"
               >
                 <Search className="h-4 w-4" />
               </button>
@@ -565,7 +637,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                   type="button"
                   aria-label="Notifications"
                   onClick={() => setNotifOpen((v) => !v)}
-                  className="relative inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                  className="relative inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)] sm:min-h-[36px] sm:min-w-[36px]"
                 >
                   <Bell className="h-4 w-4" />
                   {unreadCount > 0 && (
@@ -626,7 +698,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                 <button
                   type="button"
                   onClick={() => setUserMenuOpen((v) => !v)}
-                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--k-text)] sm:min-h-[36px]"
                 >
                   <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--k-violet-soft)] font-mono text-[11px] font-semibold text-[var(--k-violet)]">
                     WO
@@ -695,27 +767,52 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         <input
           type="text"
           autoFocus
+          aria-label="Command palette search"
           value={paletteQuery}
-          onChange={(e) => setPaletteQuery(e.target.value)}
+          onChange={(e) => {
+            setPaletteQuery(e.target.value);
+            setPaletteIndex(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setPaletteIndex((idx) => (paletteItems.length ? (idx + 1) % paletteItems.length : 0));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setPaletteIndex((idx) =>
+                paletteItems.length ? (idx - 1 + paletteItems.length) % paletteItems.length : 0,
+              );
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              activatePaletteItem(paletteItems[paletteIndex] ?? paletteItems[0]);
+            }
+          }}
           placeholder={t.console.searchPlaceholder}
-          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+          className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
         />
         <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
-          {paletteItems.map((item) => (
-            <button
-              key={`${item.group}-${item.id}`}
-              type="button"
-              onClick={() => {
-                setPaletteOpen(false);
-                setPaletteQuery("");
-                void navigate(item.to);
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[13.5px] text-[var(--k-text)] hover:bg-[var(--k-hover)]"
-            >
-              <span>{item.label}</span>
-              <Badge tone="neutral">{item.group}</Badge>
-            </button>
-          ))}
+          {paletteItems.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--k-border)] px-3 py-4 text-center text-[13px] text-[var(--k-text-muted)]">
+              No matching rooms or routes.
+            </div>
+          ) : (
+            paletteItems.map((item, idx) => {
+              const selected = idx === paletteIndex;
+              return (
+                <button
+                  key={`${item.group}-${item.id}`}
+                  type="button"
+                  onClick={() => activatePaletteItem(item)}
+                  className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] text-[var(--k-text)] hover:bg-[var(--k-hover)] ${
+                    selected ? "bg-[var(--k-hover)]" : ""
+                  }`}
+                >
+                  <span className="truncate">{item.label}</span>
+                  <Badge tone="neutral">{item.group}</Badge>
+                </button>
+              );
+            })
+          )}
         </div>
       </Modal>
 

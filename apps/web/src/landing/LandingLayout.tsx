@@ -200,7 +200,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
       <footer className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
         <div className="mx-auto max-w-[1200px] px-4 py-14 sm:px-6">
           <div className="grid grid-cols-1 gap-10 md:grid-cols-12">
-            <div className="md:col-span-5">
+            <div className="md:col-span-4">
               <KumiroWordmark size={26} />
               <p className="mt-3 max-w-xs text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
                 {t.footer.tagline}
@@ -213,7 +213,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               </div>
             </div>
 
-            <div className="md:col-span-3">
+            <div className="md:col-span-2">
               <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
                 {t.nav.product}
               </div>
@@ -241,7 +241,24 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               </ul>
             </div>
 
-            <div className="md:col-span-4">
+            <div className="md:col-span-3">
+              <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
+                Solutions
+              </div>
+              <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
+                {(["dev", "creator", "commerce", "research", "support", "agency"] as const).map(
+                  (id) => (
+                    <li key={id}>
+                      <Link to={`/for/${id}`} className="hover:text-[var(--k-text)]">
+                        {t.w6.personas[id].title}
+                      </Link>
+                    </li>
+                  ),
+                )}
+              </ul>
+            </div>
+
+            <div className="md:col-span-3">
               <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
                 Legal
               </div>

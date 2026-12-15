@@ -15,6 +15,9 @@ import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
 
 const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
 const W3CollabPage = lazy(() => import("./W3CollabPage"));
+const W6DesignSystemPage = lazy(() => import("./W6DesignSystemPage"));
+const W6WorkspaceHubPage = lazy(() => import("./W6WorkspaceHubPage"));
+const W6PackOnboardingPage = lazy(() => import("./W6PackOnboardingPage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -84,6 +87,46 @@ export default function ConsoleRoutes() {
                 }
               >
                 <W3CollabPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="hub"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading hub…</div>
+                }
+              >
+                <W6WorkspaceHubPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="onboarding-v2"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                    Loading onboarding…
+                  </div>
+                }
+              >
+                <W6PackOnboardingPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="design-system"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                    Loading design system…
+                  </div>
+                }
+              >
+                <W6DesignSystemPage />
               </Suspense>
             }
           />
