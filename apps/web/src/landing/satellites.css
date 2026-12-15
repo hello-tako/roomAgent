@@ -1,0 +1,54 @@
+.v8-support {
+  max-width: 760px;
+  margin: auto;
+  padding: 80px 20px;
+  min-height: 65vh;
+}
+.v8-support > .v8-eyebrow {
+  display: block;
+  margin-top: 20px;
+}
+.v8-support h1 {
+  font-size: clamp(36px, 5vw, 52px);
+  margin: 16px 0;
+  letter-spacing: -0.04em;
+}
+.v8-support p {
+  color: #c2c7d8;
+  line-height: 1.8;
+  margin: 20px 0;
+}
+.v8-support .v8-contact {
+  display: inline-flex;
+  overflow-wrap: anywhere;
+  padding: 16px 20px;
+  border: 1px solid #afa8ff66;
+  border-radius: 14px;
+  color: #afa8ff;
+}
+.v8-support nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin: 28px 0;
+}
+.v8-support nav a {
+  padding: 12px 0;
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}
+.v8-page {
+  min-width: 0;
+}
+.v8-page h1:focus {
+  outline: none;
+}
+.v8-page :is(input, textarea, select) {
+  min-height: 44px;
+}
+.v8-page > .min-h-screen {
+  background: radial-gradient(ellipse at 75% 10%, #afa8ff18, transparent 55%), var(--k-bg);
+}
+.v8-page article {
+  text-wrap: pretty;
+}

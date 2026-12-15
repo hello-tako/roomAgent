@@ -6,7 +6,9 @@ import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { navigateWithTransition } from "../shared/ui";
+import { PageTransition } from "../shared/motion/PageTransition";
 import "./v8.css";
+import "./satellites.css";
 
 export function LandingLayout({ children }: { children: ReactNode }) {
   const { t } = useI18n();
@@ -191,7 +193,9 @@ export function LandingLayout({ children }: { children: ReactNode }) {
         )}
       </header>
 
-      <main className="relative z-0">{children}</main>
+      <main className="relative z-0">
+        <PageTransition focus={location.pathname !== "/"}>{children}</PageTransition>
+      </main>
 
       <footer className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
         <div className="mx-auto max-w-[1200px] px-4 py-14 sm:px-6">
@@ -202,7 +206,10 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                 {t.footer.tagline}
               </p>
               <div className="mt-4 font-mono text-[12px] text-[var(--k-text-muted)]">
-                Contact: <span className="text-[var(--k-text-secondary)]">{SUPPORT_EMAIL}</span>
+                Contact:{" "}
+                <Link to="/support" className="text-[var(--k-text-secondary)]">
+                  Support · {SUPPORT_EMAIL}
+                </Link>
               </div>
             </div>
 
