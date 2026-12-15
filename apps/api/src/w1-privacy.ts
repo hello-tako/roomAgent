@@ -73,7 +73,7 @@ export async function executeOrgDeletion(
   db: D1Database,
   orgId: string,
   nowMs: number = Date.now(),
-  env?: Pick<Env, "ORGANIZATION">,
+  env?: Partial<Pick<Env, "ORGANIZATION" | "ARTIFACTS">>,
 ): Promise<OrgDeletionExecutionResult> {
   if (!isId(orgId, "org")) {
     return {
@@ -261,6 +261,33 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM agent_directory_profiles WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM w3_external_shares WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_artifact_comments WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_artifact_reviews WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_rich_artifacts WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_collab_cursors WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_collab_snapshots WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_collab_documents WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_thread_messages WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w3_message_threads WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(
         `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}'
          WHERE org_id = ? ${guardSql}`,
@@ -287,6 +314,25 @@ export async function executeOrgDeletion(
 
   if (env?.ORGANIZATION) {
     await env.ORGANIZATION.getByName(`org:${orgId}`).revokeAllHumanSessions(orgId);
+  }
+
+  if (env?.ARTIFACTS) {
+    try {
+      const prefix = `w3-media/${orgId}/`;
+      let cursor: string | undefined;
+      for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+        const listed = await env.ARTIFACTS.list(
+          cursor ? { prefix, limit: 500, cursor } : { prefix, limit: 500 },
+        );
+        if (listed.objects.length > 0) {
+          await env.ARTIFACTS.delete(listed.objects.map((obj) => obj.key));
+        }
+        if (!listed.truncated || !listed.cursor) break;
+        cursor = listed.cursor;
+      }
+    } catch {
+      // Best-effort cleanup of W3 R2 media blobs during org deletion.
+    }
   }
 
   return {

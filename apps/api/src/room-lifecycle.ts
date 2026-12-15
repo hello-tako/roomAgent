@@ -233,7 +233,25 @@ async function cleanExternalStores(
   const prefix = `org/${orgId}/project/${roomId}/`;
   const page = await env.ARTIFACTS.list({ prefix, limit: 500 });
   if (page.objects.length) await env.ARTIFACTS.delete(page.objects.map(({ key }) => key));
-  return page.truncated ? cursor : null;
+  const w3MediaRows = await env.DB.prepare(
+    "SELECT id, r2_key FROM w3_rich_artifacts WHERE org_id = ? AND room_id = ? AND r2_key IS NOT NULL LIMIT 501",
+  )
+    .bind(orgId, roomId)
+    .all<{ id: string; r2_key: string }>();
+  const w3Slice = w3MediaRows.results.slice(0, 500);
+  if (w3Slice.length) {
+    await env.ARTIFACTS.delete(w3Slice.map((r) => r.r2_key));
+    if (w3MediaRows.results.length > 500) {
+      await env.DB.batch(
+        w3Slice.map((r) =>
+          env.DB.prepare(
+            "UPDATE w3_rich_artifacts SET r2_key = NULL WHERE org_id = ? AND room_id = ? AND id = ?",
+          ).bind(orgId, roomId, r.id),
+        ),
+      );
+    }
+  }
+  return page.truncated || w3MediaRows.results.length > 500 ? cursor : null;
 }
 
 export async function purgeDeletedRooms(env: Env, nowMs: number) {
@@ -283,8 +301,19 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "room_schedules",
         "sandbox_execution_runs",
       ] as const;
+      const w3ChildTables = [
+        "w3_external_shares",
+        "w3_artifact_comments",
+        "w3_artifact_reviews",
+        "w3_rich_artifacts",
+        "w3_collab_cursors",
+        "w3_collab_snapshots",
+        "w3_collab_documents",
+        "w3_thread_messages",
+        "w3_message_threads",
+      ] as const;
       const batchResults = await env.DB.batch([
-        ...w2ChildTables.map((table) =>
+        ...[...w2ChildTables, ...w3ChildTables].map((table) =>
           env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
             orgId,
             roomId,

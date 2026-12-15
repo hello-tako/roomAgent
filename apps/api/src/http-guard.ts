@@ -28,6 +28,18 @@ export function originDecision(c: GuardContext): OriginDecision {
   const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
   const path = c.req.path;
   if (path === "/billing/plans" && origin === vars.LANDING_ORIGIN && origin) return "match";
+  if (path.startsWith("/v1/shares/")) {
+    const webOrigin = configuredOrigin(c.env);
+    if (
+      (typeof vars.LANDING_ORIGIN === "string" &&
+        vars.LANDING_ORIGIN.length > 0 &&
+        origin === vars.LANDING_ORIGIN) ||
+      (webOrigin !== null && origin === webOrigin)
+    ) {
+      return "match";
+    }
+    return "reject";
+  }
   const allowed =
     path === "/public/waitlist"
       ? vars.LANDING_ORIGIN
@@ -66,7 +78,9 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   const origin = c.req.header("origin") ?? "";
   c.header("access-control-allow-origin", origin);
   c.header("vary", "origin");
-  if (c.req.path !== "/public/waitlist") c.header("access-control-allow-credentials", "true");
+  if (c.req.path !== "/public/waitlist" && !c.req.path.startsWith("/v1/shares/")) {
+    c.header("access-control-allow-credentials", "true");
+  }
   c.header(
     "access-control-allow-headers",
     "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
