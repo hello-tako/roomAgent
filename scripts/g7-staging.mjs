@@ -457,8 +457,7 @@ export function series({ agents, run, samples, source, sender }, human, head) {
         reply_ms,
         reply_p50_ms,
         reply_p95_ms,
-        within_limit:
-          value !== null && replies === samples && done === samples && value < limit_ms,
+        within_limit: value !== null && replies === samples && done === samples && value < limit_ms,
       };
     });
   }
@@ -1157,9 +1156,7 @@ export function renderMarkdownReport(report, meta = {}) {
   } else {
     for (const g of reportGates) {
       const detail =
-        g.error && g.blocker
-          ? `${g.error} (${g.blocker})`
-          : (g.error ?? g.blocker ?? "-");
+        g.error && g.blocker ? `${g.error} (${g.blocker})` : (g.error ?? g.blocker ?? "-");
       lines.push(
         `| ${mdCell(g.gate)} | ${mdCell(g.name)} | ${mdCell(g.status)} | ${mdCell(detail)} |`,
       );
@@ -1182,8 +1179,7 @@ export function renderMarkdownReport(report, meta = {}) {
     }
     lines.push("", "| Platform | Status | Skip Reason |", "| --- | --- | --- |");
     for (const p of providers) {
-      const status =
-        ev[p] === "SKIPPED" ? "SKIPPED" : ev[p] === true ? "pass" : "not_verified";
+      const status = ev[p] === "SKIPPED" ? "SKIPPED" : ev[p] === true ? "pass" : "not_verified";
       const skipReason = ev.skip_reasons?.[p] ?? "-";
       lines.push(`| ${p} | ${status} | ${mdCell(skipReason)} |`);
     }
@@ -1207,7 +1203,9 @@ export function renderMarkdownReport(report, meta = {}) {
       const seenP95 = m.seen_p95_ms ?? m.p95_ms ?? "-";
       const replyP50 = m.reply_p50_ms ?? "-";
       const replyP95 = m.reply_p95_ms ?? "-";
-      const done = Array.isArray(m.seen_ms) ? `${m.done ?? 0}/${m.seen_ms.length}` : (m.done ?? "-");
+      const done = Array.isArray(m.seen_ms)
+        ? `${m.done ?? 0}/${m.seen_ms.length}`
+        : (m.done ?? "-");
       const within = m.within_limit ? "yes" : "no";
       lines.push(
         `| ${mdCell(m.mode)} | ${mdCell(m.limit_ms)} | ${mdCell(seenP50)} | ${mdCell(seenP95)} | ${mdCell(replyP50)} | ${mdCell(replyP95)} | ${mdCell(done)} | ${within} |`,
@@ -1376,7 +1374,7 @@ if (
   (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)
 ) {
   const args = process.argv.slice(2);
-  let opts = {};
+  let opts;
   try {
     opts = options(args);
   } catch {

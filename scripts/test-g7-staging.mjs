@@ -1654,8 +1654,7 @@ function withSpecialistRoutes(baseMock, drafts, opts = {}) {
         });
       }
       if (action === "calendar") {
-        const status =
-          opts.calendarFault ?? (version.approved_by ? "published" : "draft");
+        const status = opts.calendarFault ?? (version.approved_by ? "published" : "draft");
         return json({
           title: a.title,
           version,
@@ -1740,7 +1739,10 @@ test("--await-human-approval seeds, verifies sync + negative pre-approval gates,
   assert.match(md, /\| live_sync \| true \|/);
 
   for (const [faultKind, patch] of [
-    ["seed_pre_approval_fountain", (p) => p.endsWith("/fountain") && text("Title: leaked\n\n", "text/plain")],
+    [
+      "seed_pre_approval_fountain",
+      (p) => p.endsWith("/fountain") && text("Title: leaked\n\n", "text/plain"),
+    ],
     [
       "seed_pre_approval_calendar",
       (p) =>
@@ -1770,7 +1772,11 @@ test("--await-human-approval seeds, verifies sync + negative pre-approval gates,
         return globalThis.Response.json({ error: { code: "APPROVAL_REQUIRED" } }, { status: 409 });
       return orig(path, options);
     };
-    const res = await collect(seedEnv, faulty.io, ["--gates=4", "--seed", "--await-human-approval"]);
+    const res = await collect(seedEnv, faulty.io, [
+      "--gates=4",
+      "--seed",
+      "--await-human-approval",
+    ]);
     assert.equal(res.gates[0].status, "failed", faultKind);
     assert.equal(res.gates[0].error, faultKind);
     assert.equal(faulty.approvals.length, 0);

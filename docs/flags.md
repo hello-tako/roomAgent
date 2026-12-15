@@ -10,19 +10,19 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 
 ## Flag hiện có (V6–V8)
 
-| Flag | Phạm vi | Mặc định Prod | Mô tả |
-| --- | --- | --- | --- |
-| `V7_GATEWAY_ENABLED` | API Worker & RoomDO | `"0"` | Bật Universal Gateway (Bot PAT, delivery receipts, presence, SSE, push targets, hosted runner BYOK, chat bridges, ops/specialist routes). |
-| `V7_DAILY_SUMMARIES_ENABLED` | API Worker / Cron | `"0"` | Bật sinh tóm tắt phòng tự động hằng ngày. |
-| `OAUTH_ENABLED` | API Worker | `"1"` (sau triển khai OAuth) | Cho phép đăng nhập GitHub/Google OAuth và cấp pending login workspace. |
-| `EMAIL_OTP_ENABLED` | API Worker | `"0"` | Cho phép gửi mã xác thực OTP qua email (tắt khi chưa cấu hình nhà cung cấp email gửi đi). |
-| `BILLING_ENABLED` | API Worker | `"1"` | Bật luồng thanh toán và webhook Dodo Merchant of Record. |
-| `PRICING_PUBLIC` | API Worker | `"1"` | Công khai bảng giá Free / Pro `$8/$80` / Team `$20/$200`. |
-| `BILLING_OVERAGE_ENABLED` | API Worker | `"0"` | Cho phép tính phí vượt hạn mức (chỉ mở sau khi owner duyệt Phần D-3). |
-| `LOCAL_FIXTURE_ENABLED` | API Worker | `"0"` | Bật endpoint bootstrap fixture cục bộ (`/local/product-fixture`); luôn TẮT trên staging và prod. |
-| `VITE_V7_UI_ENABLED` | Console (`apps/web`) | `"0"` | Bật giao diện Studio V7 (`Connect`, `Room`, `Artifacts`) tại `/app/rooms/*`. |
-| `VITE_ENABLE_SIGNUP` | Landing / Web build | `"false"` | Cho phép mở CTA đăng ký công khai trên trang landing. |
-| `VITE_EMAIL_AUTH` | Console (`apps/web`) | `"false"` | Hiện form đăng nhập Email OTP trên Console UI. |
+| Flag                         | Phạm vi              | Mặc định Prod                | Mô tả                                                                                                                                     |
+| ---------------------------- | -------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `V7_GATEWAY_ENABLED`         | API Worker & RoomDO  | `"0"`                        | Bật Universal Gateway (Bot PAT, delivery receipts, presence, SSE, push targets, hosted runner BYOK, chat bridges, ops/specialist routes). |
+| `V7_DAILY_SUMMARIES_ENABLED` | API Worker / Cron    | `"0"`                        | Bật sinh tóm tắt phòng tự động hằng ngày.                                                                                                 |
+| `OAUTH_ENABLED`              | API Worker           | `"1"` (sau triển khai OAuth) | Cho phép đăng nhập GitHub/Google OAuth và cấp pending login workspace.                                                                    |
+| `EMAIL_OTP_ENABLED`          | API Worker           | `"0"`                        | Cho phép gửi mã xác thực OTP qua email (tắt khi chưa cấu hình nhà cung cấp email gửi đi).                                                 |
+| `BILLING_ENABLED`            | API Worker           | `"1"`                        | Bật luồng thanh toán và webhook Dodo Merchant of Record.                                                                                  |
+| `PRICING_PUBLIC`             | API Worker           | `"1"`                        | Công khai bảng giá Free / Pro `$8/$80` / Team `$20/$200`.                                                                                 |
+| `BILLING_OVERAGE_ENABLED`    | API Worker           | `"0"`                        | Cho phép tính phí vượt hạn mức (chỉ mở sau khi owner duyệt Phần D-3).                                                                     |
+| `LOCAL_FIXTURE_ENABLED`      | API Worker           | `"0"`                        | Bật endpoint bootstrap fixture cục bộ (`/local/product-fixture`); luôn TẮT trên staging và prod.                                          |
+| `VITE_V7_UI_ENABLED`         | Console (`apps/web`) | `"0"`                        | Bật giao diện Studio V7 (`Connect`, `Room`, `Artifacts`) tại `/app/rooms/*`.                                                              |
+| `VITE_ENABLE_SIGNUP`         | Landing / Web build  | `"false"`                    | Cho phép mở CTA đăng ký công khai trên trang landing.                                                                                     |
+| `VITE_EMAIL_AUTH`            | Console (`apps/web`) | `"false"`                    | Hiện form đăng nhập Email OTP trên Console UI.                                                                                            |
 
 ## Flag mới (Đợt W0)
 

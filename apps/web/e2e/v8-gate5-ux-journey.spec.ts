@@ -68,6 +68,10 @@ test.describe.serial("Gate 5 full UX journey across 5 viewports", () => {
   });
 
   test.afterAll(() => {
+    // Only overwrite the tracked manifest when all 5 viewports completed cleanly;
+    // partial/filtered `--grep` runs leave existing manifest entries intact.
+    const expectedCount = VIEWPORTS.length * 5;
+    if (recordedScreenshots.length < expectedCount) return;
     const viewportOrder = new Map<number, number>(VIEWPORTS.map((v, idx) => [v, idx]));
     const sorted = [...recordedScreenshots].sort(
       (a, b) =>

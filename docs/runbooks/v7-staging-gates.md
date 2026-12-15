@@ -2,6 +2,7 @@
 
 > [!CAUTION]
 > **CHỈ CHẠY TRÊN STAGING (`STAGING ONLY`) — TUYỆT ĐỐI KHÔNG CHẠY TRÊN PRODUCTION!**
+>
 > - Endpoint hợp lệ duy nhất cho runbook này:
 >   - API: `https://api-staging.kumiro.dev`
 >   - Console: `https://console-staging.kumiro.dev`
@@ -12,6 +13,7 @@
 Runbook này hướng dẫn **Hark** (hoặc người vận hành được cấp quyền) chạy trọn bộ **5 cổng V7** (`Gate 1` → `Gate 5`) end-to-end trên **staging** bằng bộ công cụ W0 mà **không cần sửa bất kỳ dòng code nào**.
 
 Tham chiếu liên quan:
+
 - Ma trận tương thích & quy tắc đo: [`docs/v7/agent-compat.md`](../v7/agent-compat.md)
 - Kết nối Hark & các transport: [`docs/v7/connect-hark.md`](../v7/connect-hark.md)
 - Rollout & rollback production: [`docs/runbooks/kumiro-v7-prod-rollout.md`](kumiro-v7-prod-rollout.md)
@@ -122,6 +124,7 @@ export G7_REVIEWER_TOKEN="<REVIEWER_SESSION_TOKEN>"
 ```
 
 Kiểm tra nhanh biến bắt buộc trước khi tiếp tục:
+
 ```bash
 test "$G7_OBSERVE" = "staging" && test "$G7_API_URL" = "https://api-staging.kumiro.dev" && echo "Staging target locked"
 ```
@@ -131,11 +134,13 @@ test "$G7_OBSERVE" = "staging" && test "$G7_API_URL" = "https://api-staging.kumi
 ## 3. Khởi động cả 4 Agent Staging (`g7-agents`)
 
 1. **Mở một terminal riêng** (nạp cùng bộ biến môi trường ở Mục 2, giữ tiến trình chạy suốt quá trình Gate 1–4):
+
    ```bash
    node scripts/g7-agents/index.mjs up --provision-missing --ensure-members
    ```
+
    Lệnh này thực hiện:
-   - `--provision-missing`: tự tạo những employee chưa có (tiền tố tên `g7-agents-*`) cho 4 mode (`push`, `stream`, `hosted_runner`, `bridge`).
+   - `--provision-missing`: tự tạo những employee chưa có (`g7-<mode>-<run_suffix>`, Bot PAT mang tiền tố `g7-agents-*`) cho 4 mode (`push`, `stream`, `hosted_runner`, `bridge`).
    - `--ensure-members`: tự động thêm cả 4 agent vào `G7_ROOM_ID`.
    - Bật đồng thời 4 transport:
      - **`push`**: lắng nghe webhook local nhận đẩy từ `G7_PUSH_PUBLIC_URL`, đăng ký `POST /orgs/$G7_ORG_ID/agents/$G7_PUSH_ID/push-targets`, xác thực `X-Kumiro-Signature-256`, ACK `seen` → `working` → `done` và reply kèm `reply_to_seq`.
@@ -168,6 +173,7 @@ Mục tiêu: chứng minh tất cả client (Coding MCP, OAuth Connector, REST B
 ### 4.1. Đăng shared marker `G7-$G7_RUN` từ các client
 
 1. **REST Bot PAT (`G7_PAT`, thuộc `G7_PUSH_ID`) & Hark:**
+
    ```bash
    curl -fsS -X POST "$G7_API_URL/v1/rooms/$G7_ROOM_ID/messages" \
      -H "Authorization: Bearer $G7_PAT" \
@@ -175,7 +181,8 @@ Mục tiêu: chứng minh tất cả client (Coding MCP, OAuth Connector, REST B
      -H "X-Idempotency-Key: g7-pat-$G7_RUN" \
      -d "{\"text\":\"G7-$G7_RUN\"}"
    ```
-   *(Nếu Hark chạy dưới một Bot PAT riêng, cho Hark gọi cùng endpoint trên hoặc tool gửi tin của Hark với nội dung chính xác `G7-$G7_RUN`.)*
+
+   _(Nếu Hark chạy dưới một Bot PAT riêng, cho Hark gọi cùng endpoint trên hoặc tool gửi tin của Hark với nội dung chính xác `G7-$G7_RUN`.)_
 
 2. **Coding MCP (`G7_STREAM_ID` / `G7_MCP_TOKEN`):**
    - Từ client MCP (Claude Code / Codex CLI / Gemini CLI nối `https://api-staging.kumiro.dev/mcp` hoặc phiên `G7_MCP_TOKEN`), gọi tool `room_say`:
@@ -207,9 +214,11 @@ node scripts/g7-staging.mjs --gates=1 \
   --json-out=/tmp/g7-reports/gate1.json \
   --markdown-out=/tmp/g7-reports/gate1.md
 ```
-*(Bỏ `--skip-reason=...` cho nền tảng nào đã cấu hình bridge thật; nếu chưa cấu hình cả 3, truyền đủ 3 cờ `--skip-reason` cho `telegram`, `slack`, `discord`. Lưu ý: lý do skip phải dài `3–120` ký tự, không chứa `"undefined"` hay giá trị secret; đường dẫn `--json-out` / `--markdown-out` phải nằm ngoài `scripts/`, `migrations/`, `apps/`.)*
+
+_(Bỏ `--skip-reason=...` cho nền tảng nào đã cấu hình bridge thật; nếu chưa cấu hình cả 3, truyền đủ 3 cờ `--skip-reason` cho `telegram`, `slack`, `discord`. Lưu ý: lý do skip phải dài `3–120` ký tự, không chứa `"undefined"` hay giá trị secret; đường dẫn `--json-out` / `--markdown-out` phải nằm ngoài `scripts/`, `migrations/`, `apps/`.)_
 
 Xác nhận trong `/tmp/g7-reports/gate1.json`:
+
 - `evidence.discovery === true`
 - `evidence.pat_read === true`
 - `evidence.coding === true`
@@ -322,6 +331,7 @@ node scripts/g7-staging.mjs --gates=3 \
   --json-out=/tmp/g7-reports/gate3.json \
   --markdown-out=/tmp/g7-reports/gate3.md
 ```
+
 Xác nhận tất cả kiểm tra tự động trong `evidence` đều `true`: `board_dependency`, `search`, `board_audit`, `room_usage`, `runner_approval`, `notification_preferences`. (Hoàn tất thêm phần checklist thủ công theo `docs/v7/agent-compat.md`: chuyển trạng thái task, phân quyền role phòng, cô lập tenant, summary, template, export, archive/restore.)
 
 ---
@@ -345,6 +355,7 @@ node scripts/g7-staging.mjs --gates=4 --seed --await-human-approval \
 ```
 
 Những gì Pha A thực hiện:
+
 - Tạo 3 artifact không chứa dữ liệu nhạy cảm (`placeholder-$G7_RUN-screenwriting`, `placeholder-$G7_RUN-design`, `placeholder-$G7_RUN-content`), mỗi artifact có 2 region do 2 author (`G7_AUTHOR1_ID`, `G7_AUTHOR2_ID`) lần lượt giữ lease → gửi proposal → nhả lease → human accept → author 1 submit `version 1` → QA reviewer (`G7_REVIEWER_ID`) chấm `PASS`.
 - Kiểm tra handshake đồng bộ CRDT `/sync` (`POST .../ops/artifacts/:id/sync`).
 - Kiểm tra **trạng thái trước duyệt (negative pre-approval)**:
@@ -353,6 +364,7 @@ Những gì Pha A thực hiện:
 - Tạm dừng trước bước `/approve` để chờ người vận hành thật review và duyệt trên Staging Console UI.
 
 Lấy 3 Artifact ID vừa tạo từ báo cáo Pha A:
+
 ```bash
 jq '.gates[] | select(.gate==4) | .evidence.seeded' /tmp/g7-reports/gate4-phase-a.json
 ```
@@ -402,6 +414,7 @@ node scripts/g7-staging.mjs --gates=4 --verify-specialist \
 ```
 
 Kiểm tra trong `/tmp/g7-reports/gate4-phase-c.json` rằng Gate 4 trả **`status: "pass"`**:
+
 - Xác nhận human approval (`approved_by` là `usr_` active khác `reviewed_by`, `actor_id`, `contributors`; `approved_role` là `owner` hoặc `approver`).
 - `/fountain` trả kịch bản Fountain hợp lệ (`200 text/plain`).
 - `/board` trả đủ 2 card kèm ảnh PNG và attachment `placeholder-brief.txt`.
@@ -412,6 +425,7 @@ Kiểm tra trong `/tmp/g7-reports/gate4-phase-c.json` rằng Gate 4 trả **`sta
 ## 7. Gate 2 & Chạy đầy đủ cả 5 Gate (`Full 5-Gate Run`)
 
 > [!WARNING]
+>
 > - `G7_SEND="$G7_ROOM_ID/$G7_RUN"` sẽ chủ động `POST` `G7_SAMPLES` (mặc định `30`) tin nhắn thử `G7 $G7_RUN <n> @<push> @<stream> @<runner> @<bridge>` cách nhau **30 giây/mẫu** (~15 phút cho 30 mẫu). Mỗi mẫu có thể gọi model BYOK thật và đẩy tin ra bridge ngoài.
 > - **Không gửi trùng `G7_RUN`:** nếu bạn đã chạy `G7_SEND` với một `G7_RUN` trước đó, lần chạy lại với cùng `G7_RUN` sẽ lỗi `stimulus_mismatch` (do `x-idempotency-key` bị trùng). Nếu cần chạy lại Gate 2, phải đổi `G7_RUN` mới và chuẩn bị lại dữ liệu Gate 1 & Gate 3 cho `G7_RUN` mới (giữ 3 ID artifact Gate 4 hoặc seed mới).
 > - Không đặt `G7_SENDER_ID` hoặc `G7_SOURCE_BRIDGE_ID` khi đã đặt `G7_SEND`. Giữ phòng thử yên tĩnh để không chạm ngưỡng **3 runs/phút/phòng** của Hosted Runner.
@@ -429,21 +443,24 @@ G7_SEND="$G7_ROOM_ID/$G7_RUN" G7_SAMPLES=30 \
   --json-out=/tmp/g7-reports/full-5gates.json \
   --markdown-out=/tmp/g7-reports/full-5gates.md
 ```
-*(Điều chỉnh `--skip-reason=...` đúng với các chat platform chưa cấu hình trên staging.)*
+
+_(Điều chỉnh `--skip-reason=...` đúng với các chat platform chưa cấu hình trên staging.)_
 
 Lưu ý trình tự thực thi bên trong `scripts/g7-staging.mjs`:
+
 - Script luôn kiểm tra Gate `1`, `3`, `4`, `5` trước rồi mới chạy Gate `2`. Nếu có bất kỳ gate nào trước đó bị `failed`, script tự chặn không gửi tin Gate 2 (`send_preflight_failed`).
 
 ### 7.2. Giải thích chỉ số & tiêu chí nghiệm thu Gate 2 (`seen p50/p95` & `reply p50/p95`)
 
 Trên mỗi trong 4 mode (`push`, `stream`, `hosted_runner`, `bridge`), báo cáo đo đủ `30` mẫu từ giờ máy chủ:
 
-| Chỉ số | Định nghĩa đo lường | Ngưỡng đạt (`Acceptance Criteria`) |
-| --- | --- | --- |
-| **`seen_p50_ms` / `seen_p95_ms`** | Thời gian từ `message.created.data.at` của trigger đến event `delivery.updated` đầu tiên có `status: "seen"` khớp `target_seq`, `target_event_id`, `employee_id`. | - `push`, `stream`, `hosted_runner`: **`seen_p95_ms <= 10000`** (`scripts/g7-staging.mjs` kiểm tra nghiêm ngặt `seen_p95_ms < 10000` ms)<br>- `bridge`: **`seen_p95_ms <= 15000`** (`scripts/g7-staging.mjs` kiểm tra nghiêm ngặt `seen_p95_ms < 15000` ms)<br>- Không có mẫu nào thiếu `seen` hoặc `timeout_seen`. |
-| **`reply_p50_ms` / `reply_p95_ms`** (`reply_ms`) | Thời gian từ trigger đến `message.created` phản hồi đầu tiên của agent (`reply_to_seq` với `push`/`stream`/`hosted_runner`, `hrun_<seq>_<emp16>` với `hosted_runner`, `brg_<seq>_<emp12>` với `bridge`), kèm `delivery.updated` `status: "done"`. | - **30/30** mẫu có `reply` và `done` trong hạn **30.000 ms/mẫu** (`replies === 30`, `done === 30`).<br>- Mọi mẫu có trạng thái `ok`/`slow` hợp lệ (không `timeout_*`, `failed`, `missing_seen`, `incomplete`). |
+| Chỉ số                                           | Định nghĩa đo lường                                                                                                                                                                                                                               | Ngưỡng đạt (`Acceptance Criteria`)                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`seen_p50_ms` / `seen_p95_ms`**                | Thời gian từ `message.created.data.at` của trigger đến event `delivery.updated` đầu tiên có `status: "seen"` khớp `target_seq`, `target_event_id`, `employee_id`.                                                                                 | - `push`, `stream`, `hosted_runner`: **`seen_p95_ms <= 10000`** (`scripts/g7-staging.mjs` kiểm tra nghiêm ngặt `seen_p95_ms < 10000` ms)<br>- `bridge`: **`seen_p95_ms <= 15000`** (`scripts/g7-staging.mjs` kiểm tra nghiêm ngặt `seen_p95_ms < 15000` ms)<br>- Không có mẫu nào thiếu `seen` hoặc `timeout_seen`. |
+| **`reply_p50_ms` / `reply_p95_ms`** (`reply_ms`) | Thời gian từ trigger đến `message.created` phản hồi đầu tiên của agent (`reply_to_seq` với `push`/`stream`/`hosted_runner`, `hrun_<seq>_<emp16>` với `hosted_runner`, `brg_<seq>_<emp12>` với `bridge`), kèm `delivery.updated` `status: "done"`. | - **30/30** mẫu có `reply` và `done` trong hạn **30.000 ms/mẫu** (`replies === 30`, `done === 30`).<br>- Mọi mẫu có trạng thái `ok`/`slow` hợp lệ (không `timeout_*`, `failed`, `missing_seen`, `incomplete`).                                                                                                      |
 
 Đọc báo cáo tổng hợp tại `/tmp/g7-reports/full-5gates.md` và `/tmp/g7-reports/full-5gates.json`:
+
 - **Gate 2** và **Gate 4** (`--verify-specialist`) đạt `status: "pass"`.
 - **Gate 1**, **Gate 3**, **Gate 5**: toàn bộ probe tự động trong `evidence` đạt `true`; trạng thái `blocked` giữ lại chỉ nhắc hoàn tất bằng chứng thủ công/browser kèm theo (onboarding từng client thật, outbound chat, A2A `task_id`, Playwright V8 ở Mục 8).
 
@@ -452,9 +469,11 @@ Trên mỗi trong 4 mode (`push`, `stream`, `hosted_runner`, `bridge`), báo cá
 ## 8. Gate 5 — Kiểm tra UX Playwright (`375 / 390 / 430 / 768 / 1280` & a11y/axe)
 
 1. **Chạy bộ kiểm tra Playwright V8 (5 kích thước màn hình + WCAG 2.2 AA / axe check):**
+
    ```bash
    pnpm --filter @ai-company/web exec playwright test --config playwright.v8.config.ts
    ```
+
    Kiểm tra các yêu cầu được xác minh bởi `apps/web/playwright.v8.config.ts`:
    - Bao phủ đủ **5 viewport**: `375`, `390`, `430`, `768`, `1280` px (`document.documentElement.scrollWidth === width` / không tràn ngang ở bất kỳ màn hình nào).
    - Kiểm tra **a11y / axe check** (`apps/web/e2e/a11y-audit.ts`, ghi vào `artifacts/w0/manifest.json`): `a11y.serious_or_critical === 0`.
@@ -483,10 +502,12 @@ Trên mỗi trong 4 mode (`push`, `stream`, `hosted_runner`, `bridge`), báo cá
    - Quay lại terminal đang chạy `node scripts/g7-agents/index.mjs up ...` và nhấn **`Ctrl+C`**, chờ tiến trình thoát gọn.
 
 2. **Thu hồi toàn bộ tài nguyên tạm của đợt đo:**
+
    ```bash
    node scripts/g7-agents/index.mjs revoke
    ```
-   *(Nếu muốn thu hồi toàn bộ credential đang hoạt động của các agent đã cấu hình kể cả từ phiên trước, chạy thêm `--all-agent-credentials`: `node scripts/g7-agents/index.mjs revoke --all-agent-credentials`.)*
+
+   _(Nếu muốn thu hồi toàn bộ credential đang hoạt động của các agent đã cấu hình kể cả từ phiên trước, chạy thêm `--all-agent-credentials`: `node scripts/g7-agents/index.mjs revoke --all-agent-credentials`.)_
    Lệnh này thu hồi trên server các Bot PAT `g7-agents-*`, push targets, runtime sessions, xóa/gỡ cấu hình Hosted BYOK Runner và dọn sạch thư mục tạm `0o700` trong `os.tmpdir()`.
 
 3. **Xác minh không còn bất kỳ tài nguyên `g7-agents-*` hay BYOK key hoạt động trong staging D1 (`kumiro-db`):**
@@ -525,17 +546,17 @@ Trên mỗi trong 4 mode (`push`, `stream`, `hosted_runner`, `bridge`), báo cá
 
 ## 10. Ma trận xử lý lỗi thường gặp trên Staging (`Troubleshooting Matrix`)
 
-| Lỗi / Mã lỗi | Nguyên nhân gốc | Cách khắc phục |
-| --- | --- | --- |
-| `FEATURE_DISABLED` / HTTP `404` ở `/v1/openapi.json` hoặc `/ops/*` | `V7_GATEWAY_ENABLED` chưa đặt `"1"` trên staging Worker `kumiro-staging`. | Kiểm tra `"V7_GATEWAY_ENABLED": "1"` trong `apps/api/wrangler.kumiro.staging.jsonc` và deploy lại bằng `wrangler deploy --config apps/api/wrangler.kumiro.staging.jsonc`. Không chỉnh trên Dashboard. |
-| `set_G7_OBSERVE` / `invalid_G7_API_URL` / `invalid_org_or_room` | Thiếu `G7_OBSERVE=staging`, `G7_API_URL` không khớp chính xác `https://api-staging.kumiro.dev` (ví dụ dư `/` cuối), hoặc `G7_ORG_ID`/`G7_ROOM_ID` sai định dạng `org_`/`room_` + 32 hex. | Export lại đúng template ở Mục 2 và kiểm tra `env | grep ^G7_`. |
-| `HTTPS_REQUIRED` / `SSRF_BLOCKED_HOST` / `SSRF_BLOCKED_PRIVATE_IP` / `SSRF_BLOCKED_RESOLVED_PRIVATE_IP` / `no_push_target` | `G7_PUSH_PUBLIC_URL` dùng `http://`, `localhost`, `127.0.0.1`, private IP, hoặc wildcard DNS (`.nip.io`, `.sslip.io`, `.localtest.me`). | Dùng tunnel HTTPS công khai hợp lệ (`cloudflared tunnel --url http://127.0.0.1:<PORT>`), cập nhật `G7_PUSH_PUBLIC_URL`, rồi chạy lại `g7-agents up`. |
-| `identity_mismatch` / `bot_pat_membership` / `oauth_access_membership` / `invalid_or_reused_agents` | Dùng trùng `emp_` giữa 4 mode, `G7_OAUTH_TOKEN` gắn với 1 trong 4 agent mode (phải là employee thứ 5), `G7_PAT` không thuộc `G7_PUSH_ID`, hoặc agent chưa join `G7_ROOM_ID`. | Đảm bảo 4 mode agent là 4 `emp_` khác nhau + connector là `emp_` thứ 5, tất cả đều là member active trong `G7_ROOM_ID`. |
-| `missing_shared_messages` / `telegram_inbound` / `slack_inbound` / `discord_inbound` | Thiếu tin nhắn `G7-$G7_RUN` trong 100 sự kiện gần nhất từ một client hoặc bridge chưa skip. | Gửi lại chính xác `G7-$G7_RUN` từ client/kênh còn thiếu, hoặc thêm `--skip-reason=<platform>:<reason>` cho nền tảng chưa cấu hình. |
-| `RATE_LIMITED` / `timeout_seen` / `timeout_reply` ở Gate 2 | Phòng có tin nhắn khác làm vượt giới hạn Hosted Runner (`3 runs/min` mỗi phòng), tunnel/agent bị ngắt giữa chừng, hoặc `g7-agents up` bị treo. | Giữ phòng thử yên tĩnh suốt 15 phút chạy Gate 2, kiểm tra `node scripts/g7-agents/index.mjs status` và kết nối tunnel, sau đó chạy lại với `G7_RUN` mới. |
-| `BUDGET_EXCEEDED` / `room_budget_exceeded` / `missing_runner_approval` / `approval_required` | `monthly_budget_cents` đã chạm trần, chưa chạy 1 lượt duyệt `runner` ở Gate 3, hoặc quên nâng `approval_threshold_cents` sau Gate 3 khiến 30 mẫu Gate 2 bị dừng chờ duyệt. | Kiểm tra `/ops/budget` và `/ops/usage`; duyệt 1 lượt runner ở Gate 3 rồi nâng `approval_threshold_cents` (ví dụ `500`) trước khi chạy Gate 2. |
-| `RUNNER_ENCRYPTION_NOT_CONFIGURED` / `ENCRYPTION_KEY_REQUIRED` (HTTP `503`) | Worker `kumiro-staging` thiếu secret `WEBHOOK_ENCRYPTION_KEY` (>= 16 ký tự). | Bổ sung secret `WEBHOOK_ENCRYPTION_KEY` cho Worker `kumiro-staging` qua Wrangler secret (không commit vào git). |
-| `APPROVAL_REQUIRED` (HTTP `409` trên `/fountain`) hoặc `draft` trên `/calendar` ở Gate 4 Pha C | Chưa duyệt đủ 3 artifact trên Console UI (Pha B), chưa gọi `/publish` cho các region của `content`, hoặc người duyệt trùng tác giả/reviewer. | Mở Console staging tab `Artifacts` (`Sản phẩm`), duyệt cả 3 bản bằng tài khoản `owner`/`approver` tách biệt, gọi `/publish` cho `content`, rồi chạy lại `--gates=4 --verify-specialist`. |
-| `seed_title_in_use` / `invalid_G7_SEED` / `stimulus_mismatch` | Dùng lại `G7_RUN` đã seed hoặc đã `G7_SEND` trước đó, hoặc chưa `unset` các biến `G7_*_ID` của artifact trước khi chạy `--seed`. | Đổi `G7_RUN` mới, chạy `unset G7_SCREENWRITING_ID G7_DESIGN_ID G7_CONTENT_ID`, cập nhật `export G7_SEED="$G7_ROOM_ID/$G7_RUN"` rồi seed lại. |
-| `missing_v7_build` ở Gate 5 hoặc lỗi viewport/a11y Playwright | Console staging chưa build với `VITE_V7_UI_ENABLED="1"` (đang trả HTML V6), hoặc lỗi tràn ngang / a11y ở 1 trong 5 kích thước `375/390/430/768/1280`. | Xác nhận build `apps/web` cho staging có `VITE_V7_UI_ENABLED="1"`; đọc chi tiết báo cáo Playwright tại `apps/web/test-results/v8` và kiểm tra lại viewport bị lỗi. |
-| `http_401` / `request_or_decode_error` (redirect `302` tới trang Access) | `G7_HUMAN_TOKEN` hết hạn hoặc endpoint staging bị Cloudflare Access chặn redirect (`scripts/g7-staging.mjs` đặt `redirect: "error"`). | Làm mới `G7_HUMAN_TOKEN` trên staging hoặc dùng phiên/chính sách Access hợp lệ cho `api-staging.kumiro.dev`. |
+| Lỗi / Mã lỗi                                                                                                               | Nguyên nhân gốc                                                                                                                                                                          | Cách khắc phục                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FEATURE_DISABLED` / HTTP `404` ở `/v1/openapi.json` hoặc `/ops/*`                                                         | `V7_GATEWAY_ENABLED` chưa đặt `"1"` trên staging Worker `kumiro-staging`.                                                                                                                | Kiểm tra `"V7_GATEWAY_ENABLED": "1"` trong `apps/api/wrangler.kumiro.staging.jsonc` và deploy lại bằng `wrangler deploy --config apps/api/wrangler.kumiro.staging.jsonc`. Không chỉnh trên Dashboard. |
+| `set_G7_OBSERVE` / `invalid_G7_API_URL` / `invalid_org_or_room`                                                            | Thiếu `G7_OBSERVE=staging`, `G7_API_URL` không khớp chính xác `https://api-staging.kumiro.dev` (ví dụ dư `/` cuối), hoặc `G7_ORG_ID`/`G7_ROOM_ID` sai định dạng `org_`/`room_` + 32 hex. | Export lại đúng template ở Mục 2 và kiểm tra `env                                                                                                                                                     | grep ^G7_`. |
+| `HTTPS_REQUIRED` / `SSRF_BLOCKED_HOST` / `SSRF_BLOCKED_PRIVATE_IP` / `SSRF_BLOCKED_RESOLVED_PRIVATE_IP` / `no_push_target` | `G7_PUSH_PUBLIC_URL` dùng `http://`, `localhost`, `127.0.0.1`, private IP, hoặc wildcard DNS (`.nip.io`, `.sslip.io`, `.localtest.me`).                                                  | Dùng tunnel HTTPS công khai hợp lệ (`cloudflared tunnel --url http://127.0.0.1:<PORT>`), cập nhật `G7_PUSH_PUBLIC_URL`, rồi chạy lại `g7-agents up`.                                                  |
+| `identity_mismatch` / `bot_pat_membership` / `oauth_access_membership` / `invalid_or_reused_agents`                        | Dùng trùng `emp_` giữa 4 mode, `G7_OAUTH_TOKEN` gắn với 1 trong 4 agent mode (phải là employee thứ 5), `G7_PAT` không thuộc `G7_PUSH_ID`, hoặc agent chưa join `G7_ROOM_ID`.             | Đảm bảo 4 mode agent là 4 `emp_` khác nhau + connector là `emp_` thứ 5, tất cả đều là member active trong `G7_ROOM_ID`.                                                                               |
+| `missing_shared_messages` / `telegram_inbound` / `slack_inbound` / `discord_inbound`                                       | Thiếu tin nhắn `G7-$G7_RUN` trong 100 sự kiện gần nhất từ một client hoặc bridge chưa skip.                                                                                              | Gửi lại chính xác `G7-$G7_RUN` từ client/kênh còn thiếu, hoặc thêm `--skip-reason=<platform>:<reason>` cho nền tảng chưa cấu hình.                                                                    |
+| `RATE_LIMITED` / `timeout_seen` / `timeout_reply` ở Gate 2                                                                 | Phòng có tin nhắn khác làm vượt giới hạn Hosted Runner (`3 runs/min` mỗi phòng), tunnel/agent bị ngắt giữa chừng, hoặc `g7-agents up` bị treo.                                           | Giữ phòng thử yên tĩnh suốt 15 phút chạy Gate 2, kiểm tra `node scripts/g7-agents/index.mjs status` và kết nối tunnel, sau đó chạy lại với `G7_RUN` mới.                                              |
+| `BUDGET_EXCEEDED` / `room_budget_exceeded` / `missing_runner_approval` / `approval_required`                               | `monthly_budget_cents` đã chạm trần, chưa chạy 1 lượt duyệt `runner` ở Gate 3, hoặc quên nâng `approval_threshold_cents` sau Gate 3 khiến 30 mẫu Gate 2 bị dừng chờ duyệt.               | Kiểm tra `/ops/budget` và `/ops/usage`; duyệt 1 lượt runner ở Gate 3 rồi nâng `approval_threshold_cents` (ví dụ `500`) trước khi chạy Gate 2.                                                         |
+| `RUNNER_ENCRYPTION_NOT_CONFIGURED` / `ENCRYPTION_KEY_REQUIRED` (HTTP `503`)                                                | Worker `kumiro-staging` thiếu secret `WEBHOOK_ENCRYPTION_KEY` (>= 16 ký tự).                                                                                                             | Bổ sung secret `WEBHOOK_ENCRYPTION_KEY` cho Worker `kumiro-staging` qua Wrangler secret (không commit vào git).                                                                                       |
+| `APPROVAL_REQUIRED` (HTTP `409` trên `/fountain`) hoặc `draft` trên `/calendar` ở Gate 4 Pha C                             | Chưa duyệt đủ 3 artifact trên Console UI (Pha B), chưa gọi `/publish` cho các region của `content`, hoặc người duyệt trùng tác giả/reviewer.                                             | Mở Console staging tab `Artifacts` (`Sản phẩm`), duyệt cả 3 bản bằng tài khoản `owner`/`approver` tách biệt, gọi `/publish` cho `content`, rồi chạy lại `--gates=4 --verify-specialist`.              |
+| `seed_title_in_use` / `invalid_G7_SEED` / `stimulus_mismatch`                                                              | Dùng lại `G7_RUN` đã seed hoặc đã `G7_SEND` trước đó, hoặc chưa `unset` các biến `G7_*_ID` của artifact trước khi chạy `--seed`.                                                         | Đổi `G7_RUN` mới, chạy `unset G7_SCREENWRITING_ID G7_DESIGN_ID G7_CONTENT_ID`, cập nhật `export G7_SEED="$G7_ROOM_ID/$G7_RUN"` rồi seed lại.                                                          |
+| `missing_v7_build` ở Gate 5 hoặc lỗi viewport/a11y Playwright                                                              | Console staging chưa build với `VITE_V7_UI_ENABLED="1"` (đang trả HTML V6), hoặc lỗi tràn ngang / a11y ở 1 trong 5 kích thước `375/390/430/768/1280`.                                    | Xác nhận build `apps/web` cho staging có `VITE_V7_UI_ENABLED="1"`; đọc chi tiết báo cáo Playwright tại `apps/web/test-results/v8` và kiểm tra lại viewport bị lỗi.                                    |
+| `http_401` / `request_or_decode_error` (redirect `302` tới trang Access)                                                   | `G7_HUMAN_TOKEN` hết hạn hoặc endpoint staging bị Cloudflare Access chặn redirect (`scripts/g7-staging.mjs` đặt `redirect: "error"`).                                                    | Làm mới `G7_HUMAN_TOKEN` trên staging hoặc dùng phiên/chính sách Access hợp lệ cho `api-staging.kumiro.dev`.                                                                                          |
