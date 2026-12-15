@@ -434,7 +434,8 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     const msgRows = await c.env.DB.prepare(
       `SELECT * FROM w3_thread_messages
        WHERE org_id = ? AND room_id = ? AND thread_id = ?
-       ORDER BY created_at ASC, rowid ASC`,
+       ORDER BY created_at ASC, rowid ASC
+       LIMIT 500`,
     )
       .bind(actor.orgId, actor.roomId, threadId)
       .all<ThreadMessageRow>();
@@ -718,7 +719,8 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     const msgRows = await c.env.DB.prepare(
       `SELECT * FROM w3_thread_messages
        WHERE org_id = ? AND room_id = ? AND thread_id = ?
-       ORDER BY created_at ASC, rowid ASC`,
+       ORDER BY created_at ASC, rowid ASC
+       LIMIT 500`,
     )
       .bind(actor.orgId, actor.roomId, threadId)
       .all<ThreadMessageRow>();
@@ -735,17 +737,19 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     });
 
     const summarizedAt = new Date().toISOString();
-    await c.env.DB.prepare(
+    const updatedThread = await c.env.DB.prepare(
       `UPDATE w3_message_threads
        SET summary_text = ?, summarized_at = ?, updated_at = ?
-       WHERE org_id = ? AND room_id = ? AND id = ?`,
+       WHERE org_id = ? AND room_id = ? AND id = ?
+       RETURNING *`,
     )
       .bind(summary.summary_text, summarizedAt, summarizedAt, actor.orgId, actor.roomId, threadId)
-      .run();
+      .first<ThreadRow>();
 
     await recordRoomActivity(c.env.DB, actor, "thread.summarize", threadId);
 
     return c.json({
+      ...(updatedThread ? { thread: updatedThread } : {}),
       thread_id: threadId,
       summary_text: summary.summary_text,
       summarized_at: summarizedAt,

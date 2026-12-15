@@ -184,13 +184,29 @@ function splitTopLevelArgs(argsText: string): string[] {
   return args;
 }
 
+interface FormulaEvalContext {
+  memo: Map<string, number | string>;
+  steps: number;
+  parseDepth: number;
+}
+
+const MAX_FORMULA_EVAL_STEPS = 10_000;
+const MAX_FORMULA_PARSE_DEPTH = 32;
+
+function createFormulaContext(): FormulaEvalContext {
+  return { memo: new Map(), steps: 0, parseDepth: 0 };
+}
+
 function evalFormulaInternal(
   expr: string,
   cellMap: Map<string, string | number>,
   visiting: Set<string>,
   depth: number,
+  evalCtx: FormulaEvalContext,
 ): number | string {
   if (depth > MAX_FORMULA_DEPTH) return "#CYCLE!";
+  evalCtx.steps += 1;
+  if (evalCtx.steps > MAX_FORMULA_EVAL_STEPS) return "#LIMIT!";
   const trimmed = expr.trim();
   if (!trimmed.startsWith("=")) {
     if (trimmed === "") return "";
@@ -207,10 +223,10 @@ function evalFormulaInternal(
   const directRef = CELL_REF_RE.exec(body);
   if (directRef) {
     const key = body.toUpperCase();
-    return resolveCellRaw(key, cellMap, visiting, depth);
+    return resolveCellRaw(key, cellMap, visiting, depth, evalCtx);
   }
 
-  const parser = new FormulaParser(body, cellMap, visiting, depth);
+  const parser = new FormulaParser(body, cellMap, visiting, depth, evalCtx);
   return parser.evaluate();
 }
 
@@ -219,7 +235,14 @@ function resolveCellRaw(
   cellMap: Map<string, string | number>,
   visiting: Set<string>,
   depth: number,
+  evalCtx: FormulaEvalContext,
 ): number | string {
+  const cached = evalCtx.memo.get(key);
+  if (cached !== undefined) return cached;
+
+  evalCtx.steps += 1;
+  if (evalCtx.steps > MAX_FORMULA_EVAL_STEPS) return "#LIMIT!";
+
   const raw = cellMap.get(key);
   if (raw === undefined) return 0;
   if (typeof raw === "number") {
@@ -231,7 +254,9 @@ function resolveCellRaw(
       if (visiting.has(key)) return "#CYCLE!";
       visiting.add(key);
       try {
-        return evalFormulaInternal(trimmed, cellMap, visiting, depth + 1);
+        const val = evalFormulaInternal(trimmed, cellMap, visiting, depth + 1, evalCtx);
+        evalCtx.memo.set(key, val);
+        return val;
       } finally {
         visiting.delete(key);
       }
@@ -250,13 +275,14 @@ function resolveCellNumeric(
   cellMap: Map<string, string | number>,
   visiting: Set<string>,
   depth: number,
+  evalCtx: FormulaEvalContext,
   skipEmptyStrings = false,
 ): { kind: "num"; value: number } | { kind: "skip" } | { kind: "err"; value: string } {
   const raw = cellMap.get(key);
   if (raw === undefined) {
     return skipEmptyStrings ? { kind: "skip" } : { kind: "num", value: 0 };
   }
-  const resolved = resolveCellRaw(key, cellMap, visiting, depth);
+  const resolved = resolveCellRaw(key, cellMap, visiting, depth, evalCtx);
   if (typeof resolved === "number") {
     return Number.isFinite(resolved)
       ? { kind: "num", value: resolved }
@@ -283,6 +309,7 @@ class FormulaParser {
     private readonly cellMap: Map<string, string | number>,
     private readonly visiting: Set<string>,
     private readonly depth: number,
+    private readonly evalCtx: FormulaEvalContext,
   ) {}
 
   evaluate(): number | string {
@@ -342,77 +369,92 @@ class FormulaParser {
   }
 
   private parseFactor(): number {
-    this.skipWs();
-    if (this.pos >= this.src.length) throw new FormulaError("#ERROR!");
-
-    const ch = this.src[this.pos]!;
-    if (ch === "+") {
-      this.pos += 1;
-      return this.parseFactor();
+    this.evalCtx.parseDepth += 1;
+    if (this.evalCtx.parseDepth > MAX_FORMULA_PARSE_DEPTH) {
+      throw new FormulaError("#ERROR!");
     }
-    if (ch === "-") {
-      this.pos += 1;
-      return -this.parseFactor();
-    }
-    if (ch === "(") {
-      this.pos += 1;
-      const val = this.parseExpr();
+    try {
       this.skipWs();
-      if (this.src[this.pos] !== ")") throw new FormulaError("#ERROR!");
-      this.pos += 1;
-      return val;
-    }
+      if (this.pos >= this.src.length) throw new FormulaError("#ERROR!");
 
-    if (/[0-9.]/.test(ch)) {
-      const start = this.pos;
-      let sawDot = false;
-      while (this.pos < this.src.length) {
-        const c = this.src[this.pos]!;
-        if (c === ".") {
-          if (sawDot) throw new FormulaError("#ERROR!");
-          sawDot = true;
-          this.pos += 1;
-        } else if (/[0-9]/.test(c)) {
-          this.pos += 1;
-        } else {
-          break;
-        }
-      }
-      const num = Number(this.src.slice(start, this.pos));
-      if (!Number.isFinite(num)) throw new FormulaError("#ERROR!");
-      return num;
-    }
-
-    if (/[A-Za-z]/.test(ch)) {
-      const start = this.pos;
-      while (this.pos < this.src.length && /[A-Za-z0-9]/.test(this.src[this.pos]!)) {
+      const ch = this.src[this.pos]!;
+      if (ch === "+") {
         this.pos += 1;
+        return this.parseFactor();
       }
-      const ident = this.src.slice(start, this.pos).toUpperCase();
-      this.skipWs();
+      if (ch === "-") {
+        this.pos += 1;
+        return -this.parseFactor();
+      }
+      if (ch === "(") {
+        this.pos += 1;
+        const val = this.parseExpr();
+        this.skipWs();
+        if (this.src[this.pos] !== ")") throw new FormulaError("#ERROR!");
+        this.pos += 1;
+        return val;
+      }
 
-      if (this.src[this.pos] === "(") {
-        const argStart = this.pos + 1;
-        let depth = 1;
-        let cur = argStart;
-        while (cur < this.src.length && depth > 0) {
-          if (this.src[cur] === "(") depth += 1;
-          else if (this.src[cur] === ")") depth -= 1;
-          cur += 1;
+      if (/[0-9.]/.test(ch)) {
+        const start = this.pos;
+        let sawDot = false;
+        while (this.pos < this.src.length) {
+          const c = this.src[this.pos]!;
+          if (c === ".") {
+            if (sawDot) throw new FormulaError("#ERROR!");
+            sawDot = true;
+            this.pos += 1;
+          } else if (/[0-9]/.test(c)) {
+            this.pos += 1;
+          } else {
+            break;
+          }
         }
-        if (depth !== 0) throw new FormulaError("#ERROR!");
-        const argsBody = this.src.slice(argStart, cur - 1);
-        this.pos = cur;
-        return this.evalFunction(ident, argsBody);
+        const num = Number(this.src.slice(start, this.pos));
+        if (!Number.isFinite(num)) throw new FormulaError("#ERROR!");
+        return num;
       }
 
-      if (!CELL_REF_RE.test(ident)) throw new FormulaError("#NAME?");
-      const res = resolveCellNumeric(ident, this.cellMap, this.visiting, this.depth, false);
-      if (res.kind === "err") throw new FormulaError(res.value);
-      return res.kind === "num" ? res.value : 0;
-    }
+      if (/[A-Za-z]/.test(ch)) {
+        const start = this.pos;
+        while (this.pos < this.src.length && /[A-Za-z0-9]/.test(this.src[this.pos]!)) {
+          this.pos += 1;
+        }
+        const ident = this.src.slice(start, this.pos).toUpperCase();
+        this.skipWs();
 
-    throw new FormulaError("#ERROR!");
+        if (this.src[this.pos] === "(") {
+          const argStart = this.pos + 1;
+          let depth = 1;
+          let cur = argStart;
+          while (cur < this.src.length && depth > 0) {
+            if (this.src[cur] === "(") depth += 1;
+            else if (this.src[cur] === ")") depth -= 1;
+            cur += 1;
+          }
+          if (depth !== 0) throw new FormulaError("#ERROR!");
+          const argsBody = this.src.slice(argStart, cur - 1);
+          this.pos = cur;
+          return this.evalFunction(ident, argsBody);
+        }
+
+        if (!CELL_REF_RE.test(ident)) throw new FormulaError("#NAME?");
+        const res = resolveCellNumeric(
+          ident,
+          this.cellMap,
+          this.visiting,
+          this.depth,
+          this.evalCtx,
+          false,
+        );
+        if (res.kind === "err") throw new FormulaError(res.value);
+        return res.kind === "num" ? res.value : 0;
+      }
+
+      throw new FormulaError("#ERROR!");
+    } finally {
+      this.evalCtx.parseDepth -= 1;
+    }
   }
 
   private evalFunction(fnName: string, argsBody: string): number {
@@ -428,7 +470,14 @@ class FormulaParser {
         const keys = expandRangeKeys(arg);
         if (!keys) throw new FormulaError("#REF!");
         for (const k of keys) {
-          const res = resolveCellNumeric(k, this.cellMap, this.visiting, this.depth, true);
+          const res = resolveCellNumeric(
+            k,
+            this.cellMap,
+            this.visiting,
+            this.depth,
+            this.evalCtx,
+            true,
+          );
           if (res.kind === "err") throw new FormulaError(res.value);
           if (res.kind === "num") nums.push(res.value);
         }
@@ -438,12 +487,13 @@ class FormulaParser {
           this.cellMap,
           this.visiting,
           this.depth,
+          this.evalCtx,
           true,
         );
         if (res.kind === "err") throw new FormulaError(res.value);
         if (res.kind === "num") nums.push(res.value);
       } else {
-        const sub = new FormulaParser(arg, this.cellMap, this.visiting, this.depth);
+        const sub = new FormulaParser(arg, this.cellMap, this.visiting, this.depth, this.evalCtx);
         const val = sub.evaluate();
         if (typeof val === "string") throw new FormulaError(val);
         nums.push(val);
@@ -474,10 +524,11 @@ class FormulaError extends Error {
 export function evaluateSheetFormula(
   expr: string,
   cells: Record<string, string | number>,
+  evalCtx: FormulaEvalContext = createFormulaContext(),
 ): number | string {
   if (typeof expr !== "string") return "#ERROR!";
   const cellMap = normalizeCellMap(cells ?? {});
-  return evalFormulaInternal(expr, cellMap, new Set<string>(), 0);
+  return evalFormulaInternal(expr, cellMap, new Set<string>(), 0, evalCtx);
 }
 
 function computeSheetContent(contentObj: Record<string, unknown>):
@@ -506,11 +557,15 @@ function computeSheetContent(contentObj: Record<string, unknown>):
       normalizedCells[key.trim().toUpperCase()] = val;
     }
   }
+  const evalCtx = createFormulaContext();
   const computedCells: Record<string, string | number> = {};
   for (const [key, val] of Object.entries(normalizedCells)) {
     if (typeof val === "string" && val.trim().startsWith("=")) {
-      computedCells[key] = evaluateSheetFormula(val, normalizedCells);
+      const evaluated = evaluateSheetFormula(val, normalizedCells, evalCtx);
+      evalCtx.memo.set(key, evaluated);
+      computedCells[key] = evaluated;
     } else {
+      evalCtx.memo.set(key, val);
       computedCells[key] = val;
     }
   }
@@ -817,14 +872,16 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       c.env.DB.prepare(
         `SELECT * FROM w3_artifact_reviews
          WHERE artifact_id = ? AND org_id = ? AND room_id = ?
-         ORDER BY created_at ASC, rowid ASC`,
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 200`,
       )
         .bind(artifact.id, actor.orgId, actor.roomId)
         .all<ArtifactReviewRow>(),
       c.env.DB.prepare(
         `SELECT * FROM w3_artifact_comments
          WHERE artifact_id = ? AND org_id = ? AND room_id = ?
-         ORDER BY created_at ASC, rowid ASC`,
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 200`,
       )
         .bind(artifact.id, actor.orgId, actor.roomId)
         .all<ArtifactCommentRow>(),
@@ -928,9 +985,10 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
        SET title = ?,
            content_json = ?,
            linked_pr_url = ?,
+           review_status = CASE WHEN review_status = 'approved' THEN 'draft' ELSE review_status END,
            current_version = current_version + 1,
            updated_at = ?
-       WHERE id = ? AND org_id = ? AND room_id = ? AND review_status != 'published'
+       WHERE id = ? AND org_id = ? AND room_id = ? AND review_status != 'published' AND current_version = ?
        RETURNING *`,
     )
       .bind(
@@ -941,6 +999,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         existing.id,
         actor.orgId,
         actor.roomId,
+        existing.current_version,
       )
       .first<RichArtifactRow>();
 
@@ -948,8 +1007,8 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       return jsonErr(
         c,
         409,
-        "ARTIFACT_PUBLISHED",
-        "Published artifacts cannot be edited directly.",
+        "VERSION_CONFLICT",
+        "Artifact was published or updated concurrently; reload and retry.",
       );
     }
 
@@ -972,6 +1031,14 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       );
       if (!existing) {
         return jsonErr(c, 404, "NOT_FOUND", "Rich artifact was not found.");
+      }
+      if (existing.kind !== "media") {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_ARTIFACT_KIND",
+          "Media uploads are only allowed on artifacts of kind 'media'.",
+        );
       }
       if (existing.review_status === "published") {
         return jsonErr(
@@ -999,8 +1066,12 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         if (!ALLOWED_MEDIA_MIMES.has(candidateMime)) {
           return jsonErr(c, 400, "INVALID_MEDIA_TYPE", "Media MIME type is not allowed.");
         }
+        const maxB64Chars = Math.ceil((MAX_MEDIA_BYTES * 4) / 3) + 16;
         if (typeof body.data_b64 !== "string" || !body.data_b64.trim()) {
           return jsonErr(c, 400, "INVALID_INPUT", "data_b64 must be a non-empty base64 string.");
+        }
+        if (body.data_b64.length > maxB64Chars) {
+          return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Media exceeds 5 MB limit.");
         }
         const decoded = decodeBase64Strict(body.data_b64);
         if (!decoded || decoded.byteLength === 0) {
@@ -1052,7 +1123,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
              byte_size = ?,
              sha256 = ?,
              updated_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ?
+         WHERE id = ? AND org_id = ? AND room_id = ? AND kind = 'media' AND review_status != 'published'
          RETURNING *`,
       )
         .bind(
@@ -1066,6 +1137,14 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
           actor.roomId,
         )
         .first<RichArtifactRow>();
+      if (!updated) {
+        return jsonErr(
+          c,
+          409,
+          "ARTIFACT_PUBLISHED",
+          "Published artifacts cannot be modified directly.",
+        );
+      }
 
       await recordRoomActivity(c.env.DB, actor, "rich_artifact.media_uploaded", existing.id);
       return c.json({ artifact: updated ? serializeArtifact(updated) : null }, 201);
@@ -1168,10 +1247,18 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       const updated = await c.env.DB.prepare(
         `UPDATE w3_rich_artifacts
          SET review_status = ?, updated_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ? AND review_status = ?
+         WHERE id = ? AND org_id = ? AND room_id = ? AND review_status = ? AND current_version = ?
          RETURNING *`,
       )
-        .bind(nextStatus, nowIso, existing.id, actor.orgId, actor.roomId, existing.review_status)
+        .bind(
+          nextStatus,
+          nowIso,
+          existing.id,
+          actor.orgId,
+          actor.roomId,
+          existing.review_status,
+          existing.current_version,
+        )
         .first<RichArtifactRow>();
 
       if (!updated) {

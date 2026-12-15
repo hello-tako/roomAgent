@@ -813,4 +813,170 @@ describe("Wave W3 real-time CRDT, rich artifacts, threads & external share/expor
     );
     expect(revokedShare.status).toBe(410);
   }, 20_000);
+
+  it("enforces W3 reviewer security invariants (DAG sheet DoS, share password throttling, review reset, media kind)", async () => {
+    const { store, org } = await createStudio("W3 Reviewer Security Org");
+    const room = await store.createRoom(org.id, { name: "Security Gate Room", departmentId: null });
+    const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+    const onEnv = w3Env({ W1_RATE_LIMIT_ENABLED: "0" });
+
+    // 1. HIGH-1: Sheet DAG exponential formula completes quickly with memoization & deep nesting fails safely
+    const dagCells: Record<string, string | number> = { A30: 1 };
+    for (let i = 1; i <= 29; i += 1) {
+      dagCells[`A${i}`] = `=A${i + 1}+A${i + 1}`;
+    }
+    const dagSheetRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "sheet",
+          title: "DAG Perf Sheet",
+          content: {
+            cells: {
+              ...dagCells,
+              B1: `${"(".repeat(40)}1${")".repeat(40)}`.replace(/^/, "="),
+            },
+          },
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(dagSheetRes.status).toBe(201);
+    const dagJson = (await dagSheetRes.json()) as {
+      artifact: { content: { computed_cells: Record<string, number | string> } };
+    };
+    expect(dagJson.artifact.content.computed_cells.A1).toBe(2 ** 29);
+    expect(dagJson.artifact.content.computed_cells.B1).toBe("#ERROR!");
+
+    // 2. MED-2: Approved artifact modified via PUT resets to draft; media upload on doc rejected 400
+    const docRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "doc",
+          title: "Review Reset Spec",
+          content: { markdown: "v1" },
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(docRes.status).toBe(201);
+    const docArtId = ((await docRes.json()) as { artifact: { id: string } }).artifact.id;
+
+    const wrongMediaKind = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${docArtId}/media`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "image/png" },
+          body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(wrongMediaKind.status).toBe(400);
+
+    await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${docArtId}/review`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ action: "submit_review" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${docArtId}/review`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+
+    const editedAfterApprove = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${docArtId}`,
+        {
+          method: "PUT",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ content: { markdown: "v2 modified after approve" } }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(editedAfterApprove.status).toBe(200);
+    expect(
+      ((await editedAfterApprove.json()) as { artifact: { review_status: string } }).artifact
+        .review_status,
+    ).toBe("draft");
+
+    // 3. HIGH-2: Minimum password length (>= 8) + brute-force lockout after 5 failed attempts -> 429
+    const shortPw = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${docArtId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ ttl_hours: 12, password: "short" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(shortPw.status).toBe(400);
+
+    const lockedShareRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${docArtId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ ttl_hours: 12, password: "strong-password-99" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(lockedShareRes.status).toBe(201);
+    const token = ((await lockedShareRes.json()) as { share_token: string }).share_token;
+
+    for (let i = 0; i < 5; i += 1) {
+      const badTry = await worker.fetch(
+        new Request(`https://placeholder-api.test/v1/shares/${token}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password: `guess-${i}` }),
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(badTry.status).toBe(403);
+    }
+
+    const throttled = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${token}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "strong-password-99" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get("retry-after")).toBe("300");
+  });
 });

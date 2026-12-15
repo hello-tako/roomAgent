@@ -36,7 +36,7 @@ import {
   createCollabDoc,
   createRichArtifact,
   createThread,
-  exportArtifactUrl,
+  downloadArtifactExport,
   getCollabDoc,
   getRichArtifact,
   getThread,
@@ -260,20 +260,30 @@ function colName(index: number): string {
   return out;
 }
 
+const MAX_UI_SHEET_RANGE_CELLS = 500;
+const MAX_UI_SHEET_EVAL_STEPS = 2_000;
+
 function expandRangeValues(
   startRef: string,
   endRef: string,
   cells: Record<string, unknown>,
   visited: Set<string>,
+  memo: Map<string, string>,
+  evalState: { steps: number },
 ): number[] {
   const start = parseCellCoord(startRef);
   const end = parseCellCoord(endRef);
   if (!start || !end) return [];
+  const rowSpan = Math.abs(end.row - start.row) + 1;
+  const colSpan = Math.abs(end.col - start.col) + 1;
+  if (rowSpan * colSpan > MAX_UI_SHEET_RANGE_CELLS) {
+    return [];
+  }
   const nums: number[] = [];
   for (let r = Math.min(start.row, end.row); r <= Math.max(start.row, end.row); r++) {
     for (let c = Math.min(start.col, end.col); c <= Math.max(start.col, end.col); c++) {
       const key = `${colName(c)}${r + 1}`;
-      const val = Number(evaluateSheetCell(key, cells, visited));
+      const val = Number(evaluateSheetCell(key, cells, visited, memo, evalState));
       if (Number.isFinite(val)) nums.push(val);
     }
   }
@@ -284,7 +294,13 @@ export function evaluateSheetCell(
   cellKey: string,
   cells: Record<string, unknown>,
   visited = new Set<string>(),
+  memo = new Map<string, string>(),
+  evalState: { steps: number } = { steps: 0 },
 ): string {
+  const cached = memo.get(cellKey);
+  if (cached !== undefined) return cached;
+  evalState.steps += 1;
+  if (evalState.steps > MAX_UI_SHEET_EVAL_STEPS) return "#LIMIT";
   const raw = cells[cellKey];
   if (raw === undefined || raw === null) return "";
   if (typeof raw === "number") return String(raw);
@@ -294,15 +310,18 @@ export function evaluateSheetCell(
   const nextVisited = new Set(visited);
   nextVisited.add(cellKey);
 
+  let out = text;
   const fnMatch = /^=(SUM|AVG|MIN|MAX)\(([A-Z]+\d+):([A-Z]+\d+)\)$/i.exec(text);
   if (fnMatch && fnMatch[1] && fnMatch[2] && fnMatch[3]) {
     const fn = fnMatch[1].toUpperCase();
-    const values = expandRangeValues(fnMatch[2], fnMatch[3], cells, nextVisited);
-    if (values.length === 0) return "0";
-    if (fn === "SUM") return String(values.reduce((a, b) => a + b, 0));
-    if (fn === "AVG") return (values.reduce((a, b) => a + b, 0) / values.length).toFixed(2);
-    if (fn === "MIN") return String(Math.min(...values));
-    if (fn === "MAX") return String(Math.max(...values));
+    const values = expandRangeValues(fnMatch[2], fnMatch[3], cells, nextVisited, memo, evalState);
+    if (values.length === 0) out = "0";
+    else if (fn === "SUM") out = String(values.reduce((a, b) => a + b, 0));
+    else if (fn === "AVG") out = (values.reduce((a, b) => a + b, 0) / values.length).toFixed(2);
+    else if (fn === "MIN") out = String(Math.min(...values));
+    else if (fn === "MAX") out = String(Math.max(...values));
+    memo.set(cellKey, out);
+    return out;
   }
 
   const binMatch = /^=([A-Z]+\d+|\d+(?:\.\d+)?)\s*([+\-*/])\s*([A-Z]+\d+|\d+(?:\.\d+)?)$/i.exec(
@@ -311,26 +330,34 @@ export function evaluateSheetCell(
   if (binMatch && binMatch[1] && binMatch[2] && binMatch[3]) {
     const resolveOperand = (op: string): number => {
       if (/^[A-Z]+\d+$/i.test(op)) {
-        return Number(evaluateSheetCell(op.toUpperCase(), cells, nextVisited));
+        return Number(evaluateSheetCell(op.toUpperCase(), cells, nextVisited, memo, evalState));
       }
       return Number(op);
     };
     const left = resolveOperand(binMatch[1]);
     const right = resolveOperand(binMatch[3]);
-    if (!Number.isFinite(left) || !Number.isFinite(right)) return "#ERR";
-    switch (binMatch[2]) {
-      case "+":
-        return String(left + right);
-      case "-":
-        return String(left - right);
-      case "*":
-        return String(left * right);
-      case "/":
-        return right === 0 ? "#DIV/0" : String(left / right);
+    if (!Number.isFinite(left) || !Number.isFinite(right)) {
+      out = "#ERR";
+    } else {
+      switch (binMatch[2]) {
+        case "+":
+          out = String(left + right);
+          break;
+        case "-":
+          out = String(left - right);
+          break;
+        case "*":
+          out = String(left * right);
+          break;
+        case "/":
+          out = right === 0 ? "#DIV/0" : String(left / right);
+          break;
+      }
     }
   }
 
-  return text;
+  memo.set(cellKey, out);
+  return out;
 }
 
 function RichArtifactPreview({
@@ -531,6 +558,12 @@ function RichArtifactPreview({
     content.cells && typeof content.cells === "object" && !Array.isArray(content.cells)
       ? (content.cells as Record<string, unknown>)
       : {};
+  const computedCells =
+    content.computed_cells &&
+    typeof content.computed_cells === "object" &&
+    !Array.isArray(content.computed_cells)
+      ? (content.computed_cells as Record<string, unknown>)
+      : null;
   let maxCol = 1;
   let maxRow = 3;
   for (const key of Object.keys(cells)) {
@@ -578,11 +611,14 @@ function RichArtifactPreview({
                 {cols.map((c) => {
                   const key = `${c}${r}`;
                   const rawVal = cells[key];
+                  const serverComputed = computedCells?.[key];
                   const display = showFormulas
                     ? rawVal === undefined
                       ? ""
                       : String(rawVal)
-                    : evaluateSheetCell(key, cells);
+                    : serverComputed !== undefined
+                      ? String(serverComputed)
+                      : evaluateSheetCell(key, cells);
                   const isFormula = typeof rawVal === "string" && rawVal.startsWith("=");
                   return (
                     <td
@@ -1179,8 +1215,16 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
     setThreadsError(null);
     try {
       const updated = await summarizeThread(orgId, selectedRoomId, activeThread.id);
-      setActiveThread(updated);
-      setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      const merged: MessageThreadRecord = {
+        ...activeThread,
+        ...updated,
+        id: updated.id || activeThread.id,
+        title:
+          updated.title && updated.title !== "Untitled Thread" ? updated.title : activeThread.title,
+        messages: updated.messages.length > 0 ? updated.messages : activeThread.messages,
+      };
+      setActiveThread(merged);
+      setThreads((prev) => prev.map((t) => (t.id === merged.id ? merged : t)));
       pushToast({ tone: "success", title: "Thread summarized" });
     } catch (err) {
       if (isFeatureDisabledError(err)) {
@@ -1230,7 +1274,17 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
     if (!orgId || !selectedRoomId) return;
     try {
       const revoked = await revokeShare(orgId, selectedRoomId, shareId);
-      setShares((prev) => prev.map((s) => (s.id === shareId ? revoked : s)));
+      setShares((prev) =>
+        prev.map((s) =>
+          s.id === shareId
+            ? {
+                ...s,
+                ...(revoked.id ? revoked : {}),
+                revoked_at: revoked.revoked_at ?? new Date().toISOString(),
+              }
+            : s,
+        ),
+      );
       pushToast({ tone: "info", title: "Share link revoked" });
     } catch (err) {
       if (isFeatureDisabledError(err)) {
@@ -1247,6 +1301,27 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       pushToast({ tone: "success", title: "Share path copied" });
     } catch {
       pushToast({ tone: "info", title: sharePath });
+    }
+  };
+
+  const handleExportArtifact = async (format: ArtifactExportFormat) => {
+    if (!orgId || !selectedRoomId || !selectedShareArtifact) return;
+    setShareError(null);
+    try {
+      const res = await downloadArtifactExport(
+        orgId,
+        selectedRoomId,
+        selectedShareArtifact.id,
+        format,
+        selectedShareArtifact.title,
+      );
+      pushToast({ tone: "success", title: `Downloaded ${res.filename}` });
+    } catch (err) {
+      if (isFeatureDisabledError(err)) {
+        setShareDisabled(true);
+      } else {
+        setShareError(errorText(err, "Failed to export artifact."));
+      }
     }
   };
 
@@ -2384,15 +2459,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
 
                   <div className="flex flex-wrap gap-2">
                     {exportButtons.map((btn) => (
-                      <a
+                      <button
                         key={btn.format}
-                        href={exportArtifactUrl(
-                          orgId,
-                          selectedRoomId,
-                          selectedShareArtifact.id,
-                          btn.format,
-                        )}
-                        download
+                        type="button"
+                        onClick={() => void handleExportArtifact(btn.format)}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
                       >
                         <Download
@@ -2400,7 +2470,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           aria-hidden="true"
                         />
                         <span>{btn.label}</span>
-                      </a>
+                      </button>
                     ))}
                   </div>
                 </div>

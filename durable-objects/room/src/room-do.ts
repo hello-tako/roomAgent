@@ -4235,6 +4235,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         const mergedState = Y.encodeStateAsUpdate(ydoc);
         const sv = Y.encodeStateVector(ydoc);
         const plainText = ydoc.getText("content").toString();
+        if (plainText.length > 600_000) {
+          return { ok: false, reason: "PAYLOAD_TOO_LARGE" };
+        }
         const yjsStateB64 = w3Uint8ToBase64(mergedState);
         const stateVectorB64 = w3Uint8ToBase64(sv);
         const nextVersion = existing ? existing.version + 1 : 1;

@@ -15,8 +15,10 @@ const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
 const DEFAULT_TTL_HOURS = 72;
 const MIN_TTL_HOURS = 1;
 const MAX_TTL_HOURS = 720;
-const MIN_PASSWORD_LEN = 4;
+const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 256;
+const SHARE_PW_MAX_ATTEMPTS = 5;
+const SHARE_PW_WINDOW_MS = 300_000;
 const PDF_WRAP_COLS = 84;
 const PDF_LINES_PER_PAGE = 48;
 
@@ -674,7 +676,7 @@ export function buildDeterministicZip(
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 410,
+  status: 400 | 401 | 403 | 404 | 410 | 429,
   code: string,
   message: string,
 ): Response {
@@ -760,7 +762,8 @@ async function loadArtifactBundle(
       `SELECT id, artifact_id, anchor_kind, anchor_ref, body, resolved, author_type, author_id, created_at, updated_at
        FROM w3_artifact_comments
        WHERE org_id = ? AND room_id = ? AND artifact_id = ?
-       ORDER BY created_at ASC, rowid ASC`,
+       ORDER BY created_at ASC, rowid ASC
+       LIMIT 200`,
     )
     .bind(orgId, roomId, artifactId)
     .all<ArtifactCommentRow>();
@@ -770,7 +773,8 @@ async function loadArtifactBundle(
       `SELECT id, version, action, from_status, to_status, reviewer_type, reviewer_id, note, created_at
        FROM w3_artifact_reviews
        WHERE org_id = ? AND room_id = ? AND artifact_id = ?
-       ORDER BY created_at ASC, rowid ASC`,
+       ORDER BY created_at ASC, rowid ASC
+       LIMIT 200`,
     )
     .bind(orgId, roomId, artifactId)
     .all<ArtifactReviewRow>();
@@ -955,6 +959,31 @@ async function resolvePublicShare(c: Ctx): Promise<ExternalShareRow | Response> 
   }
 
   if (share.password_hash !== null) {
+    const windowKey = `w3shr_${Math.floor(Date.now() / SHARE_PW_WINDOW_MS)}`;
+    const scopeId = `share_pw:${share.id}`;
+    const rateRow = await c.env.DB.prepare(
+      `SELECT hits FROM rate_limit_events
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+    )
+      .bind(windowKey, scopeId)
+      .first<{ hits: number }>();
+
+    if ((rateRow?.hits ?? 0) >= SHARE_PW_MAX_ATTEMPTS) {
+      await c.env.DB.prepare(
+        `UPDATE rate_limit_events SET blocked_hits = blocked_hits + 1, updated_at = ?
+         WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+      )
+        .bind(new Date().toISOString(), windowKey, scopeId)
+        .run();
+      c.header("retry-after", String(Math.ceil(SHARE_PW_WINDOW_MS / 1000)));
+      return jsonErr(
+        c,
+        429,
+        "RATE_LIMITED",
+        "Too many failed password attempts for this share link.",
+      );
+    }
+
     let suppliedPassword = c.req.header("x-share-password") ?? "";
     if (!suppliedPassword && c.req.method === "POST") {
       const parsedBody = await readOptionalJsonObj(c);
@@ -967,6 +996,15 @@ async function resolvePublicShare(c: Ctx): Promise<ExternalShareRow | Response> 
     }
     const candidateHash = await sha256Hex(`${share.password_salt ?? ""}:${suppliedPassword}`);
     if (!sameSecret(candidateHash, share.password_hash)) {
+      await c.env.DB.prepare(
+        `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+         VALUES (?, 'token', ?, 1, 0, ?)
+         ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
+           hits = hits + 1,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(windowKey, scopeId, new Date().toISOString())
+        .run();
       return jsonErr(c, 403, "INVALID_SHARE_PASSWORD", "Invalid share password.");
     }
   }
@@ -1142,7 +1180,8 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
               (password_hash IS NOT NULL) AS has_password
        FROM w3_external_shares
        WHERE org_id = ? AND room_id = ? AND artifact_id = ?
-       ORDER BY created_at DESC, rowid DESC`,
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 100`,
     )
       .bind(actor.orgId, actor.roomId, artifactId)
       .all<{
@@ -1219,10 +1258,49 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
       });
     }
 
+    const shareRow = await c.env.DB.prepare(
+      `SELECT id, artifact_id, allow_export, expires_at, revoked_at,
+              view_count, last_viewed_at, created_by_type, created_by_id, created_at,
+              (password_hash IS NOT NULL) AS has_password
+       FROM w3_external_shares
+       WHERE org_id = ? AND room_id = ? AND id = ?`,
+    )
+      .bind(actor.orgId, actor.roomId, shareId)
+      .first<{
+        id: string;
+        artifact_id: string;
+        allow_export: number;
+        expires_at: string;
+        revoked_at: string | null;
+        view_count: number;
+        last_viewed_at: string | null;
+        created_by_type: string;
+        created_by_id: string;
+        created_at: string;
+        has_password: number;
+      }>();
+
     return c.json({
       ok: true,
       id: shareId,
       revoked_at: revokedAt,
+      ...(shareRow
+        ? {
+            share: {
+              id: shareRow.id,
+              artifact_id: shareRow.artifact_id,
+              allow_export: shareRow.allow_export === 1,
+              password_protected: shareRow.has_password === 1,
+              expires_at: shareRow.expires_at,
+              revoked_at: shareRow.revoked_at,
+              view_count: shareRow.view_count,
+              last_viewed_at: shareRow.last_viewed_at,
+              created_by_type: shareRow.created_by_type,
+              created_by_id: shareRow.created_by_id,
+              created_at: shareRow.created_at,
+            },
+          }
+        : {}),
     });
   });
 

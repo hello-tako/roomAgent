@@ -2,7 +2,6 @@ import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSession, saveSession } from "../api/session";
-import { exportArtifactUrl } from "../api/w3";
 import { W3CollabPage, evaluateSheetCell } from "../console/W3CollabPage";
 import { I18nProvider } from "../shared/i18n";
 import { ToastProvider } from "../shared/ui";
@@ -621,14 +620,23 @@ describe("W3CollabPage", () => {
           });
         }
 
+        if (u.pathname.endsWith("/collab/artifacts/art_doc_01/export") && method === "GET") {
+          const authHeader = new Headers(init?.headers).get("authorization");
+          expect(authHeader).toBe("Bearer placeholder-w3-session");
+          const fmt = u.searchParams.get("format") ?? "md";
+          return new Response(`mock-${fmt}-export`, {
+            status: 200,
+            headers: { "content-type": fmt === "pdf" ? "application/pdf" : "text/markdown" },
+          });
+        }
         if (u.pathname.endsWith("/shares") && method === "GET") {
           return Response.json({ shares: [] });
         }
         if (u.pathname.endsWith("/shares") && method === "POST") {
           return Response.json(
             {
-              share_token: "shr_placeholder_token_01",
-              share_path: "/v1/shares/shr_placeholder_token_01",
+              share_token: "placeholder-shr-token-01",
+              share_path: "/v1/shares/placeholder-shr-token-01",
               share: {
                 id: "shr_id_01",
                 org_id: ORG_ID,
@@ -806,19 +814,23 @@ describe("W3CollabPage", () => {
     });
     expect(host.container.text()).toContain("Thread Summary");
 
-    // 4. Share & Export: verify export URLs, create share, revoke share
+    // 4. Share & Export: verify authenticated export download, create share, revoke share
     await host.container.click("Share & Export");
     await flushUi();
     await changeSelectById(host.container, "w3-share-artifact-select", "art_doc_01");
     await flushUi();
 
-    const anchors = host.container.all().filter((n) => n.tagName === "a");
-    const pdfLink = anchors.find((a) => a.text() === "Export PDF");
-    const mdLink = anchors.find((a) => a.text() === "Export Markdown");
-    const zipLink = anchors.find((a) => a.text() === "Export ZIP");
-    expect(pdfLink?.attributes.href).toBe(exportArtifactUrl(ORG_ID, ROOM_ID, "art_doc_01", "pdf"));
-    expect(mdLink?.attributes.href).toBe(exportArtifactUrl(ORG_ID, ROOM_ID, "art_doc_01", "md"));
-    expect(zipLink?.attributes.href).toBe(exportArtifactUrl(ORG_ID, ROOM_ID, "art_doc_01", "zip"));
+    await host.container.click("Export PDF");
+    await flushUi();
+    await host.container.click("Export Markdown");
+    await flushUi();
+    await host.container.click("Export ZIP");
+    await flushUi();
+    expect(calls).toContainEqual({
+      path: `/orgs/${ORG_ID}/rooms/${ROOM_ID}/collab/artifacts/art_doc_01/export`,
+      method: "GET",
+      body: null,
+    });
 
     await setField(host.container, "w3-share-password", "placeholder-pass-123");
     await submitFormContaining(host.container, "Create Share Link");
@@ -832,7 +844,7 @@ describe("W3CollabPage", () => {
         allow_export: true,
       },
     });
-    expect(host.container.text()).toContain("/v1/shares/shr_placeholder_token_01");
+    expect(host.container.text()).toContain("/v1/shares/placeholder-shr-token-01");
 
     await host.container.click("Revoke");
     await flushUi();

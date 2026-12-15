@@ -1,5 +1,6 @@
 import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
+import { getHuman } from "./session";
 
 export type W3ActorType = "human" | "employee";
 export type CollabCursorStatus = "viewing" | "editing" | "idle";
@@ -720,6 +721,58 @@ export function exportArtifactUrl(
   return apiHref(
     `${roomCollabBase(orgId, roomId)}/artifacts/${encodeURIComponent(artifactId)}/export?format=${encodeURIComponent(format)}`,
   );
+}
+
+/** Downloads an artifact export (PDF, Markdown, or ZIP) using Bearer token + credentials. */
+export async function downloadArtifactExport(
+  orgId: string,
+  roomId: string,
+  artifactId: string,
+  format: ArtifactExportFormat,
+  filenameBase?: string,
+): Promise<{ filename: string; contentType: string; sizeBytes: number }> {
+  const href = exportArtifactUrl(orgId, roomId, artifactId, format);
+  const human = getHuman();
+  const headers: Record<string, string> = {};
+  if (human?.token) {
+    headers.authorization = `Bearer ${human.token}`;
+  }
+  const res = await fetch(href, {
+    method: "GET",
+    headers,
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "Export download failed.");
+    throw new ApiError(res.status, errText || "Export download failed.", "EXPORT_FAILED");
+  }
+  const blob = await res.blob();
+  const ext = format === "md" ? "md" : format;
+  const cleanBase = (filenameBase ?? artifactId)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const filename = `${cleanBase || artifactId}.${ext}`;
+  if (
+    typeof document !== "undefined" &&
+    document.body &&
+    typeof document.body.appendChild === "function" &&
+    typeof URL.createObjectURL === "function"
+  ) {
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objUrl);
+  }
+  return {
+    filename,
+    contentType: res.headers.get("content-type") ?? "application/octet-stream",
+    sizeBytes: blob.size,
+  };
 }
 
 // ---------------------------------------------------------------------------

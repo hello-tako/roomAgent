@@ -567,6 +567,13 @@ test.describe.serial("W3 collab & rich artifacts console UI across 5 viewports",
             },
           });
         }
+        if (path.endsWith("/collab/artifacts/art_doc_01/export") && method === "GET") {
+          return route.fulfill({
+            status: 200,
+            headers: { "content-type": "application/pdf" },
+            body: "%PDF-1.4\n%%EOF",
+          });
+        }
         if (path.endsWith("/shares") && method === "GET") {
           return route.fulfill({ json: { shares: [] } });
         }
@@ -574,8 +581,8 @@ test.describe.serial("W3 collab & rich artifacts console UI across 5 viewports",
           return route.fulfill({
             status: 201,
             json: {
-              share_token: "shr_placeholder_e2e_01",
-              share_path: "/v1/shares/shr_placeholder_e2e_01",
+              share_token: "placeholder-shr-e2e-01",
+              share_path: "/v1/shares/placeholder-shr-e2e-01",
               share: {
                 id: "shr_e2e_01",
                 org_id: ORG_ID,
@@ -721,20 +728,12 @@ test.describe.serial("W3 collab & rich artifacts console UI across 5 viewports",
 
       // 4. Share & Export tab
       await page.getByRole("tab", { name: "Share & Export" }).click();
-      await expect(page.getByRole("link", { name: "Export PDF" })).toHaveAttribute(
-        "href",
-        /format=pdf/,
-      );
-      await expect(page.getByRole("link", { name: "Export Markdown" })).toHaveAttribute(
-        "href",
-        /format=md/,
-      );
-      await expect(page.getByRole("link", { name: "Export ZIP" })).toHaveAttribute(
-        "href",
-        /format=zip/,
-      );
+      await expect(page.getByRole("button", { name: "Export PDF" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Export Markdown" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Export ZIP" })).toBeVisible();
+      await page.getByRole("button", { name: "Export PDF" }).click();
       await page.getByRole("button", { name: "Create Share Link" }).click();
-      await expect(page.getByText("/v1/shares/shr_placeholder_e2e_01").first()).toBeVisible();
+      await expect(page.getByText("/v1/shares/placeholder-shr-e2e-01").first()).toBeVisible();
       await page.getByRole("button", { name: "Revoke" }).click();
       await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
       expect(
