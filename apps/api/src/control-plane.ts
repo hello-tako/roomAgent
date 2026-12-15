@@ -1159,7 +1159,11 @@ async function postMessage(c: Ctx): Promise<Response> {
     }
     return {
       status: posted.duplicate ? 200 : 201,
-      body: { event: posted.event, duplicate: posted.duplicate },
+      body: {
+        event: posted.event,
+        duplicate: posted.duplicate,
+        ...(posted.warnings?.length ? { warnings: posted.warnings } : {}),
+      },
     };
   });
 }

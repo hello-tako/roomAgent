@@ -977,7 +977,7 @@ function buildMcpServer(
           ...sessionArgSchema,
           room_id: z.string().min(1),
           text: z.string().min(1).max(2000),
-          mentions: z.array(z.string().min(1).max(80)).max(10).optional(),
+          mentions: z.array(z.string().min(1).max(80)).max(50).optional(),
           reply_to_seq: z.number().int().min(1).optional(),
           task_id: z.string().min(1).optional(),
           attachments: z
@@ -1066,6 +1066,7 @@ function buildMcpServer(
           seq: posted.event.seq,
           event_id: posted.event.event_id,
           mentions: parseJsonArray<string>(posted.event.data.mentions_json) ?? [],
+          ...(posted.warnings?.length ? { warnings: posted.warnings } : {}),
         });
       },
     );
