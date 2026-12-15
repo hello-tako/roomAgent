@@ -54,11 +54,15 @@ const AGENT_ORBITS: AgentOrbitConfig[] = [
   },
 ];
 
-function computeOrbPosition(cfg: AgentOrbitConfig, t: number): THREE.Vector3 {
+function computeOrbPosition(
+  cfg: AgentOrbitConfig,
+  t: number,
+  target: THREE.Vector3,
+): THREE.Vector3 {
   const angle = t * cfg.speed + cfg.phase;
-  const base = new THREE.Vector3(Math.cos(angle) * cfg.radius, 0, Math.sin(angle) * cfg.radius);
-  base.applyEuler(new THREE.Euler(cfg.tiltX, 0, cfg.tiltZ));
-  return base;
+  return target
+    .set(Math.cos(angle) * cfg.radius, 0, Math.sin(angle) * cfg.radius)
+    .applyEuler(new THREE.Euler(cfg.tiltX, 0, cfg.tiltZ));
 }
 
 function OrbitRing({ cfg }: { cfg: AgentOrbitConfig }) {
@@ -82,6 +86,7 @@ function OrbitRing({ cfg }: { cfg: AgentOrbitConfig }) {
 function AgentOrbNode({ cfg }: { cfg: AgentOrbitConfig }) {
   const groupRef = useRef<THREE.Group>(null);
   const pulseRef = useRef<THREE.Mesh>(null);
+  const position = useMemo(() => new THREE.Vector3(), []);
   const beamGeometry = useMemo(() => {
     const geo = new THREE.BufferGeometry();
     const positions = new Float32Array(6);
@@ -107,7 +112,7 @@ function AgentOrbNode({ cfg }: { cfg: AgentOrbitConfig }) {
 
   useFrame(({ clock }) => {
     const t = clock.getElapsedTime();
-    const pos = computeOrbPosition(cfg, t);
+    const pos = computeOrbPosition(cfg, t, position);
     if (groupRef.current) {
       groupRef.current.position.copy(pos);
     }
@@ -155,10 +160,14 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
   const coreOuterRef = useRef<THREE.Mesh>(null);
   const coreInnerRef = useRef<THREE.Mesh>(null);
   const pointerTarget = useMemo(() => new THREE.Vector2(0, 0), []);
+  const pointerEnabled = useMemo(
+    () => window.matchMedia("(hover: hover) and (pointer: fine)").matches,
+    [],
+  );
 
   useFrame((state, delta) => {
     const t = state.clock.getElapsedTime();
-    pointerTarget.lerp(state.pointer, Math.min(1, delta * 3));
+    if (pointerEnabled) pointerTarget.lerp(state.pointer, Math.min(1, delta * 3));
 
     if (coreOuterRef.current) {
       coreOuterRef.current.rotation.y = t * 0.22;

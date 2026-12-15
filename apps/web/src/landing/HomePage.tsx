@@ -1,16 +1,18 @@
-import { ArrowRight, Check, ChevronDown, Play, Sparkles } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { m } from "motion/react";
+import { ArrowRight, Check, ChevronDown, Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AGENT_BRAND_LIST, AgentLogo } from "../shared/agent-logos";
 import { CONSOLE_URL, PRICING_NUMBERS } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { Badge, navigateWithTransition } from "../shared/ui";
 import { ScrollStorytelling } from "./ScrollStorytelling";
-
-const Hero3D = lazy(() => import("./Hero3D"));
+import { HeroScene } from "./HeroScene";
+import { useReducedMotion } from "../shared/motion/tokens";
 
 export function HomePage() {
   const { t } = useI18n();
+  const reduced = useReducedMotion();
   const navigate = useNavigate();
   const location = useLocation();
   const [yearly, setYearly] = useState(true);
@@ -30,7 +32,9 @@ export function HomePage() {
   useEffect(() => {
     if (location.hash === "#story") {
       window.setTimeout(() => {
-        document.getElementById("story")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        document
+          .getElementById("story")
+          ?.scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "start" });
       }, 60);
     }
   }, [location.hash]);
@@ -75,24 +79,14 @@ export function HomePage() {
                 {t.hero.ctaPrimary}
                 <ArrowRight className="h-4 w-4" />
               </button>
-              <a
-                href="#story"
-                className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-5 py-3.5 text-[14.5px] font-medium text-white hover:bg-white/10"
-              >
-                <Play className="h-4 w-4 text-[#2de2c4]" />
-                {t.hero.ctaSecondary}
-              </a>
+              <span className="v8-refund-promise">100% refund within 14 days</span>
             </div>
 
             <p className="mt-5 text-[12px] leading-relaxed text-[#9aa4b6]">{t.hero.footnote}</p>
           </div>
 
           <div className="relative min-h-[300px] overflow-hidden rounded-[24px] border border-white/10 bg-[#0d1018] sm:min-h-[400px] lg:min-h-[480px]">
-            <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-              <Suspense fallback={<div className="k-mesh-bg h-full w-full" aria-hidden="true" />}>
-                <Hero3D />
-              </Suspense>
-            </div>
+            <HeroScene />
             <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#07080c] to-transparent px-4 pt-16 pb-4">
               <div className="flex flex-wrap justify-center gap-2">
                 {AGENT_BRAND_LIST.map((brand) => (
@@ -196,6 +190,7 @@ export function HomePage() {
           <div className="mt-8 inline-flex items-center gap-1 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1">
             <button
               type="button"
+              aria-pressed={!yearly}
               onClick={() => setYearly(false)}
               className={`rounded-xl px-4 py-2 text-[13px] font-medium transition-colors ${
                 !yearly
@@ -207,6 +202,7 @@ export function HomePage() {
             </button>
             <button
               type="button"
+              aria-pressed={yearly}
               onClick={() => setYearly(true)}
               className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[13px] font-medium transition-colors ${
                 yearly
@@ -222,7 +218,18 @@ export function HomePage() {
           </div>
         </div>
 
-        <div className="mt-12 grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div role="status" className="sr-only">
+          {yearly
+            ? "Yearly: Pro $80/year, Team $200/seat/year"
+            : "Monthly: Pro $8/month, Team $20/seat/month"}
+        </div>
+        <m.div
+          key={String(yearly)}
+          initial={{ opacity: reduced ? 1 : 0.65 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.2 }}
+          className="mt-12 grid grid-cols-1 gap-6 lg:grid-cols-3"
+        >
           {/* Free */}
           <div className="flex flex-col rounded-[22px] border border-[var(--k-border)] bg-[var(--k-surface)] p-7">
             <div className="text-[18px] font-semibold text-[var(--k-text)]">
@@ -328,7 +335,7 @@ export function HomePage() {
               {t.pricing.startTrial}
             </button>
           </div>
-        </div>
+        </m.div>
 
         <p className="mt-6 text-center text-[12.5px] text-[var(--k-text-muted)]">
           {t.pricing.dodoNote}
@@ -336,7 +343,10 @@ export function HomePage() {
       </section>
 
       {/* FAQ Accordion */}
-      <section className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] py-24">
+      <section
+        id="faq"
+        className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] py-24"
+      >
         <div className="mx-auto max-w-[820px] px-4 sm:px-6">
           <div className="text-center">
             <div className="font-mono text-[11.5px] tracking-[0.12em] text-[var(--k-accent)] uppercase">

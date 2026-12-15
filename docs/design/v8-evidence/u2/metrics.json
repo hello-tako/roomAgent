@@ -1,0 +1,68 @@
+{
+  "baseline": {
+    "LCP": 1588.1399000000001,
+    "performance": 0.96,
+    "gzipBytes": 458110
+  },
+  "current": {
+    "LCP": 1440.48675,
+    "performance": 0.97,
+    "gzipBytes": 442429
+  },
+  "runs": [
+    {
+      "version": "13.8.0",
+      "fetchTime": "2026-12-15T07:52:41.113Z",
+      "performance": 0.96,
+      "accessibility": 0.96,
+      "LCP": 755.9077,
+      "CLS": 0.01358001061837884,
+      "TBT": 219.49999999999977,
+      "throttling": {
+        "rttMs": 150,
+        "throughputKbps": 1638.4,
+        "requestLatencyMs": 562.5,
+        "downloadThroughputKbps": 1474.5600000000002,
+        "uploadThroughputKbps": 675,
+        "cpuSlowdownMultiplier": 4
+      },
+      "gzipBytes": 442429
+    },
+    {
+      "version": "13.8.0",
+      "fetchTime": "2026-12-15T07:52:51.543Z",
+      "performance": 0.97,
+      "accessibility": 0.96,
+      "LCP": 1446.14835,
+      "CLS": 0.01358001061837884,
+      "TBT": 187,
+      "throttling": {
+        "rttMs": 150,
+        "throughputKbps": 1638.4,
+        "requestLatencyMs": 562.5,
+        "downloadThroughputKbps": 1474.5600000000002,
+        "uploadThroughputKbps": 675,
+        "cpuSlowdownMultiplier": 4
+      },
+      "gzipBytes": 442429
+    },
+    {
+      "version": "13.8.0",
+      "fetchTime": "2026-12-15T07:53:00.014Z",
+      "performance": 0.97,
+      "accessibility": 0.96,
+      "LCP": 1440.48675,
+      "CLS": 0.01358001061837884,
+      "TBT": 188.5,
+      "throttling": {
+        "rttMs": 150,
+        "throughputKbps": 1638.4,
+        "requestLatencyMs": 562.5,
+        "downloadThroughputKbps": 1474.5600000000002,
+        "uploadThroughputKbps": 675,
+        "cpuSlowdownMultiplier": 4
+      },
+      "gzipBytes": 442429
+    }
+  ]
+}
