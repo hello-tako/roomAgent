@@ -12,6 +12,7 @@ import {
   extractCookieSessionToken,
   extractCsrfCookieToken,
   resolveHttpPrincipal,
+  resolveHumanCookieSession,
   verifyDoubleSubmitCsrf,
 } from "./http-principal";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
@@ -190,6 +191,55 @@ async function resolveHumanBearerGlobal(
   const authorization = c.req.header("authorization") ?? "";
   const bearer = authorization.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
 
+  if (!authorization.trim()) {
+    const cookieHeader = c.req.header("cookie");
+    const sessionToken = extractCookieSessionToken(cookieHeader);
+    if (!sessionToken) {
+      return {
+        ok: false,
+        response: errorJson(
+          c,
+          401,
+          "SESSION_INVALID",
+          "Human bearer or cookie session is required.",
+        ),
+      };
+    }
+    const cookieRow = await c.env.DB.prepare(
+      `SELECT org_id FROM human_cookie_sessions WHERE session_id = ? AND revoked_at IS NULL LIMIT 1`,
+    )
+      .bind(sessionToken)
+      .first<{ org_id: string }>();
+    if (!cookieRow) {
+      return {
+        ok: false,
+        response: errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid."),
+      };
+    }
+    const headerOrgId = c.req.header("x-org-id")?.trim() ?? "";
+    if (headerOrgId && headerOrgId !== cookieRow.org_id) {
+      return {
+        ok: false,
+        response: errorJson(c, 401, "SESSION_INVALID", "Cookie session organization mismatch."),
+      };
+    }
+    const cookiePrincipal = await resolveHumanCookieSession(c.env, cookieRow.org_id, {
+      cookieHeader,
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    });
+    if (cookiePrincipal.decision !== "ALLOW" || !cookiePrincipal.actorId) {
+      return {
+        ok: false,
+        response:
+          cookiePrincipal.reason === "CSRF_INVALID"
+            ? errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.")
+            : errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid."),
+      };
+    }
+    return { ok: true, userId: cookiePrincipal.actorId, orgId: cookieRow.org_id };
+  }
+
   if (!bearer) {
     return {
       ok: false,
@@ -266,27 +316,47 @@ async function requireHumanForTokens(
     };
   }
   const auth = c.req.header("authorization") ?? "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!/^hum_[0-9a-f]{64}$/.test(token)) {
-    return {
-      ok: false,
-      response: errorJson(c, 401, "SESSION_INVALID", "Human session is required."),
-    };
-  }
-  const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
-    orgId,
-    token,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId) {
-    return {
-      ok: false,
-      response: errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
-    };
+  let userId: string;
+  if (!auth.trim() && c.req.header("cookie")) {
+    const cookiePrincipal = await resolveHumanCookieSession(c.env, orgId, {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    });
+    if (cookiePrincipal.decision !== "ALLOW" || !cookiePrincipal.actorId) {
+      return {
+        ok: false,
+        response:
+          cookiePrincipal.reason === "CSRF_INVALID"
+            ? errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.")
+            : errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
+      };
+    }
+    userId = cookiePrincipal.actorId;
+  } else {
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+      return {
+        ok: false,
+        response: errorJson(c, 401, "SESSION_INVALID", "Human session is required."),
+      };
+    }
+    const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+      orgId,
+      token,
+    });
+    if (verified.decision !== "ALLOW" || !verified.userId) {
+      return {
+        ok: false,
+        response: errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
+      };
+    }
+    userId = verified.userId;
   }
   const authz = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType: "human",
-    actorId: verified.userId,
+    actorId: userId,
     action: permission,
     resourceType: "organization",
     resourceId: orgId,
@@ -302,7 +372,7 @@ async function requireHumanForTokens(
       ),
     };
   }
-  return { ok: true, orgId, userId: verified.userId };
+  return { ok: true, orgId, userId };
 }
 
 /** Registers W1-5 security hardening routes (TOTP 2FA, token rotation, HttpOnly cookie + CSRF). */
@@ -957,6 +1027,140 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       return errorJson(c, 403, "NO_PERMISSION", "Cookie sessions are restricted to human users.");
     }
 
+    const activeFactor = await c.env.DB.prepare(
+      `SELECT secret_enc, recovery_codes_hash_json, status, last_used_step
+       FROM human_totp_factors
+       WHERE user_id = ? AND status = 'active'`,
+    )
+      .bind(principal.actorId)
+      .first<{
+        secret_enc: string;
+        recovery_codes_hash_json: string;
+        status: string;
+        last_used_step: number | null;
+      }>();
+
+    if (activeFactor) {
+      let totpCode = "";
+      let recoveryCode = "";
+      const rawBody = await c.req.text().catch(() => "");
+      if (rawBody.trim().length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
+        }
+        const rec = parsed as Record<string, unknown>;
+        totpCode =
+          typeof rec.totp_code === "string"
+            ? rec.totp_code.trim()
+            : typeof rec.code === "string"
+              ? rec.code.trim()
+              : "";
+        recoveryCode = typeof rec.recovery_code === "string" ? rec.recovery_code.trim() : "";
+      }
+
+      if (!totpCode && !recoveryCode) {
+        return errorJson(
+          c,
+          401,
+          "TOTP_REQUIRED",
+          "Active two-factor authentication requires totp_code or recovery_code.",
+        );
+      }
+
+      const factorNowIso = new Date().toISOString();
+      if (totpCode) {
+        if (!TOTP_CODE_RE.test(totpCode)) {
+          return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
+        }
+        let secretBase32: string;
+        try {
+          secretBase32 = await revealSigningSecret(c.env, activeFactor.secret_enc);
+        } catch (err) {
+          if (err instanceof WebhookKeyMissingError) {
+            return errorJson(
+              c,
+              503,
+              "WEBHOOK_ENCRYPTION_KEY_MISSING",
+              "Encryption key is required to read TOTP factor.",
+            );
+          }
+          throw err;
+        }
+        const matchedStep = await findMatchingTotpStep(
+          base32Decode(secretBase32),
+          totpCode,
+          Math.floor(Date.now() / 1000),
+          1,
+        );
+        if (
+          matchedStep === null ||
+          (activeFactor.last_used_step !== null && matchedStep <= activeFactor.last_used_step)
+        ) {
+          return errorJson(c, 401, "TOTP_INVALID", "Invalid or replayed TOTP verification code.");
+        }
+        const stepUpdate = await c.env.DB.prepare(
+          `UPDATE human_totp_factors
+           SET last_used_step = ?, updated_at = ?
+           WHERE user_id = ?
+             AND status = 'active'
+             AND (last_used_step IS NULL OR last_used_step < ?)`,
+        )
+          .bind(matchedStep, factorNowIso, principal.actorId, matchedStep)
+          .run();
+        if ((stepUpdate.meta?.changes ?? 0) !== 1) {
+          return errorJson(c, 401, "TOTP_INVALID", "TOTP code has already been used.");
+        }
+      } else {
+        const normalized = normalizeRecoveryCode(recoveryCode);
+        if (!normalized) {
+          return errorJson(c, 401, "TOTP_INVALID", "Invalid recovery code.");
+        }
+        let hashes: string[] = [];
+        try {
+          const parsedHashes: unknown = JSON.parse(activeFactor.recovery_codes_hash_json);
+          if (Array.isArray(parsedHashes)) {
+            hashes = parsedHashes.filter((item): item is string => typeof item === "string");
+          }
+        } catch {
+          hashes = [];
+        }
+        const candidateHash = await sha256Hex(normalized);
+        let matchIdx = -1;
+        for (let i = 0; i < hashes.length; i += 1) {
+          if (sameSecret(hashes[i]!, candidateHash) && matchIdx === -1) {
+            matchIdx = i;
+          }
+        }
+        if (matchIdx === -1) {
+          return errorJson(c, 401, "TOTP_INVALID", "Invalid or already used recovery code.");
+        }
+        const remaining = hashes.filter((_, idx) => idx !== matchIdx);
+        const recoveryUpdate = await c.env.DB.prepare(
+          `UPDATE human_totp_factors
+           SET recovery_codes_hash_json = ?, updated_at = ?
+           WHERE user_id = ?
+             AND status = 'active'
+             AND recovery_codes_hash_json = ?`,
+        )
+          .bind(
+            JSON.stringify(remaining),
+            factorNowIso,
+            principal.actorId,
+            activeFactor.recovery_codes_hash_json,
+          )
+          .run();
+        if ((recoveryUpdate.meta?.changes ?? 0) !== 1) {
+          return errorJson(c, 401, "TOTP_INVALID", "Recovery code was already used.");
+        }
+      }
+    }
+
     const prevSessionId = extractCookieSessionToken(c.req.header("cookie"));
     let rotatedFromId: string | null = null;
     if (prevSessionId) {
@@ -1012,9 +1216,11 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       `${COOKIE_SESSION_NAME}=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${COOKIE_SESSION_MAX_AGE_SEC}`,
       { append: true },
     );
-    c.header("set-cookie", `${CSRF_COOKIE_NAME}=${csrfToken}; Secure; SameSite=Lax; Path=/`, {
-      append: true,
-    });
+    c.header(
+      "set-cookie",
+      `${CSRF_COOKIE_NAME}=${csrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${COOKIE_SESSION_MAX_AGE_SEC}`,
+      { append: true },
+    );
     return c.json({ ok: true, session_id: sessionToken, csrf_token: csrfToken }, 200);
   });
 
@@ -1055,42 +1261,26 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       return errorJson(c, 404, "NOT_FOUND", "Organization was not found.");
     }
 
+    const appendClearCookies = () => {
+      c.header("cache-control", "no-store");
+      c.header(
+        "set-cookie",
+        `${COOKIE_SESSION_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
+        { append: true },
+      );
+      c.header("set-cookie", `${CSRF_COOKIE_NAME}=; Secure; SameSite=Lax; Path=/; Max-Age=0`, {
+        append: true,
+      });
+    };
+
     const cookieHeader = c.req.header("cookie");
     const headerCsrf = c.req.header("x-csrf-token");
     const sessionToken = extractCookieSessionToken(cookieHeader);
     const csrfCookie = extractCsrfCookieToken(cookieHeader);
     const hasCookieCredentials = Boolean(sessionToken || csrfCookie);
-
-    if (hasCookieCredentials || headerCsrf !== undefined) {
-      if (!verifyDoubleSubmitCsrf(cookieHeader, headerCsrf)) {
-        return errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.");
-      }
-      if (sessionToken) {
-        const cookieRow = await c.env.DB.prepare(
-          `SELECT csrf_token_hash FROM human_cookie_sessions WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
-        )
-          .bind(orgId, sessionToken)
-          .first<{ csrf_token_hash: string }>();
-        if (cookieRow) {
-          const headerHash = await sha256Hex((headerCsrf ?? "").trim());
-          if (!sameSecret(headerHash, cookieRow.csrf_token_hash)) {
-            return errorJson(c, 403, "CSRF_INVALID", "CSRF token does not match session.");
-          }
-        }
-      }
-    }
-
     const nowIso = new Date().toISOString();
 
-    if (sessionToken) {
-      await c.env.DB.prepare(
-        `UPDATE human_cookie_sessions
-         SET revoked_at = ?
-         WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
-      )
-        .bind(nowIso, orgId, sessionToken)
-        .run();
-    } else if (c.req.header("authorization")) {
+    if (c.req.header("authorization")) {
       const principal = await resolveHttpPrincipal(
         c.env,
         orgId,
@@ -1106,18 +1296,43 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         )
           .bind(nowIso, orgId, principal.actorId)
           .run();
+        appendClearCookies();
+        return c.json({ ok: true, revoked: true }, 200);
       }
     }
 
-    c.header("cache-control", "no-store");
-    c.header(
-      "set-cookie",
-      `${COOKIE_SESSION_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`,
-      { append: true },
-    );
-    c.header("set-cookie", `${CSRF_COOKIE_NAME}=; Secure; SameSite=Lax; Path=/; Max-Age=0`, {
-      append: true,
-    });
+    if (hasCookieCredentials || headerCsrf !== undefined) {
+      if (!verifyDoubleSubmitCsrf(cookieHeader, headerCsrf)) {
+        appendClearCookies();
+        return errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.");
+      }
+      if (sessionToken) {
+        const cookieRow = await c.env.DB.prepare(
+          `SELECT csrf_token_hash FROM human_cookie_sessions WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
+        )
+          .bind(orgId, sessionToken)
+          .first<{ csrf_token_hash: string }>();
+        if (cookieRow) {
+          const headerHash = await sha256Hex((headerCsrf ?? "").trim());
+          if (!sameSecret(headerHash, cookieRow.csrf_token_hash)) {
+            appendClearCookies();
+            return errorJson(c, 403, "CSRF_INVALID", "CSRF token does not match session.");
+          }
+        }
+      }
+    }
+
+    if (sessionToken) {
+      await c.env.DB.prepare(
+        `UPDATE human_cookie_sessions
+         SET revoked_at = ?
+         WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
+      )
+        .bind(nowIso, orgId, sessionToken)
+        .run();
+    }
+
+    appendClearCookies();
     return c.json({ ok: true, revoked: true }, 200);
   });
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
@@ -33,7 +33,18 @@ const DEV_ONLY_DYNAMIC_NATIVE_EXCEPTIONS = [
   },
 ];
 
+// Verified third-party packages whose package.json omits `license` while shipping a permissive LICENSE file.
+const MISSING_LICENSE_ALLOWLIST = [
+  {
+    name: "webgl-constants",
+    version: "1.1.1",
+    license: "MIT",
+    reason: "Upstream package.json omits license field; ships MIT LICENSE file in package tarball",
+  },
+];
+
 const UNSAFE_PROTOCOL_RE = /^(?:http:|git\+http:|git:\/\/|git\+ssh:)/i;
+const PINNED_GIT_HTTPS_RE = /^git\+https:\/\/[^\s#]+#[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 const WILDCARD_SPEC_RE = /^(?:\*+|x+|latest|>=?\s*0(?:\.0(?:\.0)?)?|\s*)$/i;
 const SAFE_WORKSPACE_SPEC_RE = /^workspace:(?:\*|\^|~|[~^]?\d+\.\d+\.\d+.*)$/;
 const SAFE_SEMVER_OR_TAG_RE =
@@ -199,13 +210,37 @@ function splitTopLevel(expr, operator) {
   return parts.length > 1 ? parts : null;
 }
 
-export function isLicenseAllowed(licenseExpr, pkgName = "") {
-  if (!licenseExpr) return { allowed: true, exception: null };
+function findMissingLicenseAllowlistEntry(pkgName = "", version = null) {
+  if (!pkgName) return null;
+  for (const entry of MISSING_LICENSE_ALLOWLIST) {
+    if (pkgName === `${entry.name}@${entry.version}`) {
+      return entry;
+    }
+    if (pkgName === entry.name && (!version || !entry.version || version === entry.version)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+export function isLicenseAllowed(licenseExpr, pkgName = "", options = {}) {
+  const { isProdDependency = false, isPrivateWorkspace = false, version = null } = options ?? {};
+
+  if (!licenseExpr || !String(licenseExpr).trim()) {
+    if (isPrivateWorkspace) {
+      return { allowed: true, exception: null };
+    }
+    const allowlisted = findMissingLicenseAllowlistEntry(pkgName, version);
+    if (allowlisted) {
+      return { allowed: true, exception: allowlisted };
+    }
+    return { allowed: false, exception: null };
+  }
   const cleaned = stripParens(licenseExpr);
 
   const andParts = splitTopLevel(cleaned, "AND");
   if (andParts) {
-    const subResults = andParts.map((part) => isLicenseAllowed(part, pkgName));
+    const subResults = andParts.map((part) => isLicenseAllowed(part, pkgName, options));
     const allowed = subResults.every((r) => r.allowed);
     const exception = subResults.find((r) => r.exception)?.exception ?? null;
     return { allowed, exception };
@@ -214,7 +249,7 @@ export function isLicenseAllowed(licenseExpr, pkgName = "") {
   const orParts = splitTopLevel(cleaned, "OR");
   if (orParts) {
     for (const part of orParts) {
-      const res = isLicenseAllowed(part, pkgName);
+      const res = isLicenseAllowed(part, pkgName, options);
       if (res.allowed) return res;
     }
     return { allowed: false, exception: null };
@@ -239,19 +274,21 @@ export function isLicenseAllowed(licenseExpr, pkgName = "") {
     return { allowed: true, exception: null };
   }
 
-  for (const exc of DEV_ONLY_DYNAMIC_NATIVE_EXCEPTIONS) {
-    if (
-      pkgName.startsWith(exc.namePrefix) &&
-      normalized.toLowerCase() === exc.license.toLowerCase()
-    ) {
-      return { allowed: true, exception: exc };
+  if (!isProdDependency) {
+    for (const exc of DEV_ONLY_DYNAMIC_NATIVE_EXCEPTIONS) {
+      if (
+        pkgName.startsWith(exc.namePrefix) &&
+        normalized.toLowerCase() === exc.license.toLowerCase()
+      ) {
+        return { allowed: true, exception: exc };
+      }
     }
   }
 
   return { allowed: false, exception: null };
 }
 
-function validateDeclaredSpec(section, depName, spec) {
+export function validateDeclaredSpec(section, depName, spec) {
   if (typeof spec !== "string") {
     return {
       code: "INVALID_DEPENDENCY_SPEC",
@@ -286,7 +323,22 @@ function validateDeclaredSpec(section, depName, spec) {
     }
     return null;
   }
-  if (trimmed.startsWith("https://") || trimmed.startsWith("git+https://")) {
+  if (/^https:\/\//i.test(trimmed)) {
+    if (section === "dependencies") {
+      return {
+        code: "UNSAFE_PROD_TARBALL_SPEC",
+        message: `Direct https:// tarball dependency spec is forbidden in production dependencies for ${depName}: ${trimmed}`,
+      };
+    }
+    return null;
+  }
+  if (/^git\+https:\/\//i.test(trimmed)) {
+    if (section === "dependencies" && !PINNED_GIT_HTTPS_RE.test(trimmed)) {
+      return {
+        code: "UNPINNED_PROD_GIT_SPEC",
+        message: `Unpinned git+https:// dependency spec is forbidden in production dependencies for ${depName} (must pin full 40-char commit SHA): ${trimmed}`,
+      };
+    }
     return null;
   }
   if (!SAFE_SEMVER_OR_TAG_RE.test(trimmed)) {
@@ -311,11 +363,17 @@ function collectInstalledPackages(rootDir, workspacePkgDirs, lockedPackageKeys) 
     }
     if (!data?.name || !data?.version) return;
     const key = `${data.name}@${data.version}`;
-    if (checked.has(key)) return;
+    if (checked.has(key)) {
+      if (directSection === "dependencies") {
+        checked.get(key).directSection = "dependencies";
+      }
+      return;
+    }
     checked.set(key, {
       name: data.name,
       version: data.version,
       license: extractLicenseText(data),
+      private: Boolean(data.private),
       directSection,
       path: relative(rootDir, pkgJsonPath),
     });
@@ -338,39 +396,109 @@ function collectInstalledPackages(rootDir, workspacePkgDirs, lockedPackageKeys) 
     }
   }
 
+  const scanNodeModulesDir = (nmDir) => {
+    if (!existsSync(nmDir)) return;
+    for (const entry of readdirSync(nmDir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const candidateDirs = entry.name.startsWith("@")
+        ? readdirSync(join(nmDir, entry.name), { withFileTypes: true })
+            .filter((sub) => sub.isDirectory() || sub.isSymbolicLink())
+            .map((sub) => join(nmDir, entry.name, sub.name))
+        : [join(nmDir, entry.name)];
+      for (const dir of candidateDirs) {
+        const pkgJsonPath = join(dir, "package.json");
+        if (!existsSync(pkgJsonPath)) continue;
+        try {
+          const data = readJson(pkgJsonPath);
+          if (!data?.name || !data?.version) continue;
+          const key = `${data.name}@${data.version}`;
+          if (lockedPackageKeys.size > 0 && !lockedPackageKeys.has(key)) continue;
+          recordPkg(pkgJsonPath, null);
+        } catch {
+          // Ignore malformed transient directories.
+        }
+      }
+    }
+  };
+
+  scanNodeModulesDir(join(rootDir, "node_modules"));
+
   const pnpmStoreDir = join(rootDir, "node_modules", ".pnpm");
   if (existsSync(pnpmStoreDir)) {
     for (const storeEntry of readdirSync(pnpmStoreDir, { withFileTypes: true })) {
       if (!storeEntry.isDirectory()) continue;
-      const nmDir = join(pnpmStoreDir, storeEntry.name, "node_modules");
-      if (!existsSync(nmDir)) continue;
-      for (const entry of readdirSync(nmDir, { withFileTypes: true })) {
-        if (entry.name.startsWith(".")) continue;
-        const candidateDirs = entry.name.startsWith("@")
-          ? readdirSync(join(nmDir, entry.name), { withFileTypes: true })
-              .filter((sub) => sub.isDirectory() || sub.isSymbolicLink())
-              .map((sub) => join(nmDir, entry.name, sub.name))
-          : [join(nmDir, entry.name)];
-        for (const dir of candidateDirs) {
-          const pkgJsonPath = join(dir, "package.json");
-          if (!existsSync(pkgJsonPath)) continue;
-          try {
-            const data = readJson(pkgJsonPath);
-            if (!data?.name || !data?.version) continue;
-            const key = `${data.name}@${data.version}`;
-            if (lockedPackageKeys.size > 0 && !lockedPackageKeys.has(key)) continue;
-            recordPkg(pkgJsonPath, null);
-          } catch {
-            // Ignore malformed transient directories.
-          }
-        }
-      }
+      scanNodeModulesDir(join(pnpmStoreDir, storeEntry.name, "node_modules"));
     }
   }
 
   return [...checked.values()].sort(
     (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
   );
+}
+
+function collectProductionReachablePackages(rootDir, workspacePkgFiles) {
+  const prodNames = new Set();
+  const prodKeys = new Set();
+  const visitedRealPaths = new Set();
+  const queue = [];
+
+  for (const pkgFile of workspacePkgFiles) {
+    const wsDir = dirname(pkgFile);
+    let pkg;
+    try {
+      pkg = readJson(pkgFile);
+    } catch {
+      continue;
+    }
+    for (const depName of Object.keys(pkg?.dependencies ?? {})) {
+      prodNames.add(depName);
+      const wsCandidate = join(wsDir, "node_modules", depName, "package.json");
+      if (existsSync(wsCandidate)) queue.push(wsCandidate);
+      const rootCandidate = join(rootDir, "node_modules", depName, "package.json");
+      if (existsSync(rootCandidate)) queue.push(rootCandidate);
+    }
+  }
+
+  while (queue.length > 0) {
+    const candidatePath = queue.shift();
+    let realPath;
+    try {
+      realPath = realpathSync(candidatePath);
+    } catch {
+      continue;
+    }
+    if (visitedRealPaths.has(realPath)) continue;
+    visitedRealPaths.add(realPath);
+
+    let data;
+    try {
+      data = readJson(realPath);
+    } catch {
+      continue;
+    }
+    if (data?.name) prodNames.add(data.name);
+    if (data?.name && data?.version) prodKeys.add(`${data.name}@${data.version}`);
+
+    const pkgDir = dirname(realPath);
+    const enclosingNm = data?.name?.startsWith("@")
+      ? resolve(pkgDir, "..", "..")
+      : resolve(pkgDir, "..");
+
+    for (const section of ["dependencies", "optionalDependencies"]) {
+      for (const subDep of Object.keys(data?.[section] ?? {})) {
+        prodNames.add(subDep);
+        for (const nextCandidate of [
+          join(pkgDir, "node_modules", subDep, "package.json"),
+          join(enclosingNm, subDep, "package.json"),
+          join(rootDir, "node_modules", subDep, "package.json"),
+        ]) {
+          if (existsSync(nextCandidate)) queue.push(nextCandidate);
+        }
+      }
+    }
+  }
+
+  return { prodNames, prodKeys };
 }
 
 export function scanDependencies({ rootDir = process.cwd() } = {}) {
@@ -380,10 +508,22 @@ export function scanDependencies({ rootDir = process.cwd() } = {}) {
 
   const workspacePkgFiles = discoverWorkspacePackageJsons(resolvedRoot);
   const workspaceDirs = workspacePkgFiles.map((filePath) => resolve(filePath, ".."));
+  const privateWorkspaceNames = new Set();
 
   for (const pkgFile of workspacePkgFiles) {
     const relPath = relative(resolvedRoot, pkgFile);
     const pkg = readJson(pkgFile);
+    if (pkg?.private === true && typeof pkg?.name === "string" && pkg.name.trim()) {
+      privateWorkspaceNames.add(pkg.name.trim());
+    } else if (pkg?.private !== true && !extractLicenseText(pkg)) {
+      findings.push({
+        code: "MISSING_LICENSE",
+        message: `Non-private workspace package ${pkg?.name ?? relPath} is missing a license declaration`,
+        package: pkg?.name ? `${pkg.name}@${pkg.version ?? "0.0.0"}` : relPath,
+        license: null,
+        source: relPath,
+      });
+    }
     for (const section of [
       "dependencies",
       "devDependencies",
@@ -438,25 +578,56 @@ export function scanDependencies({ rootDir = process.cwd() } = {}) {
     }
   }
 
+  const { prodNames, prodKeys } = collectProductionReachablePackages(
+    resolvedRoot,
+    workspacePkgFiles,
+  );
+
   const installedPackages = collectInstalledPackages(
     resolvedRoot,
     workspaceDirs,
     lockedPackageKeys,
   );
   for (const pkg of installedPackages) {
-    if (!pkg.license) continue;
-    const verdict = isLicenseAllowed(pkg.license, pkg.name);
+    const pkgKey = `${pkg.name}@${pkg.version}`;
+    const isPrivateWorkspace = pkg.private === true && privateWorkspaceNames.has(pkg.name);
+    const isProdDependency =
+      pkg.directSection === "dependencies" || prodKeys.has(pkgKey) || prodNames.has(pkg.name);
+
+    if (!pkg.license) {
+      const verdict = isLicenseAllowed(null, pkg.name, {
+        version: pkg.version,
+        isProdDependency,
+        isPrivateWorkspace,
+      });
+      if (!verdict.allowed) {
+        findings.push({
+          code: "MISSING_LICENSE",
+          message: `Package ${pkgKey} does not declare a license`,
+          package: pkgKey,
+          license: null,
+          source: pkg.path,
+        });
+      }
+      continue;
+    }
+
+    const verdict = isLicenseAllowed(pkg.license, pkg.name, {
+      version: pkg.version,
+      isProdDependency,
+      isPrivateWorkspace,
+    });
     if (!verdict.allowed) {
       findings.push({
         code: "DISALLOWED_LICENSE",
-        message: `Package ${pkg.name}@${pkg.version} declares disallowed license "${pkg.license}"`,
-        package: `${pkg.name}@${pkg.version}`,
+        message: `Package ${pkgKey} declares disallowed license "${pkg.license}"`,
+        package: pkgKey,
         license: pkg.license,
         source: pkg.path,
       });
     } else if (verdict.exception) {
       devExceptions.push({
-        package: `${pkg.name}@${pkg.version}`,
+        package: pkgKey,
         license: pkg.license,
         reason: verdict.exception.reason,
       });

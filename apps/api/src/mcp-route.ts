@@ -717,6 +717,10 @@ function isRelevantEvent(
   if (type === "room.paused" || type === "room.resumed") {
     return true;
   }
+  if (type.startsWith("elicitation.")) {
+    const targetEmployee = event.data.employee_id;
+    return targetEmployee === undefined || targetEmployee === employeeId;
+  }
   if (type === "agent.muted" || type.startsWith("lease.") || type.startsWith("review.")) {
     const targetEmployee = event.data.employee_id;
     return targetEmployee === undefined || targetEmployee === employeeId;
@@ -850,7 +854,12 @@ function buildMcpServer(
   const employee = isAuthenticatedEmployee(employeeContext) ? employeeContext : null;
   const server = new McpServer(
     { name: "roomagent", version: "1.0.0" },
-    { instructions: MCP_INSTRUCTIONS },
+    {
+      instructions: MCP_INSTRUCTIONS,
+      ...(isUltraFlagEnabled(env, "W2_MCP_MODERN_ENABLED")
+        ? { capabilities: { resources: { subscribe: true } } }
+        : {}),
+    },
   );
   if (ALL_MCP_TOOLS.has("room_join")) {
     server.registerTool(

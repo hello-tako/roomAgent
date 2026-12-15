@@ -760,6 +760,12 @@ export function AuditPage() {
       if (err instanceof ApiError && err.status === 404) {
         setImmutableStatus("disabled");
         setImmutableEntries([]);
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not filter immutable audit log",
+          description: errorText(err, "Showing cached events matching filter."),
+        });
       }
     }
   };
@@ -793,10 +799,12 @@ export function AuditPage() {
       if (!matchesAuditCategory(item.category, item.action, categoryFilter)) return false;
       if (!q) return true;
       return (
+        item.id.toLowerCase().includes(q) ||
         item.actor_name.toLowerCase().includes(q) ||
         item.action.toLowerCase().includes(q) ||
         item.target.toLowerCase().includes(q) ||
         (item.category ?? "").toLowerCase().includes(q) ||
+        (item.entry_hash ?? "").toLowerCase().includes(q) ||
         item.metadata.toLowerCase().includes(q)
       );
     });
@@ -806,7 +814,8 @@ export function AuditPage() {
     if (!orgId || exporting) return;
     setExporting(true);
     try {
-      if (immutableStatus === "enabled") {
+      const hasClientOnlyFilter = query.trim().length > 0 || outcomeFilter !== "all";
+      if (immutableStatus === "enabled" && !hasClientOnlyFilter) {
         try {
           const { filename, csv } = await exportImmutableAuditCsv(orgId, {
             category: categoryFilter === "all" ? undefined : categoryFilter,

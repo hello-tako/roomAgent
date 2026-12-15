@@ -35,6 +35,8 @@ const DOC_ID_RE = /^doc_[0-9a-f]{32}$/;
 const COMMENT_ID_RE = /^cmt_[0-9a-f]{32}$/;
 const CELL_REF_RE = /^([A-Za-z]+)([1-9]\d*)$/;
 const RANGE_RE = /^([A-Za-z]+)([1-9]\d*):([A-Za-z]+)([1-9]\d*)$/;
+const NUMERIC_STRING_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const LITERAL_NUMBER_PREFIX_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
 
 const MAX_TITLE_CHARS = 200;
 const MAX_CONTENT_JSON_BYTES = 262_144;
@@ -197,6 +199,18 @@ function createFormulaContext(): FormulaEvalContext {
   return { memo: new Map(), steps: 0, parseDepth: 0 };
 }
 
+function coerceScalarValue(raw: string | number): number | string {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : "#ERROR!";
+  }
+  const trimmed = raw.trim();
+  if (trimmed !== "" && NUMERIC_STRING_RE.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : "#ERROR!";
+  }
+  return raw;
+}
+
 function evalFormulaInternal(
   expr: string,
   cellMap: Map<string, string | number>,
@@ -210,7 +224,7 @@ function evalFormulaInternal(
   const trimmed = expr.trim();
   if (!trimmed.startsWith("=")) {
     if (trimmed === "") return "";
-    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    if (NUMERIC_STRING_RE.test(trimmed)) {
       const n = Number(trimmed);
       return Number.isFinite(n) ? n : "#ERROR!";
     }
@@ -236,36 +250,41 @@ function resolveCellRaw(
   visiting: Set<string>,
   depth: number,
   evalCtx: FormulaEvalContext,
+  countStep = true,
 ): number | string {
+  if (visiting.has(key)) return "#CYCLE!";
   const cached = evalCtx.memo.get(key);
   if (cached !== undefined) return cached;
 
-  evalCtx.steps += 1;
-  if (evalCtx.steps > MAX_FORMULA_EVAL_STEPS) return "#LIMIT!";
+  if (countStep) {
+    evalCtx.steps += 1;
+    if (evalCtx.steps > MAX_FORMULA_EVAL_STEPS) return "#LIMIT!";
+  }
 
   const raw = cellMap.get(key);
   if (raw === undefined) return 0;
   if (typeof raw === "number") {
-    return Number.isFinite(raw) ? raw : "#ERROR!";
+    const val = coerceScalarValue(raw);
+    evalCtx.memo.set(key, val);
+    return val;
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (trimmed.startsWith("=")) {
-      if (visiting.has(key)) return "#CYCLE!";
       visiting.add(key);
       try {
         const val = evalFormulaInternal(trimmed, cellMap, visiting, depth + 1, evalCtx);
-        evalCtx.memo.set(key, val);
+        if (val !== "#CYCLE!" || depth === 0) {
+          evalCtx.memo.set(key, val);
+        }
         return val;
       } finally {
         visiting.delete(key);
       }
     }
-    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
-      const n = Number(trimmed);
-      return Number.isFinite(n) ? n : "#ERROR!";
-    }
-    return raw;
+    const val = coerceScalarValue(raw);
+    evalCtx.memo.set(key, val);
+    return val;
   }
   return "#ERROR!";
 }
@@ -291,11 +310,12 @@ function resolveCellNumeric(
   if (resolved.startsWith("#")) {
     return { kind: "err", value: resolved };
   }
-  if (skipEmptyStrings && resolved.trim() === "") {
+  const trimmed = resolved.trim();
+  if (skipEmptyStrings && trimmed === "") {
     return { kind: "skip" };
   }
-  if (/^-?\d+(?:\.\d+)?$/.test(resolved.trim())) {
-    const n = Number(resolved.trim());
+  if (trimmed !== "" && NUMERIC_STRING_RE.test(trimmed)) {
+    const n = Number(trimmed);
     return Number.isFinite(n) ? { kind: "num", value: n } : { kind: "err", value: "#ERROR!" };
   }
   return skipEmptyStrings ? { kind: "skip" } : { kind: "err", value: "#VALUE!" };
@@ -396,21 +416,10 @@ class FormulaParser {
       }
 
       if (/[0-9.]/.test(ch)) {
-        const start = this.pos;
-        let sawDot = false;
-        while (this.pos < this.src.length) {
-          const c = this.src[this.pos]!;
-          if (c === ".") {
-            if (sawDot) throw new FormulaError("#ERROR!");
-            sawDot = true;
-            this.pos += 1;
-          } else if (/[0-9]/.test(c)) {
-            this.pos += 1;
-          } else {
-            break;
-          }
-        }
-        const num = Number(this.src.slice(start, this.pos));
+        const match = LITERAL_NUMBER_PREFIX_RE.exec(this.src.slice(this.pos));
+        if (!match) throw new FormulaError("#ERROR!");
+        this.pos += match[0].length;
+        const num = Number(match[0]);
         if (!Number.isFinite(num)) throw new FormulaError("#ERROR!");
         return num;
       }
@@ -525,10 +534,15 @@ export function evaluateSheetFormula(
   expr: string,
   cells: Record<string, string | number>,
   evalCtx: FormulaEvalContext = createFormulaContext(),
+  targetCellKey?: string,
 ): number | string {
   if (typeof expr !== "string") return "#ERROR!";
   const cellMap = normalizeCellMap(cells ?? {});
-  return evalFormulaInternal(expr, cellMap, new Set<string>(), 0, evalCtx);
+  const visiting = new Set<string>();
+  if (typeof targetCellKey === "string" && targetCellKey.trim()) {
+    visiting.add(targetCellKey.trim().toUpperCase());
+  }
+  return evalFormulaInternal(expr, cellMap, visiting, 0, evalCtx);
 }
 
 function computeSheetContent(contentObj: Record<string, unknown>):
@@ -546,6 +560,7 @@ function computeSheetContent(contentObj: Record<string, unknown>):
     return { ok: false, message: "sheet content.cells must be an object map." };
   }
   const normalizedCells: Record<string, string | number> = {};
+  const cellMap = new Map<string, string | number>();
   if (rawCells) {
     for (const [key, val] of Object.entries(rawCells as Record<string, unknown>)) {
       if (typeof val !== "string" && (typeof val !== "number" || !Number.isFinite(val))) {
@@ -554,20 +569,15 @@ function computeSheetContent(contentObj: Record<string, unknown>):
           message: `Cell '${key}' value must be a finite number or string.`,
         };
       }
-      normalizedCells[key.trim().toUpperCase()] = val;
+      const normKey = key.trim().toUpperCase();
+      normalizedCells[normKey] = val;
+      cellMap.set(normKey, val);
     }
   }
   const evalCtx = createFormulaContext();
   const computedCells: Record<string, string | number> = {};
-  for (const [key, val] of Object.entries(normalizedCells)) {
-    if (typeof val === "string" && val.trim().startsWith("=")) {
-      const evaluated = evaluateSheetFormula(val, normalizedCells, evalCtx);
-      evalCtx.memo.set(key, evaluated);
-      computedCells[key] = evaluated;
-    } else {
-      evalCtx.memo.set(key, val);
-      computedCells[key] = val;
-    }
+  for (const key of cellMap.keys()) {
+    computedCells[key] = resolveCellRaw(key, cellMap, new Set<string>(), 0, evalCtx, false);
   }
   return {
     ok: true,
@@ -578,6 +588,36 @@ function computeSheetContent(contentObj: Record<string, unknown>):
     },
     computedCells,
   };
+}
+
+function redactJsonValue(val: unknown, depth = 0): unknown {
+  if (depth > 32) return null;
+  if (typeof val === "string") return redactSecrets(val);
+  if (Array.isArray(val)) return val.map((item) => redactJsonValue(item, depth + 1));
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[redactSecrets(k)] = redactJsonValue(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+function serializeRedactedContentJson(obj: Record<string, unknown>): string {
+  const sanitized = redactJsonValue(obj) as Record<string, unknown>;
+  const serialized = JSON.stringify(sanitized);
+  const redacted = redactSecrets(serialized);
+  if (redacted === serialized) return serialized;
+  try {
+    const parsed: unknown = JSON.parse(redacted);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return redacted;
+    }
+  } catch {
+    // Fallback to value-redacted JSON if regex across JSON delimiters altered syntax.
+  }
+  return serialized;
 }
 
 function parseContentObject(
@@ -770,7 +810,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       return jsonErr(c, 400, "INVALID_INPUT", parsedContent.message);
     }
 
-    let finalContent = parsedContent.value;
+    let finalContent = redactJsonValue(parsedContent.value) as Record<string, unknown>;
     if (kind === "sheet") {
       const evaluated = computeSheetContent(finalContent);
       if (!evaluated.ok) {
@@ -779,7 +819,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       finalContent = evaluated.content;
     }
 
-    const contentJson = JSON.stringify(finalContent);
+    const contentJson = serializeRedactedContentJson(finalContent);
     if (new TextEncoder().encode(contentJson).length > MAX_CONTENT_JSON_BYTES) {
       return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Artifact content exceeds maximum size.");
     }
@@ -868,7 +908,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       return jsonErr(c, 404, "NOT_FOUND", "Rich artifact was not found.");
     }
 
-    const [reviewsRes, commentsRes] = await Promise.all([
+    const [reviewsRes, commentsRes, collabDocRow] = await Promise.all([
       c.env.DB.prepare(
         `SELECT * FROM w3_artifact_reviews
          WHERE artifact_id = ? AND org_id = ? AND room_id = ?
@@ -885,10 +925,34 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       )
         .bind(artifact.id, actor.orgId, actor.roomId)
         .all<ArtifactCommentRow>(),
+      artifact.doc_id
+        ? c.env.DB.prepare(
+            `SELECT plain_text FROM w3_collab_documents WHERE org_id = ? AND room_id = ? AND id = ?`,
+          )
+            .bind(actor.orgId, actor.roomId, artifact.doc_id)
+            .first<{ plain_text: string }>()
+        : Promise.resolve(null),
     ]);
 
+    const serialized = serializeArtifact(artifact);
+    const collabPlainText = collabDocRow ? collabDocRow.plain_text : null;
+    const hydratedArtifact =
+      collabPlainText !== null
+        ? {
+            ...serialized,
+            collab_plain_text: collabPlainText,
+            content:
+              serialized.content.plain_text === undefined ||
+              serialized.content.plain_text === null ||
+              serialized.content.plain_text === ""
+                ? { ...serialized.content, plain_text: collabPlainText }
+                : serialized.content,
+          }
+        : serialized;
+
     return c.json({
-      artifact: serializeArtifact(artifact),
+      artifact: hydratedArtifact,
+      ...(collabPlainText !== null ? { collab_plain_text: collabPlainText } : {}),
       reviews: reviewsRes.results ?? [],
       comments: commentsRes.results ?? [],
     });
@@ -965,7 +1029,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       if (!parsedContent.ok) {
         return jsonErr(c, 400, "INVALID_INPUT", parsedContent.message);
       }
-      let nextObj = parsedContent.value;
+      let nextObj = redactJsonValue(parsedContent.value) as Record<string, unknown>;
       if (existing.kind === "sheet") {
         const evaluated = computeSheetContent(nextObj);
         if (!evaluated.ok) {
@@ -973,7 +1037,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         }
         nextObj = evaluated.content;
       }
-      nextContentJson = JSON.stringify(nextObj);
+      nextContentJson = serializeRedactedContentJson(nextObj);
       if (new TextEncoder().encode(nextContentJson).length > MAX_CONTENT_JSON_BYTES) {
         return jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Artifact content exceeds maximum size.");
       }
@@ -985,7 +1049,7 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
        SET title = ?,
            content_json = ?,
            linked_pr_url = ?,
-           review_status = CASE WHEN review_status = 'approved' THEN 'draft' ELSE review_status END,
+           review_status = CASE WHEN review_status IN ('approved', 'in_review') THEN 'draft' ELSE review_status END,
            current_version = current_version + 1,
            updated_at = ?
        WHERE id = ? AND org_id = ? AND room_id = ? AND review_status != 'published' AND current_version = ?
@@ -1116,34 +1180,57 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
       });
 
       const nowIso = new Date().toISOString();
-      const updated = await c.env.DB.prepare(
-        `UPDATE w3_rich_artifacts
-         SET r2_key = ?,
-             mime_type = ?,
-             byte_size = ?,
-             sha256 = ?,
-             updated_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ? AND kind = 'media' AND review_status != 'published'
-         RETURNING *`,
-      )
-        .bind(
-          r2Key,
-          mimeType,
-          bytes.byteLength,
-          sha256,
-          nowIso,
-          existing.id,
-          actor.orgId,
-          actor.roomId,
+      let updated: RichArtifactRow | null;
+      try {
+        updated = await c.env.DB.prepare(
+          `UPDATE w3_rich_artifacts
+           SET r2_key = ?,
+               mime_type = ?,
+               byte_size = ?,
+               sha256 = ?,
+               review_status = CASE WHEN review_status IN ('approved', 'in_review') THEN 'draft' ELSE review_status END,
+               current_version = current_version + 1,
+               updated_at = ?
+           WHERE id = ? AND org_id = ? AND room_id = ? AND kind = 'media' AND review_status != 'published' AND current_version = ?
+           RETURNING *`,
         )
-        .first<RichArtifactRow>();
+          .bind(
+            r2Key,
+            mimeType,
+            bytes.byteLength,
+            sha256,
+            nowIso,
+            existing.id,
+            actor.orgId,
+            actor.roomId,
+            existing.current_version,
+          )
+          .first<RichArtifactRow>();
+      } catch (err) {
+        await c.env.ARTIFACTS.delete(r2Key).catch(() => {});
+        throw err;
+      }
       if (!updated) {
+        await c.env.ARTIFACTS.delete(r2Key).catch(() => {});
+        const latest = await loadArtifact(c.env.DB, actor.orgId, actor.roomId, existing.id);
+        if (latest && latest.review_status !== "published") {
+          return jsonErr(
+            c,
+            409,
+            "VERSION_CONFLICT",
+            "Artifact was modified concurrently; reload and retry.",
+          );
+        }
         return jsonErr(
           c,
           409,
           "ARTIFACT_PUBLISHED",
           "Published artifacts cannot be modified directly.",
         );
+      }
+
+      if (existing.r2_key && existing.r2_key !== r2Key) {
+        await c.env.ARTIFACTS.delete(existing.r2_key).catch(() => {});
       }
 
       await recordRoomActivity(c.env.DB, actor, "rich_artifact.media_uploaded", existing.id);
@@ -1210,6 +1297,20 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         note = redactSecrets(body.note.trim()).slice(0, 2000);
       }
 
+      const rawExpectedVersion =
+        body.expected_version !== undefined ? body.expected_version : body.version;
+      let expectedVersion: number | null = null;
+      if (rawExpectedVersion !== undefined && rawExpectedVersion !== null) {
+        if (
+          typeof rawExpectedVersion !== "number" ||
+          !Number.isSafeInteger(rawExpectedVersion) ||
+          rawExpectedVersion < 1
+        ) {
+          return jsonErr(c, 400, "INVALID_INPUT", "expected_version must be a positive integer.");
+        }
+        expectedVersion = rawExpectedVersion;
+      }
+
       const reviewAction = action as ReviewAction;
       if (
         (reviewAction === "approve" || reviewAction === "publish") &&
@@ -1233,6 +1334,15 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         return jsonErr(c, 404, "NOT_FOUND", "Rich artifact was not found.");
       }
 
+      if (expectedVersion !== null && existing.current_version !== expectedVersion) {
+        return jsonErr(
+          c,
+          409,
+          "VERSION_CONFLICT",
+          `Artifact version changed (current ${existing.current_version}, expected ${expectedVersion}).`,
+        );
+      }
+
       const nextStatus = resolveReviewTransition(existing.review_status, reviewAction);
       if (!nextStatus) {
         return jsonErr(
@@ -1243,46 +1353,41 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
         );
       }
 
+      const targetVersion = expectedVersion ?? existing.current_version;
       const nowIso = new Date().toISOString();
-      const updated = await c.env.DB.prepare(
-        `UPDATE w3_rich_artifacts
-         SET review_status = ?, updated_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ? AND review_status = ? AND current_version = ?
-         RETURNING *`,
-      )
-        .bind(
+      const reviewId = createId("rev");
+
+      const batchResults = await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE w3_rich_artifacts
+           SET review_status = ?, updated_at = ?
+           WHERE id = ? AND org_id = ? AND room_id = ? AND review_status = ? AND current_version = ?`,
+        ).bind(
           nextStatus,
           nowIso,
           existing.id,
           actor.orgId,
           actor.roomId,
           existing.review_status,
-          existing.current_version,
-        )
-        .first<RichArtifactRow>();
-
-      if (!updated) {
-        return jsonErr(
-          c,
-          409,
-          "INVALID_REVIEW_TRANSITION",
-          "Artifact review_status changed concurrently.",
-        );
-      }
-
-      const reviewId = createId("rev");
-      await c.env.DB.prepare(
-        `INSERT INTO w3_artifact_reviews (
-           id, artifact_id, org_id, room_id, version, action, from_status, to_status,
-           reviewer_type, reviewer_id, note, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-        .bind(
+          targetVersion,
+        ),
+        c.env.DB.prepare(
+          `INSERT INTO w3_artifact_reviews (
+             id, artifact_id, org_id, room_id, version, action, from_status, to_status,
+             reviewer_type, reviewer_id, note, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM w3_rich_artifacts
+             WHERE id = ? AND org_id = ? AND room_id = ?
+               AND review_status = ? AND current_version = ? AND updated_at = ?
+           )`,
+        ).bind(
           reviewId,
           existing.id,
           actor.orgId,
           actor.roomId,
-          existing.current_version,
+          targetVersion,
           reviewAction,
           existing.review_status,
           nextStatus,
@@ -1290,8 +1395,32 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
           actor.actorId,
           note,
           nowIso,
-        )
-        .run();
+          existing.id,
+          actor.orgId,
+          actor.roomId,
+          nextStatus,
+          targetVersion,
+          nowIso,
+        ),
+      ]);
+
+      if ((batchResults[0]?.meta?.changes ?? 0) === 0) {
+        const latest = await loadArtifact(c.env.DB, actor.orgId, actor.roomId, existing.id);
+        if (latest && latest.current_version !== targetVersion) {
+          return jsonErr(
+            c,
+            409,
+            "VERSION_CONFLICT",
+            "Artifact changed concurrently while under review.",
+          );
+        }
+        return jsonErr(
+          c,
+          409,
+          "INVALID_REVIEW_TRANSITION",
+          "Artifact review_status changed concurrently.",
+        );
+      }
 
       await recordRoomActivity(c.env.DB, actor, `rich_artifact.${reviewAction}`, existing.id);
       await recordSensitiveAuditIfEnabled(c.env, {
@@ -1306,18 +1435,21 @@ export function registerW3RichArtifactRoutes(app: ApiApp): void {
           room_id: actor.roomId,
           from_status: existing.review_status,
           to_status: nextStatus,
-          version: existing.current_version,
+          version: targetVersion,
         },
       });
 
-      const review = await c.env.DB.prepare(
-        `SELECT * FROM w3_artifact_reviews WHERE id = ? AND org_id = ? AND room_id = ?`,
-      )
-        .bind(reviewId, actor.orgId, actor.roomId)
-        .first<ArtifactReviewRow>();
+      const [updated, review] = await Promise.all([
+        loadArtifact(c.env.DB, actor.orgId, actor.roomId, existing.id),
+        c.env.DB.prepare(
+          `SELECT * FROM w3_artifact_reviews WHERE id = ? AND org_id = ? AND room_id = ?`,
+        )
+          .bind(reviewId, actor.orgId, actor.roomId)
+          .first<ArtifactReviewRow>(),
+      ]);
 
       return c.json({
-        artifact: serializeArtifact(updated),
+        artifact: updated ? serializeArtifact(updated) : serializeArtifact(existing),
         review,
       });
     },

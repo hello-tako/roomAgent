@@ -4,7 +4,11 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
 import { checkAndRecordTaskCost } from "../src/w2-cost-guard";
-import { runDueRoomSchedules } from "../src/w2-schedules";
+import {
+  computeNextCronRunIso,
+  parseCronExpression,
+  runDueRoomSchedules,
+} from "../src/w2-schedules";
 import { hmacSha256Hex } from "../src/webhooks-route";
 import { agentStub, createStudio, organizationStub, roomStub, taskStub } from "./helpers";
 
@@ -1324,5 +1328,526 @@ describe("Wave W2 runtime & interoperability", () => {
       ctx,
     );
     expect(outsideAdvance.status).toBe(404);
+  }, 20_000);
+
+  it("enforces W2 audit regressions: UTF-8 multi-byte schedules, cron start/step & DOW=7, cost provider matching & stale day_key, DAG retry rewiring, callback room RBAC, and sandbox globs/membership", async () => {
+    const { store, org } = await createStudio("W2 Audit Regression Org");
+    const room = await store.createRoom(org.id, {
+      name: "Audit Regression Room",
+      departmentId: null,
+    });
+    const ownerToken = await issueOwnerSession(org.id, org.createdByUserId);
+    const onEnv = w2Env();
+
+    const installAgent = async (slug: string, name?: string) => {
+      const res = await worker.fetch(
+        new Request(
+          `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/agent-directory/install`,
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+            body: JSON.stringify(name ? { slug, display_name: name } : { slug }),
+          },
+        ),
+        onEnv,
+        ctx,
+      );
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { employee: { id: string } }).employee.id;
+    };
+
+    const claudeId = await installAgent("claude-code");
+    const auditorId = await installAgent("hark-auditor");
+    const claudeToken = await issueEmployeeToken(org.id, org.createdByUserId, claudeId);
+
+    // 1. Cron parser: start/step (5/15), DOW=7 -> 0 (Sunday), and *,1 wildcard recognition
+    const stepCron = parseCronExpression("5/15 * * * *");
+    expect(stepCron).not.toBeNull();
+    expect([...stepCron!.minute.values].sort((a, b) => a - b)).toEqual([5, 20, 35, 50]);
+    expect(stepCron!.minute.wildcard).toBe(false);
+    expect(computeNextCronRunIso("5/15 * * * *", Date.parse("2026-12-15T10:06:00.000Z"))).toBe(
+      "2026-12-15T10:20:00.000Z",
+    );
+
+    const sunday7Cron = parseCronExpression("0 9 * * 7");
+    expect(sunday7Cron).not.toBeNull();
+    expect([...sunday7Cron!.dow.values]).toEqual([0]);
+    expect(sunday7Cron!.dow.wildcard).toBe(false);
+    expect(computeNextCronRunIso("0 9 * * 7", Date.parse("2026-12-15T10:00:00.000Z"))).toBe(
+      "2026-12-20T09:00:00.000Z",
+    );
+
+    const wildcardListCron = parseCronExpression("0 9 *,1 * 1");
+    expect(wildcardListCron).not.toBeNull();
+    expect(wildcardListCron!.dom.wildcard).toBe(true);
+    expect(computeNextCronRunIso("0 9 *,1 * 1", Date.parse("2026-12-15T10:00:00.000Z"))).toBe(
+      "2026-12-21T09:00:00.000Z",
+    );
+
+    // Multi-byte 2000-char CJK/Vietnamese schedule prompt + milestone memory note UTF-8 byte safety
+    const multiBytePrompt = "日本語定期要約進捗確認テスト越語報告ệỗữẩắằẳẵặđươ"
+      .repeat(80)
+      .slice(0, 2000);
+    expect(multiBytePrompt.length).toBe(2000);
+    expect(new TextEncoder().encode(multiBytePrompt).length).toBeGreaterThan(4500);
+
+    const multiByteMilestone = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/milestones`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "マイルストーン・CộtMốc日本語TiếngViệt",
+          summary: "進捗報告と決定事項テスト越語ệỗữẩắằẳẵặ".repeat(170).slice(0, 3900),
+          write_memory_note: true,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(multiByteMilestone.status).toBe(201);
+    expect(
+      ((await multiByteMilestone.json()) as { memory_note_id: string | null }).memory_note_id,
+    ).toBeTruthy();
+
+    const schedCreateRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/schedules`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "CJK Vietnamese Digest",
+          cron_expr: "5/15 * * * *",
+          action_kind: "custom_prompt",
+          prompt: multiBytePrompt,
+          max_cost_cents: 25,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(schedCreateRes.status).toBe(201);
+    const createdSchedule = (
+      (await schedCreateRes.json()) as { schedule: { id: string; next_run_at: string } }
+    ).schedule;
+
+    // Non-creator employee cannot PATCH or DELETE human owner's schedule (403 FORBIDDEN)
+    const empPatchSched = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/schedules/${createdSchedule.id}`,
+        {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${claudeToken}`,
+            "x-employee-id": claudeId,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ prompt: "hijacked prompt" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(empPatchSched.status).toBe(403);
+
+    const empDeleteSched = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/schedules/${createdSchedule.id}`,
+        {
+          method: "DELETE",
+          headers: {
+            authorization: `Bearer ${claudeToken}`,
+            "x-employee-id": claudeId,
+          },
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(empDeleteSched.status).toBe(403);
+
+    await env.DB.prepare(
+      `UPDATE room_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`,
+    )
+      .bind(createdSchedule.id)
+      .run();
+
+    const dueOutcome = await runDueRoomSchedules(onEnv, Date.now());
+    expect(dueOutcome.failed).toBe(0);
+    expect(dueOutcome.completed).toBeGreaterThanOrEqual(1);
+
+    const listSchedRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/schedules`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(listSchedRes.status).toBe(200);
+    const listSchedBody = (await listSchedRes.json()) as {
+      schedules: Array<{ id: string }>;
+      runs: Array<{ schedule_id: string; status: string }>;
+    };
+    expect(listSchedBody.runs.some((r) => r.schedule_id === createdSchedule.id)).toBe(true);
+
+    // 2. Cost Guard: provider mismatch ("anthropic" + "llama-spoof") never uses Groq 10c rate, and stale day_key reports spent_day_cents === 0
+    const spoofEstRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/estimate`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: claudeId,
+          provider: "anthropic",
+          model: "llama-spoof",
+          input_tokens: 1_000_000,
+          output_tokens: 0,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(spoofEstRes.status).toBe(200);
+    const spoofEstJson = (await spoofEstRes.json()) as { estimated_cents: number };
+    expect(spoofEstJson.estimated_cents).toBe(100);
+
+    await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/budgets`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: "*",
+          monthly_limit_cents: 1000,
+          daily_limit_cents: 500,
+          per_task_limit_cents: 200,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    await env.DB.prepare(
+      `UPDATE room_cost_budgets
+       SET spent_day_cents = 88, day_key = '2020-01-01', spent_month_cents = 88
+       WHERE org_id = ? AND room_id = ? AND employee_id = '*'`,
+    )
+      .bind(org.id, room.id)
+      .run();
+
+    const getBudgetsRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/budgets`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(getBudgetsRes.status).toBe(200);
+    const budgetsList = (
+      (await getBudgetsRes.json()) as {
+        budgets: Array<{ employee_id: string; spent_day_cents: number; spent_month_cents: number }>;
+      }
+    ).budgets;
+    const starBudget = budgetsList.find((b) => b.employee_id === "*");
+    expect(starBudget?.spent_day_cents).toBe(0);
+    expect(starBudget?.spent_month_cents).toBe(88);
+
+    // 3. DAG Planner: built-in skills/cost retention, /approve & /cancel, and /advance retry dependency rewiring in TaskDO
+    const autoDagRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          goal: "Implement git coding module; Run security audit review",
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(autoDagRes.status).toBe(201);
+    const autoPlan = (
+      (await autoDagRes.json()) as {
+        plan: {
+          id: string;
+          status: string;
+          nodes: Array<{ key: string; assignee_id: string | null; estimated_cost_cents: number }>;
+        };
+      }
+    ).plan;
+    expect(autoPlan.nodes[0]?.assignee_id).toBe(claudeId);
+    expect(autoPlan.nodes[0]?.estimated_cost_cents).toBe(150);
+    expect(autoPlan.nodes[1]?.assignee_id).toBe(auditorId);
+    expect(autoPlan.nodes[1]?.estimated_cost_cents).toBe(90);
+
+    const approveDraftRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${autoPlan.id}/approve`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(approveDraftRes.status).toBe(200);
+    expect(((await approveDraftRes.json()) as { plan: { status: string } }).plan.status).toBe(
+      "approved",
+    );
+
+    const cancelApprovedRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${autoPlan.id}/cancel`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(cancelApprovedRes.status).toBe(200);
+    expect(((await cancelApprovedRes.json()) as { plan: { status: string } }).plan.status).toBe(
+      "cancelled",
+    );
+
+    // Retry dependency rewiring test: step_a -> step_b
+    const retryPlanCreate = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          goal: "Verify retry dependency rewiring",
+          nodes: [
+            {
+              key: "step_a",
+              title: "Parent step",
+              objective: "Initial parent work",
+              depends_on: [],
+              assignee_id: claudeId,
+            },
+            {
+              key: "step_b",
+              title: "Downstream child step",
+              objective: "Depends on parent step",
+              depends_on: ["step_a"],
+              assignee_id: auditorId,
+            },
+          ],
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(retryPlanCreate.status).toBe(201);
+    const retryPlanId = ((await retryPlanCreate.json()) as { plan: { id: string } }).plan.id;
+
+    const retryMatRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${retryPlanId}/materialize`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(retryMatRes.status).toBe(200);
+    const retryMatTasks = (
+      (await retryMatRes.json()) as {
+        tasks: Array<{ id: string; key: string; state: string }>;
+      }
+    ).tasks;
+    const oldParentId = retryMatTasks.find((t) => t.key === "step_a")!.id;
+    const childTaskId = retryMatTasks.find((t) => t.key === "step_b")!.id;
+
+    // Fail oldParentId
+    const failParent = await taskStub(org.id).execute({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      idempotencyKey: `fail_parent_${oldParentId.slice(-12)}`,
+      command: "fail",
+      taskId: oldParentId,
+      assigneeId: null,
+      title: null,
+      objective: null,
+      roomId: room.id,
+      dependsOn: [],
+    });
+    expect(failParent.decision).toBe("ALLOW");
+
+    // Advance with failed_task_id -> creates replacement task & rewires childTaskId in TaskDO + D1 + room_board
+    const retryAdvRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${retryPlanId}/advance`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            failed_task_id: oldParentId,
+            fallback_assignee_id: auditorId,
+          }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(retryAdvRes.status).toBe(200);
+    const retryAdvJson = (await retryAdvRes.json()) as {
+      reassigned: { failed_task_id: string; task_id: string; replaced: boolean } | null;
+    };
+    expect(retryAdvJson.reassigned?.replaced).toBe(true);
+    const newParentId = retryAdvJson.reassigned!.task_id;
+    expect(newParentId).not.toBe(oldParentId);
+
+    // Old parent must be removed from room_board and replacement inserted
+    const oldBoardRow = await env.DB.prepare(
+      `SELECT 1 FROM room_board WHERE org_id = ? AND room_id = ? AND task_id = ?`,
+    )
+      .bind(org.id, room.id, oldParentId)
+      .first();
+    expect(oldBoardRow).toBeNull();
+    const newBoardRow = await env.DB.prepare(
+      `SELECT 1 FROM room_board WHERE org_id = ? AND room_id = ? AND task_id = ?`,
+    )
+      .bind(org.id, room.id, newParentId)
+      .first();
+    expect(newBoardRow).not.toBeNull();
+
+    // Downstream child must remain BLOCKED until newParentId completes, with task_dependencies rewired
+    const childBeforeComplete = await env.DB.prepare(
+      `SELECT state, pause_reason FROM tasks WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, childTaskId)
+      .first<{ state: string; pause_reason: string | null }>();
+    expect(childBeforeComplete?.state).toBe("BLOCKED");
+
+    const childDeps = await env.DB.prepare(
+      `SELECT depends_on FROM task_dependencies WHERE org_id = ? AND task_id = ?`,
+    )
+      .bind(org.id, childTaskId)
+      .all<{ depends_on: string }>();
+    expect((childDeps.results ?? []).map((r) => r.depends_on)).toEqual([newParentId]);
+
+    // Complete replacement task -> TaskDO propagates completion and unblocks childTaskId!
+    await completeTaskLifecycle({
+      orgId: org.id,
+      taskId: newParentId,
+      assigneeId: auditorId,
+      reviewerId: org.createdByUserId,
+    });
+
+    const childAfterComplete = await env.DB.prepare(
+      `SELECT state FROM tasks WHERE org_id = ? AND id = ?`,
+    )
+      .bind(org.id, childTaskId)
+      .first<{ state: string }>();
+    expect(childAfterComplete?.state).toBe("QUEUED");
+
+    const postRetryAdv = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${retryPlanId}/advance`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(postRetryAdv.status).toBe(200);
+    const postRetryUnlocked = (
+      (await postRetryAdv.json()) as { unlocked: Array<{ task_id: string }> }
+    ).unlocked;
+    expect(postRetryUnlocked.some((u) => u.task_id === childTaskId)).toBe(true);
+
+    // 4. Risky Approvals callback: non-room org admin cannot approve room risky action
+    const { org: seedAdminOrg } = await createStudio("W2 Non-Room Admin Seed");
+    const nonRoomAdminId = seedAdminOrg.createdByUserId;
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO organization_human_memberships (org_id, user_id, role, status, created_at, updated_at)
+       VALUES (?, ?, 'admin', 'active', ?, ?)`,
+    )
+      .bind(org.id, nonRoomAdminId, nowIso, nowIso)
+      .run();
+
+    const riskyCreate = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/risky-approvals`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${claudeToken}`,
+          "x-employee-id": claudeId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action_kind: "delete", target: "bucket/staging-cache" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(riskyCreate.status).toBe(201);
+    const riskyId = ((await riskyCreate.json()) as { approval: { id: string } }).approval.id;
+
+    const nonRoomCbBody = JSON.stringify({
+      org_id: org.id,
+      approval_id: riskyId,
+      decider_user_id: nonRoomAdminId,
+      decision: "approved",
+    });
+    const cbTs = String(Math.floor(Date.now() / 1000));
+    const nonRoomCbSig = await hmacSha256Hex(
+      "placeholder-w2-test-encryption-key-32",
+      `${cbTs}.${nonRoomCbBody}`,
+    );
+    const nonRoomCbRes = await worker.fetch(
+      new Request("https://placeholder-api.test/v1/approvals/callbacks/slack", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-kumiro-callback-timestamp": cbTs,
+          "x-kumiro-callback-signature": `sha256=${nonRoomCbSig}`,
+        },
+        body: nonRoomCbBody,
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(nonRoomCbRes.status).toBe(403);
+
+    // 5. Sandbox: rejects `echo /*` (403), >512-char command (400 COMMAND_TOO_LONG), and foreign employee_id (404)
+    const globEchoRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/sandbox/runs`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${claudeToken}`,
+          "x-employee-id": claudeId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ command: "echo /*" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(globEchoRes.status).toBe(403);
+
+    const tooLongCmdRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/sandbox/runs`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${claudeToken}`,
+          "x-employee-id": claudeId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ command: `echo ${"a".repeat(520)}` }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(tooLongCmdRes.status).toBe(400);
+    expect(((await tooLongCmdRes.json()) as { error: { code: string } }).error.code).toBe(
+      "COMMAND_TOO_LONG",
+    );
+
+    const foreignEmpSandboxRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/sandbox/runs`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          command: "pwd",
+          employee_id: "emp_00000000000000000000000000000099",
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(foreignEmpSandboxRes.status).toBe(404);
   }, 20_000);
 });

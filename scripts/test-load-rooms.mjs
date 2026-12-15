@@ -13,10 +13,17 @@ const LOAD_SCRIPT = fileURLToPath(new URL("./load-test-rooms.mjs", import.meta.u
 test("strictly refuses production Kumiro URLs", async () => {
   for (const prodUrl of [
     "https://api.kumiro.dev",
+    "https://api.kumiro.dev.",
+    "https://api.kumiro.dev...",
     "https://api.kumiro.dev/v1/rooms",
+    "https://api.kumiro.dev./v1/rooms",
     "https://kumiro.dev",
+    "https://kumiro.dev.",
     "https://console.kumiro.dev",
+    "https://console.kumiro.dev.",
+    "https://admin.kumiro.dev.",
     "https://staging.api.kumiro.dev",
+    "https://staging.api.kumiro.dev.",
   ]) {
     assert.throws(() => validateTargetUrl(prodUrl), /PROD_TARGET_FORBIDDEN/);
     await assert.rejects(() => runRoomLoadTest({ targetUrl: prodUrl }), /PROD_TARGET_FORBIDDEN/);

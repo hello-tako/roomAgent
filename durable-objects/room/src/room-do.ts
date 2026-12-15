@@ -4147,6 +4147,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
     updateB64?: string;
     textDelta?: { index: number; insert?: string; deleteCount?: number };
     replaceText?: string;
+    seedYjsStateB64?: string | null;
+    seedVersion?: number;
   }): Promise<
     | {
         ok: true;
@@ -4180,10 +4182,28 @@ export class RoomDO extends DurableObject<RoomEnv> {
         )
         .toArray()[0];
 
+      const seedVersion =
+        typeof input.seedVersion === "number" &&
+        Number.isSafeInteger(input.seedVersion) &&
+        input.seedVersion >= 0
+          ? input.seedVersion
+          : 0;
+
       const ydoc = new Y.Doc();
       try {
+        let currentVersion = 0;
         if (existing) {
           Y.applyUpdate(ydoc, w3Base64ToUint8(existing.yjs_state_b64));
+          currentVersion = Math.max(existing.version, seedVersion);
+        } else if (typeof input.seedYjsStateB64 === "string" && input.seedYjsStateB64.length > 0) {
+          try {
+            Y.applyUpdate(ydoc, w3Base64ToUint8(input.seedYjsStateB64));
+          } catch {
+            return { ok: false, reason: "INVALID_CRDT_UPDATE" };
+          }
+          currentVersion = seedVersion;
+        } else {
+          currentVersion = seedVersion;
         }
 
         if (input.operation === "create") {
@@ -4203,20 +4223,46 @@ export class RoomDO extends DurableObject<RoomEnv> {
             }
           }
           if (input.textDelta) {
+            if (
+              typeof input.textDelta.index !== "number" ||
+              !Number.isSafeInteger(input.textDelta.index) ||
+              input.textDelta.index < 0
+            ) {
+              return { ok: false, reason: "INVALID_INPUT" };
+            }
+            if (
+              input.textDelta.deleteCount !== undefined &&
+              (typeof input.textDelta.deleteCount !== "number" ||
+                !Number.isSafeInteger(input.textDelta.deleteCount) ||
+                input.textDelta.deleteCount < 0)
+            ) {
+              return { ok: false, reason: "INVALID_INPUT" };
+            }
             const ytext = ydoc.getText("content");
-            const currentLen = ytext.length;
-            const index = Math.max(0, Math.min(currentLen, Math.floor(input.textDelta.index)));
-            const deleteCount =
-              typeof input.textDelta.deleteCount === "number" && input.textDelta.deleteCount > 0
-                ? Math.min(currentLen - index, Math.floor(input.textDelta.deleteCount))
-                : 0;
+            const curText = ytext.toString();
+            const currentLen = curText.length;
+            let idx = Math.max(0, Math.min(currentLen, input.textDelta.index));
+            const rawDel = input.textDelta.deleteCount ?? 0;
+            let end = Math.min(currentLen, idx + rawDel);
+            const hasDelete = end > idx;
+            if (w3IsSurrogateSplit(curText, idx)) {
+              idx -= 1;
+            }
+            if (hasDelete) {
+              if (w3IsSurrogateSplit(curText, end)) {
+                end += 1;
+              }
+            } else {
+              end = idx;
+            }
+            const deleteCount = end - idx;
             const insert = typeof input.textDelta.insert === "string" ? input.textDelta.insert : "";
             ydoc.transact(() => {
               if (deleteCount > 0) {
-                ytext.delete(index, deleteCount);
+                ytext.delete(idx, deleteCount);
               }
               if (insert.length > 0) {
-                ytext.insert(index, insert);
+                ytext.insert(idx, insert);
               }
             });
           }
@@ -4233,6 +4279,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
 
         const mergedState = Y.encodeStateAsUpdate(ydoc);
+        if (mergedState.byteLength > 512_000) {
+          return { ok: false, reason: "PAYLOAD_TOO_LARGE" };
+        }
         const sv = Y.encodeStateVector(ydoc);
         const plainText = ydoc.getText("content").toString();
         if (plainText.length > 600_000) {
@@ -4240,7 +4289,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
         const yjsStateB64 = w3Uint8ToBase64(mergedState);
         const stateVectorB64 = w3Uint8ToBase64(sv);
-        const nextVersion = existing ? existing.version + 1 : 1;
+        const nextVersion = currentVersion + 1;
         const nowIso = new Date().toISOString();
 
         this.ctx.storage.sql.exec(
@@ -4269,6 +4318,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
       }
     });
   }
+}
+
+function w3IsSurrogateSplit(text: string, pos: number): boolean {
+  if (pos <= 0 || pos >= text.length) return false;
+  const prev = text.charCodeAt(pos - 1);
+  const curr = text.charCodeAt(pos);
+  return prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff;
 }
 
 function w3Uint8ToBase64(bytes: Uint8Array): string {

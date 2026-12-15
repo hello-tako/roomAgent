@@ -5,6 +5,7 @@ import {
   ApiError,
   cancelOrgDeletion,
   disableTotp,
+  executeOrgDeletion,
   exportImmutableAuditCsv,
   getPrivacyRetention,
   getTotpStatus,
@@ -16,6 +17,7 @@ import {
   setupTotp,
   updatePrivacyRetention,
   verifyTotp,
+  type RotateTokenResponse,
 } from "../api/kumiro";
 import { clearSession, saveSession } from "../api/session";
 import { SettingsPage } from "../console/BillingAndSettingsPages";
@@ -72,6 +74,19 @@ function submitFormContaining(container: Host, buttonText: string) {
   if (!form) throw new Error(`Missing form for ${buttonText}`);
   const event = new Event("submit", { bubbles: true, cancelable: true });
   Object.defineProperty(event, "target", { value: form });
+  return act(async () => {
+    container.dispatchEvent(event);
+  });
+}
+
+function setInputByAriaLabel(container: Host, ariaLabel: string, value: string) {
+  const input = container
+    .all()
+    .find((node) => node.tagName === "input" && node.attributes["aria-label"] === ariaLabel);
+  if (!input) throw new Error(`Missing input[aria-label="${ariaLabel}"]`);
+  input.setAttribute("value", value);
+  const event = new Event("input", { bubbles: true });
+  Object.defineProperty(event, "target", { value: input });
   return act(async () => {
     container.dispatchEvent(event);
   });
@@ -204,6 +219,14 @@ describe("W1 API wrappers", () => {
             deletion_cancelled_at: "2026-12-15T12:05:00Z",
           });
         }
+        if (u.pathname.endsWith("/privacy/deletion-execute")) {
+          return Response.json({
+            ok: true,
+            org_id: ORG_ID,
+            deletion_status: "deleted",
+            deleted_at: "2026-12-23T00:00:00Z",
+          });
+        }
         if (u.pathname === "/me/2fa/totp/status") {
           return Response.json({ enabled: false, status: "none", verified_at: null });
         }
@@ -231,10 +254,9 @@ describe("W1 API wrappers", () => {
           return Response.json({
             id: "tok_placeholder_2",
             rotated_from_id: "tok_placeholder_1",
-            employee_id: "emp_placeholder_1",
             name: "Rotated Bot",
             token: "placeholder-rotated-token",
-            token_prefix: "kmr_bot_rotated",
+            token_prefix: "placeholder_kmr_bot",
             scopes: ["room.read"],
             expires_at: "2027-03-15T00:00:00Z",
             created_at: "2026-12-15T12:00:00Z",
@@ -265,14 +287,18 @@ describe("W1 API wrappers", () => {
     expect((await requestPrivacyExport(ORG_ID, "json")).id).toBe("exp_1");
     expect((await requestOrgDeletion(ORG_ID)).deletion_scheduled_for).toBe("2026-12-22T12:00:00Z");
     expect((await cancelOrgDeletion(ORG_ID)).deletion_cancelled_at).toBe("2026-12-15T12:05:00Z");
+    const executed = await executeOrgDeletion(ORG_ID);
+    expect(executed.deletion_status).toBe("deleted");
+    expect(executed.deleted_at).toBe("2026-12-23T00:00:00Z");
 
     expect((await getTotpStatus()).enabled).toBe(false);
     expect((await setupTotp()).secret).toBe("placeholder-totp-secret");
     expect((await verifyTotp("123456")).enabled).toBe(true);
     expect((await disableTotp({ code: "123456" })).enabled).toBe(false);
 
-    const rotated = await rotateGatewayToken(ORG_ID, "tok_placeholder_1", 30);
+    const rotated: RotateTokenResponse = await rotateGatewayToken(ORG_ID, "tok_placeholder_1", 30);
     expect(rotated.id).toBe("tok_placeholder_2");
+    expect(rotated.employee_id).toBeUndefined();
     expect(rotated.token).toBe("placeholder-rotated-token");
     expect(calls.some((c) => c.path.includes("category=token.rotate"))).toBe(true);
   });
@@ -454,6 +480,82 @@ describe("W1-3 AuditPage CSV export and category filter", () => {
       expect.any(Object),
     );
     expect(await createdBlobs[0]!.text()).toContain("1,token.rotate,token.rotate");
+  });
+
+  it("filters exported CSV client-side when a search query is active on enabled immutable audit", async () => {
+    const createdBlobs: Blob[] = [];
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/audit")) {
+        return Response.json({ items: [] });
+      }
+      if (u.pathname.endsWith("/immutable-audit")) {
+        return Response.json({
+          chain_valid: true,
+          events: [
+            {
+              id: "imm_match",
+              org_id: ORG_ID,
+              seq: 1,
+              prev_hash: "0".repeat(64),
+              entry_hash: "a".repeat(64),
+              actor_type: "human",
+              actor_id: "usr_placeholder_alpha",
+              category: "token.rotate",
+              action: "token.rotate",
+              target_type: "token",
+              target_id: "placeholder_tok_keep",
+              metadata_json: "{}",
+              created_at: "2026-12-15T12:00:00Z",
+            },
+            {
+              id: "imm_skip",
+              org_id: ORG_ID,
+              seq: 2,
+              prev_hash: "a".repeat(64),
+              entry_hash: "b".repeat(64),
+              actor_type: "human",
+              actor_id: "usr_placeholder_beta",
+              category: "token.rotate",
+              action: "token.rotate",
+              target_type: "token",
+              target_id: "placeholder_tok_omit",
+              metadata_json: "{}",
+              created_at: "2026-12-15T12:01:00Z",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected URL ${u.pathname}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(URL, "createObjectURL").mockImplementation((blob: Blob | MediaSource) => {
+      createdBlobs.push(blob as Blob);
+      return "blob:placeholder-url";
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <ToastProvider>
+            <AuditPage />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const view = host.container;
+    await setInputByAriaLabel(view, "Filter audit events", "placeholder_tok_keep");
+    expect(view.text()).toContain("placeholder_tok_keep");
+    expect(view.text()).not.toContain("placeholder_tok_omit");
+
+    await view.click("Export CSV");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("format=csv"))).toBe(false);
+    expect(createdBlobs).toHaveLength(1);
+    const csvText = await createdBlobs[0]!.text();
+    expect(csvText).toContain("placeholder_tok_keep");
+    expect(csvText).not.toContain("placeholder_tok_omit");
   });
 });
 
@@ -646,22 +748,37 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
 
     // 1. Update retention
     await setInput(view, "w1-msg-retention", "90");
+    await setInput(view, "w1-audit-retention", "180");
     await submitFormContaining(view, "Save retention policy");
     expect(policy.message_retention_days).toBe(90);
+    expect(policy.audit_retention_days).toBe(180);
 
     // 2. Request export
     await view.click("Export workspace data");
     expect(view.text()).toContain("exp_placeholder_1 · json");
+    expect(view.text()).toContain("Download JSON");
     expect(await blobs[0]!.text()).toContain("room_1");
 
-    // 3. Schedule 7-day deletion, then cancel it
+    // 3. Schedule 7-day deletion, then cancel it — retention values MUST NOT reset to 365
     expect(view.button("Request workspace deletion").attributes).toHaveProperty("disabled");
     await setInput(view, "w1-delete-confirm", "DELETE");
     await view.click("Request workspace deletion");
     expect(view.text()).toContain("Deletion scheduled");
     expect(view.text()).toContain("2026-12-22T12:00:00Z");
+    expect(view.all().find((n) => n.attributes.id === "w1-msg-retention")?.attributes.value).toBe(
+      "90",
+    );
+    expect(view.all().find((n) => n.attributes.id === "w1-audit-retention")?.attributes.value).toBe(
+      "180",
+    );
     await view.click("Cancel deletion request");
     expect(view.text()).toContain("Schedule workspace deletion");
+    expect(view.all().find((n) => n.attributes.id === "w1-msg-retention")?.attributes.value).toBe(
+      "90",
+    );
+    expect(view.all().find((n) => n.attributes.id === "w1-audit-retention")?.attributes.value).toBe(
+      "180",
+    );
 
     // 4. 2FA TOTP setup -> verify -> recovery codes -> disable
     await view.click("Set up 2FA (TOTP)");
@@ -677,5 +794,242 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
     await setInput(view, "w1-totp-disable-code", "654321");
     await submitFormContaining(view, "Disable 2FA");
     expect(view.text()).toContain("2FA Disabled");
+  });
+
+  it("keeps Privacy and 2FA sections visible with inline error notices on 403/500 instead of masking as disabled", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const u = new URL(url);
+        if (u.pathname.endsWith("/me")) {
+          return Response.json({
+            user_id: "usr_placeholder_01",
+            display_name: "Placeholder User",
+            session_id: "placeholder-sess",
+            expires_at: "2099-01-01T00:00:00Z",
+            organization: { id: ORG_ID, name: "Placeholder Workspace", status: "active" },
+            owner: false,
+            permissions: [],
+          });
+        }
+        if (u.pathname.endsWith("/github/repos")) {
+          return Response.json({ repositories: [] });
+        }
+        if (u.pathname.endsWith("/privacy/retention")) {
+          return Response.json(
+            { error: { code: "FORBIDDEN", message: "Owner access required." } },
+            { status: 403 },
+          );
+        }
+        if (u.pathname.endsWith("/privacy/exports")) {
+          return Response.json(
+            { error: { code: "FORBIDDEN", message: "Owner access required." } },
+            { status: 403 },
+          );
+        }
+        if (u.pathname === "/me/2fa/totp/status") {
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "2FA store unavailable." } },
+            { status: 500 },
+          );
+        }
+        throw new Error(`Unexpected request ${u.pathname}`);
+      }),
+    );
+
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <ToastProvider>
+              <SettingsPage />
+            </ToastProvider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const view = host.container;
+    expect(view.text()).not.toContain("Not enabled on this workspace");
+    expect(view.text()).toContain("Owner access required. (FORBIDDEN)");
+    expect(view.text()).toContain("2FA store unavailable. (INTERNAL_ERROR)");
+    expect(view.text()).toContain("Save retention policy");
+    expect(view.text()).toContain("Set up 2FA (TOTP)");
+  });
+
+  it("executes permanent deletion after grace period, distinguishes manifest/expired exports, clears recovery codes on cancel, and guards clipboard failures", async () => {
+    let failExecute = true;
+    const failVerify = true;
+    let rejectClipboard = true;
+    const blobs: Blob[] = [];
+
+    vi.spyOn(URL, "createObjectURL").mockImplementation((blob: Blob | MediaSource) => {
+      blobs.push(blob as Blob);
+      return "blob:placeholder-export";
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const writeText = vi.fn(async () => {
+      if (rejectClipboard) {
+        throw new Error("Clipboard permission denied");
+      }
+    });
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit = {}) => {
+        const u = new URL(url);
+        const method = init.method ?? "GET";
+        if (u.pathname.endsWith("/me")) {
+          return Response.json({
+            user_id: "usr_placeholder_01",
+            display_name: "Placeholder User",
+            session_id: "placeholder-sess",
+            expires_at: "2099-01-01T00:00:00Z",
+            organization: { id: ORG_ID, name: "Placeholder Workspace", status: "active" },
+            owner: true,
+            permissions: ["organization.policy.manage"],
+          });
+        }
+        if (u.pathname.endsWith("/github/repos")) {
+          return Response.json({ repositories: [] });
+        }
+        if (u.pathname.endsWith("/privacy/retention")) {
+          return Response.json({
+            org_id: ORG_ID,
+            message_retention_days: 120,
+            audit_retention_days: 365,
+            deletion_status: "pending_deletion",
+            deletion_requested_at: "2020-01-01T00:00:00Z",
+            deletion_scheduled_for: "2020-01-08T00:00:00Z",
+            deletion_cancelled_at: null,
+            updated_at: "2020-01-01T00:00:00Z",
+          });
+        }
+        if (u.pathname.endsWith("/privacy/exports") && method === "GET") {
+          return Response.json({
+            exports: [
+              {
+                export_id: "exp_hist_ready",
+                org_id: ORG_ID,
+                format: "json",
+                status: "ready",
+                manifest: { rooms: 3, manifest_only: true },
+                sha256: "d".repeat(64),
+                created_at: "2026-12-10T12:00:00Z",
+                expires_at: "2026-12-17T12:00:00Z",
+              },
+              {
+                export_id: "exp_hist_expired",
+                org_id: ORG_ID,
+                format: "bundle",
+                status: "expired",
+                manifest: { rooms: 1 },
+                sha256: "e".repeat(64),
+                created_at: "2026-11-01T12:00:00Z",
+                expires_at: "2026-11-08T12:00:00Z",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/privacy/deletion-execute") && method === "POST") {
+          if (failExecute) {
+            return Response.json(
+              { error: { code: "PURGE_BUSY", message: "Storage purge busy." } },
+              { status: 503 },
+            );
+          }
+          return Response.json({
+            ok: true,
+            org_id: ORG_ID,
+            deletion_status: "deleted",
+            deleted_at: "2026-12-15T14:00:00Z",
+          });
+        }
+        if (u.pathname === "/me/2fa/totp/status") {
+          return Response.json({ enabled: false, status: "none", verified_at: null });
+        }
+        if (u.pathname === "/me/2fa/totp/setup") {
+          return Response.json({
+            status: "pending",
+            secret_base32: "placeholder-totp-secret-2",
+            otpauth_uri:
+              "otpauth://totp/Kumiro:placeholder-user@kumiro.example?secret=placeholder-totp-secret-2&issuer=Kumiro",
+            recovery_codes: ["placeholder-rec-temp-1"],
+          });
+        }
+        if (u.pathname === "/me/2fa/totp/verify") {
+          if (failVerify) {
+            return Response.json(
+              { error: { code: "INVALID_CODE", message: "Invalid 6-digit code." } },
+              { status: 400 },
+            );
+          }
+          return Response.json({ ok: true, enabled: true, status: "active" });
+        }
+        throw new Error(`Unexpected request ${u.pathname}`);
+      }),
+    );
+
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <ToastProvider>
+              <SettingsPage />
+            </ToastProvider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const view = host.container;
+
+    // Historical export row with only manifest shows "Download Manifest"; expired row is disabled
+    expect(view.text()).not.toContain("Download JSON");
+    expect(view.button("Expired").attributes).toHaveProperty("disabled");
+    await view.click("Download Manifest");
+    expect(blobs).toHaveLength(1);
+    expect(await blobs[0]!.text()).toContain("manifest_only");
+
+    // Permanent deletion button is available because scheduled_for is in the past
+    await view.click("Execute permanent deletion");
+    expect(view.text()).toContain("Storage purge busy. (PURGE_BUSY)");
+    failExecute = false;
+    await view.click("Execute permanent deletion");
+    expect(view.text()).toContain("Workspace permanently deleted");
+
+    // TOTP clipboard rejection does not falsely report "Copied", and "Cancel setup" clears recoveryCodes + error
+    await view.click("Set up 2FA (TOTP)");
+    expect(view.text()).toContain("placeholder-rec-temp-1");
+
+    vi.useFakeTimers();
+    try {
+      await view.click("Copy secret");
+      await act(async () => {});
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(view.text()).toContain("Copy secret");
+      expect(view.text()).not.toContain("Copied");
+
+      rejectClipboard = false;
+      await view.click("Copy secret");
+      await act(async () => {});
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(view.text()).toContain("Copied");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await setInput(view, "w1-totp-code", "000000");
+    await submitFormContaining(view, "Verify & enable 2FA");
+    const alertsBeforeCancel = view.all().filter((n) => n.attributes.role === "alert");
+    expect(alertsBeforeCancel.some((n) => n.text().includes("Invalid 6-digit code."))).toBe(true);
+
+    await view.click("Cancel setup");
+    expect(view.text()).not.toContain("placeholder-rec-temp-1");
+    const alertsAfterCancel = view.all().filter((n) => n.attributes.role === "alert");
+    expect(alertsAfterCancel).toEqual([]);
   });
 });
