@@ -41,6 +41,7 @@ export default function Room({
   const [tab, select] = useState(0);
   const [draft, edit] = useState("");
   const [messages, setMessages] = useState<RoomEvent[]>([]);
+  const [turnCapPaused, setTurnCapPaused] = useState(false);
   const following = useRef(true);
   const newIds = useRef(new Set<number>());
   const [unread, setUnread] = useState(false);
@@ -117,6 +118,11 @@ export default function Room({
       : (members.find((m) => m.employee_id === id)?.display_name ?? id);
   const seen = deliveries.filter((d) => d.status === "seen");
   function merge(events: RoomEvent[]) {
+    const ordered = [...events].sort((a, b) => a.seq - b.seq);
+    for (const e of ordered) {
+      if (e.type === "turn_cap_reached") setTurnCapPaused(true);
+      else if (e.type === "message.created" && e.actor_type === "human") setTurnCapPaused(false);
+    }
     setMessages((old) => {
       const bySeq = new Map(old.map((e) => [e.seq, e]));
       for (const e of events) if (e.type === "message.created") bySeq.set(e.seq, e);
@@ -281,6 +287,14 @@ export default function Room({
               );
             })}
           </div>
+          {turnCapPaused && (
+            <p role="status" className="v8-turn-cap-banner">
+              {t(
+                "Agents paused, reply to continue · Các agent đã tạm dừng, hãy nhắn để tiếp tục.",
+                "Agents paused, reply to continue",
+              )}
+            </p>
+          )}
           <form
             className="compose"
             onSubmit={(e) => {

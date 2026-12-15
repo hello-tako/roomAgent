@@ -26,6 +26,9 @@ export class Host extends EventTarget {
   set value(value: string) {
     this.setAttribute("value", value);
   }
+  getBoundingClientRect() {
+    return { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
+  }
   setAttribute(key: string, value: string) {
     this.attributes[key] = String(value);
   }

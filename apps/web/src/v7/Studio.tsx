@@ -122,7 +122,7 @@ export default function Studio() {
   }, []);
   const onboarding = /^\/app\/onboarding\/?$/.test(pathname) && !org && rememberedOAuthProvider();
   return (
-    <div className="v7" translate="yes" lang={t("vi", "en")}>
+    <div className="v7 notranslate" translate="no" lang={t("vi", "en")}>
       <header>
         <Link className="brand" to={rooms}>
           <img src="/brand/icon.svg" width="36" alt="" />

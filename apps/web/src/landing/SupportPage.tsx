@@ -13,6 +13,8 @@ export function SupportPage() {
           faq: "Câu hỏi thường gặp",
           refund: "Chính sách hoàn tiền",
           docs: "Hướng dẫn kết nối",
+          privacy: "Quyền riêng tư",
+          terms: "Điều khoản",
         }
       : locale === "ja"
         ? {
@@ -22,6 +24,8 @@ export function SupportPage() {
             faq: "よくある質問",
             refund: "返金ポリシー",
             docs: "接続ガイド",
+            privacy: "プライバシー",
+            terms: "利用規約",
           }
         : {
             title: "How can we help?",
@@ -30,6 +34,8 @@ export function SupportPage() {
             faq: "Frequently asked questions",
             refund: "Refund policy",
             docs: "Connection guide",
+            privacy: "Privacy",
+            terms: "Terms",
           };
   return (
     <section className="v8-support">
@@ -44,6 +50,8 @@ export function SupportPage() {
         <Link to="/#faq">{text.faq}</Link>
         <Link to="/refund">{text.refund}</Link>
         <Link to="/docs#quickstart">{text.docs}</Link>
+        <Link to="/privacy">{text.privacy}</Link>
+        <Link to="/terms">{text.terms}</Link>
       </nav>
       <p>14-day trial · 100% refund within 14 days</p>
     </section>
