@@ -26,7 +26,9 @@ export type UltraUiFlagKey =
   | "W6_PWA_PUSH_ENABLED"
   | "W6_PERSONA_LANDING_ENABLED"
   | "W4_PACKS_ENGINE_ENABLED"
-  | "W4_GALLERY_ENABLED";
+  | "W4_GALLERY_ENABLED"
+  | "W5_INTEGRATIONS_ENABLED"
+  | "W5_MARKETPLACE_ENABLED";
 
 function readUltraUiFlag(key: UltraUiFlagKey): boolean {
   const globalOverrides = globalThis as {
@@ -49,6 +51,8 @@ export const isW6PwaPushEnabled = () => readUltraUiFlag("W6_PWA_PUSH_ENABLED");
 export const isW6PersonaLandingEnabled = () => readUltraUiFlag("W6_PERSONA_LANDING_ENABLED");
 export const isW4PacksEnabled = () => readUltraUiFlag("W4_PACKS_ENGINE_ENABLED");
 export const isW4GalleryEnabled = () => readUltraUiFlag("W4_GALLERY_ENABLED");
+export const isW5IntegrationsEnabled = () => readUltraUiFlag("W5_INTEGRATIONS_ENABLED");
+export const isW5MarketplaceEnabled = () => readUltraUiFlag("W5_MARKETPLACE_ENABLED");
 
 /** Route prefix of the console app on its own host. */
 export const CONSOLE_BASE = "/app";
