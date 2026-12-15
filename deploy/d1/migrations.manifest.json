@@ -396,6 +396,46 @@
     {
       "name": "0099_w5_reserved_slot.sql",
       "sha256": "71f5147dfaa237940c5f22313a93403c926bcebc6b63bbe4e455d2d29557753f"
+    },
+    {
+      "name": "0100_w7_usage_metering.sql",
+      "sha256": "03043186440b5e44b9357a5002ee7f7518caed3780c71388360e56069263a508"
+    },
+    {
+      "name": "0101_w7_billing_lifecycle.sql",
+      "sha256": "f1ef9a2b485b9456728c1766c24147d615cf73d93b270fb30fbac25cf06d81eb"
+    },
+    {
+      "name": "0102_w7_team_rbac_groups.sql",
+      "sha256": "dd561159bcc61aa6ffa8d599635ff14b83f804b09cb4580b523781d2c4ce3ea5"
+    },
+    {
+      "name": "0103_w7_enterprise_sso_scim.sql",
+      "sha256": "4c2bce1d462c589ebcfa66f229ed4aaeab593bd4c1bdaaa43f5ddf5ad1acfe58"
+    },
+    {
+      "name": "0104_w7_data_residency_audit_schedules.sql",
+      "sha256": "3a70a7a10162a0a94cb023188b7b86ed3221cb0ffc1106da92e6ff9880c44577"
+    },
+    {
+      "name": "0105_w7_admin_ops.sql",
+      "sha256": "33bcb39c1f051dd239d98758cf46e5d5d726b4307a791139885b7d64f8ad4b06"
+    },
+    {
+      "name": "0106_w7_privacy_analytics.sql",
+      "sha256": "83472c1d35ae5f025c23df1861db50a2b1eb01245410303c5a04b74198f5f65e"
+    },
+    {
+      "name": "0107_w7_referrals_affiliates.sql",
+      "sha256": "f1b2569c7adc4b22c1814841f74e4e21d3742b7a2c009c49d8c4a821d32a6848"
+    },
+    {
+      "name": "0108_w7_indexes.sql",
+      "sha256": "5bf17c56e11c2fe4dedfb0ac473bdd21eed79291ad6a5776b2b5b39df6d1b74d"
+    },
+    {
+      "name": "0109_w7_reserved_slot.sql",
+      "sha256": "8ed83a8a2763c787e57e978687f80f440f7a84dbc9fa107682b8e75046b9243f"
     }
   ]
 }
