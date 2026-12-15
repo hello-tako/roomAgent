@@ -614,6 +614,69 @@ export function restoreSqliteWithFtsRebuild(dumpSource, targetDbPath, options = 
   }
 }
 
+function stripSqlStringsAndComments(sql) {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    const next = sql[i + 1] ?? "";
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+        out += " ";
+      }
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "-" && next === "-") {
+        inLineComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+    }
+    if (ch === "'" && !inDouble) {
+      if (inSingle && next === "'") i += 1;
+      else inSingle = !inSingle;
+      out += " ";
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      if (inDouble && next === '"') i += 1;
+      else inDouble = !inDouble;
+      out += " ";
+      continue;
+    }
+    if (!inSingle && !inDouble) out += ch;
+  }
+  return out;
+}
+
+function isInsideTriggerBody(currentBuf) {
+  const clean = stripSqlStringsAndComments(currentBuf);
+  if (!/^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i.test(clean)) {
+    return false;
+  }
+  const openers = (clean.match(/\b(?:BEGIN|CASE)\b/gi) ?? []).length;
+  const closers = (clean.match(/\bEND\b/gi) ?? []).length;
+  return openers > closers;
+}
+
 function splitSqlStatements(rawSql) {
   const statements = [];
   let buf = "";
@@ -670,7 +733,7 @@ function splitSqlStatements(rawSql) {
       } else {
         inDouble = !inDouble;
       }
-    } else if (ch === ";" && !inSingle && !inDouble) {
+    } else if (ch === ";" && !inSingle && !inDouble && !isInsideTriggerBody(buf)) {
       const trimmed = buf.trim();
       if (trimmed) statements.push(trimmed);
       buf = "";
@@ -680,22 +743,48 @@ function splitSqlStatements(rawSql) {
   return statements;
 }
 
+function parseFts5Definition(stmt) {
+  const match = stmt.match(
+    /CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?([A-Za-z0-9_]+)["`\]]?\s+USING\s+fts5\s*\(([\s\S]+)\)\s*;?$/i,
+  );
+  if (!match) return null;
+  const name = match[1];
+  const args = match[2]
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  let hasExternalContent = false;
+  const columns = [];
+  for (const arg of args) {
+    if (arg.includes("=")) {
+      const contentMatch = arg.match(/^content\s*=\s*(['"]?)(.*?)\1$/i);
+      if (contentMatch && contentMatch[2].trim().length > 0) {
+        hasExternalContent = true;
+      }
+      continue;
+    }
+    const colToken = arg.replace(/^["`[]/, "").split(/["`\s\]]/)[0];
+    if (colToken && !/^(UNINDEXED)$/i.test(colToken)) {
+      columns.push(colToken);
+    }
+  }
+  return { name, columns, hasExternalContent };
+}
+
 export function sanitizeD1SqlDump(rawSql) {
   const statements = splitSqlStatements(rawSql);
-  const ftsTables = [];
+  const ftsMeta = new Map();
   for (const stmt of statements) {
-    const match = stmt.match(
-      /CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?([A-Za-z0-9_]+)["`\]]?\s+USING\s+fts5\b/i,
-    );
-    if (match && !ftsTables.includes(match[1])) {
-      ftsTables.push(match[1]);
+    const parsed = parseFts5Definition(stmt);
+    if (parsed && !ftsMeta.has(parsed.name.toLowerCase())) {
+      ftsMeta.set(parsed.name.toLowerCase(), parsed);
     }
   }
 
-  const shadowNames = new Set();
-  for (const ftsName of ftsTables) {
+  const shadowToFts = new Map();
+  for (const meta of ftsMeta.values()) {
     for (const sfx of FTS5_SHADOW_SUFFIXES) {
-      shadowNames.add(`${ftsName}${sfx}`.toLowerCase());
+      shadowToFts.set(`${meta.name}${sfx}`.toLowerCase(), { ...meta, suffix: sfx });
     }
   }
 
@@ -706,21 +795,40 @@ export function sanitizeD1SqlDump(rawSql) {
       /^(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+["`[]?([A-Za-z0-9_]+)["`\]]?/i,
     );
     const targetName = targetMatch?.[1]?.toLowerCase() ?? null;
-    if (
-      targetName &&
-      (shadowNames.has(targetName) || /_fts_(?:data|idx|content|docsize|config)$/i.test(targetName))
-    ) {
-      strippedCount += 1;
-      continue;
+    if (targetName) {
+      const meta = shadowToFts.get(targetName);
+      if (
+        meta &&
+        meta.suffix === "_content" &&
+        !meta.hasExternalContent &&
+        meta.columns.length > 0 &&
+        /^INSERT(?:\s+OR\s+\w+)?\s+INTO\b/i.test(stmt)
+      ) {
+        const valuesMatch = stmt.match(/\bVALUES\s*\([\s\S]+\)\s*;?$/i);
+        if (valuesMatch) {
+          const colList = ["rowid", ...meta.columns].map((c) => quoteIdent(c)).join(", ");
+          kept.push(
+            `INSERT INTO ${quoteIdent(meta.name)}(${colList}) ${valuesMatch[0].replace(/;?$/, ";")}`,
+          );
+          strippedCount += 1;
+          continue;
+        }
+      }
+      if (meta || /_fts_(?:data|idx|content|docsize|config)$/i.test(targetName)) {
+        strippedCount += 1;
+        continue;
+      }
     }
     kept.push(stmt);
   }
 
-  for (const ftsName of ftsTables) {
-    const rebuildStmt = `INSERT INTO ${quoteIdent(ftsName)}(${quoteIdent(ftsName)}) VALUES('rebuild');`;
+  for (const meta of ftsMeta.values()) {
+    if (!meta.hasExternalContent) continue;
+    const rebuildStmt = `INSERT INTO ${quoteIdent(meta.name)}(${quoteIdent(meta.name)}) VALUES('rebuild');`;
     const alreadyPresent = kept.some(
       (s) =>
-        s.toLowerCase().includes(ftsName.toLowerCase()) && /VALUES\s*\(\s*'rebuild'\s*\)/i.test(s),
+        s.toLowerCase().includes(meta.name.toLowerCase()) &&
+        /VALUES\s*\(\s*'rebuild'\s*\)/i.test(s),
     );
     if (!alreadyPresent) {
       const commitIdx = kept.findIndex((s) => /^COMMIT\s*;?$/i.test(s));
@@ -735,7 +843,7 @@ export function sanitizeD1SqlDump(rawSql) {
   const sql = `${kept.join("\n")}\n`;
   return {
     sql,
-    fts_tables: ftsTables.sort(),
+    fts_tables: [...ftsMeta.values()].map((m) => m.name).sort(),
     stripped_statements: strippedCount,
     sha256: sha256Hex(sql),
   };

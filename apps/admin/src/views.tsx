@@ -342,7 +342,7 @@ export function TelemetryPanel({
     url: string;
     min_5xx_per_min: number;
     min_p95_ms: number;
-  }) => void;
+  }) => void | Promise<boolean | void>;
   busy?: boolean;
   notice?: string;
 }) {
@@ -351,17 +351,19 @@ export function TelemetryPanel({
   const [min5xx, setMin5xx] = useState("5");
   const [minP95, setMinP95] = useState("1000");
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!onAddWebhook || busy || !name.trim() || !url.trim()) return;
-    onAddWebhook({
+    const outcome = await onAddWebhook({
       name: name.trim(),
       url: url.trim(),
       min_5xx_per_min: Math.max(1, Number.parseInt(min5xx, 10) || 5),
       min_p95_ms: Math.max(50, Number.parseInt(minP95, 10) || 1000),
     });
-    setName("");
-    setUrl("");
+    if (outcome !== false) {
+      setName("");
+      setUrl("");
+    }
   };
 
   return (
@@ -538,7 +540,7 @@ export function RateLimitsPanel({
     scope_id: string;
     rpm_limit: number;
     burst_limit: number;
-  }) => void;
+  }) => void | Promise<boolean | void>;
   busy?: boolean;
   notice?: string;
 }) {
@@ -547,16 +549,18 @@ export function RateLimitsPanel({
   const [rpmLimit, setRpmLimit] = useState("120");
   const [burstLimit, setBurstLimit] = useState("30");
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!onSavePolicy || busy || !scopeId.trim()) return;
-    onSavePolicy({
+    const outcome = await onSavePolicy({
       scope_type: scopeType,
       scope_id: scopeId.trim(),
       rpm_limit: Math.max(1, Math.min(100000, Number.parseInt(rpmLimit, 10) || 120)),
       burst_limit: Math.max(1, Math.min(100000, Number.parseInt(burstLimit, 10) || 30)),
     });
-    setScopeId("");
+    if (outcome !== false) {
+      setScopeId("");
+    }
   };
 
   return (
@@ -777,19 +781,21 @@ export function W1PlatformOps({ client = api }: { client?: AdminPanelClient }) {
     url: string;
     min_5xx_per_min: number;
     min_p95_ms: number;
-  }) => {
+  }): Promise<boolean> => {
     setTelemetryBusy(true);
     setTelemetryNotice("");
     try {
       await client.change("w1/alert-webhooks", input, crypto.randomUUID());
       setTelemetryNotice("Alert webhook saved.");
       loadAll();
+      return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setTelemetry({ kind: "disabled" });
       } else {
         setTelemetryNotice("Could not save alert webhook.");
       }
+      return false;
     } finally {
       setTelemetryBusy(false);
     }
@@ -800,19 +806,21 @@ export function W1PlatformOps({ client = api }: { client?: AdminPanelClient }) {
     scope_id: string;
     rpm_limit: number;
     burst_limit: number;
-  }) => {
+  }): Promise<boolean> => {
     setRateBusy(true);
     setRateNotice("");
     try {
       await client.change("w1/rate-limits/policies", input, crypto.randomUUID());
       setRateNotice("Rate limit policy updated.");
       loadAll();
+      return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setRateLimits({ kind: "disabled" });
       } else {
         setRateNotice("Could not update rate limit policy.");
       }
+      return false;
     } finally {
       setRateBusy(false);
     }

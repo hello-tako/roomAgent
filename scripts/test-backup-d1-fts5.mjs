@@ -364,6 +364,52 @@ test("CLI export/verify/restore/sanitize roundtrip handles raw D1 SQL dumps with
     } finally {
       conn.close();
     }
+
+    // Regression test (W1 review MED-7): standalone FTS5 table + BEGIN...END trigger blocks
+    // must preserve standalone indexed rows and keep trigger bodies intact across sanitize+restore.
+    const standaloneDump = [
+      "PRAGMA foreign_keys = OFF;",
+      "BEGIN TRANSACTION;",
+      "CREATE TABLE org_audit (id TEXT PRIMARY KEY, action TEXT NOT NULL);",
+      "CREATE TRIGGER immutable_audit_no_update BEFORE UPDATE ON org_audit BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_AUDIT_LOG'); END;",
+      "CREATE VIRTUAL TABLE room_notes_fts USING fts5(body, tokenize='trigram');",
+      "CREATE TABLE room_notes_fts_data(id INTEGER PRIMARY KEY, block BLOB);",
+      "INSERT INTO room_notes_fts_data VALUES(1, X'0102');",
+      "CREATE TABLE room_notes_fts_idx(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;",
+      "CREATE TABLE room_notes_fts_content(id INTEGER PRIMARY KEY, c0);",
+      "INSERT INTO room_notes_fts_content VALUES(7, 'Standalone FTS5 note survives backup sanitize');",
+      "CREATE TABLE room_notes_fts_docsize(id INTEGER PRIMARY KEY, sz BLOB);",
+      "CREATE TABLE room_notes_fts_config(k PRIMARY KEY, v) WITHOUT ROWID;",
+      "COMMIT;",
+    ].join("\n");
+    const standaloneCleanPath = join(workDir, "standalone-clean.sql");
+    const standaloneRes = sanitizeD1SqlDump(standaloneDump);
+    writeFileSync(standaloneCleanPath, standaloneRes.sql, "utf8");
+    const standaloneDb = join(workDir, "standalone.sqlite");
+    const restoredStandalone = restoreSqliteWithFtsRebuild(standaloneCleanPath, standaloneDb);
+    assert.equal(restoredStandalone.ok, true);
+    const conn2 = new DatabaseSync(standaloneDb, { readOnly: true });
+    try {
+      const hits2 = conn2
+        .prepare("SELECT rowid FROM room_notes_fts WHERE room_notes_fts MATCH 'Standalone'")
+        .all();
+      assert.deepEqual(
+        hits2.map((r) => Number(r.rowid)),
+        [7],
+      );
+    } finally {
+      conn2.close();
+    }
+    const conn2Rw = new DatabaseSync(standaloneDb);
+    try {
+      conn2Rw.prepare("INSERT INTO org_audit VALUES ('aud1', 'login')").run();
+      assert.throws(
+        () => conn2Rw.prepare("UPDATE org_audit SET action = 'x' WHERE id = 'aud1'").run(),
+        /IMMUTABLE_AUDIT_LOG/,
+      );
+    } finally {
+      conn2Rw.close();
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

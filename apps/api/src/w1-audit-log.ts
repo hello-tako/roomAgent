@@ -309,6 +309,11 @@ async function requireHumanOrgAuditAdmin(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "security.audit",
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    },
   );
   if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
     if (principal.reason === "TENANT_BOUNDARY") {

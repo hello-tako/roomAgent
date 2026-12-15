@@ -6,7 +6,14 @@ import {
   randomHex,
   resolveGatewayPrincipal,
 } from "./gateway-auth";
-import { resolveHttpPrincipal } from "./http-principal";
+import {
+  COOKIE_SESSION_NAME,
+  CSRF_COOKIE_NAME,
+  extractCookieSessionToken,
+  extractCsrfCookieToken,
+  resolveHttpPrincipal,
+  verifyDoubleSubmitCsrf,
+} from "./http-principal";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import {
   WebhookKeyMissingError,
@@ -25,11 +32,11 @@ const TOTP_DIGITS = 6;
 const TOTP_CODE_RE = /^\d{6}$/;
 const RECOVERY_CODE_COUNT = 8;
 const COOKIE_SESSION_MAX_AGE_SEC = 86_400;
-const COOKIE_SESSION_NAME = "kumiro_session";
-const CSRF_COOKIE_NAME = "kumiro_csrf";
 const COOKIE_SESSION_PREFIX = "cses_";
 const CSRF_PREFIX = "csrf_";
 const DEFAULT_ROTATE_EXPIRES_DAYS = 90;
+
+export { extractCookieSessionToken, verifyDoubleSubmitCsrf };
 
 /** Returns true only when W1_SECURITY_HARDENING_ENABLED is set to "1". */
 export function isW1SecurityHardeningEnabled(env: Env): boolean {
@@ -155,54 +162,6 @@ export async function verifyTotpCode(
   return (await findMatchingTotpStep(secretBytes, code, timeSec, window)) !== null;
 }
 
-function extractCookieValue(cookieHeader: string | null | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    const key = part.slice(0, eq).trim();
-    if (key !== name) continue;
-    const raw = part.slice(eq + 1).trim();
-    if (!raw) return null;
-    try {
-      const decoded = decodeURIComponent(raw);
-      return decoded.length > 0 ? decoded : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-/** Extracts the kumiro_session value from a Cookie header. */
-export function extractCookieSessionToken(cookieHeader: string | null | undefined): string | null {
-  return extractCookieValue(cookieHeader, COOKIE_SESSION_NAME);
-}
-
-function constantTimeEquals(a: string, b: string): boolean {
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i += 1) {
-    const ca = i < a.length ? a.charCodeAt(i) : 0;
-    const cb = i < b.length ? b.charCodeAt(i) : 0;
-    diff |= ca ^ cb;
-  }
-  return diff === 0;
-}
-
-/** Performs constant-time double-submit CSRF verification comparing kumiro_csrf cookie and header. */
-export function verifyDoubleSubmitCsrf(
-  cookieHeader: string | null | undefined,
-  headerToken: string | null | undefined,
-): boolean {
-  const cookieCsrf = extractCookieValue(cookieHeader, CSRF_COOKIE_NAME);
-  const supplied = typeof headerToken === "string" ? headerToken.trim() : "";
-  if (!cookieCsrf || !supplied) {
-    return false;
-  }
-  return constantTimeEquals(cookieCsrf, supplied);
-}
-
 function errorJson(c: Ctx, status: ErrorStatus, code: string, message: string): Response {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
 }
@@ -239,11 +198,16 @@ async function resolveHumanBearerGlobal(
   }
 
   if (isGatewayBearerToken(bearer)) {
-    const gw = await resolveGatewayPrincipal(c.env, authorization);
+    const gw = await resolveGatewayPrincipal(c.env, authorization, undefined, "org.manage");
     if (gw.decision !== "ALLOW") {
       return {
         ok: false,
-        response: errorJson(c, 401, gw.reason, "Human bearer session is not valid."),
+        response: errorJson(
+          c,
+          gw.reason === "NO_SCOPE" || gw.reason === "SUSPENDED_AGENT_DENY" ? 403 : 401,
+          gw.reason,
+          "Human bearer session with org.manage scope is required.",
+        ),
       };
     }
     if (gw.actorType !== "human") {
@@ -370,6 +334,17 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       .bind(caller.userId)
       .first<{ display_name: string }>();
 
+    const encKeyMaterial =
+      (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY?.trim() ?? "";
+    if (encKeyMaterial.length < 16) {
+      return errorJson(
+        c,
+        503,
+        "WEBHOOK_ENCRYPTION_KEY_MISSING",
+        "WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required to configure TOTP 2FA.",
+      );
+    }
+
     const secretBytes = new Uint8Array(20);
     crypto.getRandomValues(secretBytes);
     const secretBase32 = base32Encode(secretBytes);
@@ -378,6 +353,14 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       recoveryCodes.map((code) => sha256Hex(normalizeRecoveryCode(code))),
     );
     const encryptedSecret = await protectSigningSecret(c.env, secretBase32);
+    if (!encryptedSecret.startsWith("enc:v1:")) {
+      return errorJson(
+        c,
+        503,
+        "WEBHOOK_ENCRYPTION_KEY_MISSING",
+        "Refusing unencrypted TOTP factor storage.",
+      );
+    }
     const nowIso = new Date().toISOString();
 
     await c.env.DB.prepare(
@@ -515,6 +498,16 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         "TOTP code has already been used for this time step.",
       );
     }
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: caller.orgId,
+      actorType: "human",
+      actorId: caller.userId,
+      category: "auth.login",
+      action: "totp.verify",
+      targetType: "user",
+      targetId: caller.userId,
+    });
 
     c.header("cache-control", "no-store");
     return c.json(
@@ -688,6 +681,16 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }
     }
 
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: caller.orgId,
+      actorType: "human",
+      actorId: caller.userId,
+      category: "auth.login",
+      action: "totp.disable",
+      targetType: "user",
+      targetId: caller.userId,
+    });
+
     c.header("cache-control", "no-store");
     return c.json({ ok: true, enabled: false, status: "disabled" }, 200);
   });
@@ -760,6 +763,14 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!existing) {
       return errorJson(c, 404, "NOT_FOUND", "Token was not found.");
     }
+    if (existing.token_kind !== "bot_pat") {
+      return errorJson(
+        c,
+        409,
+        "TOKEN_KIND_UNSUPPORTED",
+        "Only bot_pat tokens can be rotated via this endpoint.",
+      );
+    }
     if (existing.revoked_at) {
       return errorJson(c, 409, "TOKEN_REVOKED", "Revoked tokens cannot be rotated.");
     }
@@ -770,6 +781,24 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       return errorJson(c, 409, "TOKEN_EXPIRED", "Expired tokens cannot be rotated.");
     }
 
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${actor.orgId}`);
+    const [creatorDescribed, orgRow] = await Promise.all([
+      orgStub.describeActor({
+        orgId: actor.orgId,
+        actorType: "human",
+        actorId: actor.userId,
+      }),
+      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+        .bind(actor.orgId)
+        .first<{ created_by_user_id: string }>(),
+    ]);
+    if (creatorDescribed.decision !== "ALLOW") {
+      return errorJson(c, 403, "NO_PERMISSION", "Operator permissions could not be verified.");
+    }
+    const isPrimaryOwner = orgRow?.created_by_user_id === actor.userId;
+    const creatorPerms = new Set<string>(creatorDescribed.permissions);
+
+    let allowedPerms = creatorPerms;
     if (existing.actor_type === "employee") {
       const emp = await c.env.DB.prepare(`SELECT status FROM employees WHERE org_id = ? AND id = ?`)
         .bind(actor.orgId, existing.actor_id)
@@ -777,16 +806,40 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       if (!emp || emp.status !== "active") {
         return errorJson(c, 403, "SUSPENDED_AGENT_DENY", "Employee is suspended.");
       }
+      const targetDescribed = await orgStub.describeActor({
+        orgId: actor.orgId,
+        actorType: "employee",
+        actorId: existing.actor_id,
+      });
+      if (targetDescribed.decision !== "ALLOW") {
+        return errorJson(c, 403, "NO_PERMISSION", "Employee cannot be granted rotated tokens.");
+      }
+      allowedPerms = new Set<string>(targetDescribed.permissions);
     }
 
-    let scopes: string[] = [];
+    const effectiveAllowed = new Set<string>(
+      [...allowedPerms].filter(
+        (p) => creatorPerms.has(p) && (p !== "override.security" || isPrimaryOwner),
+      ),
+    );
+
+    let rawScopes: string[] = [];
     try {
       const parsed: unknown = JSON.parse(existing.scopes_json);
       if (Array.isArray(parsed)) {
-        scopes = parsed.filter((s): s is string => typeof s === "string");
+        rawScopes = parsed.filter((s): s is string => typeof s === "string");
       }
     } catch {
-      scopes = [];
+      rawScopes = [];
+    }
+    const scopes = [...new Set(rawScopes)].filter((s) => effectiveAllowed.has(s));
+    if (scopes.length === 0) {
+      return errorJson(
+        c,
+        403,
+        "NO_PERMISSION",
+        "No permitted scopes remain for rotating this token.",
+      );
     }
 
     const generated = await generateGatewayToken("bot_pat");
@@ -965,6 +1018,33 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     return c.json({ ok: true, session_id: sessionToken, csrf_token: csrfToken }, 200);
   });
 
+  app.get("/orgs/:orgId/human-sessions/cookie", async (c) => {
+    if (!isW1SecurityHardeningEnabled(c.env)) {
+      return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
+    }
+    const orgId = c.req.param("orgId");
+    if (!isId(orgId, "org")) {
+      return errorJson(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
+    const principal = await resolveHttpPrincipal(
+      c.env,
+      orgId,
+      c.req.header("authorization"),
+      c.req.header("x-employee-id"),
+      "",
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+      },
+    );
+    if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+      return errorJson(c, 401, principal.reason, "Valid human cookie or bearer session required.");
+    }
+    c.header("cache-control", "no-store");
+    return c.json({ ok: true, org_id: orgId, user_id: principal.actorId }, 200);
+  });
+
   app.post("/orgs/:orgId/human-sessions/cookie/logout", async (c) => {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
@@ -977,11 +1057,29 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
 
     const cookieHeader = c.req.header("cookie");
     const headerCsrf = c.req.header("x-csrf-token");
-    if (headerCsrf !== undefined && !verifyDoubleSubmitCsrf(cookieHeader, headerCsrf)) {
-      return errorJson(c, 403, "CSRF_INVALID", "CSRF token mismatch.");
+    const sessionToken = extractCookieSessionToken(cookieHeader);
+    const csrfCookie = extractCsrfCookieToken(cookieHeader);
+    const hasCookieCredentials = Boolean(sessionToken || csrfCookie);
+
+    if (hasCookieCredentials || headerCsrf !== undefined) {
+      if (!verifyDoubleSubmitCsrf(cookieHeader, headerCsrf)) {
+        return errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.");
+      }
+      if (sessionToken) {
+        const cookieRow = await c.env.DB.prepare(
+          `SELECT csrf_token_hash FROM human_cookie_sessions WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
+        )
+          .bind(orgId, sessionToken)
+          .first<{ csrf_token_hash: string }>();
+        if (cookieRow) {
+          const headerHash = await sha256Hex((headerCsrf ?? "").trim());
+          if (!sameSecret(headerHash, cookieRow.csrf_token_hash)) {
+            return errorJson(c, 403, "CSRF_INVALID", "CSRF token does not match session.");
+          }
+        }
+      }
     }
 
-    const sessionToken = extractCookieSessionToken(cookieHeader);
     const nowIso = new Date().toISOString();
 
     if (sessionToken) {

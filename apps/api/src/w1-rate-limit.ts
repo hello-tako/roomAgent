@@ -2,6 +2,7 @@ import { isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono, MiddlewareHandler, Next } from "hono";
 import { randomHex } from "./gateway-auth";
 import { securityHeaders } from "./http-guard";
+import { extractCookieSessionToken } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
 import { tenantIdFromPath } from "./telemetry";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -15,6 +16,7 @@ export type RateLimitScopeType = "org" | "token" | "ip";
 export interface ConsumeRateLimitOptions {
   scopeType: RateLimitScopeType;
   scopeId: string;
+  aliasScopeIds?: string[];
   windowKey?: string;
   defaultRpm?: number;
   nowMs?: number;
@@ -57,9 +59,14 @@ function secondsUntilNextMinute(nowMs: number): number {
   return Math.max(1, Math.ceil((60_000 - elapsedMs) / 1000));
 }
 
+function secondsUntilNextBurstWindow(nowMs: number): number {
+  const elapsedMs = ((nowMs % 10_000) + 10_000) % 10_000;
+  return Math.max(1, Math.ceil((10_000 - elapsedMs) / 1000));
+}
+
 /**
- * Checks configured rate_limit_policies and atomically updates rate_limit_events
- * for the given scope and minute window.
+ * Checks configured rate_limit_policies (supporting rpm_limit + 10s burst_limit)
+ * and atomically updates rate_limit_events for the given scope and window.
  */
 export async function consumeRateLimit(
   db: D1Database,
@@ -68,21 +75,38 @@ export async function consumeRateLimit(
   const nowMs = opts.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const windowKey = opts.windowKey ?? nowIso.slice(0, 16);
+  const burstSubWindow = Math.floor(new Date(nowMs).getUTCSeconds() / 10);
+  const burstWindowKey = `${windowKey}:b${burstSubWindow}`;
   const fallbackRpm =
     opts.defaultRpm !== undefined && Number.isFinite(opts.defaultRpm)
       ? Math.max(1, Math.floor(opts.defaultRpm))
       : 120;
 
-  const policy = await db
+  const candidateIds = [opts.scopeId, ...(opts.aliasScopeIds ?? [])].filter(
+    (v, idx, arr) => v.length > 0 && arr.indexOf(v) === idx,
+  );
+  const placeholders = candidateIds.map(() => "?").join(", ");
+  const policiesRes = await db
     .prepare(
-      `SELECT rpm_limit, burst_limit, blocked_until
+      `SELECT scope_id, rpm_limit, burst_limit, blocked_until
        FROM rate_limit_policies
-       WHERE scope_type = ? AND scope_id = ?`,
+       WHERE scope_type = ? AND scope_id IN (${placeholders})`,
     )
-    .bind(opts.scopeType, opts.scopeId)
-    .first<{ rpm_limit: number; burst_limit: number; blocked_until: string | null }>();
+    .bind(opts.scopeType, ...candidateIds)
+    .all<{
+      scope_id: string;
+      rpm_limit: number;
+      burst_limit: number;
+      blocked_until: string | null;
+    }>();
+
+  const matchedPolicies = policiesRes.results ?? [];
+  const policy =
+    matchedPolicies.find((p) => p.scope_id === opts.scopeId) ?? matchedPolicies[0] ?? null;
 
   const limit = policy ? Math.max(1, policy.rpm_limit) : fallbackRpm;
+  const burstLimit = policy ? Math.max(1, policy.burst_limit) : limit;
+  const effectiveScopeId = policy?.scope_id ?? opts.scopeId;
   const blockedUntilMs = policy?.blocked_until ? Date.parse(policy.blocked_until) : Number.NaN;
 
   if (Number.isFinite(blockedUntilMs) && blockedUntilMs > nowMs) {
@@ -95,7 +119,7 @@ export async function consumeRateLimit(
            blocked_hits = blocked_hits + 1,
            updated_at = excluded.updated_at`,
       )
-      .bind(windowKey, opts.scopeType, opts.scopeId, nowIso)
+      .bind(windowKey, opts.scopeType, effectiveScopeId, nowIso)
       .run();
 
     return {
@@ -116,13 +140,35 @@ export async function consumeRateLimit(
          updated_at = excluded.updated_at
        RETURNING hits`,
     )
-    .bind(windowKey, opts.scopeType, opts.scopeId, limit, nowIso, limit)
+    .bind(windowKey, opts.scopeType, effectiveScopeId, limit, nowIso, limit)
     .first<{ hits: number }>();
 
   const hits = event?.hits ?? 1;
-  const allowed = hits <= limit;
+  const rpmAllowed = hits <= limit;
+  let burstAllowed = true;
+  if (policy && burstLimit < limit) {
+    const burstEvent = await db
+      .prepare(
+        `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+         VALUES (?, ?, ?, 1, CASE WHEN 1 > ? THEN 1 ELSE 0 END, ?)
+         ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
+           hits = hits + 1,
+           blocked_hits = blocked_hits + CASE WHEN hits + 1 > ? THEN 1 ELSE 0 END,
+           updated_at = excluded.updated_at
+         RETURNING hits`,
+      )
+      .bind(burstWindowKey, opts.scopeType, effectiveScopeId, burstLimit, nowIso, burstLimit)
+      .first<{ hits: number }>();
+    burstAllowed = (burstEvent?.hits ?? 1) <= burstLimit;
+  }
+
+  const allowed = rpmAllowed && burstAllowed;
   const remaining = Math.max(0, limit - hits);
-  const retryAfterSeconds = allowed ? 0 : secondsUntilNextMinute(nowMs);
+  const retryAfterSeconds = !rpmAllowed
+    ? secondsUntilNextMinute(nowMs)
+    : !burstAllowed
+      ? secondsUntilNextBurstWindow(nowMs)
+      : 0;
 
   return {
     allowed,
@@ -132,62 +178,149 @@ export async function consumeRateLimit(
   };
 }
 
-async function resolveScope(c: Ctx): Promise<{ scopeType: RateLimitScopeType; scopeId: string }> {
+function extractRequestedOrgId(c: Ctx): string | null {
   const paramOrg = c.req.param("orgId");
-  if (paramOrg && /^[A-Za-z0-9_-]{3,80}$/.test(paramOrg)) {
-    return { scopeType: "org", scopeId: paramOrg };
+  if (paramOrg && isId(paramOrg, "org")) {
+    return paramOrg;
   }
   const pathOrg =
     tenantIdFromPath(c.req.path) ?? /^\/v1\/orgs\/(org_[0-9a-f]{32})(?:\/|$)/.exec(c.req.path)?.[1];
-  if (pathOrg && isId(pathOrg, "org")) {
-    return { scopeType: "org", scopeId: pathOrg };
-  }
+  return pathOrg && isId(pathOrg, "org") ? pathOrg : null;
+}
 
+async function resolveAuthenticatedTokenAndOrg(
+  c: Ctx,
+  candidateOrgId: string | null,
+): Promise<{ tokenScopeId: string | null; tokenAliases: string[]; verifiedOrgId: string | null }> {
   const auth = c.req.header("authorization") ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (bearer.length > 0) {
-    const tokenPrefixHash = (await sha256Hex(bearer)).slice(0, 32);
-    return { scopeType: "token", scopeId: tokenPrefixHash };
+
+  if (bearer.length > 0 && c.env?.DB) {
+    const tokenHash = await sha256Hex(bearer);
+    const tokenPrefixHash = tokenHash.slice(0, 32);
+    const aliases: string[] = [];
+    let verifiedOrgId: string | null = null;
+
+    if (bearer.startsWith("kmr_bot_") || bearer.startsWith("kmr_at_")) {
+      const row = await c.env.DB.prepare(
+        `SELECT id, org_id FROM gateway_tokens WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1`,
+      )
+        .bind(tokenHash)
+        .first<{ id: string; org_id: string }>();
+      if (row) {
+        aliases.push(row.id);
+        if (!candidateOrgId || row.org_id === candidateOrgId) {
+          verifiedOrgId = row.org_id;
+        }
+      }
+    } else if (/^hum_[0-9a-f]{64}$/.test(bearer)) {
+      const row = await c.env.DB.prepare(
+        `SELECT org_id FROM human_sessions WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1`,
+      )
+        .bind(tokenHash)
+        .first<{ org_id: string }>();
+      if (row && (!candidateOrgId || row.org_id === candidateOrgId)) {
+        verifiedOrgId = row.org_id;
+      }
+    }
+
+    return { tokenScopeId: tokenPrefixHash, tokenAliases: aliases, verifiedOrgId };
   }
 
-  const rawIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "unknown";
-  const ipHash = await sha256Hex(rawIp);
-  return { scopeType: "ip", scopeId: ipHash };
+  const cookieSession = extractCookieSessionToken(c.req.header("cookie"));
+  if (cookieSession && c.env?.DB) {
+    const row = await c.env.DB.prepare(
+      `SELECT session_id, org_id FROM human_cookie_sessions WHERE session_id = ? AND revoked_at IS NULL LIMIT 1`,
+    )
+      .bind(cookieSession)
+      .first<{ session_id: string; org_id: string }>();
+    if (row) {
+      return {
+        tokenScopeId: row.session_id.slice(0, 32),
+        tokenAliases: [row.session_id],
+        verifiedOrgId: !candidateOrgId || row.org_id === candidateOrgId ? row.org_id : null,
+      };
+    }
+  }
+
+  return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
 }
 
 /**
  * Hono rate-limiting middleware active only when W1_RATE_LIMIT_ENABLED === "1".
- * Sets X-RateLimit-Limit and X-RateLimit-Remaining, returning 429 + Retry-After when exceeded.
+ * Evaluates IP, token, and verified org scopes (never letting unauthenticated
+ * requests exhaust a victim org's bucket) and skips health/admin control endpoints.
  */
 export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars> {
   return async (c: Ctx, next: Next): Promise<Response | void> => {
-    if (!isUltraFlagEnabled(c.env, "W1_RATE_LIMIT_ENABLED") || !c.env?.DB) {
+    if (
+      !isUltraFlagEnabled(c.env, "W1_RATE_LIMIT_ENABLED") ||
+      !c.env?.DB ||
+      c.req.path === "/health" ||
+      c.req.path === "/healthz" ||
+      c.req.path.startsWith("/admin/w1/")
+    ) {
       await next();
       return;
     }
 
-    const scope = await resolveScope(c);
-    const result = await consumeRateLimit(c.env.DB, {
-      scopeType: scope.scopeType,
-      scopeId: scope.scopeId,
-      defaultRpm,
+    const checks: Array<{
+      scopeType: RateLimitScopeType;
+      scopeId: string;
+      aliasScopeIds?: string[];
+    }> = [];
+
+    const rawIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "";
+    const ipHash = await sha256Hex(rawIp || "unknown");
+    checks.push({
+      scopeType: "ip",
+      scopeId: ipHash,
+      aliasScopeIds: rawIp ? [rawIp] : [],
     });
 
-    c.header("X-RateLimit-Limit", String(result.limit));
-    c.header("X-RateLimit-Remaining", String(result.remaining));
+    const requestedOrgId = extractRequestedOrgId(c);
+    const resolved = await resolveAuthenticatedTokenAndOrg(c, requestedOrgId);
+    if (resolved.tokenScopeId) {
+      checks.push({
+        scopeType: "token",
+        scopeId: resolved.tokenScopeId,
+        aliasScopeIds: resolved.tokenAliases,
+      });
+    }
+    if (resolved.verifiedOrgId) {
+      checks.push({ scopeType: "org", scopeId: resolved.verifiedOrgId });
+    }
 
-    if (!result.allowed) {
-      c.header("Retry-After", String(result.retryAfterSeconds));
-      return c.json(
-        {
-          error: {
-            code: "RATE_LIMITED",
-            retry_after_seconds: result.retryAfterSeconds,
-            request_id: c.get("requestId"),
+    let summaryResult: ConsumeRateLimitResult | null = null;
+    for (const check of checks) {
+      const result = await consumeRateLimit(c.env.DB, {
+        scopeType: check.scopeType,
+        scopeId: check.scopeId,
+        aliasScopeIds: check.aliasScopeIds,
+        defaultRpm,
+      });
+      summaryResult = result;
+      if (!result.allowed) {
+        c.header("X-RateLimit-Limit", String(result.limit));
+        c.header("X-RateLimit-Remaining", String(result.remaining));
+        c.header("Retry-After", String(result.retryAfterSeconds));
+        return c.json(
+          {
+            error: {
+              code: "RATE_LIMITED",
+              scope: check.scopeType,
+              retry_after_seconds: result.retryAfterSeconds,
+              request_id: c.get("requestId"),
+            },
           },
-        },
-        429,
-      );
+          429,
+        );
+      }
+    }
+
+    if (summaryResult) {
+      c.header("X-RateLimit-Limit", String(summaryResult.limit));
+      c.header("X-RateLimit-Remaining", String(summaryResult.remaining));
     }
 
     await next();

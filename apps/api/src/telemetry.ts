@@ -74,7 +74,13 @@ export async function recordHttpRequest(env: unknown, request: RequestTelemetry)
 /** Atomically records per-minute system request metrics when W1_OBSERVABILITY_ADMIN_ENABLED is "1". */
 export async function recordObservabilityBucket(
   env: Env,
-  args: { routeGroup: string; status: number; durationMs: number; doBusy?: boolean },
+  args: {
+    routeGroup: string;
+    status: number;
+    durationMs: number;
+    doBusy?: boolean;
+    queueDepth?: number;
+  },
 ): Promise<void> {
   if (!isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
     return;
@@ -86,7 +92,11 @@ export async function recordObservabilityBucket(
   const bucketMinute = nowIso.slice(0, 16);
   const group = args.routeGroup || "public";
   const is5xx = Number.isFinite(args.status) && args.status >= 500 ? 1 : 0;
-  const isDoBusy = args.doBusy ? 1 : 0;
+  const isDoBusy = args.doBusy || args.status === 503 || args.status === 423 ? 1 : 0;
+  const queueDepth =
+    typeof args.queueDepth === "number" && Number.isFinite(args.queueDepth)
+      ? Math.max(0, Math.round(args.queueDepth))
+      : 0;
   const latencyMs = Number.isFinite(args.durationMs) ? Math.max(0, Math.round(args.durationMs)) : 0;
   try {
     await env.DB.prepare(
@@ -100,16 +110,17 @@ export async function recordObservabilityBucket(
          max_latency_ms,
          total_latency_ms,
          updated_at
-       ) VALUES (?, ?, 1, ?, ?, 0, ?, ?, ?)
+       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(bucket_minute, route_group) DO UPDATE SET
          request_count = request_count + 1,
          error_5xx_count = error_5xx_count + excluded.error_5xx_count,
          do_busy_count = do_busy_count + excluded.do_busy_count,
+         queue_depth = MAX(queue_depth, excluded.queue_depth),
          max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
          total_latency_ms = total_latency_ms + excluded.total_latency_ms,
          updated_at = excluded.updated_at`,
     )
-      .bind(bucketMinute, group, is5xx, isDoBusy, latencyMs, latencyMs, nowIso)
+      .bind(bucketMinute, group, is5xx, isDoBusy, queueDepth, latencyMs, latencyMs, nowIso)
       .run();
   } catch {
     // Best-effort metrics recording; ignore missing tables on test DBs without W1 migrations.

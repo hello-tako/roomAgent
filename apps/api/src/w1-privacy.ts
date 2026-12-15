@@ -128,79 +128,125 @@ export async function executeOrgDeletion(
   }
 
   const nowIso = new Date(nowMs).toISOString();
+  const guardSql =
+    "AND EXISTS (SELECT 1 FROM org_privacy_policies p WHERE p.org_id = ? AND p.deletion_scheduled_for IS NOT NULL AND p.deletion_scheduled_for <= ?)";
   // organizations.status CHECK constraint allows ('active', 'suspended'); suspend + anonymize name.
-  await db.batch([
+  // Every statement checks the active cooling-off predicate atomically inside the D1 batch.
+  const batchResults = await db.batch([
     db
       .prepare(
-        `UPDATE organizations SET status = 'suspended', name = '[deleted]', updated_at = ? WHERE id = ?`,
+        `UPDATE organizations SET status = 'suspended', name = '[deleted]', updated_at = ?
+         WHERE id = ? ${guardSql}`,
       )
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE employees SET display_name = '[deleted]', status = 'suspended', updated_at = ? WHERE org_id = ?`,
+        `UPDATE employees SET display_name = '[deleted]', status = 'suspended', updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
       )
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE rooms SET name = '[deleted]', status = 'archived' WHERE org_id = ? AND deleted_at_ms IS NULL`,
+        `UPDATE rooms SET name = '[deleted]', status = 'archived'
+         WHERE org_id = ? AND deleted_at_ms IS NULL ${guardSql}`,
       )
-      .bind(orgId),
+      .bind(orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE tasks SET title = '[deleted]', objective = '', pause_reason = NULL, updated_at = ? WHERE org_id = ?`,
+        `UPDATE tasks SET title = '[deleted]', objective = '', pause_reason = NULL, updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
       )
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE room_memory SET superseded_by = NULL WHERE org_id = ? AND superseded_by IS NOT NULL`,
+        `UPDATE room_memory SET superseded_by = NULL
+         WHERE org_id = ? AND superseded_by IS NOT NULL ${guardSql}`,
       )
-      .bind(orgId),
-    db.prepare(`DELETE FROM room_memory WHERE org_id = ?`).bind(orgId),
-    db
-      .prepare(`UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`)
-      .bind(nowIso, orgId),
+      .bind(orgId, orgId, nowIso),
+    db.prepare(`DELETE FROM room_memory WHERE org_id = ? ${guardSql}`).bind(orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+        `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
       )
-      .bind(nowIso, orgId),
-    db
-      .prepare(`UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`)
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE organization_human_memberships SET status = 'removed', updated_at = ? WHERE org_id = ? AND status != 'removed'`,
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
       )
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE organization_human_invites SET status = 'revoked' WHERE org_id = ? AND status = 'pending'`,
+        `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
       )
-      .bind(orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE runtime_bindings SET status = 'revoked', revoked_at = ? WHERE org_id = ? AND status = 'active'`,
+        `UPDATE organization_human_memberships SET status = 'removed', updated_at = ?
+         WHERE org_id = ? AND status != 'removed' ${guardSql}`,
       )
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE join_codes SET status = 'revoked', revoked_at = ? WHERE org_id = ? AND status = 'active'`,
+        `UPDATE organization_human_invites SET status = 'revoked'
+         WHERE org_id = ? AND status = 'pending' ${guardSql}`,
       )
-      .bind(nowIso, orgId),
-    db
-      .prepare(`UPDATE runtime_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`)
-      .bind(nowIso, orgId),
+      .bind(orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}' WHERE org_id = ?`,
+        `UPDATE runtime_bindings SET status = 'revoked', revoked_at = ?
+         WHERE org_id = ? AND status = 'active' ${guardSql}`,
       )
-      .bind(orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
     db
       .prepare(
-        `UPDATE org_privacy_policies SET deletion_scheduled_for = NULL, updated_at = ? WHERE org_id = ?`,
+        `UPDATE join_codes SET status = 'revoked', revoked_at = ?
+         WHERE org_id = ? AND status = 'active' ${guardSql}`,
       )
-      .bind(nowIso, orgId),
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE runtime_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM webhook_endpoints WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM inbound_webhook_hooks WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM chat_app_bridges WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM hosted_agent_runners WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM oauth_workspace_links WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}'
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE org_privacy_policies
+         SET deletion_scheduled_for = NULL, updated_at = ?
+         WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,
+      )
+      .bind(nowIso, orgId, nowIso),
   ]);
+
+  const policyUpdate = batchResults[batchResults.length - 1];
+  if ((policyUpdate?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: "DELETION_COOLING_OFF_ACTIVE",
+      message: "Deletion request was cancelled or its cooling-off period has not completed.",
+    };
+  }
 
   return {
     ok: true,
@@ -267,12 +313,19 @@ async function requireOrgOwner(
       authorization,
       c.req.header("x-employee-id"),
       "",
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+      },
     );
     if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
       const status: ErrorStatus =
         principal.reason === "TENANT_BOUNDARY"
           ? 404
-          : principal.reason === "NO_SCOPE" || principal.reason === "SUSPENDED_AGENT_DENY"
+          : principal.reason === "NO_SCOPE" ||
+              principal.reason === "SUSPENDED_AGENT_DENY" ||
+              principal.reason === "CSRF_INVALID"
             ? 403
             : 401;
       return {
@@ -633,6 +686,7 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
       employees: employeesRes.results ?? [],
       tasks: (tasksRes.results ?? []).map((t) => ({
         ...t,
+        title: redactSecrets(t.title),
         objective: redactSecrets(t.objective),
       })),
       room_memory: (memoryRes.results ?? []).map((m) => ({
@@ -709,7 +763,7 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
     if (!auth.ok) return auth.response;
 
     const rows = await c.env.DB.prepare(
-      `SELECT id, format, status, sha256, created_at, expires_at
+      `SELECT id, format, status, manifest_json, sha256, created_at, expires_at
        FROM org_data_exports
        WHERE org_id = ?
        ORDER BY created_at DESC, id DESC
@@ -720,6 +774,7 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
         id: string;
         format: string;
         status: string;
+        manifest_json: string;
         sha256: string;
         created_at: string;
         expires_at: string;
@@ -728,14 +783,23 @@ export function registerW1PrivacyRoutes(app: ApiApp): void {
     const nowIso = new Date().toISOString();
     return c.json(
       {
-        exports: (rows.results ?? []).map((row) => ({
-          id: row.id,
-          format: row.format,
-          status: row.expires_at <= nowIso ? "expired" : row.status,
-          sha256: row.sha256,
-          created_at: row.created_at,
-          expires_at: row.expires_at,
-        })),
+        exports: (rows.results ?? []).map((row) => {
+          let manifest: unknown;
+          try {
+            manifest = JSON.parse(row.manifest_json);
+          } catch {
+            manifest = {};
+          }
+          return {
+            id: row.id,
+            format: row.format,
+            status: row.expires_at <= nowIso ? "expired" : row.status,
+            manifest,
+            sha256: row.sha256,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+          };
+        }),
       },
       200,
     );

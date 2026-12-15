@@ -1,11 +1,13 @@
-import { createId } from "@ai-company/domain";
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { strictSurfaceSecurityHeaders } from "../src/http-guard";
 import { appendImmutableAuditEvent } from "../src/w1-audit-log";
+import { evaluateAndDispatchW1Alerts } from "../src/w1-observability";
 import { canExecuteDeletion, executeOrgDeletion } from "../src/w1-privacy";
+import { recordObservabilityBucket } from "../src/telemetry";
+import { createId, sha256Hex } from "@ai-company/domain";
 import {
   base32Decode,
   generateTotpCode,
@@ -82,7 +84,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ["sign", "verify"],
     )) as CryptoKeyPair;
     adminKey = pair.privateKey;
-    adminPubJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    adminPubJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = input instanceof Request ? input.url : String(input);
       if (url === `${ADMIN_ISSUER}/cdn-cgi/access/certs`) {
@@ -636,7 +638,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
           headers: {
             authorization: `Bearer ${ownerSession.token}`,
             "content-type": "application/json",
-            "x-idempotency-key": `w1-durable-${createId("req").slice(0, 12)}-${i}`,
+            "x-idempotency-key": `w1-durable-${crypto.randomUUID().slice(0, 12)}-${i}`,
           },
           body: JSON.stringify({ body: `placeholder-durable-message-${i}` }),
         }),
@@ -651,10 +653,15 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1]!;
     expect(p95).toBeLessThan(300);
 
-    // Force DO SQLite cold verification by calling DO storage abort/reset simulation & reading back events.
+    // Force genuine DO storage abort/cold restart & verify SQLite recovery.
     const rStub = roomStub(org.id, room.id);
-    await runInDurableObject(rStub, async (_instance, state) => {
-      // Ensure SQLite storage holds all 15 persisted message events.
+    await expect(
+      runInDurableObject(rStub, async (_instance, state) => {
+        state.abort("w1-simulated-restart");
+      }),
+    ).rejects.toThrow();
+
+    await runInDurableObject(roomStub(org.id, room.id), async (_instance, state) => {
       const countRow = state.storage.sql
         .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM events WHERE type = 'message.created'`)
         .one();
@@ -681,5 +688,258 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     expect(msgs.map((m) => m.data.body)).toEqual(
       Array.from({ length: 15 }, (_, i) => `placeholder-durable-message-${i + 1}`),
     );
+  });
+
+  it("enforces W1 security & reliability fixes (CSRF logout, fail-closed keys, atomic deletion, multi-scope RL, token rotate, alert dispatch)", async () => {
+    const adminJwt = await signAdminJwt(ADMIN_EMAIL);
+    const { org } = await createStudio("W1 Regression Fixes Org");
+    const ownerStub = organizationStub(org.id);
+    const ownerSession = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const onEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0" });
+
+    // HIGH-1: Cookie issue -> cookie auth works -> logout WITHOUT x-csrf-token MUST return 403 -> logout WITH CSRF succeeds.
+    const cookieIssue = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieIssue.status).toBe(200);
+    const cookieJson = (await cookieIssue.json()) as { session_id: string; csrf_token: string };
+
+    const cookieWhoami = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie`, {
+        headers: { cookie: `kumiro_session=${cookieJson.session_id}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieWhoami.status).toBe(200);
+
+    const logoutNoCsrf = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie/logout`, {
+        method: "POST",
+        headers: {
+          cookie: `kumiro_session=${cookieJson.session_id}; kumiro_csrf=${cookieJson.csrf_token}`,
+        },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(logoutNoCsrf.status).toBe(403);
+
+    const logoutWithCsrf = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie/logout`, {
+        method: "POST",
+        headers: {
+          cookie: `kumiro_session=${cookieJson.session_id}; kumiro_csrf=${cookieJson.csrf_token}`,
+          "x-csrf-token": cookieJson.csrf_token,
+        },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(logoutWithCsrf.status).toBe(200);
+
+    // CORS preflight includes x-csrf-token.
+    const corsPre = await worker.fetch(
+      new Request("https://placeholder-api.test/health", {
+        method: "OPTIONS",
+        headers: { origin: "https://placeholder-console.example" },
+      }),
+      { ...onEnv, WEB_ORIGIN: "https://placeholder-console.example" } as Env,
+      ctx,
+    );
+    expect(corsPre.headers.get("access-control-allow-headers")).toContain("x-csrf-token");
+
+    // HIGH-2: TOTP setup & admin alert webhook fail closed (503) without WEBHOOK_ENCRYPTION_KEY.
+    const noKeyEnv = w1Env({ WEBHOOK_ENCRYPTION_KEY: "", W1_RATE_LIMIT_ENABLED: "0" });
+    const totpNoKey = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/setup", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      noKeyEnv,
+      ctx,
+    );
+    expect(totpNoKey.status).toBe(503);
+
+    const hookNoKey = await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/alert-webhooks", {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": adminJwt, "content-type": "application/json" },
+        body: JSON.stringify({ name: "FailClosed", url: "https://hooks.kumiro.example/alert" }),
+      }),
+      noKeyEnv,
+      ctx,
+    );
+    expect(hookNoKey.status).toBe(503);
+
+    // HIGH-3: executeOrgDeletion aborts atomically when cooling-off was cancelled.
+    const resReq = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-request`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(resReq.status).toBe(202);
+    await env.DB.prepare(
+      `UPDATE org_privacy_policies SET deletion_scheduled_for = NULL WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .run();
+    const abortedDel = await executeOrgDeletion(env.DB, org.id, Date.now() + 10 * 86_400_000);
+    expect(abortedDel.ok).toBe(false);
+    expect(abortedDel.status).toBe(409);
+
+    // MED-4: Unauthenticated requests hit IP rate limit without consuming victim org's quota, and /health bypasses RL.
+    const rlEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "1" });
+    await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/rate-limits/policies", {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": adminJwt, "content-type": "application/json" },
+        body: JSON.stringify({ scope_type: "org", scope_id: org.id, rpm_limit: 2, burst_limit: 2 }),
+      }),
+      rlEnv,
+      ctx,
+    );
+    await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/rate-limits/policies", {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": adminJwt, "content-type": "application/json" },
+        body: JSON.stringify({
+          scope_type: "ip",
+          scope_id: "198.51.100.42",
+          rpm_limit: 5,
+          burst_limit: 1,
+        }),
+      }),
+      rlEnv,
+      ctx,
+    );
+    // Unauthenticated call targeting orgId fails 401 and exhausts IP burst (1/10s), leaving org quota intact.
+    const unauth1 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+        headers: { "cf-connecting-ip": "198.51.100.42" },
+      }),
+      rlEnv,
+      ctx,
+    );
+    expect(unauth1.status).toBe(401);
+    const unauth2 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+        headers: { "cf-connecting-ip": "198.51.100.42" },
+      }),
+      rlEnv,
+      ctx,
+    );
+    expect(unauth2.status).toBe(429);
+    // Authenticated owner on clean IP still gets both org requests through (bucket wasn't polluted!).
+    const authOk = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+        headers: {
+          authorization: `Bearer ${ownerSession.token}`,
+          "cf-connecting-ip": "198.51.100.99",
+        },
+      }),
+      rlEnv,
+      ctx,
+    );
+    expect(authOk.status).toBe(200);
+    // Health endpoint never rate limited.
+    for (let h = 0; h < 3; h += 1) {
+      const hRes = await worker.fetch(
+        new Request("https://placeholder-api.test/health", {
+          headers: { "cf-connecting-ip": "198.51.100.42" },
+        }),
+        rlEnv,
+        ctx,
+      );
+      expect(hRes.status).toBe(200);
+    }
+
+    // MED-5: Rotation rejects non-bot_pat tokens (oauth_access).
+    const oauthTokId = createId("tok");
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens (
+         id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+         scopes_json, name, created_at, created_by_user_id
+       ) VALUES (?, ?, 'human', ?, 'oauth_access', 'kmr_at_test', ?, '["room.read"]', 'OAuthTok', ?, ?)`,
+    )
+      .bind(
+        oauthTokId,
+        org.id,
+        org.createdByUserId,
+        await sha256Hex("kmr_at_test_secret"),
+        new Date().toISOString(),
+        org.createdByUserId,
+      )
+      .run();
+    const rotReject = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/tokens/${oauthTokId}/rotate`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(rotReject.status).toBe(409);
+
+    // MED-6: evaluateAndDispatchW1Alerts fires signed webhook when 5xx threshold breached.
+    await recordObservabilityBucket(onEnv, {
+      routeGroup: "api",
+      status: 503,
+      durationMs: 650,
+      doBusy: true,
+    });
+    await recordObservabilityBucket(onEnv, { routeGroup: "api", status: 500, durationMs: 700 });
+    await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/alert-webhooks", {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": adminJwt,
+          "content-type": "application/json",
+          "x-idempotency-key": "w1-alert-dispatch-idem",
+        },
+        body: JSON.stringify({
+          name: "AlertDispatch",
+          url: "https://hooks.kumiro.example/ops-breach",
+          min_5xx_per_min: 1,
+          min_p95_ms: 500,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    const dispatched: Array<{ url: string; sig: string | null }> = [];
+    const evalOut = await evaluateAndDispatchW1Alerts(onEnv, Date.now(), async (url, init) => {
+      const target = String(url);
+      if (target.includes("cloudflare-dns.com")) {
+        return new Response(JSON.stringify({ Answer: [] }), {
+          status: 200,
+          headers: { "content-type": "application/dns-json" },
+        });
+      }
+      dispatched.push({
+        url: target,
+        sig: new Headers(init?.headers).get("x-kumiro-signature-256"),
+      });
+      return new Response("ok", { status: 200 });
+    });
+    expect(evalOut.fired).toBeGreaterThanOrEqual(1);
+    expect(
+      dispatched.some(
+        (d) => d.url.includes("hooks.kumiro.example") && d.sig?.startsWith("sha256="),
+      ),
+    ).toBe(true);
   });
 });

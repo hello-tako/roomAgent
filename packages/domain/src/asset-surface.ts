@@ -21,10 +21,11 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "permissions-policy": "camera=(), microphone=(), geolocation=()",
+    "cross-origin-opener-policy": "same-origin",
   };
   const analyticsScript = surface === "landing" ? " https://static.cloudflareinsights.com" : "";
   const analyticsConnect = surface === "landing" ? " https://cloudflareinsights.com" : "";
-  const csp = [
+  const cspDirectives = [
     "default-src 'self'",
     "base-uri 'none'",
     "frame-ancestors 'none'",
@@ -32,13 +33,14 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
     // Cloudflare Web Analytics (only on public landing).
     "script-src 'self'" + analyticsScript,
     "style-src 'self'",
-    "style-src-attr 'unsafe-inline'",
+    ...(surface === "admin" ? ["style-src-attr 'unsafe-inline'"] : []),
     "img-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self' " + urls.API_URL + " " + websocket.origin + analyticsConnect,
     "form-action 'self'",
     "frame-src 'none'",
-  ].join("; ");
+  ];
+  const csp = cspDirectives.join("; ");
   return {
     async fetch(request: Request, env: Env) {
       const url = new URL(request.url);

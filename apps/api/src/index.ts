@@ -18,7 +18,12 @@ import { registerWorkflowStartRoutes } from "./workflow-start-route";
 import { registerGitHubWebhookRoutes } from "./github-webhook";
 import { registerGitHubMergeRoutes } from "./github-merge-route";
 import { registerAgentStreamRoutes } from "./agent-stream-route";
-import { applyCors, originDecision, securityHeaders } from "./http-guard";
+import {
+  applyCors,
+  applyStrictSurfaceHeaders,
+  originDecision,
+  securityHeaders,
+} from "./http-guard";
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
 import { registerGatewayTokenRoutes } from "./gateway-auth";
@@ -52,7 +57,8 @@ import {
   routeGroup,
 } from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
-import { registerW1ObservabilityRoutes } from "./w1-observability";
+import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1-observability";
+import { isUltraFlagEnabled } from "./ultra-flags";
 import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
 import { registerW1AuditRoutes } from "./w1-audit-log";
 import { registerW1PrivacyRoutes } from "./w1-privacy";
@@ -153,9 +159,18 @@ app.use("*", async (c, next) => {
     routeGroup: routeGroup(c.req.path),
     status: c.res.status,
     durationMs,
+    doBusy: c.res.status === 503 || c.res.status === 423,
   });
   if (c.res.status !== 101) {
-    securityHeaders(c);
+    const contentType = (c.res.headers.get("content-type") ?? "").toLowerCase();
+    if (
+      isUltraFlagEnabled(c.env, "W1_SECURITY_HARDENING_ENABLED") &&
+      contentType.includes("text/html")
+    ) {
+      applyStrictSurfaceHeaders(c, "console");
+    } else {
+      securityHeaders(c);
+    }
     c.header("cache-control", "no-store");
     c.header("x-request-id", requestId);
     if (origin === "match") {
@@ -860,6 +875,9 @@ export default {
       ctx.waitUntil(dispatchRoomNotifications(env, event.scheduledTime));
       ctx.waitUntil(purgeDeletedRooms(env, event.scheduledTime));
       ctx.waitUntil(runDailySummaries(env, event.scheduledTime));
+    }
+    if (isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
+      ctx.waitUntil(evaluateAndDispatchW1Alerts(env, event.scheduledTime));
     }
   },
   fetch: app.fetch.bind(app),
