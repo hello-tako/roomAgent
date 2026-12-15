@@ -3535,6 +3535,13 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const scopes = await tokenScopes(c.env, row, body.scope, true);
       if (scopes === "invalid_scope") return invalidScope(c);
       if (!scopes?.length) return c.json({ error: "invalid_grant" }, 400);
+      // RFC 6749 §6: a narrowed `scope` applies to the new access token only; the rotated
+      // refresh token keeps the original grant (still intersected with current permissions).
+      const refreshScopes =
+        body.scope === undefined ? scopes : await tokenScopes(c.env, row, undefined, true);
+      if (refreshScopes === "invalid_scope" || !refreshScopes?.length) {
+        return c.json({ error: "invalid_grant" }, 400);
+      }
 
       // Rotate refresh token atomically: insert new pair only if prior refresh token is still active,
       // then revoke the prior token in the same D1 batch transaction.
@@ -3547,6 +3554,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const accessExp = new Date(rotatedAt.getTime() + ACCESS_TOKEN_TTL_SEC * 1000).toISOString();
       const refreshExp = new Date(rotatedAt.getTime() + REFRESH_TOKEN_TTL_SEC * 1000).toISOString();
       const scopesJson = JSON.stringify(scopes);
+      const refreshScopesJson = JSON.stringify(refreshScopes);
       const clientIdVal = row.client_id ?? null;
       const accessName = oauthTokenName("access", refreshGrantId);
       const refreshName = oauthTokenName("refresh", refreshGrantId);
@@ -3594,7 +3602,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           row.actor_id,
           refresh.prefix,
           refresh.hash,
-          scopesJson,
+          refreshScopesJson,
           clientIdVal,
           refreshName,
           refreshExp,
