@@ -679,9 +679,13 @@ registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
-// W2 owns `/v1/rooms/:roomId/a2a` (W2_MCP_MODERN_ENABLED) and `/v1/approvals/callbacks/*` (W2_RISKY_APPROVALS_ENABLED).
-function isW2OwnedV1Path(path: string): boolean {
-  return path.startsWith("/v1/approvals/callbacks/") || /^\/v1\/rooms\/[^/]+\/a2a$/.test(path);
+// W2/W3 own `/v1/rooms/:roomId/a2a`, `/v1/approvals/callbacks/*`, and public `/v1/shares/*`.
+function isUltraOwnedV1Path(path: string): boolean {
+  return (
+    path.startsWith("/v1/approvals/callbacks/") ||
+    path.startsWith("/v1/shares/") ||
+    /^\/v1\/rooms\/[^/]+\/a2a$/.test(path)
+  );
 }
 
 for (const pattern of [
@@ -712,7 +716,7 @@ for (const pattern of [
   app.use(pattern, requireV7Gateway);
 }
 app.use("/v1/*", async (c, next) => {
-  if (isW2OwnedV1Path(c.req.path)) return next();
+  if (isUltraOwnedV1Path(c.req.path)) return next();
   return requireV7Gateway(c, next);
 });
 
