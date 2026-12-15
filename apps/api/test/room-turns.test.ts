@@ -84,7 +84,7 @@ it("blocks alternating agents independently of the cap and allows only owner res
   for (let i = 0; i < 6; i++) expect((await say(i % 2, 1 - (i % 2))).decision).toBe("ALLOW");
   expect((await say(0, 1)).reason).toBe("TURN_CAP");
   expect(await (await api()).json()).toMatchObject({
-    turn_cap: 16,
+    turn_cap: 6,
     reason: "AGENT_LOOP",
     cooldown_until: expect.any(String),
   });
@@ -101,9 +101,42 @@ it("blocks alternating agents independently of the cap and allows only owner res
 it("limits settings to an owner and counts concurrent sends once at the boundary", async () => {
   const { api, say, other } = await setup();
   expect((await api("PUT", { turn_cap: 10 }, other)).status).toBe(403);
-  for (const turn_cap of [0, 101, 1.2, "9", null])
+  for (const turn_cap of [0, 17, 99, 101, 1.2, "9", null])
     expect((await api("PUT", { turn_cap })).status).toBe(400);
   expect((await api("PUT", { turn_cap: 1 })).status).toBe(200);
   const results = await Promise.all([say(0, 1), say(2, 3)]);
   expect(results.map((r) => r.decision).sort()).toEqual(["ALLOW", "DENY"]);
+});
+
+it("defaults to 6 turns, supports setting 10, emits turn_cap_reached, and resets on human reply", async () => {
+  const { room, owner, roomId, api, say } = await setup();
+  expect(await (await api()).json()).toMatchObject({ turn_cap: 6, turns: 0, reason: null });
+  for (let i = 0; i < 6; i++) {
+    const res = await say(i % 4, (i + 1) % 4);
+    expect(res.decision).toBe("ALLOW");
+    expect(res.event!.data.agent_turn_paused === true).toBe(i === 5);
+  }
+  expect((await say(2, 3)).reason).toBe("TURN_CAP");
+  const hist = await room.history({ ...owner, roomId, limit: 20 });
+  const capEvent = hist.events.find((e) => e.type === "turn_cap_reached");
+  expect(capEvent).toBeDefined();
+  expect(capEvent!.data).toMatchObject({
+    reason: "TURN_CAP",
+    turn_cap: 6,
+    turns: 6,
+  });
+  await room.postMessage({
+    ...owner,
+    roomId,
+    body: "placeholder-human-reset",
+    idempotencyKey: "placeholder-human-reset-1",
+  });
+  expect((await api("PUT", { turn_cap: 10 })).status).toBe(200);
+  for (let i = 0; i < 10; i++) {
+    const res = await say(i % 4, (i + 1) % 4);
+    expect(res.decision).toBe("ALLOW");
+    expect(res.event!.data.agent_turn_paused === true).toBe(i === 9);
+  }
+  expect((await say(0, 1)).reason).toBe("TURN_CAP");
+  expect((await api("PUT", { turn_cap: 99 })).status).toBe(400);
 });

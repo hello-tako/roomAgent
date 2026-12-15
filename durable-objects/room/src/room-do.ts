@@ -984,7 +984,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (
       !Number.isInteger(turnCap) ||
       turnCap < 1 ||
-      turnCap > 100 ||
+      turnCap > 16 ||
       !Number.isInteger(turnCapCooldownMs) ||
       turnCapCooldownMs < 1_000 ||
       turnCapCooldownMs > 86_400_000 ||
@@ -1444,6 +1444,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
       const allowAgentWakes = published.event.data.agent_turn_paused !== true;
+      if (!allowAgentWakes) {
+        const turnState = this.readTurns(nowMs);
+        await this.emitSystemEvent({
+          orgId: command.orgId,
+          roomId: command.roomId,
+          type: "turn_cap_reached",
+          data: {
+            actor_type: "system",
+            actor_id: "system",
+            reason: turnState.reason ?? "TURN_CAP",
+            turn_cap: turnState.turn_cap,
+            turns: turnState.turns,
+            cooldown_until: turnState.cooldown_until,
+            trigger_seq: published.event.seq,
+            message: "Agents paused, reply to continue",
+            at: new Date(nowMs).toISOString(),
+          },
+        });
+      }
       if (this.isV7Enabled()) {
         const wakeTargets =
           allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
@@ -3202,8 +3221,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         `SELECT turn_cap, turn_cap_cooldown_ms, agent_rate_per_min FROM room_config WHERE id = 1`,
       )
       .toArray()[0];
+    const rawTurnCap = row?.turn_cap ?? 6;
     return {
-      turnCap: row?.turn_cap ?? (this.isV7Enabled() ? 16 : 6),
+      turnCap: Math.max(1, Math.min(16, rawTurnCap)),
       turnCapCooldownMs: row?.turn_cap_cooldown_ms ?? 600_000,
       agentRatePerMin: row?.agent_rate_per_min ?? 20,
     };
