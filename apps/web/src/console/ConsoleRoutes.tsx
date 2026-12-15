@@ -13,6 +13,7 @@ import { ApprovalsPage, AuditPage, PullRequestsPage } from "./PullRequestsAndGov
 import { RoomPage } from "./RoomPage";
 import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
 
+const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -47,6 +48,32 @@ export default function ConsoleRoutes() {
           <Route path="audit" element={<AuditPage />} />
           <Route path="billing" element={<BillingPage />} />
           <Route path="settings" element={<SettingsPage />} />
+          <Route
+            path="runtime"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading runtime…</div>
+                }
+              >
+                <W2RuntimePage initialTab="directory" />
+              </Suspense>
+            }
+          />
+          <Route
+            path="directory"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                    Loading directory…
+                  </div>
+                }
+              >
+                <W2RuntimePage initialTab="directory" />
+              </Suspense>
+            }
+          />
         </Route>
 
         <Route path="*" element={<Navigate to="overview" replace />} />
