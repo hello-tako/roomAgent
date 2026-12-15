@@ -28,11 +28,15 @@ export function W6PersonaRoute() {
   const active = valid ? pack[valid] : null;
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !valid) return;
     document.title = `${pack.headingPrefix} ${active.title} · Kumiro`;
     const meta = document.querySelector('meta[name="description"]');
     if (meta) meta.setAttribute("content", active.summary);
-  }, [active, pack.headingPrefix]);
+    const canonical = document.querySelector('link[rel="canonical"]');
+    if (canonical && typeof window !== "undefined") {
+      canonical.setAttribute("href", `${window.location.origin}/for/${valid}`);
+    }
+  }, [active, pack.headingPrefix, valid]);
 
   if (!valid || !active) {
     return <Navigate to="/" replace />;

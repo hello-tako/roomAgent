@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { getSession, subscribeSession } from "../api/kumiro";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
+import { CONSOLE_URL, isW6PersonaLandingEnabled, SUPPORT_EMAIL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { navigateWithTransition } from "../shared/ui";
 import { PageTransition } from "../shared/motion/PageTransition";
@@ -241,22 +241,24 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               </ul>
             </div>
 
-            <div className="md:col-span-3">
-              <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
-                Solutions
+            {isW6PersonaLandingEnabled() && (
+              <div className="md:col-span-3">
+                <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
+                  Solutions
+                </div>
+                <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
+                  {(["dev", "creator", "commerce", "research", "support", "agency"] as const).map(
+                    (id) => (
+                      <li key={id}>
+                        <Link to={`/for/${id}`} className="hover:text-[var(--k-text)]">
+                          {t.w6.personas[id].title}
+                        </Link>
+                      </li>
+                    ),
+                  )}
+                </ul>
               </div>
-              <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
-                {(["dev", "creator", "commerce", "research", "support", "agency"] as const).map(
-                  (id) => (
-                    <li key={id}>
-                      <Link to={`/for/${id}`} className="hover:text-[var(--k-text)]">
-                        {t.w6.personas[id].title}
-                      </Link>
-                    </li>
-                  ),
-                )}
-              </ul>
-            </div>
+            )}
 
             <div className="md:col-span-3">
               <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">

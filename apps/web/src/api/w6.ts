@@ -5,13 +5,18 @@ import {
   listEmployees,
   listRooms,
   listTasks,
-  makeIdempotencyKey,
   postRoomMessage,
   requestJson,
   type EmployeeSummary,
   type RoomSummary,
   type TaskListItem,
 } from "./kumiro";
+import {
+  getOrgPwaStatus,
+  listRoomPushSubscriptions,
+  subscribeRoomPush,
+  unsubscribeRoomPush,
+} from "../shared/pwa";
 
 export {
   createRoom,
@@ -151,15 +156,13 @@ export interface HubSummary {
 
 export async function getPwaStatus(orgId: string): Promise<PwaStatus> {
   try {
-    const res = await requestJson<Partial<PwaStatus>>(
-      `/orgs/${encodeURIComponent(orgId)}/pwa/status`,
-    );
+    const res = await getOrgPwaStatus(orgId);
     return {
       enabled: Boolean(res?.enabled),
-      vapid_public_key: typeof res?.vapid_public_key === "string" ? res.vapid_public_key : null,
-      push_supported: res?.push_supported ?? Boolean(res?.enabled),
+      vapid_public_key: typeof res?.vapidPublicKey === "string" ? res.vapidPublicKey : null,
+      push_supported: Boolean(res?.enabled && res?.vapidConfigured),
       subscribed: Boolean(res?.subscribed),
-      reason: typeof res?.reason === "string" ? res.reason : null,
+      reason: res?.vapidConfigured ? null : "vapid_not_configured",
     };
   } catch (err) {
     if (
@@ -182,68 +185,65 @@ export async function listPushSubscriptions(
   orgId: string,
   roomId: string,
 ): Promise<{ items: PushSubscriptionRecord[] }> {
-  const res = await requestJson<{
-    items?: PushSubscriptionRecord[];
-    subscriptions?: PushSubscriptionRecord[];
-  }>(`/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/push/subscriptions`);
-  const items = Array.isArray(res?.items)
-    ? res.items
-    : Array.isArray(res?.subscriptions)
-      ? res.subscriptions
-      : [];
+  const res = await listRoomPushSubscriptions(orgId, roomId);
+  const items: PushSubscriptionRecord[] = (res.subscriptions ?? []).map((sub) => ({
+    id: sub.id,
+    endpoint: sub.host,
+    room_id: roomId,
+    status: "active",
+    created_at: sub.updated_at ?? undefined,
+  }));
   return { items };
 }
 
 export interface SubscribePushInput {
   endpoint: string;
-  keys?: {
-    p256dh?: string;
-    auth?: string;
+  keys: {
+    p256dh: string;
+    auth: string;
   };
-  user_agent?: string;
+  triggers?: Array<"mention" | "approval" | "sla_breach">;
 }
 
-export function subscribe(orgId: string, roomId: string, input: SubscribePushInput) {
-  return requestJson<{ subscription?: PushSubscriptionRecord; id?: string }>(
-    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/push/subscriptions`,
-    {
-      method: "POST",
-      body: input,
-      idempotencyKey: makeIdempotencyKey("pushsub"),
-    },
-  );
+export async function subscribe(orgId: string, roomId: string, input: SubscribePushInput) {
+  const res = await subscribeRoomPush(orgId, roomId, {
+    endpoint: input.endpoint,
+    keys: input.keys,
+    triggers: input.triggers,
+  });
+  const sub = res.subscription;
+  return {
+    id: sub.id,
+    subscription: {
+      id: sub.id,
+      endpoint: sub.host,
+      room_id: roomId,
+      status: "active",
+      created_at: sub.updated_at ?? undefined,
+    } satisfies PushSubscriptionRecord,
+  };
 }
 
-export function unsubscribe(
-  orgId: string,
-  roomId: string,
-  subscriptionId?: string,
-  endpoint?: string,
-) {
-  const suffix = subscriptionId ? `/${encodeURIComponent(subscriptionId)}` : "";
-  return requestJson<{ ok: boolean }>(
-    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/push/subscriptions${suffix}`,
-    {
-      method: "DELETE",
-      body: endpoint ? { endpoint } : undefined,
-      idempotencyKey: makeIdempotencyKey("pushunsub"),
-    },
-  );
+export function unsubscribe(orgId: string, roomId: string) {
+  return unsubscribeRoomPush(orgId, roomId);
 }
 
 export async function listApprovals(orgId: string): Promise<ApprovalSummaryResult> {
   const res = await requestJson<{
+    pending_workflows?: Array<Record<string, unknown>>;
     pending?: Array<Record<string, unknown>>;
     items?: Array<Record<string, unknown>>;
     approvals?: Array<Record<string, unknown>>;
   }>(`/orgs/${encodeURIComponent(orgId)}/approvals`);
-  const pending = Array.isArray(res?.pending)
-    ? res.pending
-    : Array.isArray(res?.items)
-      ? res.items
-      : Array.isArray(res?.approvals)
-        ? res.approvals
-        : [];
+  const pending = Array.isArray(res?.pending_workflows)
+    ? res.pending_workflows
+    : Array.isArray(res?.pending)
+      ? res.pending
+      : Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.approvals)
+          ? res.approvals
+          : [];
   return {
     pendingCount: pending.length,
     items: pending,

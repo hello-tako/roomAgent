@@ -7,24 +7,36 @@ import { brandEnvironment, brandUrls } from "../../packages/domain/src/brand";
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
-/** Public discovery files for the landing host, stamped with the build's site origin. */
-export const LANDING_ROUTES = [
+const BASE_LANDING_ROUTES = [
   "/",
   "/pricing",
   "/docs",
   "/security",
   "/changelog",
   "/support",
+  "/privacy",
+  "/terms",
+  "/refund",
+  "/legal/commerce",
+] as const;
+
+const PERSONA_LANDING_ROUTES = [
   "/for/dev",
   "/for/creator",
   "/for/commerce",
   "/for/research",
   "/for/support",
   "/for/agency",
-  "/privacy",
-  "/terms",
-  "/refund",
-  "/legal/commerce",
+] as const;
+
+const personaRoutesEnabled = ["1", "true"].includes(
+  process.env.VITE_W6_PERSONA_LANDING_ENABLED ?? "",
+);
+
+/** Public discovery files for the landing host, stamped with the build's site origin. */
+export const LANDING_ROUTES = [
+  ...BASE_LANDING_ROUTES,
+  ...(personaRoutesEnabled ? PERSONA_LANDING_ROUTES : []),
 ] as const;
 
 function discovery(site: string): Plugin {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -11,12 +11,14 @@ const TARGETS = [
     name: "landing",
     filter: "@ai-company/landing",
     distDir: resolve(ROOT_DIR, "apps/landing/dist"),
+    surfacePrefix: "LandingApp-",
     maxGzipBytes: 200 * 1024, // 204,800 B
   },
   {
     name: "web",
     filter: "@ai-company/web",
     distDir: resolve(ROOT_DIR, "apps/web/dist"),
+    surfacePrefix: "ConsoleApp-",
     maxGzipBytes: 350 * 1024, // 358,400 B
   },
 ];
@@ -59,6 +61,21 @@ function measureTarget(target, forceBuild) {
 
   const html = readFileSync(indexHtmlPath, "utf8");
   const refs = extractInitialJsAssets(html);
+  const assetsDir = resolve(target.distDir, "assets");
+  if (existsSync(assetsDir) && target.surfacePrefix) {
+    const surfaceEntry = readdirSync(assetsDir).find(
+      (name) => name.startsWith(target.surfacePrefix) && name.endsWith(".js"),
+    );
+    if (!surfaceEntry) {
+      throw new Error(
+        `Missing initial dynamic surface chunk (${target.surfacePrefix}*.js) in ${assetsDir}`,
+      );
+    }
+    const surfaceRef = `/assets/${surfaceEntry}`;
+    if (!refs.includes(surfaceRef)) {
+      refs.push(surfaceRef);
+    }
+  }
   if (refs.length === 0) {
     throw new Error(`No module scripts or modulepreloads found in ${indexHtmlPath}`);
   }

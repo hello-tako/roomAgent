@@ -14,6 +14,8 @@ export interface OrgPwaStatusResponse {
   ok: true;
   enabled: boolean;
   vapidConfigured: boolean;
+  vapidPublicKey?: string | null;
+  subscribed?: boolean;
   pushCount: number;
 }
 
@@ -59,12 +61,8 @@ export interface PushDispatchPreviewResponse {
   kind: PushTrigger;
   title: string;
   delivered_preview_count: number;
-  recipients_redacted: Array<{
-    id: string;
-    user_id: string;
-    host: string;
-    triggers: PushTrigger[];
-  }>;
+  includes_self?: boolean;
+  hosts_summary: Record<string, number>;
 }
 
 /** Returns current browser PWA, Service Worker, and Web Push notification capabilities. */
@@ -100,7 +98,7 @@ export function getPwaNotificationCapability(): PwaNotificationCapability {
 
 /** Registers the Kumiro static service worker when running in a secure browser context. */
 export async function registerKumiroServiceWorker(): Promise<ServiceWorkerRegistration | null> {
-  if (typeof window === "undefined" || !("serviceWorker" in navigator)) {
+  if (typeof window === "undefined" || !("serviceWorker" in navigator) || !window.location) {
     return null;
   }
   const { protocol, hostname } = window.location;

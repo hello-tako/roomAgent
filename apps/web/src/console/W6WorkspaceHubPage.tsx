@@ -26,6 +26,7 @@ import {
 } from "../api/w6";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
+import { registerKumiroServiceWorker } from "../shared/pwa";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
@@ -40,14 +41,14 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer | null): string | undefined {
+function arrayBufferToBase64Url(buffer: ArrayBuffer | null): string | undefined {
   if (!buffer) return undefined;
   const bytes = new Uint8Array(buffer);
   let binary = "";
   for (let i = 0; i < bytes.byteLength; i += 1) {
     binary += String.fromCharCode(bytes[i] ?? 0);
   }
-  return btoa(binary);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
 export function W6WorkspaceHubPage() {
@@ -60,6 +61,7 @@ export function W6WorkspaceHubPage() {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [pushSubs, setPushSubs] = useState<PushSubscriptionRecord[]>([]);
+  const [selectedPushRoomId, setSelectedPushRoomId] = useState("");
   const [pushBusy, setPushBusy] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<string | null>(null);
 
@@ -69,21 +71,10 @@ export function W6WorkspaceHubPage() {
     try {
       const next = await loadHubSummary(orgId);
       setSummary(next);
-      const targetRoomId = next.rooms[0]?.id ?? consoleRooms[0]?.id;
-      if (targetRoomId && next.pwaStatus.enabled) {
-        try {
-          const subs = await listPushSubscriptions(orgId, targetRoomId);
-          setPushSubs(subs.items);
-        } catch {
-          setPushSubs([]);
-        }
-      } else {
-        setPushSubs([]);
-      }
     } finally {
       setLoading(false);
     }
-  }, [consoleRooms, orgId]);
+  }, [orgId]);
 
   useEffect(() => {
     document.title = `${w6.hub.title} · Kumiro Console`;
@@ -98,9 +89,38 @@ export function W6WorkspaceHubPage() {
     return summary ? summary.rooms : consoleRooms;
   }, [consoleRooms, summary]);
 
-  const targetRoomId = rooms[0]?.id ?? "";
-  const isSubscribed = pushSubs.length > 0 || Boolean(summary?.pwaStatus.subscribed);
+  useEffect(() => {
+    if (rooms.length === 0) {
+      setSelectedPushRoomId("");
+      return;
+    }
+    if (!selectedPushRoomId || !rooms.some((r) => r.id === selectedPushRoomId)) {
+      setSelectedPushRoomId(rooms[0]?.id ?? "");
+    }
+  }, [rooms, selectedPushRoomId]);
+
+  const targetRoomId = selectedPushRoomId || rooms[0]?.id || "";
   const pushConfigured = Boolean(summary?.pwaStatus.enabled);
+
+  useEffect(() => {
+    if (!orgId || !targetRoomId || !pushConfigured) {
+      setPushSubs([]);
+      return;
+    }
+    let active = true;
+    void listPushSubscriptions(orgId, targetRoomId)
+      .then((subs) => {
+        if (active) setPushSubs(subs.items);
+      })
+      .catch(() => {
+        if (active) setPushSubs([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [orgId, pushConfigured, targetRoomId]);
+
+  const isSubscribed = pushSubs.length > 0 || Boolean(summary?.pwaStatus.subscribed);
 
   const quickActions = useMemo(
     () => [
@@ -177,47 +197,50 @@ export function W6WorkspaceHubPage() {
         return;
       }
 
-      let endpoint = `https://push.kumiro.example/sub/${orgId}/${targetRoomId}`;
-      let keys: { p256dh?: string; auth?: string } | undefined;
-
       const hasBrowserPush =
         typeof window !== "undefined" &&
         typeof navigator !== "undefined" &&
         "serviceWorker" in navigator &&
         "PushManager" in window;
 
-      if (hasBrowserPush) {
-        if (typeof Notification !== "undefined" && Notification.permission === "default") {
-          const perm = await Notification.requestPermission();
-          if (perm !== "granted") {
-            setPushFeedback("Browser notification permission was not granted.");
-            return;
-          }
+      if (!hasBrowserPush) {
+        setPushFeedback("Browser Service Worker and PushManager are required to subscribe.");
+        return;
+      }
+
+      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") {
+          setPushFeedback("Browser notification permission was not granted.");
+          return;
         }
-        const reg = await navigator.serviceWorker.ready;
-        const browserSub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidKey) as BufferSource,
-        });
-        endpoint = browserSub.endpoint;
-        keys = {
-          p256dh: arrayBufferToBase64(browserSub.getKey("p256dh")),
-          auth: arrayBufferToBase64(browserSub.getKey("auth")),
-        };
+      }
+
+      await registerKumiroServiceWorker();
+      const reg = await navigator.serviceWorker.ready;
+      const browserSub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidKey) as BufferSource,
+      });
+      const p256dh = arrayBufferToBase64Url(browserSub.getKey("p256dh"));
+      const auth = arrayBufferToBase64Url(browserSub.getKey("auth"));
+      if (!p256dh || !auth) {
+        setPushFeedback("Browser push subscription did not return P-256 ECDH encryption keys.");
+        return;
       }
 
       const res = await subscribe(orgId, targetRoomId, {
-        endpoint,
-        keys,
-        user_agent: typeof navigator !== "undefined" ? navigator.userAgent : "kumiro-console",
+        endpoint: browserSub.endpoint,
+        keys: { p256dh, auth },
       });
-      const createdRecord: PushSubscriptionRecord = res.subscription ?? {
-        id: res.id ?? `sub_${Date.now()}`,
-        endpoint,
-        room_id: targetRoomId,
-        status: "active",
-      };
-      setPushSubs((prev) => [createdRecord, ...prev.filter((item) => item.endpoint !== endpoint)]);
+      const createdRecord: PushSubscriptionRecord = res.subscription;
+      setPushSubs((prev) => [
+        createdRecord,
+        ...prev.filter((item) => item.id !== createdRecord.id),
+      ]);
+      setSummary((prev) =>
+        prev ? { ...prev, pwaStatus: { ...prev.pwaStatus, subscribed: true } } : prev,
+      );
       setPushFeedback("Push alerts enabled for this workspace.");
       pushToast({ tone: "success", title: "Web Push enabled" });
     } catch (err) {
@@ -233,8 +256,7 @@ export function W6WorkspaceHubPage() {
     setPushBusy(true);
     setPushFeedback(null);
     try {
-      const firstSub = pushSubs[0];
-      await unsubscribe(orgId, targetRoomId, firstSub?.id, firstSub?.endpoint);
+      await unsubscribe(orgId, targetRoomId);
       setPushSubs([]);
       setSummary((prev) =>
         prev ? { ...prev, pwaStatus: { ...prev.pwaStatus, subscribed: false } } : prev,
@@ -415,7 +437,7 @@ export function W6WorkspaceHubPage() {
               No rooms match &quot;{query}&quot;.
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div data-testid="hub-rooms-grid" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {filteredRooms.map((room) => (
                 <article
                   key={room.id}
@@ -484,6 +506,26 @@ export function W6WorkspaceHubPage() {
                 ? "Receive approval and circuit-breaker alerts when rooms need your sign-off."
                 : "Web Push flag or VAPID public key is not enabled on this environment yet."}
             </p>
+
+            {rooms.length > 0 && (
+              <label className="block space-y-1 text-[11.5px] text-[var(--k-text-secondary)]">
+                <span className="font-mono uppercase tracking-wider text-[var(--k-text-muted)]">
+                  Target room
+                </span>
+                <select
+                  aria-label="Target room for Web Push"
+                  value={targetRoomId}
+                  onChange={(e) => setSelectedPushRoomId(e.target.value)}
+                  className="min-h-[40px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 font-mono text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                >
+                  {rooms.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      #{r.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             {pushFeedback && (
               <div

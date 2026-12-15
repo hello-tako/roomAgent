@@ -70,8 +70,15 @@ function patchTestEnvironment() {
     activeElement: null,
   });
 
+  const fakeP256dh = new Uint8Array(65);
+  fakeP256dh[0] = 0x04;
+  const fakeAuth = new Uint8Array(16).fill(7);
+
   const media = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal("PushManager", function PushManager() {});
   Object.assign(window, {
+    PushManager: function PushManager() {},
+    location: { protocol: "https:", hostname: "console.kumiro.example" },
     matchMedia: () => media,
     clearTimeout,
     localStorage: {
@@ -86,11 +93,25 @@ function patchTestEnvironment() {
     },
   });
 
+  const registration = {
+    pushManager: {
+      subscribe: vi.fn(async () => ({
+        endpoint: "https://fcm.googleapis.com/fcm/send/placeholder-sub-01",
+        getKey: (name: "p256dh" | "auth") =>
+          name === "p256dh" ? fakeP256dh.buffer : fakeAuth.buffer,
+      })),
+    },
+  };
+
   copiedTexts = [];
   vi.stubGlobal("navigator", {
     languages: ["en-US"],
     language: "en-US",
     userAgent: "vitest-agent",
+    serviceWorker: {
+      register: vi.fn(async () => registration),
+      ready: Promise.resolve(registration),
+    },
     clipboard: {
       writeText: vi.fn(async (text: string) => {
         copiedTexts.push(text);
@@ -187,12 +208,18 @@ function renderInConsole(initialPath: string, fetchImpl: typeof fetch) {
 }
 
 beforeEach(() => {
+  (globalThis as { __KUMIRO_W6_FLAGS__?: Record<string, boolean> }).__KUMIRO_W6_FLAGS__ = {
+    W6_CONSOLE_V2_ENABLED: true,
+    W6_PACK_ONBOARDING_ENABLED: true,
+    W6_PWA_PUSH_ENABLED: true,
+  };
   host = mountHost();
   patchTestEnvironment();
   seedSession();
 });
 
 afterEach(async () => {
+  delete (globalThis as { __KUMIRO_W6_FLAGS__?: Record<string, boolean> }).__KUMIRO_W6_FLAGS__;
   clearSession();
   await act(async () => {
     host.root.unmount();
@@ -291,7 +318,11 @@ describe("W6 Console v2", () => {
         });
       }
       if (url.includes("/approvals")) {
-        return makeJsonResponse({ error: { code: "NOT_FOUND", message: "Not found" } }, 404);
+        return makeJsonResponse({
+          pending_workflows: [{ id: "wf_placeholder_1" }],
+          reviews: [],
+          approvals: [{ id: "hist_1" }, { id: "hist_2" }],
+        });
       }
       if (url.includes("/employees")) {
         return makeJsonResponse({
@@ -309,30 +340,32 @@ describe("W6 Console v2", () => {
       }
       if (url.includes("/pwa/status")) {
         return makeJsonResponse({
+          ok: true,
           enabled: true,
-          vapid_public_key: "BPlaceholderVapidPublicKey",
-          push_supported: true,
+          vapidConfigured: true,
+          vapidPublicKey: "B" + "A".repeat(86),
           subscribed: false,
+          pushCount: 0,
         });
       }
-      if (url.includes("/push/subscriptions")) {
-        if (method === "GET") {
-          return makeJsonResponse({ items: [] });
-        }
-        if (method === "POST") {
-          subscribeCalls.push(JSON.parse(String(init?.body ?? "{}")));
-          return makeJsonResponse({
-            subscription: {
-              id: "sub_placeholder_01",
-              endpoint: "https://push.kumiro.example/sub/1",
-              status: "active",
-            },
-          });
-        }
-        if (method === "DELETE") {
-          unsubscribeCalls.push(url);
-          return makeJsonResponse({ ok: true });
-        }
+      if (url.includes("/push/subscriptions") && method === "GET") {
+        return makeJsonResponse({ ok: true, subscriptions: [] });
+      }
+      if (url.includes("/push/subscribe") && method === "POST") {
+        subscribeCalls.push(JSON.parse(String(init?.body ?? "{}")));
+        return makeJsonResponse({
+          ok: true,
+          subscription: {
+            id: "push_placeholder_01",
+            host: "fcm.googleapis.com",
+            triggers: ["mention", "approval", "sla_breach"],
+            updated_at: "2026-12-16T00:00:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/push/unsubscribe") && method === "DELETE") {
+        unsubscribeCalls.push(url);
+        return makeJsonResponse({ ok: true, removed: true });
       }
       return makeJsonResponse({});
     });
@@ -344,18 +377,20 @@ describe("W6 Console v2", () => {
     expect(text).toContain("Workspace Hub");
     expect(text).toContain("#alpha-room");
     expect(text).toContain("#beta-ops");
-    // 1 open task, 0 approvals (tolerated 404), 1 active agent
+    // 1 open task, 1 pending workflow approval (not 2 historical approvals), 1 active agent
     expect(text).toContain("Open tasks");
     expect(text).toContain("Pending approvals");
     expect(text).toContain("Active Agents");
 
-    // Filter rooms via inline search (assert against <main> so sidebar nav isn't counted)
+    // Filter rooms via inline search (assert against the filtered room grid)
     await setInputByAriaOrId(host.container, "hub-global-search", "beta");
-    const mainNode = host.container.all().find((n) => n.tagName === "main");
-    expect(mainNode).toBeDefined();
-    const mainText = mainNode?.text() ?? "";
-    expect(mainText).toContain("#beta-ops");
-    expect(mainText).not.toContain("#alpha-room");
+    const gridNode = host.container
+      .all()
+      .find((n) => n.attributes["data-testid"] === "hub-rooms-grid");
+    expect(gridNode).toBeDefined();
+    const gridText = gridNode?.text() ?? "";
+    expect(gridText).toContain("#beta-ops");
+    expect(gridText).not.toContain("#alpha-room");
 
     // Enable and disable push notifications
     await host.container.click("Enable notifications");
@@ -374,7 +409,9 @@ describe("W6 Console v2", () => {
       if (url.includes("/rooms")) return makeJsonResponse({ items: [], next_cursor: null });
       if (url.includes("/notifications")) return makeJsonResponse([]);
       if (url.includes("/tasks")) return makeJsonResponse({ items: [], next_cursor: null });
-      if (url.includes("/approvals")) return makeJsonResponse({ pending: [] });
+      if (url.includes("/approvals")) {
+        return makeJsonResponse({ pending_workflows: [], reviews: [], approvals: [] });
+      }
       if (url.includes("/employees")) return makeJsonResponse({ items: [], next_cursor: null });
       if (url.includes("/pwa/status")) return makeJsonResponse({ enabled: false }, 404);
       return makeJsonResponse({});
@@ -560,5 +597,28 @@ describe("W6 Console v2", () => {
     await flushUi();
 
     expect(host.container.text()).toContain(`/app/rooms/${ROOM_ALPHA_ID}`);
+  });
+
+  it("hides W6 navigation items when default-OFF W6 frontend flags are disabled", async () => {
+    (globalThis as { __KUMIRO_W6_FLAGS__?: Record<string, boolean> }).__KUMIRO_W6_FLAGS__ = {
+      W6_CONSOLE_V2_ENABLED: false,
+      W6_PACK_ONBOARDING_ENABLED: false,
+      W6_PWA_PUSH_ENABLED: false,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/rooms")) return makeJsonResponse({ items: [], next_cursor: null });
+      if (url.includes("/notifications")) return makeJsonResponse([]);
+      return makeJsonResponse({});
+    });
+
+    await renderInConsole("/app/overview-probe", fetchMock as unknown as typeof fetch);
+    await flushUi();
+
+    const navText = host.container.text();
+    expect(navText).toContain("Overview");
+    expect(navText).not.toContain("Workspace Hub");
+    expect(navText).not.toContain("Quick Setup");
+    expect(navText).not.toContain("Design System");
   });
 });

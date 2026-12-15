@@ -25,21 +25,44 @@ type PushTrigger = "mention" | "approval" | "sla_breach";
 
 const DEFAULT_TRIGGERS: readonly PushTrigger[] = ["mention", "approval", "sla_breach"];
 
-const EXACT_PUSH_HOSTS = new Set([
-  "fcm.googleapis.com",
-  "updates.push.services.mozilla.com",
-  "web.push.apple.com",
-  "wns.windows.com",
-]);
+const ROOM_NOTIFICATIONS_ENDPOINT_RE =
+  /^https:\/\/(?:fcm\.googleapis\.com\/(?:fcm|wp)\/send|updates\.push\.services\.mozilla\.com\/wpush\/v[12]|web\.push\.apple\.com)\/[\w:=-]+$/;
 
-const APPLE_PUSH_SUBDOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.push\.apple\.com$/;
-const WINDOWS_NOTIFY_SUBDOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.notify\.windows\.com$/;
+const P256DH_RE = /^[A-Za-z0-9_-]{87}$/;
+const AUTH_SECRET_RE = /^[A-Za-z0-9_-]{22}$/;
+
+function decodeBase64Url(input: string): Uint8Array | null {
+  try {
+    const padded =
+      input.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (input.length % 4)) % 4);
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function isValidP256dhKey(value: string): boolean {
+  if (!P256DH_RE.test(value)) return false;
+  const bytes = decodeBase64Url(value);
+  return Boolean(bytes && bytes.byteLength === 65 && bytes[0] === 0x04);
+}
+
+function isValidPushAuthKey(value: string): boolean {
+  if (!AUTH_SECRET_RE.test(value)) return false;
+  const bytes = decodeBase64Url(value);
+  return Boolean(bytes && bytes.byteLength === 16);
+}
 
 const subscribeBodySchema = z.object({
   endpoint: z.string().min(10).max(2048),
   keys: z.object({
-    p256dh: z.string().min(16).max(512),
-    auth: z.string().min(8).max(256),
+    p256dh: z.string().refine(isValidP256dhKey, "Invalid P-256 ECDH public key."),
+    auth: z.string().refine(isValidPushAuthKey, "Invalid 16-byte Web Push auth secret."),
   }),
   triggers: z
     .array(z.enum(["mention", "approval", "sla_breach"]))
@@ -90,7 +113,17 @@ function isEncryptionConfigured(env: Env): boolean {
   return getEncryptionKey(env).length >= 16;
 }
 
-/** Validates an HTTPS Web Push subscription URL against an explicit push-service host allowlist. */
+function getVapidPublicKey(env: Env): string | null {
+  const raw = (env as Env & { WEB_PUSH_PUBLIC_KEY?: string }).WEB_PUSH_PUBLIC_KEY;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Validates an HTTPS Web Push subscription URL aligned with `room-notifications.ts`
+ * so stored `web_push` rows remain compatible with the real delivery worker.
+ */
 export function validateWebPushEndpoint(
   rawUrl: string,
 ): { ok: true; url: URL; host: string } | { ok: false } {
@@ -116,11 +149,7 @@ export function validateWebPushEndpoint(
   if (!host || host.includes(":") || host.startsWith("[")) {
     return { ok: false };
   }
-  const allowed =
-    EXACT_PUSH_HOSTS.has(host) ||
-    APPLE_PUSH_SUBDOMAIN_RE.test(host) ||
-    WINDOWS_NOTIFY_SUBDOMAIN_RE.test(host);
-  if (!allowed || parsed.pathname.length <= 1) {
+  if (!ROOM_NOTIFICATIONS_ENDPOINT_RE.test(rawUrl)) {
     return { ok: false };
   }
   return { ok: true, url: parsed, host };
@@ -299,10 +328,23 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
       .bind(actor.orgId)
       .first<{ cnt: number }>();
 
+    const userSubRow =
+      actor.actorType === "human"
+        ? await c.env.DB.prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM room_notification_preferences
+             WHERE org_id = ? AND user_id = ? AND channel = 'web_push'`,
+          )
+            .bind(actor.orgId, actor.actorId)
+            .first<{ cnt: number }>()
+        : null;
+
     return c.json({
       ok: true,
       enabled: true,
       vapidConfigured: isEncryptionConfigured(c.env),
+      vapidPublicKey: getVapidPublicKey(c.env),
+      subscribed: Number(userSubRow?.cnt ?? 0) > 0,
       pushCount: Number(countRow?.cnt ?? 0),
     });
   });
@@ -322,7 +364,8 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
     const { results } = await c.env.DB.prepare(
       `SELECT target, target_hash, revision
        FROM room_notification_preferences
-       WHERE org_id = ? AND room_id = ? AND user_id = ? AND channel = 'web_push'`,
+       WHERE org_id = ? AND room_id = ? AND user_id = ? AND channel = 'web_push'
+       LIMIT 10`,
     )
       .bind(actor.orgId, actor.roomId, actor.actorId)
       .all<{ target: string; target_hash: string; revision: string }>();
@@ -527,8 +570,17 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/push/dispatch-preview", async (c) => {
-    const actor = await w2RoomAccess(c, "room.message.send");
+    const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
+
+    if (actor.actorType !== "human" || (actor.role !== "owner" && actor.role !== "approver")) {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only human room owners or approvers may preview room Web Push recipients.",
+      );
+    }
 
     if (!(await ensureRoomExistsInOrg(c.env.DB, actor.orgId, actor.roomId))) {
       return jsonError(c, 404, "ROOM_NOT_FOUND", "Room was not found.");
@@ -548,17 +600,15 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
       `SELECT user_id, target, target_hash
        FROM room_notification_preferences
        WHERE org_id = ? AND room_id = ? AND channel = 'web_push'
-       ORDER BY user_id ASC`,
+       ORDER BY user_id ASC
+       LIMIT 100`,
     )
       .bind(actor.orgId, actor.roomId)
       .all<{ user_id: string; target: string; target_hash: string }>();
 
-    const recipientsRedacted: Array<{
-      id: string;
-      user_id: string;
-      host: string;
-      triggers: PushTrigger[];
-    }> = [];
+    let deliveredPreviewCount = 0;
+    const hostsSummary: Record<string, number> = {};
+    let includesSelf = false;
 
     for (const row of results ?? []) {
       const decrypted = await decryptPushTarget(c.env, row.target);
@@ -581,20 +631,20 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
       if (!triggers.includes(parsed.data.kind)) {
         continue;
       }
-      recipientsRedacted.push({
-        id: makeSubscriptionId(row.target_hash),
-        user_id: row.user_id,
-        host: checkedUrl.host,
-        triggers,
-      });
+      deliveredPreviewCount += 1;
+      hostsSummary[checkedUrl.host] = (hostsSummary[checkedUrl.host] ?? 0) + 1;
+      if (row.user_id === actor.actorId) {
+        includesSelf = true;
+      }
     }
 
     return c.json({
       ok: true,
       kind: parsed.data.kind,
       title: parsed.data.title,
-      delivered_preview_count: recipientsRedacted.length,
-      recipients_redacted: recipientsRedacted,
+      delivered_preview_count: deliveredPreviewCount,
+      includes_self: includesSelf,
+      hosts_summary: hostsSummary,
     });
   });
 }

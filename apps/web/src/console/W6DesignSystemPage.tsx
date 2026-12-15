@@ -329,6 +329,7 @@ export function W6DesignSystemPage() {
               <AgentState
                 state={selectedState}
                 label={`${activeStateMeta.label} (${selectedState})`}
+                reducedMotion={effectiveReduced}
               />
             </div>
             <p className="text-[12.5px] text-[var(--k-text-muted)]">

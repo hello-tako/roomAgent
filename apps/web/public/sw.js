@@ -1,7 +1,15 @@
 /* global self, caches, fetch, URL */
 const CACHE_NAME = "kumiro-static-v1";
 const PRECACHE_URLS = ["/manifest.webmanifest", "/favicon.svg"];
-const SENSITIVE_PREFIXES = ["/orgs/", "/v1/", "/admin/", "/oauth/", "/api/", "/__access/"];
+const SENSITIVE_PREFIXES = [
+  "/orgs/",
+  "/v1/",
+  "/admin/",
+  "/oauth/",
+  "/api/",
+  "/__access/",
+  "/auth/",
+];
 
 function isCacheableStaticPath(pathname) {
   return (
@@ -35,6 +43,9 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") {
     return;
   }
+  if (request.headers.has("authorization")) {
+    return;
+  }
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) {
     return;
@@ -53,15 +64,29 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(request);
-      const networkPromise = fetch(request)
-        .then((response) => {
-          if (response && response.ok && response.type === "basic") {
-            void cache.put(request, response.clone());
-          }
-          return response;
-        })
-        .catch(() => cached);
-      return cached ?? networkPromise;
+      if (cached) {
+        return cached;
+      }
+      try {
+        const response = await fetch(request);
+        const cacheControl = (response.headers.get("cache-control") || "").toLowerCase();
+        if (
+          response &&
+          response.ok &&
+          response.type === "basic" &&
+          !cacheControl.includes("no-store") &&
+          !cacheControl.includes("private")
+        ) {
+          void cache.put(request, response.clone());
+        }
+        return response;
+      } catch (err) {
+        const fallback = await cache.match(request);
+        if (fallback) {
+          return fallback;
+        }
+        throw err;
+      }
     }),
   );
 });
@@ -69,7 +94,7 @@ self.addEventListener("fetch", (event) => {
 self.addEventListener("push", (event) => {
   let title = "Kumiro";
   let body = "New workspace activity.";
-  let targetUrl = "/hub";
+  let targetUrl = "/app/hub";
 
   if (event.data) {
     try {
@@ -109,14 +134,21 @@ self.addEventListener("notificationclick", (event) => {
   const targetPath =
     typeof rawUrl === "string" && rawUrl.startsWith("/") && !rawUrl.startsWith("//")
       ? rawUrl
-      : "/hub";
+      : "/app/hub";
   const targetUrl = new URL(targetPath, self.location.origin).href;
 
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
-        if (client.url.startsWith(self.location.origin) && "focus" in client) {
-          return client.focus();
+        try {
+          if (new URL(client.url).origin === self.location.origin && "focus" in client) {
+            if ("navigate" in client && typeof client.navigate === "function") {
+              await client.navigate(targetUrl).catch(() => undefined);
+            }
+            return client.focus();
+          }
+        } catch {
+          // Ignore invalid client URLs
         }
       }
       return self.clients.openWindow(targetUrl);

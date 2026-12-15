@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Terminal,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   createRoom,
@@ -193,16 +193,53 @@ export function W6PackOnboardingPage() {
   };
 
   const setupCommand = selectedAgent.buildCommand(joinCode || PLACEHOLDER_JOIN_CODE);
+  const copyTimerRef = useRef<number | null>(null);
+  const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState("");
 
-  const handleCopyCommand = () => {
-    try {
-      void navigator.clipboard?.writeText(setupCommand);
-    } catch {
-      // Clipboard unavailable in restricted/test contexts.
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!orgId) return;
+    let active = true;
+    void listEmployees(orgId)
+      .then((res) => {
+        if (!active) return;
+        const items = (res.items ?? []).map((e) => ({ id: e.id, display_name: e.display_name }));
+        setEmployees(items);
+        if (items[0]) {
+          setSelectedEmployeeId((prev) => prev || items[0]!.id);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [orgId]);
+
+  const handleCopyCommand = async () => {
+    if (!navigator.clipboard?.writeText) {
+      setJoinNote("Clipboard API is unavailable in this context; copy the command manually.");
+      return;
     }
-    setCopied(true);
-    setChecklist((prev) => ({ ...prev, command: true }));
-    window.setTimeout(() => setCopied(false), 1600);
+    try {
+      await navigator.clipboard.writeText(setupCommand);
+      setCopied(true);
+      setChecklist((prev) => ({ ...prev, command: true }));
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+      setJoinNote("Clipboard permission denied; copy the command manually.");
+    }
   };
 
   const handleIssueJoinCode = async () => {
@@ -210,8 +247,11 @@ export function W6PackOnboardingPage() {
     setIssuingJoinCode(true);
     setJoinNote(null);
     try {
-      const res = await listEmployees(orgId);
-      const targetEmployee = res.items[0];
+      const pool = employees.length > 0 ? employees : (await listEmployees(orgId)).items;
+      if (employees.length === 0 && pool.length > 0) {
+        setEmployees(pool.map((e) => ({ id: e.id, display_name: e.display_name })));
+      }
+      const targetEmployee = pool.find((e) => e.id === selectedEmployeeId) ?? pool[0];
       if (!targetEmployee) {
         setJoinNote(
           "No agent seat found yet — use the placeholder join command or add an agent on the Agents page.",
@@ -497,6 +537,20 @@ export function W6PackOnboardingPage() {
                   1-line MCP setup command
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
+                  {employees.length > 0 && (
+                    <select
+                      aria-label="Agent seat for join code"
+                      value={selectedEmployeeId}
+                      onChange={(e) => setSelectedEmployeeId(e.target.value)}
+                      className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    >
+                      {employees.map((emp) => (
+                        <option key={emp.id} value={emp.id}>
+                          {emp.display_name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
                     disabled={issuingJoinCode}
@@ -508,7 +562,7 @@ export function W6PackOnboardingPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={handleCopyCommand}
+                    onClick={() => void handleCopyCommand()}
                     className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
                   >
                     {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}

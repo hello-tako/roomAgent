@@ -55,7 +55,7 @@ import {
 } from "../api/kumiro";
 import { readW6Text } from "../api/w6";
 import { KumiroLogoMark, KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_URL, isW6ConsoleV2Enabled, isW6PackOnboardingEnabled } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { PageTransition } from "../shared/motion/PageTransition";
 import "../shared/task-board.css";
@@ -301,24 +301,36 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       matchPrefix: `${CONSOLE_URL}/settings`,
       icon: Settings,
     },
-    {
-      label: w6.nav.hub,
-      to: `${CONSOLE_URL}/hub`,
-      matchPrefix: `${CONSOLE_URL}/hub`,
-      icon: Compass,
-    },
-    {
-      label: w6.nav.onboardingV2,
-      to: `${CONSOLE_URL}/onboarding-v2`,
-      matchPrefix: `${CONSOLE_URL}/onboarding-v2`,
-      icon: Rocket,
-    },
-    {
-      label: w6.nav.designSystem,
-      to: `${CONSOLE_URL}/design-system`,
-      matchPrefix: `${CONSOLE_URL}/design-system`,
-      icon: Palette,
-    },
+    ...(isW6ConsoleV2Enabled()
+      ? [
+          {
+            label: w6.nav.hub,
+            to: `${CONSOLE_URL}/hub`,
+            matchPrefix: `${CONSOLE_URL}/hub`,
+            icon: Compass,
+          },
+        ]
+      : []),
+    ...(isW6PackOnboardingEnabled()
+      ? [
+          {
+            label: w6.nav.onboardingV2,
+            to: `${CONSOLE_URL}/onboarding-v2`,
+            matchPrefix: `${CONSOLE_URL}/onboarding-v2`,
+            icon: Rocket,
+          },
+        ]
+      : []),
+    ...(isW6ConsoleV2Enabled()
+      ? [
+          {
+            label: w6.nav.designSystem,
+            to: `${CONSOLE_URL}/design-system`,
+            matchPrefix: `${CONSOLE_URL}/design-system`,
+            icon: Palette,
+          },
+        ]
+      : []),
   ];
 
   const paletteItems = useMemo(() => {
@@ -766,6 +778,14 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       >
         <input
           type="text"
+          role="combobox"
+          aria-expanded={paletteOpen}
+          aria-controls="command-palette-listbox"
+          aria-activedescendant={
+            paletteItems[paletteIndex]
+              ? `palette-opt-${paletteItems[paletteIndex].group}-${paletteItems[paletteIndex].id}`
+              : undefined
+          }
           autoFocus
           aria-label="Command palette search"
           value={paletteQuery}
@@ -790,7 +810,12 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
           placeholder={t.console.searchPlaceholder}
           className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
         />
-        <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
+        <div
+          id="command-palette-listbox"
+          role="listbox"
+          aria-label="Command palette results"
+          className="mt-3 max-h-72 space-y-1 overflow-y-auto"
+        >
           {paletteItems.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--k-border)] px-3 py-4 text-center text-[13px] text-[var(--k-text-muted)]">
               No matching rooms or routes.
@@ -801,6 +826,9 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               return (
                 <button
                   key={`${item.group}-${item.id}`}
+                  id={`palette-opt-${item.group}-${item.id}`}
+                  role="option"
+                  aria-selected={selected}
                   type="button"
                   onClick={() => activatePaletteItem(item)}
                   className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] text-[var(--k-text)] hover:bg-[var(--k-hover)] ${

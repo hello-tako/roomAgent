@@ -11,7 +11,7 @@ import {
   SecurityPage,
 } from "./landing";
 import { SupportPage } from "./landing/SupportPage";
-import { CONSOLE_BASE, CONSOLE_URL } from "./shared/constants";
+import { CONSOLE_BASE, CONSOLE_URL, isW6PersonaLandingEnabled } from "./shared/constants";
 
 const W6PersonaRoute = lazy(() => import("./landing/W6PersonaPages"));
 
@@ -36,11 +36,17 @@ export default function LandingApp() {
         <Route path="/pricing" element={page(<PricingPage />)} />
         <Route
           path="/for/:persona"
-          element={page(
-            <Suspense fallback={null}>
-              <W6PersonaRoute />
-            </Suspense>,
-          )}
+          element={
+            isW6PersonaLandingEnabled() ? (
+              page(
+                <Suspense fallback={null}>
+                  <W6PersonaRoute />
+                </Suspense>,
+              )
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
         />
         <Route path="/docs" element={page(<DocsPage />)} />
         <Route path="/security" element={page(<SecurityPage />)} />

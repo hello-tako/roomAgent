@@ -46,13 +46,22 @@ export default defineConfig({
       command: `pnpm exec vite --host ${HOST} --port 5188 --strictPort`,
       url: LANDING_URL,
       reuseExistingServer: !process.env.CI,
-      env: { VITE_SURFACE: "landing" },
+      env: {
+        VITE_SURFACE: "landing",
+        VITE_W6_PERSONA_LANDING_ENABLED: "1",
+      },
     },
     {
       command: `pnpm exec vite --host ${HOST} --port 5189 --strictPort`,
       url: CONSOLE_URL,
       reuseExistingServer: !process.env.CI,
-      env: { VITE_SURFACE: "console", VITE_V7_UI_ENABLED: "1" },
+      env: {
+        VITE_SURFACE: "console",
+        VITE_V7_UI_ENABLED: "1",
+        VITE_W6_CONSOLE_V2_ENABLED: "1",
+        VITE_W6_PACK_ONBOARDING_ENABLED: "1",
+        VITE_W6_PWA_PUSH_ENABLED: "1",
+      },
     },
   ],
 });

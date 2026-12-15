@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
@@ -54,40 +54,55 @@ let maxA11ySeriousOrCritical = 0;
 
 function mergeAndWriteManifest() {
   if (recordedScreenshots.length === 0) return;
-  let existing: W6Manifest | null = null;
-  if (existsSync(MANIFEST_PATH)) {
+  const lockDir = resolve(ARTIFACTS_W6_DIR, ".manifest.lock");
+  let locked = false;
+  for (let i = 0; i < 100; i += 1) {
     try {
-      existing = JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as W6Manifest;
+      mkdirSync(lockDir);
+      locked = true;
+      break;
     } catch {
-      existing = null;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
   }
-  const byFilename = new Map<string, ScreenshotRecord>();
-  for (const item of existing?.screenshots ?? []) {
-    byFilename.set(item.filename, item);
+  try {
+    let existing: W6Manifest | null = null;
+    if (existsSync(MANIFEST_PATH)) {
+      try {
+        existing = JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as W6Manifest;
+      } catch {
+        existing = null;
+      }
+    }
+    const byFilename = new Map<string, ScreenshotRecord>();
+    for (const item of existing?.screenshots ?? []) {
+      byFilename.set(item.filename, item);
+    }
+    for (const item of recordedScreenshots) {
+      byFilename.set(item.filename, item);
+    }
+    const viewportOrder = new Map<number, number>(VIEWPORTS.map((v, idx) => [v, idx]));
+    const sorted = Array.from(byFilename.values()).sort(
+      (a, b) =>
+        (viewportOrder.get(a.viewport) ?? 999) - (viewportOrder.get(b.viewport) ?? 999) ||
+        a.filename.localeCompare(b.filename),
+    );
+    const previousViolations = existing?.a11y?.serious_or_critical ?? 0;
+    const manifest: W6Manifest = {
+      wave: "w6",
+      viewports: [...VIEWPORTS],
+      a11y: { serious_or_critical: Math.max(previousViolations, maxA11ySeriousOrCritical) },
+      screenshots: sorted,
+    };
+    const json = JSON.stringify(manifest, null, 2).replace(
+      /"viewports": \[\s*([\s\S]*?)\s*\]/,
+      `"viewports": [${VIEWPORTS.join(", ")}]`,
+    );
+    mkdirSync(dirname(MANIFEST_PATH), { recursive: true });
+    writeFileSync(MANIFEST_PATH, json + "\n", "utf8");
+  } finally {
+    if (locked) rmSync(lockDir, { recursive: true, force: true });
   }
-  for (const item of recordedScreenshots) {
-    byFilename.set(item.filename, item);
-  }
-  const viewportOrder = new Map<number, number>(VIEWPORTS.map((v, idx) => [v, idx]));
-  const sorted = Array.from(byFilename.values()).sort(
-    (a, b) =>
-      (viewportOrder.get(a.viewport) ?? 999) - (viewportOrder.get(b.viewport) ?? 999) ||
-      a.filename.localeCompare(b.filename),
-  );
-  const previousViolations = existing?.a11y?.serious_or_critical ?? 0;
-  const manifest: W6Manifest = {
-    wave: "w6",
-    viewports: [...VIEWPORTS],
-    a11y: { serious_or_critical: Math.max(previousViolations, maxA11ySeriousOrCritical) },
-    screenshots: sorted,
-  };
-  const json = JSON.stringify(manifest, null, 2).replace(
-    /"viewports": \[\s*([\s\S]*?)\s*\]/,
-    `"viewports": [${VIEWPORTS.join(", ")}]`,
-  );
-  mkdirSync(dirname(MANIFEST_PATH), { recursive: true });
-  writeFileSync(MANIFEST_PATH, json + "\n", "utf8");
 }
 
 async function verifyAndCaptureConsole(
@@ -173,7 +188,7 @@ test.describe.serial("W6 console UX, command palette, and PWA across 5 viewports
         return route.fulfill({ json: { items: [], next_cursor: null } });
       });
 
-      // Verify PWA webmanifest is served and valid JSON
+      // Verify PWA webmanifest is served and targets /app/hub
       const manifestResp = await page.request.get("/manifest.webmanifest");
       expect(manifestResp.status()).toBe(200);
       const webManifest = (await manifestResp.json()) as {
@@ -182,7 +197,7 @@ test.describe.serial("W6 console UX, command palette, and PWA across 5 viewports
         icons?: unknown[];
       };
       expect(typeof webManifest.name).toBe("string");
-      expect(typeof webManifest.start_url).toBe("string");
+      expect(webManifest.start_url).toBe("/app/hub");
       expect(Array.isArray(webManifest.icons) && webManifest.icons.length > 0).toBe(true);
 
       await page.goto("/app/login");
@@ -202,7 +217,7 @@ test.describe.serial("W6 console UX, command palette, and PWA across 5 viewports
       await page.keyboard.press("Escape");
       await expect(palette).toHaveCount(0);
 
-      // 2. Onboarding v2
+      // 2. Onboarding v2 interactive step check
       await page.goto("/app/onboarding-v2");
       await verifyAndCaptureConsole(
         page,
@@ -211,8 +226,12 @@ test.describe.serial("W6 console UX, command palette, and PWA across 5 viewports
         `w6-onboarding-v2-${width}.png`,
         "/app/onboarding-v2",
       );
+      if (width === 1280) {
+        await page.getByRole("button", { name: /Continue to Starter Pack/i }).click();
+        await expect(page.getByRole("heading", { name: /2\./ })).toBeVisible();
+      }
 
-      // 3. Design System
+      // 3. Design System interactive reduced-motion check
       await page.goto("/app/design-system");
       await verifyAndCaptureConsole(
         page,
@@ -221,6 +240,48 @@ test.describe.serial("W6 console UX, command palette, and PWA across 5 viewports
         `w6-design-system-${width}.png`,
         "/app/design-system",
       );
+      if (width === 1280) {
+        const motionBtn = page.getByRole("button", { name: /reduced motion/i });
+        await motionBtn.click();
+        await expect(page.getByText("reduced-motion", { exact: true })).toBeVisible();
+      }
     });
   }
+});
+
+test.describe("W6 Service Worker registration and API exclusion", () => {
+  test.use({ serviceWorkers: "allow" });
+
+  test("registers /sw.js, caches static assets only, and excludes /orgs/ responses", async ({
+    page,
+  }) => {
+    await page.route("**/orgs/**", async (route) =>
+      route.fulfill({ json: { items: [], next_cursor: null } }),
+    );
+    await page.goto("/app/login");
+    const result = await page.evaluate(async () => {
+      if (!("serviceWorker" in navigator)) {
+        return { supported: false, cachedUrls: [] as string[] };
+      }
+      const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+      await navigator.serviceWorker.ready;
+      await fetch("/orgs/org_placeholder_sw/rooms");
+      await fetch("/manifest.webmanifest");
+      const cacheNames = await caches.keys();
+      const cachedUrls: string[] = [];
+      for (const name of cacheNames) {
+        const cache = await caches.open(name);
+        const keys = await cache.keys();
+        for (const req of keys) cachedUrls.push(new URL(req.url).pathname);
+      }
+      return {
+        supported: true,
+        active: Boolean(reg.active || reg.installing || reg.waiting),
+        cachedUrls,
+      };
+    });
+    expect(result.supported).toBe(true);
+    expect(result.cachedUrls).toContain("/manifest.webmanifest");
+    expect(result.cachedUrls.some((p) => p.startsWith("/orgs/"))).toBe(false);
+  });
 });

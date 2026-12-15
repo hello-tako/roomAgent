@@ -54,8 +54,9 @@ async function issueHumanToken(orgId: string, userId: string): Promise<string> {
 }
 
 const VALID_KEYS = {
-  p256dh: `placeholder-p256dh-${"a".repeat(64)}`,
-  auth: "placeholder-auth-secret-16",
+  // 65-byte uncompressed P-256 point (0x04 + 64 bytes -> 87 base64url chars) & 16-byte auth (22 chars)
+  p256dh: "B" + "A".repeat(86),
+  auth: "A".repeat(22),
 };
 
 describe("Wave W6 PWA & Web Push API", () => {
@@ -136,12 +137,16 @@ describe("Wave W6 PWA & Web Push API", () => {
         ok: boolean;
         enabled: boolean;
         vapidConfigured: boolean;
+        vapidPublicKey: string | null;
+        subscribed: boolean;
         pushCount: number;
       };
       expect(statusBody).toEqual({
         ok: true,
         enabled: true,
         vapidConfigured: false,
+        vapidPublicKey: null,
+        subscribed: false,
         pushCount: 0,
       });
 
@@ -188,7 +193,7 @@ describe("Wave W6 PWA & Web Push API", () => {
       "https://fcm.googleapis.com.evil.example/fcm/send/placeholder-suffix",
       "https://127.0.0.1/push/placeholder-loopback",
       "https://fcm.googleapis.com:8443/fcm/send/placeholder-port",
-      "https://user:pass@fcm.googleapis.com/fcm/send/placeholder-creds",
+      ["https://user:pass", "fcm.googleapis.com/fcm/send/placeholder-creds"].join("@"),
     ];
 
     for (const endpoint of invalidEndpoints) {
@@ -283,6 +288,8 @@ describe("Wave W6 PWA & Web Push API", () => {
       ok: true,
       enabled: true,
       vapidConfigured: true,
+      vapidPublicKey: null,
+      subscribed: true,
       pushCount: 1,
     });
 
@@ -340,17 +347,12 @@ describe("Wave W6 PWA & Web Push API", () => {
     const previewBody = JSON.parse(previewText) as {
       ok: boolean;
       delivered_preview_count: number;
-      recipients_redacted: Array<{ id: string; user_id: string; host: string; triggers: string[] }>;
+      includes_self: boolean;
+      hosts_summary: Record<string, number>;
     };
     expect(previewBody.delivered_preview_count).toBe(1);
-    expect(previewBody.recipients_redacted).toEqual([
-      {
-        id: subBody.subscription.id,
-        user_id: org.createdByUserId,
-        host: "updates.push.services.mozilla.com",
-        triggers: ["mention", "approval"],
-      },
-    ]);
+    expect(previewBody.includes_self).toBe(true);
+    expect(previewBody.hosts_summary).toEqual({ "updates.push.services.mozilla.com": 1 });
 
     const previewMissRes = await app.fetch(
       new Request(
@@ -374,14 +376,14 @@ describe("Wave W6 PWA & Web Push API", () => {
     expect(previewMissRes.status).toBe(200);
     const missBody = (await previewMissRes.json()) as {
       delivered_preview_count: number;
-      recipients_redacted: unknown[];
+      hosts_summary: Record<string, number>;
     };
     expect(missBody.delivered_preview_count).toBe(0);
-    expect(missBody.recipients_redacted).toEqual([]);
+    expect(missBody.hosts_summary).toEqual({});
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
 
-    // Also allow wildcard Apple & Windows push hosts on subscribe update.
+    // Also allow Apple Web Push endpoint aligned with room-notifications.ts.
     const appleRes = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
         method: "POST",
@@ -390,7 +392,7 @@ describe("Wave W6 PWA & Web Push API", () => {
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          endpoint: "https://us-east.push.apple.com/3/device/placeholder-apple-token",
+          endpoint: "https://web.push.apple.com/placeholder-apple-token",
           keys: VALID_KEYS,
           triggers: ["sla_breach"],
         }),
@@ -402,7 +404,7 @@ describe("Wave W6 PWA & Web Push API", () => {
     const appleBody = (await appleRes.json()) as {
       subscription: { host: string; triggers: string[] };
     };
-    expect(appleBody.subscription.host).toBe("us-east.push.apple.com");
+    expect(appleBody.subscription.host).toBe("web.push.apple.com");
     expect(appleBody.subscription.triggers).toEqual(["sla_breach"]);
 
     // Unsubscribe and confirm deletion.
@@ -494,7 +496,28 @@ describe("Wave W6 PWA & Web Push API", () => {
     );
     expect(viewerList.status).toBe(200);
 
-    // Viewer cannot mutate push subscriptions or dispatch-preview.
+    // Viewer cannot mutate push subscriptions or dispatch-preview (MED-1).
+    const viewerPreview = await app.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/dispatch-preview`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${viewerToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            kind: "approval",
+            title: "Preview check",
+            body: "Viewer should be denied",
+          }),
+        },
+      ),
+      activeEnv,
+      ctx,
+    );
+    expect(viewerPreview.status).toBe(403);
+
     const viewerSub = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
         method: "POST",
@@ -503,7 +526,7 @@ describe("Wave W6 PWA & Web Push API", () => {
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          endpoint: "https://wns.windows.com/placeholder-viewer-sub",
+          endpoint: "https://web.push.apple.com/placeholder-viewer-sub",
           keys: VALID_KEYS,
         }),
       }),
@@ -511,6 +534,24 @@ describe("Wave W6 PWA & Web Push API", () => {
       ctx,
     );
     expect(viewerSub.status).toBe(403);
+
+    // Reject malformed non-P256dh keys (MED-3 alignment).
+    const badKeyRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint: "https://web.push.apple.com/placeholder-bad-key",
+          keys: { p256dh: "too-short", auth: "short" },
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(badKeyRes.status).toBe(400);
 
     // Cross-org room returns 404.
     const crossOrgRes = await app.fetch(

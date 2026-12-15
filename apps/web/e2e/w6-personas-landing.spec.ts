@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
@@ -38,40 +38,55 @@ let maxA11ySeriousOrCritical = 0;
 
 function mergeAndWriteManifest() {
   if (recordedScreenshots.length === 0) return;
-  let existing: W6Manifest | null = null;
-  if (existsSync(MANIFEST_PATH)) {
+  const lockDir = resolve(ARTIFACTS_W6_DIR, ".manifest.lock");
+  let locked = false;
+  for (let i = 0; i < 100; i += 1) {
     try {
-      existing = JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as W6Manifest;
+      mkdirSync(lockDir);
+      locked = true;
+      break;
     } catch {
-      existing = null;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
   }
-  const byFilename = new Map<string, ScreenshotRecord>();
-  for (const item of existing?.screenshots ?? []) {
-    byFilename.set(item.filename, item);
+  try {
+    let existing: W6Manifest | null = null;
+    if (existsSync(MANIFEST_PATH)) {
+      try {
+        existing = JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as W6Manifest;
+      } catch {
+        existing = null;
+      }
+    }
+    const byFilename = new Map<string, ScreenshotRecord>();
+    for (const item of existing?.screenshots ?? []) {
+      byFilename.set(item.filename, item);
+    }
+    for (const item of recordedScreenshots) {
+      byFilename.set(item.filename, item);
+    }
+    const viewportOrder = new Map<number, number>(VIEWPORTS.map((v, idx) => [v, idx]));
+    const sorted = Array.from(byFilename.values()).sort(
+      (a, b) =>
+        (viewportOrder.get(a.viewport) ?? 999) - (viewportOrder.get(b.viewport) ?? 999) ||
+        a.filename.localeCompare(b.filename),
+    );
+    const previousViolations = existing?.a11y?.serious_or_critical ?? 0;
+    const manifest: W6Manifest = {
+      wave: "w6",
+      viewports: [...VIEWPORTS],
+      a11y: { serious_or_critical: Math.max(previousViolations, maxA11ySeriousOrCritical) },
+      screenshots: sorted,
+    };
+    const json = JSON.stringify(manifest, null, 2).replace(
+      /"viewports": \[\s*([\s\S]*?)\s*\]/,
+      `"viewports": [${VIEWPORTS.join(", ")}]`,
+    );
+    mkdirSync(dirname(MANIFEST_PATH), { recursive: true });
+    writeFileSync(MANIFEST_PATH, json + "\n", "utf8");
+  } finally {
+    if (locked) rmSync(lockDir, { recursive: true, force: true });
   }
-  for (const item of recordedScreenshots) {
-    byFilename.set(item.filename, item);
-  }
-  const viewportOrder = new Map<number, number>(VIEWPORTS.map((v, idx) => [v, idx]));
-  const sorted = Array.from(byFilename.values()).sort(
-    (a, b) =>
-      (viewportOrder.get(a.viewport) ?? 999) - (viewportOrder.get(b.viewport) ?? 999) ||
-      a.filename.localeCompare(b.filename),
-  );
-  const previousViolations = existing?.a11y?.serious_or_critical ?? 0;
-  const manifest: W6Manifest = {
-    wave: "w6",
-    viewports: [...VIEWPORTS],
-    a11y: { serious_or_critical: Math.max(previousViolations, maxA11ySeriousOrCritical) },
-    screenshots: sorted,
-  };
-  const json = JSON.stringify(manifest, null, 2).replace(
-    /"viewports": \[\s*([\s\S]*?)\s*\]/,
-    `"viewports": [${VIEWPORTS.join(", ")}]`,
-  );
-  mkdirSync(dirname(MANIFEST_PATH), { recursive: true });
-  writeFileSync(MANIFEST_PATH, json + "\n", "utf8");
 }
 
 async function captureViewport(

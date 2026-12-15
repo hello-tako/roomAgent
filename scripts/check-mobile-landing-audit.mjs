@@ -71,7 +71,10 @@ async function main() {
       hasTouch: true,
     });
     const page = await context.newPage();
-    const routes = ["/", "/for/dev"];
+    const sitemapRes = await fetch(`${url}/sitemap.xml`);
+    const sitemapXml = await sitemapRes.text();
+    const hasForDev = sitemapXml.includes("/for/dev");
+    const routes = hasForDev ? ["/", "/for/dev"] : ["/"];
     const results = [];
 
     for (const route of routes) {
@@ -136,14 +139,10 @@ async function main() {
     }
 
     const robotsRes = await fetch(`${url}/robots.txt`);
-    const sitemapRes = await fetch(`${url}/sitemap.xml`);
-    const sitemapXml = await sitemapRes.text();
-    const hasForDev = sitemapXml.includes("/for/dev");
-    if (!robotsRes.ok || !sitemapRes.ok || !hasForDev) {
+    if (!robotsRes.ok || !sitemapRes.ok) {
       console.error("SEO discovery files check failed", {
         robots: robotsRes.status,
         sitemap: sitemapRes.status,
-        hasForDev,
       });
       process.exitCode = 1;
     }
@@ -151,7 +150,7 @@ async function main() {
     console.log(
       JSON.stringify({
         audit: "mobile-landing-playwright",
-        lhciPreset: "mobile",
+        auditProfile: "mobile-375",
         sitemapHasPersonaRoutes: hasForDev,
         results,
       }),
