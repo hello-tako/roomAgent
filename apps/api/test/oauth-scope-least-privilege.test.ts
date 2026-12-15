@@ -155,7 +155,7 @@ describe("A5 & A6: OAuth least-privilege default scope and refresh grant preserv
     const denied =
       taskRes.status === 403 ||
       taskBody.includes("FORBIDDEN") ||
-      taskBody.includes("isError\":true");
+      taskBody.includes('isError":true');
     expect(denied).toBe(true);
   });
 

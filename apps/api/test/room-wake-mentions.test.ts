@@ -180,11 +180,9 @@ describe("A2/A3/A4 room wake policy, mention limit warning, and @all/@here", () 
   });
 
   it("A2: unmentioned human message referencing a task wakes only its assignee; unmentioned agent message wakes 0", async () => {
-    const s = await setupRoom(
-      "placeholder-a2-task",
-      ["WorkerA", "WorkerB", "WorkerC", "WorkerD"],
-      { hostedRunners: true },
-    );
+    const s = await setupRoom("placeholder-a2-task", ["WorkerA", "WorkerB", "WorkerC", "WorkerD"], {
+      hostedRunners: true,
+    });
     const taskId = createId("task");
     await env.DB.prepare(
       `INSERT INTO tasks (id, org_id, room_id, title, objective, state, creator_type, creator_id, assignee_id, handoff_count, human_review_required, version, created_at, updated_at)
@@ -282,11 +280,9 @@ describe("A2/A3/A4 room wake policy, mention limit warning, and @all/@here", () 
   });
 
   it("A4: human @here wakes only online agents, human @all wakes all (capped at 10), agent @all/@here wakes 0", async () => {
-    const s = await setupRoom(
-      "placeholder-a4-here",
-      ["BotA", "BotB", "BotC", "BotD", "BotE"],
-      { hostedRunners: true },
-    );
+    const s = await setupRoom("placeholder-a4-here", ["BotA", "BotB", "BotC", "BotD", "BotE"], {
+      hostedRunners: true,
+    });
     // 3 online, 2 offline
     for (const i of [0, 1, 2]) {
       await s.stub.heartbeat({
