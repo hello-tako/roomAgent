@@ -201,6 +201,9 @@ function parseCliArgs(argv) {
   if (provisionMissing && command !== "up") {
     fail("INVALID_ARGS", "--provision-missing is only valid with up.");
   }
+  if (ensureMembers && command !== "up") {
+    fail("INVALID_ARGS", "--ensure-members is only valid with up.");
+  }
   if ((keepAlive || durationSec !== undefined) && command !== "up") {
     fail("INVALID_ARGS", "--keep-alive and --duration-sec are only valid with up.");
   }

@@ -630,6 +630,90 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     };
   }
 
+  // Revokes all active human bearer and cookie sessions and evicts cached authority memberships on org deletion.
+  async revokeAllHumanSessions(orgId: string): Promise<{
+    decision: "ALLOW" | "DENY";
+    reason: string;
+    revoked: number;
+  }> {
+    if (this.boundary(orgId)) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", revoked: 0 };
+    }
+    const at = this.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE human_memberships SET status = 'removed' WHERE status != 'removed'`,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE employees SET status = 'suspended' WHERE status != 'suspended'`,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE join_codes SET status = 'revoked', revoked_at = ? WHERE status = 'active'`,
+        at,
+      );
+      if (this.isReady()) {
+        const nextVersion = this.policyVersion() + 1;
+        this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, nextVersion);
+      }
+      this.invalidateSnapshot();
+      this.invalidateControlCache();
+    });
+
+    const pendingAuditRows = await this.env.DB.prepare(
+      `SELECT s.id, s.user_id, s.identity_id, s.auth_source
+       FROM human_sessions s
+       WHERE s.org_id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM human_session_audit a
+           WHERE a.session_id = s.id AND a.action = 'revoked'
+         )
+       LIMIT 500`,
+    )
+      .bind(orgId)
+      .all<{
+        id: string;
+        user_id: string;
+        identity_id: string | null;
+        auth_source: string;
+      }>();
+
+    const stmts: D1PreparedStatement[] = [
+      this.env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+      ).bind(at, orgId),
+      this.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+      ).bind(at, orgId),
+    ];
+    for (const s of pendingAuditRows.results ?? []) {
+      stmts.push(
+        this.env.DB.prepare(
+          `INSERT INTO human_session_audit
+             (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
+           SELECT ?, ?, ?, ?, ?, 'revoked', ?, ?, ?
+           WHERE NOT EXISTS (
+             SELECT 1 FROM human_session_audit
+             WHERE session_id = ? AND action = 'revoked'
+           )`,
+        ).bind(
+          createId("evt"),
+          orgId,
+          s.id,
+          s.user_id,
+          s.identity_id,
+          s.identity_id === null ? "trusted_rpc" : "cloudflare_access",
+          at,
+          s.auth_source || "trusted_rpc",
+          s.id,
+        ),
+      );
+    }
+
+    const batchRes = await this.env.DB.batch(stmts);
+    const revokedCount = (batchRes[0]?.meta?.changes ?? 0) + (batchRes[1]?.meta?.changes ?? 0);
+    return { decision: "ALLOW", reason: "ALLOWED", revoked: revokedCount };
+  }
+
   // Socket revalidation after hello. The raw bearer is not stored on the socket.
   async humanSessionOpen(command: { orgId: string; sessionId: string; userId: string }) {
     if (

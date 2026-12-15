@@ -61,7 +61,7 @@ import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
 import { registerW1AuditRoutes } from "./w1-audit-log";
-import { registerW1PrivacyRoutes } from "./w1-privacy";
+import { registerW1PrivacyRoutes, runW1PrivacyLifecycleSweep } from "./w1-privacy";
 import { registerW1SecurityRoutes } from "./w1-security";
 import { registerW2AgentDirectoryRoutes } from "./w2-agent-directory";
 import { registerW2McpA2ARoutes } from "./w2-mcp-a2a";
@@ -914,6 +914,9 @@ export default {
     }
     if (isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
       ctx.waitUntil(evaluateAndDispatchW1Alerts(env, event.scheduledTime));
+    }
+    if (isUltraFlagEnabled(env, "W1_PRIVACY_LIFECYCLE_ENABLED")) {
+      ctx.waitUntil(runW1PrivacyLifecycleSweep(env, event.scheduledTime));
     }
     if (isUltraFlagEnabled(env, "W2_SCHEDULES_ENABLED")) {
       ctx.waitUntil(runDueRoomSchedules(env, event.scheduledTime));

@@ -398,7 +398,7 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
       return jsonErr(c, 400, "INVALID_INPUT", "Callback request body is too large or invalid.");
     }
 
-    const tsHeader = c.req.header("x-kumiro-callback-timestamp")?.trim() ?? "";
+    const tsHeader = c.req.header("x-kumiro-callback-timestamp") ?? "";
     const sigHex = normalizeSignatureHex(c.req.header("x-kumiro-callback-signature"));
     if (!/^\d{10,12}$/.test(tsHeader) || !sigHex) {
       return jsonErr(
@@ -420,7 +420,7 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
       );
     }
 
-    const expectedSig = await hmacSha256Hex(secret, `${ts}.${rawBody}`);
+    const expectedSig = await hmacSha256Hex(secret, `${tsHeader}.${rawBody}`);
     if (!timingSafeEqualHex(expectedSig, sigHex)) {
       return jsonErr(c, 401, "INVALID_CALLBACK_SIGNATURE", "Callback HMAC signature mismatch.");
     }
@@ -466,17 +466,17 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
 
     const authRow = await c.env.DB.prepare(
       `SELECT
-         (o.created_by_user_id = ?
-          OR EXISTS (
-            SELECT 1 FROM organization_human_memberships m
-            WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active' AND m.role IN ('owner', 'admin')
-          )
+         ((o.created_by_user_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM organization_human_memberships m0
+             WHERE m0.org_id = o.id AND m0.user_id = ? AND m0.status != 'active'
+           ))
           OR EXISTS (
             SELECT 1 FROM room_roles rr
             JOIN organization_human_memberships m
               ON m.org_id = rr.org_id AND m.user_id = rr.actor_id AND m.status = 'active'
             WHERE rr.org_id = o.id AND rr.room_id = r.id
-              AND rr.actor_type = 'human' AND rr.actor_id = ? AND rr.role = 'approver'
+              AND rr.actor_type = 'human' AND rr.actor_id = ? AND rr.role IN ('owner', 'approver')
           )) AS can_decide
        FROM rooms r
        JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
@@ -490,7 +490,24 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
         c,
         403,
         "FORBIDDEN",
-        "decider_user_id is not an active organization owner or room approver.",
+        "decider_user_id is not an active room owner or approver.",
+      );
+    }
+
+    const orgPermission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+      orgId,
+      actorType: "human",
+      actorId: deciderUserId,
+      action: "workflow.approve",
+      resourceType: "room",
+      resourceId: existing.room_id,
+    });
+    if (orgPermission.decision !== "ALLOW") {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "decider_user_id is not authorized to approve workflow actions in this room.",
       );
     }
 

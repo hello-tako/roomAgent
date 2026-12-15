@@ -49,8 +49,9 @@ function parseSseJsonRpc(text) {
   const lines = String(text ?? "").split(/\r?\n/);
   let last = null;
   for (const line of lines) {
-    if (!line.startsWith("data: ")) continue;
-    const payload = line.slice(6).trim();
+    const match = /^data:\s?(.*)$/.exec(line);
+    if (!match) continue;
+    const payload = match[1].trim();
     if (!payload) continue;
     try {
       last = JSON.parse(payload);
