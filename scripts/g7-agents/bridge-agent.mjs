@@ -178,6 +178,8 @@ export async function startBridgeAgent({
       ...callOpts,
     });
 
+  let activeWorkCount = 0;
+
   async function processMessage(seq, data) {
     if (stopped || stopController.signal.aborted) return;
     const ev = { type: "message.created", seq, data };
@@ -186,11 +188,12 @@ export async function startBridgeAgent({
 
     const idempotencyKey = `brg_${seq}_${employeeId.slice(-12)}`.replace(/[^A-Za-z0-9_-]/g, "_");
     let seenAcked = false;
+    activeWorkCount += 1;
     try {
       await mcpCall("room_heartbeat", {
         room_id: roomId,
         state: "online",
-        active_work_count: 1,
+        active_work_count: activeWorkCount,
         delivery_mode: "bridge",
       }).catch(() => {});
       await mcpCall(
@@ -229,11 +232,12 @@ export async function startBridgeAgent({
       }
       log.warn(`bridge reply failed for seq ${seq}: ${client.sanitize(err?.message ?? err)}`);
     } finally {
+      activeWorkCount = Math.max(0, activeWorkCount - 1);
       if (!stopped && bearer) {
         await mcpCall("room_heartbeat", {
           room_id: roomId,
           state: "online",
-          active_work_count: 0,
+          active_work_count: activeWorkCount,
           delivery_mode: "bridge",
         }).catch(() => {});
       }
@@ -330,8 +334,16 @@ export async function startBridgeAgent({
             if (frame.type === "room.message" || frame.type === "message.created") {
               const evRoomId = typeof frame.data.room_id === "string" ? frame.data.room_id : "";
               const rawSeq =
-                typeof frame.data.room_seq === "number" ? frame.data.room_seq : frame.seq;
+                typeof frame.data.room_seq === "number"
+                  ? frame.data.room_seq
+                  : typeof frame.data.seq === "number"
+                    ? frame.data.seq
+                    : frame.seq;
               if (evRoomId === roomId && Number.isInteger(rawSeq) && rawSeq >= 1) {
+                if ((state.cursorByRoom[roomId] ?? 0) < rawSeq) {
+                  state.cursorByRoom[roomId] = rawSeq;
+                  persistState();
+                }
                 void enqueueMessage(rawSeq, frame.data);
               }
             }
@@ -536,7 +548,7 @@ export async function startBridgeAgent({
       void mcpCall("room_heartbeat", {
         room_id: roomId,
         state: "online",
-        active_work_count: 0,
+        active_work_count: activeWorkCount,
         delivery_mode: "bridge",
       }).catch(() => {});
     }, HEARTBEAT_INTERVAL_MS);
