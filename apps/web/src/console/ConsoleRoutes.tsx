@@ -14,6 +14,7 @@ import { RoomPage } from "./RoomPage";
 import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
 
 const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
+const W3CollabPage = lazy(() => import("./W3CollabPage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -71,6 +72,18 @@ export default function ConsoleRoutes() {
                 }
               >
                 <W2RuntimePage initialTab="directory" />
+              </Suspense>
+            }
+          />
+          <Route
+            path="collab"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading collab…</div>
+                }
+              >
+                <W3CollabPage />
               </Suspense>
             }
           />

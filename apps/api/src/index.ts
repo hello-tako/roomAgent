@@ -71,6 +71,10 @@ import { registerW2CostGuardRoutes } from "./w2-cost-guard";
 import { registerW2RiskyApprovalRoutes } from "./w2-risky-approvals";
 import { registerW2ScheduleRoutes, runDueRoomSchedules } from "./w2-schedules";
 import { registerW2SandboxRoutes } from "./w2-sandbox-adapter";
+import { registerW3CrdtCollabRoutes } from "./w3-crdt-collab";
+import { registerW3RichArtifactRoutes } from "./w3-rich-artifacts";
+import { registerW3ShareExportRoutes } from "./w3-share-export";
+import { registerW3ThreadRoutes } from "./w3-threads";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -753,6 +757,10 @@ registerW2CostGuardRoutes(app);
 registerW2RiskyApprovalRoutes(app);
 registerW2ScheduleRoutes(app);
 registerW2SandboxRoutes(app);
+registerW3CrdtCollabRoutes(app);
+registerW3RichArtifactRoutes(app);
+registerW3ThreadRoutes(app);
+registerW3ShareExportRoutes(app);
 
 app.notFound((c) =>
   c.json(

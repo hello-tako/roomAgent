@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import * as Y from "yjs";
 import type { AgentDO } from "@ai-company/agent";
 import {
   redactSecrets,
@@ -4125,6 +4126,163 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     await this.ctx.storage.setAlarm(Math.min(...deadlines));
   }
+
+  private ensureW3CrdtTable(): void {
+    this.ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS w3_do_crdt_docs (
+        doc_id TEXT PRIMARY KEY,
+        yjs_state_b64 TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+    );
+  }
+
+  async w3CollabSync(input: {
+    orgId: string;
+    roomId: string;
+    docId: string;
+    operation: "create" | "sync" | "restore";
+    initialText?: string;
+    updateB64?: string;
+    textDelta?: { index: number; insert?: string; deleteCount?: number };
+    replaceText?: string;
+  }): Promise<
+    | {
+        ok: true;
+        docId: string;
+        version: number;
+        yjsStateB64: string;
+        stateVectorB64: string;
+        plainText: string;
+      }
+    | {
+        ok: false;
+        reason: string;
+      }
+  > {
+    const bound = this.bound();
+    if (bound && (bound.orgId !== input.orgId || bound.roomId !== input.roomId)) {
+      return { ok: false, reason: "TENANT_MISMATCH" };
+    }
+    if (typeof input.docId !== "string" || !input.docId.trim()) {
+      return { ok: false, reason: "INVALID_DOC_ID" };
+    }
+
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureW3CrdtTable();
+      const existing = this.ctx.storage.sql
+        .exec<{ doc_id: string; yjs_state_b64: string; version: number; updated_at: string }>(
+          `SELECT doc_id, yjs_state_b64, version, updated_at
+           FROM w3_do_crdt_docs
+           WHERE doc_id = ?`,
+          input.docId,
+        )
+        .toArray()[0];
+
+      const ydoc = new Y.Doc();
+      try {
+        if (existing) {
+          Y.applyUpdate(ydoc, w3Base64ToUint8(existing.yjs_state_b64));
+        }
+
+        if (input.operation === "create") {
+          if (!existing && typeof input.initialText === "string" && input.initialText.length > 0) {
+            const ytext = ydoc.getText("content");
+            ydoc.transact(() => {
+              ytext.insert(0, input.initialText!);
+            });
+          }
+        } else if (input.operation === "sync") {
+          if (input.updateB64 !== undefined) {
+            try {
+              const updateBytes = w3Base64ToUint8(input.updateB64);
+              Y.applyUpdate(ydoc, updateBytes);
+            } catch {
+              return { ok: false, reason: "INVALID_CRDT_UPDATE" };
+            }
+          }
+          if (input.textDelta) {
+            const ytext = ydoc.getText("content");
+            const currentLen = ytext.length;
+            const index = Math.max(0, Math.min(currentLen, Math.floor(input.textDelta.index)));
+            const deleteCount =
+              typeof input.textDelta.deleteCount === "number" && input.textDelta.deleteCount > 0
+                ? Math.min(currentLen - index, Math.floor(input.textDelta.deleteCount))
+                : 0;
+            const insert = typeof input.textDelta.insert === "string" ? input.textDelta.insert : "";
+            ydoc.transact(() => {
+              if (deleteCount > 0) {
+                ytext.delete(index, deleteCount);
+              }
+              if (insert.length > 0) {
+                ytext.insert(index, insert);
+              }
+            });
+          }
+        } else if (input.operation === "restore") {
+          const ytext = ydoc.getText("content");
+          ydoc.transact(() => {
+            if (ytext.length > 0) {
+              ytext.delete(0, ytext.length);
+            }
+            if (typeof input.replaceText === "string" && input.replaceText.length > 0) {
+              ytext.insert(0, input.replaceText);
+            }
+          });
+        }
+
+        const mergedState = Y.encodeStateAsUpdate(ydoc);
+        const sv = Y.encodeStateVector(ydoc);
+        const plainText = ydoc.getText("content").toString();
+        const yjsStateB64 = w3Uint8ToBase64(mergedState);
+        const stateVectorB64 = w3Uint8ToBase64(sv);
+        const nextVersion = existing ? existing.version + 1 : 1;
+        const nowIso = new Date().toISOString();
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO w3_do_crdt_docs (doc_id, yjs_state_b64, version, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(doc_id) DO UPDATE SET
+             yjs_state_b64 = excluded.yjs_state_b64,
+             version = excluded.version,
+             updated_at = excluded.updated_at`,
+          input.docId,
+          yjsStateB64,
+          nextVersion,
+          nowIso,
+        );
+
+        return {
+          ok: true,
+          docId: input.docId,
+          version: nextVersion,
+          yjsStateB64,
+          stateVectorB64,
+          plainText,
+        };
+      } finally {
+        ydoc.destroy();
+      }
+    });
+  }
+}
+
+function w3Uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+function w3Base64ToUint8(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 function emptyRoomSnapshot(reason: string, headSeq: number): RoomSnapshot {
