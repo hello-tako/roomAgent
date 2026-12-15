@@ -652,5 +652,46 @@ class W3PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class W4PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w4_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w4 = [m for m in MIGRATIONS if int(m.name[:4]) <= 79]
+            w4 = [m for m in MIGRATIONS if 80 <= int(m.name[:4]) <= 89]
+            self.assertEqual(len(w4), 10)
+            historical = [m for m in pre_w4 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w4 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w4', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w4)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w4_pack_installations VALUES "
+                "('pin_w4_1', 'org_existing', 'room_existing', 'dev', '1.0.0', 'builtin', '{}', 'usr_existing', 'active', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w4_commerce_products VALUES "
+                "('prd_w4_1', 'org_existing', 'room_existing', 'SKU-1', 'Widget', 'en', 'Desc', 1200, 'USD', NULL, 'shopify', 'pending_approval', NULL, NULL, NULL, 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w4_commerce_products VALUES "
+                    "('prd_w4_bad', 'org_existing', 'room_existing', 'SKU-2', 'Bad', 'fr', 'Desc', 100, 'USD', NULL, 'shopify', 'draft', NULL, NULL, NULL, 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w4_research_sources VALUES "
+                    "('src_bad', 'org_existing', 'room_existing', 'claim_1', 'Bad URL', 'javascript:alert(1)', 'x', 'unverified', NULL, NULL, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
