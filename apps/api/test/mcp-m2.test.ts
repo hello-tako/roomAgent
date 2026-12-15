@@ -407,11 +407,16 @@ describe("MCP Gateway v1 — M2 tasks, context, artifacts, and reviews", () => {
         title: "Follow-up endpoint",
         objective: "Depends on migration",
         depends_on: [task1Id],
+        assignee_id: devB.id,
         idempotency_key: "m2_create_task_02",
       },
       mgrHeaders,
     );
     expect(t2Res.json.result?.isError).toBeUndefined();
+    expect(t2Res.json.result?.structuredContent).toMatchObject({
+      state: "BLOCKED",
+      assignee_id: devB.id,
+    });
     const task2Id = t2Res.json.result?.structuredContent?.task_id as string;
 
     // Claiming task2 with unfinished dependency -> TASK_STATE

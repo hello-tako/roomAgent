@@ -116,6 +116,48 @@ class MigrationTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE name = 'human_sessions'"
             ).fetchone())
 
+    def test_0049_normalizes_only_unfinished_dependencies_on_a_copy(self):
+        with database() as source, database() as copy:
+            apply(source, [m for m in MIGRATIONS if m.name[:4] <= '0010'])
+            populate_0010(source)
+            apply(source, [m for m in MIGRATIONS if '0010' < m.name[:4] < '0049'])
+            def add(name, state, parent=TASK_ID):
+                source.execute("""INSERT INTO tasks
+                    (id,org_id,title,objective,state,creator_type,creator_id,assignee_id,room_id,
+                     handoff_count,human_review_required,pause_reason,version,created_at,updated_at)
+                    SELECT ?,org_id,title,objective,?,creator_type,creator_id,'emp_existing',room_id,
+                           0,0,NULL,3,created_at,updated_at FROM tasks WHERE id=?""", (name, state, TASK_ID))
+                if parent:
+                    source.execute("INSERT INTO task_dependencies VALUES ('org_existing',?,?)", (name, parent))
+            add('placeholder-failed', 'FAILED', None)
+            add('placeholder-done', 'COMPLETED', None)
+            add('placeholder-waived', 'QUEUED', 'placeholder-failed')
+            source.execute("""INSERT INTO task_dependency_waivers VALUES
+                ('org_existing','placeholder-waived','placeholder-failed')""")
+            add('placeholder-ready', 'QUEUED', 'placeholder-done')
+            add('placeholder-failure', 'CREATED', 'placeholder-failed')
+            for state in ('CREATED', 'QUEUED', 'DELIVERED', 'ACKNOWLEDGED', 'PAUSED', 'CANCELLED', 'COMPLETED'):
+                add('placeholder-' + state, state)
+            source.commit()
+            source.backup(copy)
+            upgrade = [m for m in MIGRATIONS if m.name[:4] == '0049']
+            self.assertEqual(len(upgrade), 1)
+            apply(copy, upgrade)
+            apply(copy, upgrade)
+            def rows(db):
+                return {r[0]: r[1:] for r in db.execute('SELECT id,state,pause_reason,assignee_id,version FROM tasks')}
+            original = rows(source)
+            expected = dict(original)
+            for state in ('CREATED', 'QUEUED', 'DELIVERED', 'ACKNOWLEDGED'):
+                expected['placeholder-' + state] = ('BLOCKED', 'DEPENDENCY_PENDING', 'emp_existing', 3)
+            expected['placeholder-failure'] = ('BLOCKED', 'UPSTREAM_FAILED', 'emp_existing', 3)
+            self.assertEqual(rows(copy), expected)
+            self.assertEqual(rows(source), original)
+            for table in ('task_dependencies', 'task_dependency_waivers'):
+                self.assertEqual(source.execute(f'SELECT * FROM {table}').fetchall(),
+                                 copy.execute(f'SELECT * FROM {table}').fetchall())
+            self.assertEqual(copy.execute('PRAGMA foreign_key_check').fetchall(), [])
+
     def test_0048_imports_only_explicit_policy_settings_and_real_role_history(self):
         with database() as db:
             apply(db, [m for m in MIGRATIONS if m.name[:4] <= '0010'])

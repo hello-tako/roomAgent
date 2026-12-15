@@ -106,6 +106,9 @@ describe("task plan protocol", () => {
       reason: "DAG_CYCLE",
       keys: ["a", "b"],
     });
+    expect(await call("task_plan", { ...base, tasks: [n("a", "a")] })).toMatchObject({
+      reason: "DAG_CYCLE",
+    });
     expect(await call("task_plan", { ...base, tasks: [n("a", "missing")] })).toMatchObject({
       reason: "DAG_INVALID",
     });

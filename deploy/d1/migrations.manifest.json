@@ -192,6 +192,10 @@
     {
       "name": "0048_room_approval_policy.sql",
       "sha256": "c48503016bfe573d5a4d31871472e624c2eabc2a7759da62c763faf44ad66985"
+    },
+    {
+      "name": "0049_task_dependency_state.sql",
+      "sha256": "1a7ad432d9460aa7d5c76370ad462f44bec4ccd3f59bef393a3cb3ec9b64d43c"
     }
   ]
 }

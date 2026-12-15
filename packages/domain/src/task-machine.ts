@@ -69,6 +69,7 @@ const OPEN: Partial<Record<TaskState, TaskState>> = {
 
 const NEXT: Record<Exclude<TaskCommandName, "create">, Partial<Record<TaskState, TaskState>>> = {
   assign: {
+    BLOCKED: "BLOCKED",
     CREATED: "QUEUED",
     QUEUED: "QUEUED",
     DELIVERED: "QUEUED",
