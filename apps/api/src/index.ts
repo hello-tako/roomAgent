@@ -81,6 +81,8 @@ import { registerW5MarketplaceRoutes } from "./w5-marketplace";
 import { registerW5PublicApiSdkRoutes } from "./w5-public-api-sdk";
 import { registerW5ToolConnectorRoutes } from "./w5-tool-connectors";
 import { registerW6PwaPushRoutes } from "./w6-pwa-push";
+import { registerW7MeteringBillingRoutes } from "./w7-metering-billing";
+import { registerW7TeamEnterpriseGrowthRoutes } from "./w7-team-enterprise-growth";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -675,6 +677,7 @@ registerWaitlist(app);
 registerKumiroBootstrapRoutes(app);
 registerW1ObservabilityRoutes(app);
 registerW1RateLimitRoutes(app);
+registerW7TeamEnterpriseGrowthRoutes(app);
 registerPlatformAdmin(app);
 registerArtifactRoutes(app);
 registerGovernanceRoutes(app);
@@ -689,7 +692,7 @@ registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
-// W2/W3/W5 own specific `/v1/*` routes outside V7_GATEWAY_ENABLED.
+// W2/W3/W5/W7 own specific `/v1/*` routes outside V7_GATEWAY_ENABLED.
 function isUltraOwnedV1Path(path: string, env: Env): boolean {
   return (
     path.startsWith("/v1/approvals/callbacks/") ||
@@ -700,7 +703,10 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     path === "/v1/webhooks" ||
     path.startsWith("/v1/webhooks/") ||
     /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
-    (path === "/v1/openapi.json" && isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED"))
+    (path === "/v1/openapi.json" && isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED")) ||
+    path.startsWith("/v1/scim/") ||
+    path.startsWith("/v1/enterprise/") ||
+    path.startsWith("/v1/analytics/")
   );
 }
 
@@ -779,6 +785,7 @@ registerW5ChatConnectorRoutes(app);
 registerW5ToolConnectorRoutes(app);
 registerW5PublicApiSdkRoutes(app);
 registerW5MarketplaceRoutes(app);
+registerW7MeteringBillingRoutes(app);
 
 app.notFound((c) =>
   c.json(

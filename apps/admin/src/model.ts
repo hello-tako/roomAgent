@@ -2,6 +2,7 @@ import {
   Blocks,
   Building2,
   ClipboardList,
+  CreditCard,
   Flag,
   GitFork,
   Hourglass,
@@ -81,6 +82,14 @@ export const sections = [
     hint: "Manage organization-level access to signup, memory and DAG features.",
     group: "Platform",
     icon: Flag,
+  },
+  {
+    id: "commercial",
+    label: "Commercial Ops",
+    title: "Commercial operations",
+    hint: "Inspect org plans, usage meters, refund notes, abuse locks, and funnel analytics.",
+    group: "Platform",
+    icon: CreditCard,
   },
 ] as const;
 export type Section = (typeof sections)[number]["id"];

@@ -1,6 +1,7 @@
 import {
   Bell,
   Bot,
+  Briefcase,
   CheckSquare,
   ChevronDown,
   Compass,
@@ -66,6 +67,10 @@ import {
   isW5MarketplaceEnabled,
   isW6ConsoleV2Enabled,
   isW6PackOnboardingEnabled,
+  isW7BillingV2Enabled,
+  isW7EnterpriseEnabled,
+  isW7ReferralsEnabled,
+  isW7TeamRbacV2Enabled,
 } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { PageTransition } from "../shared/motion/PageTransition";
@@ -369,6 +374,19 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             to: `${CONSOLE_URL}/marketplace`,
             matchPrefix: `${CONSOLE_URL}/marketplace`,
             icon: Store,
+          },
+        ]
+      : []),
+    ...(isW7BillingV2Enabled() ||
+    isW7TeamRbacV2Enabled() ||
+    isW7EnterpriseEnabled() ||
+    isW7ReferralsEnabled()
+      ? [
+          {
+            label: t.w7.navCommercial,
+            to: `${CONSOLE_URL}/commercial`,
+            matchPrefix: `${CONSOLE_URL}/commercial`,
+            icon: Briefcase,
           },
         ]
       : []),

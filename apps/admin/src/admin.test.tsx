@@ -8,12 +8,15 @@ import { parseRoute } from "./model";
 import {
   normalizeRateLimits,
   normalizeTelemetry,
+  normalizeW7Funnel,
+  normalizeW7OrgSnapshot,
   Organization,
   Overview,
   RateLimitsPanel,
   Records,
   TelemetryPanel,
   W1PlatformOps,
+  W7CommercialOpsPanel,
 } from "./views";
 const actions = { navigate: () => {}, mutate: () => {}, exportCsv: () => {} };
 describe("authorization and transport", () => {
@@ -111,6 +114,7 @@ describe("admin views", () => {
   });
   it("selects known routes only; nested details use a single safe segment", () => {
     expect(parseRoute("/orgs/example")).toEqual({ section: "orgs", org: "example" });
+    expect(parseRoute("/commercial")).toEqual({ section: "commercial" });
     expect(parseRoute("/orgs/a%2Fb")).toBeNull();
     expect(parseRoute("/weird")).toBeNull();
     expect(parseRoute("/orgs/%EA")).toBeNull();
@@ -311,6 +315,99 @@ describe("W1 observability and rate limits panels", () => {
       expect(container.text()).toContain("500 req");
       expect(container.text()).toContain("Ops Primary");
       expect(container.text()).toContain("tok_placeholder");
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("W7 commercial ops panel", () => {
+  it("normalizes org lookup snapshots and funnel analytics cleanly", () => {
+    const org = normalizeW7OrgSnapshot({
+      org: { id: "org_placeholder_w7", name: "Placeholder" },
+      subscription: { plan_code: "team", status: "active", seat_quantity: 4 },
+      usage_meters: [{ agent_messages: 120, tasks_completed: 14, runner_minutes: 45 }],
+      invoices: [{ dodo_invoice_id: "inv_1", amount_cents: 8000, status: "paid" }],
+      abuse_lock: { locked: true, reason: "Velocity hold" },
+      refund_notes: [
+        {
+          id: "rn_1",
+          invoice_id: "inv_1",
+          dodo_reference: "dodo_ref_1",
+          amount_cents: 8000,
+          reason: "14d refund",
+        },
+      ],
+    });
+    expect(org.org_id).toBe("org_placeholder_w7");
+    expect(org.plan_code).toBe("team");
+    expect(org.seat_quantity).toBe(4);
+    expect(org.abuse_locked).toBe(true);
+    expect(org.meters.length).toBe(3);
+    expect(org.invoices[0]?.id).toBe("inv_1");
+    expect(org.refund_notes[0]?.dodo_reference).toBe("dodo_ref_1");
+
+    const funnel = normalizeW7Funnel({
+      stages: [
+        { stage: "signup", events: 25, unique_orgs: 10 },
+        { stage: "paid_converted", events: 4, unique_orgs: 4 },
+      ],
+    });
+    expect(funnel).toEqual([
+      { stage: "signup", count: 25 },
+      { stage: "paid_converted", count: 4 },
+    ]);
+  });
+
+  it("loads funnel analytics cleanly and degrades on 404 without leaking errors", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), { setTimeout, HTMLIFrameElement: class {} }),
+    );
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), {
+        documentElement: {},
+        createElement: (tag: string) => new TestNode(tag),
+        createElementNS: (_ns: string, tag: string) => new TestNode(tag),
+        createTextNode: (text: string) =>
+          Object.assign(new TestNode("#text"), { nodeType: 3, textContent: text }),
+      }),
+    );
+    try {
+      const container = new TestNode("DIV");
+      const root = createRoot(container as unknown as HTMLElement);
+      const client404 = {
+        get: vi.fn(async () => {
+          throw new ApiError(404);
+        }),
+        change: vi.fn(async () => {}),
+      };
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client404} />);
+      });
+      expect(container.text()).toContain("Not enabled on this workspace");
+      expect(container.text()).toContain("Real funds execute in Dodo");
+
+      const client200 = {
+        get: vi.fn(async () => ({
+          stages: [
+            { stage: "signup", count: 12 },
+            { stage: "trial_started", count: 5 },
+          ],
+        })),
+        change: vi.fn(async () => {}),
+      };
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client200} />);
+      });
+      expect(container.text()).toContain("Signup");
+      expect(container.text()).toContain("12");
+      expect(container.text()).toContain("Trial started");
       await act(async () => {
         root.unmount();
       });

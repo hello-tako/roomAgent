@@ -324,6 +324,18 @@ export interface Dictionary {
     emptyWebhooks: string;
     emptyListings: string;
   };
+  w7: {
+    navCommercial: string;
+    title: string;
+    subtitle: string;
+    billingTab: string;
+    rbacTab: string;
+    enterpriseTab: string;
+    referralsTab: string;
+    overageOff: string;
+    enterpriseGated: string;
+    recordedOnlyBadge: string;
+  };
 }
 
 const EN: Dictionary = {
@@ -828,6 +840,19 @@ const EN: Dictionary = {
     emptyConnectors: "No connectors configured for this room.",
     emptyWebhooks: "No webhooks configured yet.",
     emptyListings: "No marketplace listings match this filter.",
+  },
+  w7: {
+    navCommercial: "Commercial",
+    title: "Plans, Team & Enterprise",
+    subtitle: "Usage meters, Dodo billing, team RBAC, enterprise controls, and referrals.",
+    billingTab: "Billing & Usage",
+    rbacTab: "Team & RBAC",
+    enterpriseTab: "Enterprise",
+    referralsTab: "Referrals",
+    overageOff:
+      "Overage billing is disabled (disabled_off). Quotas are tracked without extra charges.",
+    enterpriseGated: "Enterprise controls are gated off for this workspace.",
+    recordedOnlyBadge: "Recorded only (manual payout pending owner policy)",
   },
 };
 
@@ -1335,6 +1360,18 @@ const VI: Dictionary = {
     emptyWebhooks: "Chưa có webhook nào.",
     emptyListings: "Không có mục nào khớp bộ lọc.",
   },
+  w7: {
+    navCommercial: "Thương mại",
+    title: "Gói cước, Đội ngũ & Enterprise",
+    subtitle: "Đo mức dùng, thanh toán Dodo, RBAC, enterprise và giới thiệu.",
+    billingTab: "Gói & Mức dùng",
+    rbacTab: "Đội ngũ & RBAC",
+    enterpriseTab: "Enterprise",
+    referralsTab: "Giới thiệu",
+    overageOff: "Tính phí vượt hạn mức đang tắt (disabled_off). Không phát sinh phụ phí.",
+    enterpriseGated: "Tính năng Enterprise đang tắt trên workspace này.",
+    recordedOnlyBadge: "Recorded only (manual payout pending owner policy)",
+  },
 };
 
 const JA: Dictionary = {
@@ -1838,6 +1875,18 @@ const JA: Dictionary = {
     emptyConnectors: "このルームに連携設定はありません。",
     emptyWebhooks: "Webhookはまだ登録されていません。",
     emptyListings: "条件に一致する掲載はありません。",
+  },
+  w7: {
+    navCommercial: "商用・チーム",
+    title: "プラン・チーム・Enterprise",
+    subtitle: "利用量計測、Dodo請求、RBAC、Enterprise設定、紹介管理。",
+    billingTab: "請求と利用量",
+    rbacTab: "チームとRBAC",
+    enterpriseTab: "Enterprise",
+    referralsTab: "紹介プログラム",
+    overageOff: "超過課金は無効（disabled_off）です。追加請求はありません。",
+    enterpriseGated: "このワークスペースではEnterprise機能は無効です。",
+    recordedOnlyBadge: "Recorded only (manual payout pending owner policy)",
   },
 };
 
