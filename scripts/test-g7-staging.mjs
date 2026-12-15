@@ -1,6 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { collect, p95, series } from "./g7-staging.mjs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  collect,
+  p50,
+  p95,
+  percentile,
+  renderMarkdownReport,
+  series,
+  writeReportFiles,
+} from "./g7-staging.mjs";
 
 const id = (kind, n) => `${kind}_${n.toString(16).padStart(32, "0")}`;
 const human = id("usr", 1),
@@ -1296,5 +1308,518 @@ test("native errors, invalid JSON, redirects, HTTP failures and timeouts stay sa
     assert.ok(report.gates.every((g) => g.status !== "pass"));
     assert.ok(!JSON.stringify(report).includes(env.G7_PAT));
     assert.equal(io.url, undefined);
+  }
+});
+
+test("skip-reason validates provider, format, uniqueness, and secret safety before IO", async () => {
+  const secretEnv = {
+    ...env,
+    G7_AUTHOR1_TOKEN: "placeholder-author1",
+    G7_REVIEWER_TOKEN: "placeholder-reviewer",
+  };
+  for (const args of [
+    ["--gates=1", "--skip-reason=zalo:no_workspace"],
+    ["--gates=1", "--skip-reason=slack"],
+    ["--gates=1", "--skip-reason=:no_workspace"],
+    ["--gates=1", "--skip-reason=slack:ab"],
+    ["--gates=1", "--skip-reason=slack:  ab  "],
+    ["--gates=1", `--skip-reason=slack:${"x".repeat(121)}`],
+    ["--gates=1", "--skip-reason=slack:line1\nline2"],
+    ["--gates=1", "--skip-reason=slack:bad\tchar"],
+    ["--gates=1", "--skip-reason=slack:bad\0char"],
+    ["--gates=1", "--skip-reason=slack:undefined"],
+    ["--gates=1", "--skip-reason=slack:reason_undefined_here"],
+    ["--gates=1", "--skip-reason=slack:one", "--skip-reason=slack:two"],
+    ["--gates=1", `--skip-reason=slack:${secretEnv.G7_HUMAN_TOKEN}`],
+    ["--gates=1", `--skip-reason=slack:using_${secretEnv.G7_PAT}`],
+    ["--gates=1", `--skip-reason=slack:${secretEnv.G7_OAUTH_TOKEN}`],
+    ["--gates=1", `--skip-reason=slack:${secretEnv.G7_MCP_TOKEN}`],
+    ["--gates=1", `--skip-reason=slack:${secretEnv.G7_AUTHOR1_TOKEN}`],
+    ["--gates=1", `--skip-reason=slack:${secretEnv.G7_REVIEWER_TOKEN}`],
+    ["--gates=2", "--skip-reason=slack:no_staging_workspace"],
+    ["--gates=1", "--skip-providers=slack", "--skip-reason=discord:relay_offline"],
+    ["--gates=1", "--skip-reason=discord:relay_offline", "--skip-providers=slack"],
+  ]) {
+    const { io, calls } = mock();
+    const report = await collect(secretEnv, io, args);
+    assert.ok(report.error && !report.ok, args.join(" "));
+    assert.equal(calls.length, 0);
+    for (const secret of [
+      secretEnv.G7_HUMAN_TOKEN,
+      secretEnv.G7_PAT,
+      secretEnv.G7_OAUTH_TOKEN,
+      secretEnv.G7_MCP_TOKEN,
+      secretEnv.G7_AUTHOR1_TOKEN,
+      secretEnv.G7_REVIEWER_TOKEN,
+    ]) {
+      assert.ok(!JSON.stringify(report).includes(secret));
+    }
+  }
+});
+
+test("skip-reason composes with skip-providers, trims reason, and preserves SKIPPED evidence", async () => {
+  const { io, data } = mock();
+  data.bridges.splice(1, 2);
+  const report = await collect(env, io, [
+    "--gates=1",
+    "--skip-reason=slack:  no_staging_workspace  ",
+    "--skip-reason=discord:relay:offline_v2",
+  ]);
+  const [gate] = report.gates;
+  assert.equal(gate.status, "blocked");
+  assert.equal(gate.error, undefined);
+  assert.equal(gate.evidence.telegram, true);
+  assert.equal(gate.evidence.slack, "SKIPPED");
+  assert.equal(gate.evidence.discord, "SKIPPED");
+  assert.deepEqual(gate.evidence.skip_reasons, {
+    slack: "no_staging_workspace",
+    discord: "relay:offline_v2",
+  });
+
+  const allSkipped = mock();
+  allSkipped.data.bridges.length = 0;
+  const allReport = await collect(env, allSkipped.io, [
+    "--gates=1",
+    "--skip-providers=telegram,slack,discord",
+    "--skip-reason=slack:Chưa có workspace",
+  ]);
+  assert.equal(allReport.gates[0].evidence.telegram, "SKIPPED");
+  assert.equal(allReport.gates[0].evidence.slack, "SKIPPED");
+  assert.equal(allReport.gates[0].evidence.discord, "SKIPPED");
+  assert.deepEqual(allReport.gates[0].evidence.skip_reasons, {
+    slack: "Chưa có workspace",
+  });
+  assert.equal(
+    allSkipped.calls.some((c) => c.url.endsWith("/chat-bridges")),
+    false,
+  );
+});
+
+test("percentile, p50, and Gate 2 seen/reply p50 and p95 compute accurately", async () => {
+  const sample = [1000, ...Array(18).fill(9), 20];
+  assert.equal(percentile(sample, 0.5), 9);
+  assert.equal(p50(sample), 9);
+  assert.equal(percentile(sample, 0.95), 20);
+  assert.equal(p50([10, 20, 30, 40]), 20);
+  assert.equal(sample[0], 1000);
+  for (const p of [0, -0.1, 1.1, NaN, "0.5"])
+    assert.throws(() => percentile(sample, p), /invalid_samples/);
+
+  const tracker = series({ agents, run, samples: 2 }, human, 6);
+  tracker.accept(trigger(1));
+  tracker.accept(receipt(1, agents.push, 100));
+  tracker.accept(
+    message(12, {
+      actor_type: "employee",
+      actor_id: agents.push,
+      body: "placeholder-first-reply",
+      at: at(30000 + 250),
+      reply_to_seq: 10,
+    }),
+  );
+  tracker.accept(
+    message(13, {
+      actor_type: "employee",
+      actor_id: agents.push,
+      body: "placeholder-second-reply",
+      at: at(30000 + 900),
+      reply_to_seq: 10,
+    }),
+  );
+  tracker.accept(receipt(1, agents.push, 300, "done"));
+  assert.equal(tracker.summary()[0].seen_p50_ms, null);
+  assert.equal(tracker.summary()[0].reply_p50_ms, null);
+  assert.deepEqual(tracker.summary()[0].reply_ms, [250]);
+
+  const { io } = mock((send) =>
+    populate(
+      (f) => send(f),
+      (mode, n) => (mode === "bridge" ? n * 100 : n * 50),
+      1,
+      20,
+    ),
+  );
+  const gate = (await collect({ ...env, G7_SAMPLES: "20" }, io, ["--gates=2"])).gates[0];
+  assert.equal(gate.status, "pass", gate.error);
+  const [push, , , bridge] = gate.evidence.metrics;
+  assert.equal(push.seen_p50_ms, 500);
+  assert.equal(push.seen_p95_ms, 950);
+  assert.equal(push.p95_ms, 950);
+  assert.equal(push.reply_ms.length, 20);
+  assert.equal(push.reply_p50_ms, 600);
+  assert.equal(push.reply_p95_ms, 1050);
+  assert.equal(bridge.seen_p50_ms, 1000);
+  assert.equal(bridge.seen_p95_ms, 1900);
+  assert.equal(bridge.reply_p50_ms, 1100);
+  assert.equal(bridge.reply_p95_ms, 2000);
+
+  const partial = mock((send) =>
+    populate(
+      (f) => {
+        if (f.data.actor_id === agents.bridge && f.seq > 20) return;
+        send(f);
+      },
+      undefined,
+      1,
+      20,
+    ),
+  );
+  partial.io.timeoutMs = 5;
+  const partialGate = (await collect({ ...env, G7_SAMPLES: "20" }, partial.io, ["--gates=2"]))
+    .gates[0];
+  const partialBridge = partialGate.evidence.metrics[3];
+  assert.equal(partialBridge.reply_ms.length, 1);
+  assert.equal(partialBridge.reply_p50_ms, null);
+  assert.equal(partialBridge.reply_p95_ms, null);
+  assert.equal(partialBridge.seen_p50_ms, null);
+  assert.equal(partialBridge.seen_p95_ms, null);
+});
+
+test("report output flags validate before IO, writeReportFiles writes via mock IO, and CLI writes files", async () => {
+  for (const args of [
+    ["--gates=5", "--json-out="],
+    ["--gates=5", "--markdown-out=   "],
+    ["--gates=5", "--json-out=../outside.json"],
+    ["--gates=5", "--markdown-out=a/../b.md"],
+    ["--gates=5", "--json-out=bad\0.json"],
+    ["--gates=5", "--json-out=scripts/report.json"],
+    ["--gates=5", "--markdown-out=migrations/report.md"],
+    ["--gates=5", "--json-out=apps/api/report.json"],
+    ["--gates=5", "--json-out=/tmp/a.json", "--json-out=/tmp/b.json"],
+    ["--gates=5", "--markdown-out=/tmp/a.md", "--markdown-out=/tmp/b.md"],
+  ]) {
+    const { io, calls } = mock();
+    const res = await collect(env, io, args);
+    assert.equal(res.error, "invalid_options", args.join(" "));
+    assert.equal(calls.length, 0);
+  }
+
+  const { io } = mock((send) => populate(send, undefined, 1, 20));
+  const report = await collect({ ...env, G7_SAMPLES: "20" }, io, [
+    "--skip-reason=slack:no|pipe_workspace",
+    "--json-out=/tmp/g7-report.json",
+    "--markdown-out=/tmp/g7-report.md",
+  ]);
+  const md = renderMarkdownReport(report, { run, generatedAt: "2026-12-15T00:00:00Z" });
+  assert.match(md, /\| Gate \| Name \| Status \| Blocker \/ Error \|/);
+  assert.match(md, /\| slack \| SKIPPED \| no\\\|pipe_workspace \|/);
+  assert.match(
+    md,
+    /\| Mode \| Limit \(ms\) \| Seen p50 \| Seen p95 \| Reply p50 \| Reply p95 \| Done \| Within SLA \|/,
+  );
+  assert.match(md, /\| push \| 10000 \| 9999 \| 9999 \| 10099 \| 10099 \| 20\/20 \| yes \|/);
+  assert.match(md, /awaiting_human_approval/);
+  assert.match(md, /specialist_views/);
+  assert.match(md, /human_approved_by/);
+
+  const writes = [];
+  const dirs = [];
+  writeReportFiles(
+    report,
+    { jsonOut: "/tmp/nested/r.json", markdownOut: "/tmp/nested/r.md", meta: { run } },
+    {
+      mkdirSync: (dir, opts) => dirs.push({ dir, opts }),
+      writeFileSync: (filePath, body, enc) => writes.push({ filePath, body, enc }),
+    },
+  );
+  assert.deepEqual(dirs, [
+    { dir: "/tmp/nested", opts: { recursive: true } },
+    { dir: "/tmp/nested", opts: { recursive: true } },
+  ]);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(JSON.parse(writes[0].body), report);
+  assert.ok(writes[1].body.includes("Gate Summary"));
+
+  const emptyMd = renderMarkdownReport({ ok: false, gates: [], error: "invalid_options" });
+  assert.match(emptyMd, /`invalid_options`/);
+  assert.match(emptyMd, /No gates executed/);
+
+  const dir = mkdtempSync(join(tmpdir(), "g7-cli-out-"));
+  try {
+    const jsonPath = join(dir, "sub", "report.json");
+    const mdPath = join(dir, "sub", "report.md");
+    let stdout = "";
+    try {
+      stdout = execFileSync(
+        process.execPath,
+        [
+          "scripts/g7-staging.mjs",
+          "--gates=5",
+          `--json-out=${jsonPath}`,
+          `--markdown-out=${mdPath}`,
+        ],
+        {
+          env: { ...process.env, G7_OBSERVE: "invalid" },
+          encoding: "utf8",
+        },
+      );
+      assert.fail("expected non-zero exit");
+    } catch (err) {
+      assert.equal(err.status, 1);
+      stdout = err.stdout;
+    }
+    const printed = JSON.parse(stdout);
+    assert.equal(printed.error, "set_G7_OBSERVE");
+    assert.deepEqual(JSON.parse(readFileSync(jsonPath, "utf8")), printed);
+    assert.match(readFileSync(mdPath, "utf8"), /set_G7_OBSERVE/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W0-3 flags validate combinations before any IO", async () => {
+  for (const args of [
+    ["--await-human-approval"],
+    ["--gates=4", "--await-human-approval"],
+    ["--gates=1", "--seed", "--await-human-approval"],
+    ["--gates=4", "--seed", "--await-human-approval", "--await-human-approval"],
+    ["--gates=1", "--verify-specialist"],
+    ["--gates=4", "--seed", "--verify-specialist"],
+    ["--gates=4", "--seed", "--await-human-approval", "--verify-specialist"],
+    ["--gates=4", "--verify-specialist", "--verify-specialist"],
+  ]) {
+    const { io, calls } = mock();
+    const res = await collect(seedEnv, io, args);
+    assert.equal(res.error, "invalid_options", args.join(" "));
+    assert.equal(calls.length, 0);
+  }
+});
+
+function withSpecialistRoutes(baseMock, drafts, opts = {}) {
+  const prev = baseMock.io.override;
+  const base = `/orgs/${org}/rooms/${room}`;
+  const syncCalls = [];
+  baseMock.io.override = (path, options) => {
+    const upstream = prev?.(path, options);
+    if (upstream) return upstream;
+    if (!path.startsWith(`${base}/ops/artifacts/`)) return;
+    const [, key, op, num, action] = path.slice(`${base}/ops/artifacts`.length).split("/");
+    const a = Array.isArray(drafts) ? drafts.find((d) => d.id === key) : drafts[key];
+    if (!a) return;
+    if (op === "sync") {
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers.authorization, `Bearer ${env.G7_HUMAN_TOKEN}`);
+      assert.equal(options.headers["x-employee-id"], undefined);
+      assert.deepEqual(JSON.parse(options.body), {});
+      syncCalls.push(key);
+      if (opts.syncFault === "changed")
+        return json({
+          changed: true,
+          state_vector: "AA==",
+          update: "AAA=",
+          epoch: 0,
+          seq: a.seq,
+        });
+      if (opts.syncFault === "bad_base64")
+        return json({ state_vector: "not-base64!", update: "AAA=", epoch: 0, seq: a.seq });
+      if (opts.syncFault === "stale_seq")
+        return json({ state_vector: "AA==", update: "AAA=", epoch: 0, seq: a.seq - 1 });
+      return json({ state_vector: "AA==", update: "AAA=", epoch: 0, seq: a.seq });
+    }
+    if (op === "versions" && num === "1") {
+      const version = a.versions[0];
+      if (action === "fountain") {
+        if (opts.fountainFault === "leak")
+          return text(`Title: ${a.title}\n\nINT. LEAK\n`, "text/plain");
+        if (!version.approved_by || version.review !== "PASS")
+          return globalThis.Response.json(
+            { error: { code: "APPROVAL_REQUIRED" } },
+            { status: 409 },
+          );
+        if (opts.fountainFault === "wrong_title")
+          return text("Title: placeholder-wrong\n\n", "text/plain");
+        return text(`Title: ${a.title}\n\nINT. PLACEHOLDER 1 - DAY\n`, "text/plain");
+      }
+      if (action === "board") {
+        const missing = opts.boardFault === "missing_image";
+        const cards =
+          opts.boardFault === "empty"
+            ? []
+            : [
+                {
+                  option: "placeholder-1-option",
+                  image: {
+                    artifact_id: id("art", 101),
+                    version: 1,
+                    media_type: "image/png",
+                    ...(missing ? { missing: true } : {}),
+                  },
+                  attachments: [{ artifact_id: id("art", 100), version: 1 }],
+                },
+              ];
+        return json({
+          title: a.title,
+          version: opts.boardFault === "wrong_version" ? { ...version, version: 2 } : version,
+          cards,
+        });
+      }
+      if (action === "calendar") {
+        const status =
+          opts.calendarFault ?? (version.approved_by ? "published" : "draft");
+        return json({
+          title: a.title,
+          version,
+          destination: opts.destinationFault ?? "local",
+          posts: [
+            {
+              region_id: a.regions[0].id,
+              channel: "placeholder-1",
+              scheduled_at: "2020-01-01T00:00:00Z",
+              body: "placeholder-1-post",
+              status,
+              ...(status === "published"
+                ? {
+                    publication: {
+                      region_id: a.regions[0].id,
+                      channel: "placeholder-1",
+                      actor_id: opts.pubActorFault ?? human,
+                    },
+                  }
+                : {}),
+            },
+          ],
+        });
+      }
+    }
+  };
+  return syncCalls;
+}
+
+test("--await-human-approval seeds, verifies sync + negative pre-approval gates, and stops before approve/publish", async () => {
+  const roomMock = seedRoom();
+  const prev = roomMock.io.override;
+  const syncCalls = [];
+  roomMock.io.override = (path, options) => {
+    if (path.endsWith("/sync")) {
+      const key = path.split("/ops/artifacts/")[1].split("/")[0];
+      const draft = roomMock.drafts.find((d) => d.id === key);
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers["x-employee-id"], undefined);
+      assert.deepEqual(JSON.parse(options.body), {});
+      syncCalls.push(key);
+      return json({ state_vector: "AA==", update: "AAA=", epoch: 0, seq: draft.seq });
+    }
+    if (path.endsWith("/versions/1/fountain"))
+      return globalThis.Response.json({ error: { code: "APPROVAL_REQUIRED" } }, { status: 409 });
+    if (path.endsWith("/versions/1/calendar")) {
+      const key = path.split("/ops/artifacts/")[1].split("/")[0];
+      const draft = roomMock.drafts.find((d) => d.id === key);
+      const rows = draft.regions.map((r) => ({ ...JSON.parse(r.text), region_id: r.id }));
+      return json({
+        title: draft.title,
+        version: draft.versions[0],
+        destination: "local",
+        posts: rows.map((r) => ({ ...r, status: "draft" })),
+      });
+    }
+    return prev(path, options);
+  };
+
+  const report = await collect(seedEnv, roomMock.io, [
+    "--gates=4",
+    "--seed",
+    "--await-human-approval",
+  ]);
+  const [gate] = report.gates;
+  assert.equal(report.ok, false);
+  assert.equal(gate.status, "blocked", gate.error ?? report.error);
+  assert.equal(gate.blocker, "awaiting_human_approval");
+  assert.equal(roomMock.approvals.length, 0);
+  assert.equal(roomMock.publications.length, 0);
+  assert.deepEqual(roomMock.releases, Array(6).fill(7));
+  assert.equal(syncCalls.length, 3);
+  assert.equal(gate.evidence.awaiting_human_approval, true);
+  assert.equal(gate.evidence.live_sync_handshake, true);
+  assert.equal(gate.evidence.pre_approval_gate, true);
+  assert.deepEqual(Object.keys(gate.evidence.seeded), ["screenwriting", "design", "content"]);
+  for (const kind of ["screenwriting", "design", "content"]) {
+    assert.equal(gate.evidence[kind], true);
+  }
+  const md = renderMarkdownReport(report);
+  assert.match(md, /\| awaiting_human_approval \| true \|/);
+  assert.match(md, /\| live_sync \| true \|/);
+
+  for (const [faultKind, patch] of [
+    ["seed_pre_approval_fountain", (p) => p.endsWith("/fountain") && text("Title: leaked\n\n", "text/plain")],
+    [
+      "seed_pre_approval_calendar",
+      (p) =>
+        p.endsWith("/calendar") &&
+        json({
+          title: `placeholder-${run}-content`,
+          version: { version: 1, approved_by: null },
+          destination: "local",
+          posts: [{ status: "published" }, { status: "published" }],
+        }),
+    ],
+    [
+      "seed_sync",
+      (p) =>
+        p.endsWith("/sync") &&
+        json({ changed: true, state_vector: "AA==", update: "AAA=", epoch: 0, seq: 3 }),
+    ],
+  ]) {
+    const faulty = seedRoom();
+    const orig = faulty.io.override;
+    faulty.io.override = (path, options) => {
+      const patched = patch(path, options);
+      if (patched) return patched;
+      if (path.endsWith("/sync"))
+        return json({ state_vector: "AA==", update: "AAA=", epoch: 0, seq: 3 });
+      if (path.endsWith("/fountain"))
+        return globalThis.Response.json({ error: { code: "APPROVAL_REQUIRED" } }, { status: 409 });
+      return orig(path, options);
+    };
+    const res = await collect(seedEnv, faulty.io, ["--gates=4", "--seed", "--await-human-approval"]);
+    assert.equal(res.gates[0].status, "failed", faultKind);
+    assert.equal(res.gates[0].error, faultKind);
+    assert.equal(faulty.approvals.length, 0);
+  }
+});
+
+test("--verify-specialist checks live /sync and specialist views and promotes Gate 4 to pass", async () => {
+  const m = mock();
+  const syncCalls = withSpecialistRoutes(m, m.data.details);
+  const report = await collect(env, m.io, ["--gates=4", "--verify-specialist"]);
+  const [gate] = report.gates;
+  assert.equal(report.ok, true, gate.error);
+  assert.equal(gate.status, "pass");
+  assert.equal(gate.blocker, null);
+  assert.equal(syncCalls.length, 3);
+  assert.equal(gate.evidence.live_sync, true);
+  assert.deepEqual(gate.evidence.specialist_views, {
+    screenwriting: true,
+    design: true,
+    content: true,
+  });
+  assert.deepEqual(gate.evidence.human_approved_by, {
+    screenwriting: human,
+    design: human,
+    content: human,
+  });
+  const md = renderMarkdownReport(report);
+  assert.match(md, /\| 4 \| collaboration \| pass \| - \|/);
+  assert.match(md, /\| specialist_views \| screenwriting=true, design=true, content=true \|/);
+  assert.match(md, new RegExp(`screenwriting=${human}`));
+
+  for (const [faultOpts, expectedError] of [
+    [{ syncFault: "changed" }, "screenwriting_live_sync"],
+    [{ syncFault: "bad_base64" }, "screenwriting_live_sync"],
+    [{ syncFault: "stale_seq" }, "screenwriting_live_sync"],
+    [{ fountainFault: "wrong_title" }, "screenwriting_view"],
+    [{ boardFault: "missing_image" }, "design_view"],
+    [{ boardFault: "empty" }, "design_view"],
+    [{ boardFault: "wrong_version" }, "design_view"],
+    [{ calendarFault: "approved" }, "content_view"],
+    [{ destinationFault: "remote" }, "content_view"],
+    [{ pubActorFault: agents.push }, "content_view"],
+  ]) {
+    const bad = mock();
+    withSpecialistRoutes(bad, bad.data.details, faultOpts);
+    const failed = await collect(env, bad.io, ["--gates=4", "--verify-specialist"]);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.gates[0].status, "failed");
+    assert.equal(failed.gates[0].error, expectedError, JSON.stringify(faultOpts));
+    assert.equal(failed.gates[0].evidence.live_sync, undefined);
   }
 });

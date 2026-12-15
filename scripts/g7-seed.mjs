@@ -8,6 +8,15 @@ const pixels = [
 const uuid = (s) =>
   typeof s === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(s);
 const identity = (actor) => (actor.id ? { "x-employee-id": actor.id } : {});
+function isBase64(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length % 4 !== 0) return false;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return false;
+  try {
+    return globalThis.atob(value).length > 0;
+  } catch {
+    return false;
+  }
+}
 
 async function fixtures(type, authors, human, upload) {
   const edits = [];
@@ -182,6 +191,60 @@ export async function seedSpecialist(c, type, { get, request, check, id, sameAut
       reviewed.comment === comment,
     "seed_review",
   );
+  if (c.awaitHumanApproval) {
+    const sync = await post(human, `${path}/sync`, {});
+    check(
+      sync.changed !== true &&
+        sync.reset !== true &&
+        Number.isSafeInteger(sync.seq) &&
+        sync.seq === artifact.seq + edits.length &&
+        (sync.epoch === undefined || (Number.isSafeInteger(sync.epoch) && sync.epoch >= 0)) &&
+        isBase64(sync.state_vector) &&
+        isBase64(sync.update),
+      "seed_sync",
+    );
+    if (type === "screenwriting") {
+      const signal = AbortSignal.timeout(10000);
+      let response;
+      try {
+        response = await request(`${c.api}${revision}/fountain`, {
+          method: "GET",
+          redirect: "error",
+          signal,
+          cache: "no-store",
+          headers: {
+            authorization: `Bearer ${c.human}`,
+            accept: "text/plain, application/json",
+          },
+        });
+      } catch (error) {
+        check(
+          false,
+          signal.aborted || error?.name === "TimeoutError"
+            ? "request_timeout"
+            : "request_or_decode_error",
+        );
+      }
+      check(!response.redirected && response.status === 409, "seed_pre_approval_fountain");
+      if (response.headers.get("content-type")?.split(";")[0] === "application/json") {
+        const errBody = await response.json().catch(() => null);
+        check(errBody?.error?.code === "APPROVAL_REQUIRED", "seed_pre_approval_fountain");
+      }
+    } else if (type === "content") {
+      const view = await get(`${revision}/calendar`, c.human);
+      check(
+        view.title === title &&
+          view.destination === "local" &&
+          view.version?.version === 1 &&
+          view.version?.approved_by === null &&
+          Array.isArray(view.posts) &&
+          view.posts.length === 2 &&
+          view.posts.every((p) => p.status === "draft" && !p.publication),
+        "seed_pre_approval_calendar",
+      );
+    }
+    return artifact.id;
+  }
   const { version: approved } = await post(human, `${revision}/approve`, { sha256 });
   check(
     matches(approved) &&
