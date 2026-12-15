@@ -1,5 +1,6 @@
 import {
   CheckCircle2,
+  Download,
   GitMerge,
   GitPullRequest,
   Search,
@@ -11,14 +12,19 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ApiError,
+  IMMUTABLE_AUDIT_CATEGORIES,
   approveAndMergeArtifact,
   approveArtifact,
   errorText,
+  exportImmutableAuditCsv,
   fetchArtifactContent,
   listAllTaskDetails,
   listAuditEntries,
+  listImmutableAuditLogs,
   sendTaskCommand,
   type AuditEntry,
+  type ImmutableAuditCategory,
+  type ImmutableAuditEntry,
   type TaskDetailResponse,
 } from "../api/kumiro";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
@@ -549,64 +555,347 @@ export function ApprovalsPage() {
 
 /* ---------- /app/audit ---------- */
 
+export interface AuditCsvRow {
+  id: string;
+  timestamp: string;
+  seq?: number | null;
+  category?: string;
+  actor_type: string;
+  actor_name: string;
+  action: string;
+  target: string;
+  outcome: string;
+  entry_hash?: string;
+  metadata: string;
+}
+
+const CATEGORY_ACTION_PATTERNS: Record<ImmutableAuditCategory, RegExp> = {
+  "auth.login": /auth|login|session|totp|2fa/i,
+  "token.issue": /token\.issue|join_code|join\.issue|pat/i,
+  "token.revoke": /token\.revoke|join\.revoke|revok/i,
+  "token.rotate": /token\.rotate|rotate/i,
+  "role.change": /role/i,
+  "task.approval": /approv|merge/i,
+  "data.export": /export/i,
+  "privacy.delete": /privacy|delet|retention/i,
+  "billing.event": /billing|seat|plan|checkout/i,
+};
+
+export function matchesAuditCategory(
+  category: string | undefined,
+  action: string,
+  filter: string,
+): boolean {
+  if (!filter || filter === "all") return true;
+  if (category && category === filter) return true;
+  if (action === filter) return true;
+  const pattern = CATEGORY_ACTION_PATTERNS[filter as ImmutableAuditCategory];
+  return pattern ? pattern.test(action) : false;
+}
+
+function escapeCsvCell(value: unknown): string {
+  let str = String(value ?? "");
+  if (/^\s*[=+@-]/.test(str) || /^[\t\r\n]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replaceAll('"', '""')}"`;
+}
+
+export function buildAuditCsv(rows: readonly AuditCsvRow[]): string {
+  const headers = [
+    "id",
+    "timestamp",
+    "seq",
+    "category",
+    "actor_type",
+    "actor_name",
+    "action",
+    "target",
+    "outcome",
+    "entry_hash",
+    "metadata",
+  ];
+  const lines = [
+    headers.join(","),
+    ...rows.map((r) =>
+      [
+        r.id,
+        r.timestamp,
+        r.seq ?? "",
+        r.category ?? "",
+        r.actor_type,
+        r.actor_name,
+        r.action,
+        r.target,
+        r.outcome,
+        r.entry_hash ?? "",
+        r.metadata,
+      ]
+        .map(escapeCsvCell)
+        .join(","),
+    ),
+  ];
+  return lines.join("\r\n") + "\r\n";
+}
+
+export function triggerFileDownload(
+  filename: string,
+  content: string,
+  mimeType = "text/csv;charset=utf-8",
+): boolean {
+  if (typeof document === "undefined" || typeof URL === "undefined") return false;
+  if (typeof URL.createObjectURL !== "function") return false;
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a") as HTMLAnchorElement & { remove?: () => void };
+  link.href = url;
+  link.download = filename;
+  if (document.body && typeof document.body.appendChild === "function") {
+    document.body.appendChild(link);
+  }
+  if (typeof link.click === "function" && link.click.length === 0) {
+    link.click();
+  }
+  if (typeof link.remove === "function") {
+    link.remove();
+  } else if (document.body && typeof document.body.removeChild === "function") {
+    document.body.removeChild(link);
+  }
+  if (typeof URL.revokeObjectURL === "function") {
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  return true;
+}
+
+export function triggerCsvDownload(filename: string, csvText: string): boolean {
+  return triggerFileDownload(filename, csvText, "text/csv;charset=utf-8");
+}
+
+function mapImmutableToRow(e: ImmutableAuditEntry): AuditCsvRow {
+  const actorType: AuditEntry["actor_type"] =
+    e.actor_type === "employee" ? "agent" : e.actor_type === "human" ? "human" : "system";
+  return {
+    id: e.id,
+    timestamp: e.created_at,
+    seq: e.seq,
+    category: e.category,
+    actor_type: actorType,
+    actor_name: e.actor_id,
+    action: e.action,
+    target: [e.target_type, e.target_id].filter(Boolean).join(" · "),
+    outcome: /deny|denied|block|fail/i.test(e.action) ? "blocked" : "allowed",
+    entry_hash: e.entry_hash,
+    metadata: e.metadata_json && e.metadata_json !== "{}" ? e.metadata_json : "",
+  };
+}
+
 export function AuditPage() {
   const { orgId } = useConsole();
   const { t } = useI18n();
+  const { pushToast } = useToast();
   const [entries, setEntries] = useState<AuditEntry[]>([]);
+  const [immutableEntries, setImmutableEntries] = useState<ImmutableAuditEntry[]>([]);
+  const [immutableStatus, setImmutableStatus] = useState<
+    "loading" | "enabled" | "disabled" | "error"
+  >("loading");
+  const [chainValid, setChainValid] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [query, setQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<"all" | ImmutableAuditCategory>("all");
   const [outcomeFilter, setOutcomeFilter] = useState<"all" | "allowed" | "blocked" | "tripped">(
     "all",
   );
 
   useEffect(() => {
     if (!orgId) return;
+    let active = true;
     setLoading(true);
+    setImmutableStatus("loading");
     document.title = "Audit Log · Kumiro Console";
-    void listAuditEntries(orgId)
-      .then(setEntries)
-      .finally(() => setLoading(false));
+    void Promise.allSettled([
+      listAuditEntries(orgId),
+      listImmutableAuditLogs(orgId, { limit: 100 }),
+    ])
+      .then(([auditRes, immRes]) => {
+        if (!active) return;
+        if (auditRes.status === "fulfilled") {
+          setEntries(auditRes.value);
+        } else {
+          setEntries([]);
+        }
+        if (immRes.status === "fulfilled") {
+          setImmutableEntries(immRes.value.items);
+          setChainValid(immRes.value.chain_valid ?? null);
+          setImmutableStatus("enabled");
+        } else if (immRes.reason instanceof ApiError && immRes.reason.status === 404) {
+          setImmutableEntries([]);
+          setChainValid(null);
+          setImmutableStatus("disabled");
+        } else {
+          setImmutableEntries([]);
+          setChainValid(null);
+          setImmutableStatus("error");
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [orgId]);
+
+  const handleCategoryChange = async (nextCategory: "all" | ImmutableAuditCategory) => {
+    setCategoryFilter(nextCategory);
+    if (!orgId || immutableStatus !== "enabled") return;
+    try {
+      const res = await listImmutableAuditLogs(orgId, {
+        category: nextCategory === "all" ? undefined : nextCategory,
+        limit: 100,
+      });
+      setImmutableEntries(res.items);
+      setChainValid(res.chain_valid ?? null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setImmutableStatus("disabled");
+        setImmutableEntries([]);
+      }
+    }
+  };
+
+  const mergedRows = useMemo<AuditCsvRow[]>(() => {
+    const immRows = immutableEntries.map(mapImmutableToRow);
+    const seen = new Set(immRows.map((r) => r.id));
+    const stdRows: AuditCsvRow[] = entries
+      .filter((e) => !seen.has(e.id))
+      .map((e) => ({
+        id: e.id,
+        timestamp: e.timestamp,
+        seq: null,
+        category: undefined,
+        actor_type: e.actor_type,
+        actor_name: e.actor_name,
+        action: e.action,
+        target: e.target,
+        outcome: e.outcome,
+        metadata: e.metadata,
+      }));
+    return [...immRows, ...stdRows].sort((a, b) =>
+      a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0,
+    );
+  }, [entries, immutableEntries]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return entries.filter((item) => {
+    return mergedRows.filter((item) => {
       if (outcomeFilter !== "all" && item.outcome !== outcomeFilter) return false;
+      if (!matchesAuditCategory(item.category, item.action, categoryFilter)) return false;
       if (!q) return true;
       return (
         item.actor_name.toLowerCase().includes(q) ||
         item.action.toLowerCase().includes(q) ||
         item.target.toLowerCase().includes(q) ||
+        (item.category ?? "").toLowerCase().includes(q) ||
         item.metadata.toLowerCase().includes(q)
       );
     });
-  }, [entries, outcomeFilter, query]);
+  }, [categoryFilter, mergedRows, outcomeFilter, query]);
+
+  const handleExportCsv = async () => {
+    if (!orgId || exporting) return;
+    setExporting(true);
+    try {
+      if (immutableStatus === "enabled") {
+        try {
+          const { filename, csv } = await exportImmutableAuditCsv(orgId, {
+            category: categoryFilter === "all" ? undefined : categoryFilter,
+          });
+          triggerCsvDownload(filename, csv);
+          pushToast({ tone: "success", title: "Immutable audit CSV exported" });
+          return;
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 404)) {
+            throw err;
+          }
+          setImmutableStatus("disabled");
+        }
+      }
+      const csv = buildAuditCsv(filtered);
+      triggerCsvDownload(`kumiro-audit-${orgId}.csv`, csv);
+      pushToast({ tone: "success", title: "Audit CSV exported" });
+    } catch (err) {
+      pushToast({
+        tone: "error",
+        title: "Could not export CSV",
+        description: errorText(err, "Try again."),
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-            {t.console.nav.audit}
-          </h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+              {t.console.nav.audit}
+            </h1>
+            {immutableStatus === "enabled" && (
+              <Badge tone={chainValid === false ? "danger" : "success"}>
+                {chainValid === false ? "Hash chain mismatch" : "Immutable hash chain"}
+              </Badge>
+            )}
+            {immutableStatus === "disabled" && (
+              <Badge tone="neutral">Immutable log: Not enabled on this workspace</Badge>
+            )}
+          </div>
           <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
             Append-only log of agent leases, join codes, merges, and circuit breaker trips.
           </p>
         </div>
+
+        <button
+          type="button"
+          disabled={loading || exporting}
+          onClick={() => void handleExportCsv()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
+        >
+          <Download className="h-4 w-4 text-[var(--k-accent)]" />
+          {exporting ? "Exporting…" : "Export CSV"}
+        </button>
       </div>
 
       <div className="mt-5 flex flex-wrap items-center gap-3">
-        <div className="relative min-w-[220px] flex-1">
+        <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-text-muted)]" />
           <input
             type="text"
+            aria-label="Filter audit events"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter by actor, action, target, or metadata…"
             className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2 pr-3.5 pl-10 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
           />
         </div>
-        <div className="flex gap-1.5">
+        <select
+          aria-label="Filter by audit category"
+          value={categoryFilter}
+          onChange={(e) =>
+            void handleCategoryChange(e.target.value as "all" | ImmutableAuditCategory)
+          }
+          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:w-auto"
+        >
+          <option value="all">All categories</option>
+          {IMMUTABLE_AUDIT_CATEGORIES.map((cat) => (
+            <option key={cat} value={cat}>
+              {cat}
+            </option>
+          ))}
+        </select>
+        <div className="flex flex-wrap gap-1.5">
           {(["all", "allowed", "blocked", "tripped"] as const).map((o) => (
             <button
               key={o}
@@ -650,7 +939,9 @@ export function AuditPage() {
                   {filtered.map((row) => (
                     <tr key={row.id} className="border-b border-[var(--k-border)] last:border-b-0">
                       <td className="px-4 py-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                        {new Date(row.timestamp).toLocaleTimeString()}
+                        {Number.isNaN(Date.parse(row.timestamp))
+                          ? row.timestamp || "—"
+                          : new Date(row.timestamp).toLocaleTimeString()}
                       </td>
                       <td className="px-4 py-3">
                         <span className="inline-flex items-center gap-2">
@@ -666,10 +957,16 @@ export function AuditPage() {
                         </span>
                       </td>
                       <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-accent)]">
-                        {row.action}
+                        <div>{row.action}</div>
+                        {row.category && (
+                          <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
+                            {row.seq !== null && row.seq !== undefined ? `#${row.seq} · ` : ""}
+                            {row.category}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-text-secondary)]">
-                        {row.target}
+                        {row.target || "—"}
                       </td>
                       <td className="px-4 py-3">
                         <Badge
@@ -685,6 +982,11 @@ export function AuditPage() {
                         </Badge>
                       </td>
                       <td className="px-4 py-3 text-[12.5px] text-[var(--k-text-muted)]">
+                        {row.entry_hash && (
+                          <span className="mr-2 font-mono text-[11px] text-[var(--k-text-secondary)]">
+                            sha:{row.entry_hash.slice(0, 10)}
+                          </span>
+                        )}
                         {row.metadata}
                       </td>
                     </tr>

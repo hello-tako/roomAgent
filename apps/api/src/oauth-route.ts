@@ -13,6 +13,7 @@
 //             -> explicit link of this provider identity to the signed-in user, then session
 //      Each POST consumes the pending sign-in exactly once.
 import type { Context, Hono } from "hono";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import { bumped, digest } from "./platform-control";
@@ -370,6 +371,15 @@ async function linkAndIssue(
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
+  await recordSensitiveAuditIfEnabled(c.env, {
+    orgId: workspaceId,
+    actorType: "human",
+    actorId: userId,
+    category: "auth.login",
+    action: "oauth.session",
+    targetType: "session",
+    targetId: issued.sessionId,
+  });
   c.header("cache-control", "no-store");
   c.header("set-cookie", humanSessionCookie(workspaceId, issued.token), { append: true });
   return c.json(
@@ -466,6 +476,15 @@ async function switchWorkspace(c: Ctx) {
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
+  await recordSensitiveAuditIfEnabled(c.env, {
+    orgId: targetOrgId,
+    actorType: "human",
+    actorId: verified.userId,
+    category: "auth.login",
+    action: "oauth.workspace_switch",
+    targetType: "session",
+    targetId: issued.sessionId,
+  });
   c.header("cache-control", "no-store");
   c.header(
     "set-cookie",

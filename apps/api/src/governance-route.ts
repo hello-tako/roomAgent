@@ -2,6 +2,7 @@ import type { GovernanceResult } from "@ai-company/artifact";
 import { isId, isReviewResult } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -65,6 +66,18 @@ async function submit(
       : kind === "final"
         ? await stub.finalize(actor)
         : await stub.securityApprove(actor);
+  if (result.decision === "ALLOW" && !result.duplicate) {
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId,
+      actorType: session.actorType,
+      actorId: session.actorId,
+      category: "task.approval",
+      action: `artifact.${kind}`,
+      targetType: "artifact",
+      targetId: artifactId,
+      metadata: { version: parsed.version, result: result.result },
+    });
+  }
   return governanceResponse(c, requestId, result);
 }
 
