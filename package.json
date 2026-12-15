@@ -10,7 +10,7 @@
   "scripts": {
     "demo:local": "node scripts/demo-local.mjs",
     "typecheck": "pnpm -r --if-present typecheck",
-    "test": "pnpm -r --if-present test",
+    "test": "pnpm -r --if-present test && node --test scripts/test-g7-staging.mjs",
     "test:operator": "node --test handoff/c1-a2/operator/*.test.mjs",
     "lint": "eslint .",
     "format": "prettier --check .",
