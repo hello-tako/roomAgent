@@ -30,4 +30,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 
 ## Bảng đăng ký Flag cho Đợt W1–W8 (tất cả mặc định `"0"` / OFF)
 
-_(Được bổ sung khi bắt đầu từng Đợt W1–W8 trước khi code tính năng tương ứng.)_
+| Flag                             | Đợt | Phạm vi              | Mặc định Prod | Mô tả                                                                                                         |
+| -------------------------------- | --- | -------------------- | ------------- | ------------------------------------------------------------------------------------------------------------- |
+| `W1_OBSERVABILITY_ADMIN_ENABLED` | W1  | API Worker / Admin   | `"0"`         | Thu thập metric độ trễ/5xx/DO theo phút, mở `/admin/w1/telemetry` & cảnh báo webhook cho owner.               |
+| `W1_RATE_LIMIT_ENABLED`          | W1  | API Worker / Admin   | `"0"`         | Bật giới hạn tốc độ theo org/token/IP (trả 429 kèm `Retry-After`) và bảng điều khiển `/admin/w1/rate-limits`. |
+| `W1_IMMUTABLE_AUDIT_ENABLED`     | W1  | API Worker / Console | `"0"`         | Ghi và truy vấn `org_immutable_audit_logs` bất biến dạng hash-chain + xuất CSV.                               |
+| `W1_PRIVACY_LIFECYCLE_ENABLED`   | W1  | API Worker / Console | `"0"`         | Mở xuất dữ liệu org (JSON+manifest), xoá org có hàng chờ 7 ngày, và cấu hình retention (APPI/GDPR).           |
+| `W1_SECURITY_HARDENING_ENABLED`  | W1  | API Worker           | `"0"`         | Bật xoay vòng token, phiên HttpOnly cookie kèm CSRF check, và 2FA TOTP RFC 6238 cho tài khoản người.          |
