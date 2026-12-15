@@ -20,7 +20,7 @@ for (const width of [375, 390, 430, 1280])
   test(`V7 room and onboarding at ${width}px`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 844 });
     const errors: string[] = [];
-    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("pageerror", (e) => errors.push(e.stack ?? e.message));
     await page.routeWebSocket(/\/socket/, (ws) =>
       ws.onMessage(() =>
         ws.send(
@@ -61,6 +61,8 @@ for (const width of [375, 390, 430, 1280])
         data: { actor_type: "employee", actor_id: employee, body: "Chào buổi sáng", at: now },
       },
     ];
+    let taskStatus = "WORKING";
+    let denyMove = true;
     await page.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -115,13 +117,22 @@ for (const width of [375, 390, 430, 1280])
         events.push(event);
         return respond({ event, duplicate: false });
       }
+      if (path.endsWith("/ops/board/placeholder-task")) {
+        if (denyMove)
+          return route.fulfill({
+            status: 403,
+            json: { error: { code: "FORBIDDEN", message: "Room role cannot move this task" } },
+          });
+        taskStatus = request.postDataJSON().status;
+        return respond({ task_id: "placeholder-task", status: taskStatus });
+      }
       if (path.endsWith("/ops/board"))
         return respond({
           tasks: [
             {
               task_id: "placeholder-task",
               title: "Phác thảo bìa",
-              status: "WORKING",
+              status: taskStatus,
               rank: 1,
               assignee_id: employee,
               due_at: now,
@@ -213,11 +224,37 @@ for (const width of [375, 390, 430, 1280])
     await page.locator("#chat button[type=submit]").click();
     await expect.poll(() => events.length).toBe(2);
     await expect(page.locator("#chat")).toContainText("Hẹn gặp lại");
+    await page.locator("#chat textarea").fill("Draft stays here");
+    if (width < 900) {
+      await page.locator(".tabs button").nth(1).click();
+      await page.locator(".tabs button").nth(0).click();
+    }
+    await expect(page.locator("#chat textarea")).toHaveValue("Draft stays here");
+    await page.locator("#chat textarea").fill("");
     await switchLanguage("en");
     await expect(page.getByTestId("error-boundary")).toHaveCount(0);
     if (width < 900) await page.locator(".tabs button").nth(1).click();
     await expect(page.locator("#tasks")).toContainText("Phác thảo bìa");
     await capture("board-en");
+    const move = page.getByRole("combobox", { name: "Move Phác thảo bìa", exact: true });
+    await expect(page.getByRole("region", { name: "BLOCKED", exact: true })).toBeVisible();
+    await move.selectOption("REVIEW");
+    await expect(page.getByRole("alert")).toContainText("Room role cannot move this task");
+    await expect(move).toHaveValue("WORKING");
+    if (width >= 900) {
+      await page
+        .locator(".v8-board-card")
+        .filter({ hasText: "Phác thảo bìa" })
+        .dragTo(page.getByRole("region", { name: "REVIEW", exact: true }));
+      await expect(move).toHaveValue("WORKING");
+    }
+    denyMove = false;
+    await move.selectOption("REVIEW");
+    await expect(move).toHaveValue("REVIEW");
+    await capture("board-confirmed");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(page.locator("#tasks")).toContainText("Phác thảo bìa");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     if (width < 900) await page.locator(".tabs button").nth(2).click();
     await expect(page.locator("#artifacts")).toContainText(artifact.title);
     await page.locator(".review .start").click();
@@ -244,5 +281,7 @@ for (const width of [375, 390, 430, 1280])
       "https://t.me/placeholder_room_bot",
     );
     await capture("telegram");
+    await page.goto(roomPath + "/classic");
+    await expect(page.locator(".notranslate.v8-console")).toHaveAttribute("translate", "no");
     expect(errors).toEqual([]);
   });

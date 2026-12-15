@@ -4,6 +4,9 @@ import { listRoomEvents, postRoomMessage, requestJson, type RoomEvent } from "..
 import type { StoredSession } from "../api/session";
 import { RoomMarkdown } from "../console/RoomMarkdown";
 import { useRoomSocket } from "../console/useRoomSocket";
+import { TaskBoard } from "../shared/TaskBoard";
+import { AgentState, StateIllustration } from "../shared/motion/AgentState";
+import { AgentLogo, resolveAgentBrandId } from "../shared/agent-logos";
 import { type Detail, roomPath, useAction, useRead, useText } from "./common";
 import Artifacts, { useArtifacts } from "./Artifacts";
 
@@ -38,6 +41,9 @@ export default function Room({
   const [tab, select] = useState(0);
   const [draft, edit] = useState("");
   const [messages, setMessages] = useState<RoomEvent[]>([]);
+  const following = useRef(true);
+  const newIds = useRef(new Set<number>());
+  const [unread, setUnread] = useState(false);
   const log = useRef<HTMLDivElement>(null);
   const send = useAction();
   const history = useRead(() => listRoomEvents(orgId, room.id, Math.max(0, detail.head_seq - 75)));
@@ -47,7 +53,12 @@ export default function Room({
     enabled: !!history.data,
     lastSeq: history.data?.head_seq ?? 0,
     onEvents(events) {
+      events.forEach((e) => {
+        if (e.type === "message.created" && !messages.some((old) => old.seq === e.seq))
+          newIds.current.add(e.seq);
+      });
       merge(events);
+      if (!following.current) setUnread(true);
       if (events.some((e) => /^(member|agent)\./.test(e.type))) refresh();
       if (events.some((e) => e.type.startsWith("board."))) board.refresh();
       if (events.some((e) => e.type.startsWith("artifact."))) artifacts.refresh();
@@ -83,17 +94,6 @@ export default function Room({
   }, []);
   const tasks = board.data?.tasks ?? [];
   const done = tasks.filter((x) => x.status === "COMPLETED").length;
-  const change = useAction();
-  const moves: Record<string, string[]> = {
-    QUEUED: ["DELIVERED"],
-    DELIVERED: ["ACKNOWLEDGED"],
-    ACKNOWLEDGED: ["WORKING"],
-    WORKING: ["REVIEW"],
-    REVIEW: ["APPROVED", "REVISION"],
-    REVISION: ["WORKING"],
-    APPROVED: ["COMPLETED"],
-    PAUSED: ["QUEUED"],
-  };
   const labels: Record<string, string> = {
     CREATED: t("Mới tạo", "Created"),
     DELIVERED: t("Đã giao", "Delivered"),
@@ -131,7 +131,8 @@ export default function Room({
       history.refresh();
   }, [detail.head_seq, live]);
   useEffect(() => {
-    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+    if (log.current && following.current && tab === 0)
+      log.current.scrollTop = log.current.scrollHeight;
   }, [messages.at(-1)?.seq, tab]);
   return (
     <section id="room">
@@ -156,17 +157,36 @@ export default function Room({
           const working = p && p.state !== "offline" && !!p.active_work_count;
           return (
             <div key={m.employee_id} className="arrival">
-              <div className={i % 2 ? "avatar wave" : "avatar"}>{m.display_name[0]}</div>
+              <div className={i % 2 ? "avatar wave" : "avatar"}>
+                <AgentLogo id={resolveAgentBrandId(m.display_name)} size={22} />
+              </div>
               <div>
                 <b>{m.display_name}</b>
                 <small className={working ? "busy" : p?.state === "online" ? "live" : ""}>
-                  {working
-                    ? labels.WORKING
-                    : p?.state === "online"
-                      ? t("Trực tuyến", "Online")
-                      : p?.state === "offline"
-                        ? t("Ngoại tuyến", "Offline")
-                        : (p?.state ?? "—")}
+                  {p ? (
+                    <AgentState
+                      state={
+                        working
+                          ? "working"
+                          : p.state === "online"
+                            ? "online"
+                            : p.state === "offline"
+                              ? "offline"
+                              : "idle"
+                      }
+                      label={
+                        working
+                          ? labels.WORKING!
+                          : p.state === "online"
+                            ? t("Trực tuyến", "Online")
+                            : p.state === "offline"
+                              ? t("Ngoại tuyến", "Offline")
+                              : p.state
+                      }
+                    />
+                  ) : (
+                    "—"
+                  )}
                 </small>
                 {last && (
                   <small>
@@ -204,15 +224,42 @@ export default function Room({
                 : t("Đang kết nối…", "Connecting…")}
           </small>
           {history.notice}
-          <div role="log" aria-label={tabs[0]} ref={log}>
+          {unread && (
+            <button
+              className="v8-new-messages"
+              onClick={() => {
+                following.current = true;
+                setUnread(false);
+                if (log.current) log.current.scrollTop = log.current.scrollHeight;
+              }}
+            >
+              {t("Tin nhắn mới ↓", "New messages ↓")}
+            </button>
+          )}
+          <div
+            role="log"
+            aria-label={tabs[0]}
+            ref={log}
+            onScroll={(event) => {
+              const node = event.currentTarget;
+              following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+              if (following.current) setUnread(false);
+            }}
+          >
             {history.data && !messages.length && (
-              <p>{t("Bắt đầu cuộc trò chuyện.", "Start a conversation.")}</p>
+              <p>
+                <StateIllustration kind="empty-room" />
+                {t("Bắt đầu cuộc trò chuyện.", "Start a conversation.")}
+              </p>
             )}
             {messages.map((e) => {
               const sender = e.actor_name || name(e.actor_id);
               const readers = seen.filter((d) => d.seq === e.seq).map((d) => name(d.employee_id));
               return (
-                <div key={e.seq} className="message">
+                <div
+                  key={e.seq}
+                  className={newIds.current.has(e.seq) ? "message v8-live-message" : "message"}
+                >
                   <div className={e.actor_type === "human" ? "avatar me" : "avatar"}>
                     {sender[0]}
                   </div>
@@ -272,54 +319,21 @@ export default function Room({
             </small>
           </h2>
           {board.notice}
-          {change.notice}
           {board.data?.next_offset && <small>{t("100 việc đầu tiên", "First 100 tasks")}</small>}
           {!!tasks.length && <progress value={done} max={tasks.length} />}
           {board.data && !tasks.length && <p>{t("Chưa có việc", "No tasks yet")}</p>}
-          {tasks.map((task) => (
-            <div className="row" key={task.task_id}>
-              <div>
-                <b>{task.title}</b>
-                <small>
-                  {name(task.human_id || task.assignee_id || "—")}{" "}
-                  {task.due_at && `· ${t("Hạn", "Due")} ${new Date(task.due_at).toLocaleString()}`}
-                </small>
-              </div>
-              <small
-                className={
-                  task.status === "WORKING" ? "busy" : task.status === "COMPLETED" ? "live" : ""
-                }
-              >
-                {task.blocked_by.length ? (
-                  labels.BLOCKED
-                ) : moves[task.status] ? (
-                  <select
-                    aria-label={task.title}
-                    disabled={change.busy}
-                    value={task.status}
-                    onChange={(e) => {
-                      const status = e.target.value;
-                      void change.run(async () => {
-                        await requestJson(`${ops}/board/${encodeURIComponent(task.task_id)}`, {
-                          method: "PUT",
-                          body: { status },
-                        });
-                        board.refresh();
-                      });
-                    }}
-                  >
-                    {[task.status, ...moves[task.status]!].map((s) => (
-                      <option key={s} value={s}>
-                        {labels[s]}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  (labels[task.status] ?? task.status)
-                )}
-              </small>
-            </div>
-          ))}
+          <TaskBoard
+            tasks={tasks.map((task) => ({ ...task, id: task.task_id }))}
+            limit={!!board.data?.next_offset}
+            move={async (task, status) => {
+              const result = await requestJson<{ status: string }>(
+                ops + "/board/" + encodeURIComponent(task.id),
+                { method: "PUT", body: { status } },
+              );
+              board.refresh();
+              return result.status;
+            }}
+          />
         </article>
         <article id="artifacts" data-active={tab === 2}>
           <Artifacts base={ops + "/artifacts"} user={user.id} list={artifacts} />

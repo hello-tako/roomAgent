@@ -68,6 +68,7 @@ import {
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
+import { AgentState } from "../shared/motion/AgentState";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 import { RoomEventCard } from "./RoomEventCard";
@@ -758,7 +759,19 @@ export function RoomPage() {
                                     : "bg-[var(--k-text-muted)]/50"
                             }`}
                           />
-                          <span>{memberPresence}</span>
+                          <AgentState
+                            state={
+                              memberPresence === "offline"
+                                ? "offline"
+                                : (detail.presence.find((p) => p.employee_id === member.employee_id)
+                                      ?.active_work_count ?? 0) > 0
+                                  ? "working"
+                                  : memberPresence === "online"
+                                    ? "online"
+                                    : "idle"
+                            }
+                            label={memberPresence}
+                          />
                           {deliveryMode && (
                             <span className="rounded bg-[var(--k-bg-elevated)] px-1 text-[9.5px]">
                               {deliveryMode === "manual" ? "Replies when opened" : deliveryMode}

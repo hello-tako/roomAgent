@@ -1,4 +1,4 @@
-import { LazyMotion, domAnimation, m, MotionConfig } from "motion/react";
+import { LazyMotion, domMax, m, MotionConfig } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { motionVariants, useReducedMotion } from "./tokens";
 import "./motion.css";
@@ -6,7 +6,7 @@ import "./motion.css";
 export function MotionProvider({ children }: { children: ReactNode }) {
   return (
     <MotionConfig reducedMotion="user">
-      <LazyMotion features={domAnimation}>{children}</LazyMotion>
+      <LazyMotion features={domMax}>{children}</LazyMotion>
     </MotionConfig>
   );
 }

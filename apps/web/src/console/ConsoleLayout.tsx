@@ -51,6 +51,8 @@ import {
 import { KumiroLogoMark, KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
+import { PageTransition } from "../shared/motion/PageTransition";
+import "../shared/task-board.css";
 import { useTheme } from "../shared/theme";
 import { Badge, KeyboardShortcutsModal, Modal, SkeletonRows, useToast } from "../shared/ui";
 
@@ -431,10 +433,13 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
 
   return (
     <ConsoleContext.Provider value={ctxValue}>
-      <div className="flex min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
+      <div
+        translate="no"
+        className="notranslate v8-console flex min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]"
+      >
         {/* Desktop Sidebar */}
         <aside
-          className={`hidden shrink-0 border-r border-[var(--k-border)] bg-[var(--k-bg-elevated)] transition-[width] duration-200 lg:block ${
+          className={`hidden shrink-0 border-r border-[var(--k-border)] bg-[var(--k-bg-elevated)] lg:block ${
             collapsed ? "w-16" : "w-60"
           }`}
         >
@@ -660,7 +665,9 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
           </header>
 
           {/* Route Outlet */}
-          <main className="min-w-0 flex-1">{children ?? <Outlet />}</main>
+          <main className="v8-console min-w-0 flex-1">
+            <PageTransition>{children ?? <Outlet />}</PageTransition>
+          </main>
         </div>
       </div>
 

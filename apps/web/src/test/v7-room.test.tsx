@@ -27,6 +27,7 @@ class Host extends EventTarget {
   nodeType = 1;
   ownerDocument = document;
   attributes: Record<string, string> = {};
+  style: Record<string, unknown> = {};
   children: Host[] = [];
   textContent = "";
   constructor(readonly tagName: string) {
@@ -86,6 +87,7 @@ beforeEach(() => {
     Object.assign(new EventTarget(), {
       documentElement: {},
       createElement: (tag: string) => new Host(tag),
+      createElementNS: (_ns: string, tag: string) => new Host(tag),
       createTextNode: (text: string) =>
         Object.assign(new Host("#text"), { nodeType: 3, textContent: text }),
     }),

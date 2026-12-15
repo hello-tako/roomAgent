@@ -8,6 +8,9 @@
   outline: 2px solid var(--k-accent, #afa8ff);
   outline-offset: 3px;
 }
+.k-skeleton {
+  animation: none;
+}
 .v8-state {
   display: inline-flex;
   align-items: center;

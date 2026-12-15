@@ -37,6 +37,8 @@ import { AGENT_BRANDS, AgentBadgeAvatar, resolveAgentBrandId } from "../shared/a
 import { useI18n } from "../shared/i18n";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+import { TaskBoard, boardCommands } from "../shared/TaskBoard";
+import { TASK_STATES } from "../../../../packages/domain/src/task-machine";
 
 function taskTone(state: string): "success" | "warning" | "accent" | "danger" | "neutral" {
   if (state === "COMPLETED") return "success";
@@ -96,8 +98,6 @@ export function TasksPage() {
     () => (stateFilter === "ALL" ? tasks : tasks.filter((tItem) => tItem.state === stateFilter)),
     [stateFilter, tasks],
   );
-
-  const columns = ["QUEUED", "IN_PROGRESS", "AWAITING_APPROVAL", "COMPLETED"] as const;
 
   const openTaskDetail = async (taskId: string) => {
     const detail = await getTask(orgId, taskId);
@@ -181,7 +181,7 @@ export function TasksPage() {
 
       {/* State Filter Pills */}
       <div className="mt-4 flex flex-wrap gap-1.5">
-        {["ALL", "QUEUED", "IN_PROGRESS", "AWAITING_APPROVAL", "COMPLETED"].map((st) => (
+        {["ALL", ...TASK_STATES].map((st) => (
           <button
             key={st}
             type="button"
@@ -206,64 +206,19 @@ export function TasksPage() {
             description="Create a task and assign an MCP agent to start parallel work."
           />
         ) : viewMode === "board" ? (
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            {columns.map((col) => {
-              const colItems = filteredTasks.filter((item) => item.state === col);
-              return (
-                <div
-                  key={col}
-                  className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
-                >
-                  <div className="mb-3 flex items-center justify-between px-1">
-                    <span className="font-mono text-[11px] font-semibold text-[var(--k-text-secondary)]">
-                      {col}
-                    </span>
-                    <Badge tone={taskTone(col)}>{colItems.length}</Badge>
-                  </div>
-                  <div className="space-y-2.5">
-                    {colItems.map((item) => {
-                      const emp = item.assignee_id ? employeeById.get(item.assignee_id) : null;
-                      const room = item.room_id ? roomById.get(item.room_id) : null;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => void openTaskDetail(item.id)}
-                          className="w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3.5 text-left transition-colors hover:border-[var(--k-accent-border)]"
-                        >
-                          <div className="flex items-center justify-between font-mono text-[11px] text-[var(--k-text-muted)]">
-                            <span>{item.id}</span>
-                            {room && <span>#{room.name}</span>}
-                          </div>
-                          <div className="mt-1.5 text-[13.5px] font-medium text-[var(--k-text)]">
-                            {item.title}
-                          </div>
-                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                            {emp ? (
-                              <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[12px] text-[var(--k-text-secondary)]">
-                                <AgentBadgeAvatar
-                                  brandId={resolveAgentBrandId(emp.display_name)}
-                                  size={20}
-                                />
-                                <span className="truncate">{emp.display_name}</span>
-                              </span>
-                            ) : (
-                              <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                                Unassigned
-                              </span>
-                            )}
-                            <span className="shrink-0">
-                              <Badge tone="neutral">handoffs: {item.handoff_count}</Badge>
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <TaskBoard
+            tasks={filteredTasks.map((task) => ({
+              id: task.id,
+              title: task.title,
+              status: task.state,
+              blocked_by: [],
+            }))}
+            move={async (task, status) => {
+              const result = await sendTaskCommand(orgId, task.id, boardCommands[status]!);
+              await load();
+              return result.state;
+            }}
+          />
         ) : (
           <div className="overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)]">
             <div className="overflow-x-auto">

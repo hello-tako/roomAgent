@@ -147,7 +147,8 @@ export function ScrollStorytelling() {
                 .map((task) => (
                   <m.div
                     key={task.task}
-                    layoutId={reduced ? undefined : `demo-${task.task}`}
+                    layoutId={`demo-${task.task}`}
+                    layout={reduced ? false : "position"}
                     transition={{ duration: duration.slow }}
                     className="v8-demo-task"
                   >
