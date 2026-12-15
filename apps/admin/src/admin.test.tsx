@@ -1,9 +1,20 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AccessGate } from "./App";
 import { adminApi, overviewData, rowList, ApiError } from "./api";
 import { parseRoute } from "./model";
-import { Organization, Overview, Records } from "./views";
+import {
+  normalizeRateLimits,
+  normalizeTelemetry,
+  Organization,
+  Overview,
+  RateLimitsPanel,
+  Records,
+  TelemetryPanel,
+  W1PlatformOps,
+} from "./views";
 const actions = { navigate: () => {}, mutate: () => {}, exportCsv: () => {} };
 describe("authorization and transport", () => {
   it.each([401, 403])("rejects %i", async (status) => {
@@ -103,5 +114,208 @@ describe("admin views", () => {
     expect(parseRoute("/orgs/a%2Fb")).toBeNull();
     expect(parseRoute("/weird")).toBeNull();
     expect(parseRoute("/orgs/%EA")).toBeNull();
+  });
+});
+
+class TestNode extends EventTarget {
+  nodeType = 1;
+  ownerDocument = document;
+  attributes: Record<string, string> = {};
+  style: Record<string, unknown> = {};
+  children: TestNode[] = [];
+  textContent = "";
+  get nodeName() {
+    return this.tagName.toUpperCase();
+  }
+  get options() {
+    return this.children;
+  }
+  get value() {
+    return this.attributes.value ?? "";
+  }
+  set value(value: string) {
+    this.setAttribute("value", value);
+  }
+  selected = false;
+  constructor(readonly tagName: string) {
+    super();
+  }
+  setAttribute(k: string, v: string) {
+    this.attributes[k] = String(v);
+  }
+  removeAttribute(k: string) {
+    delete this.attributes[k];
+  }
+  appendChild(child: TestNode) {
+    this.children.push(child);
+  }
+  removeChild(child: TestNode) {
+    this.children.splice(this.children.indexOf(child), 1);
+  }
+  insertBefore(child: TestNode, next: TestNode) {
+    this.children.splice(this.children.indexOf(next), 0, child);
+  }
+  text(): string {
+    return this.textContent + this.children.map((c) => c.text()).join("");
+  }
+}
+
+describe("W1 observability and rate limits panels", () => {
+  it("renders disabled status cleanly when W1 flags are off", () => {
+    const telHtml = renderToStaticMarkup(<TelemetryPanel state={{ kind: "disabled" }} />);
+    const rlHtml = renderToStaticMarkup(<RateLimitsPanel state={{ kind: "disabled" }} />);
+    expect(telHtml).toContain("Not enabled on this workspace");
+    expect(rlHtml).toContain("Not enabled on this workspace");
+  });
+
+  it("normalizes and renders telemetry metrics, webhooks, policies, and 429 events", () => {
+    const tel = normalizeTelemetry({
+      metrics: [
+        {
+          route_group: "rooms",
+          request_count: 140,
+          error_5xx_count: 2,
+          do_busy_count: 1,
+          queue_depth: 0,
+          max_latency_ms: 85,
+        },
+      ],
+      webhooks: [
+        {
+          id: "wh_1",
+          name: "Ops Hook",
+          min_5xx_per_min: 5,
+          min_p95_ms: 1000,
+          enabled: 1,
+          last_fired_at: "",
+        },
+      ],
+    });
+    const rl = normalizeRateLimits({
+      policies: [
+        {
+          id: "pol_1",
+          scope_type: "org",
+          scope_id: "org_1",
+          rpm_limit: 240,
+          burst_limit: 60,
+        },
+      ],
+      events: [
+        {
+          window_key: "2026-12-15T16:00",
+          scope_type: "ip",
+          scope_id: "placeholder-ip-hash",
+          hits: 55,
+          blocked_hits: 5,
+        },
+      ],
+    });
+    const telHtml = renderToStaticMarkup(
+      <TelemetryPanel state={{ kind: "ready", data: tel }} onAddWebhook={() => {}} />,
+    );
+    const rlHtml = renderToStaticMarkup(
+      <RateLimitsPanel state={{ kind: "ready", data: rl }} onSavePolicy={() => {}} />,
+    );
+    expect(telHtml).toContain("rooms");
+    expect(telHtml).toContain("140 req");
+    expect(telHtml).toContain("Ops Hook");
+    expect(rlHtml).toContain("org_1");
+    expect(rlHtml).toContain("240");
+    expect(rlHtml).toContain("placeholder-ip-hash");
+    expect(normalizeTelemetry({ items: [] }).metrics).toEqual([]);
+    expect(normalizeRateLimits({ items: [] }).policies).toEqual([]);
+  });
+
+  it("degrades gracefully on 404 and loads live W1 panels when enabled", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), { setTimeout, HTMLIFrameElement: class {} }),
+    );
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), {
+        documentElement: {},
+        createElement: (tag: string) => new TestNode(tag),
+        createElementNS: (_ns: string, tag: string) => new TestNode(tag),
+        createTextNode: (text: string) =>
+          Object.assign(new TestNode("#text"), { nodeType: 3, textContent: text }),
+      }),
+    );
+    try {
+      const container = new TestNode("DIV");
+      const root = createRoot(container as unknown as HTMLElement);
+      const client404 = {
+        get: vi.fn(async () => {
+          throw new ApiError(404);
+        }),
+        change: vi.fn(async () => {}),
+      };
+      await act(async () => {
+        root.render(<W1PlatformOps client={client404} />);
+      });
+      expect(container.text()).toContain("Not enabled on this workspace");
+
+      const client200 = {
+        get: vi.fn(async (route: string) =>
+          route === "w1/telemetry"
+            ? {
+                total_requests: 500,
+                errors_5xx: 0,
+                do_busy: 0,
+                max_latency_ms: 42,
+                buckets: [
+                  {
+                    route_group: "mcp",
+                    request_count: 500,
+                    error_5xx_count: 0,
+                    do_busy_count: 0,
+                    queue_depth: 1,
+                    max_latency_ms: 42,
+                  },
+                ],
+              }
+            : route === "w1/alert-webhooks"
+              ? {
+                  webhooks: [
+                    {
+                      id: "whk_1",
+                      name: "Ops Primary",
+                      min_5xx_per_min: 5,
+                      min_p95_ms: 1000,
+                      enabled: true,
+                      last_fired_at: null,
+                    },
+                  ],
+                }
+              : {
+                  policies: [
+                    {
+                      id: "pol_a",
+                      scope_type: "token",
+                      scope_id: "tok_placeholder",
+                      rpm_limit: 90,
+                      burst_limit: 15,
+                    },
+                  ],
+                  events: [],
+                },
+        ),
+        change: vi.fn(async () => {}),
+      };
+      await act(async () => {
+        root.render(<W1PlatformOps client={client200} />);
+      });
+      expect(container.text()).toContain("mcp");
+      expect(container.text()).toContain("500 req");
+      expect(container.text()).toContain("Ops Primary");
+      expect(container.text()).toContain("tok_placeholder");
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
