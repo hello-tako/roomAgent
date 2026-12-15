@@ -999,4 +999,330 @@ describe("Wave W2 runtime & interoperability", () => {
     );
     expect(deniedRun.status).toBe(403);
   }, 20_000);
+
+  it("enforces W2 reviewer security & V7-flag decoupling invariants", async () => {
+    const { store, org } = await createStudio("W2 Reviewer Security Org");
+    const room = await store.createRoom(org.id, { name: "Reviewer Gate Room", departmentId: null });
+    const ownerToken = await issueOwnerSession(org.id, org.createdByUserId);
+    const v7OffW2OnEnv = w2Env({ V7_GATEWAY_ENABLED: "0" });
+
+    // 1. HIGH-1: V7 /v1/me stays gated (404) when V7_GATEWAY_ENABLED="0", while W2 endpoints work.
+    const w2InstallOffV7 = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/agent-directory/install`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ slug: "claude-code", display_name: "placeholder-w2-v7off" }),
+        },
+      ),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2InstallOffV7.status).toBe(201);
+    const primaryEmployee = ((await w2InstallOffV7.json()) as { employee: { id: string } })
+      .employee;
+    const agentToken = await issueEmployeeToken(org.id, org.createdByUserId, primaryEmployee.id);
+
+    const v7MeOff = await worker.fetch(
+      new Request("https://placeholder-api.test/v1/me", {
+        headers: { authorization: `Bearer ${agentToken}`, "x-employee-id": primaryEmployee.id },
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(v7MeOff.status).toBe(404);
+
+    const w2MilestonesOffV7 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/milestones`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Milestone decoupled from V7",
+          summary: "W2 endpoints operate when V7_GATEWAY_ENABLED is 0",
+        }),
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2MilestonesOffV7.status).toBe(201);
+
+    const w2SearchOffV7 = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/memory/search?q=w2`,
+        {
+          headers: { authorization: `Bearer ${ownerToken}` },
+        },
+      ),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2SearchOffV7.status).toBe(200);
+
+    const w2ElicitOffV7 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/elicitations`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2ElicitOffV7.status).toBe(200);
+
+    const w2CostOffV7 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/report`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2CostOffV7.status).toBe(200);
+
+    const w2SchedOffV7 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/schedules`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2SchedOffV7.status).toBe(200);
+
+    const w2A2aOffV7 = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/rooms/${room.id}/a2a`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "a2a-v7off",
+          method: "tasks/send",
+          params: {
+            employee_id: primaryEmployee.id,
+            message: { role: "user", parts: [{ type: "text", text: "A2A task with V7 OFF" }] },
+          },
+        }),
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(w2A2aOffV7.status).toBe(200);
+    const a2aCreated = (await w2A2aOffV7.json()) as { result: { id: string } };
+    expect(a2aCreated.result.id).toMatch(/^a2a_/);
+
+    // 2. HIGH-2: Sandbox blocks `$` expansion and flag injection on allowlisted binaries.
+    for (const cmd of [
+      "echo $SECRET_KEY",
+      'node --test -e "process.exit(1)"',
+      "pytest --import-mode=importlib",
+      "npm test -- --eval=1",
+      "pnpm --filter app test -o",
+    ]) {
+      const blocked = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/sandbox/runs`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${agentToken}`,
+            "x-employee-id": primaryEmployee.id,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ command: cmd }),
+        }),
+        v7OffW2OnEnv,
+        ctx,
+      );
+      expect(blocked.status).toBe(403);
+    }
+
+    // 3. MED-3: Cost guard enforces estimated cost floor on /cost/charge & rejects foreign employee.
+    await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/budgets`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: "*",
+          monthly_limit_cents: 1000,
+          daily_limit_cents: 500,
+          per_task_limit_cents: 50,
+        }),
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+
+    const floorBypassAttempt = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: primaryEmployee.id,
+          provider: "anthropic",
+          model: "anthropic/claude-sonnet",
+          input_tokens: 500_000,
+          output_tokens: 500_000,
+          actual_cents: 0,
+        }),
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(floorBypassAttempt.status).toBe(402);
+
+    const foreignCharge = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/cost/charge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          employee_id: "emp_00000000000000000000000000000099",
+          provider: "anthropic",
+          model: "anthropic/claude-sonnet",
+          actual_cents: 5,
+        }),
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(foreignCharge.status).toBe(404);
+
+    // 4. MED-4: DoH DNS SSRF rejection on A2A pushNotification/set & custom agent directory endpoint_url.
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+        const isRebind = url.includes("rebind.example");
+        return new Response(
+          JSON.stringify({
+            Answer: isRebind ? [{ type: 1, data: "127.0.0.1" }] : [],
+          }),
+          { status: 200, headers: { "content-type": "application/dns-json" } },
+        );
+      }
+      return origFetch(input as RequestInfo, init);
+    }) as typeof fetch;
+
+    try {
+      const rebindProfile = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/agent-directory`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "rebind-agent",
+            display_name: "placeholder-rebind",
+            provider: "custom",
+            transport_mode: "webhook",
+            endpoint_url: "https://rebind.example/hook",
+          }),
+        }),
+        v7OffW2OnEnv,
+        ctx,
+      );
+      expect(rebindProfile.status).toBe(400);
+      expect(((await rebindProfile.json()) as { error: { code: string } }).error.code).toBe(
+        "SSRF_BLOCKED_RESOLVED_PRIVATE_IP",
+      );
+
+      const rebindPush = await worker.fetch(
+        new Request(`https://placeholder-api.test/v1/rooms/${room.id}/a2a`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "a2a-rebind",
+            method: "tasks/pushNotification/set",
+            params: {
+              id: a2aCreated.result.id,
+              pushNotificationConfig: { url: "https://rebind.example/a2a", token: "secret-tok" },
+            },
+          }),
+        }),
+        v7OffW2OnEnv,
+        ctx,
+      );
+      expect(rebindPush.status).toBe(400);
+
+      const safeProfile = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/agent-directory`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "safe-public-agent",
+            display_name: "placeholder-safe-agent",
+            provider: "custom",
+            transport_mode: "webhook",
+            endpoint_url: "https://safe-agent.example/hook",
+          }),
+        }),
+        v7OffW2OnEnv,
+        ctx,
+      );
+      expect(safeProfile.status).toBe(201);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 5. MED-5: DAG /advance rejects failed_task_id outside the DAG plan.
+    const planCreate = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          goal: "Verify DAG plan task membership",
+          nodes: [
+            {
+              key: "step_1",
+              title: "Step 1",
+              objective: "Do step 1",
+              depends_on: [],
+              assignee_id: primaryEmployee.id,
+            },
+          ],
+        }),
+      }),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(planCreate.status).toBe(201);
+    const planId = ((await planCreate.json()) as { plan: { id: string } }).plan.id;
+
+    const planMaterialize = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${planId}/materialize`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}` },
+        },
+      ),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(planMaterialize.status).toBe(200);
+
+    const standalone = await taskStub(org.id).execute({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      idempotencyKey: "standalone-dag-check",
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Standalone task",
+      objective: "Not part of DAG",
+      roomId: room.id,
+      dependsOn: [],
+      expectedRoomId: room.id,
+    });
+    expect(standalone.taskId).toBeTruthy();
+
+    const outsideAdvance = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/dag-plans/${planId}/advance`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ failed_task_id: standalone.taskId }),
+        },
+      ),
+      v7OffW2OnEnv,
+      ctx,
+    );
+    expect(outsideAdvance.status).toBe(404);
+  }, 20_000);
 });

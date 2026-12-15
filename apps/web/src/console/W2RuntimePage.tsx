@@ -919,22 +919,36 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {activePlan.status !== "draft" && (
+                        <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
+                          Plan is {activePlan.status} and read-only.
+                        </span>
+                      )}
                       <button
                         type="button"
+                        disabled={activePlan.status !== "draft"}
                         onClick={addDraftNode}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                         Add Node
                       </button>
                       <button
                         type="button"
-                        disabled={materializingDag || draftNodes.length === 0}
+                        disabled={
+                          materializingDag ||
+                          draftNodes.length === 0 ||
+                          activePlan.status !== "draft"
+                        }
                         onClick={() => void handleMaterializeDag()}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                        {materializingDag ? "Materializing…" : "Approve & Materialize DAG"}
+                        {materializingDag
+                          ? "Materializing…"
+                          : activePlan.status === "materialized"
+                            ? "Materialized"
+                            : "Approve & Materialize DAG"}
                       </button>
                     </div>
                   </div>
@@ -949,7 +963,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                           <span className="font-mono text-[12px] font-semibold text-[var(--k-accent)]">
                             {node.key}
                           </span>
-                          {draftNodes.length > 1 && (
+                          {draftNodes.length > 1 && activePlan.status === "draft" && (
                             <button
                               type="button"
                               aria-label={`Remove node ${node.key}`}
@@ -973,6 +987,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                             <input
                               id={`w2-node-obj-${index}`}
                               type="text"
+                              disabled={activePlan.status !== "draft"}
                               value={node.objective}
                               onChange={(e) =>
                                 updateDraftNode(index, {
@@ -980,7 +995,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                                   title: e.target.value.slice(0, 120) || node.title,
                                 })
                               }
-                              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] disabled:opacity-60"
                             />
                           </div>
 
@@ -994,6 +1009,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                             <input
                               id={`w2-node-deps-${index}`}
                               type="text"
+                              disabled={activePlan.status !== "draft"}
                               value={node.depends_on.join(", ")}
                               onChange={(e) =>
                                 updateDraftNode(index, {
@@ -1004,7 +1020,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                                 })
                               }
                               placeholder="step_1, step_2"
-                              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] disabled:opacity-60"
                             />
                           </div>
 
@@ -1019,6 +1035,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                               <input
                                 id={`w2-node-agent-${index}`}
                                 type="text"
+                                disabled={activePlan.status !== "draft"}
                                 value={node.assignee_id ?? ""}
                                 onChange={(e) =>
                                   updateDraftNode(index, {
@@ -1026,7 +1043,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                                   })
                                 }
                                 placeholder="emp_placeholder_01"
-                                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] disabled:opacity-60"
                               />
                             </div>
                             <div>
@@ -1039,6 +1056,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                               <input
                                 id={`w2-node-deadline-${index}`}
                                 type="text"
+                                disabled={activePlan.status !== "draft"}
                                 value={node.deadline_iso ?? ""}
                                 onChange={(e) =>
                                   updateDraftNode(index, {
@@ -1046,7 +1064,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                                   })
                                 }
                                 placeholder="2026-12-20T18:00:00Z"
-                                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] disabled:opacity-60"
                               />
                             </div>
                           </div>

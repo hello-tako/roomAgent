@@ -4,9 +4,10 @@ import type { Context } from "hono";
 import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
-import { recordRoomActivity, roomAccess, type ApiApp } from "./room-access";
+import { recordRoomActivity, type ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
-import { assertSafeWebhookUrl, protectSigningSecret } from "./webhooks-route";
+import { w2RoomAccess } from "./w2-room-access";
+import { protectSigningSecret, resolveAndAssertSafeWebhookUrl } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -200,7 +201,7 @@ export async function tryHandleW2ModernMcpRpc(input: {
       });
     }
 
-    let items: unknown[] = [];
+    let items: unknown[];
     if (kind === "notes") {
       const res = await env.DB.prepare(
         `SELECT id, kind, body, created_by, created_at
@@ -405,6 +406,11 @@ async function resolveRoomA2APrincipal(
       auth,
       c.req.header("x-employee-id"),
       requiredScope,
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+      },
     );
     if (http.decision !== "ALLOW" || !http.actorType || !http.actorId) {
       if (http.reason === "TENANT_BOUNDARY") {
@@ -438,9 +444,10 @@ async function resolveRoomA2APrincipal(
     const memberRow = await c.env.DB.prepare(
       `SELECT 1 AS ok
        FROM organization_human_memberships h
-       JOIN room_roles rr
+       LEFT JOIN room_roles rr
          ON rr.org_id = h.org_id AND rr.room_id = ? AND rr.actor_type = 'human' AND rr.actor_id = h.user_id
-       WHERE h.org_id = ? AND h.user_id = ? AND h.status = 'active'`,
+       WHERE h.org_id = ? AND h.user_id = ? AND h.status = 'active'
+         AND (h.role = 'owner' OR rr.actor_id IS NOT NULL)`,
     )
       .bind(roomId, roomRow.org_id, actorId)
       .first<{ ok: number }>();
@@ -485,7 +492,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
   app.use("/v1/rooms/:roomId/a2a", requireUltraFlag("W2_MCP_MODERN_ENABLED"));
 
   app.get("/orgs/:orgId/rooms/:roomId/elicitations", async (c) => {
-    const actor = await roomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
 
     const statusParam = c.req.query("status")?.trim() ?? "";
@@ -557,7 +564,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/elicitations/:elicitationId/respond", async (c) => {
-    const actor = await roomAccess(c, "room.message.send");
+    const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
     const requestId = c.get("requestId");
 
@@ -700,7 +707,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
   });
 
   app.get("/orgs/:orgId/rooms/:roomId/.well-known/agent.json", async (c) => {
-    const actor = await roomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
 
     const room = await c.env.DB.prepare(
@@ -901,9 +908,12 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
           roomId,
           dependsOn: [],
         });
-        if (created.decision === "ALLOW" && created.taskId) {
-          linkedTaskId = created.taskId;
+        if (created.decision !== "ALLOW" || !created.taskId) {
+          return rpcErr(rpcId, -32003, `Task creation denied: ${created.reason}`, 403, {
+            code: created.reason,
+          });
         }
+        linkedTaskId = created.taskId;
       }
 
       const a2aTaskId = `a2a_${randomHex(16)}`;
@@ -1056,7 +1066,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         );
       }
 
-      const safe = assertSafeWebhookUrl(pushUrl);
+      const safe = await resolveAndAssertSafeWebhookUrl(pushUrl);
       if (!safe.ok) {
         return rpcErr(rpcId, -32602, `Push URL rejected: ${safe.reason}`, 400, {
           code: safe.reason,

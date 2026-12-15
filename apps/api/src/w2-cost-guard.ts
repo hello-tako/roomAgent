@@ -1,9 +1,9 @@
 import { isId } from "@ai-company/domain";
 import type { Context } from "hono";
-import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
-import { recordRoomActivity, type ApiApp, type RoomActor } from "./room-access";
+import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -63,6 +63,7 @@ export interface CheckAndRecordTaskCostInput {
   inputTokens?: number;
   outputTokens?: number;
   actualCents?: number;
+  enforceFloorEstimated?: boolean;
   nowMs?: number;
 }
 
@@ -87,88 +88,6 @@ function makeCostId(prefix: "bgt" | "led"): string {
 
 function jsonErr(c: Ctx, status: 400 | 402 | 403 | 404, code: string, message: string) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
-}
-
-async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Response | RoomActor> {
-  const orgId = c.req.param("orgId");
-  const roomId = c.req.param("roomId");
-  if (!isId(orgId, "org") || !isId(roomId, "room")) {
-    return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-  }
-  const auth = await resolveHttpPrincipal(
-    c.env,
-    orgId,
-    c.req.header("authorization"),
-    c.req.header("x-employee-id"),
-    scope,
-    {
-      cookieHeader: c.req.header("cookie"),
-      method: c.req.method,
-      csrfHeader: c.req.header("x-csrf-token"),
-    },
-  );
-  const { actorType, actorId } = auth;
-  if (auth.decision !== "ALLOW" || !actorType || !actorId) {
-    if (auth.reason === "TENANT_BOUNDARY") {
-      return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-    }
-    if (auth.reason === "SESSION_INVALID") {
-      return c.json(
-        {
-          error: {
-            code: "SESSION_INVALID",
-            message: "Authentication failed.",
-            request_id: c.get("requestId"),
-          },
-        },
-        401,
-      );
-    }
-    return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
-  }
-
-  const row = await c.env.DB.prepare(
-    `SELECT o.created_by_user_id AS owner, rr.role,
-       EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS joined,
-       EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active,
-       (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role
-     FROM rooms r
-     JOIN organizations o ON o.id=r.org_id AND o.status='active'
-     LEFT JOIN room_roles rr ON rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type=? AND rr.actor_id=?
-     WHERE r.org_id=? AND r.id=? AND r.status='active'`,
-  )
-    .bind(actorId, actorId, actorId, actorType, actorId, orgId, roomId)
-    .first<{
-      owner: string;
-      role: RoomActor["role"] | null;
-      joined: number;
-      active: number;
-      org_role: string | null;
-    }>();
-
-  if (!row) {
-    return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-  }
-  const isOwner = actorType === "human" && (actorId === row.owner || row.org_role === "owner");
-  if (actorType === "employee" ? !row.joined : !isOwner && !(row.active && row.role)) {
-    return jsonErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
-  }
-  const role: RoomActor["role"] = isOwner ? "owner" : (row.role ?? "member");
-  if (role === "agent_readonly" && !["room.read", "task.read", "artifact.read"].includes(scope)) {
-    return jsonErr(c, 403, "FORBIDDEN", "Read-only agents cannot perform mutations.");
-  }
-  const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
-    orgId,
-    actorType,
-    actorId,
-    action: scope,
-    resourceType: "room",
-    resourceId: roomId,
-  });
-  if (permission.decision !== "ALLOW") {
-    return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
-  }
-  return { orgId, roomId, actorType, actorId, role };
 }
 
 function resolvePriceRate(provider: string, model: string): ModelPriceRate {
@@ -254,82 +173,18 @@ export async function checkAndRecordTaskCost(
     input_tokens: inputTokens,
     output_tokens: outputTokens,
   });
-  const actualCents =
+  const hasProvidedActual =
     input.actualCents !== undefined &&
     Number.isSafeInteger(input.actualCents) &&
-    input.actualCents >= 0
-      ? input.actualCents
+    input.actualCents >= 0;
+  const actualCents = input.enforceFloorEstimated
+    ? Math.max(estimatedCents, hasProvidedActual ? input.actualCents! : estimatedCents)
+    : hasProvidedActual
+      ? input.actualCents!
       : estimatedCents;
 
   const targetKeys = input.employeeId === "*" ? ["*"] : [input.employeeId, "*"];
   const placeholders = targetKeys.map(() => "?").join(", ");
-
-  const existing = await env.DB.prepare(
-    `SELECT * FROM room_cost_budgets
-     WHERE org_id = ? AND room_id = ? AND employee_id IN (${placeholders})`,
-  )
-    .bind(input.orgId, input.roomId, ...targetKeys)
-    .all<CostBudgetRow>();
-  const budgets = existing.results ?? [];
-
-  if (budgets.length > 0) {
-    const updated = await env.DB.prepare(
-      `UPDATE room_cost_budgets
-       SET spent_month_cents = (CASE WHEN month_key = ? THEN spent_month_cents ELSE 0 END) + ?,
-           spent_day_cents = (CASE WHEN day_key = ? THEN spent_day_cents ELSE 0 END) + ?,
-           month_key = ?,
-           day_key = ?,
-           updated_at = ?
-       WHERE org_id = ?
-         AND room_id = ?
-         AND employee_id IN (${placeholders})
-         AND NOT EXISTS (
-           SELECT 1 FROM room_cost_budgets b
-           WHERE b.org_id = ?
-             AND b.room_id = ?
-             AND b.employee_id IN (${placeholders})
-             AND (
-               ? > b.per_task_limit_cents
-               OR (CASE WHEN b.day_key = ? THEN b.spent_day_cents ELSE 0 END) + ? > b.daily_limit_cents
-               OR (CASE WHEN b.month_key = ? THEN b.spent_month_cents ELSE 0 END) + ? > b.monthly_limit_cents
-             )
-         )
-       RETURNING employee_id`,
-    )
-      .bind(
-        monthKey,
-        actualCents,
-        dayKey,
-        actualCents,
-        monthKey,
-        dayKey,
-        nowIso,
-        input.orgId,
-        input.roomId,
-        ...targetKeys,
-        input.orgId,
-        input.roomId,
-        ...targetKeys,
-        actualCents,
-        dayKey,
-        actualCents,
-        monthKey,
-        actualCents,
-      )
-      .all<{ employee_id: string }>();
-
-    if ((updated.results ?? []).length === 0) {
-      const reason =
-        evaluateBudgetBreachReason(budgets, actualCents, dayKey, monthKey) ?? "BUDGET_CAP_REACHED";
-      return {
-        allowed: false,
-        code: "BUDGET_CAP_REACHED",
-        reason,
-        estimated_cents: estimatedCents,
-        actual_cents: actualCents,
-      };
-    }
-  }
 
   const entry: TaskCostLedgerRow = {
     id: makeCostId("led"),
@@ -346,33 +201,150 @@ export async function checkAndRecordTaskCost(
     created_at: nowIso,
   };
 
-  await env.DB.prepare(
-    `INSERT INTO task_cost_ledger (
-       id, org_id, room_id, task_id, employee_id, provider, model,
-       estimated_cents, actual_cents, input_tokens, output_tokens, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      entry.id,
-      entry.org_id,
-      entry.room_id,
-      entry.task_id,
-      entry.employee_id,
-      entry.provider,
-      entry.model,
-      entry.estimated_cents,
-      entry.actual_cents,
-      entry.input_tokens,
-      entry.output_tokens,
-      entry.created_at,
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existing = await env.DB.prepare(
+      `SELECT * FROM room_cost_budgets
+       WHERE org_id = ? AND room_id = ? AND employee_id IN (${placeholders})`,
     )
-    .run();
+      .bind(input.orgId, input.roomId, ...targetKeys)
+      .all<CostBudgetRow>();
+    const budgets = existing.results ?? [];
+
+    if (budgets.length > 0) {
+      const updated = await env.DB.prepare(
+        `UPDATE room_cost_budgets
+         SET spent_month_cents = (CASE WHEN month_key = ? THEN spent_month_cents ELSE 0 END) + ?,
+             spent_day_cents = (CASE WHEN day_key = ? THEN spent_day_cents ELSE 0 END) + ?,
+             month_key = ?,
+             day_key = ?,
+             updated_at = ?
+         WHERE org_id = ?
+           AND room_id = ?
+           AND employee_id IN (${placeholders})
+           AND NOT EXISTS (
+             SELECT 1 FROM room_cost_budgets b
+             WHERE b.org_id = ?
+               AND b.room_id = ?
+               AND b.employee_id IN (${placeholders})
+               AND (
+                 ? > b.per_task_limit_cents
+                 OR (CASE WHEN b.day_key = ? THEN b.spent_day_cents ELSE 0 END) + ? > b.daily_limit_cents
+                 OR (CASE WHEN b.month_key = ? THEN b.spent_month_cents ELSE 0 END) + ? > b.monthly_limit_cents
+               )
+           )
+         RETURNING employee_id`,
+      )
+        .bind(
+          monthKey,
+          actualCents,
+          dayKey,
+          actualCents,
+          monthKey,
+          dayKey,
+          nowIso,
+          input.orgId,
+          input.roomId,
+          ...targetKeys,
+          input.orgId,
+          input.roomId,
+          ...targetKeys,
+          actualCents,
+          dayKey,
+          actualCents,
+          monthKey,
+          actualCents,
+        )
+        .all<{ employee_id: string }>();
+
+      if ((updated.results ?? []).length === 0) {
+        const reason =
+          evaluateBudgetBreachReason(budgets, actualCents, dayKey, monthKey) ??
+          "BUDGET_CAP_REACHED";
+        return {
+          allowed: false,
+          code: "BUDGET_CAP_REACHED",
+          reason,
+          estimated_cents: estimatedCents,
+          actual_cents: actualCents,
+        };
+      }
+
+      await env.DB.prepare(
+        `INSERT INTO task_cost_ledger (
+           id, org_id, room_id, task_id, employee_id, provider, model,
+           estimated_cents, actual_cents, input_tokens, output_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          entry.id,
+          entry.org_id,
+          entry.room_id,
+          entry.task_id,
+          entry.employee_id,
+          entry.provider,
+          entry.model,
+          entry.estimated_cents,
+          entry.actual_cents,
+          entry.input_tokens,
+          entry.output_tokens,
+          entry.created_at,
+        )
+        .run();
+
+      return {
+        allowed: true,
+        estimated_cents: estimatedCents,
+        actual_cents: actualCents,
+        ledger_entry: entry,
+      };
+    }
+
+    const insertedNoBudget = await env.DB.prepare(
+      `INSERT INTO task_cost_ledger (
+         id, org_id, room_id, task_id, employee_id, provider, model,
+         estimated_cents, actual_cents, input_tokens, output_tokens, created_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (
+         SELECT 1 FROM room_cost_budgets b
+         WHERE b.org_id = ? AND b.room_id = ? AND b.employee_id IN (${placeholders})
+       )`,
+    )
+      .bind(
+        entry.id,
+        entry.org_id,
+        entry.room_id,
+        entry.task_id,
+        entry.employee_id,
+        entry.provider,
+        entry.model,
+        entry.estimated_cents,
+        entry.actual_cents,
+        entry.input_tokens,
+        entry.output_tokens,
+        entry.created_at,
+        input.orgId,
+        input.roomId,
+        ...targetKeys,
+      )
+      .run();
+
+    if ((insertedNoBudget.meta.changes ?? 0) > 0) {
+      return {
+        allowed: true,
+        estimated_cents: estimatedCents,
+        actual_cents: actualCents,
+        ledger_entry: entry,
+      };
+    }
+  }
 
   return {
-    allowed: true,
+    allowed: false,
+    code: "BUDGET_CAP_REACHED",
+    reason: "BUDGET_CAP_REACHED",
     estimated_cents: estimatedCents,
     actual_cents: actualCents,
-    ledger_entry: entry,
   };
 }
 
@@ -579,6 +551,15 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       return jsonErr(c, 403, "FORBIDDEN", "Agents can only charge cost to their own identity.");
     }
 
+    if (employeeId !== "*") {
+      const emp = await c.env.DB.prepare(`SELECT 1 FROM employees WHERE org_id = ? AND id = ?`)
+        .bind(actor.orgId, employeeId)
+        .first();
+      if (!emp) {
+        return jsonErr(c, 404, "NOT_FOUND", "Employee was not found in this organization.");
+      }
+    }
+
     if (taskId) {
       const task = await c.env.DB.prepare(
         `SELECT 1 FROM tasks WHERE org_id = ? AND room_id = ? AND id = ?`,
@@ -599,6 +580,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       model,
       inputTokens,
       outputTokens,
+      enforceFloorEstimated: true,
       ...(actualCentsRaw !== undefined ? { actualCents: actualCentsRaw } : {}),
     });
 

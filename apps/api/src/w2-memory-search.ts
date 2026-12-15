@@ -4,8 +4,9 @@ import { checkFeature, denialBody } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
-import { recordRoomActivity, roomAccess, type ApiApp } from "./room-access";
+import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -150,7 +151,7 @@ export function registerW2MemorySearchRoutes(app: ApiApp): void {
   app.use("/orgs/:orgId/rooms/:roomId/milestones/*", requireUltraFlag("W2_MEMORY_SEARCH_ENABLED"));
 
   app.post("/orgs/:orgId/rooms/:roomId/memory/:memoryId/tags", async (c) => {
-    const actor = await roomAccess(c, "room.message.send");
+    const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
 
     if (!(await controls(c.env.DB, actor.orgId)).memory) {
@@ -223,7 +224,7 @@ export function registerW2MemorySearchRoutes(app: ApiApp): void {
   });
 
   app.get("/orgs/:orgId/rooms/:roomId/memory/search", async (c) => {
-    const actor = await roomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
 
     if (!(await controls(c.env.DB, actor.orgId)).memory) {
@@ -284,7 +285,7 @@ export function registerW2MemorySearchRoutes(app: ApiApp): void {
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/milestones", async (c) => {
-    const actor = await roomAccess(c, "room.message.send");
+    const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
 
     const body = await readJsonObj(c);
@@ -384,7 +385,7 @@ export function registerW2MemorySearchRoutes(app: ApiApp): void {
   });
 
   app.get("/orgs/:orgId/rooms/:roomId/milestones", async (c) => {
-    const actor = await roomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
 
     const rawLimit = c.req.query("limit") ?? "50";

@@ -6,11 +6,11 @@ import {
   type WorkKind,
 } from "@ai-company/domain";
 import type { Context } from "hono";
-import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
-import { recordRoomActivity, type ApiApp, type RoomActor } from "./room-access";
+import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -63,88 +63,6 @@ function makePlanId(): string {
 
 function jsonErr(c: Ctx, status: 400 | 403 | 404 | 409 | 500, code: string, message: string) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
-}
-
-async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Response | RoomActor> {
-  const orgId = c.req.param("orgId");
-  const roomId = c.req.param("roomId");
-  if (!isId(orgId, "org") || !isId(roomId, "room")) {
-    return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-  }
-  const auth = await resolveHttpPrincipal(
-    c.env,
-    orgId,
-    c.req.header("authorization"),
-    c.req.header("x-employee-id"),
-    scope,
-    {
-      cookieHeader: c.req.header("cookie"),
-      method: c.req.method,
-      csrfHeader: c.req.header("x-csrf-token"),
-    },
-  );
-  const { actorType, actorId } = auth;
-  if (auth.decision !== "ALLOW" || !actorType || !actorId) {
-    if (auth.reason === "TENANT_BOUNDARY") {
-      return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-    }
-    if (auth.reason === "SESSION_INVALID") {
-      return c.json(
-        {
-          error: {
-            code: "SESSION_INVALID",
-            message: "Authentication failed.",
-            request_id: c.get("requestId"),
-          },
-        },
-        401,
-      );
-    }
-    return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
-  }
-
-  const row = await c.env.DB.prepare(
-    `SELECT o.created_by_user_id AS owner, rr.role,
-       EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS joined,
-       EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active,
-       (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role
-     FROM rooms r
-     JOIN organizations o ON o.id=r.org_id AND o.status='active'
-     LEFT JOIN room_roles rr ON rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type=? AND rr.actor_id=?
-     WHERE r.org_id=? AND r.id=? AND r.status='active'`,
-  )
-    .bind(actorId, actorId, actorId, actorType, actorId, orgId, roomId)
-    .first<{
-      owner: string;
-      role: RoomActor["role"] | null;
-      joined: number;
-      active: number;
-      org_role: string | null;
-    }>();
-
-  if (!row) {
-    return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-  }
-  const isOwner = actorType === "human" && (actorId === row.owner || row.org_role === "owner");
-  if (actorType === "employee" ? !row.joined : !isOwner && !(row.active && row.role)) {
-    return jsonErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
-  }
-  const role: RoomActor["role"] = isOwner ? "owner" : (row.role ?? "member");
-  if (role === "agent_readonly" && !["room.read", "task.read", "artifact.read"].includes(scope)) {
-    return jsonErr(c, 403, "FORBIDDEN", "Read-only agents cannot perform mutations.");
-  }
-  const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
-    orgId,
-    actorType,
-    actorId,
-    action: scope,
-    resourceType: "room",
-    resourceId: roomId,
-  });
-  if (permission.decision !== "ALLOW") {
-    return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
-  }
-  return { orgId, roomId, actorType, actorId, role };
 }
 
 function parseSkillsJson(raw: string): string[] {
@@ -757,6 +675,13 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       assignee_id: string | null;
     }> = [];
 
+    const humanFallbackId =
+      actor.actorType === "human"
+        ? actor.actorId
+        : plan.approved_by && isId(plan.approved_by, "usr")
+          ? plan.approved_by
+          : null;
+
     if (creatorEmployeeId) {
       const planResult = await taskStub.plan({
         orgId: actor.orgId,
@@ -785,7 +710,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       for (const t of planResult.tasks) {
         keyToTaskId.set(t.key, t.id);
       }
-    } else if (actor.actorType === "human") {
+    } else if (humanFallbackId) {
       // Fallback when a room has no active employee with task.create: create tasks sequentially via TaskDO.
       for (const node of sortedNodes) {
         const depIds = node.depends_on
@@ -802,7 +727,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
         const created = await taskStub.execute({
           orgId: actor.orgId,
           actorType: "human",
-          actorId: actor.actorId,
+          actorId: humanFallbackId,
           idempotencyKey: `w2_dag_cr_${plan.id}_${node.key}`,
           command: "create",
           taskId: null,
@@ -907,7 +832,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
            approved_by = ?,
            approved_at = ?,
            updated_at = ?
-       WHERE id = ? AND org_id = ? AND room_id = ?
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status IN ('draft', 'approved')
        RETURNING *`,
     )
       .bind(
@@ -920,6 +845,15 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
         actor.roomId,
       )
       .first<DagPlanRow>();
+
+    if (!materializedRow) {
+      return jsonErr(
+        c,
+        409,
+        "INVALID_STATE",
+        "DAG plan state changed concurrently and could not be materialized.",
+      );
+    }
 
     await recordRoomActivity(c.env.DB, actor, "dag_plan.materialized", planId);
     if (actor.actorType === "human") {
@@ -995,6 +929,9 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
 
     if (failedTaskId) {
       const targetNode = nodes.find((n) => n.task_id === failedTaskId);
+      if (!targetNode) {
+        return jsonErr(c, 404, "NOT_FOUND", "failed_task_id does not belong to this DAG plan.");
+      }
       const taskRow = await c.env.DB.prepare(
         `SELECT id, title, objective, state, assignee_id, pause_reason
          FROM tasks WHERE org_id = ? AND room_id = ? AND id = ?`,
@@ -1004,6 +941,15 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
 
       if (!taskRow) {
         return jsonErr(c, 404, "NOT_FOUND", "failed_task_id was not found in this room.");
+      }
+
+      if (taskRow.state === "COMPLETED") {
+        return jsonErr(
+          c,
+          409,
+          "INVALID_STATE",
+          "Completed tasks cannot be reassigned via fallback.",
+        );
       }
 
       const chosen = fallbackAssigneeId
@@ -1028,7 +974,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       }
 
       if (taskRow.state === "PAUSED") {
-        await taskStub.execute({
+        const resumed = await taskStub.execute({
           orgId: actor.orgId,
           actorType: actor.actorType,
           actorId: actor.actorId,
@@ -1042,6 +988,9 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
           dependsOn: [],
           expectedRoomId: actor.roomId,
         });
+        if (resumed.decision !== "ALLOW") {
+          return jsonErr(c, 403, resumed.reason, "Failed to resume paused task before reassign.");
+        }
       }
 
       if (taskRow.state === "FAILED" || taskRow.state === "CANCELLED") {
@@ -1187,10 +1136,16 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       if (!allDepsCompleted) continue;
 
       let currentState = snap.state;
-      if (currentState === "BLOCKED" && actor.actorType === "human") {
+      const unblockUserId =
+        actor.actorType === "human"
+          ? actor.actorId
+          : plan.approved_by && isId(plan.approved_by, "usr")
+            ? plan.approved_by
+            : null;
+      if (currentState === "BLOCKED" && unblockUserId) {
         const unblocked = await taskStub.manageDag({
           orgId: actor.orgId,
-          userId: actor.actorId,
+          userId: unblockUserId,
           taskId: node.task_id,
           action: "unblock",
           idempotencyKey: `w2_dag_unblk_${plan.id}_${node.task_id}`,

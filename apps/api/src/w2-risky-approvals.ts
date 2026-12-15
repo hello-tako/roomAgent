@@ -1,11 +1,11 @@
 import { isId, redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
-import { resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
 import { readJsonObj } from "./push-queue";
-import { recordRoomActivity, type ApiApp, type RoomActor } from "./room-access";
+import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { w2RoomAccess } from "./w2-room-access";
 import { hmacSha256Hex, timingSafeEqualHex } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -45,79 +45,6 @@ function makeApprovalId(): string {
 
 function jsonErr(c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 503, code: string, message: string) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
-}
-
-async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Response | RoomActor> {
-  const orgId = c.req.param("orgId");
-  const roomId = c.req.param("roomId");
-  if (!isId(orgId, "org") || !isId(roomId, "room")) {
-    return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-  }
-  const auth = await resolveHttpPrincipal(
-    c.env,
-    orgId,
-    c.req.header("authorization"),
-    c.req.header("x-employee-id"),
-    scope,
-    {
-      cookieHeader: c.req.header("cookie"),
-      method: c.req.method,
-      csrfHeader: c.req.header("x-csrf-token"),
-    },
-  );
-  const { actorType, actorId } = auth;
-  if (auth.decision !== "ALLOW" || !actorType || !actorId) {
-    if (auth.reason === "TENANT_BOUNDARY") {
-      return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-    }
-    if (auth.reason === "SESSION_INVALID") {
-      return jsonErr(c, 401, "SESSION_INVALID", "Authentication failed.");
-    }
-    return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
-  }
-
-  const row = await c.env.DB.prepare(
-    `SELECT o.created_by_user_id AS owner, rr.role,
-       EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS joined,
-       EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active,
-       (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role
-     FROM rooms r
-     JOIN organizations o ON o.id=r.org_id AND o.status='active'
-     LEFT JOIN room_roles rr ON rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type=? AND rr.actor_id=?
-     WHERE r.org_id=? AND r.id=? AND r.status='active'`,
-  )
-    .bind(actorId, actorId, actorId, actorType, actorId, orgId, roomId)
-    .first<{
-      owner: string;
-      role: RoomActor["role"] | null;
-      joined: number;
-      active: number;
-      org_role: string | null;
-    }>();
-
-  if (!row) {
-    return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
-  }
-  const isOwner = actorType === "human" && (actorId === row.owner || row.org_role === "owner");
-  if (actorType === "employee" ? !row.joined : !isOwner && !(row.active && row.role)) {
-    return jsonErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
-  }
-  const role: RoomActor["role"] = isOwner ? "owner" : (row.role ?? "member");
-  if (role === "agent_readonly" && !["room.read", "task.read", "artifact.read"].includes(scope)) {
-    return jsonErr(c, 403, "FORBIDDEN", "Read-only agents cannot perform mutations.");
-  }
-  const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
-    orgId,
-    actorType,
-    actorId,
-    action: scope,
-    resourceType: "room",
-    resourceId: roomId,
-  });
-  if (permission.decision !== "ALLOW") {
-    return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
-  }
-  return { orgId, roomId, actorType, actorId, role };
 }
 
 function normalizeDecision(raw: unknown): "approved" | "rejected" | null {

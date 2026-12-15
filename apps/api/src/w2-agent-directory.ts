@@ -4,11 +4,12 @@ import type { Context } from "hono";
 import { checkResourceLimit, denialBody } from "./entitlements";
 import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
-import { recordRoomActivity, roomAccess, type ApiApp } from "./room-access";
+import { recordRoomActivity, type ApiApp } from "./room-access";
 import { saveParticipantMode } from "./sse-stream";
 import { requireUltraFlag } from "./ultra-flags";
+import { w2RoomAccess } from "./w2-room-access";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
-import { assertSafeWebhookUrl } from "./webhooks-route";
+import { resolveAndAssertSafeWebhookUrl } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -500,7 +501,7 @@ export function registerW2AgentDirectoryRoutes(app: ApiApp): void {
       if (typeof body.endpoint_url !== "string") {
         return errorJson(c, 400, "INVALID_INPUT", "endpoint_url must be a string.");
       }
-      const safe = assertSafeWebhookUrl(body.endpoint_url.trim());
+      const safe = await resolveAndAssertSafeWebhookUrl(body.endpoint_url.trim());
       if (!safe.ok) {
         return errorJson(c, 400, safe.reason, `Unsafe endpoint_url: ${safe.reason}`);
       }
@@ -561,7 +562,7 @@ export function registerW2AgentDirectoryRoutes(app: ApiApp): void {
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/agent-directory/install", async (c) => {
-    const actor = await roomAccess(c, "agent.invite");
+    const actor = await w2RoomAccess(c, "agent.invite");
     if (actor instanceof Response) return actor;
     if (actor.actorType !== "human") {
       return errorJson(c, 403, "FORBIDDEN", "Only human operators may install room agents.");
