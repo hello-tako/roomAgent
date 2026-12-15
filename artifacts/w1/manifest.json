@@ -1,0 +1,79 @@
+{
+  "wave": "w1",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w1-audit-375.png",
+      "viewport": 375,
+      "route": "/app/audit",
+      "size_bytes": 35702,
+      "sha256": "ff2d387447a5f3349c2c05795092aee0a2d220b29298c30ff36d052790f9045e"
+    },
+    {
+      "filename": "w1-settings-375.png",
+      "viewport": 375,
+      "route": "/app/settings",
+      "size_bytes": 136625,
+      "sha256": "98042c3e1c1073fc37359d652afe5acdbed5bdf80ca4ff6e347bdd8c84c79e01"
+    },
+    {
+      "filename": "w1-audit-390.png",
+      "viewport": 390,
+      "route": "/app/audit",
+      "size_bytes": 35381,
+      "sha256": "e04f9fe7f72c112cfa14b60f18460f441131b114225d1f303642ea5b9e913e0f"
+    },
+    {
+      "filename": "w1-settings-390.png",
+      "viewport": 390,
+      "route": "/app/settings",
+      "size_bytes": 135863,
+      "sha256": "21c28f438d5a8b70d054fbf98b344ccf5211dcfe89170992bf949312f2a74f18"
+    },
+    {
+      "filename": "w1-audit-430.png",
+      "viewport": 430,
+      "route": "/app/audit",
+      "size_bytes": 35149,
+      "sha256": "48f9c9d744067da88f9100288d9ee989ac25f6c48091f66cdf7e005eca923aef"
+    },
+    {
+      "filename": "w1-settings-430.png",
+      "viewport": 430,
+      "route": "/app/settings",
+      "size_bytes": 134795,
+      "sha256": "3d5c964fcdea1ab46399b3df002c725d53ab554c315223397aa20fe7e438ffce"
+    },
+    {
+      "filename": "w1-audit-768.png",
+      "viewport": 768,
+      "route": "/app/audit",
+      "size_bytes": 45558,
+      "sha256": "bb9aaf3abd45db73a7bf3b88e84cbdad3147c9b2a86015dd3deb11d6e5690467"
+    },
+    {
+      "filename": "w1-settings-768.png",
+      "viewport": 768,
+      "route": "/app/settings",
+      "size_bytes": 138811,
+      "sha256": "2641195a29aecc21d24ea415d741c95cd1a05e225065ffc02c57b5de766b6c97"
+    },
+    {
+      "filename": "w1-audit-1280.png",
+      "viewport": 1280,
+      "route": "/app/audit",
+      "size_bytes": 68204,
+      "sha256": "99503377565c39321b0fe46f2b42d1761b0e5f42462ac8c3cdc2aa49d708ffe6"
+    },
+    {
+      "filename": "w1-settings-1280.png",
+      "viewport": 1280,
+      "route": "/app/settings",
+      "size_bytes": 163221,
+      "sha256": "2bff7126db2621649f71f6a090107233c041695350dbe2716e7d70130c319778"
+    }
+  ]
+}
