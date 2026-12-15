@@ -10,6 +10,7 @@ import {
   PricingPage,
   SecurityPage,
 } from "./landing";
+import { SupportPage } from "./landing/SupportPage";
 import { CONSOLE_BASE, CONSOLE_URL } from "./shared/constants";
 
 const page = (node: ReactNode) => <LandingLayout>{node}</LandingLayout>;
@@ -29,6 +30,7 @@ export default function LandingApp() {
     <AppShell>
       <Routes>
         <Route path="/" element={page(<HomePage />)} />
+        <Route path="/support" element={page(<SupportPage />)} />
         <Route path="/pricing" element={page(<PricingPage />)} />
         <Route path="/docs" element={page(<DocsPage />)} />
         <Route path="/security" element={page(<SecurityPage />)} />

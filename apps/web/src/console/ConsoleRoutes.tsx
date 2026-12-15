@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
+import { PageTransition } from "../shared/motion/PageTransition";
 import { V7_UI } from "../shared/constants";
 import { AuthCallbackPage, AuthPage } from "./AuthFlowPages";
 import { BillingPage, SettingsPage } from "./BillingAndSettingsPages";
@@ -21,33 +22,35 @@ const studio = Studio && (
 
 export default function ConsoleRoutes() {
   return (
-    <Routes>
-      <Route path="signup" element={studio ?? <AuthPage mode="signup" />} />
-      <Route path="login" element={studio ?? <AuthPage mode="login" />} />
-      <Route path="auth/callback" element={<AuthCallbackPage />} />
-      <Route path="onboarding" element={studio ?? <OnboardingPage />} />
-      {studio && <Route index element={studio} />}
-      {studio && <Route path="rooms/:roomId?" element={studio} />}
-      {studio && <Route path="rooms/:roomId/connect" element={studio} />}
-      <Route path="checkout" element={<CheckoutPage />} />
-      <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
-      <Route path="device" element={<McpDeviceApprovePage />} />
+    <PageTransition focus={false}>
+      <Routes>
+        <Route path="signup" element={studio ?? <AuthPage mode="signup" />} />
+        <Route path="login" element={studio ?? <AuthPage mode="login" />} />
+        <Route path="auth/callback" element={<AuthCallbackPage />} />
+        <Route path="onboarding" element={studio ?? <OnboardingPage />} />
+        {studio && <Route index element={studio} />}
+        {studio && <Route path="rooms/:roomId?" element={studio} />}
+        {studio && <Route path="rooms/:roomId/connect" element={studio} />}
+        <Route path="checkout" element={<CheckoutPage />} />
+        <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
+        <Route path="device" element={<McpDeviceApprovePage />} />
 
-      <Route element={<ConsoleLayout />}>
-        {!studio && <Route index element={<Navigate to="overview" replace />} />}
-        <Route path="overview" element={<OverviewPage />} />
-        {!studio && <Route path="rooms" element={<RoomPage />} />}
-        <Route path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"} element={<RoomPage />} />
-        <Route path="tasks" element={<TasksPage />} />
-        <Route path="agents" element={<AgentsPage />} />
-        <Route path="prs" element={<PullRequestsPage />} />
-        <Route path="approvals" element={<ApprovalsPage />} />
-        <Route path="audit" element={<AuditPage />} />
-        <Route path="billing" element={<BillingPage />} />
-        <Route path="settings" element={<SettingsPage />} />
-      </Route>
+        <Route element={<ConsoleLayout />}>
+          {!studio && <Route index element={<Navigate to="overview" replace />} />}
+          <Route path="overview" element={<OverviewPage />} />
+          {!studio && <Route path="rooms" element={<RoomPage />} />}
+          <Route path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"} element={<RoomPage />} />
+          <Route path="tasks" element={<TasksPage />} />
+          <Route path="agents" element={<AgentsPage />} />
+          <Route path="prs" element={<PullRequestsPage />} />
+          <Route path="approvals" element={<ApprovalsPage />} />
+          <Route path="audit" element={<AuditPage />} />
+          <Route path="billing" element={<BillingPage />} />
+          <Route path="settings" element={<SettingsPage />} />
+        </Route>
 
-      <Route path="*" element={<Navigate to="overview" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="overview" replace />} />
+      </Routes>
+    </PageTransition>
   );
 }

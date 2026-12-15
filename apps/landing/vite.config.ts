@@ -1,3 +1,5 @@
+import { mkdirSync, copyFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, mergeConfig, type ConfigEnv, type Plugin, type UserConfig } from "vite";
 import base from "../web/vite.config";
@@ -12,6 +14,7 @@ export const LANDING_ROUTES = [
   "/docs",
   "/security",
   "/changelog",
+  "/support",
   "/privacy",
   "/terms",
   "/refund",
@@ -21,6 +24,11 @@ export const LANDING_ROUTES = [
 function discovery(site: string): Plugin {
   return {
     name: "kumiro-landing-discovery",
+    writeBundle(options) {
+      if (!options.dir) return;
+      mkdirSync(join(options.dir, "support"), { recursive: true });
+      copyFileSync(join(options.dir, "index.html"), join(options.dir, "support/index.html"));
+    },
     transformIndexHtml(html) {
       if (/rel=["']canonical["']/i.test(html)) {
         return html;
