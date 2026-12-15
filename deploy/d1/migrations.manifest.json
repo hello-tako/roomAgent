@@ -196,6 +196,46 @@
     {
       "name": "0049_task_dependency_state.sql",
       "sha256": "1a7ad432d9460aa7d5c76370ad462f44bec4ccd3f59bef393a3cb3ec9b64d43c"
+    },
+    {
+      "name": "0050_w1_observability_metrics.sql",
+      "sha256": "693d0dcbead015a398dfa9ad6e923e1b5265a4858fde8ea58077a88fcb6c9126"
+    },
+    {
+      "name": "0051_w1_rate_limits.sql",
+      "sha256": "0e1eab83443fb16c90084ea28daf29fc76f585ece28d67d2dbc2d90134b0b78b"
+    },
+    {
+      "name": "0052_w1_immutable_audit_log.sql",
+      "sha256": "afbfae82067615a00745b9b20957744c373a662b9d72b125f80c7dcdc7edd895"
+    },
+    {
+      "name": "0053_w1_privacy_retention_deletion.sql",
+      "sha256": "b93c546ac98188a681210de495a1f1646509085c1da0e54d50937b4ad2112293"
+    },
+    {
+      "name": "0054_w1_security_totp_and_cookies.sql",
+      "sha256": "ea4e5f2aa1062b36153b4e310103658c44036d7eadbbd1473df4e25e9b833dd1"
+    },
+    {
+      "name": "0055_w1_backup_manifests.sql",
+      "sha256": "a17a3b110e7295dda5533c88cc826016bfbfafac99772647fd6546d54ec5a123"
+    },
+    {
+      "name": "0056_w1_load_test_runs.sql",
+      "sha256": "dd2a2d57fb1fe820db823b4a739e1aa2a37103f5cbe2dcc79fbd13b8fa25dbbf"
+    },
+    {
+      "name": "0057_w1_audit_indexes.sql",
+      "sha256": "533e141a85986201690a521c7f35e9bf3965edd9454165227dc7a24408582138"
+    },
+    {
+      "name": "0058_w1_rate_limit_indexes.sql",
+      "sha256": "35b03ed420c02895c879efcd130aacbe8a626d8e1823f16265e7efb456abdd1f"
+    },
+    {
+      "name": "0059_w1_reserved_slot.sql",
+      "sha256": "836ffa8c94cfed463d1e1ad763e704d423938cf57d5cf210c5c0a66d4dc0cf60"
     }
   ]
 }
