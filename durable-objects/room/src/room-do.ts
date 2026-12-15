@@ -1289,6 +1289,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private async messageAudience(
     command: RoomMessageCommand | RoomExternalBridgeMessageCommand,
     body: string,
+    senderKind: "human" | "agent",
   ): Promise<{
     mentionsJson: string | null;
     targets: string[];
@@ -1323,8 +1324,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const mentions = resolveRoomMentions(text, members, explicit);
     const eligible = (id: string) =>
       !this.isAgentMuted(id) &&
-      !("actorType" in command && command.actorType === "employee" && id === command.actorId);
-    const isHuman = "actorType" in command && command.actorType === "human";
+      !(senderKind === "agent" && "actorId" in command && id === command.actorId);
+    const isHuman = senderKind === "human";
     const expanded: string[] = [];
     const seen = new Set<string>();
     const pushUnique = (id: string) => {
@@ -1351,7 +1352,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
             if (onlineSet === null) {
               onlineSet = new Set(
                 this.sqlAll<{ employee_id: string }>(
-                  `SELECT employee_id FROM presence WHERE state = 'online'`,
+                  `SELECT employee_id FROM presence WHERE state IN ('online', 'idle')`,
                 ).map((r) => r.employee_id),
               );
             }
@@ -1466,7 +1467,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!body || !key) {
       return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     }
-    const audience = await this.messageAudience(command, body);
+    const audience = await this.messageAudience(
+      command,
+      body,
+      command.actorType === "human" ? "human" : "agent",
+    );
     if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     const { mentionsJson, targets, warnings } = audience;
     const replyToSeq = command.replyToSeq ?? null;
@@ -1574,7 +1579,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
       const allowAgentWakes = published.event.data.agent_turn_paused !== true;
-      if (!allowAgentWakes) {
+      if (!allowAgentWakes && this.claimTurnCapNotification()) {
         const turnState = this.readTurns(nowMs);
         await this.emitSystemEvent({
           orgId: command.orgId,
@@ -1676,7 +1681,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     const nowMs = Date.now();
     const allowTrigger = Boolean(command.allowAgentTrigger);
-    const audience = await this.messageAudience(command, body);
+    const audience = await this.messageAudience(command, body, "human");
     if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     const { mentionsJson, targets, warnings } = audience;
     const data: RoomData = {
@@ -1705,7 +1710,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
-        const wakeTargets = allowTrigger && mentionsJson !== null ? targets : [];
+        const wakeTargets = allowTrigger ? targets : [];
         await this.recordInitialDeliveries(
           command.orgId,
           command.roomId,
@@ -1738,7 +1743,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }),
       );
     }
-    return warnings.length > 0 ? { ...published, warnings } : published;
+    return allowTrigger && warnings.length > 0 ? { ...published, warnings } : published;
   }
 
   private async pushRoomMessageToMembers(
@@ -3271,7 +3276,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
         paused_by TEXT,
         paused_at TEXT,
         consecutive_agent_turns INTEGER NOT NULL DEFAULT 0,
-        turn_cap_tripped_at INTEGER
+        turn_cap_tripped_at INTEGER,
+        turn_cap_notified INTEGER NOT NULL DEFAULT 0
       )`,
       `CREATE TABLE IF NOT EXISTS muted_agents (
         employee_id TEXT PRIMARY KEY,
@@ -3319,6 +3325,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
       } catch {
         // Upgraded.
       }
+    }
+    try {
+      this.ctx.storage.sql.exec(
+        `ALTER TABLE room_state ADD COLUMN turn_cap_notified INTEGER NOT NULL DEFAULT 0`,
+      );
+    } catch {
+      // Upgraded.
     }
   }
 
@@ -3449,11 +3462,19 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return trippedAt !== null;
   }
 
+  private claimTurnCapNotification(): boolean {
+    this.ensureRoomStateRow();
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE room_state SET turn_cap_notified = 1 WHERE id = 1 AND turn_cap_notified = 0`,
+    );
+    return res.rowsWritten > 0;
+  }
+
   private resetTurnCap(): void {
     this.ctx.storage.sql.exec("DELETE FROM turn_history");
     this.ensureRoomStateRow();
     this.ctx.storage.sql.exec(
-      `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
+      `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL, turn_cap_notified = 0 WHERE id = 1`,
     );
   }
 

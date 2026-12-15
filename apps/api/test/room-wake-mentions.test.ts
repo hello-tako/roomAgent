@@ -366,4 +366,146 @@ describe("A2/A3/A4 room wake policy, mention limit warning, and @all/@here", () 
     expect(bigAll.warnings).toEqual([{ code: "mention_limit", wakeLimit: 10, mentioned: 12 }]);
     expect(await big.recipients(bigAll.event!.seq)).toHaveLength(10);
   });
+
+  it("R12-1: external bridge messages follow human wake rules when allowAgentTrigger=true and wake 0 when false", async () => {
+    const s = await setupRoom("placeholder-r12-bridge", ["BridgeA", "BridgeB", "BridgeC"], {
+      hostedRunners: true,
+    });
+    // Assign lead role to BridgeB
+    const leadRoleId = createId("role");
+    await env.DB.prepare(
+      `INSERT INTO roles (id, org_id, code, name, system_role, created_at)
+       VALUES (?, ?, 'lead', 'Lead Coordinator', 0, datetime('now'))`,
+    )
+      .bind(leadRoleId, s.org.id)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO employee_roles (org_id, employee_id, role_id, assigned_at)
+       VALUES (?, ?, ?, datetime('now'))`,
+    )
+      .bind(s.org.id, s.agents[1]!.id, leadRoleId)
+      .run();
+
+    // (a) bridge, allowAgentTrigger=true, unmentioned, room has lead -> wakes ONLY lead
+    const unmentioned = await s.stub.postExternalBridgeMessage({
+      ...s.base,
+      bridgeId: "placeholder-bridge-1",
+      platform: "slack",
+      externalSender: "placeholder-user",
+      employeeId: s.agents[0]!.id,
+      allowAgentTrigger: true,
+      body: "[slack/placeholder-user]: status update without mention",
+      idempotencyKey: "r12_1_a_unmentioned",
+    });
+    expect(unmentioned.decision).toBe("ALLOW");
+    expect(await s.recipients(unmentioned.event!.seq)).toEqual([s.agents[1]!.id]);
+    expect(s.jobs).toEqual([`v7_hosted_runner:${s.agents[1]!.id}`]);
+    expect(s.streams).toEqual([s.agents[1]!.id]);
+
+    // (b) bridge @here with 2 online / 1 offline -> wakes 2
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[0]!.id,
+      state: "online",
+    });
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[1]!.id,
+      state: "online",
+    });
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[2]!.id,
+      state: "offline",
+    });
+    s.jobs.length = 0;
+    s.streams.length = 0;
+    const hereBridge = await s.stub.postExternalBridgeMessage({
+      ...s.base,
+      bridgeId: "placeholder-bridge-1",
+      platform: "slack",
+      externalSender: "placeholder-user",
+      employeeId: s.agents[0]!.id,
+      allowAgentTrigger: true,
+      body: "[slack/placeholder-user]: @here check in",
+      idempotencyKey: "r12_1_b_here",
+    });
+    expect(hereBridge.decision).toBe("ALLOW");
+    expect(await s.recipients(hereBridge.event!.seq)).toEqual(
+      [s.agents[0]!.id, s.agents[1]!.id].sort(),
+    );
+    expect(s.jobs.sort()).toEqual(
+      [`v7_hosted_runner:${s.agents[0]!.id}`, `v7_hosted_runner:${s.agents[1]!.id}`].sort(),
+    );
+
+    // (c) allowAgentTrigger=false -> wakes 0 (both unmentioned and @here)
+    s.jobs.length = 0;
+    s.streams.length = 0;
+    for (const [key, text] of [
+      ["r12_1_c_unmentioned", "[slack/placeholder-user]: quiet note"],
+      ["r12_1_c_here", "[slack/placeholder-user]: @here quiet note"],
+    ] as const) {
+      const noTrigger = await s.stub.postExternalBridgeMessage({
+        ...s.base,
+        bridgeId: "placeholder-bridge-1",
+        platform: "slack",
+        externalSender: "placeholder-user",
+        employeeId: s.agents[0]!.id,
+        allowAgentTrigger: false,
+        body: text,
+        idempotencyKey: key,
+      });
+      expect(noTrigger.decision).toBe("ALLOW");
+      expect(await s.recipients(noTrigger.event!.seq)).toEqual([]);
+    }
+    expect(s.jobs).toEqual([]);
+    expect(s.streams).toEqual([]);
+  });
+
+  it("R12-3: @here wakes online and idle agents while excluding overloaded and offline", async () => {
+    const s = await setupRoom(
+      "placeholder-r12-here-idle",
+      ["OnlineBot", "IdleBot", "OverloadedBot", "OfflineBot"],
+      { hostedRunners: true },
+    );
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[0]!.id,
+      state: "online",
+    });
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[1]!.id,
+      state: "idle",
+    });
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[2]!.id,
+      state: "overloaded",
+    });
+    await s.stub.heartbeat({
+      ...s.base,
+      actorType: "employee",
+      actorId: s.agents[3]!.id,
+      state: "offline",
+    });
+
+    const res = await s.stub.postMessage({
+      ...s.owner,
+      ...s.base,
+      body: "@here status check",
+      idempotencyKey: "r12_3_here_idle",
+    });
+    expect(res.decision).toBe("ALLOW");
+    expect(await s.recipients(res.event!.seq)).toEqual([s.agents[0]!.id, s.agents[1]!.id].sort());
+    expect(s.jobs.sort()).toEqual(
+      [`v7_hosted_runner:${s.agents[0]!.id}`, `v7_hosted_runner:${s.agents[1]!.id}`].sort(),
+    );
+  });
 });

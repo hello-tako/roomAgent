@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import worker from "../src/index";
 import { createStudio, hire, organizationStub, roomStub } from "./helpers";
@@ -139,4 +140,68 @@ it("defaults to 6 turns, supports setting 10, emits turn_cap_reached, and resets
   }
   expect((await say(0, 1)).reason).toBe("TURN_CAP");
   expect((await api("PUT", { turn_cap: 99 })).status).toBe(400);
+});
+
+it("R12-2: emits turn_cap_reached once per pause cycle, resets flag on human reply and owner resume", async () => {
+  const { room, owner, roomId, api, say } = await setup();
+  for (let i = 0; i < 6; i++) {
+    expect((await say(i % 4, (i + 1) % 4)).decision).toBe("ALLOW");
+  }
+  // 3 consecutive agent messages after cap -> denied, still exactly 1 turn_cap_reached event
+  for (let i = 0; i < 3; i++) {
+    expect((await say(i % 4, (i + 1) % 4)).reason).toBe("TURN_CAP");
+  }
+  const hist1 = await room.history({ ...owner, roomId, limit: 30 });
+  expect(hist1.events.filter((e) => e.type === "turn_cap_reached")).toHaveLength(1);
+  const notifiedAfterCap = await runInDurableObject(
+    room,
+    (_inst, state) =>
+      state.storage.sql
+        .exec<{ turn_cap_notified: number }>(
+          "SELECT turn_cap_notified FROM room_state WHERE id = 1",
+        )
+        .one().turn_cap_notified,
+  );
+  expect(notifiedAfterCap).toBe(1);
+
+  // Human reply resets counter and notification flag
+  await room.postMessage({
+    ...owner,
+    roomId,
+    body: "placeholder-human-continue",
+    idempotencyKey: "r12_2_human_reset",
+  });
+  const notifiedAfterHuman = await runInDurableObject(
+    room,
+    (_inst, state) =>
+      state.storage.sql
+        .exec<{ turn_cap_notified: number }>(
+          "SELECT turn_cap_notified FROM room_state WHERE id = 1",
+        )
+        .one().turn_cap_notified,
+  );
+  expect(notifiedAfterHuman).toBe(0);
+
+  // Agents hit cap again + 3 more attempts -> total 2 turn_cap_reached events
+  for (let i = 0; i < 6; i++) {
+    expect((await say(i % 4, (i + 1) % 4)).decision).toBe("ALLOW");
+  }
+  for (let i = 0; i < 3; i++) {
+    expect((await say(i % 4, (i + 1) % 4)).reason).toBe("TURN_CAP");
+  }
+  const hist2 = await room.history({ ...owner, roomId, limit: 50 });
+  expect(hist2.events.filter((e) => e.type === "turn_cap_reached")).toHaveLength(2);
+
+  // Owner resume also resets notification flag
+  expect((await api("POST", {})).status).toBe(200);
+  const notifiedAfterResume = await runInDurableObject(
+    room,
+    (_inst, state) =>
+      state.storage.sql
+        .exec<{ turn_cap_notified: number }>(
+          "SELECT turn_cap_notified FROM room_state WHERE id = 1",
+        )
+        .one().turn_cap_notified,
+  );
+  expect(notifiedAfterResume).toBe(0);
 });
