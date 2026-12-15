@@ -23,7 +23,7 @@ export default defineConfig({
     },
     {
       name: "console",
-      testMatch: ["v8-console-evidence.spec.ts"],
+      testMatch: ["v8-console-evidence.spec.ts", "v8-gate5-ux-journey.spec.ts"],
       use: {
         baseURL: CONSOLE_URL,
       },

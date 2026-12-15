@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - neon/v8-final-ui
+      - "ultra/**"
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -33,5 +35,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: v8-playwright-evidence-${{ github.sha }}
-          path: apps/web/test-results/v8
+          path: |
+            apps/web/test-results/v8
+            artifacts/w0
+          if-no-files-found: ignore
           retention-days: 14

@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
-for (const width of [375, 390, 430, 1280]) {
+
+const VIEWPORTS = [375, 390, 430, 768, 1280] as const;
+
+for (const width of VIEWPORTS) {
   test(`landing translation and reduced motion ${width}px`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 844 });
     await page.emulateMedia({ reducedMotion: "reduce" });

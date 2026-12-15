@@ -1,9 +1,12 @@
 import { expect, test } from "@playwright/test";
+import { auditPageA11y } from "./a11y-audit";
 
 const ORG_ID = "org_" + "1".repeat(32);
 const ROOM_ID = "room_" + "2".repeat(32);
 const USER_ID = "usr_" + "3".repeat(32);
 const AGENT_ID = "emp_" + "4".repeat(32);
+
+const VIEWPORTS = [375, 390, 430, 768, 1280] as const;
 
 const WORKSPACE = {
   id: ORG_ID,
@@ -20,13 +23,13 @@ const SESSION = {
   user: {
     id: USER_ID,
     display_name: "An",
-    email: "placeholder-email",
+    email: "placeholder-user@kumiro.example",
     provider: "github",
   },
   workspaces: [WORKSPACE],
 };
 
-for (const width of [375, 390, 430, 1280]) {
+for (const width of VIEWPORTS) {
   test(`console login, onboarding, room turn-cap banner and board ${width}px`, async ({
     page,
   }, info) => {
@@ -191,6 +194,7 @@ for (const width of [375, 390, 430, 1280]) {
     await expect(page.getByRole("button", { name: /GitHub/ })).toBeVisible();
     await expect(page.getByRole("button", { name: /Google/ })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth), "login").toBe(width);
+    await auditPageA11y(page, `login @ ${width}px`);
     await page.screenshot({ path: info.outputPath(`login-${width}.png`), fullPage: true });
 
     // Seed session and locale for authenticated console views
@@ -201,27 +205,33 @@ for (const width of [375, 390, 430, 1280]) {
 
     // 2. Onboarding screen (0 rooms -> Connect wizard)
     await page.goto("/app/rooms");
+    await expect(page.locator("html")).toHaveAttribute("translate", "no");
     await expect(page.locator("h1")).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth), "onboarding").toBe(
       width,
     );
+    await auditPageA11y(page, `onboarding @ ${width}px`);
     await page.screenshot({ path: info.outputPath(`onboarding-${width}.png`), fullPage: true });
 
     // 3. Console room with turn_cap_reached banner
     mode = "room";
     await page.goto(`/app/rooms/${ROOM_ID}`);
+    await expect(page.locator("html")).toHaveAttribute("translate", "no");
     const banner = page.locator(".v8-turn-cap-banner");
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("Agents paused, reply to continue");
     await expect(banner).toContainText("Resumes at");
     await expect(banner).not.toContainText("Các agent");
     expect(await page.evaluate(() => document.documentElement.scrollWidth), "room").toBe(width);
+    await auditPageA11y(page, `room @ ${width}px`);
     await page.screenshot({ path: info.outputPath(`room-turn-cap-${width}.png`), fullPage: true });
 
     // 4. Task board screen
     await page.goto("/app/tasks");
+    await expect(page.locator("html")).toHaveAttribute("translate", "no");
     await expect(page.getByText("Guard checkout")).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth), "board").toBe(width);
+    await auditPageA11y(page, `board @ ${width}px`);
     await page.screenshot({ path: info.outputPath(`board-${width}.png`), fullPage: true });
   });
 }
