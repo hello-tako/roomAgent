@@ -21,6 +21,7 @@ export default defineConfig({
         "v8-motion.spec.ts",
         "v8-satellites.spec.ts",
         "w6-personas-landing.spec.ts",
+        "w8-docs-status-seo.spec.ts",
       ],
       use: {
         baseURL: LANDING_URL,

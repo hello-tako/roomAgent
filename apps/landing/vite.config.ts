@@ -33,9 +33,12 @@ const personaRoutesEnabled = ["1", "true"].includes(
   process.env.VITE_W6_PERSONA_LANDING_ENABLED ?? "",
 );
 
+const publicStatusEnabled = ["1", "true"].includes(process.env.VITE_W8_PUBLIC_STATUS_ENABLED ?? "");
+
 /** Public discovery files for the landing host, stamped with the build's site origin. */
 export const LANDING_ROUTES = [
   ...BASE_LANDING_ROUTES,
+  ...(publicStatusEnabled ? ["/status"] : []),
   ...(personaRoutesEnabled ? PERSONA_LANDING_ROUTES : []),
 ] as const;
 

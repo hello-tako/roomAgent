@@ -83,6 +83,7 @@ import { registerW5ToolConnectorRoutes } from "./w5-tool-connectors";
 import { registerW6PwaPushRoutes } from "./w6-pwa-push";
 import { registerW7MeteringBillingRoutes } from "./w7-metering-billing";
 import { registerW7TeamEnterpriseGrowthRoutes } from "./w7-team-enterprise-growth";
+import { registerW8StatusEmailRoutes } from "./w8-status-emails";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -700,6 +701,8 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     /^\/v1\/rooms\/[^/]+\/a2a$/.test(path) ||
     path.startsWith("/v1/connectors/") ||
     path === "/v1/status" ||
+    path === "/v1/status/public" ||
+    path === "/v1/changelog/public" ||
     path === "/v1/webhooks" ||
     path.startsWith("/v1/webhooks/") ||
     /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
@@ -786,6 +789,7 @@ registerW5ToolConnectorRoutes(app);
 registerW5PublicApiSdkRoutes(app);
 registerW5MarketplaceRoutes(app);
 registerW7MeteringBillingRoutes(app);
+registerW8StatusEmailRoutes(app);
 
 app.notFound((c) =>
   c.json(

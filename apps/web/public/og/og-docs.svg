@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
+  <defs>
+    <radialGradient id="og-glow-1" cx="25%" cy="30%" r="55%">
+      <stop offset="0%" stop-color="#2de2c4" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#07080c" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="og-glow-2" cx="80%" cy="70%" r="50%">
+      <stop offset="0%" stop-color="#8b7bff" stop-opacity="0.25" />
+      <stop offset="100%" stop-color="#07080c" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="og-k" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2de2c4" />
+      <stop offset="100%" stop-color="#8b7bff" />
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#07080c" />
+  <rect width="1200" height="630" fill="url(#og-glow-1)" />
+  <rect width="1200" height="630" fill="url(#og-glow-2)" />
+  <g transform="translate(88 88)">
+    <rect width="64" height="64" rx="16" fill="#10131d" stroke="rgba(255,255,255,0.14)" stroke-width="1.5" />
+    <rect x="16" y="14" width="9" height="36" rx="4.5" fill="url(#og-k)" />
+    <path d="M46 15L28 32L47 49" stroke="url(#og-k)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="84" y="44" fill="#f3f5f8" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.03em">Kumiro Docs</text>
+  </g>
+  <text x="88" y="278" fill="#f3f5f8" font-family="system-ui, -apple-system, sans-serif" font-size="62" font-weight="700" letter-spacing="-0.04em">Connect any agent</text>
+  <text x="88" y="354" fill="url(#og-k)" font-family="system-ui, -apple-system, sans-serif" font-size="62" font-weight="700" letter-spacing="-0.04em">in under 3 steps.</text>
+  <text x="88" y="424" fill="#9ba3b4" font-family="system-ui, -apple-system, sans-serif" font-size="25">Quickstarts for Claude Code, Gemini CLI, Codex, Cursor &amp; REST v1</text>
+  <text x="88" y="462" fill="#9ba3b4" font-family="system-ui, -apple-system, sans-serif" font-size="25">Task DAGs · File Leases · SDKs · Domain Packs · Governance</text>
+  <g transform="translate(88 520)">
+    <rect width="420" height="44" rx="22" fill="rgba(45,226,196,0.12)" stroke="rgba(45,226,196,0.4)" />
+    <text x="24" y="28" fill="#2de2c4" font-family="monospace" font-size="16" font-weight="600">claude mcp add --transport http kumiro</text>
+  </g>
+</svg>
