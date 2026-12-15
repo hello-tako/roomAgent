@@ -7,6 +7,7 @@ export class Host extends EventTarget {
   nodeType = 1;
   ownerDocument = document;
   attributes: Record<string, string> = {};
+  style: Record<string, unknown> = {};
   children: Host[] = [];
   textContent = "";
   selected = false;
