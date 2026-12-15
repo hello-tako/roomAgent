@@ -1,6 +1,6 @@
 import { seedSpecialist } from "./g7-seed.mjs";
 import { setTimeout as pause } from "node:timers/promises";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -17,7 +17,7 @@ const reason = (error) =>
   error instanceof EvidenceError ? error.message : "transport_or_schema_error";
 
 const providers = ["telegram", "slack", "discord"];
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 function isBase64(value) {
   if (typeof value !== "string" || value.length === 0 || value.length % 4 !== 0) return false;
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return false;
@@ -27,18 +27,33 @@ function isBase64(value) {
     return false;
   }
 }
+function resolveWithExistingAncestor(targetPath) {
+  let cur = resolve(targetPath);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+    cur = parent;
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur;
+  return tail.length > 0 ? resolve(realBase, ...tail) : realBase;
+}
 function validateOutputPath(rawPath) {
   check(
     typeof rawPath === "string" &&
       rawPath.trim().length > 0 &&
+      rawPath === rawPath.trim() &&
       !rawPath.includes("\0") &&
       !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(rawPath) &&
       rawPath.isWellFormed(),
     "invalid_options",
   );
   check(!rawPath.split(/[\\/]+/).includes(".."), "invalid_options");
-  const rel = relative(repoRoot, resolve(rawPath)).replaceAll("\\", "/");
-  check(!/^(?:scripts|migrations|apps)(?:\/|$)/.test(rel), "invalid_options");
+  const resolved = resolveWithExistingAncestor(rawPath);
+  const rel = relative(repoRoot, resolved).replaceAll("\\", "/");
+  const insideRepo = rel === "" || (!rel.startsWith("../") && rel !== "..");
+  check(!insideRepo || /^artifacts(?:\/|$)/.test(rel), "invalid_options");
   return rawPath;
 }
 function validateSkipSecrets(skipReasons, env) {

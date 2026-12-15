@@ -69,9 +69,13 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   if (c.req.path !== "/public/waitlist") c.header("access-control-allow-credentials", "true");
   c.header(
     "access-control-allow-headers",
-    "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
+    "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
   );
-  c.header("access-control-allow-methods", "GET, POST, DELETE, PUT, OPTIONS");
+  c.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  c.header(
+    "access-control-expose-headers",
+    "content-disposition, x-checksum-sha256, x-request-id, retry-after, x-ratelimit-limit, x-ratelimit-remaining, mcp-session-id",
+  );
   c.header("access-control-max-age", "600");
   if (c.req.method === "OPTIONS") {
     return c.body(null, 204);
@@ -131,6 +135,7 @@ export function buildSurfaceCsp(surface: SecuritySurface, env?: Env): string {
     "form-action 'self'",
     `script-src ${scriptSources.join(" ")}`,
     "style-src 'self'",
+    "style-src-attr 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
     `connect-src ${[...new Set(connectSources)].join(" ")}`,

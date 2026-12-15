@@ -36,12 +36,16 @@ export function isAddressedRoomMessage(event, employeeId, ownMessageSeqs = new S
   if (data.actor_type === "employee" && data.actor_id === employeeId) return false;
 
   const mentions = parseMentions(data);
-  if (mentions !== null) {
-    return mentions.includes(employeeId);
+  if (mentions !== null && mentions.includes(employeeId)) {
+    return true;
   }
 
   if (typeof data.reply_to_seq === "number" && ownMessageSeqs.has(data.reply_to_seq)) {
     return true;
+  }
+
+  if (mentions !== null) {
+    return false;
   }
 
   const body = typeof data.body === "string" ? data.body : "";
