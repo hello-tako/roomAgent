@@ -238,10 +238,14 @@ function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409, code: string, messag
 }
 
 function denyResponse(c: Ctx, reason: string): Response {
+  if (reason === "NO_SCOPE") {
+    c.header("www-authenticate", 'Bearer error="insufficient_scope"');
+    return v1Err(c, 403, "insufficient_scope", "Token lacks the required scope.");
+  }
   const status =
     reason === "NOT_FOUND" || reason === "TENANT_BOUNDARY"
       ? 404
-      : reason === "NO_SCOPE" || reason === "NO_PERMISSION" || reason === "SUSPENDED_AGENT_DENY"
+      : reason === "NO_PERMISSION" || reason === "SUSPENDED_AGENT_DENY"
         ? 403
         : 401;
   return c.json(

@@ -606,6 +606,58 @@ function permittedToolsFor(employee: AuthenticatedEmployee | null): Set<string> 
   return allowed;
 }
 
+async function taskTransitionScope(
+  env: Env,
+  employee: AuthenticatedEmployee,
+  taskId: string,
+  transition: string,
+) {
+  switch (transition) {
+    case "deliver":
+    case "complete":
+      return "task.assign";
+    case "request_revision":
+      return "artifact.review";
+    case "cancel":
+      return "task.cancel";
+    case "fail": {
+      const task = await env.DB.prepare(`SELECT assignee_id FROM tasks WHERE org_id = ? AND id = ?`)
+        .bind(employee.orgId, taskId)
+        .first<{ assignee_id: string | null }>();
+      return task?.assignee_id === employee.employeeId ? "task.accept" : "task.cancel";
+    }
+    default:
+      return "task.accept";
+  }
+}
+
+function uploadScope(artifactId: unknown) {
+  return artifactId ? "artifact.modify" : "artifact.create";
+}
+
+// The two action-dependent tools need a narrower check than their discovery rule.
+async function gatewayActionAllowed(
+  env: Env,
+  employee: AuthenticatedEmployee,
+  name: string,
+  args: unknown,
+) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return true;
+  const fields = args as Record<string, unknown>;
+  if (name === "artifact_upload") return employee.permissions.has(uploadScope(fields.artifact_id));
+  if (
+    name === "task_update" &&
+    typeof fields.transition === "string" &&
+    typeof fields.task_id === "string" &&
+    isId(fields.task_id, "task")
+  ) {
+    return employee.permissions.has(
+      await taskTransitionScope(env, employee, fields.task_id, fields.transition),
+    );
+  }
+  return true;
+}
+
 function parseJsonArray<T>(raw: unknown): T[] | undefined {
   if (typeof raw !== "string") {
     return undefined;
@@ -2044,27 +2096,7 @@ function buildMcpServer(
           return toolErr("VALIDATION", "task_id is not valid.");
         }
         const transition: TaskCommandName = args.transition;
-        let requiredScope: string;
-        let taskMeta: { room_id: string | null; assignee_id: string | null } | null = null;
-        if (transition === "ack" || transition === "start" || transition === "submit") {
-          requiredScope = "task.accept";
-        } else if (transition === "deliver" || transition === "complete") {
-          requiredScope = "task.assign";
-        } else if (transition === "request_revision") {
-          requiredScope = "artifact.review";
-        } else if (transition === "cancel") {
-          requiredScope = "task.cancel";
-        } else if (transition === "fail") {
-          taskMeta = await env.DB.prepare(
-            `SELECT room_id, assignee_id FROM tasks WHERE org_id = ? AND id = ?`,
-          )
-            .bind(employee.orgId, args.task_id)
-            .first<{ room_id: string | null; assignee_id: string | null }>();
-          requiredScope =
-            taskMeta?.assignee_id === employee.employeeId ? "task.accept" : "task.cancel";
-        } else {
-          requiredScope = "task.accept";
-        }
+        const requiredScope = await taskTransitionScope(env, employee, args.task_id, transition);
         const scopeCheck = await verifyEmployeeScope(env, employee, requiredScope);
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
@@ -2087,13 +2119,11 @@ function buildMcpServer(
           return toolErr(mapped.code, mapped.message);
         }
         if (!updated.duplicate && args.note?.trim()) {
-          const target =
-            taskMeta ??
-            (await env.DB.prepare(
-              `SELECT room_id, assignee_id FROM tasks WHERE org_id = ? AND id = ?`,
-            )
-              .bind(employee.orgId, args.task_id)
-              .first<{ room_id: string | null; assignee_id: string | null }>());
+          const target = await env.DB.prepare(
+            `SELECT room_id FROM tasks WHERE org_id = ? AND id = ?`,
+          )
+            .bind(employee.orgId, args.task_id)
+            .first<{ room_id: string | null }>();
           if (target?.room_id) {
             try {
               await env.ROOM.getByName(`room:${employee.orgId}:${target.room_id}`).emitSystemEvent({
@@ -2245,7 +2275,7 @@ function buildMcpServer(
         if (!normalizedMedia || !MCP_ALLOWED_MEDIA_TYPES.has(normalizedMedia)) {
           return toolErr("VALIDATION", "media_type is not in the allowed list.");
         }
-        const requiredScope = args.artifact_id ? "artifact.modify" : "artifact.create";
+        const requiredScope = uploadScope(args.artifact_id);
         const scopeCheck = await verifyEmployeeScope(env, employee, requiredScope);
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
@@ -3469,6 +3499,21 @@ export function registerMcpRoutes(
           ? (rpc.params as Record<string, unknown>)
           : null;
       const toolName = typeof params?.name === "string" ? params.name : null;
+      const allowed = permittedToolsFor(employee);
+      if (
+        employee?.authKind === "gateway_token" &&
+        toolName &&
+        ALL_MCP_TOOLS.has(toolName) &&
+        toolName !== "room_join" &&
+        (!allowed.has(toolName) ||
+          !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))
+      ) {
+        const response = jsonRpcError(rpcId, -32003, "insufficient_scope", 403, {
+          code: "insufficient_scope",
+        });
+        response.headers.set("www-authenticate", 'Bearer error="insufficient_scope"');
+        return response;
+      }
       if (employee) {
         const flags = await controls(c.env.DB, employee.orgId);
         if (
@@ -3486,7 +3531,6 @@ export function registerMcpRoutes(
           );
         }
       }
-      const allowed = permittedToolsFor(employee);
       if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
         const denial = employee
           ? forbiddenToolCallError(toolName)

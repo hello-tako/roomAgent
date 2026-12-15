@@ -58,6 +58,439 @@ async function pkceChallenge(verifier: string): Promise<string> {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+describe("B3 OAuth scope boundaries", () => {
+  const api = "https://api.kumiro.test";
+  const redirect_uri = "https://client.example.test/callback";
+  const roomScope = "room.read room.message.send";
+  type Pair = { access_token: string; refresh_token: string; scope: string };
+
+  function post(path: string, body: Record<string, unknown>, bearer?: string) {
+    return exports.default.fetch(`${api}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function fixture(legacy = false) {
+    const ws = await setupWorkspace("Scope Example");
+    const client = await post("/oauth/mcp/register", {
+      client_name: "Example client",
+      redirect_uris: [redirect_uri],
+    });
+    expect(client.status).toBe(201);
+    const registration = await client.json<{ client_id: string }>();
+    const client_id = legacy
+      ? `cli_${crypto.randomUUID().replaceAll("-", "")}`
+      : registration.client_id;
+    if (legacy) {
+      await env.DB.prepare("UPDATE mcp_oauth_clients SET client_id = ? WHERE client_id = ?")
+        .bind(client_id, registration.client_id)
+        .run();
+    }
+    const code_verifier = "v".repeat(48);
+    const request = {
+      client_id,
+      redirect_uri,
+      response_type: "code",
+      code_challenge: await pkceChallenge(code_verifier),
+      code_challenge_method: "S256",
+    };
+    const identity = { org_id: ws.org.id, employee_id: ws.employee.id, decision: "approve" };
+    const start = (scope?: string) => {
+      const params = new URLSearchParams(request);
+      if (scope !== undefined) params.set("scope", scope);
+      return exports.default.fetch(`${api}/oauth/mcp/authorize?${params}`, { redirect: "manual" });
+    };
+    const approve = (fields: Record<string, unknown>) =>
+      post("/oauth/mcp/authorize", { ...request, ...identity, ...fields }, ws.humanToken);
+    async function exchange(fields: Record<string, unknown>, scope?: string) {
+      const approval = await approve(fields);
+      expect(approval.status).toBe(200);
+      const { code } = await approval.json<{ code: string }>();
+      const res = await post("/oauth/mcp/token", {
+        grant_type: "authorization_code",
+        client_id,
+        redirect_uri,
+        code_verifier,
+        code,
+        scope,
+      });
+      expect(res.status).toBe(200);
+      return res.json<Pair>();
+    }
+    return { ws, start, approve, exchange, client_id, identity };
+  }
+
+  function refresh(pair: Pair, scope?: string) {
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: pair.refresh_token,
+    });
+    if (scope !== undefined) body.set("scope", scope);
+    return exports.default.fetch(`${api}/oauth/mcp/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+  }
+
+  async function expectScopes(pair: Pair, scope: string) {
+    expect(pair.scope).toBe(scope);
+    const me = await exports.default.fetch(`${api}/v1/me`, {
+      headers: { authorization: `Bearer ${pair.access_token}` },
+    });
+    expect(me.status).toBe(200);
+    expect((await me.json<{ scopes: string[] }>()).scopes).toEqual(scope.split(" ").sort());
+  }
+
+  function tool(pair: Pick<Pair, "access_token">, name: string, args: Record<string, unknown>) {
+    return post(
+      "/mcp",
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      },
+      pair.access_token,
+    );
+  }
+
+  it("keeps the OAuth scope string exact through consent, /v1/me and refresh", async () => {
+    const { exchange, ws } = await fixture();
+    const pair = await exchange({ scope: `${roomScope} room.read` });
+    await expectScopes(pair, roomScope);
+    const say = await tool(pair, "room_say", {
+      room_id: ws.room.id,
+      text: "Example",
+      idempotency_key: "example-say",
+    });
+    expect(say.status).toBe(200);
+    expect(await say.json()).toMatchObject({
+      result: { structuredContent: { seq: expect.any(Number) } },
+    });
+    const rotated = await refresh(pair);
+    expect(rotated.status).toBe(200);
+    await expectScopes(await rotated.json<Pair>(), roomScope);
+  });
+
+  it("bounds browser consent by the original PKCE request even if approval lists more", async () => {
+    const { start, exchange } = await fixture();
+    expect((await start(roomScope)).status).toBe(302);
+    const pair = await exchange({ scopes: ["room.read", "task.create"] });
+    await expectScopes(pair, "room.read");
+  });
+
+  it("keeps a pending browser request immutable and honors denial", async () => {
+    const { start, approve } = await fixture();
+    for (const scope of [undefined, roomScope]) {
+      const consent = await start(scope);
+      expect(consent.status).toBe(302);
+      expect(new URL(consent.headers.get("location") ?? "").searchParams.get("scope")).toBe(
+        roomScope,
+      );
+    }
+    expect((await start("room.read")).status).toBe(400);
+    expect((await approve({ decision: "deny" })).status).toBe(200);
+    expect((await approve({ scopes: ["room.read"] })).status).toBe(400);
+  });
+
+  it("intersects request, consent and token endpoint scope", async () => {
+    const { exchange } = await fixture();
+    await expectScopes(
+      await exchange({ scope: roomScope, scopes: ["room.read", "task.create"] }, roomScope),
+      "room.read",
+    );
+  });
+
+  it("honors a narrower token request on code exchange", async () => {
+    const { exchange } = await fixture();
+    await expectScopes(await exchange({ scopes: roomScope.split(" ") }, "room.read"), "room.read");
+  });
+
+  it.each([true, false])(
+    "retains room_say when a legacy client omits scope (browser=%s)",
+    async (browser) => {
+      const { ws, start, exchange } = await fixture(true);
+      if (browser) expect((await start()).status).toBe(302);
+      const pair = await exchange({});
+      await expectScopes(pair, roomScope);
+      const rotated = await refresh(pair);
+      expect(rotated.status).toBe(200);
+      const response = await tool(await rotated.json<Pair>(), "room_say", {
+        room_id: ws.room.id,
+        text: "placeholder-reply",
+        idempotency_key: "placeholder-legacy",
+      });
+      expect(await response.json()).toMatchObject({
+        result: { structuredContent: { seq: expect.any(Number) } },
+      });
+    },
+  );
+
+  it("keeps an existing empty OAuth grant empty on access and refresh", async () => {
+    const { exchange, client_id, ws } = await fixture(true);
+    const pair = await exchange({});
+    const updated = await env.DB.prepare(
+      "UPDATE gateway_tokens SET scopes_json = '[]' WHERE client_id = ?",
+    )
+      .bind(client_id)
+      .run();
+    expect(updated.meta.changes).toBe(2);
+    const me = await exports.default.fetch(`${api}/v1/me`, {
+      headers: { authorization: `Bearer ${pair.access_token}` },
+    });
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({ scopes: [] });
+    const reply = await tool(pair, "room_say", {
+      room_id: ws.room.id,
+      text: "placeholder-reply",
+      idempotency_key: "placeholder-empty",
+    });
+    expect(reply.status).toBe(403);
+    expect(await reply.json()).toMatchObject({ error: { data: { code: "insufficient_scope" } } });
+    const rotated = await refresh(pair);
+    expect(rotated.status).toBe(400);
+    expect(await rotated.json()).toMatchObject({ error: "invalid_grant" });
+  });
+
+  it("lets a bridge reply to a room using a PAT issued without scopes", async () => {
+    const ws = await setupWorkspace("placeholder-bridge");
+    const issued = await post(
+      `/orgs/${ws.org.id}/tokens`,
+      { employee_id: ws.employee.id, name: "placeholder-bridge" },
+      ws.humanToken,
+    );
+    expect(issued.status).toBe(201);
+    const { token } = await issued.json<{ token: string }>();
+    const stub = roomStub(ws.org.id, ws.room.id);
+    const owner = {
+      orgId: ws.org.id,
+      roomId: ws.room.id,
+      actorType: "human" as const,
+      actorId: ws.org.createdByUserId,
+    };
+    const { event } = await stub.postMessage({
+      ...owner,
+      body: `@${ws.employee.id}`,
+      idempotencyKey: "placeholder-question",
+    });
+    const wait = await tool({ access_token: token }, "room_wait", {
+      room_id: ws.room.id,
+      since_seq: event!.seq - 1,
+      timeout_ms: 1000,
+    });
+    expect(await wait.json()).toMatchObject({
+      result: {
+        structuredContent: {
+          events: expect.arrayContaining([expect.objectContaining({ seq: event!.seq })]),
+        },
+      },
+    });
+    const reply = await tool({ access_token: token }, "room_say", {
+      room_id: ws.room.id,
+      text: "placeholder-bridge-reply",
+      reply_to_seq: event!.seq,
+      idempotency_key: "placeholder-bridge-say",
+    });
+    expect(await reply.json()).toMatchObject({
+      result: { structuredContent: { seq: expect.any(Number) } },
+    });
+    expect(
+      (await stub.history(owner)).events.some(
+        (e) => e.data.actor_id === ws.employee.id && e.data.body === "placeholder-bridge-reply",
+      ),
+    ).toBe(true);
+  });
+
+  async function expectRoomOnly(pair: Pair, roomId: string) {
+    const reply = await tool(pair, "room_say", {
+      room_id: roomId,
+      text: "placeholder-message",
+      idempotency_key: "placeholder-room-only",
+    });
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({
+      result: { structuredContent: { seq: expect.any(Number) } },
+    });
+    await expectScopes(pair, roomScope);
+    for (const name of ["task_create", "task_handoff", "review_submit"]) {
+      const denied = await tool(pair, name, { room_id: roomId });
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({
+        error: { data: { code: "insufficient_scope" } },
+      });
+    }
+  }
+
+  it("retains supported room permissions when refreshing a mixed legacy grant", async () => {
+    const { ws, client_id, exchange } = await fixture(true);
+    const pair = await exchange({ scope: roomScope });
+    const updated = await env.DB.prepare(
+      "UPDATE gateway_tokens SET scopes_json = ? WHERE client_id = ? AND token_kind = 'oauth_refresh'",
+    )
+      .bind(JSON.stringify(["room.read", "agent.invite", "room.message.send"]), client_id)
+      .run();
+    expect(updated.meta.changes).toBe(1);
+    const rotated = await refresh(pair);
+    expect(rotated.status).toBe(200);
+    const next = await rotated.json<Pair>();
+    await expectRoomOnly(next, ws.room.id);
+    for (const scope of ["agent.invite", "task.create"]) {
+      const denied = await refresh(next, scope);
+      expect(denied.status).toBe(400);
+      expect(await denied.json()).toMatchObject({ error: "invalid_scope" });
+    }
+    await expectScopes(await (await refresh(next)).json<Pair>(), roomScope);
+  });
+
+  it.each([true, false])(
+    "defaults a new registration to room messaging (browser=%s)",
+    async (browser) => {
+      const { ws, start, exchange } = await fixture();
+      if (browser) expect((await start()).status).toBe(302);
+      await expectRoomOnly(await exchange({}), ws.room.id);
+    },
+  );
+
+  it("rejects unknown, empty and malformed scopes without expanding to role permissions", async () => {
+    const { start, approve, client_id } = await fixture();
+    const unknown = "room.read example.unknown";
+    for (const res of [
+      await start(unknown),
+      await post("/oauth/mcp/device", { client_id, scope: unknown }),
+      await approve({ scope: unknown }),
+      await approve({ scopes: ["room.read", null] }),
+      await approve({ scopes: [] }),
+      await approve({ scope: " " }),
+      await approve({ scope: "room.read", scopes: ["task.create"] }),
+    ]) {
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_scope" });
+    }
+  });
+
+  it("keeps device approval inside the stored request", async () => {
+    const { ws, client_id, identity } = await fixture();
+    const device = await post("/oauth/mcp/device", { client_id, scope: "room.read" });
+    const { user_code, device_code } = await device.json<{
+      user_code: string;
+      device_code: string;
+    }>();
+    const approval = await post(
+      "/oauth/mcp/device/approve",
+      {
+        ...identity,
+        user_code,
+        scopes: ["room.read", "task.create"],
+      },
+      ws.humanToken,
+    );
+    expect(approval.status).toBe(200);
+    const res = await post("/oauth/mcp/token", {
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      client_id,
+      device_code,
+    });
+    expect(res.status).toBe(200);
+    await expectScopes(await res.json<Pair>(), "room.read");
+  });
+
+  it("rejects refresh expansion before rotation and keeps a narrowed grant on later rotations", async () => {
+    const { exchange } = await fixture();
+    const pair = await exchange({ scopes: roomScope.split(" ") });
+    for (const scope of ["room.read task.create", "example.unknown"]) {
+      const denied = await refresh(pair, scope);
+      expect(denied.status).toBe(400);
+      expect(await denied.json()).toMatchObject({ error: "invalid_scope" });
+    }
+    const narrowed = await refresh(pair, "room.read");
+    expect(narrowed.status).toBe(200);
+    const next = await narrowed.json<Pair>();
+    await expectScopes(next, "room.read");
+    expect((await refresh(next, roomScope)).status).toBe(400);
+    await expectScopes(await (await refresh(next)).json<Pair>(), "room.read");
+  });
+
+  it("drops permissions lost before refresh and reports the effective grant", async () => {
+    const { exchange, ws } = await fixture();
+    const pair = await exchange({ scopes: ["room.read", "task.assign"] });
+    const manager = await ws.store.getRoleByCode(ws.org.id, "manager");
+    if (!manager) throw new Error("Missing manager role");
+    const stub = organizationStub(ws.org.id);
+    const actor = {
+      orgId: ws.org.id,
+      actorType: "human" as const,
+      actorId: ws.org.createdByUserId,
+      employeeId: ws.employee.id,
+    };
+    const auditor = await ws.store.getRoleByCode(ws.org.id, "auditor");
+    if (!auditor) throw new Error("Missing auditor role");
+    await stub.assignRole({ ...actor, roleId: auditor.id });
+    await stub.revokeRole({ ...actor, roleId: manager.id });
+    const me = await exports.default.fetch(`${api}/v1/me`, {
+      headers: { authorization: `Bearer ${pair.access_token}` },
+    });
+    expect(await me.json()).toMatchObject({ scopes: ["room.read"] });
+    const res = await refresh(pair);
+    expect(res.status).toBe(200);
+    await expectScopes(await res.json<Pair>(), "room.read");
+  });
+
+  it("checks the specific task transition even when another transition is allowed", async () => {
+    const { exchange } = await fixture();
+    const pair = await exchange({ scopes: ["task.accept"] });
+    const denied = await tool(pair, "task_update", {
+      task_id: `task_${"a".repeat(32)}`,
+      transition: "cancel",
+      idempotency_key: "example-cancel",
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get("www-authenticate")).toContain('error="insufficient_scope"');
+  });
+
+  it("returns 403 insufficient_scope for other REST writes despite the manager role", async () => {
+    const { exchange, ws } = await fixture();
+    const pair = await exchange({ scopes: roomScope.split(" ") });
+    const denied = await post(
+      "/v1/tasks",
+      {
+        room_id: ws.room.id,
+        title: "Example",
+        objective: "Example",
+      },
+      pair.access_token,
+    );
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: { code: "insufficient_scope" } });
+    expect(denied.headers.get("www-authenticate")).toContain('error="insufficient_scope"');
+  });
+
+  it("rejects unscoped MCP writes before dispatch, including after refresh", async () => {
+    const { exchange, ws } = await fixture();
+    const pair = await exchange({ scopes: ["room.read"] });
+    for (const current of [pair, await (await refresh(pair)).json<Pair>()]) {
+      await expectScopes(current, "room.read");
+      for (const name of ["room_say", "task_create", "artifact_submit"]) {
+        const denied = await tool(current, name, {
+          room_id: ws.room.id,
+          text: "Example",
+          idempotency_key: "example-denied",
+        });
+        expect(denied.status).toBe(403);
+        expect(denied.headers.get("www-authenticate")).toContain('error="insufficient_scope"');
+        expect(await denied.json()).toMatchObject({
+          error: { data: { code: "insufficient_scope" } },
+        });
+      }
+    }
+  });
+});
+
 describe("Gateway Bot PAT, REST v1, and MCP OAuth 2.1", () => {
   it("supports Scoped Bot PAT on /v1/* and single-header /mcp with scope and revocation checks", async () => {
     const ws = await setupWorkspace("PAT Studio");
