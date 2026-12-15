@@ -570,5 +570,46 @@ class W1PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class W2PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w2_migrations_preserve_tasks_rooms_billing_and_enforce_w2_constraints(self):
+        with database() as db:
+            pre_w2 = [m for m in MIGRATIONS if int(m.name[:4]) <= 59]
+            w2 = [m for m in MIGRATIONS if 60 <= int(m.name[:4]) <= 69]
+            self.assertEqual(len(w2), 10)
+            historical = [m for m in pre_w2 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w2 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w2', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO room_memory "
+                "(id, org_id, room_id, kind, body, created_by, created_at, command_key) "
+                "VALUES ('mem_w2_1', 'org_existing', 'room_existing', 'fact', 'API target v2', 'usr_existing', 'now', 'k1')"
+            )
+            apply(db, w2)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO agent_directory_profiles VALUES "
+                "('adp_1', 'org_existing', 'claude-architect', 'Claude Architect', 'anthropic', 'claude', 'mcp_oauth', '[\"code\"]', '[\"mcp\"]', 3, 'active', NULL, 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO room_memory_tags VALUES ('org_existing', 'room_existing', 'mem_w2_1', 'architecture', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO risky_action_approvals "
+                    "(id, org_id, room_id, action_kind, target, requested_by_type, requested_by_id, expires_at, created_at) "
+                    "VALUES ('raa_bad', 'org_existing', 'room_existing', 'invalid_kind', 'pr/1', 'human', 'usr_existing', 'later', 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
