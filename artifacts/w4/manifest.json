@@ -1,0 +1,44 @@
+{
+  "wave": "w4",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w4-packs-gallery-375.png",
+      "viewport": 375,
+      "route": "/app/packs",
+      "size_bytes": 68536,
+      "sha256": "3cbbb8f003db38cff942ca087a244047c4dab95a2d0f6619675e69fda5e09c27"
+    },
+    {
+      "filename": "w4-packs-gallery-390.png",
+      "viewport": 390,
+      "route": "/app/packs",
+      "size_bytes": 68961,
+      "sha256": "6569b3036765dd78936a7a32668a68b61482edbd09fe4f77de3686603a95fd38"
+    },
+    {
+      "filename": "w4-packs-gallery-430.png",
+      "viewport": 430,
+      "route": "/app/packs",
+      "size_bytes": 71397,
+      "sha256": "23804e5024e4f31c58397af16c9b6dd0c14da8dc9aaa9ca4fdeee01b1d2fb3c4"
+    },
+    {
+      "filename": "w4-packs-gallery-768.png",
+      "viewport": 768,
+      "route": "/app/packs",
+      "size_bytes": 100731,
+      "sha256": "89262558d8be95cffc29c66b505e274796a422e8de732a28e5a804f8033f3ec6"
+    },
+    {
+      "filename": "w4-packs-gallery-1280.png",
+      "viewport": 1280,
+      "route": "/app/packs",
+      "size_bytes": 162425,
+      "sha256": "136cfae7df53533103a99746c1900fd6c823f091d48bbfc2d6efea8d380b3b45"
+    }
+  ]
+}

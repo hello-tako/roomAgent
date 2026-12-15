@@ -1,0 +1,78 @@
+{
+  "id": "support",
+  "version": "1.0.0",
+  "name": "Omnichannel Support Desk",
+  "category": "support",
+  "flag": "W4_PACK_SUPPORT_ENABLED",
+  "summary": "Unify incoming support conversations from Slack, Discord, Telegram, LINE, and email with SLA countdown timers, grounded draft replies, and human send approval.",
+  "room_template": {
+    "slug": "omnichannel-support-desk",
+    "default_name": "Customer Support Inbox",
+    "brief": "Triage tickets arriving from Slack, Discord, Telegram, LINE, and email inside one inbox. Track SLA deadlines, prepare empathetic draft replies backed by runbooks, and require human approval before sending.",
+    "default_view": "inbox"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "triage_dispatcher",
+      "label": "Omnichannel Triage Dispatcher",
+      "instructions": "Classify incoming tickets across Slack, Discord, Telegram, LINE, and email by severity, product area, and SLA urgency.",
+      "recommended_clients": ["claude-code", "browser"]
+    },
+    {
+      "role_id": "resolution_drafter",
+      "label": "Resolution & Reply Drafter",
+      "instructions": "Reproduce reported symptoms, inspect recent status logs, and write concise channel-appropriate draft replies without promising unverified ETAs.",
+      "recommended_clients": ["claude-code", "gemini-cli"]
+    },
+    {
+      "role_id": "sla_escalator",
+      "label": "SLA & Escalation Monitor",
+      "instructions": "Monitor SLA countdown timers, flag threads approaching breach thresholds, and route high-severity incidents to engineering.",
+      "recommended_clients": ["codex-cli", "browser"]
+    }
+  ],
+  "tools": [
+    "omnichannel_inbox",
+    "slack_bridge",
+    "discord_bridge",
+    "telegram_line_bridge",
+    "email_thread",
+    "sla_timer"
+  ],
+  "approval_gates": [
+    {
+      "step_id": "send_reply",
+      "action_kind": "send_external_reply",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "triage_and_start_sla",
+      "title": "Ingest Thread & Start SLA Timer",
+      "owner_role": "triage_dispatcher",
+      "output_kind": "ticket_triage",
+      "sample_output": "Ticket #8914 (LINE + Email linked): Priority P1, SLA first-response target 15m remaining."
+    },
+    {
+      "id": "draft_reply",
+      "title": "Prepare Grounded Draft Reply",
+      "owner_role": "resolution_drafter",
+      "output_kind": "reply_draft",
+      "sample_output": "Draft reply prepared with webhook signature verification steps and safe retry instructions."
+    },
+    {
+      "id": "send_reply",
+      "title": "Human Approval Before Sending Reply",
+      "owner_role": "sla_escalator",
+      "output_kind": "send_gate",
+      "sample_output": "SLA timer at 6m left. Draft reply queued for human operator approval before outbound delivery."
+    }
+  ],
+  "docs_md": "# Omnichannel Support Desk\n\nCentralize customer threads from Slack, Discord, Telegram, LINE, and email in one SLA-tracked workspace.\n\n## Key Controls\n- **Channel bridges**: Normalize thread context and attachments across chat and email.\n- **SLA timer**: Surface priority countdowns directly inside the `inbox` view.\n- **Human reply gate**: No outbound message leaves `send_reply` without explicit human approval.",
+  "starter_prompts": [
+    "Triage the latest Slack, Discord, Telegram, LINE, and email threads and rank them by SLA deadline.",
+    "Draft a clear troubleshooting reply for ticket #8914 and queue it for human approval.",
+    "Summarize all threads within 30 minutes of SLA breach and propose escalation owners."
+  ]
+}

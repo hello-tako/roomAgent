@@ -15,6 +15,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Package,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
@@ -55,7 +56,13 @@ import {
 } from "../api/kumiro";
 import { readW6Text } from "../api/w6";
 import { KumiroLogoMark, KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, isW6ConsoleV2Enabled, isW6PackOnboardingEnabled } from "../shared/constants";
+import {
+  CONSOLE_URL,
+  isW4GalleryEnabled,
+  isW4PacksEnabled,
+  isW6ConsoleV2Enabled,
+  isW6PackOnboardingEnabled,
+} from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { PageTransition } from "../shared/motion/PageTransition";
 import "../shared/task-board.css";
@@ -328,6 +335,16 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             to: `${CONSOLE_URL}/design-system`,
             matchPrefix: `${CONSOLE_URL}/design-system`,
             icon: Palette,
+          },
+        ]
+      : []),
+    ...(isW4GalleryEnabled() || isW4PacksEnabled()
+      ? [
+          {
+            label: t.w4.navPacks,
+            to: `${CONSOLE_URL}/packs`,
+            matchPrefix: `${CONSOLE_URL}/packs`,
+            icon: Package,
           },
         ]
       : []),

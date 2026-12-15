@@ -1,0 +1,78 @@
+{
+  "id": "creator",
+  "version": "1.0.0",
+  "name": "Creator Video Studio",
+  "category": "creator",
+  "flag": "W4_PACK_CREATOR_ENABLED",
+  "summary": "Produce short-form and long-form video packages from hook-driven scripts to scene storyboards, timed SRT captions, and verified media asset licenses.",
+  "room_template": {
+    "slug": "creator-video-studio",
+    "default_name": "Creator Production Room",
+    "brief": "Turn an episode concept into a shoot-ready script, shot-by-shot scene list, synced SRT subtitle file, and cleared asset license manifest before human sign-off to publish.",
+    "default_view": "storyboard"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "scriptwriter",
+      "label": "Narrative & Hook Writer",
+      "instructions": "Draft tightly paced spoken scripts with 3-second opening hooks, clear beat transitions, and on-screen callout cues.",
+      "recommended_clients": ["claude-code", "gemini-cli"]
+    },
+    {
+      "role_id": "storyboard_director",
+      "label": "Storyboard & Caption Editor",
+      "instructions": "Translate approved beats into a numbered scene list with framing notes, B-roll prompts, and frame-accurate SRT subtitle cues.",
+      "recommended_clients": ["cursor", "browser"]
+    },
+    {
+      "role_id": "rights_producer",
+      "label": "Asset License Producer",
+      "instructions": "Track provenance, attribution rules, and commercial clearance for every music bed, font, and stock clip prior to publish_cut.",
+      "recommended_clients": ["claude-code", "codex-cli"]
+    }
+  ],
+  "tools": ["script_editor", "scene_board", "srt_captions", "license_ledger"],
+  "approval_gates": [
+    {
+      "step_id": "publish_cut",
+      "action_kind": "publish_external",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "draft_script",
+      "title": "Write Short Video Script & Beat Sheet",
+      "owner_role": "scriptwriter",
+      "output_kind": "script_md",
+      "sample_output": "[00:00-00:04 HOOK] Stop shipping silent failures in background jobs. Here is the 30-second pattern we use."
+    },
+    {
+      "id": "build_scenes",
+      "title": "Compile Shot-by-Shot Scene List",
+      "owner_role": "storyboard_director",
+      "output_kind": "storyboard_json",
+      "sample_output": "Scene 01 (0:00-0:04): Tight desk shot + animated terminal overlay showing retry queue recovery."
+    },
+    {
+      "id": "generate_srt_and_licenses",
+      "title": "Export SRT Subtitles & Asset License Ledger",
+      "owner_role": "rights_producer",
+      "output_kind": "srt_and_ledger",
+      "sample_output": "1\\n00:00:00,000 --> 00:00:03,400\\nStop shipping silent failures in background jobs.\\n\\nLicenses: 3/3 cleared (CC-BY / Royalty-Free)."
+    },
+    {
+      "id": "publish_cut",
+      "title": "Human Creator Sign-Off to Publish Cut",
+      "owner_role": "rights_producer",
+      "output_kind": "publish_gate",
+      "sample_output": "Master cut, SRT captions, and license ledger verified. Awaiting human approval on publish_cut."
+    }
+  ],
+  "docs_md": "# Creator Video Studio\n\nDesigned for solo creators and video teams shipping repeatable episodes with clean rights tracking.\n\n## Deliverables\n- **Short video script**: Beat-timed narration and visual cues.\n- **Scene list**: Framing, B-roll, and motion callouts in the `storyboard` view.\n- **SRT captions**: Timecoded subtitle track ready for upload.\n- **Asset license ledger**: Every stock clip, SFX, and track logged before `publish_cut`.",
+  "starter_prompts": [
+    "Draft a 45-second vertical video script, 6-scene storyboard, and SRT file explaining our latest release.",
+    "Audit the current scene list to ensure every B-roll clip and audio track has a cleared commercial license.",
+    "Rework the opening 5 seconds into three hook variants and update the scene timing accordingly."
+  ]
+}

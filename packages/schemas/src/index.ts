@@ -15,3 +15,21 @@ export {
   type CreateRoom,
   type CreateRuntimeBinding,
 } from "./commands";
+export {
+  PACK_CATEGORIES,
+  PACK_VIEW_MODES,
+  approvalGateSchema,
+  createPackRegistry,
+  industryPackSchema,
+  loadPacksFromEntries,
+  parsePackJson,
+  roomTemplateSchema,
+  safeValidatePackManifest,
+  suggestedRoleSchema,
+  validatePackManifest,
+  workflowStepSchema,
+  type IndustryPackManifest,
+  type PackCategory,
+  type PackRegistry,
+  type PackViewMode,
+} from "./pack-schema";

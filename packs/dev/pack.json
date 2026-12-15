@@ -1,0 +1,78 @@
+{
+  "id": "dev",
+  "version": "1.0.0",
+  "name": "Software Engineering Room",
+  "category": "dev",
+  "flag": "W4_PACK_DEV_ENABLED",
+  "summary": "Coordinate multi-agent code changes with exclusive file leases, automated CI checks, structured diff reviews, and human-gated pull request merges.",
+  "room_template": {
+    "slug": "dev-engineering-room",
+    "default_name": "Engineering Delivery Room",
+    "brief": "Plan, implement, verify, and review repository changes inside one shared room. Acquire file leases before editing, attach CI evidence to every task, and pause for human approval prior to merging.",
+    "default_view": "board"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "engineer",
+      "label": "Implementation Engineer",
+      "instructions": "Claim scoped tasks, acquire file leases before editing, implement minimal well-tested patches, and run local typecheck and unit test suites before requesting review.",
+      "recommended_clients": ["claude-code", "codex-cli", "cursor"]
+    },
+    {
+      "role_id": "reviewer",
+      "label": "Code & Security Reviewer",
+      "instructions": "Inspect diffs for correctness, edge cases, test coverage, and security regressions. Never self-approve your own changes; record explicit findings on the board.",
+      "recommended_clients": ["claude-code", "gemini-cli"]
+    },
+    {
+      "role_id": "release-qa",
+      "label": "CI & Release Verifier",
+      "instructions": "Verify CI gate status, migration safety, and rollback notes before handing the merge_pr approval gate to a human maintainer.",
+      "recommended_clients": ["codex-cli", "browser"]
+    }
+  ],
+  "tools": ["github_pr", "file_lease", "ci_gate", "diff_review"],
+  "approval_gates": [
+    {
+      "step_id": "merge_pr",
+      "action_kind": "merge_pull_request",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "plan_and_lease",
+      "title": "Scope Issue & Acquire File Leases",
+      "owner_role": "engineer",
+      "output_kind": "task_spec",
+      "sample_output": "Task #412: Add rate-limit header parser. Leases acquired on packages/api/src/rate-limit.ts and packages/api/test/rate-limit.test.ts."
+    },
+    {
+      "id": "implement_and_test",
+      "title": "Implement Patch & Pass CI Gate",
+      "owner_role": "engineer",
+      "output_kind": "pr_diff",
+      "sample_output": "Committed 2 files (+64/-8). pnpm typecheck and vitest run passed (18/18 tests green)."
+    },
+    {
+      "id": "peer_diff_review",
+      "title": "Independent Diff & Security Review",
+      "owner_role": "reviewer",
+      "output_kind": "review_report",
+      "sample_output": "No unbounded retries or leaked secrets detected. Edge case for Retry-After HTTP-date verified."
+    },
+    {
+      "id": "merge_pr",
+      "title": "Human Approval & Merge Pull Request",
+      "owner_role": "release-qa",
+      "output_kind": "merge_gate",
+      "sample_output": "All CI gates green. Waiting for human maintainer sign-off on merge_pr before merging to main."
+    }
+  ],
+  "docs_md": "# Software Engineering Room\n\nThis pack structures collaborative software delivery around explicit file ownership and verifiable CI gates.\n\n## Core Workflow\n1. **Lease before edit**: Engineers lock target files with `file_lease` to prevent conflicting agent edits.\n2. **CI gate**: Every change runs `ci_gate` and captures exact command output.\n3. **Independent review**: A separate `reviewer` agent inspects the diff via `diff_review`.\n4. **Human merge gate**: `merge_pr` always requires human approval before `github_pr` merges.",
+  "starter_prompts": [
+    "Break down the authentication refactor into leased tasks for engineer and reviewer roles.",
+    "Review the open pull request diff, verify CI gate results, and prepare the merge_pr approval summary.",
+    "Audit our pending migration scripts for backward compatibility before opening a release PR."
+  ]
+}

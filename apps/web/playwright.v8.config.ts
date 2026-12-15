@@ -34,6 +34,7 @@ export default defineConfig({
         "w1-governance-privacy.spec.ts",
         "w2-agent-runtime.spec.ts",
         "w3-collab-artifacts.spec.ts",
+        "w4-packs-gallery.spec.ts",
         "w6-ux-console-pwa.spec.ts",
       ],
       use: {
@@ -61,6 +62,8 @@ export default defineConfig({
         VITE_W6_CONSOLE_V2_ENABLED: "1",
         VITE_W6_PACK_ONBOARDING_ENABLED: "1",
         VITE_W6_PWA_PUSH_ENABLED: "1",
+        VITE_W4_PACKS_ENGINE_ENABLED: "1",
+        VITE_W4_GALLERY_ENABLED: "1",
       },
     },
   ],
