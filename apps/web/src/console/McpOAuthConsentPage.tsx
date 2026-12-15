@@ -21,7 +21,7 @@ export function McpOAuthConsentPage() {
   const codeChallenge = params.get("code_challenge") ?? "";
   const codeChallengeMethod = params.get("code_challenge_method") ?? "";
   const state = params.get("state") ?? "";
-  const rawScope = params.get("scope") ?? "room.read";
+  const rawScope = params.get("scope") ?? "room.read room.message.send";
   const scopes = rawScope
     .split(/\s+/)
     .map((s) => s.trim())

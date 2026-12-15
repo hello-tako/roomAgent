@@ -7,11 +7,8 @@ type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
 
-// Version server-issued registration IDs so the default survives restarts and rollback.
 const CLIENT_PREFIX = "cli_v2_";
-function initialScope(clientId: string) {
-  return clientId.startsWith(CLIENT_PREFIX) ? "room.read" : "room.read room.message.send";
-}
+const DEFAULT_SCOPE = "room.read room.message.send";
 
 const DCR_TTL_DAYS = 7;
 const AUTH_CODE_TTL_SEC = 300;
@@ -52,7 +49,9 @@ function parseScope(value: unknown): string[] | null {
 
 function storedScopes(json: string): string[] | null {
   try {
-    return scopeList(JSON.parse(json));
+    const stored: unknown = JSON.parse(json);
+    if (!Array.isArray(stored) || !stored.every((s) => typeof s === "string")) return null;
+    return scopeList(stored.filter((s) => SUPPORTED_SCOPES.includes(s)));
   } catch {
     return null;
   }
@@ -101,7 +100,8 @@ async function consentScopes(
   original?: string[],
 ) {
   const request = rec.scope === undefined ? original : parseScope(rec.scope);
-  const consent = rec.scopes === undefined ? (request ?? ["room.read"]) : scopeList(rec.scopes);
+  const consent =
+    rec.scopes === undefined ? (request ?? DEFAULT_SCOPE.split(" ")) : scopeList(rec.scopes);
   if (request === null || !consent) return [];
   const selected = (original ?? request ?? consent).filter(
     (s) => (!request || request.includes(s)) && consent.includes(s),
@@ -125,21 +125,17 @@ async function tokenScopes(
   const requested = scope === undefined ? approved : parseScope(scope);
   if (
     !approved ||
-    !requested ||
     !grant.org_id ||
     grant.actor_type !== "employee" ||
     !grant.actor_id ||
     !grant.created_by_user_id
   )
     return null;
-  if (refresh && requested.some((s) => !approved.includes(s))) return null;
-  return allowedScopes(
-    env,
-    grant.org_id,
-    grant.actor_id,
-    grant.created_by_user_id,
-    approved.filter((s) => requested.includes(s)),
-  );
+  if (!requested || (refresh && requested.some((s) => !approved.includes(s))))
+    return "invalid_scope";
+  const selected = approved.filter((s) => requested.includes(s));
+  if (!selected.length) return "invalid_scope";
+  return allowedScopes(env, grant.org_id, grant.actor_id, grant.created_by_user_id, selected);
 }
 
 function isAllowedRedirectUri(raw: string): boolean {
@@ -461,7 +457,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const requested = parseScope(scope ?? initialScope(clientId));
+    const requested = parseScope(scope ?? DEFAULT_SCOPE);
     if (!requested || (c.req.queries("scope")?.length ?? 0) > 1) return invalidScope(c);
     // Keep the original request server-side. Reloads can repeat the same request,
     // but cannot overwrite its scope, redirect URI or expiry.
@@ -651,19 +647,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       return c.json({ error: "invalid_grant" }, 400);
     }
     const original = pending ? storedScopes(pending.scopes_json) : undefined;
-    if (original === null) return invalidScope(c);
-    const defaults =
-      !pending && rec.scope === undefined && rec.scopes === undefined
-        ? initialScope(clientId).split(" ")
-        : undefined;
-    const scopes = await consentScopes(
-      c.env,
-      orgId,
-      employeeId,
-      verified.userId,
-      rec,
-      original ?? defaults,
-    );
+    if (original === null) return c.json({ error: "invalid_grant" }, 400);
+    const scopes = await consentScopes(c.env, orgId, employeeId, verified.userId, rec, original);
     if (!scopes) return c.json({ error: "access_denied" }, 403);
     if (!scopes.length) return invalidScope(c);
 
@@ -749,7 +734,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     const deviceCode = `kmr_dev_${randomHex(24)}`;
     const userCode = formatUserCode();
-    const scopes = parseScope(body?.scope ?? initialScope(clientId));
+    const scopes = parseScope(body?.scope ?? DEFAULT_SCOPE);
     if (!scopes) return invalidScope(c);
     const expiresAt = new Date(Date.now() + DEVICE_CODE_TTL_SEC * 1000).toISOString();
 
@@ -872,9 +857,9 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     const original =
       grant.scopes_json === "[]" && !grant.client_id.startsWith(CLIENT_PREFIX)
-        ? initialScope(grant.client_id).split(" ")
+        ? DEFAULT_SCOPE.split(" ")
         : storedScopes(grant.scopes_json);
-    if (!original) return invalidScope(c);
+    if (!original) return c.json({ error: "invalid_grant" }, 400);
     const chosenScopes = await consentScopes(
       c.env,
       orgId,
@@ -970,7 +955,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         );
       }
       const scopes = await tokenScopes(c.env, grant, body.scope);
-      if (!scopes?.length) return invalidScope(c);
+      if (scopes === "invalid_scope") return invalidScope(c);
+      if (!scopes?.length) return c.json({ error: "invalid_grant" }, 400);
       const consumed = await c.env.DB.prepare(
         `UPDATE mcp_oauth_grants SET status = 'consumed' WHERE id = ? AND status = 'approved'`,
       )
@@ -1069,7 +1055,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         );
       }
       const scopes = await tokenScopes(c.env, grant, body.scope);
-      if (!scopes?.length) return invalidScope(c);
+      if (scopes === "invalid_scope") return invalidScope(c);
+      if (!scopes?.length) return c.json({ error: "invalid_grant" }, 400);
       const consumed = await c.env.DB.prepare(
         `UPDATE mcp_oauth_grants SET status = 'consumed' WHERE id = ? AND status = 'approved'`,
       )
@@ -1126,7 +1113,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         );
       }
       const scopes = await tokenScopes(c.env, row, body.scope, true);
-      if (!scopes?.length) return invalidScope(c);
+      if (scopes === "invalid_scope") return invalidScope(c);
+      if (!scopes?.length) return c.json({ error: "invalid_grant" }, 400);
       // Rotate refresh token atomically
       const revoked = await c.env.DB.prepare(
         `UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,

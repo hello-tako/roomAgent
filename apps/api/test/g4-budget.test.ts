@@ -107,6 +107,18 @@ async function setup() {
   };
 }
 
+it("posts a hosted runner reply without an OAuth scope request", async () => {
+  const s = await setup();
+  await s.configure();
+  expect((await s.run()).outcome).toBe("completed");
+  const history = await s.stub.history({ ...s.owner, roomId: s.roomId });
+  expect(
+    history.events.some(
+      (event) => event.data.actor_id === s.employeeId && event.data.body === "placeholder-result",
+    ),
+  ).toBe(true);
+});
+
 it("skips a delayed job when the stored message excludes this runner", async () => {
   const s = await setup();
   await s.configure();

@@ -187,14 +187,14 @@ describe("B3 OAuth scope boundaries", () => {
 
   it("keeps a pending browser request immutable and honors denial", async () => {
     const { start, approve } = await fixture();
-    for (const scope of [undefined, "room.read"]) {
+    for (const scope of [undefined, roomScope]) {
       const consent = await start(scope);
       expect(consent.status).toBe(302);
       expect(new URL(consent.headers.get("location") ?? "").searchParams.get("scope")).toBe(
-        "room.read",
+        roomScope,
       );
     }
-    expect((await start(roomScope)).status).toBe(400);
+    expect((await start("room.read")).status).toBe(400);
     expect((await approve({ decision: "deny" })).status).toBe(200);
     expect((await approve({ scopes: ["room.read"] })).status).toBe(400);
   });
@@ -255,7 +255,7 @@ describe("B3 OAuth scope boundaries", () => {
     expect(await reply.json()).toMatchObject({ error: { data: { code: "insufficient_scope" } } });
     const rotated = await refresh(pair);
     expect(rotated.status).toBe(400);
-    expect(await rotated.json()).toMatchObject({ error: "invalid_scope" });
+    expect(await rotated.json()).toMatchObject({ error: "invalid_grant" });
   });
 
   it("lets a bridge reply to a room using a PAT issued without scopes", async () => {
@@ -307,10 +307,55 @@ describe("B3 OAuth scope boundaries", () => {
     ).toBe(true);
   });
 
-  it("uses a read-only default for an omitted request", async () => {
-    const { exchange } = await fixture();
-    await expectScopes(await exchange({}), "room.read");
+  async function expectRoomOnly(pair: Pair, roomId: string) {
+    const reply = await tool(pair, "room_say", {
+      room_id: roomId,
+      text: "placeholder-message",
+      idempotency_key: "placeholder-room-only",
+    });
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({
+      result: { structuredContent: { seq: expect.any(Number) } },
+    });
+    await expectScopes(pair, roomScope);
+    for (const name of ["task_create", "task_handoff", "review_submit"]) {
+      const denied = await tool(pair, name, { room_id: roomId });
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({
+        error: { data: { code: "insufficient_scope" } },
+      });
+    }
+  }
+
+  it("retains supported room permissions when refreshing a mixed legacy grant", async () => {
+    const { ws, client_id, exchange } = await fixture(true);
+    const pair = await exchange({ scope: roomScope });
+    const updated = await env.DB.prepare(
+      "UPDATE gateway_tokens SET scopes_json = ? WHERE client_id = ? AND token_kind = 'oauth_refresh'",
+    )
+      .bind(JSON.stringify(["room.read", "agent.invite", "room.message.send"]), client_id)
+      .run();
+    expect(updated.meta.changes).toBe(1);
+    const rotated = await refresh(pair);
+    expect(rotated.status).toBe(200);
+    const next = await rotated.json<Pair>();
+    await expectRoomOnly(next, ws.room.id);
+    for (const scope of ["agent.invite", "task.create"]) {
+      const denied = await refresh(next, scope);
+      expect(denied.status).toBe(400);
+      expect(await denied.json()).toMatchObject({ error: "invalid_scope" });
+    }
+    await expectScopes(await (await refresh(next)).json<Pair>(), roomScope);
   });
+
+  it.each([true, false])(
+    "defaults a new registration to room messaging (browser=%s)",
+    async (browser) => {
+      const { ws, start, exchange } = await fixture();
+      if (browser) expect((await start()).status).toBe(302);
+      await expectRoomOnly(await exchange({}), ws.room.id);
+    },
+  );
 
   it("rejects unknown, empty and malformed scopes without expanding to role permissions", async () => {
     const { start, approve, client_id } = await fixture();

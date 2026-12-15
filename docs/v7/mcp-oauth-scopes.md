@@ -6,9 +6,8 @@ The authorization server **rejects unknown scopes** with HTTP 400 `invalid_scope
 A typo in a mixed request such as `room.read example.unknown` fails the whole
 request so clients can correct it. Scope names are case-sensitive and come from
 `scopes_supported` in discovery. Wildcards are unsupported. Duplicate names count
-once. New OAuth registrations default to `room.read` when initial scope is omitted.
-Pre-patch registrations retain `room.read room.message.send` for omitted scope,
-subject to consent and current permissions. Existing explicit grants remain binding.
+once. Omitting the initial scope requests `room.read room.message.send` for all clients. Other permissions require an explicit request.
+Existing grants remain bounded by consent and current permissions.
 PAT issuance and hosted runner authorization retain their own permission checks.
 An explicit empty scope
 or empty consent selection fails. See [RFC 6749 §3.3](https://www.rfc-editor.org/rfc/rfc6749#section-3.3)
