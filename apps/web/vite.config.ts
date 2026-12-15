@@ -23,14 +23,6 @@ function consoleNoIndex(): Plugin {
       if (studio) tags += '\n    <meta name="kumiro-ui" content="v7" />';
     },
     transformIndexHtml(html) {
-      // Document-level opt-outs override Studio's translate="yes" in browser translators.
-      if (studio) {
-        html = html
-          .replace(/<meta name="google" content="notranslate"\s*\/?>/, "")
-          .replace(/<(?:html\b|body\b|div id="root")[^>]*>/g, (tag) =>
-            tag.replace(' translate="no"', "").replace(/\bnotranslate\b/, ""),
-          );
-      }
       return tags ? html.replace("<head>", `<head>\n    ${tags}`) : html;
     },
   };

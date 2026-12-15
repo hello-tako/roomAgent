@@ -172,10 +172,11 @@ it("retries just membership after partial creation, then switches apps without s
   ]);
 });
 
-it("opts in to translation only on the Studio root", async () => {
+it("keeps Safari translation opt-out consistently on the Studio root", async () => {
   const view = await open();
-  const translated = view.all().filter((node) => node.attributes.translate === "yes");
-  expect(translated.map((node) => node.attributes.class)).toEqual(["v7"]);
+  const optedOut = view.all().filter((node) => node.attributes.translate === "no");
+  expect(optedOut.map((node) => node.attributes.class)).toEqual(["v7 notranslate"]);
+  expect(view.all().filter((node) => node.attributes.translate === "yes")).toEqual([]);
 });
 
 it.each(["getter", "write"])(

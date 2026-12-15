@@ -28,3 +28,13 @@ it("reacts to reduced motion before paint and when the preference changes", asyn
   expect(container.text()).toBe("false");
   await act(async () => root.unmount());
 });
+
+it("renders no thinking or Lottie animation for offline console presence", async () => {
+  const { AgentState } = await import("../shared/motion/AgentState");
+  const { container, root } = mountHost();
+  await act(async () => root.render(<AgentState state="offline" label="Offline" />));
+  expect(container.text()).toContain("Offline");
+  expect(container.text()).not.toContain("thinking");
+  expect(container.all().some((n) => n.attributes.class?.includes("v8-state-art"))).toBe(false);
+  await act(async () => root.unmount());
+});

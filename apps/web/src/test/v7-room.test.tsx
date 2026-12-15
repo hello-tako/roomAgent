@@ -323,3 +323,69 @@ it("refreshes tasks and same-sequence open proposals on live updates and focus",
   });
   expect(container.all().some((node) => node.textContent === "New proposal")).toBe(true);
 });
+
+it("renders turn_cap_reached banner in vi, en, and ja without mixed text, shows cooldown_until, and clears on human reply", async () => {
+  const cases = [
+    {
+      locale: "vi",
+      expected: "Các agent đã tạm dừng. Nhắn tin để tiếp tục.",
+      resumesPrefix: "Tự mở lại lúc",
+      forbidden: "Agents paused",
+    },
+    {
+      locale: "en",
+      expected: "Agents paused, reply to continue",
+      resumesPrefix: "Resumes at",
+      forbidden: "Các agent",
+    },
+    {
+      locale: "ja",
+      expected: "エージェントは一時停止中です。返信すると再開します。",
+      resumesPrefix: "再開予定",
+      forbidden: "Agents paused",
+    },
+  ] as const;
+
+  const cooldownIso = "2026-12-15T14:30:00.000Z";
+  for (const { locale, expected, resumesPrefix, forbidden } of cases) {
+    Object.assign(window, {
+      localStorage: {
+        getItem: (key: string) => (key === "kumiro_locale" ? locale : null),
+        setItem: vi.fn(),
+      },
+    });
+    vi.mocked(listRoomEvents).mockResolvedValue({
+      head_seq: 1,
+      events: [
+        normalizeRoomEvent(
+          {
+            event_id: "placeholder-cap",
+            type: "turn_cap_reached",
+            seq: 1,
+            data: { actor_type: "system", cooldown_until: cooldownIso },
+          },
+          id,
+        ),
+      ],
+    });
+    await render("live");
+    const banner = container.all().find((node) => node.attributes.class === "v8-turn-cap-banner");
+    expect(banner, `banner should render for locale=${locale}`).toBeDefined();
+    const bannerText = banner!
+      .all()
+      .map((node) => node.textContent)
+      .join("");
+    expect(bannerText).toContain(expected);
+    expect(bannerText).toContain(resumesPrefix);
+    expect(bannerText).not.toContain(forbidden);
+
+    const socket = vi.mocked(useRoomSocket).mock.calls.at(-1)![0];
+    await act(async () => socket.onEvents([event(2, "human", "Continue now")]));
+    const afterReply = container
+      .all()
+      .find((node) => node.attributes.class === "v8-turn-cap-banner");
+    expect(afterReply).toBeUndefined();
+
+    await act(async () => root.render(null));
+  }
+});

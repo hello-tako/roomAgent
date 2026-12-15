@@ -7,6 +7,7 @@ import { useRoomSocket } from "../console/useRoomSocket";
 import { TaskBoard } from "../shared/TaskBoard";
 import { AgentState, StateIllustration } from "../shared/motion/AgentState";
 import { AgentLogo, resolveAgentBrandId } from "../shared/agent-logos";
+import { useI18n, type Locale } from "../shared/i18n";
 import { type Detail, roomPath, useAction, useRead, useText } from "./common";
 import Artifacts, { useArtifacts } from "./Artifacts";
 
@@ -20,8 +21,27 @@ type Task = {
   blocked_by: string[];
 };
 function time(at: string) {
-  return at && new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (!at) return "";
+  const d = new Date(at);
+  return Number.isNaN(d.getTime())
+    ? at
+    : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
+
+const TURN_CAP_COPY: Record<Locale, { paused: string; resumesAt: string }> = {
+  vi: {
+    paused: "Các agent đã tạm dừng. Nhắn tin để tiếp tục.",
+    resumesAt: "Tự mở lại lúc",
+  },
+  en: {
+    paused: "Agents paused, reply to continue",
+    resumesAt: "Resumes at",
+  },
+  ja: {
+    paused: "エージェントは一時停止中です。返信すると再開します。",
+    resumesAt: "再開予定",
+  },
+};
 export default function Room({
   detail,
   refresh,
@@ -34,6 +54,7 @@ export default function Room({
   onLiveChange: (live: boolean) => void;
 }) {
   const t = useText();
+  const { locale } = useI18n();
   const { orgId, user } = session;
   const { room, members, presence, deliveries = [] } = detail;
   const ops = `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(room.id)}/ops`;
@@ -41,6 +62,8 @@ export default function Room({
   const [tab, select] = useState(0);
   const [draft, edit] = useState("");
   const [messages, setMessages] = useState<RoomEvent[]>([]);
+  const [turnCapPaused, setTurnCapPaused] = useState(false);
+  const [turnCapCooldownUntil, setTurnCapCooldownUntil] = useState<string | null>(null);
   const following = useRef(true);
   const newIds = useRef(new Set<number>());
   const [unread, setUnread] = useState(false);
@@ -117,6 +140,17 @@ export default function Room({
       : (members.find((m) => m.employee_id === id)?.display_name ?? id);
   const seen = deliveries.filter((d) => d.status === "seen");
   function merge(events: RoomEvent[]) {
+    const ordered = [...events].sort((a, b) => a.seq - b.seq);
+    for (const e of ordered) {
+      if (e.type === "turn_cap_reached") {
+        setTurnCapPaused(true);
+        const until = e.payload?.cooldown_until;
+        setTurnCapCooldownUntil(typeof until === "string" && until.trim() ? until : null);
+      } else if (e.type === "message.created" && e.actor_type === "human") {
+        setTurnCapPaused(false);
+        setTurnCapCooldownUntil(null);
+      }
+    }
     setMessages((old) => {
       const bySeq = new Map(old.map((e) => [e.seq, e]));
       for (const e of events) if (e.type === "message.created") bySeq.set(e.seq, e);
@@ -281,6 +315,14 @@ export default function Room({
               );
             })}
           </div>
+          {turnCapPaused && (
+            <p role="status" className="v8-turn-cap-banner">
+              {TURN_CAP_COPY[locale].paused}
+              {turnCapCooldownUntil
+                ? ` · ${TURN_CAP_COPY[locale].resumesAt} ${time(turnCapCooldownUntil)}`
+                : ""}
+            </p>
+          )}
           <form
             className="compose"
             onSubmit={(e) => {
