@@ -1,0 +1,44 @@
+:root {
+  --v8-fast: 120ms;
+  --v8-base: 200ms;
+  --v8-slow: 320ms;
+  --v8-page: 450ms;
+}
+:focus-visible {
+  outline: 2px solid var(--k-accent, #afa8ff);
+  outline-offset: 3px;
+}
+.v8-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.v8-state-art {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.v8-state-art svg {
+  width: 100%;
+  height: 100%;
+}
+.v8-static-state {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation: none !important;
+    transition-duration: 0ms !important;
+  }
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
+}

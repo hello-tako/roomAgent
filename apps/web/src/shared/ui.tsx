@@ -10,6 +10,8 @@ import {
   type ReactNode,
 } from "react";
 import type { NavigateFunction } from "react-router-dom";
+import { Reveal } from "./motion";
+import { StateIllustration } from "./motion/AgentState";
 
 /**
  * View Transitions API wrapper for smooth cross-page transitions with clean fallback.
@@ -202,7 +204,7 @@ export function Modal({
         onClick={onClose}
         aria-hidden="true"
       />
-      <div
+      <Reveal
         className={`relative z-10 w-full ${maxWidth} max-h-[90vh] overflow-y-auto rounded-[20px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-modal)]`}
       >
         <div className="mb-4 flex items-start justify-between gap-4">
@@ -224,7 +226,7 @@ export function Modal({
           </button>
         </div>
         {children}
-      </div>
+      </Reveal>
     </div>
   );
 }
@@ -240,26 +242,7 @@ export function EmptyState({
 }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-[18px] border border-dashed border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-6 py-12 text-center">
-      <svg
-        width="56"
-        height="56"
-        viewBox="0 0 56 56"
-        fill="none"
-        aria-hidden="true"
-        className="mb-4 opacity-85"
-      >
-        <rect
-          x="6"
-          y="6"
-          width="44"
-          height="44"
-          rx="14"
-          stroke="var(--k-border-strong)"
-          strokeDasharray="4 4"
-        />
-        <circle cx="28" cy="28" r="10" stroke="var(--k-accent)" strokeWidth="1.5" />
-        <circle cx="28" cy="28" r="3" fill="var(--k-violet)" />
-      </svg>
+      <StateIllustration kind="empty-room" />
       <div className="text-[15px] font-semibold text-[var(--k-text)]">{title}</div>
       <p className="mt-1 max-w-sm text-[13px] text-[var(--k-text-muted)]">{description}</p>
       {action && <div className="mt-4">{action}</div>}

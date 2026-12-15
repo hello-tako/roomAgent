@@ -1,0 +1,19 @@
+import { expect, test } from "@playwright/test";
+for (const width of [375, 390, 430, 1280]) {
+  test(`landing translation and reduced motion ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("translate", "no");
+    await expect(page.locator("html")).toHaveClass(/notranslate/);
+    await expect(page.locator('meta[name="google"]')).toHaveAttribute("content", "notranslate");
+    await expect(page.locator("h1")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    await page.screenshot({ path: info.outputPath(`landing-${width}.png`), fullPage: true });
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await expect(page.locator("h1")).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+}

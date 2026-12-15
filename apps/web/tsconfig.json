@@ -12,6 +12,7 @@
     "src",
     "e2e",
     "playwright.v7.config.ts",
+    "playwright.v8.config.ts",
     "vite.config.ts",
     "worker.ts",
     "worker.kumiro.ts",
