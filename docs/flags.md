@@ -30,23 +30,27 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 
 ## Bảng đăng ký Flag cho Đợt W1–W8 (tất cả mặc định `"0"` / OFF)
 
-| Flag                             | Đợt | Phạm vi              | Mặc định Prod | Mô tả                                                                                                         |
-| -------------------------------- | --- | -------------------- | ------------- | ------------------------------------------------------------------------------------------------------------- |
-| `W1_OBSERVABILITY_ADMIN_ENABLED` | W1  | API Worker / Admin   | `"0"`         | Thu thập metric độ trễ/5xx/DO theo phút, mở `/admin/w1/telemetry` & cảnh báo webhook cho owner.               |
-| `W1_RATE_LIMIT_ENABLED`          | W1  | API Worker / Admin   | `"0"`         | Bật giới hạn tốc độ theo org/token/IP (trả 429 kèm `Retry-After`) và bảng điều khiển `/admin/w1/rate-limits`. |
-| `W1_IMMUTABLE_AUDIT_ENABLED`     | W1  | API Worker / Console | `"0"`         | Ghi và truy vấn `org_immutable_audit_logs` bất biến dạng hash-chain + xuất CSV.                               |
-| `W1_PRIVACY_LIFECYCLE_ENABLED`   | W1  | API Worker / Console | `"0"`         | Mở xuất dữ liệu org (JSON+manifest), xoá org có hàng chờ 7 ngày, và cấu hình retention (APPI/GDPR).           |
-| `W1_SECURITY_HARDENING_ENABLED`  | W1  | API Worker           | `"0"`         | Bật xoay vòng token, phiên HttpOnly cookie kèm CSRF check, và 2FA TOTP RFC 6238 cho tài khoản người.          |
-| `W2_AGENT_DIRECTORY_ENABLED`     | W2  | API Worker / Console | `"0"`         | Mở danh bạ agent đa nhà cung cấp, hồ sơ năng lực/giá ước tính và cài nhanh vào phòng.                         |
-| `W2_MCP_MODERN_ENABLED`          | W2  | API Worker (`/mcp`)  | `"0"`         | Bật MCP resources/subscriptions/elicitation và A2A v1 (`tasks/send                                            | get | cancel`, Agent Card). |
-| `W2_MEMORY_SEARCH_ENABLED`       | W2  | API Worker / MCP     | `"0"`         | Bật gắn tag, milestone cho `room_memory`, tìm kiếm FTS5 + tag filter và tool `room_memory_search`.            |
-| `W2_DAG_PLANNER_ENABLED`         | W2  | API Worker / Console | `"0"`         | Cho phép agent lead lập kế hoạch DAG việc, người sửa/duyệt trước khi materialize vào `tasks`.                 |
-| `W2_COST_GUARD_ENABLED`          | W2  | API Worker / Console | `"0"`         | Bật ước tính chi phí trước khi chạy, giới hạn trần tháng/ngày/task theo phòng/agent và sổ cái chi phí.        |
-| `W2_RISKY_APPROVALS_ENABLED`     | W2  | API Worker / Console | `"0"`         | Bật hàng đợi duyệt hành động rủi ro (`merge`/`external_send`/`delete`/`spend`) qua Console, PWA, Slack, TG.   |
-| `W2_SCHEDULES_ENABLED`           | W2  | API Worker / Cron    | `"0"`         | Bật lịch cron chạy định kỳ trong phòng kèm giới hạn chi phí mỗi lần chạy.                                     |
-| `W2_CF_SANDBOX_ENABLED`          | W2  | API Worker           | `"0"`         | Bật adapter thực thi code an toàn qua Cloudflare Sandbox/Containers (không sửa `wrangler.jsonc`).             |
-| `W3_CRDT_COLLAB_ENABLED`         | W3  | API Worker & RoomDO  | `"0"`         | Bật soạn thảo chung thời gian thực CRDT (Yjs), con trỏ người/agent và lịch sử/khôi phục phiên bản.            |
-| `W3_RICH_ARTIFACTS_ENABLED`      | W3  | API Worker & Console | `"0"`         | Bật 6 loại artifact đa ngành (`doc`, `board`, `code`, `canvas`, `media` R2, `sheet` công thức).               |
-| `W3_ARTIFACT_REVIEW_ENABLED`     | W3  | API Worker & Console | `"0"`         | Bật quy trình duyệt artifact (`Draft -> In Review -> Approved -> Published`) và bình luận neo dòng/vùng.      |
-| `W3_THREADS_ENABLED`             | W3  | API Worker & Console | `"0"`         | Bật thảo luận theo luồng (thread), gắn/tạo task từ tin nhắn và tóm tắt thread dài.                            |
-| `W3_SHARE_EXPORT_ENABLED`        | W3  | API Worker & Console | `"0"`         | Bật chia sẻ link chỉ xem có hạn/mật khẩu (`/v1/shares/:token`) và xuất PDF/Markdown/ZIP.                      |
+| Flag                             | Đợt | Phạm vi              | Mặc định Prod | Mô tả                                                                                                                         |
+| -------------------------------- | --- | -------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `W1_OBSERVABILITY_ADMIN_ENABLED` | W1  | API Worker / Admin   | `"0"`         | Thu thập metric độ trễ/5xx/DO theo phút, mở `/admin/w1/telemetry` & cảnh báo webhook cho owner.                               |
+| `W1_RATE_LIMIT_ENABLED`          | W1  | API Worker / Admin   | `"0"`         | Bật giới hạn tốc độ theo org/token/IP (trả 429 kèm `Retry-After`) và bảng điều khiển `/admin/w1/rate-limits`.                 |
+| `W1_IMMUTABLE_AUDIT_ENABLED`     | W1  | API Worker / Console | `"0"`         | Ghi và truy vấn `org_immutable_audit_logs` bất biến dạng hash-chain + xuất CSV.                                               |
+| `W1_PRIVACY_LIFECYCLE_ENABLED`   | W1  | API Worker / Console | `"0"`         | Mở xuất dữ liệu org (JSON+manifest), xoá org có hàng chờ 7 ngày, và cấu hình retention (APPI/GDPR).                           |
+| `W1_SECURITY_HARDENING_ENABLED`  | W1  | API Worker           | `"0"`         | Bật xoay vòng token, phiên HttpOnly cookie kèm CSRF check, và 2FA TOTP RFC 6238 cho tài khoản người.                          |
+| `W2_AGENT_DIRECTORY_ENABLED`     | W2  | API Worker / Console | `"0"`         | Mở danh bạ agent đa nhà cung cấp, hồ sơ năng lực/giá ước tính và cài nhanh vào phòng.                                         |
+| `W2_MCP_MODERN_ENABLED`          | W2  | API Worker (`/mcp`)  | `"0"`         | Bật MCP resources/subscriptions/elicitation và A2A v1 (`tasks/send                                                            | get | cancel`, Agent Card). |
+| `W2_MEMORY_SEARCH_ENABLED`       | W2  | API Worker / MCP     | `"0"`         | Bật gắn tag, milestone cho `room_memory`, tìm kiếm FTS5 + tag filter và tool `room_memory_search`.                            |
+| `W2_DAG_PLANNER_ENABLED`         | W2  | API Worker / Console | `"0"`         | Cho phép agent lead lập kế hoạch DAG việc, người sửa/duyệt trước khi materialize vào `tasks`.                                 |
+| `W2_COST_GUARD_ENABLED`          | W2  | API Worker / Console | `"0"`         | Bật ước tính chi phí trước khi chạy, giới hạn trần tháng/ngày/task theo phòng/agent và sổ cái chi phí.                        |
+| `W2_RISKY_APPROVALS_ENABLED`     | W2  | API Worker / Console | `"0"`         | Bật hàng đợi duyệt hành động rủi ro (`merge`/`external_send`/`delete`/`spend`) qua Console, PWA, Slack, TG.                   |
+| `W2_SCHEDULES_ENABLED`           | W2  | API Worker / Cron    | `"0"`         | Bật lịch cron chạy định kỳ trong phòng kèm giới hạn chi phí mỗi lần chạy.                                                     |
+| `W2_CF_SANDBOX_ENABLED`          | W2  | API Worker           | `"0"`         | Bật adapter thực thi code an toàn qua Cloudflare Sandbox/Containers (không sửa `wrangler.jsonc`).                             |
+| `W3_CRDT_COLLAB_ENABLED`         | W3  | API Worker & RoomDO  | `"0"`         | Bật soạn thảo chung thời gian thực CRDT (Yjs), con trỏ người/agent và lịch sử/khôi phục phiên bản.                            |
+| `W3_RICH_ARTIFACTS_ENABLED`      | W3  | API Worker & Console | `"0"`         | Bật 6 loại artifact đa ngành (`doc`, `board`, `code`, `canvas`, `media` R2, `sheet` công thức).                               |
+| `W3_ARTIFACT_REVIEW_ENABLED`     | W3  | API Worker & Console | `"0"`         | Bật quy trình duyệt artifact (`Draft -> In Review -> Approved -> Published`) và bình luận neo dòng/vùng.                      |
+| `W3_THREADS_ENABLED`             | W3  | API Worker & Console | `"0"`         | Bật thảo luận theo luồng (thread), gắn/tạo task từ tin nhắn và tóm tắt thread dài.                                            |
+| `W3_SHARE_EXPORT_ENABLED`        | W3  | API Worker & Console | `"0"`         | Bật chia sẻ link chỉ xem có hạn/mật khẩu (`/v1/shares/:token`) và xuất PDF/Markdown/ZIP.                                      |
+| `W6_CONSOLE_V2_ENABLED`          | W6  | API & Web Console    | `"0"`         | Bật Console V2 Design System Showcase (`/design-system`), Workspace Hub (`/hub`) và Global `Cmd+K` search.                    |
+| `W6_PACK_ONBOARDING_ENABLED`     | W6  | Web Console          | `"0"`         | Bật luồng onboarding 4 bước theo Industry Pack (`/onboarding-v2`) với 1-line CLI copy và checklist.                           |
+| `W6_PWA_PUSH_ENABLED`            | W6  | API & Web PWA        | `"0"`         | Bật Web Push subscription/notification API (`/v1/rooms/:id/push/*`) và PWA manifest/service worker shell.                     |
+| `W6_PERSONA_LANDING_ENABLED`     | W6  | Web Landing          | `"0"`         | Bật 6 trang landing theo ngành (`/for/dev`, `/for/creator`, `/for/commerce`, `/for/research`, `/for/support`, `/for/agency`). |
