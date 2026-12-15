@@ -1,0 +1,184 @@
+{
+  "wave": "w0",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "gate5-step1-signup-375.png",
+      "viewport": 375,
+      "route": "/app/signup",
+      "size_bytes": 36771,
+      "sha256": "9f8d878b42c6d88179ee85574477ded397f6109fcc6eb730b1cf881bbcef2dbb"
+    },
+    {
+      "filename": "gate5-step2-onboarding-375.png",
+      "viewport": 375,
+      "route": "/app/onboarding",
+      "size_bytes": 33607,
+      "sha256": "f6544d1afd6ab45b4201ef5d6cca4d863998c9c37210896043e5134faaebce9e"
+    },
+    {
+      "filename": "gate5-step3-agent-connected-375.png",
+      "viewport": 375,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 46136,
+      "sha256": "3d138dfa4510ca549f8668ca822f9b226aa9345cc08d7be9fda625b5d2272777"
+    },
+    {
+      "filename": "gate5-step4-agent-reply-375.png",
+      "viewport": 375,
+      "route": "/app/rooms/room_22222222222222222222222222222222",
+      "size_bytes": 45473,
+      "sha256": "aba23f1246682a47178a2237f58b3effc31cb5b62fc53e6dacb0f401c8e18a83"
+    },
+    {
+      "filename": "gate5-step5-second-agent-375.png",
+      "viewport": 375,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 45370,
+      "sha256": "c96628b88ec5e9595ad464799fab82c04441fd957448470c48e7f8359269f082"
+    },
+    {
+      "filename": "gate5-step1-signup-390.png",
+      "viewport": 390,
+      "route": "/app/signup",
+      "size_bytes": 37304,
+      "sha256": "354616f6bb9b9ec0d16cb5588db50c82a529bcc1585c21d7ed3a4e15672c7a76"
+    },
+    {
+      "filename": "gate5-step2-onboarding-390.png",
+      "viewport": 390,
+      "route": "/app/onboarding",
+      "size_bytes": 33383,
+      "sha256": "71a9056b0ce96157a0cd129fc02dca28ee5aa993c2d570ff104b3923a98e3982"
+    },
+    {
+      "filename": "gate5-step3-agent-connected-390.png",
+      "viewport": 390,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 45731,
+      "sha256": "86d5c3d0267fdd1773810d49a05872375b6ab527bc72731c4455b82004b49923"
+    },
+    {
+      "filename": "gate5-step4-agent-reply-390.png",
+      "viewport": 390,
+      "route": "/app/rooms/room_22222222222222222222222222222222",
+      "size_bytes": 45631,
+      "sha256": "d7fa14ab250c7a226c2c7ee950401d556d3566f24a90c9ec860a0bf56d7a0425"
+    },
+    {
+      "filename": "gate5-step5-second-agent-390.png",
+      "viewport": 390,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 45361,
+      "sha256": "671a7556ccc78ae8ecd63b99aad4962cacd2019091a81b8253a29d85fb2e94e1"
+    },
+    {
+      "filename": "gate5-step1-signup-430.png",
+      "viewport": 430,
+      "route": "/app/signup",
+      "size_bytes": 37263,
+      "sha256": "5e7e7d4f1244472c266d95537496812cc5d547d7191956d56484ae2ed654601d"
+    },
+    {
+      "filename": "gate5-step2-onboarding-430.png",
+      "viewport": 430,
+      "route": "/app/onboarding",
+      "size_bytes": 33708,
+      "sha256": "fc0a5df7e6ea4fdc3edce2534fa1c4d0ba126129c5422e86cdb2ce217849463b"
+    },
+    {
+      "filename": "gate5-step3-agent-connected-430.png",
+      "viewport": 430,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 46233,
+      "sha256": "2c8b7abfcabc3ec1cffb3c828ffa6c08b79659ac3e2a113fb6a11c7a9f473b8d"
+    },
+    {
+      "filename": "gate5-step4-agent-reply-430.png",
+      "viewport": 430,
+      "route": "/app/rooms/room_22222222222222222222222222222222",
+      "size_bytes": 44565,
+      "sha256": "d96fae01c1331bebd114a38adca7fd755c8d7759ae3c0fdd3ac85f9219eba5c6"
+    },
+    {
+      "filename": "gate5-step5-second-agent-430.png",
+      "viewport": 430,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 45851,
+      "sha256": "8299032f9d6a52ac1515992b0f15ef09555893c05240d8f41c2b31eb6b378213"
+    },
+    {
+      "filename": "gate5-step1-signup-768.png",
+      "viewport": 768,
+      "route": "/app/signup",
+      "size_bytes": 49217,
+      "sha256": "491b5896269f88a5dee4652f5157a9ea637cda48a8160bf8844a54d5082b6ea6"
+    },
+    {
+      "filename": "gate5-step2-onboarding-768.png",
+      "viewport": 768,
+      "route": "/app/onboarding",
+      "size_bytes": 42860,
+      "sha256": "ac9ecef86624ccb251f9b9ed47a219efbd42af1509add01c0883407c50ecbadd"
+    },
+    {
+      "filename": "gate5-step3-agent-connected-768.png",
+      "viewport": 768,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 57848,
+      "sha256": "117d43e5fc25cf40a063dff365ab52b1969e54eadf0dfda98bd8ddb2ba04e239"
+    },
+    {
+      "filename": "gate5-step4-agent-reply-768.png",
+      "viewport": 768,
+      "route": "/app/rooms/room_22222222222222222222222222222222",
+      "size_bytes": 49312,
+      "sha256": "ed70901ed4fcfddab9f7f0440eef5117ac62d91c04489b3a0073609aab3b0ba4"
+    },
+    {
+      "filename": "gate5-step5-second-agent-768.png",
+      "viewport": 768,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 58309,
+      "sha256": "08f2a977d4242decf959d55376badbbea1e12b54c3e0dc58e8cf1dfb842f0b06"
+    },
+    {
+      "filename": "gate5-step1-signup-1280.png",
+      "viewport": 1280,
+      "route": "/app/signup",
+      "size_bytes": 60137,
+      "sha256": "593f4537376ec443eca7907c3d3eac8e81d04b0cb36301c7ac74e90332dc5dda"
+    },
+    {
+      "filename": "gate5-step2-onboarding-1280.png",
+      "viewport": 1280,
+      "route": "/app/onboarding",
+      "size_bytes": 44627,
+      "sha256": "206616af7dfe3784ef54f19a074ecbeb790828bf320d3b3d2af35de5c4a40043"
+    },
+    {
+      "filename": "gate5-step3-agent-connected-1280.png",
+      "viewport": 1280,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 60675,
+      "sha256": "0307dab0870d04376a5d83b273a04ccf3b4081734c4d60df8f4b54ece7e19cbc"
+    },
+    {
+      "filename": "gate5-step4-agent-reply-1280.png",
+      "viewport": 1280,
+      "route": "/app/rooms/room_22222222222222222222222222222222",
+      "size_bytes": 62678,
+      "sha256": "ee796e914b2a9632a87665343e1c20b78a972700b27d7e37452fadf2f0992484"
+    },
+    {
+      "filename": "gate5-step5-second-agent-1280.png",
+      "viewport": 1280,
+      "route": "/app/rooms/room_22222222222222222222222222222222/connect",
+      "size_bytes": 61247,
+      "sha256": "fb8d9e0e2a350285a88765b0ea37477c5d4f48a79d5c045c3d501f3d62f1522f"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+# Kumiro Feature Flags Registry (`docs/flags.md`)
+
+Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Durable Objects) và frontend (`apps/web`, `apps/landing`, `apps/admin`).
+
+## Nguyên tắc bắt buộc
+
+1. **Mặc định TẮT trên production (`"0"` / `false`):** Mọi tính năng mới từ V7 và các Đợt W0–W8 đều mặc định tắt ở production.
+2. **Quản lý bằng config + git:** Luôn cấu hình biến qua `apps/api/wrangler.kumiro*.jsonc` hoặc env build Vite, không bật/tắt thủ công trên Cloudflare Dashboard vì lần deploy kế tiếp sẽ ghi đè.
+3. **Không sửa `apps/api/wrangler.jsonc`:** File cũ bị khóa; chỉ cấu hình `apps/api/wrangler.kumiro.jsonc` hoặc `apps/api/wrangler.kumiro.staging.jsonc`.
+
+## Flag hiện có (V6–V8)
+
+| Flag                         | Phạm vi              | Mặc định Prod                | Mô tả                                                                                                                                     |
+| ---------------------------- | -------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `V7_GATEWAY_ENABLED`         | API Worker & RoomDO  | `"0"`                        | Bật Universal Gateway (Bot PAT, delivery receipts, presence, SSE, push targets, hosted runner BYOK, chat bridges, ops/specialist routes). |
+| `V7_DAILY_SUMMARIES_ENABLED` | API Worker / Cron    | `"0"`                        | Bật sinh tóm tắt phòng tự động hằng ngày.                                                                                                 |
+| `OAUTH_ENABLED`              | API Worker           | `"1"` (sau triển khai OAuth) | Cho phép đăng nhập GitHub/Google OAuth và cấp pending login workspace.                                                                    |
+| `EMAIL_OTP_ENABLED`          | API Worker           | `"0"`                        | Cho phép gửi mã xác thực OTP qua email (tắt khi chưa cấu hình nhà cung cấp email gửi đi).                                                 |
+| `BILLING_ENABLED`            | API Worker           | `"1"`                        | Bật luồng thanh toán và webhook Dodo Merchant of Record.                                                                                  |
+| `PRICING_PUBLIC`             | API Worker           | `"1"`                        | Công khai bảng giá Free / Pro `$8/$80` / Team `$20/$200`.                                                                                 |
+| `BILLING_OVERAGE_ENABLED`    | API Worker           | `"0"`                        | Cho phép tính phí vượt hạn mức (chỉ mở sau khi owner duyệt Phần D-3).                                                                     |
+| `LOCAL_FIXTURE_ENABLED`      | API Worker           | `"0"`                        | Bật endpoint bootstrap fixture cục bộ (`/local/product-fixture`); luôn TẮT trên staging và prod.                                          |
+| `VITE_V7_UI_ENABLED`         | Console (`apps/web`) | `"0"`                        | Bật giao diện Studio V7 (`Connect`, `Room`, `Artifacts`) tại `/app/rooms/*`.                                                              |
+| `VITE_ENABLE_SIGNUP`         | Landing / Web build  | `"false"`                    | Cho phép mở CTA đăng ký công khai trên trang landing.                                                                                     |
+| `VITE_EMAIL_AUTH`            | Console (`apps/web`) | `"false"`                    | Hiện form đăng nhập Email OTP trên Console UI.                                                                                            |
+
+## Flag mới (Đợt W0)
+
+- Đợt W0 **không thêm runtime flag mới** (chỉ bổ sung công cụ kiểm thử staging `scripts/g7-agents/`, Playwright E2E, và runbook vận hành).
+
+## Bảng đăng ký Flag cho Đợt W1–W8 (tất cả mặc định `"0"` / OFF)
+
+_(Được bổ sung khi bắt đầu từng Đợt W1–W8 trước khi code tính năng tương ứng.)_
