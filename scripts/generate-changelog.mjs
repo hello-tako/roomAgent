@@ -396,6 +396,21 @@ export function validateChangelogEntries(entries) {
   if (violations.length > 0) {
     return { ok: false, violations };
   }
+  for (let i = 0; i < entries.length; i += 1) {
+    if (!Number.isFinite(Date.parse(entries[i].published_at))) {
+      return {
+        ok: false,
+        violations: [
+          {
+            index: i,
+            field: "published_at",
+            rule: "invalid_date",
+            detail: "published_at must be a valid ISO-8601 timestamp.",
+          },
+        ],
+      };
+    }
+  }
   for (let i = 1; i < entries.length; i += 1) {
     const prevMs = Date.parse(entries[i - 1].published_at);
     const currMs = Date.parse(entries[i].published_at);

@@ -16,6 +16,19 @@ const R: Record<string, [string, string, string]> = {
   "/security": ["Security · Kumiro", "Hash-chain audit, file leases, 2FA/TOTP & RBAC.", "security"],
   "/changelog": ["Changelog · Kumiro", "Product releases and reliability updates.", "changelog"],
   "/status": ["Status · Kumiro", "Live component checks and public incidents.", "home"],
+  "/support": ["Support · Kumiro", "Support channels, documentation, and billing help.", "home"],
+  "/privacy": [
+    "Privacy · Kumiro",
+    "Kumiro privacy policy and data lifecycle practices.",
+    "security",
+  ],
+  "/terms": ["Terms · Kumiro", "Kumiro terms of service.", "security"],
+  "/refund": ["Refund Policy · Kumiro", "14-day money-back guarantee on first payment.", "pricing"],
+  "/legal/commerce": [
+    "Commerce Disclosure · Kumiro",
+    "Specified commercial transactions disclosure.",
+    "home",
+  ],
 };
 export function useLandingSeo({
   pathname,
@@ -27,10 +40,12 @@ export function useLandingSeo({
   useEffect(() => {
     const h = typeof document < "u" ? document.head : null;
     if (!h) return;
-    const p = pathname === "/" ? "/" : pathname.replace(/\/+$/, ""),
+    const rawP = pathname === "/" ? "/" : pathname.replace(/\/+$/, "");
+    if (rawP.startsWith("/for/")) return;
+    const p = rawP.startsWith("/docs/") ? "/docs" : rawP,
       [t, d, og] = R[p] ?? H;
     const o = (typeof window < "u" && window.location?.origin) || BRAND_URLS.SITE_URL,
-      u = o + p,
+      u = o + rawP,
       img = `${o}/og/og-${og}.svg`;
     const put = (s: string, tag: string, a: Record<string, string>, x?: string) => {
       let e = h.querySelector?.(s) as HTMLElement | null;

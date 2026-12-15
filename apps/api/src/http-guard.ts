@@ -20,6 +20,10 @@ export function configuredOrigin(env: Env): string | null {
   return null;
 }
 
+function isPublicLandingReadPath(path: string): boolean {
+  return path === "/v1/status/public" || path === "/v1/changelog/public";
+}
+
 export function originDecision(c: GuardContext): OriginDecision {
   const origin = c.req.header("origin");
   if (!origin) {
@@ -28,6 +32,16 @@ export function originDecision(c: GuardContext): OriginDecision {
   const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
   const path = c.req.path;
   if (path === "/billing/plans" && origin === vars.LANDING_ORIGIN && origin) return "match";
+  if (isPublicLandingReadPath(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
+    const webOrigin = configuredOrigin(c.env);
+    if (
+      (vars.LANDING_ORIGIN && origin === vars.LANDING_ORIGIN) ||
+      (webOrigin !== null && origin === webOrigin)
+    ) {
+      return "match";
+    }
+    return "reject";
+  }
   const allowed =
     path === "/public/waitlist"
       ? vars.LANDING_ORIGIN
@@ -66,7 +80,9 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   const origin = c.req.header("origin") ?? "";
   c.header("access-control-allow-origin", origin);
   c.header("vary", "origin");
-  if (c.req.path !== "/public/waitlist") c.header("access-control-allow-credentials", "true");
+  if (c.req.path !== "/public/waitlist" && !isPublicLandingReadPath(c.req.path)) {
+    c.header("access-control-allow-credentials", "true");
+  }
   c.header(
     "access-control-allow-headers",
     "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",

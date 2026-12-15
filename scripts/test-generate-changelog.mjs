@@ -185,6 +185,12 @@ test("--check exits non-zero on security internals, raw emails, secret patterns,
       });
       assert.notEqual(res.status, 0, `Expected non-zero exit for badCase[${i}]`);
     }
+
+    const invalidDateCheck = validateChangelogEntries([
+      { ...baseEntry, published_at: "not-a-date" },
+    ]);
+    assert.equal(invalidDateCheck.ok, false);
+    assert.equal(invalidDateCheck.violations[0]?.rule, "invalid_date");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

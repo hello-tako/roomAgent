@@ -2,7 +2,6 @@ import { AlertTriangle, BookOpen, Check, Copy, Search, Terminal, X } from "lucid
 import { useMemo, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import { Badge } from "../../shared/ui";
-import { useLandingSeo } from "../seo";
 import { getW8Copy, type DocsCardItem, type DocsSectionCopy } from "./w8-copy";
 
 function itemMatches(item: DocsCardItem, q: string): boolean {
@@ -40,8 +39,6 @@ export function W8DocsHubPage() {
   const copy = getW8Copy(locale).docs;
   const [query, setQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  useLandingSeo({ pathname: "/docs", lang: locale });
 
   const normalizedQuery = query.trim().toLowerCase();
 

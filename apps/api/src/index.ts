@@ -679,6 +679,7 @@ registerKumiroBootstrapRoutes(app);
 registerW1ObservabilityRoutes(app);
 registerW1RateLimitRoutes(app);
 registerW7TeamEnterpriseGrowthRoutes(app);
+registerW8StatusEmailRoutes(app);
 registerPlatformAdmin(app);
 registerArtifactRoutes(app);
 registerGovernanceRoutes(app);
@@ -789,7 +790,6 @@ registerW5ToolConnectorRoutes(app);
 registerW5PublicApiSdkRoutes(app);
 registerW5MarketplaceRoutes(app);
 registerW7MeteringBillingRoutes(app);
-registerW8StatusEmailRoutes(app);
 
 app.notFound((c) =>
   c.json(

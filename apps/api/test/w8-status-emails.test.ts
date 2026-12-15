@@ -2,6 +2,8 @@ import { sha256Hex } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { applyCors, originDecision } from "../src/http-guard";
+import { registerPlatformAdmin } from "../src/platform-admin";
 import {
   SYSTEM_EMAIL_LOCALES,
   SYSTEM_EMAIL_TEMPLATES,
@@ -917,5 +919,242 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
     ).first<{ delivery_mode: string; error_code: string | null }>();
     expect(failedRow?.delivery_mode).toBe("failed");
     expect(failedRow?.error_code).toBe("WEBHOOK_HTTP_500");
+  });
+
+  it("mounts /admin/w8/status/incidents before registerPlatformAdmin and allows LANDING_ORIGIN CORS on public W8 reads", async () => {
+    // Route order composition test: registerW8StatusEmailRoutes MUST run before registerPlatformAdmin.
+    const composedApp = new Hono<AppEnv>();
+    composedApp.use("*", async (c, next) => {
+      c.set("requestId", `req_${crypto.randomUUID().replaceAll("-", "")}`);
+      await next();
+    });
+    registerW8StatusEmailRoutes(composedApp as unknown as ApiApp);
+    registerPlatformAdmin(composedApp as unknown as Hono<AppEnv>);
+
+    const onEnv = w8Env({
+      LANDING_ORIGIN: "https://kumiro.dev",
+      WEB_ORIGIN: "https://app.kumiro.dev",
+      ADMIN_ORIGIN: "https://admin.kumiro.dev",
+    });
+
+    const createRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/incidents", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({
+          title: "Composed route incident test",
+          severity: "minor",
+          status: "investigating",
+          affected_components: ["api-gateway"],
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { incident: { id: string } };
+
+    const patchRes = await composedApp.fetch(
+      new Request(`https://placeholder-api.test/admin/w8/status/incidents/${created.incident.id}`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({ status: "resolved", message: "Recovered" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(patchRes.status).toBe(200);
+
+    // CORS guard: GET and OPTIONS /v1/status/public and /v1/changelog/public allow LANDING_ORIGIN without credentials
+    const corsApp = new Hono<AppEnv>();
+    corsApp.use("*", async (c) => {
+      const dec = originDecision(c);
+      if (c.req.method === "OPTIONS" || dec === "reject") {
+        const res = applyCors(c, dec);
+        if (res) return res;
+      }
+      if (dec === "match") applyCors(c, dec);
+      return c.json({ ok: true });
+    });
+
+    for (const path of ["/v1/status/public", "/v1/changelog/public"]) {
+      const preflight = await corsApp.fetch(
+        new Request(`https://placeholder-api.test${path}`, {
+          method: "OPTIONS",
+          headers: { origin: "https://kumiro.dev" },
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("https://kumiro.dev");
+      expect(preflight.headers.get("access-control-allow-credentials")).toBeNull();
+
+      const getRes = await corsApp.fetch(
+        new Request(`https://placeholder-api.test${path}`, {
+          method: "GET",
+          headers: { origin: "https://kumiro.dev" },
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get("access-control-allow-origin")).toBe("https://kumiro.dev");
+      expect(getRes.headers.get("access-control-allow-credentials")).toBeNull();
+
+      const badOriginRes = await corsApp.fetch(
+        new Request(`https://placeholder-api.test${path}`, {
+          method: "GET",
+          headers: { origin: "https://evil.example" },
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(badOriginRes.status).toBe(403);
+
+      const postDisallowed = await corsApp.fetch(
+        new Request(`https://placeholder-api.test${path}`, {
+          method: "POST",
+          headers: { origin: "https://kumiro.dev" },
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(postDisallowed.status).toBe(403);
+    }
+  });
+
+  it("enforces atomic webhook idempotency, payload conflict 409, org_name protection, and safe action_url hosts", async () => {
+    const { org } = await createStudio("Real Verified Studio");
+    const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetcher: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+        const parsed = new URL(url);
+        if (parsed.searchParams.get("type") === "A") {
+          return Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
+        }
+        return Response.json({ Answer: [] });
+      }
+      fetchCalls.push({ url, init });
+      await new Promise((r) => setTimeout(r, 20));
+      return new Response(JSON.stringify({ queued: true }), { status: 202 });
+    };
+    const app = createW8TestApp(mockFetcher);
+    const sendEnv = w8Env({
+      SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
+      SYSTEM_EMAIL_WEBHOOK_URL: "https://mail-relay.kumiro.example/send",
+    });
+
+    // Preview must ignore spoofed org_name and untrusted external action_url
+    const previewRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/preview`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          template_code: "welcome",
+          locale: "en",
+          variables: {
+            org_name: "Spoofed Phishing Org",
+            action_url: "https://kumiro.dev@evil.example/phish",
+          },
+        }),
+      }),
+      sendEnv,
+      ctx,
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      rendered: { subject: string; text: string; html: string };
+    };
+    expect(previewJson.rendered.subject).toContain("Real Verified Studio");
+    expect(previewJson.rendered.subject).not.toContain("Spoofed Phishing Org");
+    expect(previewJson.rendered.text).toContain("https://kumiro.dev");
+    expect(previewJson.rendered.text).not.toContain("evil.example");
+    expect(previewJson.rendered.html).not.toContain("evil.example");
+
+    // Concurrent webhook sends with same idempotency_key must invoke fetcher exactly once
+    const bodyStr = JSON.stringify({
+      to_email: "placeholder-race@kumiro.example",
+      template_code: "welcome",
+      locale: "en",
+      idempotency_key: "idem_w8_concurrent_race",
+      variables: {
+        org_name: "Spoofed Org",
+        action_url: "https://evil.example/steal",
+      },
+    });
+    const [r1, r2] = await Promise.all([
+      app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${ownerToken}`,
+          },
+          body: bodyStr,
+        }),
+        sendEnv,
+        ctx,
+      ),
+      app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${ownerToken}`,
+          },
+          body: bodyStr,
+        }),
+        sendEnv,
+        ctx,
+      ),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 201]);
+    expect(fetchCalls.length).toBe(1);
+    expect(fetchCalls[0]?.init?.redirect).toBe("manual");
+    const sentPayload = JSON.parse(String(fetchCalls[0]?.init?.body ?? "{}")) as {
+      subject: string;
+      text: string;
+    };
+    expect(sentPayload.subject).toContain("Real Verified Studio");
+    expect(sentPayload.subject).not.toContain("Spoofed Org");
+    expect(sentPayload.text).not.toContain("evil.example");
+
+    // Reusing the same idempotency_key with a different payload must return 409 IDEMPOTENCY_CONFLICT
+    const conflictRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: "placeholder-race@kumiro.example",
+          template_code: "invoice",
+          locale: "en",
+          idempotency_key: "idem_w8_concurrent_race",
+        }),
+      }),
+      sendEnv,
+      ctx,
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(((await conflictRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "IDEMPOTENCY_CONFLICT",
+    );
+    expect(fetchCalls.length).toBe(1);
   });
 });

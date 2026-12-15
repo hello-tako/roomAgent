@@ -3,7 +3,6 @@ import { useCallback, useEffect, useState } from "react";
 import { BRAND_URLS } from "../../shared/constants";
 import { useI18n } from "../../shared/i18n";
 import { Badge } from "../../shared/ui";
-import { useLandingSeo } from "../seo";
 import { getW8Copy, type StatusComponentState } from "./w8-copy";
 
 export interface PublicStatusComponent {
@@ -66,8 +65,6 @@ function StateIcon({ state }: { state: StatusComponentState }) {
 export function W8StatusPage() {
   const { locale } = useI18n();
   const copy = getW8Copy(locale).status;
-
-  useLandingSeo({ pathname: "/status", lang: locale });
 
   const [components, setComponents] = useState<PublicStatusComponent[]>(copy.fallbackComponents);
   const [incidents, setIncidents] = useState<PublicStatusIncident[]>([]);

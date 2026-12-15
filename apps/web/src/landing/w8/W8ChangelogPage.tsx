@@ -3,7 +3,6 @@ import { useEffect, useMemo, useState } from "react";
 import { BRAND_URLS } from "../../shared/constants";
 import { useI18n } from "../../shared/i18n";
 import { Badge } from "../../shared/ui";
-import { useLandingSeo } from "../seo";
 import { getW8Copy, type ChangelogCategory, type ChangelogEntryItem } from "./w8-copy";
 
 type EntryCategory = Exclude<ChangelogCategory, "all">;
@@ -34,8 +33,6 @@ function categoryTone(cat: EntryCategory): "accent" | "violet" | "success" | "ne
 export function W8ChangelogPage() {
   const { locale } = useI18n();
   const copy = getW8Copy(locale).changelog;
-
-  useLandingSeo({ pathname: "/changelog", lang: locale });
 
   const [activeCategory, setActiveCategory] = useState<ChangelogCategory>("all");
   const [liveEntries, setLiveEntries] = useState<ChangelogEntryItem[] | null>(null);

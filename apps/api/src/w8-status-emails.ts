@@ -428,10 +428,20 @@ function sanitizeSafeActionUrl(value: unknown, fallback = "https://kumiro.dev"):
   const cleaned = sanitizeHeaderInput(value, fallback, 1024);
   try {
     const parsed = new URL(cleaned);
+    if (parsed.username || parsed.password) {
+      return fallback;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost")) {
+      return parsed.toString();
+    }
     if (
-      parsed.protocol === "https:" ||
-      (parsed.protocol === "http:" &&
-        (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"))
+      parsed.protocol === "https:" &&
+      (host === "kumiro.dev" ||
+        host.endsWith(".kumiro.dev") ||
+        host === "kumiro.example" ||
+        host.endsWith(".kumiro.example") ||
+        host.endsWith(".tungjp.store"))
     ) {
       return parsed.toString();
     }
@@ -1374,8 +1384,8 @@ export function registerW8StatusEmailRoutes(
     }
 
     const variables: Record<string, unknown> = {
-      org_name: auth.orgName,
       ...((rawVars as Record<string, unknown> | undefined) ?? {}),
+      org_name: auth.orgName,
     };
 
     const rendered = renderSystemEmailTemplate(
@@ -1448,27 +1458,6 @@ export function registerW8StatusEmailRoutes(
     }
     const idempotencyKey = explicitIdem || `idem_${randomHex(16)}`;
 
-    const existing = await c.env.DB.prepare(
-      `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-              from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
-       FROM w8_system_email_outbox
-       WHERE idempotency_key = ?
-       LIMIT 1`,
-    )
-      .bind(idempotencyKey)
-      .first<OutboxRow>();
-
-    if (existing) {
-      if (existing.org_id !== auth.orgId) {
-        return w8Err(c, 409, "IDEMPOTENCY_CONFLICT", "Idempotency key belongs to another request.");
-      }
-      c.header("cache-control", "no-store");
-      return c.json({
-        deduplicated: true,
-        email: sanitizeOutboxRow(existing),
-      });
-    }
-
     const deliveryModeSetting = (
       c.env.SYSTEM_EMAIL_DELIVERY_MODE?.trim() || "dry_run"
     ).toLowerCase();
@@ -1505,15 +1494,90 @@ export function registerW8StatusEmailRoutes(
 
     const recipientHash = await sha256Hex(rawToEmail.toLowerCase());
     const rendered = renderSystemEmailTemplate(typedTemplate, typedLocale, {
-      org_name: auth.orgName,
       ...((rawVars as Record<string, unknown> | undefined) ?? {}),
+      org_name: auth.orgName,
     });
+
+    const respondExistingOutbox = (existingRow: OutboxRow): Response => {
+      if (
+        existingRow.org_id !== auth.orgId ||
+        existingRow.recipient_hash !== recipientHash ||
+        existingRow.template_code !== typedTemplate ||
+        existingRow.locale !== typedLocale
+      ) {
+        return w8Err(
+          c,
+          409,
+          "IDEMPOTENCY_CONFLICT",
+          "Idempotency key belongs to another request or payload.",
+        );
+      }
+      c.header("cache-control", "no-store");
+      return c.json({
+        deduplicated: true,
+        email: sanitizeOutboxRow(existingRow),
+      });
+    };
+
+    const existing = await c.env.DB.prepare(
+      `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+              from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+       FROM w8_system_email_outbox
+       WHERE idempotency_key = ?
+       LIMIT 1`,
+    )
+      .bind(idempotencyKey)
+      .first<OutboxRow>();
+
+    if (existing) {
+      return respondExistingOutbox(existing);
+    }
 
     const emailId = `eml_${randomHex(16)}`;
     const nowIso = new Date().toISOString();
     let storedDeliveryMode: OutboxRow["delivery_mode"] = "dry_run";
     let providerName = "dry_run";
     let errorCode: string | null = null;
+
+    // Atomically claim the idempotency slot before any outbound webhook call to prevent duplicate dispatch races.
+    const claimRes = await c.env.DB.prepare(
+      `INSERT INTO w8_system_email_outbox (
+         id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+         from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'dry_run', ?, ?, ?, ?, ?, ?, NULL, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    )
+      .bind(
+        emailId,
+        auth.orgId,
+        typedTemplate,
+        typedLocale,
+        recipientHash,
+        deliveryModeSetting === "webhook" ? "webhook_bridge" : "dry_run",
+        fromDomain,
+        rendered.subject,
+        rendered.text,
+        rendered.html,
+        idempotencyKey,
+        nowIso,
+      )
+      .run();
+
+    if ((claimRes.meta.changes ?? 0) === 0) {
+      const raced = await c.env.DB.prepare(
+        `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+                from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+         FROM w8_system_email_outbox
+         WHERE idempotency_key = ?
+         LIMIT 1`,
+      )
+        .bind(idempotencyKey)
+        .first<OutboxRow>();
+      if (raced) {
+        return respondExistingOutbox(raced);
+      }
+      return w8Err(c, 503, "EMAIL_OUTBOX_ERROR", "Failed to record system email.");
+    }
 
     if (deliveryModeSetting === "webhook" && safeWebhookUrl) {
       providerName = "webhook_bridge";
@@ -1532,6 +1596,7 @@ export function registerW8StatusEmailRoutes(
           safeWebhookUrl.toString(),
           {
             method: "POST",
+            redirect: "manual",
             headers,
             body: JSON.stringify({
               id: emailId,
@@ -1559,55 +1624,14 @@ export function registerW8StatusEmailRoutes(
         storedDeliveryMode = "failed";
         errorCode = "WEBHOOK_REQUEST_FAILED";
       }
-    }
 
-    try {
       await c.env.DB.prepare(
-        `INSERT INTO w8_system_email_outbox (
-           id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-           from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `UPDATE w8_system_email_outbox
+         SET delivery_mode = ?, provider_name = 'webhook_bridge', error_code = ?
+         WHERE id = ?`,
       )
-        .bind(
-          emailId,
-          auth.orgId,
-          typedTemplate,
-          typedLocale,
-          recipientHash,
-          storedDeliveryMode,
-          providerName,
-          fromDomain,
-          rendered.subject,
-          rendered.text,
-          rendered.html,
-          idempotencyKey,
-          errorCode,
-          nowIso,
-        )
+        .bind(storedDeliveryMode, errorCode, emailId)
         .run();
-    } catch {
-      const raced = await c.env.DB.prepare(
-        `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
-                from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
-         FROM w8_system_email_outbox
-         WHERE idempotency_key = ?
-         LIMIT 1`,
-      )
-        .bind(idempotencyKey)
-        .first<OutboxRow>();
-      if (raced) {
-        if (raced.org_id !== auth.orgId) {
-          return w8Err(
-            c,
-            409,
-            "IDEMPOTENCY_CONFLICT",
-            "Idempotency key belongs to another request.",
-          );
-        }
-        c.header("cache-control", "no-store");
-        return c.json({ deduplicated: true, email: sanitizeOutboxRow(raced) });
-      }
-      return w8Err(c, 503, "EMAIL_OUTBOX_ERROR", "Failed to record system email.");
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {
