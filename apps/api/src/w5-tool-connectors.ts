@@ -1,3 +1,4 @@
+import { sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { randomHex } from "./gateway-auth";
@@ -206,6 +207,10 @@ async function validateToolUrls(
   if (WEBHOOK_PROVIDERS.has(provider) || looksLikeUrl(targetRef)) {
     const check = await resolveAndAssertSafeWebhookUrl(targetRef, dnsFetcher);
     if (!check.ok) return { ok: false, reason: check.reason };
+  } else if (provider === "github") {
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetRef.trim())) {
+      return { ok: false, reason: "INVALID_TARGET_REF" };
+    }
   }
   for (const key of ["outbound_url", "callback_url", "webhook_url", "api_url"] as const) {
     const val = config[key];
@@ -237,7 +242,11 @@ function defaultProviderSyncTarget(
   if (!url) {
     const encoded = encodeURIComponent(ref);
     if (connector.provider === "github") {
-      url = `https://api.github.com/repos/${ref}`;
+      const parts = ref.split("/");
+      url =
+        parts.length === 2
+          ? `https://api.github.com/repos/${encodeURIComponent(parts[0]!)}/${encodeURIComponent(parts[1]!)}`
+          : `https://api.github.com/repos/${encoded}`;
     } else if (connector.provider === "gitlab") {
       url = `https://gitlab.com/api/v4/projects/${encoded}`;
     } else if (connector.provider === "linear") {
@@ -283,11 +292,20 @@ function isFreshUnixSeconds(
   return Number.isSafeInteger(ts) && Math.abs(nowSec - ts) <= REPLAY_WINDOW_SECONDS;
 }
 
+async function constantTimeEqualUtf8(a: string, b: string): Promise<boolean> {
+  const [da, db] = await Promise.all([
+    hmacSha256Hex("kumiro-tool-ct-compare", a),
+    hmacSha256Hex("kumiro-tool-ct-compare", b),
+  ]);
+  return timingSafeEqualHex(da, db);
+}
+
 async function verifySha256Sig(
   secret: string,
   sigHeader: string | undefined,
   rawBody: string,
   timestamp?: string,
+  requireTimestamp = false,
 ): Promise<boolean> {
   const sig = (sigHeader ?? "").trim().toLowerCase();
   if (!sig.startsWith("sha256=")) return false;
@@ -295,6 +313,7 @@ async function verifySha256Sig(
   if (!/^[0-9a-f]{64}$/.test(digest)) return false;
 
   const ts = timestamp?.trim();
+  if (requireTimestamp && !ts) return false;
   if (ts) {
     if (!isFreshUnixSeconds(ts)) return false;
     const expectedColon = await hmacSha256Hex(secret, `${ts}:${rawBody}`);
@@ -311,27 +330,42 @@ async function verifyInboundToolSignature(
   secret: string,
   c: Ctx,
   rawBody: string,
-): Promise<boolean> {
+): Promise<{ valid: boolean; replayScope: "timestamped" | "body_bound" }> {
   const kumiroSig = c.req.header("x-kumiro-signature");
   const kumiroTs = c.req.header("x-kumiro-timestamp");
 
   if (provider === "github") {
     const ghSig = c.req.header("x-hub-signature-256");
     if (ghSig) {
-      return verifySha256Sig(secret, ghSig, rawBody);
+      return {
+        valid: await verifySha256Sig(secret, ghSig, rawBody, undefined, false),
+        replayScope: "body_bound",
+      };
     }
-    return verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs);
+    return {
+      valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
+      replayScope: "timestamped",
+    };
   }
 
   if (provider === "gitlab") {
     const glToken = (c.req.header("x-gitlab-token") ?? "").trim();
     if (glToken) {
-      return timingSafeEqualHex(glToken, secret);
+      return {
+        valid: await constantTimeEqualUtf8(glToken, secret),
+        replayScope: "body_bound",
+      };
     }
-    return verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs);
+    return {
+      valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
+      replayScope: "timestamped",
+    };
   }
 
-  return verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs);
+  return {
+    valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
+    replayScope: "timestamped",
+  };
 }
 
 function summarizePayload(
@@ -564,8 +598,11 @@ export function registerW5ToolConnectorRoutes(
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/tool-connectors/:connectorId/sync", async (c) => {
-    const actor = await w2RoomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
+    if (actor.role === "agent_readonly") {
+      return jsonError(c, 403, "FORBIDDEN", "Read-only agents cannot trigger connector syncs.");
+    }
 
     const connectorId = c.req.param("connectorId");
     const connector = await c.env.DB.prepare(
@@ -640,9 +677,6 @@ export function registerW5ToolConnectorRoutes(
     }
 
     if (direction === "outbound") {
-      if (actor.role === "agent_readonly") {
-        return jsonError(c, 403, "FORBIDDEN", "Read-only agents cannot trigger outbound syncs.");
-      }
       const permission = await c.env.ORGANIZATION.getByName(`org:${actor.orgId}`).authorize({
         orgId: actor.orgId,
         actorType: actor.actorType,
@@ -671,7 +705,20 @@ export function registerW5ToolConnectorRoutes(
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
 
+    if (input.outbound_url && actor.actorType !== "human") {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only human room members can override outbound_url on sync.",
+      );
+    }
+
     const plan = defaultProviderSyncTarget(connector, plainSecret, direction);
+    const hasCustomOutbound =
+      typeof input.outbound_url === "string" &&
+      input.outbound_url.trim().length > 0 &&
+      input.outbound_url !== plan.url;
     const targetUrl = input.outbound_url ?? plan.url;
 
     const urlCheck = await resolveAndAssertSafeWebhookUrl(targetUrl, getDnsFetcher());
@@ -683,6 +730,19 @@ export function registerW5ToolConnectorRoutes(
         "Sync target URL was rejected by SSRF security policy.",
       );
     }
+
+    // Never forward provider API credentials to a caller-supplied outbound_url override.
+    const sameOriginAsCanonical = (() => {
+      try {
+        return new URL(urlCheck.url.toString()).origin === new URL(plan.url).origin;
+      } catch {
+        return false;
+      }
+    })();
+    const syncHeaders: Record<string, string> =
+      hasCustomOutbound && !sameOriginAsCanonical
+        ? { "content-type": "application/json" }
+        : { ...plan.headers };
 
     const eventType =
       input.event_type ?? (direction === "inbound" ? "tool.read_sync" : "tool.outbound_sync");
@@ -723,7 +783,7 @@ export function registerW5ToolConnectorRoutes(
           method: plan.method,
           redirect: "manual",
           headers: {
-            ...plan.headers,
+            ...syncHeaders,
             "x-kumiro-timestamp": String(tsSec),
             "x-kumiro-delivery-id": externalDeliveryId,
             "x-kumiro-signature": `sha256=${sigHex}`,
@@ -813,6 +873,17 @@ export function registerW5ToolConnectorRoutes(
       status: finalStatus,
       http_status: httpStatus,
       payload_summary: remoteSummary,
+      delivery: {
+        id: deliveryId,
+        org_id: connector.org_id,
+        connector_id: connector.id,
+        direction,
+        event_type: eventType,
+        external_delivery_id: externalDeliveryId,
+        status: finalStatus,
+        http_status: httpStatus,
+        created_at: now,
+      },
     });
   });
 
@@ -904,7 +975,7 @@ export function registerW5ToolConnectorRoutes(
     }
 
     const verified = await verifyInboundToolSignature(provider, plainSecret, c, rawBody);
-    if (!verified) {
+    if (!verified.valid) {
       return jsonError(c, 401, "SIGNATURE_INVALID", "Tool webhook signature verification failed.");
     }
 
@@ -948,6 +1019,12 @@ export function registerW5ToolConnectorRoutes(
     const deliveryId = `w5td_${randomHex(16)}`;
     const now = new Date().toISOString();
 
+    // For static-token / non-timestamped signatures, bind dedupe to body digest so unsigned header mutation cannot replay.
+    const effectiveDeliveryKey =
+      verified.replayScope === "body_bound"
+        ? `body_${(await sha256Hex(rawBody)).slice(0, 32)}`
+        : deliveryHeader;
+
     const claim = await c.env.DB.prepare(
       `INSERT INTO w5_tool_sync_deliveries (
          id, org_id, connector_id, direction, event_type, external_delivery_id,
@@ -960,7 +1037,7 @@ export function registerW5ToolConnectorRoutes(
         connector.org_id,
         connector.id,
         eventType,
-        deliveryHeader,
+        effectiveDeliveryKey,
         JSON.stringify(summary),
         now,
       )

@@ -300,5 +300,23 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
         toleranceSeconds: 300,
       }),
     ).toBe(false);
+
+    // Case-insensitive header deduplication in KumiroClient
+    let seenHeaders: Record<string, string> = {};
+    const dedupClient = new KumiroClient({
+      baseUrl: "https://api.kumiro.example",
+      token: "placeholder-bot-token",
+      defaultHeaders: { Authorization: "Bearer placeholder-stale", "Content-Type": "text/plain" },
+      fetch: async (_url, init) => {
+        seenHeaders = (init?.headers as Record<string, string>) ?? {};
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      sleep: async () => {},
+    });
+    await dedupClient.createTask("room_1", { title: "T", objective: "O" });
+    expect(seenHeaders.authorization).toBe("Bearer placeholder-bot-token");
+    expect(seenHeaders["content-type"]).toBe("application/json");
+    expect("Authorization" in seenHeaders).toBe(false);
+    expect("Content-Type" in seenHeaders).toBe(false);
   });
 });

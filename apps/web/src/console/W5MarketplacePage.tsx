@@ -34,6 +34,7 @@ const SAMPLE_MANIFEST_JSON = JSON.stringify(
     id: "community-triage-agent",
     version: "1.0.0",
     name: "Community Triage Agent",
+    instructions: "Triage incoming room updates, summarize blockers, and propose next tasks.",
     tools: ["room_post", "task_create"],
   },
   null,
@@ -234,7 +235,7 @@ export function W5MarketplacePage() {
       setListings((prev) =>
         prev.map((item) => {
           if (item.id !== listingId) return item;
-          if (res.listing) return res.listing;
+          if (res.listing) return { ...item, ...res.listing };
           const nextCount = item.rating_count + 1;
           const nextAvg =
             (item.rating_avg * item.rating_count + reviewRating) / Math.max(1, nextCount);
@@ -474,15 +475,17 @@ export function W5MarketplacePage() {
                       </>
                     )}
 
-                    <button
-                      type="button"
-                      data-testid={`open-review-${listing.id}`}
-                      onClick={() => setReviewListingId(reviewOpen ? null : listing.id)}
-                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
-                    >
-                      <Star className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{t.w5.reviewBtn}</span>
-                    </button>
+                    {listing.moderation_status === "approved" && (
+                      <button
+                        type="button"
+                        data-testid={`open-review-${listing.id}`}
+                        onClick={() => setReviewListingId(reviewOpen ? null : listing.id)}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
+                      >
+                        <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t.w5.reviewBtn}</span>
+                      </button>
+                    )}
                   </div>
 
                   {reviewOpen && (

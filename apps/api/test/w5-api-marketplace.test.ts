@@ -42,6 +42,7 @@ function w5Env(overrides: Record<string, string | undefined> = {}): Env {
     W5_PUBLIC_API_SDK_ENABLED: "1",
     W5_MARKETPLACE_ENABLED: "1",
     MARKETPLACE_REVSHARE_ENABLED: "0",
+    WEBHOOK_ENCRYPTION_KEY: "placeholder-w5-encryption-key-32ch",
   };
   for (const [k, v] of Object.entries(overrides)) {
     if (v === undefined) {
@@ -618,13 +619,28 @@ describe("Wave W5-3 Public API v1 & W5-4 Community Marketplace", () => {
     expect(listOrgA.status).toBe(200);
     expect(listOrgA.data.listings.map((l) => l.id)).toEqual([packListingId]);
 
-    // 5. Moderation: pending -> approved (by Org A owner), plus immutable audit entry
+    // 5. Publisher Org A CANNOT self-approve for global distribution; platform moderator CAN approve + audit entry
+    const selfApproveDenied = await apiJson<{ error: { code: string } }>(
+      app,
+      freeOnlyEnv,
+      "POST",
+      `/orgs/${orgA.id}/marketplace/listings/${packListingId}/moderate`,
+      ownerTokenA,
+      { decision: "approved", note: "Self approve attempt." },
+    );
+    expect(selfApproveDenied.status).toBe(403);
+    expect(selfApproveDenied.data.error.code).toBe("MODERATOR_PRIVILEGE_REQUIRED");
+
+    const moderatorEnv = w5Env({
+      MARKETPLACE_REVSHARE_ENABLED: "0",
+      MARKETPLACE_MODERATOR_USER_IDS: orgA.createdByUserId,
+    });
     const approved = await apiJson<{
       ok: boolean;
       listing: { moderation_status: string; moderation_note: string | null };
     }>(
       app,
-      freeOnlyEnv,
+      moderatorEnv,
       "POST",
       `/orgs/${orgA.id}/marketplace/listings/${packListingId}/moderate`,
       ownerTokenA,
@@ -635,7 +651,7 @@ describe("Wave W5-3 Public API v1 & W5-4 Community Marketplace", () => {
 
     const reModerate = await apiJson<{ error: { code: string } }>(
       app,
-      freeOnlyEnv,
+      moderatorEnv,
       "POST",
       `/orgs/${orgA.id}/marketplace/listings/${packListingId}/moderate`,
       ownerTokenA,
@@ -673,7 +689,9 @@ describe("Wave W5-3 Public API v1 & W5-4 Community Marketplace", () => {
     );
     expect(badRating.status).toBe(400);
 
-    const rev1 = await apiJson<{ listing: { rating_avg: number; rating_count: number } }>(
+    const rev1 = await apiJson<{
+      listing: { id: string; slug: string; name: string; rating_avg: number; rating_count: number };
+    }>(
       app,
       freeOnlyEnv,
       "POST",
@@ -682,9 +700,17 @@ describe("Wave W5-3 Public API v1 & W5-4 Community Marketplace", () => {
       { rating: 5, comment: "Great pack!" },
     );
     expect(rev1.status).toBe(200);
-    expect(rev1.data.listing).toEqual({ id: packListingId, rating_avg: 5, rating_count: 1 });
+    expect(rev1.data.listing).toMatchObject({
+      id: packListingId,
+      slug: "qa-release-pack",
+      name: "QA Release Pack",
+      rating_avg: 5,
+      rating_count: 1,
+    });
 
-    const rev2 = await apiJson<{ listing: { rating_avg: number; rating_count: number } }>(
+    const rev2 = await apiJson<{
+      listing: { id: string; slug: string; rating_avg: number; rating_count: number };
+    }>(
       app,
       freeOnlyEnv,
       "POST",
@@ -693,7 +719,12 @@ describe("Wave W5-3 Public API v1 & W5-4 Community Marketplace", () => {
       { rating: 3, comment: "Useful defaults." },
     );
     expect(rev2.status).toBe(200);
-    expect(rev2.data.listing).toEqual({ id: packListingId, rating_avg: 4, rating_count: 2 });
+    expect(rev2.data.listing).toMatchObject({
+      id: packListingId,
+      slug: "qa-release-pack",
+      rating_avg: 4,
+      rating_count: 2,
+    });
 
     // Non-admin member cannot moderate another listing
     const memberModAttempt = await apiJson(
@@ -818,5 +849,50 @@ describe("Wave W5-3 Public API v1 & W5-4 Community Marketplace", () => {
       publisher_net_cents: 3000,
     });
     expect(installPaid.data.listing.install_count).toBe(1);
+  });
+
+  it("enforces fail-closed webhook encryption and allows W5 Public API v1 when V7_GATEWAY_ENABLED=0", async () => {
+    const app = createW5TestApp();
+    const { org } = await createStudio("W5 Public V1 Security Org");
+    const adminOAuth = await issueHumanOAuthAccessToken(org.id, org.createdByUserId, [
+      "organization.policy.manage",
+      "runtime.bind",
+      "room.read",
+    ]);
+
+    // Works even when V7_GATEWAY_ENABLED="0" as long as W5_PUBLIC_API_SDK_ENABLED="1"
+    const v7OffEnv = w5Env({
+      V7_GATEWAY_ENABLED: "0",
+      W5_PUBLIC_API_SDK_ENABLED: "1",
+    });
+    const statusRes = await apiJson<{ ok: boolean; org_id: string }>(
+      app,
+      v7OffEnv,
+      "GET",
+      "/v1/status",
+      adminOAuth,
+    );
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.data.ok).toBe(true);
+    expect(statusRes.data.org_id).toBe(org.id);
+
+    // Fail-closed encryption when WEBHOOK_ENCRYPTION_KEY is missing
+    const noKeyEnv = {
+      ...v7OffEnv,
+      WEBHOOK_ENCRYPTION_KEY: "",
+    } as Env;
+    const noKeyCreate = await apiJson<{ error: { code: string } }>(
+      app,
+      noKeyEnv,
+      "POST",
+      "/v1/webhooks",
+      adminOAuth,
+      {
+        name: "No Key Hook",
+        target_url: "https://hooks.kumiro.example/nokey",
+      },
+    );
+    expect(noKeyCreate.status).toBe(503);
+    expect(noKeyCreate.data.error.code).toBe("WEBHOOK_ENCRYPTION_UNCONFIGURED");
   });
 });

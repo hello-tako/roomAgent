@@ -143,7 +143,7 @@ def verify_webhook_signature(
         elif key == "v1" and val:
             v1_part = val
 
-    if not ts_part or not v1_part or not ts_part.isdigit():
+    if not ts_part or not v1_part or not ts_part.isascii() or not ts_part.isdigit():
         return False
     if len(ts_part) < 10 or len(ts_part) > 12 or len(v1_part) != 64:
         return False
@@ -201,16 +201,27 @@ class KumiroClient:
     ) -> Dict[str, Any]:
         normalized_path = path if path.startswith("/") else f"/{path}"
         url = f"{self.base_url}{normalized_path}"
-        headers: Dict[str, str] = {
+        headers: Dict[str, str] = {}
+        seen_lower: Dict[str, str] = {}
+        for k, v in {
             "Accept": "application/json",
             **self._default_headers,
             "Authorization": f"Bearer {self.token}",
-        }
+        }.items():
+            lk = k.lower()
+            if lk in seen_lower:
+                del headers[seen_lower[lk]]
+            seen_lower[lk] = k
+            headers[k] = v
         if idempotency_key:
+            for existing_k in [key for key in headers if key.lower() == "x-idempotency-key"]:
+                del headers[existing_k]
             headers["X-Idempotency-Key"] = idempotency_key
 
         encoded_body: Optional[bytes] = None
         if payload is not None:
+            for existing_k in [key for key in headers if key.lower() == "content-type"]:
+                del headers[existing_k]
             headers["Content-Type"] = "application/json"
             encoded_body = json.dumps(payload).encode("utf-8")
 

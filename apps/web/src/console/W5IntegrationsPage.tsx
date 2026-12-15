@@ -71,17 +71,17 @@ const TS_SDK_SNIPPET = `import { KumiroClient } from "@kumiro/sdk";
 
 const client = new KumiroClient({
   baseUrl: "https://api.kumiro.example",
-  apiKey: "placeholder-api-key",
+  token: "placeholder-api-key",
 });
 
-const status = await client.status();
+const status = await client.getStatus();
 const hooks = await client.listWebhooks();`;
 
 const PY_SDK_SNIPPET = `from kumiro_sdk import KumiroClient
 
 client = KumiroClient(
     base_url="https://api.kumiro.example",
-    api_key="placeholder-api-key",
+    token="placeholder-api-key",
 )
 
 status = client.get_status()
@@ -128,6 +128,7 @@ export function W5IntegrationsPage() {
   const [webhookSecret, setWebhookSecret] = useState("");
   const [webhookEvents, setWebhookEvents] = useState("room.message,task.updated");
   const [creatingWebhook, setCreatingWebhook] = useState(false);
+  const [createdWebhookSecret, setCreatedWebhookSecret] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const openApiUrl = useMemo(() => publicOpenApiUrl(), []);
@@ -170,19 +171,41 @@ export function W5IntegrationsPage() {
       setLoadingTools(true);
       setFeatureDisabled(false);
       try {
-        const [chatRes, toolRes] = await Promise.all([
+        const [chatRes, toolRes] = await Promise.allSettled([
           listChatConnectors(orgId, roomId),
           listToolConnectors(orgId, roomId),
         ]);
-        setChatConnectors(chatRes.connectors);
-        setToolConnectors(toolRes.connectors);
-      } catch (err) {
-        if (isW5FeatureDisabledError(err)) {
-          setFeatureDisabled(true);
-          setChatConnectors([]);
-          setToolConnectors([]);
+        const chatDisabled =
+          chatRes.status === "rejected" && isW5FeatureDisabledError(chatRes.reason);
+        const toolsDisabled =
+          toolRes.status === "rejected" && isW5FeatureDisabledError(toolRes.reason);
+
+        if (chatRes.status === "fulfilled") {
+          setChatConnectors(chatRes.value.connectors);
         } else {
-          pushToast({ tone: "error", title: errorText(err, "Failed to load connectors") });
+          setChatConnectors([]);
+          if (!chatDisabled) {
+            pushToast({
+              tone: "error",
+              title: errorText(chatRes.reason, "Failed to load chat connectors"),
+            });
+          }
+        }
+
+        if (toolRes.status === "fulfilled") {
+          setToolConnectors(toolRes.value.connectors);
+        } else {
+          setToolConnectors([]);
+          if (!toolsDisabled) {
+            pushToast({
+              tone: "error",
+              title: errorText(toolRes.reason, "Failed to load tool connectors"),
+            });
+          }
+        }
+
+        if (chatDisabled && toolsDisabled) {
+          setFeatureDisabled(true);
         }
       } finally {
         setLoadingChat(false);
@@ -243,7 +266,14 @@ export function W5IntegrationsPage() {
     if (!orgId || !selectedRoomId) return;
     const empId = chatEmployeeId.trim();
     const target = chatTarget.trim();
-    if (!empId || !target) return;
+    const trimmedSecret = chatSecret.trim();
+    if (!empId || !target || trimmedSecret.length < 8) {
+      pushToast({
+        tone: "error",
+        title: "Signing secret (>= 8 characters) is required.",
+      });
+      return;
+    }
     setCreatingChat(true);
     try {
       const allowlist = chatAllowlist
@@ -254,7 +284,7 @@ export function W5IntegrationsPage() {
         employee_id: empId,
         channel: chatChannel,
         external_target_id: target,
-        signing_secret: chatSecret.trim() || "placeholder-signing-secret",
+        signing_secret: trimmedSecret,
         wake_policy: chatWakePolicy,
         sender_allowlist: allowlist,
       });
@@ -344,6 +374,9 @@ export function W5IntegrationsPage() {
         events: events.length > 0 ? events : ["room.message", "task.updated"],
       });
       setWebhooks((prev) => [res.webhook, ...prev]);
+      if (res.signing_secret) {
+        setCreatedWebhookSecret(res.signing_secret);
+      }
       setWebhookName("");
       setWebhookUrl("");
       setWebhookSecret("");
@@ -626,9 +659,11 @@ export function W5IntegrationsPage() {
                     <input
                       id="w5-chat-secret"
                       type="password"
+                      required
+                      minLength={8}
                       value={chatSecret}
                       onChange={(e) => setChatSecret(e.target.value)}
-                      placeholder="placeholder-signing-secret"
+                      placeholder="Enter channel signing secret (>= 8 chars)"
                       className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                     />
                   </div>
@@ -1050,6 +1085,21 @@ export function W5IntegrationsPage() {
                 <span>{t.w5.addWebhook}</span>
               </button>
             </div>
+            {createdWebhookSecret && (
+              <div
+                data-testid="w5-webhook-created-secret"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-3 text-[12px] text-[var(--k-text)]"
+              >
+                <code className="break-all font-mono">{createdWebhookSecret}</code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy("whsec", createdWebhookSecret)}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium"
+                >
+                  {copiedKey === "whsec" ? t.w5.copiedBtn : t.w5.copyBtn}
+                </button>
+              </div>
+            )}
           </form>
 
           {loadingWebhooks ? (

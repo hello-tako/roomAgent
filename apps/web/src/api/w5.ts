@@ -156,10 +156,7 @@ export interface MarketplaceInstallRecord {
 }
 
 export function isW5FeatureDisabledError(err: unknown): boolean {
-  return (
-    err instanceof ApiError &&
-    (err.status === 404 || err.status === 403 || err.code === "FEATURE_DISABLED")
-  );
+  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
 }
 
 function roomIntegrationsBase(orgId: string, roomId: string): string {
@@ -307,12 +304,15 @@ export async function createPublicWebhook(input: {
   target_url: string;
   signing_secret?: string;
   events?: string[];
-}): Promise<{ ok: true; webhook: PublicWebhookRecord }> {
-  return requestJson<{ ok: true; webhook: PublicWebhookRecord }>("/v1/webhooks", {
-    method: "POST",
-    body: input,
-    idempotencyKey: makeIdempotencyKey("w5wh"),
-  });
+}): Promise<{ ok?: boolean; webhook: PublicWebhookRecord; signing_secret?: string }> {
+  return requestJson<{ ok?: boolean; webhook: PublicWebhookRecord; signing_secret?: string }>(
+    "/v1/webhooks",
+    {
+      method: "POST",
+      body: input,
+      idempotencyKey: makeIdempotencyKey("w5wh"),
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------

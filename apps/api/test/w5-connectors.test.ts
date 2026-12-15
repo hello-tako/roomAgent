@@ -620,7 +620,7 @@ describe("Wave W5 Chat & Tool Connectors", () => {
       `/v1/connectors/chat/telegram/${tgId}/inbound`,
       undefined,
       tgBody,
-      { "x-telegram-bot-api-secret-token": "wrong-token" },
+      { "x-telegram-bot-api-secret-token": "placeholder-wrong-token" },
     );
     expect(tgBad.status).toBe(401);
 
@@ -1123,5 +1123,254 @@ describe("Wave W5 Chat & Tool Connectors", () => {
     );
     expect(delTool.status).toBe(200);
     expect(delTool.data.deleted).toBe(true);
+  });
+
+  it("blocks reviewer security edge cases: outbound_url credential exfiltration, Discord Ed25519->HMAC confusion, GitHub traversal, and replay without timestamp", async () => {
+    const outboundRequests: Array<{ url: string; headers: Headers }> = [];
+    const app = createTestApp({
+      fetcher: async (input, init) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        outboundRequests.push({ url: req.url, headers: new Headers(req.headers) });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const env = w5Env();
+    const { store, org } = await createStudio("W5 Security Regression Org");
+    const room = await store.createRoom(org.id, { name: "Sec Room", departmentId: null });
+    const room2 = await store.createRoom(org.id, { name: "Second Room", departmentId: null });
+    const token = await issueHumanToken(org.id, org.createdByUserId);
+
+    const emp = await hireRoomEmployee(store, org, room.id, "SecBot");
+    const join2 = await roomStub(org.id, room2.id).join({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      roomId: room2.id,
+      employeeId: emp.id,
+    });
+    expect(join2.decision).toBe("ALLOW");
+
+    // 1. Custom outbound_url override on chat connector strips Authorization header
+    const slackCreated = await apiJson<{ connector: { id: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      token,
+      {
+        employee_id: emp.id,
+        channel: "slack",
+        external_target_id: "C_SEC_1",
+        signing_secret: "placeholder-slack-sec-secret",
+        wake_policy: "none",
+      },
+    );
+    expect(slackCreated.status).toBe(201);
+    const slackId = slackCreated.data.connector.id;
+
+    // Cross-room binding attempt rejected (cannot hijack existing connector to room2)
+    const crossRoom = await apiJson<{ error: { code: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room2.id}/chat-connectors`,
+      token,
+      {
+        employee_id: emp.id,
+        channel: "slack",
+        external_target_id: "C_SEC_1",
+        signing_secret: "placeholder-slack-sec-secret-2",
+        wake_policy: "none",
+      },
+    );
+    expect(crossRoom.status).toBe(409);
+    expect(crossRoom.data.error.code).toBe("CONNECTOR_BOUND_TO_OTHER_ROOM");
+
+    const customChatSend = await apiJson<{ delivered: boolean }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors/${slackId}/send`,
+      token,
+      { text: "Hello custom relay", outbound_url: "https://relay.kumiro.example/hook" },
+    );
+    expect(customChatSend.status).toBe(200);
+    const relayCall = outboundRequests.find((r) => r.url === "https://relay.kumiro.example/hook");
+    expect(relayCall).toBeDefined();
+    expect(relayCall!.headers.get("authorization")).toBeNull();
+    expect(relayCall!.headers.get("x-kumiro-signature")).toMatch(/^sha256=[0-9a-f]{64}$/);
+
+    // 2. Discord Ed25519 key REJECTS forged 64-hex HMAC using the public key
+    const kp = (await crypto.subtle.generateKey("Ed25519", true, [
+      "sign",
+      "verify",
+    ])) as unknown as {
+      publicKey: CryptoKey;
+    };
+    const pubHex = bytesToHex(
+      new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer),
+    );
+    const dcCreated = await apiJson<{ connector: { id: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      token,
+      {
+        employee_id: emp.id,
+        channel: "discord",
+        external_target_id: "DC_SEC_1",
+        signing_secret: pubHex,
+        wake_policy: "none",
+      },
+    );
+    expect(dcCreated.status).toBe(201);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const dcBody = JSON.stringify({ id: "dc_forged", author: { id: "u1" }, content: "forge" });
+    const forgedHmac = await hmacSha256Hex(pubHex, `${nowSec}${dcBody}`);
+    const dcForgedRes = await apiJson<{ error: { code: string } }>(
+      app,
+      env,
+      "POST",
+      `/v1/connectors/chat/discord/${dcCreated.data.connector.id}/inbound`,
+      undefined,
+      dcBody,
+      {
+        "x-signature-timestamp": String(nowSec),
+        "x-signature-ed25519": forgedHmac,
+      },
+    );
+    expect(dcForgedRes.status).toBe(401);
+
+    // 3. GitHub path traversal in target_ref rejected; custom outbound_url on tool sync strips x-figma-token
+    const badGh = await apiJson<{ error: { code: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+      token,
+      {
+        provider: "github",
+        mode: "read_write",
+        target_ref: "../../user/repos",
+        signing_secret: "placeholder-github-sec-secret",
+      },
+    );
+    expect(badGh.status).toBe(400);
+
+    const figmaCreated = await apiJson<{ connector: { id: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+      token,
+      {
+        provider: "figma",
+        mode: "read_only",
+        target_ref: "fig-sec-file",
+        signing_secret: "placeholder-figma-token-secret",
+      },
+    );
+    expect(figmaCreated.status).toBe(201);
+    const figmaId = figmaCreated.data.connector.id;
+
+    // agent_readonly banned from triggering /sync
+    const roEmp = await hireRoomEmployee(store, org, room.id, "ReadOnlySecBot");
+    const workerEnv = await import("cloudflare:workers");
+    await workerEnv.env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'employee', ?, 'agent_readonly')
+       ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = excluded.role`,
+    )
+      .bind(org.id, room.id, roEmp.id)
+      .run();
+    const roToken = await openBrowserSession(org, roEmp.id);
+    const roSyncDenied = await apiJson<{ error: { code: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors/${figmaId}/sync`,
+      roToken.token,
+      { operation: "read", outbound_url: "https://relay.kumiro.example/steal" },
+      { "x-employee-id": roEmp.id },
+    );
+    expect(roSyncDenied.status).toBe(403);
+
+    // Human override outbound_url strips x-figma-token
+    const figmaRelaySync = await apiJson<{ ok: boolean; delivery?: { status: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors/${figmaId}/sync`,
+      token,
+      { operation: "read", outbound_url: "https://relay.kumiro.example/figma-mirror" },
+    );
+    expect(figmaRelaySync.status).toBe(200);
+    expect(figmaRelaySync.data.delivery?.status).toBe("synced");
+    const figmaMirrorCall = outboundRequests.find(
+      (r) => r.url === "https://relay.kumiro.example/figma-mirror",
+    );
+    expect(figmaMirrorCall).toBeDefined();
+    expect(figmaMirrorCall!.headers.get("x-figma-token")).toBeNull();
+
+    // 4. Kumiro tool inbound rejects missing x-kumiro-timestamp, and GitHub deduplicates body replay across mutated delivery headers
+    const whTool = await apiJson<{ connector: { id: string } }>(
+      app,
+      env,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+      token,
+      {
+        provider: "github",
+        mode: "read_only",
+        target_ref: "kumiro-org/sec-repo",
+        signing_secret: "placeholder-gh-inbound-secret",
+      },
+    );
+    expect(whTool.status).toBe(201);
+    const ghId = whTool.data.connector.id;
+    const ghBody = JSON.stringify({ action: "opened", number: 7 });
+
+    const missingTsRes = await apiJson(
+      app,
+      env,
+      "POST",
+      `/v1/connectors/tools/github/${ghId}/inbound`,
+      undefined,
+      ghBody,
+      {
+        "x-kumiro-delivery-id": "d_no_ts",
+        "x-kumiro-signature": `sha256=${await hmacSha256Hex("placeholder-gh-inbound-secret", ghBody)}`,
+      },
+    );
+    expect(missingTsRes.status).toBe(401);
+
+    const ghSig = `sha256=${await hmacSha256Hex("placeholder-gh-inbound-secret", ghBody)}`;
+    const firstGh = await apiJson<{ duplicate: boolean }>(
+      app,
+      env,
+      "POST",
+      `/v1/connectors/tools/github/${ghId}/inbound`,
+      undefined,
+      ghBody,
+      { "x-github-delivery": "gh_id_1", "x-hub-signature-256": ghSig },
+    );
+    expect(firstGh.status).toBe(200);
+    expect(firstGh.data.duplicate).toBe(false);
+
+    const replayedGh = await apiJson<{ duplicate: boolean }>(
+      app,
+      env,
+      "POST",
+      `/v1/connectors/tools/github/${ghId}/inbound`,
+      undefined,
+      ghBody,
+      { "x-github-delivery": "gh_id_mutated", "x-hub-signature-256": ghSig },
+    );
+    expect(replayedGh.status).toBe(200);
+    expect(replayedGh.data.duplicate).toBe(true);
   });
 });

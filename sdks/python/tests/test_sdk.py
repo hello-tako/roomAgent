@@ -181,6 +181,30 @@ class KumiroPythonSdkTests(unittest.TestCase):
         self.assertFalse(
             verify_webhook_signature(secret, header, raw_body, now_seconds=now + 301, tolerance_seconds=300)
         )
+        # Non-ASCII Unicode digits (like superscript ²) must fail cleanly with False, not ValueError.
+        self.assertFalse(
+            verify_webhook_signature(secret, f"t={'²' * 10},v1={mac}", raw_body, now_seconds=now)
+        )
+
+    def test_case_insensitive_header_dedup(self) -> None:
+        captured: dict = {}
+
+        def _capture_transport(method: str, url: str, headers: dict, body, timeout: float) -> TransportResponse:
+            captured["headers"] = headers
+            return TransportResponse(status=200, headers={}, body=b'{"ok":true}')
+
+        client = KumiroClient(
+            base_url="https://api.kumiro.example",
+            token="placeholder-py-bot-token",
+            default_headers={"authorization": "Bearer placeholder-stale", "content-type": "text/plain"},
+            transport=_capture_transport,
+            sleep=lambda _s: None,
+        )
+        client.create_task("room_1", title="T", objective="O")
+        lower_keys = [k.lower() for k in captured["headers"]]
+        self.assertEqual(lower_keys.count("authorization"), 1)
+        self.assertEqual(lower_keys.count("content-type"), 1)
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer placeholder-py-bot-token")
 
 
 if __name__ == "__main__":

@@ -419,7 +419,7 @@ test.describe.serial("W5 Integrations & Marketplace across 5 viewports", () => {
         return route.fulfill({ json: { ok: true, items: [], next_cursor: null } });
       });
 
-      await page.route("**/v1/webhooks", async (route) => {
+      await page.route("**/v1/webhooks*", async (route) => {
         const method = route.request().method();
         if (method === "GET") {
           return route.fulfill({ json: { ok: true, webhooks } });
@@ -464,6 +464,7 @@ test.describe.serial("W5 Integrations & Marketplace across 5 viewports", () => {
 
       // Create & delete chat connector
       await page.fill("#w5-chat-target", "#discord-bridge");
+      await page.fill("#w5-chat-secret", "placeholder-chat-sig-secret");
       await page.getByTestId("submit-chat-connector").click();
       await expect(page.getByTestId("chat-connector-card-chat_e2e_02")).toBeVisible();
       await page.getByTestId("delete-chat-connector-chat_e2e_02").click();

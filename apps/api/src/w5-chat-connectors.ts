@@ -228,6 +228,15 @@ async function hmacSha256Base64(secret: string, message: string): Promise<string
   return btoa(bin);
 }
 
+// Constant-time string comparison using fixed-width HMAC digests so secret length never leaks.
+async function constantTimeEqualUtf8(a: string, b: string): Promise<boolean> {
+  const [da, db] = await Promise.all([
+    hmacSha256Hex("kumiro-ct-compare", a),
+    hmacSha256Hex("kumiro-ct-compare", b),
+  ]);
+  return timingSafeEqualHex(da, db);
+}
+
 async function verifyDiscordSignature(
   secret: string,
   timestamp: string | undefined,
@@ -239,33 +248,32 @@ async function verifyDiscordSignature(
   const sig = signatureHex.trim().toLowerCase();
   const payload = `${timestamp.trim()}${rawBody}`;
 
-  // Real Ed25519 verification when a 32-byte (64 hex chars) or 64-byte (128 hex chars) public key & 64-byte signature are used.
-  if (/^[0-9a-f]{64}$/i.test(secret.trim()) && /^[0-9a-f]{128}$/.test(sig)) {
+  // Ed25519 mode when secret is a 32-byte (64-hex) public key: NEVER fall back to HMAC-SHA256.
+  if (/^[0-9a-f]{64}$/i.test(secret.trim())) {
+    if (!/^[0-9a-f]{128}$/.test(sig)) return false;
     try {
       const pubBytes = hexToBytes(secret.trim());
       const sigBytes = hexToBytes(sig);
-      if (pubBytes && sigBytes) {
-        const key = await crypto.subtle.importKey(
-          "raw",
-          pubBytes as BufferSource,
-          { name: "Ed25519" },
-          false,
-          ["verify"],
-        );
-        const ok = await crypto.subtle.verify(
-          "Ed25519",
-          key,
-          sigBytes as BufferSource,
-          new TextEncoder().encode(payload) as BufferSource,
-        );
-        return ok;
-      }
+      if (!pubBytes || !sigBytes) return false;
+      const key = await crypto.subtle.importKey(
+        "raw",
+        pubBytes as BufferSource,
+        { name: "Ed25519" },
+        false,
+        ["verify"],
+      );
+      return await crypto.subtle.verify(
+        "Ed25519",
+        key,
+        sigBytes as BufferSource,
+        new TextEncoder().encode(payload) as BufferSource,
+      );
     } catch {
       return false;
     }
   }
 
-  // Fallback HMAC-SHA256 test/shared-secret mode: 64-hex digest (or sha256=<hex>).
+  // Shared-secret HMAC-SHA256 mode: 64-hex digest (or sha256=<hex>).
   const normalizedSig = sig.startsWith("sha256=") ? sig.slice(7) : sig;
   if (!/^[0-9a-f]{64}$/.test(normalizedSig)) return false;
   const expected = await hmacSha256Hex(secret, payload);
@@ -323,7 +331,7 @@ async function verifyInboundChannelSignature(
   if (channel === "telegram") {
     const token = (c.req.header("x-telegram-bot-api-secret-token") ?? "").trim();
     if (!token) return false;
-    return timingSafeEqualHex(token, secret);
+    return constantTimeEqualUtf8(token, secret);
   }
 
   if (channel === "line") {
@@ -417,7 +425,9 @@ function parseInboundChannelPayload(
           ? explicitMentions
           : ev.type === "app_mention"
             ? true
-            : undefined;
+            : ev.type === "message"
+              ? /(?:^|\s)@[a-z0-9_-]+/i.test(text) || /<@[A-Z0-9]+>/.test(text)
+              : false;
       return {
         kind: "message",
         externalEventId,
@@ -455,15 +465,12 @@ function parseInboundChannelPayload(
       asNonEmptyStr(author?.id) ||
       asNonEmptyStr(memberUser?.id) ||
       asNonEmptyStr(directUser?.id) ||
-      asNonEmptyStr(author?.username) ||
       asNonEmptyStr(payload.sender_id);
+    // Match allowlist only against immutable platform user IDs (never editable usernames).
     const aliases = [
       asNonEmptyStr(author?.id),
-      asNonEmptyStr(author?.username),
       asNonEmptyStr(memberUser?.id),
-      asNonEmptyStr(memberUser?.username),
       asNonEmptyStr(directUser?.id),
-      asNonEmptyStr(directUser?.username),
       asNonEmptyStr(payload.sender_id),
     ].filter(Boolean);
     const text =
@@ -870,6 +877,22 @@ export function registerW5ChatConnectorRoutes(
     const id = `w5c_${randomHex(16)}`;
     const now = new Date().toISOString();
 
+    const existingBinding = await c.env.DB.prepare(
+      `SELECT id, room_id FROM w5_chat_connectors
+       WHERE org_id = ? AND channel = ? AND external_target_id = ? AND employee_id = ?
+       LIMIT 1`,
+    )
+      .bind(actor.orgId, input.channel, input.external_target_id, input.employee_id)
+      .first<{ id: string; room_id: string }>();
+    if (existingBinding && existingBinding.room_id !== actor.roomId) {
+      return jsonError(
+        c,
+        409,
+        "CONNECTOR_BOUND_TO_OTHER_ROOM",
+        "This channel target and agent binding already belongs to another room.",
+      );
+    }
+
     const row = await c.env.DB.prepare(
       `INSERT INTO w5_chat_connectors (
          id, org_id, room_id, employee_id, channel, external_target_id,
@@ -877,7 +900,6 @@ export function registerW5ChatConnectorRoutes(
          status, created_by, created_at, updated_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(org_id, channel, external_target_id, employee_id) DO UPDATE SET
-         room_id = excluded.room_id,
          secret_enc = excluded.secret_enc,
          secret_hint = excluded.secret_hint,
          wake_policy = excluded.wake_policy,
@@ -1046,6 +1068,15 @@ export function registerW5ChatConnectorRoutes(
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
 
+    if (parsed.data.outbound_url && actor.actorType !== "human") {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only human room members can supply a custom outbound_url override.",
+      );
+    }
+
     const reqPlan = buildDefaultOutboundTarget(
       connector.channel,
       connector.external_target_id,
@@ -1055,6 +1086,10 @@ export function registerW5ChatConnectorRoutes(
       parsed.data.thread_id,
     );
 
+    const hasCustomOutbound =
+      typeof parsed.data.outbound_url === "string" &&
+      parsed.data.outbound_url.trim().length > 0 &&
+      parsed.data.outbound_url !== reqPlan.url;
     const targetUrl = parsed.data.outbound_url ?? reqPlan.url;
     if (!targetUrl) {
       return jsonError(
@@ -1075,6 +1110,11 @@ export function registerW5ChatConnectorRoutes(
       );
     }
 
+    // Never forward provider Authorization tokens to a custom outbound_url override.
+    const outboundHeaders: Record<string, string> = hasCustomOutbound
+      ? { "content-type": "application/json" }
+      : { ...reqPlan.headers };
+
     const externalEventId = parsed.data.external_event_id ?? `out_${randomHex(12)}`;
     const now = new Date().toISOString();
     const tsSec = Math.floor(Date.now() / 1000);
@@ -1092,7 +1132,7 @@ export function registerW5ChatConnectorRoutes(
           method: "POST",
           redirect: "manual",
           headers: {
-            ...reqPlan.headers,
+            ...outboundHeaders,
             "x-kumiro-timestamp": String(tsSec),
             "x-kumiro-signature": `sha256=${sigHex}`,
           },

@@ -322,20 +322,22 @@ export class KumiroClient {
     } = {},
   ): Promise<T> {
     const url = `${this.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
-    const headers: Record<string, string> = {
-      accept: "application/json",
-      ...this.defaultHeaders,
-      authorization: `Bearer ${this.token}`,
-    };
+    const hdr = new Headers(this.defaultHeaders);
+    if (!hdr.has("accept")) hdr.set("accept", "application/json");
+    hdr.set("authorization", `Bearer ${this.token}`);
     if (options.idempotencyKey) {
-      headers["x-idempotency-key"] = options.idempotencyKey;
+      hdr.set("x-idempotency-key", options.idempotencyKey);
     }
 
     let encodedBody: string | undefined;
     if (options.body !== undefined) {
-      headers["content-type"] = "application/json";
+      hdr.set("content-type", "application/json");
       encodedBody = JSON.stringify(options.body);
     }
+    const headers: Record<string, string> = {};
+    hdr.forEach((value, key) => {
+      headers[key] = value;
+    });
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       const response = await this.fetcher(url, {

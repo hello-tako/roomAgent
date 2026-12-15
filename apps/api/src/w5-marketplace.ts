@@ -624,6 +624,15 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       return mktErr(c, 403, "FORBIDDEN", "Cannot moderate another organization's listing.");
     }
 
+    if (parsed.data.decision === "approved" && !isPlatformModerator) {
+      return mktErr(
+        c,
+        403,
+        "MODERATOR_PRIVILEGE_REQUIRED",
+        "Only platform moderators can approve listings for public marketplace distribution.",
+      );
+    }
+
     if (listing.moderation_status !== "pending") {
       return mktErr(
         c,
@@ -766,16 +775,23 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
         .bind(listing.id, actor.orgId, actor.actorId)
         .first<ReviewRow>(),
       c.env.DB.prepare(
-        `SELECT id, rating_avg, rating_count FROM w5_marketplace_listings WHERE id = ? LIMIT 1`,
+        `SELECT id, publisher_org_id, publisher_user_id, slug, kind, name, summary, version,
+                manifest_json, moderation_status, moderation_note, moderated_by,
+                price_cents, revshare_bps, install_count, rating_avg, rating_count,
+                created_at, updated_at
+         FROM w5_marketplace_listings
+         WHERE id = ?
+         LIMIT 1`,
       )
         .bind(listing.id)
-        .first<{ id: string; rating_avg: number; rating_count: number }>(),
+        .first<ListingRow>(),
     ]);
 
+    const revshareEnabled = isUltraFlagEnabled(c.env, "MARKETPLACE_REVSHARE_ENABLED");
     return c.json({
       ok: true,
       review: savedReview,
-      listing: updatedListing,
+      listing: updatedListing ? serializeListing(updatedListing, revshareEnabled) : null,
     });
   });
 

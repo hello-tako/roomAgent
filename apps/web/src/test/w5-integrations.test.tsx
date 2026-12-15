@@ -338,10 +338,10 @@ describe("W5 Integrations & Marketplace UI", () => {
         });
       }
 
-      if (url.endsWith("/v1/webhooks") && method === "GET") {
+      if (url.includes("/v1/webhooks") && method === "GET") {
         return makeJsonResponse({ ok: true, webhooks });
       }
-      if (url.endsWith("/v1/webhooks") && method === "POST") {
+      if (url.includes("/v1/webhooks") && method === "POST") {
         const body = JSON.parse(String(init?.body ?? "{}")) as {
           name: string;
           target_url: string;
@@ -360,7 +360,10 @@ describe("W5 Integrations & Marketplace UI", () => {
           updated_at: "2026-12-16T00:00:00Z",
         };
         webhooks.unshift(created);
-        return makeJsonResponse({ ok: true, webhook: created }, 201);
+        return makeJsonResponse(
+          { ok: true, webhook: created, signing_secret: "placeholder-whsec-created-once" },
+          201,
+        );
       }
 
       return makeJsonResponse({ ok: true });
@@ -369,9 +372,14 @@ describe("W5 Integrations & Marketplace UI", () => {
     await renderInConsole("/app/integrations", fetchMock as unknown as typeof fetch);
     await flushUi();
 
-    // 1. Create & delete chat connector
+    // 1. Create & delete chat connector (reject missing secret first, then succeed)
     await setControlValue(host.container, "w5-chat-target", "#eng-alerts");
     await setControlValue(host.container, "w5-chat-allowlist", "u_101, u_102");
+    await submitFormByButtonTestId(host.container, "submit-chat-connector");
+    await flushUi();
+    expect(host.container.text()).not.toContain("#eng-alerts");
+
+    await setControlValue(host.container, "w5-chat-secret", "placeholder-chat-sig-secret");
     await submitFormByButtonTestId(host.container, "submit-chat-connector");
     await flushUi();
 
@@ -422,6 +430,9 @@ describe("W5 Integrations & Marketplace UI", () => {
     await flushUi();
     expect(host.container.text()).toContain("Room Event Hook");
     expect(host.container.text()).toContain("https://hooks.kumiro.example/v1");
+    expect(findByTestId(host.container, "w5-webhook-created-secret").text()).toContain(
+      "placeholder-whsec-created-once",
+    );
   });
 
   it("renders $0 Free Marketplace listings without revshare UI, submits, moderates, installs, and reviews", async () => {
@@ -535,7 +546,8 @@ describe("W5 Integrations & Marketplace UI", () => {
             created_at: "2026-12-16T00:00:00Z",
             updated_at: "2026-12-16T00:00:00Z",
           },
-          listing: target,
+          // Simulate partial server listing projection to verify UI preserves card fields.
+          listing: { id: "mkt_new_02", rating_avg: 5, rating_count: 1 },
         });
       }
 
@@ -580,6 +592,7 @@ describe("W5 Integrations & Marketplace UI", () => {
     await submitFormByButtonTestId(host.container, "submit-review-mkt_new_02");
     await flushUi();
     expect(host.container.text()).toContain("5.0 (1)");
+    expect(host.container.text()).toContain("Triage Helper");
   });
 
   it("hides /app/integrations and /app/marketplace nav links when W5 flags are default-OFF", async () => {

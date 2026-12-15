@@ -1,6 +1,7 @@
 import { createId, isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal, type GatewayPrincipal } from "./gateway-auth";
+import { resolveHumanCookieSession } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
@@ -20,6 +21,30 @@ type Ctx = Context<EnvVars>;
 
 export interface W5PublicApiOptions {
   webhookFetcher?: typeof fetch;
+  dnsFetcher?: typeof fetch;
+}
+
+function getEncryptionKey(env: Env): string {
+  const raw = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+async function encryptSecretStrict(env: Env, plaintext: string): Promise<string> {
+  if (getEncryptionKey(env).length < 16) {
+    throw new WebhookKeyMissingError();
+  }
+  const encrypted = await protectSigningSecret(env, plaintext);
+  if (!encrypted.startsWith("enc:v1:")) {
+    throw new WebhookKeyMissingError();
+  }
+  return encrypted;
+}
+
+async function decryptSecretStrict(env: Env, stored: string): Promise<string> {
+  if (getEncryptionKey(env).length < 16) {
+    throw new WebhookKeyMissingError();
+  }
+  return revealSigningSecret(env, stored);
 }
 
 const DEFAULT_WEBHOOK_EVENTS = ["room.message", "task.updated"] as const;
@@ -96,7 +121,9 @@ type WebhookActorResult =
 async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<WebhookActorResult> {
   const auth = c.req.header("authorization") ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (/^hum_[0-9a-f]{64}$/.test(bearer)) {
+  const cookieHeader = c.req.header("cookie");
+
+  if (/^hum_[0-9a-f]{64}$/.test(bearer) || (!bearer && cookieHeader)) {
     const orgId = typeof orgIdHint === "string" ? orgIdHint.trim() : "";
     if (!isId(orgId, "org")) {
       return {
@@ -105,8 +132,23 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
       };
     }
     const stub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
-    const verified = await stub.verifyHumanSession({ orgId, token: bearer });
-    if (verified.decision !== "ALLOW" || !verified.userId) {
+    let humanUserId: string | null = null;
+    if (bearer) {
+      const verified = await stub.verifyHumanSession({ orgId, token: bearer });
+      if (verified.decision === "ALLOW" && verified.userId) {
+        humanUserId = verified.userId;
+      }
+    } else {
+      const cookieRes = await resolveHumanCookieSession(c.env, orgId, {
+        cookieHeader,
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+      });
+      if (cookieRes.decision === "ALLOW" && cookieRes.actorId) {
+        humanUserId = cookieRes.actorId;
+      }
+    }
+    if (!humanUserId) {
       return {
         ok: false,
         response: apiErr(c, 401, "SESSION_INVALID", "Human session is not valid."),
@@ -115,7 +157,7 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
     const authz = await stub.authorize({
       orgId,
       actorType: "human",
-      actorId: verified.userId,
+      actorId: humanUserId,
       action: "organization.policy.manage",
       resourceType: "organization",
       resourceId: orgId,
@@ -126,10 +168,12 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
         response: apiErr(c, 403, authz.reason, "Manager permission is required."),
       };
     }
-    return { ok: true, orgId, actorType: "human", actorId: verified.userId };
+    return { ok: true, orgId, actorType: "human", actorId: humanUserId };
   }
 
-  const principal = await resolveGatewayPrincipal(c.env, auth);
+  const principal = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, {
+    allowWhenV7Disabled: true,
+  });
   if (principal.decision !== "ALLOW") {
     return { ok: false, response: denyGateway(c, principal.reason) };
   }
@@ -762,6 +806,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
   app.use("/v1/webhooks/*", flag);
 
   const fetcher: typeof fetch = options?.webhookFetcher ?? fetch;
+  const dnsFetcher: typeof fetch = options?.dnsFetcher ?? fetch;
 
   app.get("/v1/openapi.json", (c) => {
     const url = new URL(c.req.url);
@@ -769,7 +814,13 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
   });
 
   app.get("/v1/status", async (c) => {
-    const principal = await resolveGatewayPrincipal(c.env, c.req.header("authorization"));
+    const principal = await resolveGatewayPrincipal(
+      c.env,
+      c.req.header("authorization"),
+      undefined,
+      undefined,
+      { allowWhenV7Disabled: true },
+    );
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);
     }
@@ -787,6 +838,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
       c.req.header("authorization"),
       undefined,
       "task.read",
+      { allowWhenV7Disabled: true },
     );
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);
@@ -839,6 +891,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
       c.req.header("authorization"),
       undefined,
       "task.create",
+      { allowWhenV7Disabled: true },
     );
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);
@@ -937,9 +990,9 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
 
     const targetUrlRaw = typeof rec.target_url === "string" ? rec.target_url.trim() : "";
     const urlCheck =
-      fetcher === fetch
-        ? await resolveAndAssertSafeWebhookUrl(targetUrlRaw, fetcher)
-        : assertSafeWebhookUrl(targetUrlRaw);
+      dnsFetcher === fetch && options?.webhookFetcher
+        ? assertSafeWebhookUrl(targetUrlRaw)
+        : await resolveAndAssertSafeWebhookUrl(targetUrlRaw, dnsFetcher);
     if (!urlCheck.ok) {
       return apiErr(c, 400, urlCheck.reason, "Webhook target_url was rejected by security policy.");
     }
@@ -972,7 +1025,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
     const secretHint = maskSecretHint(rawSecret);
     let secretEnc: string;
     try {
-      secretEnc = await protectSigningSecret(c.env, rawSecret);
+      secretEnc = await encryptSecretStrict(c.env, rawSecret);
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return apiErr(
@@ -1094,14 +1147,27 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
     }
 
     const urlCheck =
-      fetcher === fetch
-        ? await resolveAndAssertSafeWebhookUrl(row.target_url, fetcher)
-        : assertSafeWebhookUrl(row.target_url);
+      dnsFetcher === fetch && options?.webhookFetcher
+        ? assertSafeWebhookUrl(row.target_url)
+        : await resolveAndAssertSafeWebhookUrl(row.target_url, dnsFetcher);
     if (!urlCheck.ok) {
       return apiErr(c, 400, urlCheck.reason, "Webhook target_url was rejected by security policy.");
     }
 
-    const signingSecret = await revealSigningSecret(c.env, row.secret_enc);
+    let signingSecret: string;
+    try {
+      signingSecret = await decryptSecretStrict(c.env, row.secret_enc);
+    } catch (err) {
+      if (err instanceof WebhookKeyMissingError) {
+        return apiErr(
+          c,
+          503,
+          "WEBHOOK_ENCRYPTION_UNCONFIGURED",
+          "WEBHOOK_ENCRYPTION_KEY is required to decrypt signing secrets.",
+        );
+      }
+      return apiErr(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Webhook secret could not be decrypted.");
+    }
     const eventId = createId("evt");
     const tsSec = Math.floor(Date.now() / 1000);
     const rawBody = JSON.stringify({
