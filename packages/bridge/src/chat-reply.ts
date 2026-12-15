@@ -62,7 +62,7 @@ export function shouldReplyToRoomMessage(input: ShouldReplyInput): boolean {
   }
 
   if (input.actorType === "employee") {
-    const maxDepth = input.maxReplyDepth ?? 2;
+    const maxDepth = input.maxReplyDepth ?? 4;
     const depth = input.replyDepth ?? 1;
     if (depth >= maxDepth) return false;
     // Never auto-reply to another agent under trigger="all"; require explicit mention.
@@ -91,7 +91,7 @@ export class RoomReplyGuard {
   }): { allowed: boolean; reason?: "ROOM_RATE_LIMITED" | "LOOP_DEPTH_EXCEEDED" } {
     const now = input.nowMs ?? Date.now();
     const maxPerMinute = input.maxPerMinute ?? 6;
-    const maxDepth = input.maxDepth ?? 2;
+    const maxDepth = input.maxDepth ?? 4;
 
     const cutoff = now - 60_000;
     const recent = (this.timestampsByRoom.get(input.roomId) ?? []).filter((t) => t > cutoff);
