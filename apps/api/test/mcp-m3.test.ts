@@ -974,11 +974,22 @@ describe("MCP Gateway v1 — M3 leases, GitHub PR submission, room controls, and
       roomId: roomRate.id,
       actorType: "human",
       actorId: org.createdByUserId,
-      turnCap: 100,
+      turnCap: 16,
     });
     expect(configured.decision).toBe("ALLOW");
 
     for (let i = 1; i <= 20; i += 1) {
+      if (i === 11) {
+        const resetMsg = await roomStub(org.id, roomRate.id).postMessage({
+          orgId: org.id,
+          roomId: roomRate.id,
+          actorType: "human",
+          actorId: org.createdByUserId,
+          body: "Human check-in to reset consecutive agent turns inside 1-min rate window.",
+          idempotencyKey: "m3_rate_human_reset_01",
+        });
+        expect(resetMsg.decision).toBe("ALLOW");
+      }
       const res = await mcpCall(
         "room_say",
         {

@@ -206,14 +206,14 @@ describe("V2.3a agent real-time push stream", () => {
 
     const conn = await connectStream(studio.org.id, worker.employee.id, worker.bearer);
     try {
-      // 1. room.message pushed when manager posts in joined room
+      // 1. room.message pushed when manager mentions worker in joined room (A2: unmentioned employee messages wake 0 peers)
       const posted = await room.postMessage({
         orgId: studio.org.id,
         roomId: roomRecord.id,
         actorType: "employee",
         actorId: manager.employee.id,
         idempotencyKey: "stream_msg_001",
-        body: "Hello worker on stream!",
+        body: "@Worker Hello worker on stream!",
       });
       expect(posted).toMatchObject({ decision: "ALLOW", reason: "ALLOWED" });
       await vi.waitFor(() => {
@@ -222,7 +222,7 @@ describe("V2.3a agent real-time push stream", () => {
       const roomMsg = conn.frames.find((f) => f.type === "room.message");
       expect(roomMsg?.data).toMatchObject({
         room_id: roomRecord.id,
-        body: "Hello worker on stream!",
+        body: "@Worker Hello worker on stream!",
       });
 
       // 2. task.assigned + task.updated + task.cancelled
