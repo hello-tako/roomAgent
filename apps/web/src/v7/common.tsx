@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { SkeletonRows } from "../shared/ui";
 import { ApiError, type RoomDetailResponse } from "../api/kumiro";
 import { useI18n } from "../shared/i18n";
 
@@ -78,7 +79,7 @@ export function useRead<T>(load: () => Promise<T>, interval = 0) {
       </button>
     </div>
   ) : (
-    !data && <small role="status">{t("Đang tải…", "Loading…")}</small>
+    !data && <SkeletonRows rows={3} />
   );
   return { data, notice, refresh, failed };
 }

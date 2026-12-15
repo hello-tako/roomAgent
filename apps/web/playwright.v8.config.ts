@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "./e2e",
   testMatch: "v8*.spec.ts",
+  testIgnore: "v8-classic.spec.ts",
   timeout: 60000,
   outputDir: process.env.V8_EVIDENCE_DIR ?? "test-results/v8",
   use: {

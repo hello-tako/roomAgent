@@ -5,11 +5,14 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import type { NavigateFunction } from "react-router-dom";
+import { ToastMotion } from "./ToastMotion";
 import { Reveal } from "./motion";
 import { StateIllustration } from "./motion/AgentState";
 
@@ -88,9 +91,6 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const pushToast = useCallback((toast: Omit<ToastItem, "id">) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3200);
   }, []);
 
   useEffect(() => {
@@ -131,28 +131,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                   : "text-[var(--k-accent)]";
 
           return (
-            <div
-              key={t.id}
-              className="pointer-events-auto flex items-start gap-2.5 rounded-[14px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-3.5 shadow-[var(--k-shadow-card)]"
-            >
-              <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${color}`} />
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-semibold text-[var(--k-text)]">{t.title}</div>
-                {t.description && (
-                  <div className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
-                    {t.description}
-                  </div>
-                )}
+            <ToastMotion key={t.id} expire={() => dismiss(t.id)}>
+              <div className="pointer-events-auto flex items-start gap-2.5 rounded-[14px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-3.5 shadow-[var(--k-shadow-card)]">
+                <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${color}`} />
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-semibold text-[var(--k-text)]">{t.title}</div>
+                  {t.description && (
+                    <div className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
+                      {t.description}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss notification"
+                  onClick={() => dismiss(t.id)}
+                  className="rounded p-0.5 text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                aria-label="Dismiss notification"
-                onClick={() => dismiss(t.id)}
-                className="rounded p-0.5 text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
+            </ToastMotion>
           );
         })}
       </div>
@@ -181,20 +180,44 @@ export function Modal({
   maxWidth?: string;
   children: ReactNode;
 }) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const close = useEffectEvent(onClose);
   useEffect(() => {
     if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const focusable = () =>
+      modalRef.current?.querySelectorAll?.<HTMLElement>(
+        'button, input, textarea, select, a[href], [tabindex="0"]',
+      );
+    focusable()?.[0]?.focus?.();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") close();
+      if (e.key === "Tab") {
+        const nodes = focusable();
+        const first = nodes?.[0],
+          last = nodes?.[nodes.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first?.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      previous?.focus?.();
+    };
+  }, [open]);
 
   if (!open) return null;
 
   return (
     <div
       role="dialog"
+      ref={modalRef}
       aria-modal="true"
       aria-label={title}
       className="fixed inset-0 z-[80] flex items-center justify-center p-4"

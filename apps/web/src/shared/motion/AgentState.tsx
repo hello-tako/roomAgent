@@ -35,6 +35,7 @@ function StateArt({ state }: { state: AgentMotionState }) {
   const { ref, active } = useMotionActivity();
   const instance = useRef<AnimationItem | null>(null);
   const [ready, setReady] = useState(false);
+  const played = useRef(new Set<string>());
   const Icon = icons[state];
   useEffect(() => {
     if (!active || !ref.current) {
@@ -51,10 +52,12 @@ function StateArt({ state }: { state: AgentMotionState }) {
           container: ref.current,
           renderer: "svg",
           loop: false,
-          autoplay: true,
+          autoplay: !played.current.has(state),
           animationData: structuredClone(data),
         });
         animation.addEventListener("DOMLoaded", () => {
+          if (played.current.has(state)) animation.goToAndStop(animation.totalFrames - 1, true);
+          played.current.add(state);
           if (!cancelled) setReady(true);
         });
         instance.current = animation;
