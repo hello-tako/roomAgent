@@ -1,3 +1,12 @@
+export {
+  fountain,
+  specialistRegions,
+  type Scene,
+  type DesignCard,
+  type CalendarPost,
+  type FileRef,
+} from "./specialist";
+export { formatUntrustedRoomContent } from "./untrusted-room-content";
 export { mentionsEmployee, resolveRoomMentions } from "./mention";
 export { DomainError } from "./errors";
 export { createId, isId, type IdPrefix } from "./ids";
