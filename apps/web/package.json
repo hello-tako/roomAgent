@@ -15,8 +15,6 @@
     "@react-three/drei": "^10.0.7",
     "@react-three/fiber": "^9.1.2",
     "@react-three/postprocessing": "^3.0.4",
-    "gsap": "^3.12.7",
-    "lenis": "^1.2.3",
     "lottie-web": "^5.13.0",
     "lucide-react": "^0.511.0",
     "motion": "^15.0.2",

@@ -6,6 +6,7 @@ import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { navigateWithTransition } from "../shared/ui";
+import "./v8.css";
 
 export function LandingLayout({ children }: { children: ReactNode }) {
   const { t } = useI18n();
@@ -50,7 +51,12 @@ export function LandingLayout({ children }: { children: ReactNode }) {
     if (location.pathname === "/") {
       const target = document.getElementById("story");
       if (target) {
-        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        target.scrollIntoView({
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+            ? "instant"
+            : "smooth",
+          block: "start",
+        });
         return;
       }
     }
@@ -58,7 +64,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
   };
 
   return (
-    <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
+    <div className="v8-landing min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
       <header className="sticky top-0 z-[80] isolate border-b border-[var(--k-border)] bg-[var(--k-header-bg)] shadow-[0_6px_24px_rgba(0,0,0,0.22)] backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between px-4 sm:px-6">
           <button
