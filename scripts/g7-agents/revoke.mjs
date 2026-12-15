@@ -84,12 +84,14 @@ export async function revokeAgents(config, client, opts = {}) {
       }
     }
 
-    const sessions = await client.listSessions(orgId, employeeId);
-    for (const session of sessions) {
-      if (typeof session?.id !== "string") continue;
-      const res = await client.revokeSession(orgId, employeeId, session.id);
-      if (res?.revoked === true || !res?.not_found) {
-        revoked.sessions.push(session.id);
+    if (allAgentCredentials || mode === "stream" || mode === "bridge") {
+      const sessions = await client.listSessions(orgId, employeeId);
+      for (const session of sessions) {
+        if (typeof session?.id !== "string") continue;
+        const res = await client.revokeSession(orgId, employeeId, session.id);
+        if (res?.revoked === true || !res?.not_found) {
+          revoked.sessions.push(session.id);
+        }
       }
     }
   }
@@ -109,7 +111,7 @@ export async function revokeAgents(config, client, opts = {}) {
   }
 
   revoked.temp_dirs = cleanBridgeTempDirs(opts.tempDirs ?? [], {
-    cleanOrphans: opts.cleanOrphans === true,
+    cleanOrphans: opts.cleanOrphans === true && (allAgentCredentials || modes.includes("bridge")),
   });
 
   return {
