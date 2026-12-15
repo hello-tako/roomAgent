@@ -216,16 +216,21 @@ describe("B1 room mention routing", () => {
       action: "mute_agent",
       employeeId: s.runner,
     });
-    for (const body of [
-      "@placeholder-away",
-      `@${outsider.id}`,
-      "@all",
-      "@HERE",
-      "@placeholder-runner",
-    ]) {
+    for (const body of ["@placeholder-away", `@${outsider.id}`, "@placeholder-runner"]) {
       const result = await s.stub.postMessage({
         ...s.owner,
         ...s.base,
+        body,
+        idempotencyKey: crypto.randomUUID(),
+      });
+      expect(result.decision).toBe("ALLOW");
+      expect.soft(await s.recipients(result.event!.seq)).toEqual([]);
+    }
+    for (const body of ["@all", "@HERE"]) {
+      const result = await s.stub.postMessage({
+        ...s.base,
+        actorType: "employee",
+        actorId: s.stream,
         body,
         idempotencyKey: crypto.randomUUID(),
       });
@@ -286,12 +291,19 @@ describe("B1 room mention routing", () => {
     expect(s.streams).toEqual([]);
   });
 
-  it("preserves ordinary human fanout and idempotency", async () => {
+  it("preserves explicit @all human fanout and idempotency while unmentioned human without lead wakes 0", async () => {
     const s = await fixture();
-    const input = {
+    const quiet = await s.stub.postMessage({
       ...s.owner,
       ...s.base,
       body: "placeholder-chat",
+      idempotencyKey: "placeholder-quiet",
+    });
+    expect(await s.recipients(quiet.event!.seq)).toEqual([]);
+    const input = {
+      ...s.owner,
+      ...s.base,
+      body: "@all placeholder-chat",
       idempotencyKey: "placeholder-duplicate",
     };
     const first = await s.stub.postMessage(input);

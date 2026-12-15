@@ -177,10 +177,17 @@ export interface RoomDecision {
   seq: number;
 }
 
+export interface RoomMessageWarning {
+  code: "mention_limit";
+  wakeLimit: number;
+  mentioned: number;
+}
+
 export interface RoomMutation extends RoomDecision {
   event: RoomEnvelope | null;
   duplicate: boolean;
   retryAfterMs?: number;
+  warnings?: RoomMessageWarning[];
 }
 
 export interface RoomLog extends RoomDecision {
@@ -984,7 +991,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (
       !Number.isInteger(turnCap) ||
       turnCap < 1 ||
-      turnCap > 100 ||
+      turnCap > 16 ||
       !Number.isInteger(turnCapCooldownMs) ||
       turnCapCooldownMs < 1_000 ||
       turnCapCooldownMs > 86_400_000 ||
@@ -1282,7 +1289,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private async messageAudience(
     command: RoomMessageCommand | RoomExternalBridgeMessageCommand,
     body: string,
-  ) {
+    senderKind: "human" | "agent",
+  ): Promise<{
+    mentionsJson: string | null;
+    targets: string[];
+    warnings: RoomMessageWarning[];
+  } | null> {
+    const MAX_WAKE_TARGETS = 10;
     const prefix =
       "platform" in command
         ? `[${command.platform}/${command.externalSender}]: `
@@ -1302,23 +1315,141 @@ export class RoomDO extends DurableObject<RoomEnv> {
       await this.env.DB.prepare(
         `SELECT e.id, e.display_name AS displayName FROM room_memberships m
        JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
-       WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active' AND e.status = 'active'`,
+       WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active' AND e.status = 'active'
+       ORDER BY m.joined_at ASC, e.id ASC`,
       )
         .bind(command.orgId, command.roomId)
         .all<{ id: string; displayName: string }>()
     ).results;
     const mentions = resolveRoomMentions(text, members, explicit);
-    if (mentions && mentions.length > 10) return null;
     const eligible = (id: string) =>
       !this.isAgentMuted(id) &&
-      !("actorType" in command && command.actorType === "employee" && id === command.actorId);
-    const recipients = mentions?.filter((id) => id.startsWith("@") || eligible(id)) ?? null;
+      !(senderKind === "agent" && "actorId" in command && id === command.actorId);
+    const isHuman = senderKind === "human";
+    const expanded: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (id: string) => {
+      if (!seen.has(id)) {
+        seen.add(id);
+        expanded.push(id);
+      }
+    };
+
+    if (mentions !== null) {
+      const recipients = mentions.filter((id) => id.startsWith("@") || eligible(id));
+      let onlineSet: Set<string> | null = null;
+      for (const token of mentions) {
+        if (token === "@all") {
+          if (isHuman) {
+            for (const m of members) {
+              if (eligible(m.id)) pushUnique(m.id);
+            }
+          }
+          continue;
+        }
+        if (token === "@here") {
+          if (isHuman) {
+            if (onlineSet === null) {
+              onlineSet = new Set(
+                this.sqlAll<{ employee_id: string }>(
+                  `SELECT employee_id FROM presence WHERE state IN ('online', 'idle')`,
+                ).map((r) => r.employee_id),
+              );
+            }
+            for (const m of members) {
+              if (eligible(m.id) && onlineSet.has(m.id)) pushUnique(m.id);
+            }
+          }
+          continue;
+        }
+        if (!token.startsWith("@") && eligible(token)) {
+          pushUnique(token);
+        }
+      }
+      const warnings: RoomMessageWarning[] =
+        expanded.length > MAX_WAKE_TARGETS
+          ? [{ code: "mention_limit", wakeLimit: MAX_WAKE_TARGETS, mentioned: expanded.length }]
+          : [];
+      return {
+        mentionsJson: JSON.stringify(recipients),
+        targets: expanded.slice(0, MAX_WAKE_TARGETS),
+        warnings,
+      };
+    }
+
+    if (!isHuman) {
+      return { mentionsJson: null, targets: [], warnings: [] };
+    }
+
+    // Unmentioned human message: wake lead/coordinator agent and/or referenced task assignee.
+    const memberIds = new Set(members.map((m) => m.id));
+    if (members.length > 0) {
+      const ph = members.map(() => "?").join(",");
+      const leadRows = (
+        await this.env.DB.prepare(
+          `SELECT er.employee_id FROM employee_roles er
+           JOIN roles r ON r.org_id = er.org_id AND r.id = er.role_id
+           WHERE er.org_id = ? AND er.employee_id IN (${ph})
+             AND r.code IN ('lead', 'manager', 'coordinator')`,
+        )
+          .bind(command.orgId, ...members.map((m) => m.id))
+          .all<{ employee_id: string }>()
+      ).results;
+      const leadSet = new Set(leadRows.map((r) => r.employee_id));
+      const lead = members.find((m) => leadSet.has(m.id) && eligible(m.id));
+      if (lead) pushUnique(lead.id);
+    }
+
+    const taskIds = new Set<string>();
+    if ("taskId" in command && typeof command.taskId === "string" && isId(command.taskId, "task")) {
+      taskIds.add(command.taskId);
+    }
+    for (const match of text.matchAll(/\btask_[a-f0-9]{32}\b/g)) {
+      taskIds.add(match[0]);
+    }
+    if (
+      "replyToSeq" in command &&
+      typeof command.replyToSeq === "number" &&
+      Number.isInteger(command.replyToSeq) &&
+      command.replyToSeq > 0
+    ) {
+      const ref = this.sqlAll<{ body: string }>(
+        `SELECT body FROM events WHERE seq = ?`,
+        command.replyToSeq,
+      )[0];
+      if (ref) {
+        const refData = parseData(ref.body);
+        if (typeof refData.task_id === "string" && isId(refData.task_id, "task")) {
+          taskIds.add(refData.task_id);
+        }
+      }
+    }
+    if (taskIds.size > 0) {
+      const ids = [...taskIds];
+      const tph = ids.map(() => "?").join(",");
+      const taskRows = (
+        await this.env.DB.prepare(
+          `SELECT assignee_id FROM tasks
+           WHERE org_id = ? AND room_id = ? AND id IN (${tph}) AND assignee_id IS NOT NULL`,
+        )
+          .bind(command.orgId, command.roomId, ...ids)
+          .all<{ assignee_id: string }>()
+      ).results;
+      for (const row of taskRows) {
+        if (memberIds.has(row.assignee_id) && eligible(row.assignee_id)) {
+          pushUnique(row.assignee_id);
+        }
+      }
+    }
+
+    const warnings: RoomMessageWarning[] =
+      expanded.length > MAX_WAKE_TARGETS
+        ? [{ code: "mention_limit", wakeLimit: MAX_WAKE_TARGETS, mentioned: expanded.length }]
+        : [];
     return {
-      mentionsJson: recipients === null ? null : JSON.stringify(recipients),
-      targets:
-        recipients === null
-          ? members.map((m) => m.id).filter(eligible)
-          : recipients.filter((id) => !id.startsWith("@")),
+      mentionsJson: null,
+      targets: expanded.slice(0, MAX_WAKE_TARGETS),
+      warnings,
     };
   }
 
@@ -1336,9 +1467,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!body || !key) {
       return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
     }
-    const audience = await this.messageAudience(command, body);
+    const audience = await this.messageAudience(
+      command,
+      body,
+      command.actorType === "human" ? "human" : "agent",
+    );
     if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
-    const { mentionsJson, targets } = audience;
+    const { mentionsJson, targets, warnings } = audience;
     const replyToSeq = command.replyToSeq ?? null;
     const taskId = command.taskId ?? null;
     const attachmentsJson = command.attachmentsJson ?? null;
@@ -1444,6 +1579,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
       const allowAgentWakes = published.event.data.agent_turn_paused !== true;
+      if (!allowAgentWakes && this.claimTurnCapNotification()) {
+        const turnState = this.readTurns(nowMs);
+        await this.emitSystemEvent({
+          orgId: command.orgId,
+          roomId: command.roomId,
+          type: "turn_cap_reached",
+          data: {
+            actor_type: "system",
+            actor_id: "system",
+            reason: turnState.reason ?? "TURN_CAP",
+            turn_cap: turnState.turn_cap,
+            turns: turnState.turns,
+            cooldown_until: turnState.cooldown_until,
+            trigger_seq: published.event.seq,
+            message: "Agents paused, reply to continue",
+            at: new Date(nowMs).toISOString(),
+          },
+        });
+      }
       if (this.isV7Enabled()) {
         const wakeTargets =
           allowAgentWakes && (command.actorType === "human" || mentionsJson !== null)
@@ -1481,7 +1635,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }),
       );
     }
-    return published;
+    return warnings.length > 0 ? { ...published, warnings } : published;
   }
 
   async postExternalBridgeMessage(
@@ -1527,9 +1681,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     const nowMs = Date.now();
     const allowTrigger = Boolean(command.allowAgentTrigger);
-    const audience = await this.messageAudience(command, body);
+    const audience = await this.messageAudience(command, body, "human");
     if (!audience) return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
-    const { mentionsJson, targets } = audience;
+    const { mentionsJson, targets, warnings } = audience;
     const data: RoomData = {
       actor_id: externalActorId,
       actor_type: "external_chat",
@@ -1556,7 +1710,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (published.decision === "ALLOW" && !published.duplicate && published.event) {
       await this.maybeSummaryDue(command.orgId, command.roomId);
       if (this.isV7Enabled()) {
-        const wakeTargets = allowTrigger && mentionsJson !== null ? targets : [];
+        const wakeTargets = allowTrigger ? targets : [];
         await this.recordInitialDeliveries(
           command.orgId,
           command.roomId,
@@ -1589,7 +1743,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }),
       );
     }
-    return published;
+    return allowTrigger && warnings.length > 0 ? { ...published, warnings } : published;
   }
 
   private async pushRoomMessageToMembers(
@@ -3122,7 +3276,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
         paused_by TEXT,
         paused_at TEXT,
         consecutive_agent_turns INTEGER NOT NULL DEFAULT 0,
-        turn_cap_tripped_at INTEGER
+        turn_cap_tripped_at INTEGER,
+        turn_cap_notified INTEGER NOT NULL DEFAULT 0
       )`,
       `CREATE TABLE IF NOT EXISTS muted_agents (
         employee_id TEXT PRIMARY KEY,
@@ -3171,6 +3326,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
         // Upgraded.
       }
     }
+    try {
+      this.ctx.storage.sql.exec(
+        `ALTER TABLE room_state ADD COLUMN turn_cap_notified INTEGER NOT NULL DEFAULT 0`,
+      );
+    } catch {
+      // Upgraded.
+    }
   }
 
   private ensureRoomStateRow(): void {
@@ -3202,8 +3364,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
         `SELECT turn_cap, turn_cap_cooldown_ms, agent_rate_per_min FROM room_config WHERE id = 1`,
       )
       .toArray()[0];
+    const rawTurnCap = row?.turn_cap ?? 6;
     return {
-      turnCap: row?.turn_cap ?? (this.isV7Enabled() ? 16 : 6),
+      turnCap: Math.max(1, Math.min(16, rawTurnCap)),
       turnCapCooldownMs: row?.turn_cap_cooldown_ms ?? 600_000,
       agentRatePerMin: row?.agent_rate_per_min ?? 20,
     };
@@ -3299,11 +3462,19 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return trippedAt !== null;
   }
 
+  private claimTurnCapNotification(): boolean {
+    this.ensureRoomStateRow();
+    const res = this.ctx.storage.sql.exec(
+      `UPDATE room_state SET turn_cap_notified = 1 WHERE id = 1 AND turn_cap_notified = 0`,
+    );
+    return res.rowsWritten > 0;
+  }
+
   private resetTurnCap(): void {
     this.ctx.storage.sql.exec("DELETE FROM turn_history");
     this.ensureRoomStateRow();
     this.ctx.storage.sql.exec(
-      `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL WHERE id = 1`,
+      `UPDATE room_state SET consecutive_agent_turns = 0, turn_cap_tripped_at = NULL, turn_cap_notified = 0 WHERE id = 1`,
     );
   }
 

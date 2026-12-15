@@ -483,6 +483,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
         seq: posted.event.seq,
         event_id: posted.event.event_id,
         duplicate: posted.duplicate,
+        ...(posted.warnings?.length ? { warnings: posted.warnings } : {}),
       },
       posted.duplicate ? 200 : 201,
     );
