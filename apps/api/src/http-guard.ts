@@ -93,3 +93,70 @@ export function requestHostname(header: string | undefined): string {
   }
   return header;
 }
+
+export type SecuritySurface = "landing" | "console" | "admin";
+
+/** Builds a strict Content-Security-Policy string for a web surface without unsafe inline scripts/styles. */
+export function buildSurfaceCsp(surface: SecuritySurface, env?: Env): string {
+  const connectSources = ["'self'"];
+  const scriptSources = ["'self'"];
+
+  if (env) {
+    const webOrigin = configuredOrigin(env);
+    if (webOrigin) {
+      connectSources.push(webOrigin);
+    }
+    const vars = env as Env & {
+      API_ORIGIN?: unknown;
+      LANDING_ORIGIN?: unknown;
+      ADMIN_ORIGIN?: unknown;
+    };
+    if (typeof vars.API_ORIGIN === "string" && /^https:\/\/[a-z0-9.-]+$/.test(vars.API_ORIGIN)) {
+      connectSources.push(vars.API_ORIGIN);
+      connectSources.push(vars.API_ORIGIN.replace(/^https:/, "wss:"));
+    }
+  }
+
+  if (surface === "landing") {
+    scriptSources.push("https://static.cloudflareinsights.com");
+    connectSources.push("https://cloudflareinsights.com");
+  }
+
+  return [
+    "default-src 'self'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "frame-src 'none'",
+    "form-action 'self'",
+    `script-src ${scriptSources.join(" ")}`,
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    `connect-src ${[...new Set(connectSources)].join(" ")}`,
+  ].join("; ");
+}
+
+/** Returns strict surface-specific security headers (CSP, nosniff, referrer-policy, frame denial). */
+export function strictSurfaceSecurityHeaders(
+  surface: SecuritySurface,
+  env?: Env,
+): Record<string, string> {
+  return {
+    "content-security-policy": buildSurfaceCsp(surface, env),
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+    "permissions-policy": "camera=(), microphone=(), geolocation=()",
+    "cross-origin-opener-policy": "same-origin",
+  };
+}
+
+/** Applies strict surface security headers and HSTS (when applicable) onto a Hono response context. */
+export function applyStrictSurfaceHeaders(c: GuardContext, surface: SecuritySurface): void {
+  securityHeaders(c);
+  const headers = strictSurfaceSecurityHeaders(surface, c.env);
+  for (const [name, value] of Object.entries(headers)) {
+    c.header(name, value);
+  }
+}

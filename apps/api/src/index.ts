@@ -45,8 +45,18 @@ import { registerHostedRunnerRoutes } from "./hosted-runner";
 import { registerHumanMemberRoutes } from "./members-route";
 import { registerPushTargetRoutes } from "./push-queue";
 import { isV7GatewayEnabled, requireV7Gateway } from "./v7-flag";
-import { correlationIdFrom, recordHttpRequest } from "./telemetry";
+import {
+  correlationIdFrom,
+  recordHttpRequest,
+  recordObservabilityBucket,
+  routeGroup,
+} from "./telemetry";
 import { checkResourceLimit, denialBody } from "./entitlements";
+import { registerW1ObservabilityRoutes } from "./w1-observability";
+import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
+import { registerW1AuditRoutes } from "./w1-audit-log";
+import { registerW1PrivacyRoutes } from "./w1-privacy";
+import { registerW1SecurityRoutes } from "./w1-security";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -130,13 +140,19 @@ app.use("*", async (c, next) => {
   }
   const startedAt = Date.now();
   await next();
+  const durationMs = Math.max(0, Date.now() - startedAt);
   await recordHttpRequest(c.env, {
     requestId,
     correlationId: correlationIdFrom(c.req.header("x-correlation-id"), requestId),
     method: c.req.method,
     path: c.req.path,
     status: c.res.status,
-    durationMs: Math.max(0, Date.now() - startedAt),
+    durationMs,
+  });
+  await recordObservabilityBucket(c.env, {
+    routeGroup: routeGroup(c.req.path),
+    status: c.res.status,
+    durationMs,
   });
   if (c.res.status !== 101) {
     securityHeaders(c);
@@ -147,6 +163,8 @@ app.use("*", async (c, next) => {
     }
   }
 });
+
+app.use("*", rateLimitMiddleware());
 
 app.get("/health", async (c) => {
   await c.env.DB.prepare("SELECT 1 AS ok").first();
@@ -622,6 +640,8 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
 
 registerWaitlist(app);
 registerKumiroBootstrapRoutes(app);
+registerW1ObservabilityRoutes(app);
+registerW1RateLimitRoutes(app);
 registerPlatformAdmin(app);
 registerArtifactRoutes(app);
 registerGovernanceRoutes(app);
@@ -666,6 +686,9 @@ for (const pattern of [
 }
 
 registerGatewayTokenRoutes(app);
+registerW1AuditRoutes(app);
+registerW1PrivacyRoutes(app);
+registerW1SecurityRoutes(app);
 registerMcpOAuthRoutes(app);
 registerWebhookRoutes(app);
 registerV1RestRoutes(app);
