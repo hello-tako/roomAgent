@@ -12,6 +12,9 @@ coverage
 apps/web/test-results/
 apps/web/playwright-report/
 apps/web/blob-report/
+artifacts/**/*.png
+artifacts/**/*.webm
+artifacts/**/*.zip
 __pycache__/
 handoff/c1-a2/operator/private/
 handoff/**/private/
