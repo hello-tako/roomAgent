@@ -8,5 +8,13 @@
     "noUnusedParameters": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "vite.config.ts", "worker.ts", "worker.kumiro.ts", "worker.kumiro.staging.ts"]
+  "include": [
+    "src",
+    "e2e",
+    "playwright.v7.config.ts",
+    "vite.config.ts",
+    "worker.ts",
+    "worker.kumiro.ts",
+    "worker.kumiro.staging.ts"
+  ]
 }

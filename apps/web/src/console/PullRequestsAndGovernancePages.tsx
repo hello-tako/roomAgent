@@ -3,14 +3,17 @@ import {
   GitMerge,
   GitPullRequest,
   Search,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ApiError,
   approveAndMergeArtifact,
   approveArtifact,
+  errorText,
   fetchArtifactContent,
   listAllTaskDetails,
   listAuditEntries,
@@ -45,6 +48,7 @@ export function PullRequestsPage() {
   const [mergeModalOpen, setMergeModalOpen] = useState(false);
   const [shaInput, setShaInput] = useState("");
   const [merging, setMerging] = useState(false);
+  const [mergeError, setMergeError] = useState("");
 
   const load = useCallback(async () => {
     if (!orgId) return;
@@ -85,19 +89,33 @@ export function PullRequestsPage() {
     if (!activeRow) return;
     const headSha = activeRow.artifact.github_head_sha ?? activeRow.artifact.sha256;
     setMerging(true);
+    setMergeError("");
+    let res;
     try {
-      const res = await approveAndMergeArtifact(orgId, activeRow.artifact.id, headSha);
-      setMergeModalOpen(false);
-      setShaInput("");
-      pushToast({
-        tone: "success",
-        title: `Merged PR #${activeRow.artifact.github_pr_number}`,
-        description: `Commit ${res.merge_commit_sha ?? ""} · Task marked COMPLETED.`,
-      });
-      await load();
+      res = await approveAndMergeArtifact(orgId, activeRow.artifact.id, headSha);
+    } catch (error) {
+      const needsApprover =
+        error instanceof ApiError &&
+        error.status === 409 &&
+        error.code === "MERGE_BLOCKED" &&
+        error.reasons.includes("NO_INDEPENDENT_APPROVER");
+      setMergeError(
+        needsApprover
+          ? "Merge blocked. Assign another active human member the room approver role, then ask them to approve this merge. (MERGE_BLOCKED: NO_INDEPENDENT_APPROVER)"
+          : errorText(error, "Could not merge this pull request."),
+      );
+      return;
     } finally {
       setMerging(false);
     }
+    setMergeModalOpen(false);
+    setShaInput("");
+    pushToast({
+      tone: "success",
+      title: `Merged PR #${activeRow.artifact.github_pr_number}`,
+      description: `Commit ${res.merge_commit_sha ?? ""} · Task marked COMPLETED.`,
+    });
+    await load();
   };
 
   const handleRequestChanges = async () => {
@@ -214,7 +232,9 @@ export function PullRequestsPage() {
                       </button>
                       <button
                         type="button"
+                        disabled={merging}
                         onClick={() => {
+                          setMergeError("");
                           setShaInput("");
                           setMergeModalOpen(true);
                         }}
@@ -244,10 +264,6 @@ export function PullRequestsPage() {
                       ok: activeRow.artifact.github_mergeable === 1,
                       label: "Mergeable: clean (no git conflicts)",
                     },
-                    {
-                      ok: true,
-                      label: "Zero self-approval (human approver gate)",
-                    },
                   ].map((item) => (
                     <div
                       key={item.label}
@@ -261,6 +277,10 @@ export function PullRequestsPage() {
                       <span className="text-[var(--k-text-secondary)]">{item.label}</span>
                     </div>
                   ))}
+                  <div className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] text-[var(--k-text-secondary)]">
+                    <Shield className="h-4 w-4 shrink-0" />
+                    Independent human approval is checked at merge time.
+                  </div>
                 </div>
               </div>
 
@@ -344,6 +364,11 @@ export function PullRequestsPage() {
               />
             </div>
 
+            {mergeError && (
+              <p role="alert" className="text-[13px] break-words text-[var(--k-danger)]">
+                {mergeError}
+              </p>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"

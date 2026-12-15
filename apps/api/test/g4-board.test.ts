@@ -61,6 +61,28 @@ describe("G4 room board", () => {
     });
   });
 
+  it("rejects QUEUED → COMPLETED on the V7 board and still allows QUEUED → DELIVERED", async () => {
+    const { parent, emp, list, put } = await setup();
+    expect((await put(parent, { assignee_id: emp.id })).status).toBe(200);
+    const before = await list();
+    expect(before).toContainEqual(
+      expect.objectContaining({ task_id: parent, status: "QUEUED", assignee_id: emp.id }),
+    );
+
+    const rejected = await put(parent, { status: "COMPLETED" });
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: "INVALID_TRANSITION" } });
+    expect(await list()).toEqual(before);
+
+    const accepted = await put(parent, { status: "DELIVERED" });
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ task_id: parent, status: "DELIVERED" });
+    expect((await list()).find((task) => task.task_id === parent)).toMatchObject({
+      status: "DELIVERED",
+      assignee_id: emp.id,
+    });
+  });
+
   it("moves via TaskDO, checks actor scopes, and releases the child only after completion", async () => {
     const { parent, child, emp, agentHeaders, list, put } = await setup();
     const childCard = async () => (await list()).find((t) => t.task_id === child);

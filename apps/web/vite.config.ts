@@ -11,17 +11,33 @@ const api = "http://127.0.0.1:8787";
  * surface is dropped at build time, so the console never ships the Three.js hero.
  */
 /** The console is private: keep it out of search indexes. */
-const consoleNoIndex: Plugin = {
-  name: "kumiro-console-noindex",
-  transformIndexHtml(html) {
-    return process.env.VITE_SURFACE === "landing"
-      ? html
-      : html.replace("<head>", '<head>\n    <meta name="robots" content="noindex, nofollow" />');
-  },
-};
+function consoleNoIndex(): Plugin {
+  let tags = "";
+  let studio = false;
+  return {
+    name: "kumiro-console-noindex",
+    configResolved({ env }) {
+      if (env.VITE_SURFACE === "landing") return;
+      tags = '<meta name="robots" content="noindex, nofollow" />';
+      studio = ["1", "true"].includes(env.VITE_V7_UI_ENABLED ?? "");
+      if (studio) tags += '\n    <meta name="kumiro-ui" content="v7" />';
+    },
+    transformIndexHtml(html) {
+      // Document-level opt-outs override Studio's translate="yes" in browser translators.
+      if (studio) {
+        html = html
+          .replace(/<meta name="google" content="notranslate"\s*\/?>/, "")
+          .replace(/<(?:html\b|body\b|div id="root")[^>]*>/g, (tag) =>
+            tag.replace(' translate="no"', "").replace(/\bnotranslate\b/, ""),
+          );
+      }
+      return tags ? html.replace("<head>", `<head>\n    ${tags}`) : html;
+    },
+  };
+}
 
 export default defineConfig(({ command }) => ({
-  plugins: [react(), tailwindcss(), consoleNoIndex],
+  plugins: [react(), tailwindcss(), consoleNoIndex()],
   // Only this build's origins are compiled in (not the whole brand table).
   define: {
     __KUMIRO_ORIGINS__: JSON.stringify(

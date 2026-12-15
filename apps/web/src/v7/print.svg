@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 272" fill="none" aria-hidden="true">
+  <ellipse cx="180" cy="145" rx="164" ry="82" transform="rotate(-24 180 145)" stroke="#8580dc" stroke-dasharray="4 6" />
+  <circle cx="272" cy="87" r="55" fill="#ff7657" />
+  <g stroke="#211b66" stroke-width="2" stroke-linejoin="round">
+  <path d="M61 181l118-57 118 57v13l-118 58-118-58Z" fill="#3225b8" />
+  <path d="M61 181l118-57 118 57-118 58Z" fill="#8d86ff" />
+  <path d="M61 150l118-58 118 58v13l-118 58-118-58Z" fill="#b2adff" />
+  <path d="M61 150l118-58 118 58-118 58Z" fill="#fff4e6" />
+  <path d="M61 150V72l118-58 118 58v78l-118-58Z" fill="#3b2be0" />
+  <path d="M61 150V72l118-58v78Z" fill="#6b61ff" />
+  <path d="M99 139v-16l76-37 76 37v16l-76 37Z" fill="#ff7657" />
+  <path d="M99 123l76-37 76 37-76 37Z" fill="#ffb39c" />
+  <path d="M140 98V62q0-8 8-8h66q8 0 8 8v36q0 8-8 8h-37l-17 14v-14h-12q-8 0-8-8Z" fill="#fff" />
+  </g>
+  <path d="M157 72h48m-48 15h28" stroke="#3b2be0" stroke-width="5" stroke-linecap="round" />
+  <path d="M43 36q0 21 21 21-21 0-21 21 0-21-21-21 21 0 21-21M309 183q0 27 27 27-27 0-27 27 0-27-27-27 27 0 27-27" fill="#3b2be0" />
+  <circle cx="98" cy="232" r="7" fill="#ff6b4a" />
+</svg>
