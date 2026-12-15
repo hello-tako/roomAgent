@@ -436,6 +436,22 @@
     {
       "name": "0109_w7_reserved_slot.sql",
       "sha256": "8ed83a8a2763c787e57e978687f80f440f7a84dbc9fa107682b8e75046b9243f"
+    },
+    {
+      "name": "0110_w8_public_status_components.sql",
+      "sha256": "a1c1086a55b9078d47a2dda9c18a2c42dccae073c6d290ebaecd19887622c835"
+    },
+    {
+      "name": "0111_w8_changelog_entries.sql",
+      "sha256": "6367f027ca5401625c27752a772da74766e92ef8e16ef770ef865fbdb7c2fefc"
+    },
+    {
+      "name": "0112_w8_system_email_outbox.sql",
+      "sha256": "4b72f657833141108119de84be8d1e0cda9877bea7321e87baefd71ab9f9a7b7"
+    },
+    {
+      "name": "0113_w8_indexes.sql",
+      "sha256": "a631c3f5155281927282b20ab54593d93a6c1337ccde5d77111f74541f198e81"
     }
   ]
 }

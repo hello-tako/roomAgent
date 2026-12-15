@@ -773,5 +773,41 @@ class W7PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class W8PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w8_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w8 = [m for m in MIGRATIONS if int(m.name[:4]) <= 109]
+            w8 = [m for m in MIGRATIONS if 110 <= int(m.name[:4]) <= 113]
+            self.assertEqual(len(w8), 4)
+            historical = [m for m in pre_w8 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w8 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w8', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w8)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w8_status_components VALUES ('cmp_api', 'api-gateway', 'API Gateway', 'Cổng API', 'API ゲートウェイ', 'operational', 1, 'now')"
+            )
+            db.execute(
+                "INSERT INTO w8_changelog_entries VALUES ('chg_1', 'w8-launch', 'v8.0.0', 'docs', 'Docs Hub', 'Tài liệu', 'ドキュメント', 'Summary EN', 'Summary VI', 'Summary JA', 86, '2026-12-16T00:00:00Z', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w8_system_email_outbox VALUES ('eml_1', 'org_existing', 'welcome', 'vi', 'hash_abc', 'dry_run', 'webhook_bridge', 'mail.kumiro.example', 'Welcome', 'Text', '<p>HTML</p>', 'idem_w8_1', NULL, 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w8_system_email_outbox VALUES ('eml_bad', 'org_existing', 'unknown_tpl', 'vi', 'hash_abc', 'dry_run', 'webhook_bridge', 'mail.kumiro.example', 'Subj', 'Text', '<p>HTML</p>', 'idem_w8_2', NULL, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
