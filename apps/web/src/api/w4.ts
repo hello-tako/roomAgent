@@ -6,6 +6,10 @@ export type PackCategory =
   "dev" | "creator" | "commerce" | "research" | "support" | "agency" | "education" | "localization";
 
 export interface PackRoleSpec {
+  role_id?: string;
+  label?: string;
+  instructions?: string;
+  recommended_clients?: string[];
   id?: string;
   role?: string;
   name?: string;
@@ -14,6 +18,9 @@ export interface PackRoleSpec {
 }
 
 export interface PackApprovalGate {
+  step_id?: string;
+  action_kind?: string;
+  requires_human_approval?: boolean;
   id?: string;
   action?: string;
   title?: string;
@@ -25,6 +32,9 @@ export interface PackApprovalGate {
 export interface PackWorkflowStep {
   id: string;
   title: string;
+  owner_role?: string;
+  output_kind?: string;
+  sample_output?: string;
   role?: string;
   description?: string;
   requires_approval?: boolean;
@@ -168,7 +178,7 @@ export interface ResearchReportRecord {
   org_id: string;
   room_id: string;
   title: string;
-  toc?: Array<{ level: number; title: string; anchor?: string }>;
+  toc?: Array<{ level: number; text?: string; title?: string; slug?: string; anchor?: string }>;
   toc_json?: string;
   body_md: string;
   citation_count: number;
@@ -198,12 +208,13 @@ export interface SupportTicketRecord {
 export interface AgencyClientRecord {
   id: string;
   org_id: string;
+  hub_room_id?: string | null;
   client_name: string;
   client_slug: string;
   workspace_room_id: string;
   content_calendar?: Array<Record<string, unknown>>;
   content_calendar_json?: string;
-  report_share_token?: string | null;
+  report_share_ref?: string | null;
   status: "active" | "archived";
   created_at: string;
   updated_at: string;
@@ -352,7 +363,7 @@ export async function runPackStep(
     `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/packs/${encodeURIComponent(installationId)}/steps/${encodeURIComponent(stepId)}/run`,
     {
       method: "POST",
-      body: input,
+      body: { input },
       idempotencyKey: makeIdempotencyKey("w4step"),
     },
   );
@@ -460,14 +471,21 @@ export async function importCommerceProductsCsv(
   roomId: string,
   csv: string,
 ): Promise<{ ok: true; imported: number; products?: CommerceProductRecord[] }> {
-  return requestJson<{ ok: true; imported: number; products?: CommerceProductRecord[] }>(
-    `${packOpsBase(orgId, roomId)}/commerce/products/import-csv`,
-    {
-      method: "POST",
-      body: { csv },
-      idempotencyKey: makeIdempotencyKey("w4csvin"),
-    },
-  );
+  const res = await requestJson<{
+    ok: true;
+    imported_count?: number;
+    imported?: number;
+    products?: CommerceProductRecord[];
+  }>(`${packOpsBase(orgId, roomId)}/commerce/products/import-csv`, {
+    method: "POST",
+    body: { csv },
+    idempotencyKey: makeIdempotencyKey("w4csvin"),
+  });
+  return {
+    ok: true,
+    imported: res.imported_count ?? res.imported ?? 0,
+    products: res.products,
+  };
 }
 
 export async function requestCommerceApproval(
@@ -586,7 +604,7 @@ export async function listResearchReports(
 export async function createResearchReport(
   orgId: string,
   roomId: string,
-  input: { title: string; body_md: string },
+  input: { title: string; body_md: string; source_ids: string[] },
 ): Promise<{ ok: true; report: ResearchReportRecord }> {
   return requestJson<{ ok: true; report: ResearchReportRecord }>(
     `${packOpsBase(orgId, roomId)}/research/reports`,
@@ -773,7 +791,7 @@ export async function reviewEducationSubmission(
   orgId: string,
   roomId: string,
   submissionId: string,
-  input: { review_status: "approved" | "returned"; draft_score?: number; draft_feedback?: string },
+  input: { decision: "approved" | "returned"; draft_feedback?: string },
 ): Promise<{ ok: true; submission: EducationSubmissionRecord }> {
   return requestJson<{ ok: true; submission: EducationSubmissionRecord }>(
     `${packOpsBase(orgId, roomId)}/education/submissions/${encodeURIComponent(submissionId)}/review`,

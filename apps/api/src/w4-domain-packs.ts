@@ -1,6 +1,13 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import {
+  checkResourceLimit,
+  denialBody,
+  effectiveLimit,
+  enforcementEnabled,
+  resolveEntitlement,
+} from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
@@ -231,6 +238,17 @@ const createCreatorAssetSchema = z.object({
   asset_uri: z.string().trim().min(1).max(1000),
 });
 
+const createCommerceProductSchema = z.object({
+  sku: z.string().trim().min(1).max(100),
+  title: z.string().trim().min(1).max(200),
+  locale: z.enum(["en", "vi", "ja"]).optional().default("en"),
+  description: z.string().trim().max(4000).optional().default(""),
+  price_cents: z.number().int().min(0).max(100_000_000),
+  currency: z.string().trim().min(3).max(10).optional().default("USD"),
+  image_url: z.string().trim().max(2048).nullable().optional(),
+  publish_channel: z.enum(["shopify", "tiktok_shop", "custom"]).optional().default("shopify"),
+});
+
 const importCommerceCsvSchema = z.object({
   csv: z.string().min(1).max(200_000),
   locale: z.enum(["en", "vi", "ja"]).optional().default("en"),
@@ -256,7 +274,7 @@ const verifyResearchSourceSchema = z
 const createResearchReportSchema = z.object({
   title: z.string().trim().min(1).max(200),
   body_md: z.string().min(1).max(200_000),
-  source_ids: z.array(z.string().trim().min(1)).max(100).optional().default([]),
+  source_ids: z.array(z.string().trim().min(1)).max(90).optional().default([]),
 });
 
 const createSupportTicketSchema = z.object({
@@ -286,19 +304,23 @@ const createAgencyClientSchema = z.object({
   content_calendar: z.array(z.record(z.unknown())).max(100).optional().default([]),
 });
 
-const createRubricSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  max_score: z.number().int().min(1).max(1000),
-  criteria: z
-    .array(
-      z.object({
-        name: z.string().trim().min(1).max(120),
-        points: z.number().int().min(0).max(1000),
-      }),
-    )
-    .min(1)
-    .max(50),
-});
+const createRubricSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200),
+    max_score: z.number().int().min(1).max(1000),
+    criteria: z
+      .array(
+        z.object({
+          name: z.string().trim().min(1).max(120),
+          points: z.number().int().min(0).max(1000),
+        }),
+      )
+      .min(1)
+      .max(50),
+  })
+  .refine((v) => v.criteria.reduce((sum, c) => sum + c.points, 0) <= v.max_score, {
+    message: "Sum of criteria points cannot exceed max_score.",
+  });
 
 const createSubmissionSchema = z.object({
   rubric_id: z.string().trim().min(1).max(80),
@@ -668,6 +690,67 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
   // =========================================================================
   // 2. COMMERCE PACK
   // =========================================================================
+  app.post(`${base}/commerce/products`, async (c) => {
+    const actor = await w2RoomAccess(c, "room.message.send");
+    if (actor instanceof Response) return actor;
+
+    const body = await parseBody(c, createCommerceProductSchema);
+    if (!body.ok) return body.response;
+
+    if (body.data.image_url) {
+      const checkedImg = validateCitationUrl(body.data.image_url);
+      if (!checkedImg.ok) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "Product image_url must be a public HTTP/HTTPS URL.",
+        );
+      }
+    }
+
+    const id = makePackOpId("cpr");
+    const now = new Date().toISOString();
+    const row = await c.env.DB.prepare(
+      `INSERT INTO w4_commerce_products (
+         id, org_id, room_id, sku, title, locale, description, price_cents, currency,
+         image_url, publish_channel, publish_status, approved_by, approved_at, published_at,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', NULL, NULL, NULL, ?, ?)
+       ON CONFLICT(org_id, room_id, sku, locale) DO UPDATE SET
+         title = excluded.title,
+         description = excluded.description,
+         price_cents = excluded.price_cents,
+         currency = excluded.currency,
+         image_url = excluded.image_url,
+         publish_channel = excluded.publish_channel,
+         publish_status = 'draft',
+         approved_by = NULL,
+         approved_at = NULL,
+         published_at = NULL,
+         updated_at = excluded.updated_at
+       RETURNING *`,
+    )
+      .bind(
+        id,
+        actor.orgId,
+        actor.roomId,
+        body.data.sku,
+        body.data.title,
+        body.data.locale,
+        body.data.description,
+        body.data.price_cents,
+        body.data.currency.toUpperCase(),
+        body.data.image_url ?? null,
+        body.data.publish_channel,
+        now,
+        now,
+      )
+      .first<CommerceProductRow>();
+
+    return c.json({ ok: true, product: row }, 201);
+  });
+
   app.post(`${base}/commerce/products/import-csv`, async (c) => {
     const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
@@ -725,10 +808,13 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       const cols = parsedRows[r]!;
       const sku = (cols[skuIdx] ?? "").trim();
       const title = (cols[titleIdx] ?? "").trim();
-      const rawPriceCents =
-        priceCentsIdx !== -1
-          ? Number((cols[priceCentsIdx] ?? "").trim())
-          : Math.round(Number((cols[priceIdx] ?? "").trim()) * 100);
+      const rawPriceToken =
+        priceCentsIdx !== -1 ? (cols[priceCentsIdx] ?? "").trim() : (cols[priceIdx] ?? "").trim();
+      if (!rawPriceToken) {
+        return jsonErr(c, 400, "INVALID_CSV", `Missing price at CSV row ${r + 1}.`);
+      }
+      const parsedNum = Number(rawPriceToken);
+      const rawPriceCents = priceCentsIdx !== -1 ? parsedNum : Math.round(parsedNum * 100);
       const description = descIdx !== -1 ? (cols[descIdx] ?? "").trim() : "";
       const currency =
         currencyIdx !== -1 && (cols[currencyIdx] ?? "").trim().length >= 3
@@ -739,10 +825,17 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
           ? (cols[imageIdx] ?? "").trim()
           : null;
 
+      if (imageUrl) {
+        const checkedImg = validateCitationUrl(imageUrl);
+        if (!checkedImg.ok) {
+          return jsonErr(c, 400, "INVALID_CSV", `Invalid image_url at CSV row ${r + 1}.`);
+        }
+      }
+
       if (!sku || sku.length > 100 || !title || title.length > 200) {
         return jsonErr(c, 400, "INVALID_CSV", `Invalid sku or title at CSV row ${r + 1}.`);
       }
-      if (!Number.isInteger(rawPriceCents) || rawPriceCents < 0) {
+      if (!Number.isSafeInteger(rawPriceCents) || rawPriceCents < 0) {
         return jsonErr(c, 400, "INVALID_CSV", `Invalid price at CSV row ${r + 1}.`);
       }
 
@@ -813,7 +906,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       `SELECT * FROM w4_commerce_products
        WHERE org_id = ? AND room_id = ?
        ORDER BY updated_at DESC
-       LIMIT 100`,
+       LIMIT 500`,
     )
       .bind(actor.orgId, actor.roomId)
       .all<CommerceProductRow>();
@@ -864,7 +957,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post(`${base}/commerce/products/:id/approve`, async (c) => {
-    const actor = await w2RoomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "workflow.approve");
     if (actor instanceof Response) return actor;
 
     if (!isHumanApprover(actor)) {
@@ -1013,7 +1106,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       `SELECT * FROM w4_commerce_products
        WHERE org_id = ? AND room_id = ?
        ORDER BY updated_at DESC
-       LIMIT 100`,
+       LIMIT 500`,
     )
       .bind(actor.orgId, actor.roomId)
       .all<CommerceProductRow>();
@@ -1145,11 +1238,16 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post(`${base}/research/sources/:id/verify`, async (c) => {
-    const actor = await w2RoomAccess(c, "room.message.send");
+    const actor = await w2RoomAccess(c, "workflow.approve");
     if (actor instanceof Response) return actor;
 
-    if (actor.actorType !== "human") {
-      return jsonErr(c, 403, "FORBIDDEN", "Only human operators may verify research citations.");
+    if (!isHumanApprover(actor)) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Human owner or approver role is required to verify research citations.",
+      );
     }
 
     const id = c.req.param("id");
@@ -1239,7 +1337,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     return c.json(
       {
         ok: true,
-        citations_enforced: isUltraFlagEnabled(c.env, "W4_RESEARCH_CITATIONS_ENABLED") || true,
+        citations_enforced: true,
         report: row ? { ...row, toc } : null,
       },
       201,
@@ -1413,7 +1511,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post(`${base}/support/tickets/:id/approve`, async (c) => {
-    const actor = await w2RoomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "workflow.approve");
     if (actor instanceof Response) return actor;
 
     if (!isHumanApprover(actor)) {
@@ -1501,6 +1599,15 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
 
+    if (actor.actorType !== "human") {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only human operators may provision isolated client workspaces.",
+      );
+    }
+
     const body = await parseBody(c, createAgencyClientSchema);
     if (!body.ok) return body.response;
 
@@ -1521,15 +1628,27 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       return jsonErr(c, 409, "CLIENT_SLUG_TAKEN", "A client with this slug already exists.");
     }
 
-    const statements: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        `INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
-         VALUES (?, ?, ?, NULL, 'active', ?)`,
-      ).bind(workspaceRoomId, actor.orgId, roomName, now),
-    ];
+    const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
+    const roomLimit = plan && effectiveLimit(plan, "rooms");
+    const roomInsert = await c.env.DB.prepare(
+      `INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
+       SELECT ?, id, ?, NULL, 'active', ?
+       FROM organizations
+       WHERE id = ? AND status = 'active'
+         AND (? IS NULL OR (SELECT COUNT(*) FROM rooms WHERE org_id = ? AND status = 'active') < ?)`,
+    )
+      .bind(workspaceRoomId, roomName, now, actor.orgId, roomLimit, actor.orgId, roomLimit)
+      .run();
+    if ((roomInsert.meta?.changes ?? 0) === 0) {
+      const quota = plan ? await checkResourceLimit(c.env, actor.orgId, "rooms") : null;
+      if (quota) {
+        return c.json(denialBody(c.get("requestId"), quota), 402);
+      }
+      return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
 
-    if (actor.actorType === "human") {
-      statements.push(
+    try {
+      await c.env.DB.batch([
         c.env.DB.prepare(
           `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
            SELECT r.org_id, r.id, 'human', ?, 'member'
@@ -1537,36 +1656,35 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
            JOIN organizations o ON o.id = r.org_id
            WHERE r.org_id = ? AND r.id = ? AND o.created_by_user_id <> ?`,
         ).bind(actor.actorId, actor.orgId, workspaceRoomId, actor.actorId),
-      );
-    } else {
-      statements.push(
         c.env.DB.prepare(
-          `INSERT INTO room_memberships (id, org_id, room_id, employee_id, status, joined_at, left_at)
-           VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
-        ).bind(createId("rmem"), actor.orgId, workspaceRoomId, actor.actorId, now),
-      );
+          `INSERT INTO w4_agency_clients (
+             id, org_id, hub_room_id, client_name, client_slug, workspace_room_id, content_calendar_json,
+             report_share_token, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        ).bind(
+          clientId,
+          actor.orgId,
+          actor.roomId,
+          body.data.client_name,
+          clientSlug,
+          workspaceRoomId,
+          JSON.stringify(body.data.content_calendar),
+          shareTokenHash,
+          now,
+          now,
+        ),
+      ]);
+    } catch (error) {
+      await c.env.DB.prepare(`DELETE FROM rooms WHERE id = ? AND org_id = ?`)
+        .bind(workspaceRoomId, actor.orgId)
+        .run()
+        .catch(() => undefined);
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/UNIQUE constraint failed/i.test(msg)) {
+        return jsonErr(c, 409, "CLIENT_SLUG_TAKEN", "A client with this slug already exists.");
+      }
+      throw error;
     }
-
-    statements.push(
-      c.env.DB.prepare(
-        `INSERT INTO w4_agency_clients (
-           id, org_id, client_name, client_slug, workspace_room_id, content_calendar_json,
-           report_share_token, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-      ).bind(
-        clientId,
-        actor.orgId,
-        body.data.client_name,
-        clientSlug,
-        workspaceRoomId,
-        JSON.stringify(body.data.content_calendar),
-        shareTokenHash,
-        now,
-        now,
-      ),
-    );
-
-    await c.env.DB.batch(statements);
 
     return c.json(
       {
@@ -1574,6 +1692,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
         client: {
           id: clientId,
           org_id: actor.orgId,
+          hub_room_id: actor.roomId,
           client_name: body.data.client_name,
           client_slug: clientSlug,
           workspace_room_id: workspaceRoomId,
@@ -1599,16 +1718,45 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const actor = await w2RoomAccess(c, "room.read");
     if (actor instanceof Response) return actor;
 
-    const { results } = await c.env.DB.prepare(
-      `SELECT id, org_id, client_name, client_slug, workspace_room_id, content_calendar_json,
-              report_share_token, status, created_at, updated_at
-       FROM w4_agency_clients
-       WHERE org_id = ?
-       ORDER BY updated_at DESC
-       LIMIT 100`,
-    )
-      .bind(actor.orgId)
-      .all<AgencyClientRow>();
+    const orgMembership =
+      actor.actorType === "human"
+        ? await c.env.DB.prepare(
+            `SELECT o.created_by_user_id AS owner,
+                    (SELECT h.role FROM organization_human_memberships h
+                     WHERE h.org_id = o.id AND h.user_id = ? AND h.status = 'active' LIMIT 1) AS org_role
+             FROM organizations o WHERE o.id = ? LIMIT 1`,
+          )
+            .bind(actor.actorId, actor.orgId)
+            .first<{ owner: string; org_role: string | null }>()
+        : null;
+    const isOrgAdmin =
+      actor.actorType === "human" &&
+      Boolean(
+        orgMembership &&
+        (orgMembership.owner === actor.actorId ||
+          orgMembership.org_role === "owner" ||
+          orgMembership.org_role === "admin"),
+      );
+
+    const { results } = await (
+      isOrgAdmin
+        ? c.env.DB.prepare(
+            `SELECT id, org_id, hub_room_id, client_name, client_slug, workspace_room_id, content_calendar_json,
+                  report_share_token, status, created_at, updated_at
+           FROM w4_agency_clients
+           WHERE org_id = ? AND (hub_room_id = ? OR workspace_room_id = ?)
+           ORDER BY updated_at DESC
+           LIMIT 100`,
+          ).bind(actor.orgId, actor.roomId, actor.roomId)
+        : c.env.DB.prepare(
+            `SELECT id, org_id, hub_room_id, client_name, client_slug, workspace_room_id, content_calendar_json,
+                  report_share_token, status, created_at, updated_at
+           FROM w4_agency_clients
+           WHERE org_id = ? AND workspace_room_id = ?
+           ORDER BY updated_at DESC
+           LIMIT 100`,
+          ).bind(actor.orgId, actor.roomId)
+    ).all<AgencyClientRow & { hub_room_id?: string | null }>();
 
     const clients = (results ?? []).map((row) => {
       let contentCalendar: unknown;
@@ -1772,7 +1920,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post(`${base}/education/submissions/:id/review`, async (c) => {
-    const actor = await w2RoomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "workflow.approve");
     if (actor instanceof Response) return actor;
 
     if (!isHumanApprover(actor)) {

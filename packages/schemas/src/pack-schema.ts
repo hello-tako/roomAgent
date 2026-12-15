@@ -72,12 +72,12 @@ export const industryPackSchema = z.object({
     .optional(),
   summary: z.string().trim().min(10).max(400),
   room_template: roomTemplateSchema,
-  suggested_roles: z.array(suggestedRoleSchema).min(1),
-  tools: z.array(z.string().trim().min(1)).min(1),
-  approval_gates: z.array(approvalGateSchema),
-  workflow_steps: z.array(workflowStepSchema).min(1),
+  suggested_roles: z.array(suggestedRoleSchema).min(1).max(20),
+  tools: z.array(z.string().trim().min(1).max(80)).min(1).max(30),
+  approval_gates: z.array(approvalGateSchema).max(30),
+  workflow_steps: z.array(workflowStepSchema).min(1).max(50),
   docs_md: z.string().trim().min(20).max(8000),
-  starter_prompts: z.array(z.string().trim().min(5)).min(1),
+  starter_prompts: z.array(z.string().trim().min(5).max(1000)).min(1).max(20),
 });
 
 export type IndustryPackManifest = z.infer<typeof industryPackSchema>;
@@ -92,7 +92,12 @@ export function safeValidatePackManifest(
   return industryPackSchema.safeParse(input);
 }
 
+export const MAX_PACK_JSON_BYTES = 65_536;
+
 export function parsePackJson(rawJson: string): IndustryPackManifest {
+  if (rawJson.length > MAX_PACK_JSON_BYTES) {
+    throw new Error(`Pack JSON exceeds ${MAX_PACK_JSON_BYTES} byte limit.`);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);

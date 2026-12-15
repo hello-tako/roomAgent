@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
@@ -34,126 +34,22 @@ const SESSION = {
   workspaces: [WORKSPACE],
 };
 
-const EIGHT_PACKS = [
-  {
-    id: "dev",
-    version: "1.0.0",
-    title: "Software Engineering Pack",
-    category: "dev",
-    description: "GitHub PR workflow, file lease board, CI gate and diff preview.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["architect", "implementer", "reviewer"],
-    tools: ["file_lease", "github_pr"],
-    approval_gates: ["merge_pr"],
-    workflow_steps: [
-      { id: "plan-dag", title: "Decompose spec into DAG", role: "architect" },
-      { id: "merge-gate", title: "Approve PR merge", role: "reviewer", requires_approval: true },
-    ],
-  },
-  {
-    id: "creator",
-    version: "1.0.0",
-    title: "Creator Studio Pack",
-    category: "creator",
-    description: "Storyboard scenes, license-tracked asset library, SRT export.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["writer", "fact_checker"],
-    tools: ["storyboard_editor", "srt_export"],
-    approval_gates: ["publish_episode"],
-    workflow_steps: [{ id: "draft-scenes", title: "Draft storyboard scenes", role: "writer" }],
-  },
-  {
-    id: "commerce",
-    version: "1.0.0",
-    title: "Commerce Catalog Pack",
-    category: "commerce",
-    description: "CSV catalog import/export, multilingual copy, mandatory publish gate.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["merchandiser", "compliance_reviewer"],
-    tools: ["csv_import", "catalog_publish"],
-    approval_gates: ["publish_catalog"],
-    workflow_steps: [
-      { id: "draft-copy", title: "Draft localized product copy", role: "merchandiser" },
-      {
-        id: "commerce-publish-gate",
-        title: "Publish approved catalog",
-        role: "compliance_reviewer",
-        requires_approval: true,
-        approval_gate: "publish_catalog",
-      },
-    ],
-  },
-  {
-    id: "research",
-    version: "1.0.0",
-    title: "Research Lab Pack",
-    category: "research",
-    description: "URL-required citations, claim verification, TOC report builder.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["researcher", "verifier"],
-    tools: ["citation_check", "toc_report"],
-    approval_gates: ["publish_report"],
-    workflow_steps: [{ id: "collect-sources", title: "Verify source URLs", role: "verifier" }],
-  },
-  {
-    id: "support",
-    version: "1.0.0",
-    title: "Support Omnichannel Pack",
-    category: "support",
-    description: "Omnichannel SLA inbox with agent draft replies and human sign-off.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["triage_agent", "support_lead"],
-    tools: ["omnichannel_inbox", "sla_timer"],
-    approval_gates: ["send_customer_reply"],
-    workflow_steps: [{ id: "draft-reply", title: "Draft customer reply", role: "triage_agent" }],
-  },
-  {
-    id: "agency",
-    version: "1.0.0",
-    title: "Agency Multi-Client Pack",
-    category: "agency",
-    description: "Isolated client rooms, content calendar, shareable status links.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["account_lead", "producer"],
-    tools: ["client_room", "content_calendar"],
-    approval_gates: ["share_client_report"],
-    workflow_steps: [{ id: "client-sync", title: "Prepare client calendar", role: "account_lead" }],
-  },
-  {
-    id: "education",
-    version: "1.0.0",
-    title: "Education Rubric Pack",
-    category: "education",
-    description: "Rubric-based draft grading with mandatory instructor release gate.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["teaching_assistant", "instructor"],
-    tools: ["rubric_builder", "grade_review"],
-    approval_gates: ["release_grades"],
-    workflow_steps: [
-      { id: "draft-grade", title: "Draft rubric feedback", role: "teaching_assistant" },
-    ],
-  },
-  {
-    id: "localization",
-    version: "1.0.0",
-    title: "Localization Niche Pack",
-    category: "localization",
-    description: "Declarative file-based niche pack for trilingual QA and glossary checks.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["translator", "locale_qa"],
-    tools: ["glossary_check"],
-    approval_gates: ["release_locale"],
-    workflow_steps: [{ id: "glossary-qa", title: "Verify terminology parity", role: "locale_qa" }],
-  },
-];
+const PACKS_DIR = fileURLToPath(new URL("../../../packs", import.meta.url));
+const BUILTIN_PACKS = readdirSync(PACKS_DIR, { withFileTypes: true })
+  .filter((entry) => entry.isDirectory() && existsSync(resolve(PACKS_DIR, entry.name, "pack.json")))
+  .map(
+    (entry) =>
+      JSON.parse(readFileSync(resolve(PACKS_DIR, entry.name, "pack.json"), "utf8")) as {
+        id: string;
+      } & Record<string, unknown>,
+  )
+  .sort((a, b) => a.id.localeCompare(b.id));
+
+const EIGHT_PACKS = BUILTIN_PACKS.map((p) => ({
+  ...p,
+  enabled: true,
+  source: "builtin" as const,
+}));
 
 type ScreenshotRecord = {
   filename: string;
@@ -362,9 +258,7 @@ test.describe.serial("W4 Packs Gallery & Operations across 5 viewports", () => {
           });
         }
         if (
-          path.includes(
-            `/rooms/${ROOM_ID}/packs/inst_e2e_commerce/steps/commerce-publish-gate/run`,
-          ) &&
+          path.includes(`/rooms/${ROOM_ID}/packs/inst_e2e_commerce/steps/publish_product/run`) &&
           method === "POST"
         ) {
           const run = {
@@ -372,7 +266,7 @@ test.describe.serial("W4 Packs Gallery & Operations across 5 viewports", () => {
             org_id: ORG_ID,
             room_id: ROOM_ID,
             installation_id: "inst_e2e_commerce",
-            step_id: "commerce-publish-gate",
+            step_id: "publish_product",
             agent_id: "agent_merchandiser",
             status: "pending_approval",
             created_at: "2026-12-16T00:00:00.000Z",
@@ -433,7 +327,7 @@ test.describe.serial("W4 Packs Gallery & Operations across 5 viewports", () => {
       await expect(page.getByText(/Mandatory Human Approval Gate/i).first()).toBeVisible();
 
       // Run sample gated step & approve
-      await page.getByTestId("run-step-commerce-commerce-publish-gate").click();
+      await page.getByTestId("run-step-commerce-publish_product").click();
       await expect(page.getByTestId("approve-run-run_e2e_01")).toBeVisible();
       await page.getByTestId("approve-run-run_e2e_01").click();
       await expect(page.getByText("completed", { exact: true })).toBeVisible();

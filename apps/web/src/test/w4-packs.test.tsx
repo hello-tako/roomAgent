@@ -1,6 +1,7 @@
 import { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BUILTIN_PACKS } from "../../../../packs/index";
 import { clearSession, saveSession } from "../api/session";
 import type {
   CommerceProductRecord,
@@ -25,126 +26,15 @@ vi.hoisted(() => {
 const ORG_ID = "org_placeholder_w4_01";
 const ROOM_ID = "room_placeholder_w4_01";
 
-const EIGHT_PACKS: IndustryPackSummary[] = [
-  {
-    id: "dev",
-    version: "1.0.0",
-    title: "Software Engineering Pack",
-    category: "dev",
-    description: "GitHub PR workflow, file lease board, CI gate and diff preview.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["architect", "implementer", "reviewer"],
-    tools: ["file_lease", "github_pr"],
-    approval_gates: ["merge_pr"],
-    workflow_steps: [
-      { id: "plan-dag", title: "Decompose spec into DAG", role: "architect" },
-      { id: "merge-gate", title: "Approve PR merge", role: "reviewer", requires_approval: true },
-    ],
-  },
-  {
-    id: "creator",
-    version: "1.0.0",
-    title: "Creator Studio Pack",
-    category: "creator",
-    description: "Storyboard scenes, license-tracked asset library, SRT export.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["writer", "fact_checker"],
-    tools: ["storyboard_editor", "srt_export"],
-    approval_gates: ["publish_episode"],
-    workflow_steps: [{ id: "draft-scenes", title: "Draft storyboard scenes", role: "writer" }],
-  },
-  {
-    id: "commerce",
-    version: "1.0.0",
-    title: "Commerce Catalog Pack",
-    category: "commerce",
-    description: "CSV catalog import/export, multilingual copy, mandatory publish gate.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["merchandiser", "compliance_reviewer"],
-    tools: ["csv_import", "catalog_publish"],
-    approval_gates: ["publish_catalog"],
-    workflow_steps: [
-      { id: "draft-copy", title: "Draft localized product copy", role: "merchandiser" },
-      {
-        id: "commerce-publish-gate",
-        title: "Publish approved catalog",
-        role: "compliance_reviewer",
-        requires_approval: true,
-        approval_gate: "publish_catalog",
-      },
-    ],
-  },
-  {
-    id: "research",
-    version: "1.0.0",
-    title: "Research Lab Pack",
-    category: "research",
-    description: "URL-required citations, claim verification, TOC report builder.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["researcher", "verifier"],
-    tools: ["citation_check", "toc_report"],
-    approval_gates: ["publish_report"],
-    workflow_steps: [{ id: "collect-sources", title: "Verify source URLs", role: "verifier" }],
-  },
-  {
-    id: "support",
-    version: "1.0.0",
-    title: "Support Omnichannel Pack",
-    category: "support",
-    description: "Omnichannel SLA inbox with agent draft replies and human sign-off.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["triage_agent", "support_lead"],
-    tools: ["omnichannel_inbox", "sla_timer"],
-    approval_gates: ["send_customer_reply"],
-    workflow_steps: [{ id: "draft-reply", title: "Draft customer reply", role: "triage_agent" }],
-  },
-  {
-    id: "agency",
-    version: "1.0.0",
-    title: "Agency Multi-Client Pack",
-    category: "agency",
-    description: "Isolated client rooms, content calendar, shareable status links.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["account_lead", "producer"],
-    tools: ["client_room", "content_calendar"],
-    approval_gates: ["share_client_report"],
-    workflow_steps: [{ id: "client-sync", title: "Prepare client calendar", role: "account_lead" }],
-  },
-  {
-    id: "education",
-    version: "1.0.0",
-    title: "Education Rubric Pack",
-    category: "education",
-    description: "Rubric-based draft grading with mandatory instructor release gate.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["teaching_assistant", "instructor"],
-    tools: ["rubric_builder", "grade_review"],
-    approval_gates: ["release_grades"],
-    workflow_steps: [
-      { id: "draft-grade", title: "Draft rubric feedback", role: "teaching_assistant" },
-    ],
-  },
-  {
-    id: "localization",
-    version: "1.0.0",
-    title: "Localization Niche Pack",
-    category: "localization",
-    description: "Declarative file-based niche pack for trilingual QA and glossary checks.",
-    enabled: true,
-    source: "builtin",
-    suggested_roles: ["translator", "locale_qa"],
-    tools: ["glossary_check"],
-    approval_gates: ["release_locale"],
-    workflow_steps: [{ id: "glossary-qa", title: "Verify terminology parity", role: "locale_qa" }],
-  },
-];
+const EIGHT_PACKS: IndustryPackSummary[] = BUILTIN_PACKS.map((p) => ({
+  ...p,
+  enabled: true,
+  source: "builtin" as const,
+  suggested_roles: p.suggested_roles.map((r) => ({ ...r })),
+  tools: [...p.tools],
+  approval_gates: p.approval_gates.map((g) => ({ ...g })),
+  workflow_steps: p.workflow_steps.map((s) => ({ ...s })),
+}));
 
 let host: ReturnType<typeof mountHost>;
 
@@ -433,15 +323,17 @@ describe("W4 Packs Gallery & Operations UI", () => {
         return makeJsonResponse({ ok: true, installations, step_runs: stepRuns });
       }
       if (
-        url.includes(`/rooms/${ROOM_ID}/packs/inst_commerce_01/steps/commerce-publish-gate/run`) &&
+        url.includes(`/rooms/${ROOM_ID}/packs/inst_commerce_01/steps/publish_product/run`) &&
         method === "POST"
       ) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { input?: unknown };
+        expect(parsed.input).toBeDefined();
         const run: PackStepRunRecord = {
           id: "run_commerce_01",
           org_id: ORG_ID,
           room_id: ROOM_ID,
           installation_id: "inst_commerce_01",
-          step_id: "commerce-publish-gate",
+          step_id: "publish_product",
           agent_id: "agent_merchandiser",
           status: "pending_approval",
           created_at: "2026-12-16T00:00:00Z",
@@ -472,19 +364,14 @@ describe("W4 Packs Gallery & Operations UI", () => {
     await renderInConsole("/app/packs", fetchMock as unknown as typeof fetch);
     await flushUi();
 
-    // 1. All 8 packs rendered + nav link visible
+    // 1. All 8 packs rendered with real pack names + nav link visible
     const text = host.container.text();
     expect(text).toContain("Pack Gallery");
-    expect(text).toContain("Software Engineering Pack");
-    expect(text).toContain("Creator Studio Pack");
-    expect(text).toContain("Commerce Catalog Pack");
-    expect(text).toContain("Research Lab Pack");
-    expect(text).toContain("Support Omnichannel Pack");
-    expect(text).toContain("Agency Multi-Client Pack");
-    expect(text).toContain("Education Rubric Pack");
-    expect(text).toContain("Localization Niche Pack");
+    for (const pack of BUILTIN_PACKS) {
+      expect(text).toContain(pack.name);
+    }
 
-    // 2. Custom Pack JSON upload via drawer
+    // 2. Custom Pack JSON upload via drawer matching strict industryPackSchema
     await host.container.click("Import Custom Pack JSON");
     await flushUi();
     await setTextareaById(
@@ -493,30 +380,60 @@ describe("W4 Packs Gallery & Operations UI", () => {
       JSON.stringify({
         id: "legal-review",
         version: "1.0.0",
-        title: "Legal Contract Pack",
-        category: "localization",
-        description: "Clause extraction and human sign-off.",
-        suggested_roles: ["paralegal"],
+        name: "Legal Contract Pack",
+        category: "legal",
+        summary: "Clause extraction, redline analysis, and mandatory human sign-off.",
+        room_template: {
+          slug: "legal-contract-review",
+          default_name: "Legal Contract Review",
+          brief: "Inspect contract clauses and block signature without human counsel approval.",
+          default_view: "custom",
+        },
+        suggested_roles: [
+          {
+            role_id: "paralegal",
+            label: "Contract Analyst",
+            instructions: "Flag indemnity and liability exceptions.",
+            recommended_clients: ["claude-code"],
+          },
+        ],
         tools: ["clause_diff"],
-        approval_gates: ["sign_contract"],
-        workflow_steps: [{ id: "clause-scan", title: "Scan clauses", role: "paralegal" }],
+        approval_gates: [
+          {
+            step_id: "sign_contract",
+            action_kind: "publish_external",
+            requires_human_approval: true,
+          },
+        ],
+        workflow_steps: [
+          {
+            id: "sign_contract",
+            title: "Scan & Sign Clauses",
+            owner_role: "paralegal",
+            output_kind: "redline",
+            sample_output: "0 blocking liability exceptions.",
+          },
+        ],
+        docs_md: "# Legal Contract Pack\nRequire human approval on contract execution.",
+        starter_prompts: ["Audit vendor MSA indemnification and liability caps."],
       }),
     );
     await submitFormContaining(host.container, "Import Pack");
     await flushUi();
     expect(host.container.text()).toContain("Legal Contract Pack");
 
-    // 3. Install Commerce Pack into room
+    // 3. Install Commerce Pack into room & verify real role/gate rendering
     await clickNode(host.container, findButtonByTestId(host.container, "install-pack-commerce"));
     await flushUi();
-    expect(host.container.text()).toContain("Publish approved catalog");
+    expect(host.container.text()).toContain("Human Merchandiser Sign-Off to Publish SKUs");
+    expect(host.container.text()).toContain("Mandatory Human Approval Gate");
     expect(host.container.text()).toContain("Matcha Ceremonial Tin");
     expect(host.container.text()).toContain("pending_approval");
 
     // 4. Run gated Commerce step -> pending_approval -> Approve -> completed
     await clickNode(
       host.container,
-      findButtonByTestId(host.container, "run-step-commerce-commerce-publish-gate"),
+      findButtonByTestId(host.container, "run-step-commerce-publish_product"),
     );
     await flushUi();
     expect(host.container.text()).toContain("Approve");

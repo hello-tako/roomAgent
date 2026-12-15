@@ -7,6 +7,13 @@ import {
 import { createId, isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import {
+  checkResourceLimit,
+  denialBody,
+  effectiveLimit,
+  enforcementEnabled,
+  resolveEntitlement,
+} from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
@@ -93,9 +100,11 @@ function makePackId(prefix: string): string {
   return `${prefix}_${randomHex(16)}`;
 }
 
+const MAX_STEP_PAYLOAD_BYTES = 32_768;
+
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409 | 500,
+  status: 400 | 401 | 402 | 403 | 404 | 409 | 500,
   code: string,
   message: string,
 ): Response {
@@ -357,9 +366,16 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       );
     }
 
+    const rawBytesLen = Number(c.req.header("content-length") ?? "0");
+    if (Number.isFinite(rawBytesLen) && rawBytesLen > 80_000) {
+      return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Custom pack payload exceeds 64 KB limit.");
+    }
     const raw = await readJsonObj(c);
     if (!raw) {
       return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Invalid JSON body.");
+    }
+    if (JSON.stringify(raw).length > 65_536) {
+      return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Pack JSON exceeds 64 KB limit.");
     }
 
     let manifest: IndustryPackManifest;
@@ -477,21 +493,101 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       if (!isId(parsedBody.data.room_id, "room")) {
         return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
       }
-      const existingRoom = await c.env.DB.prepare(
-        `SELECT id, org_id, name, department_id, status, created_at
-         FROM rooms
-         WHERE org_id = ? AND id = ? AND status = 'active'
+      const accessRow = await c.env.DB.prepare(
+        `SELECT r.id, r.org_id, r.name, r.department_id, r.status, r.created_at,
+                o.created_by_user_id AS owner, rr.role,
+                EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS joined,
+                EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active,
+                (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role
+         FROM rooms r
+         JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+         LEFT JOIN room_roles rr ON rr.org_id = r.org_id AND rr.room_id = r.id AND rr.actor_type = ? AND rr.actor_id = ?
+         WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
          LIMIT 1`,
       )
-        .bind(actor.orgId, parsedBody.data.room_id)
-        .first<RoomRow>();
-      if (!existingRoom) {
+        .bind(
+          actor.actorId,
+          actor.actorId,
+          actor.actorId,
+          actor.actorType,
+          actor.actorId,
+          actor.orgId,
+          parsedBody.data.room_id,
+        )
+        .first<
+          RoomRow & {
+            owner: string;
+            role: "owner" | "approver" | "member" | "agent_readonly" | null;
+            joined: number;
+            active: number;
+            org_role: string | null;
+          }
+        >();
+      if (!accessRow) {
         return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
       }
-      targetRoom = existingRoom;
+      const isRoomOwner =
+        actor.actorType === "human" &&
+        (actor.actorId === accessRow.owner || accessRow.org_role === "owner");
+      if (
+        actor.actorType === "employee"
+          ? !accessRow.joined
+          : !isRoomOwner && !(accessRow.active && accessRow.role)
+      ) {
+        return jsonErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
+      }
+      const resolvedRoomRole = isRoomOwner ? "owner" : (accessRow.role ?? "member");
+      if (resolvedRoomRole === "agent_readonly") {
+        return jsonErr(c, 403, "FORBIDDEN", "Read-only agents cannot install packs into rooms.");
+      }
+      const roomPerm = await c.env.ORGANIZATION.getByName(`org:${actor.orgId}`).authorize({
+        orgId: actor.orgId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        action: "room.message.send",
+        resourceType: "room",
+        resourceId: accessRow.id,
+      });
+      if (roomPerm.decision !== "ALLOW") {
+        return jsonErr(c, 403, "FORBIDDEN", "Permission denied for target room.");
+      }
+      targetRoom = {
+        id: accessRow.id,
+        org_id: accessRow.org_id,
+        name: accessRow.name,
+        department_id: accessRow.department_id,
+        status: accessRow.status,
+        created_at: accessRow.created_at,
+      };
     } else {
+      if (actor.actorType !== "human") {
+        return jsonErr(
+          c,
+          403,
+          "FORBIDDEN",
+          "Only human operators may create new rooms when installing a pack.",
+        );
+      }
+      const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
+      const roomLimit = plan && effectiveLimit(plan, "rooms");
       const newRoomId = createId("room");
       const newRoomName = parsedBody.data.room_name ?? resolved.manifest.room_template.default_name;
+      const roomInsert = await c.env.DB.prepare(
+        `INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
+         SELECT ?, id, ?, NULL, 'active', ?
+         FROM organizations
+         WHERE id = ? AND status = 'active'
+           AND (? IS NULL OR (SELECT COUNT(*) FROM rooms WHERE org_id = ? AND status = 'active') < ?)`,
+      )
+        .bind(newRoomId, newRoomName, now, actor.orgId, roomLimit, actor.orgId, roomLimit)
+        .run();
+      if ((roomInsert.meta?.changes ?? 0) === 0) {
+        const quota = plan ? await checkResourceLimit(c.env, actor.orgId, "rooms") : null;
+        if (quota) {
+          return c.json(denialBody(c.get("requestId"), quota), 402);
+        }
+        return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+      }
       targetRoom = {
         id: newRoomId,
         org_id: actor.orgId,
@@ -502,28 +598,13 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       };
       statements.push(
         c.env.DB.prepare(
-          `INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
-           VALUES (?, ?, ?, NULL, 'active', ?)`,
-        ).bind(newRoomId, actor.orgId, newRoomName, now),
+          `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+           SELECT r.org_id, r.id, 'human', ?, 'member'
+           FROM rooms r
+           JOIN organizations o ON o.id = r.org_id
+           WHERE r.org_id = ? AND r.id = ? AND o.created_by_user_id <> ?`,
+        ).bind(actor.actorId, actor.orgId, newRoomId, actor.actorId),
       );
-      if (actor.actorType === "human") {
-        statements.push(
-          c.env.DB.prepare(
-            `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
-             SELECT r.org_id, r.id, 'human', ?, 'member'
-             FROM rooms r
-             JOIN organizations o ON o.id = r.org_id
-             WHERE r.org_id = ? AND r.id = ? AND o.created_by_user_id <> ?`,
-          ).bind(actor.actorId, actor.orgId, newRoomId, actor.actorId),
-        );
-      } else {
-        statements.push(
-          c.env.DB.prepare(
-            `INSERT INTO room_memberships (id, org_id, room_id, employee_id, status, joined_at, left_at)
-             VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
-          ).bind(createId("rmem"), actor.orgId, newRoomId, actor.actorId, now),
-        );
-      }
     }
 
     const gatedStepIds = new Set(
@@ -675,7 +756,7 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/packs/steps/:runId/approve", async (c) => {
-    const actor = await w2RoomAccess(c, "room.read");
+    const actor = await w2RoomAccess(c, "workflow.approve");
     if (actor instanceof Response) return actor;
 
     if (actor.actorType !== "human" || (actor.role !== "owner" && actor.role !== "approver")) {
@@ -835,13 +916,16 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
     const completedAt = requiresHumanApproval ? null : now;
     const inputJson = JSON.stringify(parsedBody.data.input ?? {});
     const outputJson = JSON.stringify({
+      ...(parsedBody.data.output ?? {}),
       step_title: step.title,
       owner_role: step.owner_role,
       output_kind: step.output_kind,
       sample_output: step.sample_output,
       awaiting_human_approval: requiresHumanApproval,
-      ...(parsedBody.data.output ?? {}),
     });
+    if (inputJson.length > MAX_STEP_PAYLOAD_BYTES || outputJson.length > MAX_STEP_PAYLOAD_BYTES) {
+      return jsonErr(c, 400, "INVALID_INPUT", "Step input or output exceeds 32 KB limit.");
+    }
 
     const inserted = await c.env.DB.prepare(
       `INSERT INTO w4_pack_step_runs (

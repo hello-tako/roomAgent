@@ -131,12 +131,35 @@ function packCategory(pack: Pick<IndustryPackSummary, "id" | "category">): strin
 
 function roleDisplay(role: string | PackRoleSpec): string {
   if (typeof role === "string") return role;
-  return role.title ?? role.name ?? role.role ?? role.id ?? "role";
+  return role.label ?? role.title ?? role.name ?? role.role ?? role.role_id ?? role.id ?? "role";
 }
 
 function gateDisplay(gate: string | PackApprovalGate): string {
   if (typeof gate === "string") return gate;
-  return gate.title ?? gate.label ?? gate.action ?? gate.id ?? "approval";
+  return (
+    gate.action_kind ??
+    gate.step_id ??
+    gate.title ??
+    gate.label ??
+    gate.action ??
+    gate.id ??
+    "approval"
+  );
+}
+
+function stepRoleLabel(step: PackWorkflowStep): string | null {
+  return step.owner_role ?? step.role ?? null;
+}
+
+function stepRequiresApproval(
+  step: PackWorkflowStep,
+  manifest: Pick<IndustryPackManifest, "approval_gates"> | null | undefined,
+): boolean {
+  if (step.requires_approval || step.approval_gate) return true;
+  if (!manifest?.approval_gates) return false;
+  return manifest.approval_gates.some(
+    (g) => typeof g !== "string" && g.step_id === step.id && g.requires_human_approval === true,
+  );
 }
 
 function safeExternalHttpUrl(raw: string | null | undefined): string | null {
@@ -222,26 +245,55 @@ const SAMPLE_CUSTOM_PACK_JSON = JSON.stringify(
   {
     id: "custom-ops",
     version: "1.0.0",
-    title: "Custom Ops Pack",
-    category: "dev",
-    description: "Custom declarative workflow imported from JSON manifest.",
-    suggested_roles: ["planner", "reviewer"],
+    name: "Custom Ops Pack",
+    category: "custom",
+    summary: "Custom declarative workflow imported cleanly from open pack JSON format.",
+    room_template: {
+      slug: "custom-ops-room",
+      default_name: "Custom Ops Room",
+      brief: "Coordinate multi-agent execution with explicit human release approval gates.",
+      default_view: "custom",
+    },
+    suggested_roles: [
+      {
+        role_id: "planner",
+        label: "Execution Planner",
+        instructions: "Break objectives into clear workflow steps and handoffs.",
+        recommended_clients: ["claude-code", "gemini-cli"],
+      },
+      {
+        role_id: "reviewer",
+        label: "Human Approver",
+        instructions: "Verify step artifacts before release sign-off.",
+        recommended_clients: ["human-console"],
+      },
+    ],
     tools: ["room_post", "task_create"],
-    approval_gates: ["publish_release"],
+    approval_gates: [
+      {
+        step_id: "release-signoff",
+        action_kind: "publish_external",
+        requires_human_approval: true,
+      },
+    ],
     workflow_steps: [
       {
         id: "draft-plan",
         title: "Draft execution plan",
-        role: "planner",
-        requires_approval: false,
+        owner_role: "planner",
+        output_kind: "plan",
+        sample_output: "Phased execution plan with risk checks.",
       },
       {
         id: "release-signoff",
         title: "Approve release bundle",
-        role: "reviewer",
-        requires_approval: true,
+        owner_role: "reviewer",
+        output_kind: "approval",
+        sample_output: "Human approval signed before release.",
       },
     ],
+    docs_md: "# Custom Ops Pack\nRun declarative multi-step agent rooms with explicit gates.",
+    starter_prompts: ["Outline step deliverables and request human release approval."],
   },
   null,
   2,
@@ -673,10 +725,21 @@ export function W4PacksPage() {
   const handleCreateReport = async (e: FormEvent) => {
     e.preventDefault();
     if (!orgId || !selectedRoomId || !reportTitle.trim()) return;
+    const verifiedIds = sources
+      .filter((s) => s.verification_status === "verified")
+      .map((s) => s.id);
+    if (verifiedIds.length === 0) {
+      pushToast({
+        tone: "warning",
+        title: "Verify at least one citation URL before generating a research report.",
+      });
+      return;
+    }
     try {
       const res = await createResearchReport(orgId, selectedRoomId, {
         title: reportTitle.trim(),
         body_md: reportBodyMd,
+        source_ids: verifiedIds,
       });
       setReports((prev) => [res.report, ...prev]);
       setReportTitle("");
@@ -784,12 +847,12 @@ export function W4PacksPage() {
 
   const handleReviewSubmission = async (
     submissionId: string,
-    review_status: "approved" | "returned",
+    decision: "approved" | "returned",
   ) => {
     if (!orgId || !selectedRoomId) return;
     try {
       const res = await reviewEducationSubmission(orgId, selectedRoomId, submissionId, {
-        review_status,
+        decision,
       });
       setSubmissions((prev) => prev.map((s) => (s.id === submissionId ? res.submission : s)));
     } catch (err) {
@@ -1097,22 +1160,24 @@ export function W4PacksPage() {
                     {t.w4.workflowStepsLabel}
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {detailPack.workflow_steps.map((step, i) => (
-                      <div
-                        key={step.id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 text-[12.5px]"
-                      >
-                        <div className="font-medium text-[var(--k-text)]">
-                          {i + 1}. {step.title}
+                    {detailPack.workflow_steps.map((step, i) => {
+                      const roleText = stepRoleLabel(step);
+                      const gated = stepRequiresApproval(step, detailPack);
+                      return (
+                        <div
+                          key={step.id}
+                          className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 text-[12.5px]"
+                        >
+                          <div className="font-medium text-[var(--k-text)]">
+                            {i + 1}. {step.title}
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-1.5">
+                            {roleText && <Badge tone="violet">{roleText}</Badge>}
+                            {gated && <Badge tone="warning">{t.w4.mandatoryGateBadge}</Badge>}
+                          </div>
                         </div>
-                        <div className="mt-1 flex flex-wrap gap-1.5">
-                          {step.role && <Badge tone="violet">{step.role}</Badge>}
-                          {(step.requires_approval || step.approval_gate) && (
-                            <Badge tone="warning">{t.w4.mandatoryGateBadge}</Badge>
-                          )}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1213,8 +1278,10 @@ export function W4PacksPage() {
                                       <span className="text-[13.5px] font-medium text-[var(--k-text)]">
                                         {idx + 1}. {step.title}
                                       </span>
-                                      {step.role && <Badge tone="violet">{step.role}</Badge>}
-                                      {(step.requires_approval || step.approval_gate) && (
+                                      {stepRoleLabel(step) && (
+                                        <Badge tone="violet">{stepRoleLabel(step)}</Badge>
+                                      )}
+                                      {stepRequiresApproval(step, manifest) && (
                                         <Badge tone="warning">
                                           <Lock className="h-3 w-3" aria-hidden="true" />
                                           {t.w4.mandatoryGateBadge}
@@ -1226,9 +1293,9 @@ export function W4PacksPage() {
                                         </Badge>
                                       )}
                                     </div>
-                                    {step.description && (
+                                    {(step.description || step.sample_output) && (
                                       <p className="m-0 text-[12px] text-[var(--k-text-muted)]">
-                                        {step.description}
+                                        {step.description || step.sample_output}
                                       </p>
                                     )}
                                   </div>
@@ -1670,7 +1737,10 @@ export function W4PacksPage() {
                     {reports.map((rpt) => {
                       const toc =
                         rpt.toc ??
-                        parseJsonSafe<Array<{ level?: number; title?: string }>>(rpt.toc_json, []);
+                        parseJsonSafe<Array<{ level?: number; text?: string; title?: string }>>(
+                          rpt.toc_json,
+                          [],
+                        );
                       return (
                         <div
                           key={rpt.id}
@@ -1683,7 +1753,9 @@ export function W4PacksPage() {
                           {toc.length > 0 && (
                             <ul className="mt-2 mb-0 list-disc pl-5 text-[12px] text-[var(--k-text-secondary)]">
                               {toc.map((item, idx) => (
-                                <li key={`${rpt.id}-toc-${idx}`}>{item.title ?? "Section"}</li>
+                                <li key={`${rpt.id}-toc-${idx}`}>
+                                  {item.text ?? item.title ?? "Section"}
+                                </li>
                               ))}
                             </ul>
                           )}
@@ -1792,13 +1864,16 @@ export function W4PacksPage() {
                               >
                                 Save Draft
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleApproveTicket(tk.id)}
-                                className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-                              >
-                                Approve Reply
-                              </button>
+                              {(tk.approval_status === "pending" ||
+                                tk.approval_status === "rejected") && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleApproveTicket(tk.id)}
+                                  className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+                                >
+                                  Approve Reply
+                                </button>
+                              )}
                             </div>
                           </div>
                         ))}
@@ -1947,22 +2022,25 @@ export function W4PacksPage() {
                                 {sub.draft_feedback || sub.submission_text}
                               </div>
                             </div>
-                            <div className="flex flex-wrap gap-2">
-                              <button
-                                type="button"
-                                onClick={() => void handleReviewSubmission(sub.id, "approved")}
-                                className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-                              >
-                                Approve Grade
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleReviewSubmission(sub.id, "returned")}
-                                className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
-                              >
-                                Return
-                              </button>
-                            </div>
+                            {(sub.review_status === "draft_graded" ||
+                              sub.review_status === "pending_review") && (
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleReviewSubmission(sub.id, "approved")}
+                                  className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+                                >
+                                  Approve Grade
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleReviewSubmission(sub.id, "returned")}
+                                  className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                >
+                                  Return
+                                </button>
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>

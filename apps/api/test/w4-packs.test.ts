@@ -997,5 +997,168 @@ describe("Wave W4 Industry Packs Engine & Domain Operations", () => {
       ownerTokenA,
     );
     expect(crossOrgRoomForOrgA.status).toBe(404);
+
+    // --- 8. REVIEWER SECURITY & EDGE REGRESSION INVARIANTS (HIGH-1/HIGH-2/MED-4..MED-8) ---
+    // HIGH-1: Unjoined employee cannot install a pack into another room in same org
+    const unjoinedEmpInstall = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/packs/dev/install`,
+      agentSessionA.token,
+      { room_id: otherRoomA.id },
+      { "x-employee-id": empA.id },
+    );
+    expect(unjoinedEmpInstall.status).toBe(403);
+
+    // MED-7: Employee cannot create a brand-new room via pack install
+    const empCreateRoomInstall = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/packs/dev/install`,
+      agentSessionA.token,
+      { room_name: "Agent Sneaky Room" },
+      { "x-employee-id": empA.id },
+    );
+    expect(empCreateRoomInstall.status).toBe(403);
+
+    // HIGH-2: Agency clients provisioned in roomA are NOT listed from isolated room `otherRoomA`
+    const otherRoomClientsRes = await apiJson<{
+      ok: boolean;
+      clients: Array<{ client_name: string }>;
+    }>(
+      app,
+      activeEnv,
+      "GET",
+      `/orgs/${orgA.id}/rooms/${otherRoomA.id}/pack-ops/agency/clients`,
+      ownerTokenA,
+    );
+    expect(otherRoomClientsRes.status).toBe(200);
+    expect(otherRoomClientsRes.data.clients).toEqual([]);
+
+    // MED-7: Duplicate agency client slug returns 409 CLIENT_SLUG_TAKEN (never 500)
+    const dupClient = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/pack-ops/agency/clients`,
+      ownerTokenA,
+      { client_name: "Acme North Duplicate", client_slug: "acme-north" },
+    );
+    expect(dupClient.status).toBe(409);
+    expect(dupClient.data.error.code).toBe("CLIENT_SLUG_TAKEN");
+
+    // MED-4: Org viewer granted room_roles='approver' is blocked by workflow.approve scope
+    const viewerUser = await store.createHumanUser({ displayName: "Org Viewer" });
+    await organizationStub(orgA.id).upsertHumanMember({
+      orgId: orgA.id,
+      actorType: "human",
+      actorId: orgA.createdByUserId,
+      targetUserId: viewerUser.id,
+      role: "viewer",
+    });
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'human', ?, 'approver')`,
+    )
+      .bind(orgA.id, roomA.id, viewerUser.id)
+      .run();
+    const viewerToken = await issueHumanToken(orgA.id, viewerUser.id);
+    const viewerApprove = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/pack-ops/commerce/products/${prodId}/approve`,
+      viewerToken,
+      {},
+    );
+    expect(viewerApprove.status).toBe(403);
+
+    // MED-4: Plain human member cannot verify research citations
+    const plainMember = await store.createHumanUser({ displayName: "Plain Member" });
+    await organizationStub(orgA.id).upsertHumanMember({
+      orgId: orgA.id,
+      actorType: "human",
+      actorId: orgA.createdByUserId,
+      targetUserId: plainMember.id,
+      role: "member",
+    });
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'human', ?, 'member')`,
+    )
+      .bind(orgA.id, roomA.id, plainMember.id)
+      .run();
+    const plainMemberToken = await issueHumanToken(orgA.id, plainMember.id);
+    const memberVerify = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/pack-ops/research/sources/${goodSrc.data.source.id}/verify`,
+      plainMemberToken,
+      { status: "verified" },
+    );
+    expect(memberVerify.status).toBe(403);
+
+    // MED-6: Caller output cannot overwrite awaiting_human_approval=true on gated pack steps
+    const installCom = await apiJson<{ ok: boolean; installation: { id: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/packs/commerce/install`,
+      ownerTokenA,
+      { room_id: roomA.id },
+    );
+    expect(installCom.status).toBe(201);
+    const tamperedStep = await apiJson<{
+      ok: boolean;
+      step_run: { status: string; output: { awaiting_human_approval: boolean } };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/packs/${installCom.data.installation.id}/steps/publish_product/run`,
+      ownerTokenA,
+      { output: { awaiting_human_approval: false } },
+    );
+    expect(tamperedStep.status).toBe(201);
+    expect(tamperedStep.data.step_run.status).toBe("pending_approval");
+    expect(tamperedStep.data.step_run.output.awaiting_human_approval).toBe(true);
+
+    // HIGH-3a & MED-8: Single product create OK, empty CSV price -> 400, unsafe image_url -> 400
+    const singleProd = await apiJson<{
+      ok: boolean;
+      product: { sku: string; publish_status: string };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/pack-ops/commerce/products`,
+      ownerTokenA,
+      { sku: "SINGLE-1", title: "Single Item", price_cents: 1500 },
+    );
+    expect(singleProd.status).toBe(201);
+    expect(singleProd.data.product.publish_status).toBe("draft");
+
+    const emptyPriceCsv = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/pack-ops/commerce/products/import-csv`,
+      ownerTokenA,
+      { csv: "sku,title,price_cents\nSKU-EMPTY,Missing Price," },
+    );
+    expect(emptyPriceCsv.status).toBe(400);
+
+    const badImgCsv = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${orgA.id}/rooms/${roomA.id}/pack-ops/commerce/products/import-csv`,
+      ownerTokenA,
+      { csv: "sku,title,price_cents,image_url\nSKU-XSS,Bad Image,1000,javascript:alert(1)" },
+    );
+    expect(badImgCsv.status).toBe(400);
   });
 });
