@@ -1190,6 +1190,7 @@ export function W7CommercialOpsPanel({
   refreshKey?: number;
 }) {
   const [orgIdInput, setOrgIdInput] = useState("");
+  const [refundOrgId, setRefundOrgId] = useState("");
   const [orgState, setOrgState] = useState<
     | { kind: "idle" }
     | { kind: "loading" }
@@ -1247,6 +1248,7 @@ export function W7CommercialOpsPanel({
     try {
       const res = await client.get("w7/orgs/" + encodeURIComponent(trimmed));
       setOrgState({ kind: "ready", data: normalizeW7OrgSnapshot(res, trimmed) });
+      setRefundOrgId(trimmed);
     } catch (err) {
       if (err instanceof ApiError && err.denied) {
         if (revoke) revoke();
@@ -1266,7 +1268,7 @@ export function W7CommercialOpsPanel({
 
   const handleRefundNoteSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const targetOrg = orgState.kind === "ready" ? orgState.data.org_id : orgIdInput.trim();
+    const targetOrg = refundOrgId.trim() || (orgState.kind === "ready" ? orgState.data.org_id : "");
     if (!targetOrg || !invoiceId.trim() || !dodoRef.trim() || !refundReason.trim()) return;
     setBusy(true);
     setNotice("");
@@ -1485,8 +1487,9 @@ export function W7CommercialOpsPanel({
           <label>
             Organization ID
             <input
-              value={orgIdInput}
-              onChange={(e) => setOrgIdInput(e.target.value)}
+              aria-label="Refund Organization ID"
+              value={refundOrgId}
+              onChange={(e) => setRefundOrgId(e.target.value)}
               placeholder="org_..."
               maxLength={128}
             />

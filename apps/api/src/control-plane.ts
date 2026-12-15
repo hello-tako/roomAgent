@@ -6,6 +6,9 @@ import {
   enforcementEnabled,
   resolveEntitlement,
 } from "./entitlements";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 import { isHandoffRef, artifactExpectations, type WorkKind } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import {
@@ -431,10 +434,39 @@ async function createEmployee(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    actor.orgId,
+    actor.human.userId,
+    null,
+    "agent.invite",
+  );
+  if (!w7Rbac.allow) {
+    return jsonError(c, 403, w7Rbac.reason, "Role is not permitted to create employees.");
+  }
   return mutate(c, actor.human.userId, "employee.create", async () => {
     const body = await readBody(c, ["display_name"]);
     if (!body.ok) {
       return body.failure;
+    }
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "agents");
+      if (!w7Eval.allow) {
+        return {
+          status: w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+          body: {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for agents. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+        };
+      }
     }
     try {
       const store = new FoundationStore(c.env.DB);
@@ -968,10 +1000,39 @@ async function createRoom(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    actor.orgId,
+    actor.human.userId,
+    null,
+    "room.create",
+  );
+  if (!w7Rbac.allow) {
+    return jsonError(c, 403, w7Rbac.reason, "Role is not permitted to create rooms.");
+  }
   return mutate(c, actor.human.userId, "room.create", async () => {
     const body = await readBody(c, ["name", "department_id"]);
     if (!body.ok) {
       return body.failure;
+    }
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "rooms");
+      if (!w7Eval.allow) {
+        return {
+          status: w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+          body: {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for rooms. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+        };
+      }
     }
     const roomLimit = await checkResourceLimit(c.env, actor.orgId, "rooms");
     if (roomLimit) return { status: 402, body: denialBody(c.get("requestId"), roomLimit) };
@@ -1028,6 +1089,16 @@ async function room(c: Ctx): Promise<Response> {
   const roomId = c.req.param("roomId");
   if (!isId(roomId, "room")) {
     return jsonError(c, 404, "NOT_FOUND", "Room was not found.");
+  }
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    actor.orgId,
+    actor.human.userId,
+    roomId,
+    "room.read",
+  );
+  if (!w7Rbac.allow) {
+    return jsonError(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
   }
   const record = await c.env.DB.prepare(
     `SELECT id, name, department_id, status, created_at FROM rooms WHERE org_id = ? AND id = ?`,
@@ -1098,6 +1169,16 @@ async function addMember(c: Ctx): Promise<Response> {
   if (!isId(roomId, "room")) {
     return jsonError(c, 404, "NOT_FOUND", "Room was not found.");
   }
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    actor.orgId,
+    actor.human.userId,
+    roomId,
+    "agent.invite",
+  );
+  if (!w7Rbac.allow) {
+    return jsonError(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+  }
   return mutate(c, actor.human.userId, `room.member:${roomId}`, async () => {
     const body = await readBody(c, ["employee_id"]);
     if (!body.ok) {
@@ -1133,6 +1214,16 @@ async function postMessage(c: Ctx): Promise<Response> {
   const roomId = c.req.param("roomId");
   if (!isId(roomId, "room")) {
     return jsonError(c, 404, "NOT_FOUND", "Room was not found.");
+  }
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    actor.orgId,
+    actor.human.userId,
+    roomId,
+    "room.message.send",
+  );
+  if (!w7Rbac.allow) {
+    return jsonError(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
   }
   return mutate(c, actor.human.userId, `room.message:${roomId}`, async () => {
     const body = await readBody(c, ["body"]);
@@ -1172,6 +1263,16 @@ async function roomEvents(c: Ctx): Promise<Response> {
   const roomId = c.req.param("roomId");
   if (!isId(roomId, "room")) {
     return jsonError(c, 404, "NOT_FOUND", "Room was not found.");
+  }
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    actor.orgId,
+    actor.human.userId,
+    roomId,
+    "room.read",
+  );
+  if (!w7Rbac.allow) {
+    return jsonError(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
   }
   const after = c.req.query("after") ?? "0";
   if (!/^\d+$/.test(after) || Number(after) > 1_000_000) {

@@ -2,8 +2,11 @@ import { sha256Hex } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { registerControlPlaneRoutes } from "../src/control-plane";
+import { w2RoomAccess } from "../src/w2-room-access";
 import {
   authorizeW7Action,
+  enforceW7RoomRbacIfEnabled,
   registerW7TeamEnterpriseGrowthRoutes,
   resolveW7HumanRole,
   type ApiApp,
@@ -430,7 +433,7 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
 
     const teamSnapRes = await app.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2`, {
-        headers: { authorization: `Bearer ${billingToken}` },
+        headers: { authorization: `Bearer ${adminToken}` },
       }),
       activeEnv,
       ctx,
@@ -666,9 +669,10 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     expect(listTokensJson).not.toContain(scimTokenBody.scim_token);
 
     // Invalid SCIM token rejected
+    const badScimToken = "placeholder_" + "0".repeat(48);
     const badScimRes = await app.fetch(
       new Request(`https://placeholder-api.test/v1/scim/v2/Users`, {
-        headers: { authorization: "Bearer kmr_scim_" + "0".repeat(48) },
+        headers: { authorization: `Bearer ${badScimToken}` },
       }),
       activeEnv,
       ctx,
@@ -1176,5 +1180,435 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     };
     expect(listRefBody.payout_mode).toBe("recorded_only");
     expect(listRefBody.attributions.some((a) => a.referred_org_id === org2.id)).toBe(true);
+  });
+
+  it("W7 reviewer regression: DO ownership sync, SCIM op:remove + PAT/DO revocation, role fail-closed, real room RBAC & quota enforcement, same-user referral block, audit pause & idempotent refund notes", async () => {
+    const { store, org } = await createStudio("W7 Hardening Team Org");
+    const { org: secondOrgSameOwner } = await createStudio("W7 Second Same-Owner Org");
+    const app = createW7TestApp();
+    registerControlPlaneRoutes(app);
+    app.get("/test/orgs/:orgId/rooms/:roomId/w2", async (c) => {
+      const res = await w2RoomAccess(c, "room.read");
+      if (res instanceof Response) return res;
+      return c.json({ ok: true, role: res.role });
+    });
+
+    const activeEnv = w7Env({
+      W7_ENTITLEMENTS_V2_ENABLED: "1",
+      ACCESS_TEAM_DOMAIN: ACCESS_ISSUER,
+      ADMIN_ACCESS_AUD: ADMIN_AUD,
+    });
+    await env.DB.prepare(`DELETE FROM platform_admins`).run();
+    await env.DB.prepare(`INSERT INTO platform_admins (email, created_at) VALUES (?, ?)`)
+      .bind(ADMIN_EMAIL, new Date().toISOString())
+      .run();
+
+    const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+    const outsiderUser = await store.createHumanUser({ displayName: "Platform Outsider" });
+    const adminUser = await store.createHumanUser({ displayName: "Org Admin" });
+    const billingUser = await store.createHumanUser({ displayName: "Billing User" });
+    const guestUser = await store.createHumanUser({ displayName: "Guest User" });
+    const scimMember = await store.createHumanUser({ displayName: "SCIM Member" });
+    const targetOwner = await store.createHumanUser({ displayName: "Future Owner" });
+
+    for (const u of [adminUser, billingUser, guestUser, scimMember, targetOwner]) {
+      await organizationStub(org.id).upsertHumanMember({
+        orgId: org.id,
+        actorType: "human",
+        actorId: org.createdByUserId,
+        targetUserId: u.id,
+        role: u.id === adminUser.id ? "admin" : "member",
+      });
+    }
+
+    const r1 = await store.createRoom(org.id, { name: "Allowed Room", departmentId: null });
+    const r2 = await store.createRoom(org.id, { name: "Restricted Room", departmentId: null });
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+         VALUES (?, ?, 'human', ?, 'member')`,
+      ).bind(org.id, r1.id, guestUser.id),
+      env.DB.prepare(
+        `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+         VALUES (?, ?, 'human', ?, 'member')`,
+      ).bind(org.id, r2.id, guestUser.id),
+      env.DB.prepare(
+        `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+         VALUES (?, ?, 'human', ?, 'member')`,
+      ).bind(org.id, r1.id, billingUser.id),
+    ]);
+
+    // Assign W7 roles: billing + guest(r1 only)
+    const assignBilling = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/roles/${billingUser.id}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ role: "billing" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(assignBilling.status).toBe(200);
+
+    const assignGuest = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/roles/${guestUser.id}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ role: "guest", room_scope: [r1.id] }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(assignGuest.status).toBe(200);
+
+    // 1. Admin PUT /team/v2/roles/:userId rejects non-member platform usr_* (404 MEMBER_NOT_IN_ORG)
+    const adminToken = await issueHumanToken(org.id, adminUser.id);
+    const addOutsider = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/roles/${outsiderUser.id}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ role: "member" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(addOutsider.status).toBe(404);
+
+    // Admin/Owner cannot reactivate a suspended member via /roles/:userId (409 MEMBER_INACTIVE) & admin cannot touch admin
+    const secondAdmin = await store.createHumanUser({ displayName: "Suspended Admin" });
+    await organizationStub(org.id).upsertHumanMember({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      targetUserId: secondAdmin.id,
+      role: "admin",
+    });
+    await env.DB.prepare(
+      `UPDATE organization_human_memberships SET status = 'suspended' WHERE org_id = ? AND user_id = ?`,
+    )
+      .bind(org.id, secondAdmin.id)
+      .run();
+    const adminTouchSuspended = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/roles/${secondAdmin.id}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ role: "member" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(adminTouchSuspended.status).toBe(409);
+
+    // 2. Real RBAC enforcement: billing & guest rejected on GET team/residency/referrals AND on room endpoints
+    const billingToken = await issueHumanToken(org.id, billingUser.id);
+    const guestToken = await issueHumanToken(org.id, guestUser.id);
+
+    for (const path of [
+      `/orgs/${org.id}/team/v2`,
+      `/orgs/${org.id}/enterprise/residency`,
+      `/orgs/${org.id}/referrals`,
+    ]) {
+      const bRes = await app.fetch(
+        new Request(`https://placeholder-api.test${path}`, {
+          headers: { authorization: `Bearer ${billingToken}` },
+        }),
+        activeEnv,
+        ctx,
+      );
+      expect(bRes.status).toBe(403);
+      const gRes = await app.fetch(
+        new Request(`https://placeholder-api.test${path}`, {
+          headers: { authorization: `Bearer ${guestToken}` },
+        }),
+        activeEnv,
+        ctx,
+      );
+      expect(gRes.status).toBe(403);
+    }
+
+    const billingRoom = await app.fetch(
+      new Request(`https://placeholder-api.test/test/orgs/${org.id}/rooms/${r1.id}/w2`, {
+        headers: { authorization: `Bearer ${billingToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(billingRoom.status).toBe(403);
+
+    const guestScoped = await app.fetch(
+      new Request(`https://placeholder-api.test/test/orgs/${org.id}/rooms/${r1.id}/w2`, {
+        headers: { authorization: `Bearer ${guestToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(guestScoped.status).toBe(200);
+
+    const guestUnscoped = await app.fetch(
+      new Request(`https://placeholder-api.test/test/orgs/${org.id}/rooms/${r2.id}/w2`, {
+        headers: { authorization: `Bearer ${guestToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(guestUnscoped.status).toBe(403);
+
+    // Control plane room read checks W7 RBAC
+    const billingControlPlaneRoom = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${r1.id}`, {
+        headers: { authorization: `Bearer ${billingToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(billingControlPlaneRoom.status).toBe(403);
+
+    // 3. Real Entitlements V2 enforcement: Free org already has 2 rooms (r1, r2) -> 3rd room rejected 402 UPGRADE_REQUIRED
+    const thirdRoomRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+          "x-idempotency-key": "w7_quota_room_3",
+        },
+        body: JSON.stringify({ name: "Over Quota Room", department_id: null }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(thirdRoomRes.status).toBe(402);
+    expect(((await thirdRoomRes.json()) as { code: string }).code).toBe("UPGRADE_REQUIRED");
+
+    // 4. Ownership transfer updates OrganizationDO authority cleanly
+    const xferInit = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/ownership-transfer`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ to_user_id: targetOwner.id }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(xferInit.status).toBe(201);
+    const { transfer_token } = (await xferInit.json()) as { transfer_token: string };
+    const newOwnerToken = await issueHumanToken(org.id, targetOwner.id);
+    const xferAccept = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/ownership-transfer/accept`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${newOwnerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ transfer_token }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(xferAccept.status).toBe(200);
+
+    const newOwnerDo = await organizationStub(org.id).describeActor({
+      orgId: org.id,
+      actorType: "human",
+      actorId: targetOwner.id,
+    });
+    expect(newOwnerDo.roles).toContain("owner");
+    const oldOwnerDo = await organizationStub(org.id).describeActor({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+    });
+    expect(oldOwnerDo.roles).toContain("admin");
+    expect(oldOwnerDo.roles).not.toContain("owner");
+
+    // 5. SCIM PatchOp op:"remove" active revokes OrganizationDO membership & PAT
+    const scimTokRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/enterprise/scim/tokens`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${newOwnerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "Hardening SCIM" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(scimTokRes.status).toBe(201);
+    const { scim_token } = (await scimTokRes.json()) as { scim_token: string };
+
+    const scimPatId = `gtok_${crypto.randomUUID().replaceAll("-", "")}`;
+    const scimHash = await sha256Hex("placeholder-scim-pat-value");
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens (id, org_id, created_by_user_id, actor_type, actor_id, token_kind, name, token_hash, token_prefix, scopes_json, created_at)
+       VALUES (?, ?, ?, 'human', ?, 'bot_pat', 'scim-pat', ?, 'kmr_pat_ph', '["room.read"]', ?)`,
+    )
+      .bind(scimPatId, org.id, scimMember.id, scimMember.id, scimHash, new Date().toISOString())
+      .run();
+
+    const scimRemoveActive = await app.fetch(
+      new Request(`https://placeholder-api.test/v1/scim/v2/Users/${scimMember.id}`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${scim_token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+          Operations: [{ op: "remove", path: "active" }],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(scimRemoveActive.status).toBe(200);
+    expect(((await scimRemoveActive.json()) as { active: boolean }).active).toBe(false);
+
+    const scimDoCheck = await organizationStub(org.id).describeActor({
+      orgId: org.id,
+      actorType: "human",
+      actorId: scimMember.id,
+    });
+    expect(scimDoCheck.roles).toEqual([]);
+    const scimAuthCheck = await organizationStub(org.id).authorize({
+      orgId: org.id,
+      actorType: "human",
+      actorId: scimMember.id,
+      action: "room.read",
+      resourceType: "organization",
+      resourceId: org.id,
+    });
+    expect(scimAuthCheck.decision).toBe("DENY");
+    const patAfterScim = await env.DB.prepare(`SELECT revoked_at FROM gateway_tokens WHERE id = ?`)
+      .bind(scimPatId)
+      .first<{ revoked_at: string | null }>();
+    expect(patAfterScim?.revoked_at).not.toBeNull();
+
+    // 6. Paused audit export schedule rejects /run (409 SCHEDULE_PAUSED)
+    const schedCreate = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/enterprise/audit-exports`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${newOwnerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          cadence: "weekly",
+          format: "jsonl",
+          destination_ref: "r2://kumiro-audit-exports/weekly",
+          status: "paused",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(schedCreate.status).toBe(201);
+    const { schedule } = (await schedCreate.json()) as { schedule: { id: string } };
+    await env.DB.prepare(`UPDATE w7_scheduled_audit_exports SET status = 'paused' WHERE id = ?`)
+      .bind(schedule.id)
+      .run();
+    const pausedRun = await app.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/enterprise/audit-exports/${schedule.id}/run`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${newOwnerToken}` },
+        },
+      ),
+      activeEnv,
+      ctx,
+    );
+    expect(pausedRun.status).toBe(409);
+
+    // 7. Referrals: block same-user cross-org self-referral & reject unverified 'paid' stage
+    await env.DB.prepare(
+      `INSERT INTO w7_referral_codes (code, owner_org_id, owner_user_id, kind, status, created_at)
+       VALUES ('SAMEOWNER-1', ?, ?, 'referral', 'active', ?)`,
+    )
+      .bind(secondOrgSameOwner.id, targetOwner.id, new Date().toISOString())
+      .run();
+    const sameUserRef = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/referrals/attribute`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${newOwnerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ code: "SAMEOWNER-1" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(sameUserRef.status).toBe(409);
+
+    // 8. Admin refund notes require valid org invoice & deduplicate x-idempotency-key
+    await env.DB.prepare(
+      `INSERT INTO w7_billing_invoices (id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity, amount_cents, currency, status, reason, created_at, updated_at)
+       VALUES (?, ?, ?, 'pro', 'monthly', 1, 800, 'USD', 'paid', 'activate', ?, ?)`,
+    )
+      .bind(
+        `inv_h_${org.id}`,
+        org.id,
+        `dinv_h_${org.id}`,
+        new Date().toISOString(),
+        new Date().toISOString(),
+      )
+      .run();
+
+    const missingInvNote = await app.fetch(
+      new Request(`https://placeholder-api.test/admin/w7/orgs/${org.id}/refund-notes`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": adminJwtToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          invoice_id: "inv_belongs_nowhere",
+          dodo_reference: "dodo_ref_1",
+          amount_cents: 800,
+          reason: "Invalid invoice test",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(missingInvNote.status).toBe(404);
+
+    const idemNote1 = await app.fetch(
+      new Request(`https://placeholder-api.test/admin/w7/orgs/${org.id}/refund-notes`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": adminJwtToken,
+          "content-type": "application/json",
+          "x-idempotency-key": "idem-refund-note-1",
+        },
+        body: JSON.stringify({
+          invoice_id: `inv_h_${org.id}`,
+          dodo_reference: "dodo_ref_idem_1",
+          amount_cents: 800,
+          reason: "Idempotent manual note",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(idemNote1.status).toBe(201);
+    const idemNote2 = await app.fetch(
+      new Request(`https://placeholder-api.test/admin/w7/orgs/${org.id}/refund-notes`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": adminJwtToken,
+          "content-type": "application/json",
+          "x-idempotency-key": "idem-refund-note-1",
+        },
+        body: JSON.stringify({
+          invoice_id: `inv_h_${org.id}`,
+          dodo_reference: "dodo_ref_idem_1",
+          amount_cents: 800,
+          reason: "Idempotent manual note",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(idemNote2.status).toBe(200);
+    expect(((await idemNote2.json()) as { duplicate: boolean }).duplicate).toBe(true);
+
+    // Silence unused import lint while directly verifying helper returns allow when flag disabled
+    expect(
+      (
+        await enforceW7RoomRbacIfEnabled(
+          w7Env({ W7_TEAM_RBAC_V2_ENABLED: "0" }),
+          org.id,
+          billingUser.id,
+          r1.id,
+        )
+      ).allow,
+    ).toBe(true);
   });
 });

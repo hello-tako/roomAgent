@@ -19,6 +19,7 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import { registerW4DomainPackRoutes } from "./w4-domain-packs";
@@ -483,6 +484,27 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         "INVALID_INPUT",
         parsedBody.error.issues[0]?.message ?? "Invalid install payload.",
       );
+    }
+
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "packs");
+      if (!w7Eval.allow) {
+        const status = w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for packs. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          status,
+        );
+      }
     }
 
     const now = new Date().toISOString();

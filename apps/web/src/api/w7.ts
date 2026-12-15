@@ -317,14 +317,31 @@ function extractExtendedPlans(res: Record<string, unknown>): BillingV2ExtendedPl
   }
   if (Array.isArray(res.available_plans)) {
     return (res.available_plans as Array<Record<string, unknown>>)
-      .filter((p) => p.code === "business" || p.code === "enterprise")
       .map((p) => ({
-        code: String(p.code),
-        name: typeof p.name === "string" ? p.name : String(p.code),
-        monthly_usd: typeof p.monthly_cents === "number" ? Math.round(p.monthly_cents / 100) : null,
-        yearly_usd: typeof p.yearly_cents === "number" ? Math.round(p.yearly_cents / 100) : null,
-        price_label: typeof p.price_label === "string" ? p.price_label : null,
-      }));
+        raw: p,
+        code:
+          typeof p.plan_code === "string" ? p.plan_code : typeof p.code === "string" ? p.code : "",
+      }))
+      .filter(({ code }) => code === "business" || code === "enterprise")
+      .map(({ raw: p, code }) => {
+        const monthlyUsd =
+          typeof p.monthly_cents === "number" ? Math.round(p.monthly_cents / 100) : null;
+        const yearlyUsd =
+          typeof p.yearly_cents === "number" ? Math.round(p.yearly_cents / 100) : null;
+        return {
+          code,
+          name:
+            typeof p.name === "string" ? p.name : code === "business" ? "Business" : "Enterprise",
+          monthly_usd: monthlyUsd,
+          yearly_usd: yearlyUsd,
+          price_label:
+            typeof p.price_label === "string"
+              ? p.price_label
+              : monthlyUsd !== null && monthlyUsd > 0
+                ? `$${monthlyUsd}/seat/mo`
+                : "Custom",
+        };
+      });
   }
   return [];
 }
@@ -756,7 +773,7 @@ export async function getDataResidency(orgId: string): Promise<DataResidencyReco
     org_id: String(r.org_id ?? orgId),
     region,
     do_location_hint: String(r.do_location_hint ?? "auto"),
-    r2_prefix: String(r.r2_prefix ?? `orgs/${orgId}/`),
+    r2_prefix: String(r.r2_prefix ?? `org-${orgId}/${region}/`),
     updated_at: typeof r.updated_at === "string" ? r.updated_at : undefined,
   };
 }
@@ -778,7 +795,7 @@ export async function updateDataResidency(
     org_id: String(r.org_id ?? orgId),
     region,
     do_location_hint: String(r.do_location_hint ?? "auto"),
-    r2_prefix: String(r.r2_prefix ?? `orgs/${orgId}/`),
+    r2_prefix: String(r.r2_prefix ?? `org-${orgId}/${region}/`),
     updated_at: typeof r.updated_at === "string" ? r.updated_at : undefined,
   };
 }

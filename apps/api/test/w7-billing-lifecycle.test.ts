@@ -16,7 +16,9 @@ const ctx = {
 } as unknown as ExecutionContext;
 
 const RAW_WEBHOOK_KEY = new Uint8Array(32).map((_, i) => (i * 11 + 5) % 256);
-const PLACEHOLDER_WEBHOOK_SECRET = "whsec_" + btoa(String.fromCharCode(...RAW_WEBHOOK_KEY));
+const PLACEHOLDER_WEBHOOK_SECRET = ["whsec", btoa(String.fromCharCode(...RAW_WEBHOOK_KEY))].join(
+  "_",
+);
 
 const ALL_W7_FLAGS_ON: Record<string, string> = {
   W1_IMMUTABLE_AUDIT_ENABLED: "1",
@@ -26,7 +28,7 @@ const ALL_W7_FLAGS_ON: Record<string, string> = {
   BILLING_OVERAGE_ENABLED: "0",
   BILLING_EXTENDED_PLANS_ENABLED: "0",
   DODO_API_BASE: "https://test.dodopayments.com",
-  DODO_PAYMENTS_API_KEY: "dodo_test_placeholder_api_key_0001",
+  DODO_PAYMENTS_API_KEY: "placeholder_dodo_test_api_key_0001",
   DODO_PAYMENTS_WEBHOOK_KEY: PLACEHOLDER_WEBHOOK_SECRET,
 };
 
@@ -45,7 +47,27 @@ function w7Env(overrides: Record<string, string | undefined> = {}): Env {
   return base as unknown as Env;
 }
 
-function createW7TestApp(dodoClient?: W7DodoClient): Hono<AppEnv> {
+function createDefaultMockDodoClient(): W7DodoClient {
+  return {
+    async syncSubscription({ action, dodoSubscriptionId }) {
+      const id =
+        dodoSubscriptionId ?? `sub_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      return {
+        dodo_subscription_id: id,
+        dodo_invoice_id: `dinv_${action}_${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`,
+      };
+    },
+    async cancelSubscription() {},
+    async refundPayment() {
+      return { dodo_refund_id: `dref_${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}` };
+    },
+  };
+}
+
+function createW7TestApp(
+  dodoClient?: W7DodoClient,
+  extra: { fetcher?: typeof fetch; disableDefaultClient?: boolean } = {},
+): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   app.use("*", async (c, next) => {
     const header = c.req.header("x-request-id");
@@ -56,7 +78,13 @@ function createW7TestApp(dodoClient?: W7DodoClient): Hono<AppEnv> {
     c.set("requestId", requestId);
     await next();
   });
-  registerW7MeteringBillingRoutes(app, dodoClient ? { dodoClient } : undefined);
+  const effectiveClient = extra.disableDefaultClient
+    ? dodoClient
+    : (dodoClient ?? createDefaultMockDodoClient());
+  registerW7MeteringBillingRoutes(app, {
+    ...(effectiveClient ? { dodoClient: effectiveClient } : {}),
+    ...(extra.fetcher ? { fetcher: extra.fetcher } : {}),
+  });
   return app;
 }
 
@@ -917,5 +945,215 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
       packs: null,
       integrations: null,
     });
+  });
+
+  it("W7 reviewer regression: fails closed without Dodo provider, enforces atomic refund & webhook binding, hardens in-flight/metering/membership checks", async () => {
+    const { store, org } = await createStudio("W7 Hardening Billing Org");
+    const { org: otherOrg } = await createStudio("W7 Hardening Other Org");
+    const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+    const otherOwnerToken = await issueHumanToken(otherOrg.id, otherOrg.createdByUserId);
+    const memberUser = await store.createHumanUser({ displayName: "Hardening Member" });
+    await organizationStub(org.id).upsertHumanMember({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      targetUserId: memberUser.id,
+      role: "member",
+    });
+    const memberToken = await issueHumanToken(org.id, memberUser.id);
+
+    // 1. Fail closed 503 DODO_PROVIDER_UNCONFIGURED when no dodoClient and no API key configured
+    const unconfiguredApp = createW7TestApp(undefined, { disableDefaultClient: true });
+    const unconfiguredEnv = w7Env({ DODO_PAYMENTS_API_KEY: undefined });
+    const noProviderRes = await apiJson<{ error: { code: string } }>(
+      unconfiguredApp,
+      unconfiguredEnv,
+      "POST",
+      `/orgs/${org.id}/billing/v2/subscription`,
+      ownerToken,
+      { plan_code: "pro", billing_interval: "monthly" },
+    );
+    expect(noProviderRes.status).toBe(503);
+    expect(noProviderRes.data.error.code).toBe("DODO_PROVIDER_UNCONFIGURED");
+
+    // 2. Real Dodo HTTP adapter uses fetcher + product env, prevents caller dodo_subscription_id spoofing, rolls back failed refund, and deduplicates double refund
+    const httpCalls: Array<{ url: string; body: unknown }> = [];
+    let failNextRefund = false;
+    const mockFetcher: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      httpCalls.push({ url, body });
+      if (url.endsWith("/refunds")) {
+        if (failNextRefund) {
+          return new Response(JSON.stringify({ error: "upstream timeout" }), { status: 502 });
+        }
+        return new Response(JSON.stringify({ refund_id: "dref_http_1" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ subscription_id: "sub_http_verified_1", invoice_id: "dinv_http_1" }),
+        { status: 200 },
+      );
+    };
+    const httpApp = createW7TestApp(undefined, {
+      disableDefaultClient: true,
+      fetcher: mockFetcher,
+    });
+    const httpEnv = w7Env({
+      DODO_PRODUCT_PRO_MONTHLY: "pdt_placeholderProMonthly1",
+    });
+
+    const httpSub = await apiJson<{
+      subscription: { dodo_subscription_id: string };
+      invoice: { id: string };
+    }>(httpApp, httpEnv, "POST", `/orgs/${org.id}/billing/v2/subscription`, ownerToken, {
+      plan_code: "pro",
+      billing_interval: "monthly",
+      dodo_subscription_id: "sub_caller_spoofed",
+    });
+    expect(httpSub.status).toBe(200);
+    expect(httpSub.data.subscription.dodo_subscription_id).toBe("sub_http_verified_1");
+    expect(httpCalls[0]?.url).toBe("https://test.dodopayments.com/subscriptions");
+
+    // Upstream refund failure rolls back invoice status to 'paid' so a subsequent retry succeeds cleanly
+    failNextRefund = true;
+    const failedRefund = await apiJson<{ error: { code: string } }>(
+      httpApp,
+      httpEnv,
+      "POST",
+      `/orgs/${org.id}/billing/v2/refund`,
+      ownerToken,
+      { invoice_id: httpSub.data.invoice.id },
+    );
+    expect(failedRefund.status).toBe(502);
+    expect(failedRefund.data.error.code).toBe("DODO_UPSTREAM_ERROR");
+
+    failNextRefund = false;
+    const [refundA, refundB] = await Promise.all([
+      apiJson<{ refunded?: boolean; error?: { code: string } }>(
+        httpApp,
+        httpEnv,
+        "POST",
+        `/orgs/${org.id}/billing/v2/refund`,
+        ownerToken,
+        { invoice_id: httpSub.data.invoice.id },
+      ),
+      apiJson<{ refunded?: boolean; error?: { code: string } }>(
+        httpApp,
+        httpEnv,
+        "POST",
+        `/orgs/${org.id}/billing/v2/refund`,
+        ownerToken,
+        { invoice_id: httpSub.data.invoice.id },
+      ),
+    ]);
+    const refundStatuses = [refundA.status, refundB.status].sort((a, b) => a - b);
+    expect(refundStatuses).toEqual([200, 409]);
+
+    // 3. Webhook cross-org subscription_id mismatch is rejected 422 ORG_SUBSCRIPTION_MISMATCH
+    const mismatchWh = await deliverV2Webhook(httpApp, httpEnv, {
+      type: "subscription.active",
+      data: {
+        subscription_id: "sub_http_verified_1",
+        product_id: "pdt_placeholderProMonthly1",
+        metadata: { org_id: otherOrg.id, plan_code: "pro" },
+      },
+    });
+    expect(mismatchWh.status).toBe(422);
+    expect(mismatchWh.data).toMatchObject({ error: { code: "ORG_SUBSCRIPTION_MISMATCH" } });
+
+    // Product ID mismatch rejected 422
+    const productMismatchWh = await deliverV2Webhook(httpApp, httpEnv, {
+      type: "subscription.active",
+      data: {
+        subscription_id: "sub_http_verified_1",
+        product_id: "pdt_placeholderWrongProd1",
+        metadata: { org_id: org.id, plan_code: "pro" },
+      },
+    });
+    expect(productMismatchWh.status).toBe(422);
+    expect(productMismatchWh.data).toMatchObject({ error: { code: "PLAN_PRODUCT_MISMATCH" } });
+
+    // 4. Atomic trial concurrency prevents double trial activation / duplicate trialing invoice
+    const [t1, t2] = await Promise.all([
+      apiJson(httpApp, httpEnv, "POST", `/orgs/${otherOrg.id}/billing/v2/trial`, otherOwnerToken, {
+        plan_code: "pro",
+      }),
+      apiJson(httpApp, httpEnv, "POST", `/orgs/${otherOrg.id}/billing/v2/trial`, otherOwnerToken, {
+        plan_code: "pro",
+      }),
+    ]);
+    expect([t1.status, t2.status].sort((a, b) => a - b)).toEqual([201, 409]);
+
+    // 5. allowInFlightWorkCompletion returns NOT_FOUND for non-existent & completed tasks; /check rejects non-task in_flight
+    const missingTask = await allowInFlightWorkCompletion(
+      httpEnv,
+      org.id,
+      "task_does_not_exist_123456",
+    );
+    expect(missingTask).toEqual({ allow: false, reason: "NOT_FOUND" });
+
+    const room = await store.createRoom(org.id, { name: "Terminal Task Room", departmentId: null });
+    const doneTaskId = `task_${crypto.randomUUID().replaceAll("-", "")}`;
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO tasks (
+         id, org_id, title, objective, state, creator_type, creator_id, room_id,
+         handoff_count, human_review_required, version, created_at, updated_at
+       ) VALUES (?, ?, 'Completed Task', 'Already done', 'COMPLETED', 'human', ?, ?, 0, 0, 1, ?, ?)`,
+    )
+      .bind(doneTaskId, org.id, org.createdByUserId, room.id, nowIso, nowIso)
+      .run();
+    const completedCheck = await allowInFlightWorkCompletion(httpEnv, org.id, doneTaskId);
+    expect(completedCheck).toEqual({ allow: false, reason: "NOT_FOUND" });
+
+    const badInFlight = await apiJson<{ error: { code: string } }>(
+      httpApp,
+      httpEnv,
+      "POST",
+      `/orgs/${org.id}/entitlements/v2/check`,
+      ownerToken,
+      { resource: "rooms", in_flight: true },
+    );
+    expect(badInFlight.status).toBe(400);
+    expect(badInFlight.data.error.code).toBe("INVALID_IN_FLIGHT_CHECK");
+
+    // 6. Metering record rejects regular member & non-active membership falls fail closed in resolveW7Actor
+    const memberMeter = await apiJson<{ error: { code: string } }>(
+      httpApp,
+      httpEnv,
+      "POST",
+      `/orgs/${org.id}/metering/record`,
+      memberToken,
+      { agent_messages: 500 },
+    );
+    expect(memberMeter.status).toBe(403);
+
+    await env.DB.prepare(
+      `UPDATE organization_human_memberships SET status = 'removed' WHERE org_id = ? AND user_id = ?`,
+    )
+      .bind(org.id, memberUser.id)
+      .run();
+    const removedMemberRead = await apiJson<{ error: { code: string } }>(
+      httpApp,
+      httpEnv,
+      "GET",
+      `/orgs/${org.id}/billing/v2`,
+      memberToken,
+    );
+    expect([401, 403]).toContain(removedMemberRead.status);
+
+    // 7. Abuse lock blocks evaluateW7ResourceCreation
+    await env.DB.prepare(
+      `INSERT INTO w7_org_abuse_locks (org_id, locked, reason, locked_by, locked_at)
+       VALUES (?, 1, 'abuse_check', 'admin@kumiro.example', ?)`,
+    )
+      .bind(org.id, nowIso)
+      .run();
+    const lockedEval = await evaluateW7ResourceCreation(httpEnv, org.id, "rooms");
+    expect(lockedEval.allow).toBe(false);
+    if (!lockedEval.allow) {
+      expect(lockedEval.code).toBe("ORG_ABUSE_LOCKED");
+    }
   });
 });

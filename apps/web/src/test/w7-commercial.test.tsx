@@ -479,7 +479,7 @@ describe("W7 Commercial Console UI", () => {
         };
         transfers.push(tr);
         return makeJsonResponse(
-          { transfer_id: tr.id, transfer: tr, transfer_token: "kmr_xfer_placeholder_token" },
+          { transfer_id: tr.id, transfer: tr, transfer_token: "placeholder_kmr_xfer_token" },
           201,
         );
       }
@@ -600,7 +600,13 @@ describe("W7 Commercial Console UI", () => {
     await submitFormByButtonTestId(host.container, "w7-initiate-transfer-btn");
     await flushUi();
     expect(findByTestId(host.container, "w7-transfer-token-banner").text()).toContain(
-      "kmr_xfer_placeholder_token",
+      "placeholder_kmr_xfer_token",
+    );
+    await setControlValue(
+      host.container,
+      "w7-transfer-accept-token-xfer_1",
+      "placeholder_kmr_xfer_token",
+      "input",
     );
     await clickNode(host.container, findByTestId(host.container, "w7-accept-transfer-xfer_1"));
     await flushUi();
@@ -649,7 +655,7 @@ describe("W7 Commercial Console UI", () => {
     );
   });
 
-  it("shows enterprise gated notice when W7_ENTERPRISE_ENABLED is off", async () => {
+  it("shows enterprise gated notice when W7_ENTERPRISE_ENABLED is off and extracts extended plans with plan_code", async () => {
     (globalThis as { __KUMIRO_ULTRA_FLAGS__?: Record<string, boolean> }).__KUMIRO_ULTRA_FLAGS__ = {
       W7_BILLING_V2_ENABLED: true,
       W7_TEAM_RBAC_V2_ENABLED: false,
@@ -666,5 +672,46 @@ describe("W7 Commercial Console UI", () => {
     expect(findByTestId(host.container, "w7-enterprise-gated-notice").text()).toContain(
       "Enterprise controls are gated off",
     );
+    expect(
+      host.container.all().some((n) => n.attributes["data-testid"] === "w7-contact-sales-btn"),
+    ).toBe(false);
+
+    const { getBillingV2Summary } = await import("../api/w7");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        makeJsonResponse({
+          subscription: {
+            org_id: ORG_ID,
+            plan_code: "free",
+            billing_interval: "monthly",
+            seat_quantity: 1,
+            status: "free",
+          },
+          invoices: [],
+          available_plans: [
+            { plan_code: "business", monthly_cents: 4500, yearly_cents: 45000 },
+            { plan_code: "enterprise", monthly_cents: 0, yearly_cents: 0 },
+          ],
+        }),
+      ),
+    );
+    const billing = await getBillingV2Summary(ORG_ID);
+    expect(billing.extended_plans).toEqual([
+      {
+        code: "business",
+        name: "Business",
+        monthly_usd: 45,
+        yearly_usd: 450,
+        price_label: "$45/seat/mo",
+      },
+      {
+        code: "enterprise",
+        name: "Enterprise",
+        monthly_usd: 0,
+        yearly_usd: 0,
+        price_label: "Custom",
+      },
+    ]);
   });
 });

@@ -408,6 +408,9 @@ describe("W7 commercial ops panel", () => {
       expect(container.text()).toContain("Signup");
       expect(container.text()).toContain("12");
       expect(container.text()).toContain("Trial started");
+      expect(renderToStaticMarkup(<W7CommercialOpsPanel client={client200} />)).toContain(
+        'aria-label="Refund Organization ID"',
+      );
       await act(async () => {
         root.unmount();
       });

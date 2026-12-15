@@ -477,6 +477,134 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return allow(applied.version);
   }
 
+  async transferOwnership(command: {
+    orgId: string;
+    actorType: ActorType;
+    actorId: string;
+    targetUserId: string;
+  }): Promise<AuthorityDecision> {
+    const boundary = this.boundary(command.orgId);
+    if (boundary) return boundary;
+    if (!(await this.ensureHydrated(command.orgId))) return deny("TENANT_BOUNDARY", 0);
+    if (command.actorType !== "human" || !isId(command.targetUserId, "usr")) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const snap = this.snapshot();
+    if (command.actorId !== snap.ownerHumanId || command.targetUserId === snap.ownerHumanId) {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const prevOwnerId = snap.ownerHumanId;
+    const targetRow =
+      this.ctx.storage.sql
+        .exec<{ role: string; status: string }>(
+          `SELECT role, status FROM human_memberships WHERE user_id = ?`,
+          command.targetUserId,
+        )
+        .toArray()[0] ?? null;
+    if (!targetRow || targetRow.status !== "active") {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
+    const prevOwnerRow =
+      this.ctx.storage.sql
+        .exec<{ role: string; status: string }>(
+          `SELECT role, status FROM human_memberships WHERE user_id = ?`,
+          prevOwnerId,
+        )
+        .toArray()[0] ?? null;
+
+    const applied = this.apply(() =>
+      this.withVersion(() => {
+        this.ctx.storage.sql.exec(`UPDATE meta SET owner_human_id = ?`, command.targetUserId);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO human_memberships (user_id, role, status) VALUES (?, 'owner', 'active')
+           ON CONFLICT(user_id) DO UPDATE SET role = 'owner', status = 'active'`,
+          command.targetUserId,
+        );
+        this.ctx.storage.sql.exec(
+          `INSERT INTO human_memberships (user_id, role, status) VALUES (?, 'admin', 'active')
+           ON CONFLICT(user_id) DO UPDATE SET role = 'admin', status = 'active'`,
+          prevOwnerId,
+        );
+        return () => {
+          this.ctx.storage.sql.exec(`UPDATE meta SET owner_human_id = ?`, prevOwnerId);
+          this.ctx.storage.sql.exec(
+            `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
+            targetRow.role,
+            targetRow.status,
+            command.targetUserId,
+          );
+          if (prevOwnerRow) {
+            this.ctx.storage.sql.exec(
+              `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
+              prevOwnerRow.role,
+              prevOwnerRow.status,
+              prevOwnerId,
+            );
+          } else {
+            this.ctx.storage.sql.exec(
+              `DELETE FROM human_memberships WHERE user_id = ?`,
+              prevOwnerId,
+            );
+          }
+        };
+      }),
+    );
+    if (!applied) return allow(this.policyVersion());
+
+    const at = this.now();
+    const statements: D1PreparedStatement[] = [
+      this.env.DB.prepare(
+        `UPDATE organizations
+         SET created_by_user_id = ?
+         WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
+      ).bind(command.targetUserId, command.orgId, prevOwnerId),
+      this.env.DB.prepare(
+        `INSERT INTO organization_human_memberships
+           (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'owner', 'active', ?, ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           role = 'owner',
+           status = 'active',
+           updated_at = excluded.updated_at`,
+      ).bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        command.orgId,
+        command.targetUserId,
+        prevOwnerId,
+        at,
+        at,
+      ),
+      this.env.DB.prepare(
+        `INSERT INTO organization_human_memberships
+           (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'admin', 'active', ?, ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           role = 'admin',
+           status = 'active',
+           updated_at = excluded.updated_at`,
+      ).bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        command.orgId,
+        prevOwnerId,
+        command.targetUserId,
+        at,
+        at,
+      ),
+      this.env.DB.prepare(
+        `UPDATE gateway_tokens SET revoked_at = ?
+         WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+      ).bind(at, command.orgId, prevOwnerId),
+      this.env.DB.prepare(
+        `UPDATE mcp_oauth_grants SET status = 'denied'
+         WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+      ).bind(command.orgId, prevOwnerId),
+      this.policyProjection(command.orgId, applied.version),
+    ];
+
+    await this.project(applied, statements);
+    return allow(applied.version);
+  }
+
   async removeHumanMember(command: {
     orgId: string;
     actorType: ActorType;

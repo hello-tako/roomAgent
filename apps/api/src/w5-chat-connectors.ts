@@ -4,7 +4,8 @@ import { z } from "zod";
 import { randomHex } from "./gateway-auth";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import {
@@ -853,6 +854,27 @@ export function registerW5ChatConnectorRoutes(
         "NOT_FOUND",
         "Target employee is not an active member of this room.",
       );
+    }
+
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "integrations");
+      if (!w7Eval.allow) {
+        const status = w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for integrations. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          status,
+        );
+      }
     }
 
     let secretEnc: string;

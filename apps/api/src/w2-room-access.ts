@@ -2,6 +2,7 @@ import { isId } from "@ai-company/domain";
 import type { Context } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
 import type { RoomActor } from "./room-access";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -77,6 +78,12 @@ export async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Respons
   const role: RoomActor["role"] = isOwner ? "owner" : (row.role ?? "member");
   if (role === "agent_readonly" && !READONLY_SCOPES.has(scope)) {
     return fail(403, "FORBIDDEN", "Read-only agents cannot perform mutations.");
+  }
+  if (actorType === "human") {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, actorId, roomId, scope);
+    if (!w7Rbac.allow) {
+      return fail(403, "FORBIDDEN", "W7 role policy forbids access to this room.");
+    }
   }
 
   const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({

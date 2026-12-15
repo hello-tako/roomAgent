@@ -4,8 +4,9 @@ import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
 import { readJsonObj } from "./push-queue";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { escapeCsvCell, recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { consumeRateLimit } from "./w1-rate-limit";
 import { assertSafeWebhookUrl } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -131,7 +132,7 @@ function makeId(prefix: string): string {
 
 function w7Err(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409 | 500,
+  status: 400 | 401 | 403 | 404 | 409 | 429 | 500 | 502 | 503,
   code: string,
   message: string,
 ): Response {
@@ -367,6 +368,44 @@ export async function authorizeW7Action(
   return { allowed: false, decision: "DENY", reason: "NO_PERMISSION", role, roomScope };
 }
 
+const GUEST_ROOM_SCOPED_SCOPES = new Set([
+  "room.read",
+  "task.read",
+  "artifact.read",
+  "room.message.send",
+  "task.create",
+  "artifact.comment",
+]);
+
+/** Enforces W7 billing isolation and guest room_scope isolation on existing room routes when W7_TEAM_RBAC_V2_ENABLED="1". */
+export async function enforceW7RoomRbacIfEnabled(
+  env: Env,
+  orgId: string,
+  userId: string,
+  roomId?: string | null,
+  scope?: string,
+): Promise<{ allow: true } | { allow: false; reason: string }> {
+  if (!isUltraFlagEnabled(env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    return { allow: true };
+  }
+  const resolved = await resolveW7HumanRole(env, orgId, userId);
+  if (!resolved.active || !resolved.role) {
+    return { allow: false, reason: "NOT_ORG_MEMBER" };
+  }
+  if (resolved.role === "billing") {
+    return { allow: false, reason: "BILLING_ROLE_RESTRICTED" };
+  }
+  if (resolved.role === "guest") {
+    if (!roomId || !resolved.roomScope.includes(roomId)) {
+      return { allow: false, reason: "ROOM_SCOPE_DENIED" };
+    }
+    if (scope && !GUEST_ROOM_SCOPED_SCOPES.has(scope)) {
+      return { allow: false, reason: "NO_PERMISSION" };
+    }
+  }
+  return { allow: true };
+}
+
 interface HumanOrgContext {
   orgId: string;
   userId: string;
@@ -599,7 +638,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
   // =========================================================================
 
   app.get("/orgs/:orgId/team/v2", async (c) => {
-    const auth = await requireHumanOrgMember(c);
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin", "member"] });
     if (!auth.ok) return auth.response;
     const { orgId, orgOwnerId } = auth.actor;
     const nowIso = new Date().toISOString();
@@ -921,11 +960,52 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       roomScope = uniqueRooms;
     }
 
-    const userRow = await c.env.DB.prepare(`SELECT id FROM human_users WHERE id = ? LIMIT 1`)
-      .bind(targetUserId)
-      .first<{ id: string }>();
-    if (!userRow) {
+    const [targetUserRow, existingMemberRow, existingBindingRow] = await Promise.all([
+      c.env.DB.prepare(`SELECT id FROM human_users WHERE id = ? LIMIT 1`)
+        .bind(targetUserId)
+        .first<{ id: string }>(),
+      c.env.DB.prepare(
+        `SELECT role, status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(auth.actor.orgId, targetUserId)
+        .first<{ role: string; status: string }>(),
+      c.env.DB.prepare(
+        `SELECT role, status FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(auth.actor.orgId, targetUserId)
+        .first<{ role: string; status: string }>(),
+    ]);
+    if (!targetUserRow) {
       return w7Err(c, 404, "NOT_FOUND", "Target user was not found.");
+    }
+    if (
+      targetUserId !== auth.actor.orgOwnerId &&
+      !existingMemberRow &&
+      auth.actor.role !== "owner"
+    ) {
+      return w7Err(
+        c,
+        404,
+        "MEMBER_NOT_IN_ORG",
+        "Target user must already belong to this organization.",
+      );
+    }
+    if (existingMemberRow && existingMemberRow.status !== "active") {
+      return w7Err(
+        c,
+        409,
+        "MEMBER_INACTIVE",
+        "Suspended or removed members cannot be reactivated via role assignment.",
+      );
+    }
+    if (
+      auth.actor.role === "admin" &&
+      (existingMemberRow?.role === "owner" ||
+        existingMemberRow?.role === "admin" ||
+        existingBindingRow?.role === "owner" ||
+        existingBindingRow?.role === "admin")
+    ) {
+      return w7Err(c, 403, "NO_PERMISSION", "Admins cannot assign or modify owner/admin roles.");
     }
 
     const nowIso = new Date().toISOString();
@@ -938,19 +1018,27 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       targetUserId,
       role: mirroredRole,
     });
+    if (doRes.decision !== "ALLOW") {
+      return w7Err(
+        c,
+        doRes.reason === "TENANT_BOUNDARY" ? 404 : 403,
+        doRes.reason || "NO_PERMISSION",
+        "Organization authority rejected role assignment.",
+      );
+    }
 
-    const stmts: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        `INSERT INTO w7_org_role_bindings (
-           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
-         ON CONFLICT(org_id, user_id) DO UPDATE SET
-           role = excluded.role,
-           room_scope_json = excluded.room_scope_json,
-           granted_by = excluded.granted_by,
-           status = 'active',
-           updated_at = excluded.updated_at`,
-      ).bind(
+    await c.env.DB.prepare(
+      `INSERT INTO w7_org_role_bindings (
+         id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+       ON CONFLICT(org_id, user_id) DO UPDATE SET
+         role = excluded.role,
+         room_scope_json = excluded.room_scope_json,
+         granted_by = excluded.granted_by,
+         status = 'active',
+         updated_at = excluded.updated_at`,
+    )
+      .bind(
         makeId("w7rb"),
         auth.actor.orgId,
         targetUserId,
@@ -959,32 +1047,8 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         auth.actor.userId,
         nowIso,
         nowIso,
-      ),
-    ];
-
-    if (doRes.decision !== "ALLOW") {
-      stmts.push(
-        c.env.DB.prepare(
-          `INSERT INTO organization_human_memberships (
-             id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
-           ON CONFLICT(org_id, user_id) DO UPDATE SET
-             role = excluded.role,
-             status = 'active',
-             updated_at = excluded.updated_at`,
-        ).bind(
-          makeId("hmem"),
-          auth.actor.orgId,
-          targetUserId,
-          mirroredRole,
-          auth.actor.userId,
-          nowIso,
-          nowIso,
-        ),
-      );
-    }
-
-    await c.env.DB.batch(stmts);
+      )
+      .run();
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.actor.orgId,
@@ -1305,49 +1369,39 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 409, "TRANSFER_CONFLICT", "Primary owner changed before transfer completed.");
     }
 
-    const results = await c.env.DB.batch([
-      c.env.DB.prepare(
-        `UPDATE w7_ownership_transfers
-         SET status = 'completed', completed_at = ?
-         WHERE id = ? AND org_id = ? AND status = 'pending' AND expires_at > ?`,
-      ).bind(nowIso, transfer.id, auth.actor.orgId, nowIso),
-      c.env.DB.prepare(
-        `UPDATE organizations
-         SET created_by_user_id = ?, updated_at = ?
-         WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
-      ).bind(transfer.to_user_id, nowIso, auth.actor.orgId, transfer.from_user_id),
-      c.env.DB.prepare(
-        `INSERT INTO organization_human_memberships (
-           id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
-         ) VALUES (?, ?, ?, 'owner', 'active', ?, ?, ?)
-         ON CONFLICT(org_id, user_id) DO UPDATE SET
-           role = 'owner',
-           status = 'active',
-           updated_at = excluded.updated_at`,
-      ).bind(
-        makeId("hmem"),
-        auth.actor.orgId,
-        transfer.to_user_id,
-        transfer.from_user_id,
-        nowIso,
-        nowIso,
-      ),
-      c.env.DB.prepare(
-        `INSERT INTO organization_human_memberships (
-           id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at
-         ) VALUES (?, ?, ?, 'admin', 'active', ?, ?, ?)
-         ON CONFLICT(org_id, user_id) DO UPDATE SET
-           role = 'admin',
-           status = 'active',
-           updated_at = excluded.updated_at`,
-      ).bind(
-        makeId("hmem"),
-        auth.actor.orgId,
-        transfer.from_user_id,
-        transfer.to_user_id,
-        nowIso,
-        nowIso,
-      ),
+    const claimRes = await c.env.DB.prepare(
+      `UPDATE w7_ownership_transfers
+       SET status = 'completed', completed_at = ?
+       WHERE id = ? AND org_id = ? AND status = 'pending' AND expires_at > ?`,
+    )
+      .bind(nowIso, transfer.id, auth.actor.orgId, nowIso)
+      .run();
+    if ((claimRes.meta?.changes ?? 0) !== 1) {
+      return w7Err(c, 409, "TRANSFER_CONFLICT", "Ownership transfer could not be finalized.");
+    }
+
+    const doXfer = await c.env.ORGANIZATION.getByName(`org:${auth.actor.orgId}`).transferOwnership({
+      orgId: auth.actor.orgId,
+      actorType: "human",
+      actorId: transfer.from_user_id,
+      targetUserId: transfer.to_user_id,
+    });
+    if (doXfer.decision !== "ALLOW") {
+      await c.env.DB.prepare(
+        `UPDATE w7_ownership_transfers SET status = 'pending', completed_at = NULL WHERE id = ? AND org_id = ?`,
+      )
+        .bind(transfer.id, auth.actor.orgId)
+        .run()
+        .catch(() => {});
+      return w7Err(
+        c,
+        doXfer.reason === "TENANT_BOUNDARY" ? 404 : 409,
+        "TRANSFER_CONFLICT",
+        "Organization authority rejected ownership transfer.",
+      );
+    }
+
+    await c.env.DB.batch([
       c.env.DB.prepare(
         `INSERT INTO w7_org_role_bindings (
            id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
@@ -1385,10 +1439,6 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         nowIso,
       ),
     ]);
-
-    if ((results[0]?.meta?.changes ?? 0) !== 1 || (results[1]?.meta?.changes ?? 0) !== 1) {
-      return w7Err(c, 409, "TRANSFER_CONFLICT", "Ownership transfer could not be finalized.");
-    }
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.actor.orgId,
@@ -1994,8 +2044,15 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       for (const rawOp of ops) {
         if (!rawOp || typeof rawOp !== "object") continue;
         const opObj = rawOp as Record<string, unknown>;
+        const opType = typeof opObj.op === "string" ? opObj.op.trim().toLowerCase() : "replace";
         const path = typeof opObj.path === "string" ? opObj.path.trim() : "";
         const val = opObj.value;
+        if (opType === "remove") {
+          if (path === "active" || (!path && val === "active")) {
+            nextActive = false;
+          }
+          continue;
+        }
         if (path === "active" && typeof val === "boolean") {
           nextActive = val;
         } else if (path === "displayName" && typeof val === "string" && val.trim()) {
@@ -2019,6 +2076,30 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       nextActive === undefined ? existing.status : nextActive ? "active" : "suspended";
     const finalDisplayName = nextDisplayName ?? existing.display_name;
 
+    if (nextActive === false && orgRow?.created_by_user_id) {
+      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`).removeHumanMember({
+        orgId: scim.orgId,
+        actorType: "human",
+        actorId: orgRow.created_by_user_id,
+        targetUserId: userId,
+      });
+    } else if (nextActive === true && orgRow?.created_by_user_id) {
+      const roleRow = await c.env.DB.prepare(
+        `SELECT role FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(scim.orgId, userId)
+        .first<{ role: string }>();
+      const restoreRole =
+        roleRow?.role === "admin" || roleRow?.role === "viewer" ? roleRow.role : "member";
+      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`).upsertHumanMember({
+        orgId: scim.orgId,
+        actorType: "human",
+        actorId: orgRow.created_by_user_id,
+        targetUserId: userId,
+        role: restoreRole,
+      });
+    }
+
     const stmts: D1PreparedStatement[] = [
       c.env.DB.prepare(
         `UPDATE organization_human_memberships SET status = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`,
@@ -2026,12 +2107,19 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     ];
 
     if (nextDisplayName !== undefined) {
-      stmts.push(
-        c.env.DB.prepare(`UPDATE human_users SET display_name = ? WHERE id = ?`).bind(
-          finalDisplayName,
-          userId,
-        ),
-      );
+      const multiOrgRow = await c.env.DB.prepare(
+        `SELECT COUNT(DISTINCT org_id) AS n FROM organization_human_memberships WHERE user_id = ? AND status = 'active'`,
+      )
+        .bind(userId)
+        .first<{ n: number }>();
+      if (Number(multiOrgRow?.n ?? 0) <= 1) {
+        stmts.push(
+          c.env.DB.prepare(`UPDATE human_users SET display_name = ? WHERE id = ?`).bind(
+            finalDisplayName,
+            userId,
+          ),
+        );
+      }
     }
 
     if (nextActive === false) {
@@ -2042,6 +2130,15 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         c.env.DB.prepare(
           `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
         ).bind(nowIso, scim.orgId, userId),
+        c.env.DB.prepare(
+          `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+        ).bind(nowIso, scim.orgId, userId),
+        c.env.DB.prepare(
+          `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+        ).bind(nowIso, scim.orgId, userId),
+        c.env.DB.prepare(
+          `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+        ).bind(scim.orgId, userId),
       );
     } else if (nextActive === true) {
       stmts.push(
@@ -2116,6 +2213,14 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
 
     const nowIso = new Date().toISOString();
+    if (orgRow?.created_by_user_id) {
+      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`).removeHumanMember({
+        orgId: scim.orgId,
+        actorType: "human",
+        actorId: orgRow.created_by_user_id,
+        targetUserId: userId,
+      });
+    }
     await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE organization_human_memberships SET status = 'removed', updated_at = ? WHERE org_id = ? AND user_id = ?`,
@@ -2126,6 +2231,15 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       c.env.DB.prepare(
         `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       ).bind(nowIso, scim.orgId, userId),
+      c.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, scim.orgId, userId),
+      c.env.DB.prepare(
+        `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND created_by_user_id = ? AND revoked_at IS NULL`,
+      ).bind(nowIso, scim.orgId, userId),
+      c.env.DB.prepare(
+        `UPDATE mcp_oauth_grants SET status = 'denied' WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
+      ).bind(scim.orgId, userId),
     ]);
 
     await recordSensitiveAuditIfEnabled(c.env, {
@@ -2253,6 +2367,9 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (!schedule) {
       return w7Err(c, 404, "NOT_FOUND", "Audit export schedule was not found.");
     }
+    if (schedule.status === "paused") {
+      return w7Err(c, 409, "SCHEDULE_PAUSED", "Paused audit export schedules cannot be run.");
+    }
 
     const auditRowsRes = await c.env.DB.prepare(
       `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id, category, action,
@@ -2342,7 +2459,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
 
   // Data Residency (isolated under DATA_RESIDENCY_ENABLED)
   app.get("/orgs/:orgId/enterprise/residency", async (c) => {
-    const auth = await requireHumanOrgMember(c);
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin", "member"] });
     if (!auth.ok) return auth.response;
 
     const row = await c.env.DB.prepare(
@@ -2445,6 +2562,17 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
 
   // Contact Sales Intake (stores hashed email only; never stores raw email)
   app.post("/v1/enterprise/contact-sales", async (c) => {
+    const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "local";
+    const rl = await consumeRateLimit(c.env.DB, {
+      scopeType: "ip",
+      scopeId: await sha256Hex(`w7_sales:${clientIp}`),
+      defaultRpm: 20,
+    });
+    if (!rl.allowed) {
+      c.header("retry-after", String(rl.retryAfterSeconds));
+      return w7Err(c, 429, "RATE_LIMITED", "Too many contact sales submissions. Try again later.");
+    }
+
     const body = await readJsonObj(c);
     if (!body) {
       return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
@@ -2474,18 +2602,38 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (!W7_REGION_SET.has(regionPreference)) {
       return w7Err(c, 400, "INVALID_INPUT", "Invalid region_preference.");
     }
+    let verifiedOrgId: string | null = null;
     if (rawOrgId) {
       if (!isId(rawOrgId, "org")) {
         return w7Err(c, 400, "INVALID_INPUT", "Invalid org_id.");
       }
+      const hasCallerAuth = Boolean(c.req.header("authorization") || c.req.header("cookie"));
       const orgExists = await c.env.DB.prepare(
         `SELECT 1 AS ok FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
       )
         .bind(rawOrgId)
         .first<{ ok: number }>();
-      if (!orgExists) {
-        return w7Err(c, 404, "NOT_FOUND", "Organization was not found.");
+      if (hasCallerAuth) {
+        const authCheck = await resolveHttpPrincipal(
+          c.env,
+          rawOrgId,
+          c.req.header("authorization"),
+          c.req.header("x-employee-id"),
+          "room.read",
+          {
+            cookieHeader: c.req.header("cookie"),
+            method: c.req.method,
+            csrfHeader: c.req.header("x-csrf-token"),
+          },
+        );
+        if (authCheck.decision !== "ALLOW") {
+          return w7Err(c, 403, "FORBIDDEN", "Caller is not authorized for the supplied org_id.");
+        }
+        verifiedOrgId = orgExists ? rawOrgId : null;
+      } else if (orgExists) {
+        verifiedOrgId = rawOrgId;
       }
+      // Unauthenticated callers with unknown org_id store null (no 404 org-existence oracle).
     }
 
     const leadId = makeId("lead");
@@ -2499,7 +2647,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     )
       .bind(
         leadId,
-        rawOrgId,
+        verifiedOrgId,
         contactEmailHash,
         companyName,
         requestedSeats,
@@ -2512,7 +2660,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     return c.json(
       {
         lead_id: leadId,
-        org_id: rawOrgId,
+        org_id: verifiedOrgId,
         company_name: companyName,
         requested_seats: requestedSeats,
         region_preference: regionPreference,
@@ -2633,7 +2781,49 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 400, "INVALID_INPUT", "reason must be 3-500 characters.");
     }
 
-    const noteId = makeId("rfn");
+    const invoiceMatch = await c.env.DB.prepare(
+      `SELECT id FROM w7_billing_invoices
+       WHERE org_id = ? AND (id = ? OR dodo_invoice_id = ?)
+       LIMIT 1`,
+    )
+      .bind(orgId, invoiceId, invoiceId)
+      .first<{ id: string }>();
+    if (!invoiceMatch) {
+      return w7Err(c, 404, "INVOICE_NOT_FOUND", "Invoice was not found in this organization.");
+    }
+
+    const idemKey = c.req.header("x-idempotency-key")?.trim();
+    const noteId = idemKey
+      ? `rfn_${(await sha256Hex(`${orgId}:${idemKey}`)).slice(0, 24)}`
+      : makeId("rfn");
+    if (idemKey) {
+      const existingNote = await c.env.DB.prepare(
+        `SELECT id, org_id, invoice_id, dodo_reference, amount_cents, currency, reason, recorded_by, created_at
+         FROM w7_admin_manual_refund_notes
+         WHERE id = ? AND org_id = ?
+         LIMIT 1`,
+      )
+        .bind(noteId, orgId)
+        .first<{
+          id: string;
+          org_id: string;
+          invoice_id: string;
+          dodo_reference: string;
+          amount_cents: number;
+          currency: string;
+          reason: string;
+          recorded_by: string;
+          created_at: string;
+        }>();
+      if (existingNote) {
+        c.header("cache-control", "no-store");
+        return c.json({
+          execution_mode: "record_only_dodo_manual",
+          duplicate: true,
+          refund_note: existingNote,
+        });
+      }
+    }
     const createdAt = new Date().toISOString();
 
     await c.env.DB.prepare(
@@ -2788,6 +2978,17 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
   // =========================================================================
 
   app.post("/v1/analytics/funnel", async (c) => {
+    const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "local";
+    const rl = await consumeRateLimit(c.env.DB, {
+      scopeType: "ip",
+      scopeId: await sha256Hex(`w7_funnel:${clientIp}`),
+      defaultRpm: 120,
+    });
+    if (!rl.allowed) {
+      c.header("retry-after", String(rl.retryAfterSeconds));
+      return w7Err(c, 429, "RATE_LIMITED", "Too many analytics events. Try again later.");
+    }
+
     const body = await readJsonObj(c);
     if (!body) {
       return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
@@ -2807,6 +3008,31 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     const orgId = typeof body.org_id === "string" ? body.org_id.trim() : "";
     if (!isId(orgId, "org")) {
       return w7Err(c, 400, "INVALID_INPUT", "Valid org_id is required.");
+    }
+    const orgRow = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(orgId)
+      .first<{ ok: number }>();
+    if (!orgRow) {
+      return w7Err(c, 400, "INVALID_INPUT", "Organization is not active.");
+    }
+    if (c.req.header("authorization") || c.req.header("cookie")) {
+      const principal = await resolveHttpPrincipal(
+        c.env,
+        orgId,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        "room.read",
+        {
+          cookieHeader: c.req.header("cookie"),
+          method: c.req.method,
+          csrfHeader: c.req.header("x-csrf-token"),
+        },
+      );
+      if (principal.decision !== "ALLOW") {
+        return w7Err(c, 403, "FORBIDDEN", "Not authorized to emit analytics for this org.");
+      }
     }
     const stage = typeof body.stage === "string" ? body.stage.trim() : "";
     if (!W7_FUNNEL_STAGE_SET.has(stage)) {
@@ -2958,7 +3184,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
   // =========================================================================
 
   app.get("/orgs/:orgId/referrals", async (c) => {
-    const auth = await requireHumanOrgMember(c);
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin", "member"] });
     if (!auth.ok) return auth.response;
 
     const [codesRes, attributionsRes, referredBy] = await Promise.all([
@@ -3068,33 +3294,71 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (!REFERRAL_CODE_RE.test(code)) {
       return w7Err(c, 400, "INVALID_INPUT", "Valid referral code is required.");
     }
-    const stage =
+    const requestedStage =
       typeof body.stage === "string" && body.stage.trim()
         ? body.stage.trim().toLowerCase()
         : "signed_up";
-    if (stage !== "signed_up" && stage !== "activated" && stage !== "paid") {
+    if (
+      requestedStage !== "signed_up" &&
+      requestedStage !== "activated" &&
+      requestedStage !== "paid"
+    ) {
       return w7Err(c, 400, "INVALID_INPUT", "stage must be signed_up, activated, or paid.");
     }
     const rewardNote =
       typeof body.reward_note === "string" ? body.reward_note.trim().slice(0, 256) : "";
 
     const codeRow = await c.env.DB.prepare(
-      `SELECT code, owner_org_id, kind, status FROM w7_referral_codes WHERE code = ? LIMIT 1`,
+      `SELECT code, owner_org_id, owner_user_id, kind, status FROM w7_referral_codes WHERE code = ? LIMIT 1`,
     )
       .bind(code)
-      .first<{ code: string; owner_org_id: string; kind: string; status: string }>();
+      .first<{
+        code: string;
+        owner_org_id: string;
+        owner_user_id: string;
+        kind: string;
+        status: string;
+      }>();
 
     if (!codeRow || codeRow.status !== "active") {
       return w7Err(c, 404, "REFERRAL_CODE_NOT_FOUND", "Active referral code was not found.");
     }
 
-    if (codeRow.owner_org_id === auth.actor.orgId) {
+    if (codeRow.owner_org_id === auth.actor.orgId || codeRow.owner_user_id === auth.actor.userId) {
       return w7Err(
         c,
         409,
         "SELF_REFERRAL_FORBIDDEN",
-        "Organizations cannot attribute their own referral code.",
+        "Organizations and owners cannot attribute their own referral code.",
       );
+    }
+
+    // Derive verified conversion stage server-side instead of trusting caller-supplied payment assertions.
+    let stage: "signed_up" | "activated" | "paid" = "signed_up";
+    if (requestedStage === "paid") {
+      const paidSub = await c.env.DB.prepare(
+        `SELECT 1 AS ok FROM w7_billing_subscriptions_v2 s
+         WHERE s.org_id = ? AND s.status = 'active'
+           AND EXISTS (
+             SELECT 1 FROM w7_billing_invoices i
+             WHERE i.org_id = s.org_id AND i.status = 'paid' AND i.amount_cents > 0
+           )
+         LIMIT 1`,
+      )
+        .bind(auth.actor.orgId)
+        .first<{ ok: number }>();
+      if (paidSub) stage = "paid";
+    }
+    if (stage === "signed_up" && (requestedStage === "activated" || requestedStage === "paid")) {
+      const activeSignal = await c.env.DB.prepare(
+        `SELECT (
+           (SELECT COUNT(*) FROM rooms WHERE org_id = ? AND status = 'active') +
+           (SELECT COUNT(*) FROM w4_pack_installations WHERE org_id = ? AND status = 'active')
+         ) AS n`,
+      )
+        .bind(auth.actor.orgId, auth.actor.orgId)
+        .first<{ n: number }>();
+      if (Number(activeSignal?.n ?? 0) > 0) stage = "activated";
     }
 
     const attrId = makeId("ref");

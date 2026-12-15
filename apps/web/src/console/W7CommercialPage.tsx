@@ -1435,17 +1435,18 @@ export function W7CommercialPage() {
                               id={`w7-transfer-accept-token-${tr.id}`}
                               aria-label={`Transfer token for ${tr.id}`}
                               type="text"
+                              required
                               value={acceptTokens[tr.id] ?? ""}
                               onChange={(e) =>
                                 setAcceptTokens((prev) => ({ ...prev, [tr.id]: e.target.value }))
                               }
-                              placeholder="Transfer token (optional)"
+                              placeholder="Transfer token (required)"
                               className="min-h-[44px] w-44 max-w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--k-text)]"
                             />
                             <button
                               type="button"
                               data-testid={`w7-accept-transfer-${tr.id}`}
-                              disabled={rbacBusy}
+                              disabled={rbacBusy || !(acceptTokens[tr.id] ?? "").trim()}
                               onClick={() => void handleAcceptTransfer(tr.id)}
                               className={primaryBtnCls}
                             >
@@ -1789,115 +1790,117 @@ export function W7CommercialPage() {
             )
           )}
 
-          {/* Contact Sales Form (available even when enterprise features are gated) */}
-          <section className={cardCls} aria-labelledby="w7-contact-sales-heading">
-            <h2
-              id="w7-contact-sales-heading"
-              className="text-[16px] font-semibold text-[var(--k-text)]"
-            >
-              Contact Sales
-            </h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
-              Request dedicated SSO, SCIM, or regional residency provisioning.
-            </p>
-            <form
-              onSubmit={(e) => void handleContactSales(e)}
-              className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
-            >
-              <div>
-                <label htmlFor="w7-sales-company" className={labelCls}>
-                  Company Name
-                </label>
-                <input
-                  id="w7-sales-company"
-                  type="text"
-                  required
-                  value={salesCompany}
-                  onChange={(e) => setSalesCompany(e.target.value)}
-                  placeholder="Placeholder Corp"
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label htmlFor="w7-sales-email" className={labelCls}>
-                  Work Email
-                </label>
-                <input
-                  id="w7-sales-email"
-                  type="email"
-                  required
-                  value={salesEmail}
-                  onChange={(e) => setSalesEmail(e.target.value)}
-                  placeholder="placeholder-lead@kumiro.example"
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label htmlFor="w7-sales-seats" className={labelCls}>
-                  Requested Seats
-                </label>
-                <input
-                  id="w7-sales-seats"
-                  type="number"
-                  min={1}
-                  value={salesSeats}
-                  onChange={(e) => setSalesSeats(e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label htmlFor="w7-sales-region" className={labelCls}>
-                  Preferred Region
-                </label>
-                <select
-                  id="w7-sales-region"
-                  value={salesRegion}
-                  onChange={(e) => setSalesRegion(e.target.value as DataResidencyRegion)}
-                  className={inputCls}
-                >
-                  {DATA_RESIDENCY_REGIONS.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="sm:col-span-2">
-                <label htmlFor="w7-sales-notes" className={labelCls}>
-                  Requirements
-                </label>
-                <textarea
-                  id="w7-sales-notes"
-                  rows={2}
-                  value={salesNotes}
-                  onChange={(e) => setSalesNotes(e.target.value)}
-                  placeholder="SSO/SCIM, compliance, or seat volume notes"
-                  className={inputCls}
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2">
-                {salesLeadId ? (
-                  <span
-                    data-testid="w7-sales-confirmation"
-                    className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--k-success)]"
+          {/* Contact Sales Form (only rendered when enterprise controls are enabled) */}
+          {!enterpriseDisabled && (
+            <section className={cardCls} aria-labelledby="w7-contact-sales-heading">
+              <h2
+                id="w7-contact-sales-heading"
+                className="text-[16px] font-semibold text-[var(--k-text)]"
+              >
+                Contact Sales
+              </h2>
+              <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+                Request dedicated SSO, SCIM, or regional residency provisioning.
+              </p>
+              <form
+                onSubmit={(e) => void handleContactSales(e)}
+                className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
+              >
+                <div>
+                  <label htmlFor="w7-sales-company" className={labelCls}>
+                    Company Name
+                  </label>
+                  <input
+                    id="w7-sales-company"
+                    type="text"
+                    required
+                    value={salesCompany}
+                    onChange={(e) => setSalesCompany(e.target.value)}
+                    placeholder="Placeholder Corp"
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="w7-sales-email" className={labelCls}>
+                    Work Email
+                  </label>
+                  <input
+                    id="w7-sales-email"
+                    type="email"
+                    required
+                    value={salesEmail}
+                    onChange={(e) => setSalesEmail(e.target.value)}
+                    placeholder="placeholder-lead@kumiro.example"
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="w7-sales-seats" className={labelCls}>
+                    Requested Seats
+                  </label>
+                  <input
+                    id="w7-sales-seats"
+                    type="number"
+                    min={1}
+                    value={salesSeats}
+                    onChange={(e) => setSalesSeats(e.target.value)}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="w7-sales-region" className={labelCls}>
+                    Preferred Region
+                  </label>
+                  <select
+                    id="w7-sales-region"
+                    value={salesRegion}
+                    onChange={(e) => setSalesRegion(e.target.value as DataResidencyRegion)}
+                    className={inputCls}
                   >
-                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                    Lead recorded: <code className="font-mono">{salesLeadId}</code>
-                  </span>
-                ) : (
-                  <span />
-                )}
-                <button
-                  type="submit"
-                  data-testid="w7-contact-sales-btn"
-                  disabled={enterpriseBusy || !salesCompany.trim() || !salesEmail.trim()}
-                  className={primaryBtnCls}
-                >
-                  Contact Sales
-                </button>
-              </div>
-            </form>
-          </section>
+                    {DATA_RESIDENCY_REGIONS.map((r) => (
+                      <option key={r} value={r}>
+                        {r}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="w7-sales-notes" className={labelCls}>
+                    Requirements
+                  </label>
+                  <textarea
+                    id="w7-sales-notes"
+                    rows={2}
+                    value={salesNotes}
+                    onChange={(e) => setSalesNotes(e.target.value)}
+                    placeholder="SSO/SCIM, compliance, or seat volume notes"
+                    className={inputCls}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2">
+                  {salesLeadId ? (
+                    <span
+                      data-testid="w7-sales-confirmation"
+                      className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--k-success)]"
+                    >
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      Lead recorded: <code className="font-mono">{salesLeadId}</code>
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="submit"
+                    data-testid="w7-contact-sales-btn"
+                    disabled={enterpriseBusy || !salesCompany.trim() || !salesEmail.trim()}
+                    className={primaryBtnCls}
+                  >
+                    Contact Sales
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
         </div>
       )}
 
