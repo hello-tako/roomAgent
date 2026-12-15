@@ -1,26 +1,54 @@
-import { ExternalLink, Loader2, Plus, Sparkles } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Loader2,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
+  ApiError,
+  cancelOrgDeletion,
+  disableTotp,
+  errorText,
   getOrgBilling,
+  getPrivacyRetention,
+  getTotpStatus,
   linkRepo,
   listBillingPlans,
   listInvoices,
   listLinkedRepos,
+  listPrivacyExports,
   listWorkspaceMembers,
   openBillingPortal,
+  requestOrgDeletion,
+  requestPrivacyExport,
+  setupTotp,
   updateBillingSeats,
+  updatePrivacyRetention,
   updateWorkspaceProfile,
+  verifyTotp,
   type BillingPlan,
   type Invoice,
-  type WorkspaceMember,
   type OrgBilling,
+  type OrgDataExportRecord,
+  type OrgPrivacyPolicy,
+  type TotpSetupResponse,
+  type TotpStatus,
+  type WorkspaceMember,
 } from "../api/kumiro";
 import { AgentLogo } from "../shared/agent-logos";
 import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
 import { useI18n, type Dictionary } from "../shared/i18n";
 import { Badge, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+import { triggerFileDownload } from "./PullRequestsAndGovernancePages";
 
 function formatLocalizedPlan(planCode: string, t: Dictionary): string {
   const normalized = planCode.toLowerCase();
@@ -420,6 +448,26 @@ export function SettingsPage() {
   const [installationId, setInstallationId] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // W1-4 Privacy lifecycle state
+  const [privacyFeature, setPrivacyFeature] = useState<"ready" | "disabled">("disabled");
+  const [privacyPolicy, setPrivacyPolicy] = useState<OrgPrivacyPolicy | null>(null);
+  const [messageRetentionDays, setMessageRetentionDays] = useState("365");
+  const [auditRetentionDays, setAuditRetentionDays] = useState("365");
+  const [exportsList, setExportsList] = useState<OrgDataExportRecord[]>([]);
+  const [exportFormat, setExportFormat] = useState<"json" | "bundle">("json");
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+
+  // W1-5 2FA TOTP state
+  const [totpFeature, setTotpFeature] = useState<"ready" | "disabled">("disabled");
+  const [totpStatus, setTotpStatus] = useState<TotpStatus | null>(null);
+  const [totpSetup, setTotpSetup] = useState<TotpSetupResponse | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [totpDisableCode, setTotpDisableCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+  const [totpBusy, setTotpBusy] = useState(false);
+
   const load = useCallback(async () => {
     if (!orgId) return;
     setLoading(true);
@@ -431,9 +479,39 @@ export function SettingsPage() {
       document.title = "Settings · Kumiro Console";
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Could not load settings.");
-    } finally {
-      setLoading(false);
     }
+
+    const [retentionRes, exportsRes, totpRes] = await Promise.allSettled([
+      getPrivacyRetention(orgId),
+      listPrivacyExports(orgId),
+      getTotpStatus(),
+    ]);
+
+    if (retentionRes.status === "fulfilled") {
+      setPrivacyFeature("ready");
+      setPrivacyPolicy(retentionRes.value);
+      setMessageRetentionDays(String(retentionRes.value.message_retention_days));
+      setAuditRetentionDays(String(retentionRes.value.audit_retention_days));
+      setExportsList(exportsRes.status === "fulfilled" ? exportsRes.value : []);
+    } else if (retentionRes.reason instanceof ApiError && retentionRes.reason.status === 404) {
+      setPrivacyFeature("disabled");
+      setPrivacyPolicy(null);
+      setExportsList([]);
+    } else {
+      setPrivacyFeature("disabled");
+    }
+
+    if (totpRes.status === "fulfilled") {
+      setTotpFeature("ready");
+      setTotpStatus(totpRes.value);
+    } else if (totpRes.reason instanceof ApiError && totpRes.reason.status === 404) {
+      setTotpFeature("disabled");
+      setTotpStatus(null);
+    } else {
+      setTotpFeature("disabled");
+    }
+
+    setLoading(false);
   }, [orgId]);
 
   useEffect(() => {
@@ -476,6 +554,218 @@ export function SettingsPage() {
       setBusy(false);
     }
   };
+
+  const handleSaveRetention = async (e: FormEvent) => {
+    e.preventDefault();
+    if (privacyBusy) return;
+    const msgDays = Number.parseInt(messageRetentionDays, 10);
+    const audDays = Number.parseInt(auditRetentionDays, 10);
+    if (
+      !Number.isInteger(msgDays) ||
+      msgDays < 7 ||
+      msgDays > 3650 ||
+      !Number.isInteger(audDays) ||
+      audDays < 30 ||
+      audDays > 3650
+    ) {
+      pushToast({
+        tone: "error",
+        title: "Invalid retention window",
+        description: "Messages must be 7–3650 days and audit logs must be 30–3650 days.",
+      });
+      return;
+    }
+    setPrivacyBusy(true);
+    try {
+      const updated = await updatePrivacyRetention(orgId, {
+        message_retention_days: msgDays,
+        audit_retention_days: audDays,
+      });
+      setPrivacyPolicy(updated);
+      setMessageRetentionDays(String(updated.message_retention_days));
+      setAuditRetentionDays(String(updated.audit_retention_days));
+      pushToast({ tone: "success", title: "Retention policy saved" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setPrivacyFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not save retention policy",
+          description: errorText(err, "Try again."),
+        });
+      }
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const handleRequestExport = async () => {
+    if (privacyBusy) return;
+    setPrivacyBusy(true);
+    try {
+      const created = await requestPrivacyExport(orgId, exportFormat);
+      setExportsList((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      const payload = JSON.stringify(
+        created.data !== undefined ? created.data : created.manifest,
+        null,
+        2,
+      );
+      triggerFileDownload(`kumiro-export-${orgId}-${created.id}.json`, payload, "application/json");
+      pushToast({ tone: "success", title: "Workspace data export ready" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setPrivacyFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not export workspace data",
+          description: errorText(err, "Try again."),
+        });
+      }
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const handleRequestDeletion = async () => {
+    if (privacyBusy || deleteConfirmText.trim() !== "DELETE") return;
+    setPrivacyBusy(true);
+    try {
+      const updated = await requestOrgDeletion(orgId);
+      setPrivacyPolicy(updated);
+      setDeleteConfirmText("");
+      pushToast({
+        tone: "warning",
+        title: "Workspace deletion scheduled",
+        description: updated.deletion_scheduled_for
+          ? `Scheduled for ${updated.deletion_scheduled_for} (7-day grace window).`
+          : "Scheduled after the 7-day grace window.",
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setPrivacyFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not schedule deletion",
+          description: errorText(err, "Try again."),
+        });
+      }
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const handleCancelDeletion = async () => {
+    if (privacyBusy) return;
+    setPrivacyBusy(true);
+    try {
+      const updated = await cancelOrgDeletion(orgId);
+      setPrivacyPolicy(updated);
+      pushToast({ tone: "success", title: "Workspace deletion cancelled" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setPrivacyFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not cancel deletion",
+          description: errorText(err, "Try again."),
+        });
+      }
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const handleStartTotpSetup = async () => {
+    if (totpBusy) return;
+    setTotpBusy(true);
+    try {
+      const setup = await setupTotp();
+      setTotpSetup(setup);
+      if (setup.recovery_codes?.length) {
+        setRecoveryCodes(setup.recovery_codes);
+      }
+      setTotpCode("");
+      pushToast({ tone: "info", title: "Scan the QR code and verify with a 6-digit code" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setTotpFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not start 2FA setup",
+          description: errorText(err, "Try again."),
+        });
+      }
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleVerifyTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    if (totpBusy || !/^\d{6}$/.test(totpCode.trim())) return;
+    setTotpBusy(true);
+    try {
+      const verified = await verifyTotp(totpCode.trim());
+      setTotpStatus({
+        enabled: true,
+        status: "active",
+        verified_at: verified.verified_at,
+      });
+      if (verified.recovery_codes?.length) {
+        setRecoveryCodes(verified.recovery_codes);
+      }
+      setTotpSetup(null);
+      setTotpCode("");
+      pushToast({ tone: "success", title: "Two-factor authentication enabled" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setTotpFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Verification failed",
+          description: errorText(err, "Check your 6-digit code and try again."),
+        });
+      }
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    const raw = totpDisableCode.trim();
+    if (totpBusy || raw.length < 6) return;
+    setTotpBusy(true);
+    try {
+      await disableTotp(/^\d{6}$/.test(raw) ? { code: raw } : { recovery_code: raw });
+      setTotpStatus({ enabled: false, status: "disabled", verified_at: null });
+      setTotpSetup(null);
+      setRecoveryCodes([]);
+      setTotpDisableCode("");
+      pushToast({ tone: "info", title: "Two-factor authentication disabled" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setTotpFeature("disabled");
+      } else {
+        pushToast({
+          tone: "error",
+          title: "Could not disable 2FA",
+          description: errorText(err, "Verify your code and try again."),
+        });
+      }
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const deletionScheduled =
+    Boolean(privacyPolicy?.deletion_scheduled_for) && !privacyPolicy?.deletion_cancelled_at;
 
   if (loading) {
     return (
@@ -609,6 +899,411 @@ export function SettingsPage() {
             ))
           )}
         </div>
+      </section>
+
+      <section
+        aria-labelledby="w1-privacy-heading"
+        className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2
+              id="w1-privacy-heading"
+              className="text-[15.5px] font-semibold text-[var(--k-text)]"
+            >
+              Privacy, Retention &amp; Data Lifecycle
+            </h2>
+            <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+              APPI/GDPR data retention, workspace export, and 7-day grace deletion controls.
+            </p>
+          </div>
+          {privacyFeature === "disabled" ? (
+            <Badge tone="neutral">Not enabled on this workspace</Badge>
+          ) : deletionScheduled ? (
+            <Badge tone="danger">Deletion scheduled</Badge>
+          ) : (
+            <Badge tone="success">Lifecycle active</Badge>
+          )}
+        </div>
+
+        {privacyFeature === "ready" && (
+          <div className="mt-4 space-y-5">
+            <form
+              onSubmit={(e) => void handleSaveRetention(e)}
+              className="grid gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 sm:grid-cols-2"
+            >
+              <div>
+                <label
+                  htmlFor="w1-msg-retention"
+                  className="block text-[12px] font-medium text-[var(--k-text-secondary)]"
+                >
+                  Message retention (days, 7–3650)
+                </label>
+                <input
+                  id="w1-msg-retention"
+                  type="number"
+                  min={7}
+                  max={3650}
+                  value={messageRetentionDays}
+                  onChange={(e) => setMessageRetentionDays(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="w1-audit-retention"
+                  className="block text-[12px] font-medium text-[var(--k-text-secondary)]"
+                >
+                  Audit retention (days, 30–3650)
+                </label>
+                <input
+                  id="w1-audit-retention"
+                  type="number"
+                  min={30}
+                  max={3650}
+                  value={auditRetentionDays}
+                  onChange={(e) => setAuditRetentionDays(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                />
+              </div>
+              <div className="flex justify-end sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={privacyBusy}
+                  className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-60"
+                >
+                  Save retention policy
+                </button>
+              </div>
+            </form>
+
+            <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[13.5px] font-medium text-[var(--k-text)]">
+                    Export workspace data
+                  </div>
+                  <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
+                    Generate a SHA-256 verified archive of rooms, tasks, and governance logs.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Export format"
+                    value={exportFormat}
+                    onChange={(e) =>
+                      setExportFormat(e.target.value === "bundle" ? "bundle" : "json")
+                    }
+                    className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                  >
+                    <option value="json">json</option>
+                    <option value="bundle">bundle</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={privacyBusy}
+                    onClick={() => void handleRequestExport()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent)] disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export workspace data
+                  </button>
+                </div>
+              </div>
+
+              {exportsList.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  {exportsList.map((exp) => (
+                    <div
+                      key={exp.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-[var(--k-text)]">
+                          {exp.id} · {exp.format}
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--k-text-muted)]">
+                          {exp.sha256 ? `sha256:${exp.sha256.slice(0, 12)}` : exp.status}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerFileDownload(
+                            `kumiro-export-${orgId}-${exp.id}.json`,
+                            JSON.stringify(
+                              exp.data !== undefined ? exp.data : exp.manifest,
+                              null,
+                              2,
+                            ),
+                            "application/json",
+                          )
+                        }
+                        className="rounded-lg border border-[var(--k-border-strong)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
+                      >
+                        Download JSON
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] p-4">
+              {deletionScheduled ? (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[13.5px] font-semibold text-[var(--k-danger)]">
+                      Workspace deletion scheduled
+                    </div>
+                    <p className="mt-0.5 font-mono text-[12px] text-[var(--k-text-secondary)]">
+                      Scheduled for {privacyPolicy?.deletion_scheduled_for} (7-day grace window).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={privacyBusy}
+                    onClick={() => void handleCancelDeletion()}
+                    className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] disabled:opacity-50"
+                  >
+                    Cancel deletion request
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <div className="text-[13.5px] font-semibold text-[var(--k-danger)]">
+                      Schedule workspace deletion
+                    </div>
+                    <p className="mt-0.5 text-[12px] text-[var(--k-text-secondary)]">
+                      Starts a mandatory 7-day cooling-off window before data can be purged.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="min-w-[180px] flex-1">
+                      <label
+                        htmlFor="w1-delete-confirm"
+                        className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]"
+                      >
+                        Type DELETE to confirm
+                      </label>
+                      <input
+                        id="w1-delete-confirm"
+                        type="text"
+                        value={deleteConfirmText}
+                        onChange={(e) => setDeleteConfirmText(e.target.value)}
+                        placeholder="DELETE"
+                        className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-danger)]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={privacyBusy || deleteConfirmText.trim() !== "DELETE"}
+                      onClick={() => void handleRequestDeletion()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-white disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Request workspace deletion
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section
+        aria-labelledby="w1-totp-heading"
+        className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-[var(--k-accent)]" />
+            <h2 id="w1-totp-heading" className="text-[15.5px] font-semibold text-[var(--k-text)]">
+              Two-Factor Authentication (2FA)
+            </h2>
+          </div>
+          {totpFeature === "disabled" ? (
+            <Badge tone="neutral">Not enabled on this workspace</Badge>
+          ) : (
+            <Badge
+              tone={
+                totpStatus?.enabled
+                  ? "success"
+                  : totpStatus?.status === "pending"
+                    ? "warning"
+                    : "neutral"
+              }
+            >
+              {totpStatus?.enabled
+                ? "2FA Enabled"
+                : totpStatus?.status === "pending"
+                  ? "Pending verification"
+                  : "2FA Disabled"}
+            </Badge>
+          )}
+        </div>
+        <p className="mt-1 text-[12.5px] text-[var(--k-text-muted)]">
+          Protect your operator account with an RFC 6238 authenticator app (TOTP).
+        </p>
+
+        {totpFeature === "ready" && (
+          <div className="mt-4 space-y-4">
+            {!totpStatus?.enabled && !totpSetup && (
+              <button
+                type="button"
+                disabled={totpBusy}
+                onClick={() => void handleStartTotpSetup()}
+                className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-60"
+              >
+                Set up 2FA (TOTP)
+              </button>
+            )}
+
+            {totpSetup && (
+              <div className="space-y-4 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4">
+                <div className="flex flex-wrap items-start gap-4">
+                  <div
+                    role="img"
+                    aria-label="Authenticator QR code"
+                    className="inline-block shrink-0 rounded-xl bg-white p-2.5"
+                  >
+                    <QRCodeSVG value={totpSetup.otpauth_uri} size={136} />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="text-[12.5px] font-medium text-[var(--k-text)]">
+                      Manual setup key
+                    </div>
+                    <code className="block break-all rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12px] text-[var(--k-accent)]">
+                      {totpSetup.secret}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(totpSetup.secret);
+                        setCopiedSecret(true);
+                        window.setTimeout(() => setCopiedSecret(false), 1500);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
+                    >
+                      {copiedSecret ? (
+                        <Check className="h-3.5 w-3.5 text-[var(--k-success)]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedSecret ? "Copied" : "Copy secret"}
+                    </button>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleVerifyTotp(e)}
+                  className="flex flex-wrap items-end gap-2"
+                >
+                  <div className="min-w-[180px] flex-1">
+                    <label
+                      htmlFor="w1-totp-code"
+                      className="block text-[12px] font-medium text-[var(--k-text-secondary)]"
+                    >
+                      6-digit authenticator code
+                    </label>
+                    <input
+                      id="w1-totp-code"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ""))}
+                      placeholder="123456"
+                      className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={totpBusy || !/^\d{6}$/.test(totpCode.trim())}
+                    className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+                  >
+                    Verify &amp; enable 2FA
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTotpSetup(null);
+                      setTotpCode("");
+                    }}
+                    className="rounded-xl border border-[var(--k-border-strong)] px-3.5 py-2 text-[13px] text-[var(--k-text-secondary)]"
+                  >
+                    Cancel setup
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {recoveryCodes.length > 0 && (
+              <div className="rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[13px] font-semibold text-[var(--k-text)]">
+                    Recovery codes (save securely)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(recoveryCodes.join("\n"));
+                      pushToast({ tone: "success", title: "Recovery codes copied" });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    Copy recovery codes
+                  </button>
+                </div>
+                <ul className="mt-2 grid grid-cols-1 gap-1.5 font-mono text-[12px] text-[var(--k-text)] sm:grid-cols-2">
+                  {recoveryCodes.map((code) => (
+                    <li
+                      key={code}
+                      className="rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 break-all"
+                    >
+                      {code}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {totpStatus?.enabled && (
+              <form
+                onSubmit={(e) => void handleDisableTotp(e)}
+                className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4"
+              >
+                <div className="min-w-[180px] flex-1">
+                  <label
+                    htmlFor="w1-totp-disable-code"
+                    className="block text-[12px] font-medium text-[var(--k-text-secondary)]"
+                  >
+                    Enter 6-digit TOTP or recovery code to disable 2FA
+                  </label>
+                  <input
+                    id="w1-totp-disable-code"
+                    type="text"
+                    value={totpDisableCode}
+                    onChange={(e) => setTotpDisableCode(e.target.value)}
+                    placeholder="Code or recovery code"
+                    className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={totpBusy || totpDisableCode.trim().length < 6}
+                  className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
+                >
+                  Disable 2FA
+                </button>
+              </form>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5">

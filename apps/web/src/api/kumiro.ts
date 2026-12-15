@@ -1548,3 +1548,442 @@ export function runRoomPlaybook(
     },
   );
 }
+
+/* ---------- Wave 1 (W1): Immutable Audit, Privacy Lifecycle, 2FA TOTP, Token Rotation ---------- */
+
+export const IMMUTABLE_AUDIT_CATEGORIES = [
+  "auth.login",
+  "token.issue",
+  "token.revoke",
+  "token.rotate",
+  "role.change",
+  "task.approval",
+  "data.export",
+  "privacy.delete",
+  "billing.event",
+] as const;
+
+export type ImmutableAuditCategory = (typeof IMMUTABLE_AUDIT_CATEGORIES)[number];
+
+export interface ImmutableAuditEntry {
+  id: string;
+  org_id: string;
+  seq: number;
+  prev_hash: string;
+  entry_hash: string;
+  actor_type: "human" | "employee" | "system";
+  actor_id: string;
+  category: string;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  metadata_json: string;
+  metadata: Record<string, unknown>;
+  ip_hash: string | null;
+  created_at: string;
+}
+
+export interface ImmutableAuditResponse {
+  items: ImmutableAuditEntry[];
+  next_cursor: string | null;
+  chain_valid?: boolean;
+}
+
+function normalizeImmutableAuditEntry(raw: unknown): ImmutableAuditEntry | null {
+  const r = obj(raw);
+  if (!r) return null;
+  const id = str(r.id);
+  if (!id) return null;
+  const metadataObj = obj(r.metadata);
+  const metadataJson =
+    typeof r.metadata_json === "string"
+      ? r.metadata_json
+      : metadataObj
+        ? JSON.stringify(metadataObj)
+        : "{}";
+  let parsedMeta = metadataObj ?? {};
+  if (!metadataObj && typeof r.metadata_json === "string") {
+    try {
+      parsedMeta = obj(JSON.parse(r.metadata_json)) ?? {};
+    } catch {
+      parsedMeta = {};
+    }
+  }
+  const actorRaw = str(r.actor_type);
+  const actor_type: ImmutableAuditEntry["actor_type"] =
+    actorRaw === "human" || actorRaw === "employee" ? actorRaw : "system";
+  return {
+    id,
+    org_id: str(r.org_id) ?? "",
+    seq: num(r.seq) ?? 0,
+    prev_hash: str(r.prev_hash) ?? "",
+    entry_hash: str(r.entry_hash) ?? "",
+    actor_type,
+    actor_id: str(r.actor_id) ?? "",
+    category: str(r.category) ?? "",
+    action: str(r.action) ?? "",
+    target_type: str(r.target_type),
+    target_id: str(r.target_id),
+    metadata_json: metadataJson,
+    metadata: parsedMeta,
+    ip_hash: str(r.ip_hash),
+    created_at: str(r.created_at) ?? "",
+  };
+}
+
+export async function listImmutableAuditLogs(
+  orgId: string,
+  options: { category?: string; limit?: number; after?: string } = {},
+): Promise<ImmutableAuditResponse> {
+  const params = new URLSearchParams();
+  if (options.category && options.category !== "all") params.set("category", options.category);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  if (options.after) params.set("after", options.after);
+  const qs = params.toString();
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/immutable-audit${qs ? `?${qs}` : ""}`,
+  );
+  const rawList = Array.isArray(res.events)
+    ? res.events
+    : Array.isArray(res.items)
+      ? res.items
+      : Array.isArray(res.entries)
+        ? res.entries
+        : Array.isArray(res.logs)
+          ? res.logs
+          : [];
+  return {
+    items: rawList
+      .map(normalizeImmutableAuditEntry)
+      .filter((item): item is ImmutableAuditEntry => item !== null),
+    next_cursor: str(res.next_cursor),
+    chain_valid: typeof res.chain_valid === "boolean" ? res.chain_valid : undefined,
+  };
+}
+
+export async function exportImmutableAuditCsv(
+  orgId: string,
+  options: { category?: string; limit?: number } = {},
+): Promise<{ filename: string; csv: string }> {
+  const human = getHuman();
+  if (!human) {
+    throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
+  }
+  const params = new URLSearchParams({ format: "csv" });
+  if (options.category && options.category !== "all") params.set("category", options.category);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const response = await fetch(
+    apiHref(`/orgs/${encodeURIComponent(orgId)}/immutable-audit?${params.toString()}`),
+    {
+      credentials: "include",
+      headers: {
+        authorization: `Bearer ${human.token}`,
+        accept: "text/csv, application/json",
+      },
+    },
+  );
+  if (response.status === 401) {
+    notifyUnauthorized();
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    const errObj =
+      parsed && typeof parsed === "object" && "error" in parsed
+        ? (parsed as { error?: { code?: string; message?: string; reasons?: unknown } }).error
+        : undefined;
+    const reasons = Array.isArray(errObj?.reasons)
+      ? errObj.reasons.filter((item): item is string => typeof item === "string")
+      : [];
+    throw new ApiError(
+      response.status,
+      errObj?.code ?? "REQUEST_FAILED",
+      errObj?.message ?? `Request failed (${response.status})`,
+      reasons,
+    );
+  }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const match = /filename="?([A-Za-z0-9_.-]+)"?/i.exec(disposition);
+  return {
+    filename: match?.[1] ?? `kumiro-immutable-audit-${orgId}.csv`,
+    csv: text,
+  };
+}
+
+export interface OrgPrivacyPolicy {
+  org_id: string;
+  message_retention_days: number;
+  audit_retention_days: number;
+  deletion_requested_at: string | null;
+  deletion_scheduled_for: string | null;
+  deletion_cancelled_at: string | null;
+  requested_by_user_id: string | null;
+  updated_at: string;
+}
+
+export interface OrgDataExportRecord {
+  id: string;
+  org_id: string;
+  requested_by_user_id: string;
+  format: "json" | "bundle";
+  status: "ready" | "expired";
+  manifest_json: string;
+  manifest: Record<string, unknown>;
+  sha256: string;
+  created_at: string;
+  expires_at: string;
+  data?: unknown;
+}
+
+function normalizePrivacyPolicy(raw: unknown, fallbackOrgId: string): OrgPrivacyPolicy {
+  const root = obj(raw) ?? {};
+  const r = obj(root.policy) ?? obj(root.retention) ?? root;
+  return {
+    org_id: str(r.org_id) ?? fallbackOrgId,
+    message_retention_days: num(r.message_retention_days) ?? 365,
+    audit_retention_days: num(r.audit_retention_days) ?? 365,
+    deletion_requested_at: str(r.deletion_requested_at),
+    deletion_scheduled_for: str(r.deletion_scheduled_for),
+    deletion_cancelled_at: str(r.deletion_cancelled_at),
+    requested_by_user_id: str(r.requested_by_user_id),
+    updated_at: str(r.updated_at) ?? "",
+  };
+}
+
+function normalizePrivacyExport(raw: unknown, fallbackOrgId: string): OrgDataExportRecord | null {
+  const root = obj(raw);
+  if (!root) return null;
+  const r = obj(root.export) ?? root;
+  const id = str(r.id) ?? str(r.export_id);
+  if (!id) return null;
+  const manifestObj = obj(r.manifest);
+  const manifestJson =
+    typeof r.manifest_json === "string"
+      ? r.manifest_json
+      : manifestObj
+        ? JSON.stringify(manifestObj)
+        : "{}";
+  let parsedManifest = manifestObj ?? {};
+  if (!manifestObj && typeof r.manifest_json === "string") {
+    try {
+      parsedManifest = obj(JSON.parse(r.manifest_json)) ?? {};
+    } catch {
+      parsedManifest = {};
+    }
+  }
+  return {
+    id,
+    org_id: str(r.org_id) ?? fallbackOrgId,
+    requested_by_user_id: str(r.requested_by_user_id) ?? "",
+    format: r.format === "bundle" ? "bundle" : "json",
+    status: r.status === "expired" ? "expired" : "ready",
+    manifest_json: manifestJson,
+    manifest: parsedManifest,
+    sha256: str(r.sha256) ?? "",
+    created_at: str(r.created_at) ?? "",
+    expires_at: str(r.expires_at) ?? "",
+    ...(root.data !== undefined
+      ? { data: root.data }
+      : r.data !== undefined
+        ? { data: r.data }
+        : {}),
+  };
+}
+
+export async function getPrivacyRetention(orgId: string): Promise<OrgPrivacyPolicy> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/retention`,
+  );
+  return normalizePrivacyPolicy(res, orgId);
+}
+
+export async function updatePrivacyRetention(
+  orgId: string,
+  input: { message_retention_days: number; audit_retention_days: number },
+): Promise<OrgPrivacyPolicy> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/retention`,
+    {
+      method: "PUT",
+      body: input,
+      idempotencyKey: makeIdempotencyKey("retention"),
+    },
+  );
+  return normalizePrivacyPolicy(res, orgId);
+}
+
+export async function listPrivacyExports(orgId: string): Promise<OrgDataExportRecord[]> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/exports`,
+  );
+  const rawList = Array.isArray(res.items)
+    ? res.items
+    : Array.isArray(res.exports)
+      ? res.exports
+      : [];
+  return rawList
+    .map((item) => normalizePrivacyExport(item, orgId))
+    .filter((item): item is OrgDataExportRecord => item !== null);
+}
+
+export async function requestPrivacyExport(
+  orgId: string,
+  format: "json" | "bundle" = "json",
+): Promise<OrgDataExportRecord> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/exports`,
+    {
+      method: "POST",
+      body: { format },
+      idempotencyKey: makeIdempotencyKey("export"),
+    },
+  );
+  const record = normalizePrivacyExport(res, orgId);
+  if (!record) {
+    throw new ApiError(502, "INVALID_EXPORT_RESPONSE", "Privacy export response was invalid.");
+  }
+  return record;
+}
+
+export async function requestOrgDeletion(
+  orgId: string,
+  reason?: string,
+): Promise<OrgPrivacyPolicy> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/deletion-request`,
+    {
+      method: "POST",
+      body: reason ? { reason } : {},
+      idempotencyKey: makeIdempotencyKey("delreq"),
+    },
+  );
+  return normalizePrivacyPolicy(res, orgId);
+}
+
+export async function cancelOrgDeletion(orgId: string): Promise<OrgPrivacyPolicy> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/deletion-cancel`,
+    {
+      method: "POST",
+      body: {},
+      idempotencyKey: makeIdempotencyKey("delcancel"),
+    },
+  );
+  return normalizePrivacyPolicy(res, orgId);
+}
+
+export interface TotpStatus {
+  enabled: boolean;
+  status: "disabled" | "pending" | "active";
+  verified_at: string | null;
+  recovery_codes_remaining?: number;
+}
+
+export interface TotpSetupResponse {
+  secret: string;
+  otpauth_uri: string;
+  recovery_codes?: string[];
+}
+
+export interface TotpVerifyResponse {
+  enabled: boolean;
+  status: "active";
+  verified_at: string | null;
+  recovery_codes?: string[];
+}
+
+export async function getTotpStatus(): Promise<TotpStatus> {
+  const res = await requestJson<Record<string, unknown>>("/me/2fa/totp/status");
+  const status: TotpStatus["status"] =
+    res.status === "active" || res.enabled === true
+      ? "active"
+      : res.status === "pending"
+        ? "pending"
+        : "disabled";
+  return {
+    enabled: status === "active",
+    status,
+    verified_at: str(res.verified_at),
+    ...(num(res.recovery_codes_remaining) !== null
+      ? { recovery_codes_remaining: num(res.recovery_codes_remaining)! }
+      : {}),
+  };
+}
+
+export async function setupTotp(issuer = "Kumiro"): Promise<TotpSetupResponse> {
+  const res = await requestJson<Record<string, unknown>>("/me/2fa/totp/setup", {
+    method: "POST",
+    body: { issuer },
+    idempotencyKey: makeIdempotencyKey("totpsetup"),
+  });
+  const secret = str(res.secret) ?? str(res.secret_base32);
+  const otpauthUri = str(res.otpauth_uri) ?? str(res.otpauth_url);
+  if (!secret || !otpauthUri) {
+    throw new ApiError(502, "INVALID_TOTP_SETUP", "2FA setup did not return a secret.");
+  }
+  const codes = Array.isArray(res.recovery_codes)
+    ? res.recovery_codes.filter((c): c is string => typeof c === "string")
+    : undefined;
+  return {
+    secret,
+    otpauth_uri: otpauthUri,
+    ...(codes ? { recovery_codes: codes } : {}),
+  };
+}
+
+export async function verifyTotp(code: string): Promise<TotpVerifyResponse> {
+  const res = await requestJson<Record<string, unknown>>("/me/2fa/totp/verify", {
+    method: "POST",
+    body: { code: code.trim() },
+    idempotencyKey: makeIdempotencyKey("totpverify"),
+  });
+  const codes = Array.isArray(res.recovery_codes)
+    ? res.recovery_codes.filter((c): c is string => typeof c === "string")
+    : undefined;
+  return {
+    enabled: true,
+    status: "active",
+    verified_at: str(res.verified_at),
+    ...(codes ? { recovery_codes: codes } : {}),
+  };
+}
+
+export function disableTotp(input: { code?: string; recovery_code?: string }) {
+  return requestJson<{ enabled: false; status: "disabled" }>("/me/2fa/totp/disable", {
+    method: "POST",
+    body: input,
+    idempotencyKey: makeIdempotencyKey("totpdisable"),
+  });
+}
+
+export interface RotateTokenResponse {
+  id: string;
+  rotated_from_id: string | null;
+  employee_id: string;
+  name: string;
+  token: string;
+  token_prefix: string;
+  scopes: string[];
+  expires_at: string;
+  created_at: string;
+}
+
+export function rotateGatewayToken(
+  orgId: string,
+  tokenId: string,
+  expiresInDays?: number,
+): Promise<RotateTokenResponse> {
+  return requestJson<RotateTokenResponse>(
+    `/orgs/${encodeURIComponent(orgId)}/tokens/${encodeURIComponent(tokenId)}/rotate`,
+    {
+      method: "POST",
+      body: expiresInDays !== undefined ? { expires_in_days: expiresInDays } : {},
+      idempotencyKey: makeIdempotencyKey("tokrot"),
+    },
+  );
+}
