@@ -61,6 +61,9 @@ async function identity(c: Ctx): Promise<Actor | null> {
     .first();
   return row ? { email: actor.email } : null;
 }
+
+export const verifyPlatformAdmin = identity;
+
 /** Ordinary routes expose only explicit metadata projections; emergency reads are disabled by default. */
 export function registerPlatformAdmin(app: Hono<Vars>) {
   const handle = async (c: Ctx) => {

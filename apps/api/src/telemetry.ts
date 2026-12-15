@@ -1,4 +1,5 @@
 import { redactSecrets, sha256Hex } from "@ai-company/domain";
+import { isUltraFlagEnabled } from "./ultra-flags";
 
 const CORRELATION_ID = /^[A-Za-z][A-Za-z0-9_.:-]{7,127}$/;
 const TENANT_PATH = /^\/orgs\/(org_[0-9a-f]{32})(?:\/|$)/;
@@ -20,30 +21,97 @@ export function sanitizeTelemetryPath(path: string): string {
   return redactSecrets(normalized);
 }
 
-type RequestTelemetry = {
+/** Maps a request path to a low-cardinality route group name. */
+export function routeGroup(path: string): string {
+  const clean = path.split("?", 1)[0] ?? "/";
+  if (/^\/admin(?:\/|$)/.test(clean)) return "admin";
+  if (/^\/orgs\/[^/]+\/rooms(?:\/|$)/.test(clean)) return "rooms";
+  if (/^\/(?:orgs\/[^/]+\/)?billing(?:\/|$)/.test(clean)) return "billing";
+  if (/^\/orgs(?:\/|$)/.test(clean)) return "orgs";
+  if (/^\/mcp(?:\/|$)/.test(clean)) return "mcp";
+  if (/^\/v1(?:\/|$)/.test(clean)) return "v1";
+  if (/^\/oauth(?:\/|$)/.test(clean) || clean.startsWith("/.well-known/oauth-")) return "oauth";
+  return "public";
+}
+
+export type RequestTelemetry = {
   requestId: string;
   correlationId: string;
   method: string;
   path: string;
   status: number;
   durationMs: number;
+  orgId?: string;
+  roomId?: string;
 };
 
 /** Emits a low-cardinality request record with no query string, headers, body, or credentials. */
 export async function recordHttpRequest(env: unknown, request: RequestTelemetry): Promise<void> {
-  if ((env as { OBSERVABILITY_LOGS?: string }).OBSERVABILITY_LOGS !== "enabled") return;
-  const tenantId = tenantIdFromPath(request.path);
+  if (
+    (env as { OBSERVABILITY_LOGS?: string } | null | undefined)?.OBSERVABILITY_LOGS !== "enabled"
+  ) {
+    return;
+  }
+  const tenantId = request.orgId ?? tenantIdFromPath(request.path);
   const tenantHash = tenantId ? (await sha256Hex(tenantId)).slice(0, 24) : undefined;
+  const roomHash = request.roomId ? (await sha256Hex(request.roomId)).slice(0, 24) : undefined;
   console.log(
     JSON.stringify({
       event: "http.request",
       request_id: request.requestId,
       correlation_id: request.correlationId,
       tenant_hash: tenantHash,
+      room_hash: roomHash,
+      route_group: routeGroup(request.path),
       method: request.method,
       path: sanitizeTelemetryPath(request.path),
       status: request.status,
       duration_ms: request.durationMs,
     }),
   );
+}
+
+/** Atomically records per-minute system request metrics when W1_OBSERVABILITY_ADMIN_ENABLED is "1". */
+export async function recordObservabilityBucket(
+  env: Env,
+  args: { routeGroup: string; status: number; durationMs: number; doBusy?: boolean },
+): Promise<void> {
+  if (!isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
+    return;
+  }
+  if (!env?.DB) {
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  const bucketMinute = nowIso.slice(0, 16);
+  const group = args.routeGroup || "public";
+  const is5xx = Number.isFinite(args.status) && args.status >= 500 ? 1 : 0;
+  const isDoBusy = args.doBusy ? 1 : 0;
+  const latencyMs = Number.isFinite(args.durationMs) ? Math.max(0, Math.round(args.durationMs)) : 0;
+  try {
+    await env.DB.prepare(
+      `INSERT INTO system_request_metrics (
+         bucket_minute,
+         route_group,
+         request_count,
+         error_5xx_count,
+         do_busy_count,
+         queue_depth,
+         max_latency_ms,
+         total_latency_ms,
+         updated_at
+       ) VALUES (?, ?, 1, ?, ?, 0, ?, ?, ?)
+       ON CONFLICT(bucket_minute, route_group) DO UPDATE SET
+         request_count = request_count + 1,
+         error_5xx_count = error_5xx_count + excluded.error_5xx_count,
+         do_busy_count = do_busy_count + excluded.do_busy_count,
+         max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
+         total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(bucketMinute, group, is5xx, isDoBusy, latencyMs, latencyMs, nowIso)
+      .run();
+  } catch {
+    // Best-effort metrics recording; ignore missing tables on test DBs without W1 migrations.
+  }
 }
