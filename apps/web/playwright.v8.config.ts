@@ -35,6 +35,7 @@ export default defineConfig({
         "w2-agent-runtime.spec.ts",
         "w3-collab-artifacts.spec.ts",
         "w4-packs-gallery.spec.ts",
+        "w5-integrations-marketplace.spec.ts",
         "w6-ux-console-pwa.spec.ts",
       ],
       use: {
@@ -64,6 +65,8 @@ export default defineConfig({
         VITE_W6_PWA_PUSH_ENABLED: "1",
         VITE_W4_PACKS_ENGINE_ENABLED: "1",
         VITE_W4_GALLERY_ENABLED: "1",
+        VITE_W5_INTEGRATIONS_ENABLED: "1",
+        VITE_W5_MARKETPLACE_ENABLED: "1",
       },
     },
   ],

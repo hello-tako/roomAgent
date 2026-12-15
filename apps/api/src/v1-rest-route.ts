@@ -7,6 +7,8 @@ import {
   mapPresenceJson,
   parseSseCursor,
 } from "./sse-stream";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { buildPublicOpenApiDocument } from "./w5-public-api-sdk";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -315,7 +317,11 @@ async function readJsonObj(c: Ctx): Promise<Record<string, unknown> | null> {
 export function registerV1RestRoutes(app: ApiApp): void {
   app.get("/v1/openapi.json", (c) => {
     const url = new URL(c.req.url);
-    return c.json(buildOpenApiSpec(`${url.protocol}//${url.host}`));
+    const baseUrl = `${url.protocol}//${url.host}`;
+    if (isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      return c.json(buildPublicOpenApiDocument(baseUrl));
+    }
+    return c.json(buildOpenApiSpec(baseUrl));
   });
 
   app.get("/v1/me", async (c) => {

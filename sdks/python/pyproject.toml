@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kumiro-sdk"
+version = "0.1.0"
+description = "Zero-dependency Python SDK for the Kumiro Public API v1."
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["kumiro_sdk*"]

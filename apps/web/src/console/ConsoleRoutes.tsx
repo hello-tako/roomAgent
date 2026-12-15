@@ -4,6 +4,8 @@ import { PageTransition } from "../shared/motion/PageTransition";
 import {
   isW4GalleryEnabled,
   isW4PacksEnabled,
+  isW5IntegrationsEnabled,
+  isW5MarketplaceEnabled,
   isW6ConsoleV2Enabled,
   isW6PackOnboardingEnabled,
   V7_UI,
@@ -25,6 +27,8 @@ const W6DesignSystemPage = lazy(() => import("./W6DesignSystemPage"));
 const W6WorkspaceHubPage = lazy(() => import("./W6WorkspaceHubPage"));
 const W6PackOnboardingPage = lazy(() => import("./W6PackOnboardingPage"));
 const W4PacksPage = lazy(() => import("./W4PacksPage"));
+const W5IntegrationsPage = lazy(() => import("./W5IntegrationsPage"));
+const W5MarketplacePage = lazy(() => import("./W5MarketplacePage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -161,6 +165,42 @@ export default function ConsoleRoutes() {
                   }
                 >
                   <W4PacksPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="integrations"
+            element={
+              isW5IntegrationsEnabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                      Loading integrations…
+                    </div>
+                  }
+                >
+                  <W5IntegrationsPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="marketplace"
+            element={
+              isW5MarketplaceEnabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                      Loading marketplace…
+                    </div>
+                  }
+                >
+                  <W5MarketplacePage />
                 </Suspense>
               ) : (
                 <Navigate to="overview" replace />

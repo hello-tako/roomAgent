@@ -270,6 +270,60 @@ export interface Dictionary {
       localization: string;
     };
   };
+  w5: {
+    navIntegrations: string;
+    navMarketplace: string;
+    integrationsTitle: string;
+    integrationsSubtitle: string;
+    chatTab: string;
+    toolsTab: string;
+    apiTab: string;
+    selectRoom: string;
+    noRoomSelected: string;
+    addChatConnector: string;
+    channelLabel: string;
+    targetLabel: string;
+    agentLabel: string;
+    secretLabel: string;
+    wakePolicyLabel: string;
+    allowlistLabel: string;
+    deleteBtn: string;
+    addToolConnector: string;
+    providerLabel: string;
+    modeLabel: string;
+    targetRefLabel: string;
+    syncBtn: string;
+    figmaReadOnlyNote: string;
+    openApiLabel: string;
+    webhooksTitle: string;
+    addWebhook: string;
+    webhookNameLabel: string;
+    webhookUrlLabel: string;
+    webhookEventsLabel: string;
+    sdkSnippetsTitle: string;
+    copyBtn: string;
+    copiedBtn: string;
+    marketplaceTitle: string;
+    marketplaceSubtitle: string;
+    submitListingBtn: string;
+    kindLabel: string;
+    nameLabel: string;
+    slugLabel: string;
+    versionLabel: string;
+    summaryLabel: string;
+    manifestLabel: string;
+    freeBadge: string;
+    installBtn: string;
+    installedBtn: string;
+    approveBtn: string;
+    rejectBtn: string;
+    reviewBtn: string;
+    ratingLabel: string;
+    commentLabel: string;
+    emptyConnectors: string;
+    emptyWebhooks: string;
+    emptyListings: string;
+  };
 }
 
 const EN: Dictionary = {
@@ -720,6 +774,60 @@ const EN: Dictionary = {
       education: "Education",
       localization: "Localization",
     },
+  },
+  w5: {
+    navIntegrations: "Integrations",
+    navMarketplace: "Marketplace",
+    integrationsTitle: "Connectors & Public API",
+    integrationsSubtitle: "Connect chat channels, tool integrations, and v1 webhooks.",
+    chatTab: "Chat Connectors",
+    toolsTab: "Tool Connectors",
+    apiTab: "Public API & SDKs",
+    selectRoom: "Room",
+    noRoomSelected: "Select a room to manage connectors.",
+    addChatConnector: "Add Chat Connector",
+    channelLabel: "Channel",
+    targetLabel: "Channel Target ID",
+    agentLabel: "Agent",
+    secretLabel: "Signing Secret",
+    wakePolicyLabel: "Wake Policy",
+    allowlistLabel: "Sender Allowlist",
+    deleteBtn: "Remove",
+    addToolConnector: "Add Tool Connector",
+    providerLabel: "Provider",
+    modeLabel: "Mode",
+    targetRefLabel: "Target Reference",
+    syncBtn: "Sync",
+    figmaReadOnlyNote: "Figma connectors are strictly read-only.",
+    openApiLabel: "OpenAPI Spec",
+    webhooksTitle: "API Webhooks",
+    addWebhook: "Create Webhook",
+    webhookNameLabel: "Name",
+    webhookUrlLabel: "HTTPS URL",
+    webhookEventsLabel: "Events",
+    sdkSnippetsTitle: "Quick SDK Snippets",
+    copyBtn: "Copy",
+    copiedBtn: "Copied",
+    marketplaceTitle: "Community Marketplace",
+    marketplaceSubtitle: "Discover, moderate, review, and install community agents and packs.",
+    submitListingBtn: "Submit Listing",
+    kindLabel: "Kind",
+    nameLabel: "Name",
+    slugLabel: "Slug",
+    versionLabel: "Version",
+    summaryLabel: "Summary",
+    manifestLabel: "Manifest JSON",
+    freeBadge: "$0 Free",
+    installBtn: "Install",
+    installedBtn: "Installed",
+    approveBtn: "Approve",
+    rejectBtn: "Reject",
+    reviewBtn: "Review",
+    ratingLabel: "Rating",
+    commentLabel: "Comment",
+    emptyConnectors: "No connectors configured for this room.",
+    emptyWebhooks: "No webhooks configured yet.",
+    emptyListings: "No marketplace listings match this filter.",
   },
 };
 
@@ -1173,6 +1281,60 @@ const VI: Dictionary = {
       localization: "Bản địa hóa",
     },
   },
+  w5: {
+    navIntegrations: "Tích hợp",
+    navMarketplace: "Chợ ứng dụng",
+    integrationsTitle: "Kết nối & Public API",
+    integrationsSubtitle: "Kết nối kênh chat, công cụ và webhook v1.",
+    chatTab: "Kênh Chat",
+    toolsTab: "Công cụ",
+    apiTab: "Public API & SDK",
+    selectRoom: "Phòng",
+    noRoomSelected: "Chọn phòng để quản lý kết nối.",
+    addChatConnector: "Thêm kết nối Chat",
+    channelLabel: "Kênh",
+    targetLabel: "Mã đích kênh",
+    agentLabel: "Agent",
+    secretLabel: "Khóa bí mật",
+    wakePolicyLabel: "Chính sách đánh thức",
+    allowlistLabel: "Danh sách cho phép",
+    deleteBtn: "Xóa",
+    addToolConnector: "Thêm kết nối công cụ",
+    providerLabel: "Nhà cung cấp",
+    modeLabel: "Chế độ",
+    targetRefLabel: "Tham chiếu đích",
+    syncBtn: "Đồng bộ",
+    figmaReadOnlyNote: "Kết nối Figma chỉ hỗ trợ chế độ chỉ đọc.",
+    openApiLabel: "Đặc tả OpenAPI",
+    webhooksTitle: "Webhook API",
+    addWebhook: "Tạo Webhook",
+    webhookNameLabel: "Tên",
+    webhookUrlLabel: "URL HTTPS",
+    webhookEventsLabel: "Sự kiện",
+    sdkSnippetsTitle: "Mã mẫu SDK",
+    copyBtn: "Sao chép",
+    copiedBtn: "Đã chép",
+    marketplaceTitle: "Chợ cộng đồng",
+    marketplaceSubtitle: "Khám phá, kiểm duyệt, đánh giá và cài đặt agent hoặc pack.",
+    submitListingBtn: "Đăng mục mới",
+    kindLabel: "Loại",
+    nameLabel: "Tên",
+    slugLabel: "Slug",
+    versionLabel: "Phiên bản",
+    summaryLabel: "Tóm tắt",
+    manifestLabel: "Manifest JSON",
+    freeBadge: "$0 Miễn phí",
+    installBtn: "Cài đặt",
+    installedBtn: "Đã cài",
+    approveBtn: "Phê duyệt",
+    rejectBtn: "Từ chối",
+    reviewBtn: "Đánh giá",
+    ratingLabel: "Điểm",
+    commentLabel: "Nhận xét",
+    emptyConnectors: "Chưa có kết nối nào trong phòng này.",
+    emptyWebhooks: "Chưa có webhook nào.",
+    emptyListings: "Không có mục nào khớp bộ lọc.",
+  },
 };
 
 const JA: Dictionary = {
@@ -1622,6 +1784,60 @@ const JA: Dictionary = {
       education: "教育",
       localization: "ローカライズ",
     },
+  },
+  w5: {
+    navIntegrations: "連携設定",
+    navMarketplace: "マーケットプレイス",
+    integrationsTitle: "コネクタ & 公開API",
+    integrationsSubtitle: "チャット連携、ツール連携、v1 Webhookを管理します。",
+    chatTab: "チャット連携",
+    toolsTab: "ツール連携",
+    apiTab: "公開API & SDK",
+    selectRoom: "ルーム",
+    noRoomSelected: "コネクタを管理するルームを選択してください。",
+    addChatConnector: "チャット連携を追加",
+    channelLabel: "チャネル",
+    targetLabel: "連携先ID",
+    agentLabel: "エージェント",
+    secretLabel: "署名シークレット",
+    wakePolicyLabel: "起動ポリシー",
+    allowlistLabel: "許可送信者",
+    deleteBtn: "削除",
+    addToolConnector: "ツール連携を追加",
+    providerLabel: "プロバイダ",
+    modeLabel: "モード",
+    targetRefLabel: "対象リファレンス",
+    syncBtn: "同期",
+    figmaReadOnlyNote: "Figma連携は読み取り専用です。",
+    openApiLabel: "OpenAPI仕様",
+    webhooksTitle: "API Webhook",
+    addWebhook: "Webhookを作成",
+    webhookNameLabel: "名前",
+    webhookUrlLabel: "HTTPS URL",
+    webhookEventsLabel: "イベント",
+    sdkSnippetsTitle: "SDKサンプル",
+    copyBtn: "コピー",
+    copiedBtn: "コピー済み",
+    marketplaceTitle: "コミュニティマーケット",
+    marketplaceSubtitle: "コミュニティのエージェントやパックを検索・審査・導入します。",
+    submitListingBtn: "新規掲載",
+    kindLabel: "種別",
+    nameLabel: "名前",
+    slugLabel: "スラッグ",
+    versionLabel: "バージョン",
+    summaryLabel: "概要",
+    manifestLabel: "Manifest JSON",
+    freeBadge: "$0 無料",
+    installBtn: "導入",
+    installedBtn: "導入済み",
+    approveBtn: "承認",
+    rejectBtn: "却下",
+    reviewBtn: "レビュー",
+    ratingLabel: "評価",
+    commentLabel: "コメント",
+    emptyConnectors: "このルームに連携設定はありません。",
+    emptyWebhooks: "Webhookはまだ登録されていません。",
+    emptyListings: "条件に一致する掲載はありません。",
   },
 };
 

@@ -1,0 +1,79 @@
+{
+  "wave": "w5",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w5-integrations-375.png",
+      "viewport": 375,
+      "route": "/app/integrations",
+      "size_bytes": 51649,
+      "sha256": "4a7a3e6c80d55ee8acea1b228f2459ed1e72a5d3c7ce5410b9b1e4f76ec0fc6c"
+    },
+    {
+      "filename": "w5-marketplace-375.png",
+      "viewport": 375,
+      "route": "/app/marketplace",
+      "size_bytes": 47457,
+      "sha256": "b8c6099fbb891c89fa8da6d88501383441b8dc20da2b302c70f6390e5fd23839"
+    },
+    {
+      "filename": "w5-integrations-390.png",
+      "viewport": 390,
+      "route": "/app/integrations",
+      "size_bytes": 51796,
+      "sha256": "5853073b2254a0093eec0942992208f31cc4ef759b2f0b7087ea83801bb0744c"
+    },
+    {
+      "filename": "w5-marketplace-390.png",
+      "viewport": 390,
+      "route": "/app/marketplace",
+      "size_bytes": 47374,
+      "sha256": "1515aedc65ab3b98deb218cdedf86364974db3b63043783ade09df5b0007c945"
+    },
+    {
+      "filename": "w5-integrations-430.png",
+      "viewport": 430,
+      "route": "/app/integrations",
+      "size_bytes": 52323,
+      "sha256": "cca92d18de53bb4dbd4332090d1cbc60575396d8f4f3ca291c460d9dea206802"
+    },
+    {
+      "filename": "w5-marketplace-430.png",
+      "viewport": 430,
+      "route": "/app/marketplace",
+      "size_bytes": 47934,
+      "sha256": "1958dc38095ae6f00077feadd210b308368add5f7ff4ac004c98d73fda1e61fe"
+    },
+    {
+      "filename": "w5-integrations-768.png",
+      "viewport": 768,
+      "route": "/app/integrations",
+      "size_bytes": 73642,
+      "sha256": "71a4004c6130b08a1310268332ac42dde8d730569ce5a15610cacb3e50a0042e"
+    },
+    {
+      "filename": "w5-marketplace-768.png",
+      "viewport": 768,
+      "route": "/app/marketplace",
+      "size_bytes": 53909,
+      "sha256": "f1a2e5b0ede9593069383a96dd7414729a926e235d8ac24cde25a178e980a418"
+    },
+    {
+      "filename": "w5-integrations-1280.png",
+      "viewport": 1280,
+      "route": "/app/integrations",
+      "size_bytes": 109975,
+      "sha256": "0d72e9dbe817b382172c2e88d36bea9803d2ba283e5020aa4b987530251bdd59"
+    },
+    {
+      "filename": "w5-marketplace-1280.png",
+      "viewport": 1280,
+      "route": "/app/marketplace",
+      "size_bytes": 90894,
+      "sha256": "3e3654cc863a4c206fc9df07692c19ab3aa8caf55abbf2cd85459d8d6db10aec"
+    }
+  ]
+}
