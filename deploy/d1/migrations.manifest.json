@@ -504,6 +504,22 @@
     {
       "name": "0126_v9_n5_org_scoped_pricing_catalog.sql",
       "sha256": "8f5675650538c21206526692c135f5bf1aec7c62397d3aa973412192b42edabf"
+    },
+    {
+      "name": "0127_v10_h2_swarm_orchestrator_and_time_travel.sql",
+      "sha256": "24b7dbfbcd7ec2657793066fe3e93401213cfedc0b6fcb3faf99b8d759d8d291"
+    },
+    {
+      "name": "0128_v10_h2_bitemporal_knowledge_graph.sql",
+      "sha256": "4cf76a472d5efd2f4c2faebd06653c637e6a91ca4d29d1aa1d745df113dc5a27"
+    },
+    {
+      "name": "0129_v10_h3_commerce_fountain_localization_pins.sql",
+      "sha256": "66a7d24e9fdcf2e78f8b2022d58c9043e424d6da8e0ce5be631870b50d97ab69"
+    },
+    {
+      "name": "0130_v10_h3_compliance_ocsf_siem_watchdog.sql",
+      "sha256": "e5520f2ecf035b3d429b183dab37c71d99d9a7f5114f116ca0a067caa05fe8a3"
     }
   ]
 }

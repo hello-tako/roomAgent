@@ -3,6 +3,26 @@ import { realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, parse, relative, resolve, sep } from "node:path";
+import {
+  gitignoreCoversWorkspaceFile,
+  isWorkspaceRelativePath,
+  resolveWorkspaceClientConfigPath,
+} from "./workspace-config.ts";
+
+export {
+  deriveMcpUrlFromApiUrl,
+  discoverWorkspaceKumiroConfig,
+  gitignoreCoversWorkspaceFile,
+  KUMIRO_WORKSPACE_CONFIG_FILENAME,
+  parseWorkspaceKumiroConfig,
+  resolveWorkspaceClientConfigPath,
+  writeWorkspaceKumiroConfig,
+  type DiscoveredWorkspaceKumiroConfig,
+  type DiscoverWorkspaceConfigOptions,
+  type WorkspaceKumiroConfig,
+  type WriteWorkspaceConfigOptions,
+  type WriteWorkspaceConfigResult,
+} from "./workspace-config.ts";
 
 export const DEFAULT_MCP_URL = "https://api.kumiro.dev/mcp";
 export const DEFAULT_SERVER_NAME = "kumiro";
@@ -216,6 +236,8 @@ export interface ClientPathOptions {
   configDir?: string;
   cwd?: string;
   configPath?: string;
+  workspace?: boolean;
+  workspaceRoot?: string;
 }
 
 export interface ResolvedClientPath {
@@ -230,6 +252,11 @@ export function resolveClientConfigPath(
   if (options.configPath) {
     const explicit = resolve(options.configPath);
     return { configPath: explicit, baseDir: dirname(explicit) };
+  }
+
+  if (options.workspace === true || options.workspaceRoot !== undefined) {
+    const wsBase = resolve(options.workspaceRoot ?? options.cwd ?? process.cwd());
+    return resolveWorkspaceClientConfigPath(client, wsBase);
   }
 
   const homeBase = resolve(options.configDir ?? options.homeDir ?? homedir());
@@ -388,8 +415,9 @@ function hasBearerOrSecretHeader(headers?: Record<string, string>): boolean {
   for (const [k, v] of Object.entries(headers)) {
     const lowerKey = k.trim().toLowerCase();
     if (
-      (lowerKey === "authorization" && /\bBearer\s+\S+/i.test(v)) ||
+      (lowerKey === "authorization" && /\b(?:Bearer|DPoP)\s+\S+/i.test(v)) ||
       lowerKey.includes("token") ||
+      lowerKey.includes("secret") ||
       lowerKey.includes("api-key") ||
       lowerKey.includes("apikey")
     ) {
@@ -399,95 +427,101 @@ function hasBearerOrSecretHeader(headers?: Record<string, string>): boolean {
   return false;
 }
 
-function matchesVscodeMcpIgnorePattern(rawPattern: string): boolean {
-  const normalized = rawPattern.replace(/\\/g, "/").trim();
-  if (!normalized) return false;
-  const stripped = normalized.replace(/^\/+/, "").replace(/\/+$/, "");
-  return (
-    stripped === "*" ||
-    stripped === "**" ||
-    stripped === ".vscode" ||
-    stripped === ".vscode/*" ||
-    stripped === ".vscode/**" ||
-    stripped === "**/.vscode" ||
-    stripped === "**/.vscode/*" ||
-    stripped === "**/.vscode/**" ||
-    stripped === ".vscode/mcp.json" ||
-    stripped === "**/.vscode/mcp.json" ||
-    stripped === ".vscode/*.json" ||
-    stripped === "**/.vscode/*.json" ||
-    stripped === "mcp.json" ||
-    stripped === "**/mcp.json" ||
-    stripped === "*.json" ||
-    stripped === "**/*.json"
-  );
-}
-
-function gitignoreCoversVscodeMcpJson(rawGitignore: string): boolean {
-  let covered = false;
-  for (const rawLine of rawGitignore.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    if (trimmed.startsWith("!")) {
-      const negPattern = trimmed.slice(1).trim();
-      if (matchesVscodeMcpIgnorePattern(negPattern)) {
-        covered = false;
+async function findEnclosingGitRoot(configPath: string): Promise<string | null> {
+  let current = dirname(resolve(configPath));
+  const fsRoot = parse(current).root;
+  while (true) {
+    const gitEntry = join(current, ".git");
+    try {
+      const gitStat = await lstat(gitEntry);
+      if (gitStat.isSymbolicLink()) {
+        throw new ConnectSecurityError(`Refusing to trust symlinked .git boundary at ${gitEntry}`);
       }
-      continue;
+      if (gitStat.isDirectory() || gitStat.isFile()) {
+        return current;
+      }
+    } catch (err) {
+      if (err instanceof ConnectSecurityError) {
+        throw err;
+      }
+      if (!isErrnoCode(err, "ENOENT") && !isErrnoCode(err, "ENOTDIR")) {
+        throw err;
+      }
     }
-    if (matchesVscodeMcpIgnorePattern(trimmed)) {
-      covered = true;
+    if (current === fsRoot) {
+      break;
     }
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
   }
-  return covered;
+  return null;
 }
 
-async function assertWorkspaceVscodeSecretAllowed(
+async function assertWorkspaceSecretAllowed(
   configPath: string,
-  baseDir: string,
   allowWorkspaceSecret?: boolean,
 ): Promise<void> {
   if (allowWorkspaceSecret === true) {
     return;
   }
-  const workspaceDir =
-    basename(dirname(configPath)) === ".vscode" ? dirname(dirname(configPath)) : baseDir;
-  const gitEntry = join(workspaceDir, ".git");
-  let hasGit = false;
-  try {
-    await lstat(gitEntry);
-    hasGit = true;
-  } catch (err) {
-    if (!isErrnoCode(err, "ENOENT")) {
-      throw err;
-    }
-  }
-  if (!hasGit) {
+  const resolvedConfigPath = resolve(configPath);
+  const gitRoot = await findEnclosingGitRoot(resolvedConfigPath);
+  if (!gitRoot) {
     return;
   }
 
-  const gitignorePath = join(workspaceDir, ".gitignore");
-  let gitignoreRaw = "";
-  try {
-    const giStat = await lstat(gitignorePath);
-    if (giStat.isSymbolicLink()) {
-      throw new ConnectSecurityError(`Refusing to trust symlinked .gitignore at ${gitignorePath}`);
+  const relPath = isWorkspaceRelativePath(resolvedConfigPath, gitRoot);
+  if (!relPath) {
+    return;
+  }
+
+  // Evaluate .gitignore files in Git precedence order from gitRoot down to dirname(resolvedConfigPath).
+  const dirSegments = relPath.split("/").slice(0, -1);
+  const dirsToCheck: string[] = [gitRoot];
+  let walkDir = gitRoot;
+  for (const seg of dirSegments) {
+    walkDir = join(walkDir, seg);
+    dirsToCheck.push(walkDir);
+  }
+
+  let covered = false;
+  for (const dir of dirsToCheck) {
+    const gitignorePath = join(dir, ".gitignore");
+    let gitignoreRaw: string | null = null;
+    try {
+      const giStat = await lstat(gitignorePath);
+      if (giStat.isSymbolicLink()) {
+        throw new ConnectSecurityError(
+          `Refusing to trust symlinked .gitignore at ${gitignorePath}`,
+        );
+      }
+      if (giStat.isFile()) {
+        gitignoreRaw = await readFile(gitignorePath, "utf8");
+      }
+    } catch (err) {
+      if (err instanceof ConnectSecurityError) {
+        throw err;
+      }
+      if (!isErrnoCode(err, "ENOENT") && !isErrnoCode(err, "ENOTDIR")) {
+        throw err;
+      }
     }
-    if (giStat.isFile()) {
-      gitignoreRaw = await readFile(gitignorePath, "utf8");
-    }
-  } catch (err) {
-    if (err instanceof ConnectSecurityError) {
-      throw err;
-    }
-    if (!isErrnoCode(err, "ENOENT")) {
-      throw err;
+
+    if (gitignoreRaw !== null) {
+      const relFromDir = isWorkspaceRelativePath(resolvedConfigPath, dir);
+      if (relFromDir) {
+        covered = gitignoreCoversWorkspaceFile(gitignoreRaw, relFromDir, covered);
+      }
     }
   }
 
-  if (!gitignoreCoversVscodeMcpJson(gitignoreRaw)) {
+  if (!covered) {
+    const rootGitignorePath = join(gitRoot, ".gitignore");
     throw new ConnectSecurityError(
-      `Refusing to write Authorization Bearer secret into git workspace file ${configPath}: add '.vscode/mcp.json' (or '.vscode/') to ${gitignorePath} or pass --allow-workspace-secret.`,
+      `Refusing to write Authorization Bearer secret into git workspace file ${resolvedConfigPath}: add '${relPath}' to ${rootGitignorePath} or pass --allow-workspace-secret.`,
     );
   }
 }
@@ -919,11 +953,11 @@ export async function installClientConfig(
   });
   const headers = assertSafeHeaders(options.headers);
   const serverName = assertValidServerName(options.serverName ?? DEFAULT_SERVER_NAME);
-  const { configPath, baseDir } = resolveClientConfigPath(options.client, options);
+  const { configPath } = resolveClientConfigPath(options.client, options);
 
   await assertNoSymlinkChain(configPath);
-  if (options.client === "vscode" && hasBearerOrSecretHeader(headers)) {
-    await assertWorkspaceVscodeSecretAllowed(configPath, baseDir, options.allowWorkspaceSecret);
+  if (hasBearerOrSecretHeader(headers)) {
+    await assertWorkspaceSecretAllowed(configPath, options.allowWorkspaceSecret);
   }
 
   let existingContent = "";
@@ -1278,19 +1312,19 @@ export async function connectClients(options: ConnectClientsOptions): Promise<Co
     roomId: effectiveRoomId,
   });
 
-  if (options.clients.includes("vscode") && Boolean(options.joinCode || options.token)) {
-    const vsResolved = resolveClientConfigPath("vscode", {
-      homeDir: options.homeDir,
-      configDir: options.configDir,
-      cwd: options.cwd,
-      configPath: options.clients.length === 1 ? options.configPath : undefined,
-    });
-    await assertNoSymlinkChain(vsResolved.configPath);
-    await assertWorkspaceVscodeSecretAllowed(
-      vsResolved.configPath,
-      vsResolved.baseDir,
-      options.allowWorkspaceSecret,
-    );
+  if (options.joinCode || options.token) {
+    for (const client of options.clients) {
+      const resolved = resolveClientConfigPath(client, {
+        homeDir: options.homeDir,
+        configDir: options.configDir,
+        cwd: options.cwd,
+        workspace: options.workspace,
+        workspaceRoot: options.workspaceRoot,
+        configPath: options.clients.length === 1 ? options.configPath : undefined,
+      });
+      await assertNoSymlinkChain(resolved.configPath);
+      await assertWorkspaceSecretAllowed(resolved.configPath, options.allowWorkspaceSecret);
+    }
   }
 
   let headers: Record<string, string> | undefined;
@@ -1370,6 +1404,8 @@ export async function connectClients(options: ConnectClientsOptions): Promise<Co
       homeDir: options.homeDir,
       configDir: options.configDir,
       cwd: options.cwd,
+      workspace: options.workspace,
+      workspaceRoot: options.workspaceRoot,
       configPath: options.clients.length === 1 ? options.configPath : undefined,
       redactValues: secretsToRedact,
     });

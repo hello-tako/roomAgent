@@ -144,6 +144,11 @@ export async function tryHandleW2ModernMcpRpc(input: {
   rpcId: string | number | null;
   method: string | null;
   employee: W2ModernMcpEmployee | null;
+  dpopBinding?: {
+    roomId: string;
+    taskId: string;
+    attenuatedScopes?: string[];
+  };
   verifyScope: (employee: W2ModernMcpEmployee, scope: string) => Promise<W2ModernMcpScopeResult>;
 }): Promise<Response | null> {
   const method = input.method;
@@ -243,6 +248,7 @@ export async function tryHandleW2ModernMcpRpc(input: {
   }
 
   const { env, rpc, rpcId, employee, verifyScope } = input;
+  const dpopBinding = input.dpopBinding;
   if (!employee) {
     return rpcErr(rpcId, -32001, "Authentication required.", 401, { code: "NOT_AUTHENTICATED" });
   }
@@ -312,15 +318,17 @@ export async function tryHandleW2ModernMcpRpc(input: {
     if (meterDenial) return meterDenial;
 
     const notesAllowed = ctl.memory && !(await checkFeature(env, employee.orgId, "room_memory"));
+    const boundRoomId = dpopBinding?.roomId ?? null;
     const roomsRes = await env.DB.prepare(
       `SELECT r.id, r.name
        FROM room_memberships m
        JOIN rooms r ON r.org_id = m.org_id AND r.id = m.room_id
        WHERE m.org_id = ? AND m.employee_id = ? AND m.status = 'active' AND r.status = 'active'
+         AND (? IS NULL OR r.id = ?)
        ORDER BY m.joined_at ASC, r.id ASC
        LIMIT 100`,
     )
-      .bind(employee.orgId, employee.employeeId)
+      .bind(employee.orgId, employee.employeeId, boundRoomId, boundRoomId)
       .all<{ id: string; name: string }>();
 
     const resources = (roomsRes.results ?? []).flatMap((room) => [
@@ -365,6 +373,16 @@ export async function tryHandleW2ModernMcpRpc(input: {
     const roomId = match[1];
     const kind = match[2] as "notes" | "tasks" | "artifacts";
 
+    if (dpopBinding && roomId !== dpopBinding.roomId) {
+      return rpcErr(
+        rpcId,
+        -32003,
+        "DPoP ephemeral task token is strictly scoped to its bound room.",
+        403,
+        { code: "SCOPE_ATTENUATED_DENIED" },
+      );
+    }
+
     if (!(await hasActiveRoomMembership(env.DB, employee.orgId, roomId, employee.employeeId))) {
       return rpcErr(rpcId, -32001, "Forbidden: no active room membership.", 403, {
         code: "FORBIDDEN",
@@ -392,25 +410,27 @@ export async function tryHandleW2ModernMcpRpc(input: {
         .all();
       items = res.results ?? [];
     } else if (kind === "tasks") {
+      const boundTaskId = dpopBinding?.taskId ?? null;
       const res = await env.DB.prepare(
         `SELECT id, title, state, assignee_id, updated_at
          FROM tasks
-         WHERE org_id = ? AND room_id = ?
+         WHERE org_id = ? AND room_id = ? AND (? IS NULL OR id = ?)
          ORDER BY updated_at DESC
          LIMIT 100`,
       )
-        .bind(employee.orgId, roomId)
+        .bind(employee.orgId, roomId, boundTaskId, boundTaskId)
         .all();
       items = res.results ?? [];
     } else {
+      const boundTaskId = dpopBinding?.taskId ?? null;
       const res = await env.DB.prepare(
         `SELECT id, task_id, canonical_version, updated_at
          FROM artifacts
-         WHERE org_id = ? AND room_id = ?
+         WHERE org_id = ? AND room_id = ? AND (? IS NULL OR task_id IS NULL OR task_id = ?)
          ORDER BY updated_at DESC
          LIMIT 100`,
       )
-        .bind(employee.orgId, roomId)
+        .bind(employee.orgId, roomId, boundTaskId, boundTaskId)
         .all();
       items = res.results ?? [];
     }
@@ -439,6 +459,15 @@ export async function tryHandleW2ModernMcpRpc(input: {
     }
     const roomId = match[1];
     const kind = match[2] as "notes" | "tasks" | "artifacts";
+    if (dpopBinding && roomId !== dpopBinding.roomId) {
+      return rpcErr(
+        rpcId,
+        -32003,
+        "DPoP ephemeral task token is strictly scoped to its bound room.",
+        403,
+        { code: "SCOPE_ATTENUATED_DENIED" },
+      );
+    }
     if (!(await hasActiveRoomMembership(env.DB, employee.orgId, roomId, employee.employeeId))) {
       return rpcErr(rpcId, -32001, "Forbidden: no active room membership.", 403, {
         code: "FORBIDDEN",
@@ -525,6 +554,15 @@ export async function tryHandleW2ModernMcpRpc(input: {
     }
 
     if (paramRoomId) {
+      if (dpopBinding && paramRoomId !== dpopBinding.roomId) {
+        return rpcErr(
+          rpcId,
+          -32003,
+          "DPoP ephemeral task token is strictly scoped to its bound room.",
+          403,
+          { code: "SCOPE_ATTENUATED_DENIED" },
+        );
+      }
       if (
         !(await hasActiveRoomMembership(env.DB, employee.orgId, paramRoomId, employee.employeeId))
       ) {
@@ -564,6 +602,16 @@ export async function tryHandleW2ModernMcpRpc(input: {
 
     if (!row) {
       return rpcErr(rpcId, -32004, "Elicitation was not found.", 404, { code: "NOT_FOUND" });
+    }
+
+    if (dpopBinding && row.room_id !== dpopBinding.roomId) {
+      return rpcErr(
+        rpcId,
+        -32003,
+        "DPoP ephemeral task token is strictly scoped to its bound room.",
+        403,
+        { code: "SCOPE_ATTENUATED_DENIED" },
+      );
     }
 
     if (
@@ -631,6 +679,15 @@ export async function tryHandleW2ModernMcpRpc(input: {
     }
   }
 
+  if (dpopBinding && roomId !== dpopBinding.roomId) {
+    return rpcErr(
+      rpcId,
+      -32003,
+      "DPoP ephemeral task token is strictly scoped to its bound room.",
+      403,
+      { code: "SCOPE_ATTENUATED_DENIED" },
+    );
+  }
   if (!(await hasActiveRoomMembership(env.DB, employee.orgId, roomId, employee.employeeId))) {
     return rpcErr(rpcId, -32001, "Forbidden: no active room membership.", 403, {
       code: "FORBIDDEN",

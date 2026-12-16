@@ -1,13 +1,31 @@
 from .client import (
+    AsyncKumiroClient,
+    AsyncStreamTransportResponse,
     KumiroApiError,
     KumiroClient,
+    KumiroEvalResult,
+    KumiroRoomEvent,
+    KumiroSwarmRun,
+    KumiroWorktreeReceipt,
+    StreamTransportResponse,
     TransportResponse,
+    normalize_dpop_htu,
+    verify_connector_signature,
     verify_webhook_signature,
 )
 
 __all__ = [
+    "AsyncKumiroClient",
+    "AsyncStreamTransportResponse",
     "KumiroApiError",
     "KumiroClient",
+    "KumiroEvalResult",
+    "KumiroRoomEvent",
+    "KumiroSwarmRun",
+    "KumiroWorktreeReceipt",
+    "StreamTransportResponse",
     "TransportResponse",
+    "normalize_dpop_htu",
+    "verify_connector_signature",
     "verify_webhook_signature",
 ]

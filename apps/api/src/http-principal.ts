@@ -1,5 +1,10 @@
 import { isId, sameSecret, sha256Hex } from "@ai-company/domain";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
+import {
+  isDpopTaskTokenAuthorization,
+  tryResolveDpopTaskTokenPrincipal,
+  type DpopTaskTokenBinding,
+} from "./v10-protocol-mesh";
 
 export const COOKIE_SESSION_NAME = "__Host-kumiro_session";
 export const CSRF_COOKIE_NAME = "__Host-kumiro_csrf";
@@ -60,6 +65,7 @@ export interface HttpCookieContext {
   csrfHeader?: string;
   allowTotpPending?: boolean;
   request?: Request;
+  roomId?: string;
 }
 
 export interface ResolvedHttpPrincipal {
@@ -73,6 +79,7 @@ export interface ResolvedHttpPrincipalDetails extends ResolvedHttpPrincipal {
   tokenRecordId: string | null;
   verifiedOrgId: string | null;
   effectivePermissions?: Set<string>;
+  dpopBinding?: DpopTaskTokenBinding;
 }
 
 const REQUEST_PRINCIPAL_CACHE = new WeakMap<
@@ -248,6 +255,69 @@ export async function resolveHttpPrincipalDetails(
   request?: Request,
 ): Promise<ResolvedHttpPrincipalDetails> {
   const req = request ?? (cookieCtx instanceof Request ? cookieCtx : cookieCtx?.request);
+
+  if (isDpopTaskTokenAuthorization(authorization)) {
+    if (!req) {
+      return {
+        decision: "DENY",
+        reason: "DPOP_PROOF_INVALID",
+        actorType: null,
+        actorId: null,
+        tokenRecordId: null,
+        verifiedOrgId: null,
+      };
+    }
+    let pathname = "";
+    try {
+      pathname = new URL(req.url).pathname;
+    } catch {
+      // Malformed URL falls through to DPoP verification.
+    }
+    const explicitRoomId =
+      !(cookieCtx instanceof Request) && cookieCtx?.roomId && isId(cookieCtx.roomId, "room")
+        ? cookieCtx.roomId
+        : null;
+    const pathRoomId = /\/rooms\/(room_[0-9a-f]{32})(?:\/|$)/.exec(pathname)?.[1] ?? null;
+    const boundRoomId = explicitRoomId ?? pathRoomId;
+    const dpop = await tryResolveDpopTaskTokenPrincipal(env, req, {
+      requestedOrgId: orgId || undefined,
+      requestedRoomId: boundRoomId ?? undefined,
+      requiredScope: scope || undefined,
+    });
+    if (dpop !== null) {
+      if (dpop.decision === "ALLOW") {
+        // Fail closed: room/task-scoped DPoP tokens cannot call org-wide /orgs/:orgId/* routes without a bound roomId.
+        if (/^\/orgs\/[^/]+(?:\/|$)/.test(pathname) && !boundRoomId) {
+          return {
+            decision: "DENY",
+            reason: "SCOPE_ATTENUATED_DENIED",
+            actorType: null,
+            actorId: null,
+            tokenRecordId: null,
+            verifiedOrgId: null,
+          };
+        }
+        return {
+          decision: "ALLOW",
+          reason: "ALLOWED",
+          actorType: "employee",
+          actorId: dpop.actorId,
+          tokenRecordId: dpop.tokenId,
+          verifiedOrgId: dpop.orgId,
+          effectivePermissions: dpop.permissions,
+          dpopBinding: dpop.binding,
+        };
+      }
+      return {
+        decision: "DENY",
+        reason: dpop.reason,
+        actorType: null,
+        actorId: null,
+        tokenRecordId: null,
+        verifiedOrgId: null,
+      };
+    }
+  }
   const normalizedCtx: HttpCookieContext | undefined =
     cookieCtx instanceof Request
       ? {

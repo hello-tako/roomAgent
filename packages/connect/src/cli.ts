@@ -3,10 +3,14 @@ import {
   connectClients,
   DEFAULT_MCP_URL,
   DEFAULT_SERVER_NAME,
+  deriveMcpUrlFromApiUrl,
+  discoverWorkspaceKumiroConfig,
   inspectClientsStatus,
   normalizeClientAlias,
   redactConnectSecrets,
+  writeWorkspaceKumiroConfig,
   type ConnectClientId,
+  type WorkspaceKumiroConfig,
 } from "./index.ts";
 
 export interface CliIo {
@@ -25,13 +29,21 @@ Universal 1-command Kumiro MCP installer for coding agents and IDEs.
 
 Commands:
   install (default)     Configure Kumiro MCP for one or more clients
+  init                  Create or update a workspace .kumiro.json manifest
   doctor | status       Inspect which clients are installed and configured
 
 Options:
   -c, --client <ids>    Target client(s): claude, cursor, vscode, windsurf, codex, gemini (comma-separated, or "all")
   --all                 Configure all 6 supported clients
+  --workspace           Write workspace-local MCP configs (.mcp.json, .cursor/mcp.json, .vscode/mcp.json, .gemini/settings.json)
+  --global              Force user-global config paths even when .kumiro.json is present
   --room <room_id>      Target room ID (room_<32 hex chars>) appended as ?room_id=<room_id>
+  --org <org_id>        Organization ID (for init)
   --url <mcp_url>       MCP endpoint URL (default: ${DEFAULT_MCP_URL})
+  --api-url <url>       Workspace API base URL (for init)
+  --repo <owner/repo>   Repository slug (for init)
+  --lease-paths <globs> Comma-separated default lease paths (for init)
+  --eval-suite <id>     Default rubric eval suite ID (for init)
   --join-code <code>    Redeem a one-time join code via MCP room_join handshake
   --token <pat>         Configure static Bearer token (Authorization: Bearer <pat>)
   --employee-id <id>    Optional x-employee-id header paired with --token
@@ -40,9 +52,10 @@ Options:
   --server-name <key>   MCP server config key (default: "${DEFAULT_SERVER_NAME}")
   --config-dir <dir>    Custom config base directory
   --home <dir>          Override user home directory
-  --cwd <dir>           Override project working directory (used for .vscode/mcp.json)
+  --cwd <dir>           Override project working directory
   --config <file>       Explicit target config file path (single client only)
   --allow-localhost     Allow http://127.0.0.1 or http://localhost endpoints for local development
+  --allow-workspace-secret Allow writing static Bearer credentials into git workspace configs
   --dry-run             Preview configuration changes with zero disk writes
   --status              Alias for "doctor" (inspect installed clients without writing)
   --json                Emit machine-readable JSON output
@@ -55,7 +68,17 @@ interface ParsedCliArgs {
   clientArgs: string[];
 }
 
-const BOOLEAN_FLAGS = new Set(["help", "all", "allow-localhost", "dry-run", "status", "json"]);
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "all",
+  "allow-localhost",
+  "allow-workspace-secret",
+  "dry-run",
+  "status",
+  "json",
+  "workspace",
+  "global",
+]);
 
 function parseArgv(argv: readonly string[]): ParsedCliArgs {
   const flags: Record<string, string | boolean> = {};
@@ -218,6 +241,7 @@ export async function runCli(
     if (
       subcommand !== null &&
       subcommand !== "install" &&
+      subcommand !== "init" &&
       subcommand !== "doctor" &&
       subcommand !== "status"
     ) {
@@ -231,6 +255,77 @@ export async function runCli(
     const configPath = readStringFlag(flags, "config");
     const serverName = readStringFlag(flags, "server-name") ?? DEFAULT_SERVER_NAME;
     const jsonMode = flags.json === true;
+    const dryRun = flags["dry-run"] === true;
+
+    if (subcommand === "init") {
+      const targetDir = cwd ?? process.cwd();
+      const orgId = readStringFlag(flags, "org") ?? env.KUMIRO_ORG_ID;
+      const roomId = readStringFlag(flags, "room") ?? env.KUMIRO_ROOM_ID;
+      const apiUrl =
+        readStringFlag(flags, "api-url") ?? readStringFlag(flags, "url") ?? env.KUMIRO_API_URL;
+      const repoSlug = readStringFlag(flags, "repo") ?? env.KUMIRO_REPO;
+      const rawLeasePaths = readStringFlag(flags, "lease-paths");
+      const defaultLeasePaths = rawLeasePaths
+        ? rawLeasePaths
+            .split(",")
+            .map((p) => p.trim())
+            .filter(Boolean)
+        : undefined;
+      const evalSuiteId = readStringFlag(flags, "eval-suite") ?? env.KUMIRO_EVAL_SUITE_ID;
+
+      const workspaceConfig: WorkspaceKumiroConfig = {
+        ...(orgId ? { org_id: orgId } : {}),
+        ...(roomId ? { room_id: roomId } : {}),
+        ...(apiUrl ? { api_url: apiUrl } : {}),
+        ...(repoSlug ? { repo_slug: repoSlug } : {}),
+        ...(defaultLeasePaths && defaultLeasePaths.length > 0
+          ? { default_lease_paths: defaultLeasePaths }
+          : {}),
+        ...(evalSuiteId ? { eval_suite_id: evalSuiteId } : {}),
+      };
+
+      const written = await writeWorkspaceKumiroConfig(targetDir, workspaceConfig, { dryRun });
+
+      if (jsonMode) {
+        safeIo.stdout(
+          JSON.stringify(
+            {
+              ok: true,
+              dry_run: written.dryRun,
+              config_path: written.configPath,
+              workspace_root: written.workspaceRoot,
+              existed: written.existed,
+              changed: written.changed,
+              wrote: written.wrote,
+              config: written.config,
+            },
+            null,
+            2,
+          ),
+        );
+        return 0;
+      }
+
+      if (written.dryRun) {
+        safeIo.stdout(`[DRY-RUN] .kumiro.json -> ${written.configPath} (0 bytes written)`);
+        safeIo.stdout(written.content.trimEnd());
+      } else {
+        const action = written.existed ? (written.changed ? "Updated" : "Verified") : "Created";
+        safeIo.stdout(`${action} workspace manifest at ${written.configPath}`);
+      }
+      return 0;
+    }
+
+    const discoveryStart = cwd ?? process.cwd();
+    const discovered = await discoverWorkspaceKumiroConfig(discoveryStart);
+
+    const workspaceFlag = flags.workspace === true;
+    const globalFlag = flags.global === true;
+    const useWorkspacePaths =
+      !globalFlag && !configPath && !configDir && (workspaceFlag || discovered !== null);
+    const workspaceRoot = useWorkspacePaths
+      ? (discovered?.workspaceRoot ?? cwd ?? process.cwd())
+      : undefined;
 
     const isDoctor = flags.status === true || subcommand === "doctor" || subcommand === "status";
 
@@ -244,11 +339,33 @@ export async function runCli(
         ...(configDir ? { configDir } : {}),
         ...(cwd ? { cwd } : {}),
         ...(configPath ? { configPath } : {}),
+        ...(useWorkspacePaths ? { workspace: true, workspaceRoot } : {}),
       });
 
       if (jsonMode) {
-        safeIo.stdout(JSON.stringify({ ok: true, clients: reports }, null, 2));
+        safeIo.stdout(
+          JSON.stringify(
+            {
+              ok: true,
+              ...(discovered
+                ? {
+                    workspace_config: {
+                      config_path: discovered.configPath,
+                      workspace_root: discovered.workspaceRoot,
+                      config: discovered.config,
+                    },
+                  }
+                : {}),
+              clients: reports,
+            },
+            null,
+            2,
+          ),
+        );
       } else {
+        if (discovered) {
+          safeIo.stdout(`Workspace config: ${discovered.configPath}`);
+        }
         safeIo.stdout("Kumiro MCP Client Status:");
         for (const r of reports) {
           const state = r.symlinkWarning
@@ -275,6 +392,7 @@ export async function runCli(
         ...(homeDir ? { homeDir } : {}),
         ...(configDir ? { configDir } : {}),
         ...(cwd ? { cwd } : {}),
+        ...(useWorkspacePaths ? { workspace: true, workspaceRoot } : {}),
       });
       const detected = status.filter((s) => s.detected).map((s) => s.client);
       if (detected.length === 0) {
@@ -291,21 +409,26 @@ export async function runCli(
       return 1;
     }
 
-    const mcpUrl = readStringFlag(flags, "url") ?? env.KUMIRO_MCP_URL ?? DEFAULT_MCP_URL;
-    const roomId = readStringFlag(flags, "room");
+    const discoveredMcpUrl = discovered?.config.api_url
+      ? deriveMcpUrlFromApiUrl(discovered.config.api_url)
+      : undefined;
+    const mcpUrl =
+      readStringFlag(flags, "url") ?? env.KUMIRO_MCP_URL ?? discoveredMcpUrl ?? DEFAULT_MCP_URL;
+    const roomId = readStringFlag(flags, "room") ?? discovered?.config.room_id;
     const joinCode = readStringFlag(flags, "join-code");
     const token = readStringFlag(flags, "token") ?? env.KUMIRO_TOKEN;
     const employeeId = readStringFlag(flags, "employee-id");
     const bearerTokenEnvVar = readStringFlag(flags, "bearer-env");
     const displayName = readStringFlag(flags, "name");
     const allowLocalhost = flags["allow-localhost"] === true;
-    const dryRun = flags["dry-run"] === true;
+    const allowWorkspaceSecret = flags["allow-workspace-secret"] === true;
 
     const outcome = await connectClients({
       clients: targetClients,
       mcpUrl,
       ...(roomId ? { roomId } : {}),
       allowLocalhost,
+      allowWorkspaceSecret,
       serverName,
       ...(token ? { token } : {}),
       ...(employeeId ? { employeeId } : {}),
@@ -318,6 +441,7 @@ export async function runCli(
       ...(configDir ? { configDir } : {}),
       ...(cwd ? { cwd } : {}),
       ...(configPath ? { configPath } : {}),
+      ...(useWorkspacePaths ? { workspace: true, workspaceRoot } : {}),
     });
 
     if (jsonMode) {
@@ -327,6 +451,16 @@ export async function runCli(
             ok: true,
             dry_run: outcome.dryRun,
             endpoint_url: outcome.endpointUrl,
+            workspace_mode: useWorkspacePaths,
+            ...(discovered
+              ? {
+                  workspace_config: {
+                    config_path: discovered.configPath,
+                    workspace_root: discovered.workspaceRoot,
+                    config: discovered.config,
+                  },
+                }
+              : {}),
             handshake: outcome.handshake,
             results: outcome.results.map((r) => ({
               client: r.client,

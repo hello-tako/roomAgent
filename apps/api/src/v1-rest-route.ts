@@ -9,6 +9,7 @@ import {
 } from "./sse-stream";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { buildV10OpenApiPathsAndSchemas, registerV10ProtocolMeshRoutes } from "./v10-protocol-mesh";
 import { buildPublicOpenApiDocument, dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
 import { evaluateW7ResourceCreation, recordServerUsageMeters } from "./w7-metering-billing";
 import {
@@ -249,10 +250,11 @@ function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409, code: string, messag
 async function resolveV1GatewayPrincipal(
   c: Ctx,
   requiredScope: string | undefined,
-  options?: { allowWhenV7Disabled?: boolean },
+  options?: { allowWhenV7Disabled?: boolean; roomId?: string; taskId?: string },
 ) {
   const auth = c.req.header("authorization");
-  const primary = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, options);
+  const gwOpts = { ...options, request: c.req.raw };
+  const primary = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, gwOpts);
   if (
     primary.decision === "DENY" &&
     primary.reason === "NO_SCOPE" &&
@@ -260,7 +262,7 @@ async function resolveV1GatewayPrincipal(
     (requiredScope === "room.message.send" || requiredScope === "task.create") &&
     isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")
   ) {
-    const base = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, options);
+    const base = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, gwOpts);
     if (base.decision === "ALLOW" && base.actorType === "human") {
       const w7Role = await resolveW7HumanRole(c.env, base.orgId, base.actorId);
       if (w7Role.active && w7Role.role === "guest") {
@@ -296,6 +298,24 @@ function denyResponse(c: Ctx, reason: string): Response {
   if (reason === "NO_SCOPE") {
     c.header("www-authenticate", 'Bearer error="insufficient_scope"');
     return v1Err(c, 403, "insufficient_scope", "Token lacks the required scope.");
+  }
+  if (reason === "SCOPE_ATTENUATED_DENIED") {
+    return v1Err(
+      c,
+      403,
+      "SCOPE_ATTENUATED_DENIED",
+      "DPoP ephemeral task token scope or boundary was denied.",
+    );
+  }
+  if (
+    reason === "DPOP_PROOF_INVALID" ||
+    reason === "DPOP_JKT_MISMATCH" ||
+    reason === "DPOP_REPLAY_DETECTED" ||
+    reason === "TOKEN_EXPIRED" ||
+    reason === "TOKEN_REVOKED"
+  ) {
+    c.header("www-authenticate", `DPoP error="${reason.toLowerCase()}"`);
+    return v1Err(c, 401, reason, "DPoP authentication failed.");
   }
   const status =
     reason === "NOT_FOUND" || reason === "TENANT_BOUNDARY"
@@ -353,7 +373,10 @@ async function resolveRoomActor(c: Ctx, roomId: string, requiredScope: string) {
     }
     return { ok: true as const, orgId: row.org_id, actorType: "human" as const, actorId: v.userId };
   }
-  const p = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope);
+  const p = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, {
+    request: c.req.raw,
+    roomId,
+  });
   if (p.decision !== "ALLOW") return { ok: false as const, response: denyResponse(c, p.reason) };
   if (p.actorType === "human") {
     const w7Rbac = await enforceW7RoomRbacIfEnabled(
@@ -399,7 +422,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
   app.get("/v1/openapi.json", (c) => {
     const w5Enabled = isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED");
     const v7Enabled = isV7GatewayEnabled(c.env);
-    if (!w5Enabled && !v7Enabled) {
+    const v10Enabled = isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED");
+    if (!w5Enabled && !v7Enabled && !v10Enabled) {
       return c.json(
         {
           error: {
@@ -413,21 +437,50 @@ export function registerV1RestRoutes(app: ApiApp): void {
     }
     const url = new URL(c.req.url);
     const baseUrl = `${url.protocol}//${url.host}`;
+    let baseDoc: Record<string, unknown>;
     if (w5Enabled && !v7Enabled) {
-      return c.json(buildPublicOpenApiDocument(baseUrl));
-    }
-    if (w5Enabled && v7Enabled) {
+      baseDoc = buildPublicOpenApiDocument(baseUrl);
+    } else if (w5Enabled && v7Enabled) {
       const w5Doc = buildPublicOpenApiDocument(baseUrl);
       const v7Doc = buildOpenApiSpec(baseUrl);
-      return c.json({
+      baseDoc = {
         ...w5Doc,
         paths: {
           ...(v7Doc.paths as Record<string, unknown>),
           ...(w5Doc.paths as Record<string, unknown>),
         },
-      });
+      };
+    } else {
+      baseDoc = buildOpenApiSpec(baseUrl);
     }
-    return c.json(buildOpenApiSpec(baseUrl));
+    if (!v10Enabled) {
+      return c.json(baseDoc);
+    }
+    const v10 = buildV10OpenApiPathsAndSchemas();
+    const existingComponents =
+      (baseDoc.components as Record<string, Record<string, unknown>> | undefined) ?? {};
+    const existingSecurity = Array.isArray(baseDoc.security)
+      ? (baseDoc.security as Array<Record<string, unknown>>)
+      : [];
+    return c.json({
+      ...baseDoc,
+      components: {
+        ...existingComponents,
+        securitySchemes: {
+          ...(existingComponents.securitySchemes ?? {}),
+          ...v10.securitySchemes,
+        },
+        schemas: {
+          ...(existingComponents.schemas ?? {}),
+          ...v10.schemas,
+        },
+      },
+      security: [...existingSecurity, { DPoPAuth: [] }],
+      paths: {
+        ...(baseDoc.paths as Record<string, unknown>),
+        ...v10.paths,
+      },
+    });
   });
 
   app.get("/v1/me", async (c) => {
@@ -436,7 +489,12 @@ export function registerV1RestRoutes(app: ApiApp): void {
       c.req.header("authorization"),
       undefined,
       undefined,
-      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
+      {
+        allowWhenV7Disabled:
+          isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") ||
+          isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED"),
+        request: c.req.raw,
+      },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
     return c.json({
@@ -448,6 +506,16 @@ export function registerV1RestRoutes(app: ApiApp): void {
       token_kind: principal.tokenKind,
       roles: principal.roles,
       scopes: principal.scopes,
+      ...(principal.dpopBinding
+        ? {
+            dpop_binding: {
+              room_id: principal.dpopBinding.roomId,
+              task_id: principal.dpopBinding.taskId,
+              lease_globs: principal.dpopBinding.leaseGlobs,
+              expires_at: principal.dpopBinding.expiresAt,
+            },
+          }
+        : {}),
     });
   });
 
@@ -457,20 +525,27 @@ export function registerV1RestRoutes(app: ApiApp): void {
       c.req.header("authorization"),
       undefined,
       "room.read",
-      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
+      {
+        allowWhenV7Disabled:
+          isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") ||
+          isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED"),
+        request: c.req.raw,
+      },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
     if (principal.actorType === "employee") {
+      const boundRoomId = principal.dpopBinding?.roomId ?? null;
       const rows = await c.env.DB.prepare(
         `SELECT r.id, r.name, r.status, r.created_at
          FROM room_memberships m
          JOIN rooms r ON r.org_id = m.org_id AND r.id = m.room_id
          WHERE m.org_id = ? AND m.employee_id = ? AND m.status = 'active' AND r.status = 'active'
+           AND (? IS NULL OR r.id = ?)
          ORDER BY r.id ASC
          LIMIT 100`,
       )
-        .bind(principal.orgId, principal.actorId)
+        .bind(principal.orgId, principal.actorId, boundRoomId, boundRoomId)
         .all<{ id: string; name: string; status: string; created_at: string }>();
       return c.json({ rooms: rows.results });
     }
@@ -515,16 +590,22 @@ export function registerV1RestRoutes(app: ApiApp): void {
   });
 
   app.get("/v1/rooms/:roomId/messages", async (c) => {
+    const roomId = c.req.param("roomId");
     const principal = await resolveGatewayPrincipal(
       c.env,
       c.req.header("authorization"),
       undefined,
       "room.read",
-      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
+      {
+        allowWhenV7Disabled:
+          isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") ||
+          isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED"),
+        request: c.req.raw,
+        roomId,
+      },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
-    const roomId = c.req.param("roomId");
     const requestId = c.get("requestId");
     if (!isId(roomId, "room")) {
       return c.json(
@@ -623,12 +704,15 @@ export function registerV1RestRoutes(app: ApiApp): void {
   });
 
   app.post("/v1/rooms/:roomId/messages", async (c) => {
+    const roomId = c.req.param("roomId");
     const principal = await resolveV1GatewayPrincipal(c, "room.message.send", {
-      allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED"),
+      allowWhenV7Disabled:
+        isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") ||
+        isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED"),
+      roomId,
     });
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
-    const roomId = c.req.param("roomId");
     const requestId = c.get("requestId");
     if (!isId(roomId, "room")) {
       return c.json(
@@ -684,6 +768,19 @@ export function registerV1RestRoutes(app: ApiApp): void {
         400,
       );
     }
+    const rawTaskId =
+      typeof rec.task_id === "string" && rec.task_id.trim().length > 0 ? rec.task_id.trim() : null;
+    if (
+      principal.dpopBinding &&
+      rec.task_id !== undefined &&
+      rec.task_id !== null &&
+      rec.task_id !== "" &&
+      rawTaskId !== principal.dpopBinding.taskId
+    ) {
+      return denyResponse(c, "SCOPE_ATTENUATED_DENIED");
+    }
+    const effectiveTaskId =
+      rawTaskId && isId(rawTaskId, "task") ? rawTaskId : (principal.dpopBinding?.taskId ?? null);
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1msg_${randomHex(10)}`;
     const posted = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).postMessage({
       orgId: principal.orgId,
@@ -693,7 +790,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       body: text,
       idempotencyKey,
       replyToSeq: typeof rec.reply_to_seq === "number" ? rec.reply_to_seq : null,
-      taskId: typeof rec.task_id === "string" && isId(rec.task_id, "task") ? rec.task_id : null,
+      taskId: effectiveTaskId,
     });
     if (posted.decision !== "ALLOW" || !posted.event) {
       return c.json(
@@ -735,15 +832,16 @@ export function registerV1RestRoutes(app: ApiApp): void {
   });
 
   app.get("/v1/rooms/:roomId/memory", async (c) => {
+    const roomId = c.req.param("roomId");
     const principal = await resolveGatewayPrincipal(
       c.env,
       c.req.header("authorization"),
       undefined,
       "room.read",
+      { request: c.req.raw, roomId },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
-    const roomId = c.req.param("roomId");
     const requestId = c.get("requestId");
     if (!isId(roomId, "room")) {
       return c.json(
@@ -944,15 +1042,16 @@ export function registerV1RestRoutes(app: ApiApp): void {
   });
 
   app.get("/v1/tasks", async (c) => {
+    const roomId = c.req.query("room_id");
     const principal = await resolveGatewayPrincipal(
       c.env,
       c.req.header("authorization"),
       undefined,
       "task.read",
+      { request: c.req.raw, roomId: roomId && isId(roomId, "room") ? roomId : undefined },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
-    const roomId = c.req.query("room_id");
     const state = c.req.query("state");
     const requestId = c.get("requestId");
     if (roomId && !isId(roomId, "room")) {
@@ -960,6 +1059,33 @@ export function registerV1RestRoutes(app: ApiApp): void {
         { error: { code: "INVALID_INPUT", message: "Invalid room_id.", request_id: requestId } },
         400,
       );
+    }
+    if (principal.dpopBinding) {
+      const rows = await c.env.DB.prepare(
+        `SELECT id, room_id, title, objective, state, assignee_id, updated_at
+         FROM tasks
+         WHERE org_id = ? AND room_id = ? AND id = ?
+           AND (? IS NULL OR state = ?)
+         ORDER BY updated_at DESC
+         LIMIT 50`,
+      )
+        .bind(
+          principal.orgId,
+          principal.dpopBinding.roomId,
+          principal.dpopBinding.taskId,
+          state ? state.toUpperCase() : null,
+          state ? state.toUpperCase() : null,
+        )
+        .all<{
+          id: string;
+          room_id: string | null;
+          title: string;
+          objective: string;
+          state: string;
+          assignee_id: string | null;
+          updated_at: string;
+        }>();
+      return c.json({ tasks: rows.results });
     }
     if (principal.actorType === "human") {
       const scopeFilter = await resolveW7RoomScopeFilter(c.env, principal.orgId, principal.actorId);
@@ -1089,6 +1215,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
         400,
       );
     }
+    if (principal.dpopBinding && principal.dpopBinding.roomId !== roomId) {
+      return denyResponse(c, "SCOPE_ATTENUATED_DENIED");
+    }
     if (principal.actorType === "human") {
       const w7Rbac = await enforceW7RoomRbacIfEnabled(
         c.env,
@@ -1201,6 +1330,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       c.req.header("authorization"),
       undefined,
       requiredScope,
+      { request: c.req.raw, taskId },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
     if (principal.actorType === "human") {
@@ -1240,4 +1370,6 @@ export function registerV1RestRoutes(app: ApiApp): void {
     }
     return c.json({ task_id: res.taskId, state: res.state, duplicate: res.duplicate });
   });
+
+  registerV10ProtocolMeshRoutes(app);
 }

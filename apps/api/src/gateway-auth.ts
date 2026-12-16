@@ -1,7 +1,13 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
+import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
+import {
+  isDpopTaskTokenAuthorization,
+  tryResolveDpopTaskTokenPrincipal,
+  type DpopTaskTokenBinding,
+} from "./v10-protocol-mesh";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -53,10 +59,11 @@ export interface GatewayPrincipal {
   actorId: string;
   displayName: string;
   tokenId: string;
-  tokenKind: "bot_pat" | "oauth_access";
+  tokenKind: "bot_pat" | "oauth_access" | "dpop_ephemeral_task";
   roles: string[];
   permissions: Set<string>;
   scopes: string[];
+  dpopBinding?: DpopTaskTokenBinding;
 }
 
 export interface GatewayDeny {
@@ -64,13 +71,72 @@ export interface GatewayDeny {
   reason: string;
 }
 
+export interface ResolveGatewayPrincipalOptions {
+  allowWhenV7Disabled?: boolean;
+  request?: Request;
+  dpopHeader?: string | null;
+  method?: string;
+  url?: string;
+  roomId?: string;
+  taskId?: string;
+  targetPaths?: string[];
+}
+
 export async function resolveGatewayPrincipal(
   env: Env,
   authorization: string | undefined,
   requestedOrgId?: string,
   requiredScope?: string,
-  options?: { allowWhenV7Disabled?: boolean },
+  options?: ResolveGatewayPrincipalOptions,
 ): Promise<GatewayPrincipal | GatewayDeny> {
+  if (
+    !options?.allowWhenV7Disabled &&
+    !isV7GatewayEnabled(env) &&
+    !isUltraFlagEnabled(env, "V10_PROTOCOL_MESH_ENABLED")
+  ) {
+    return { decision: "DENY", reason: "FEATURE_DISABLED" };
+  }
+  if (isDpopTaskTokenAuthorization(authorization)) {
+    const req =
+      options?.request ??
+      (options?.method && options?.url
+        ? new Request(options.url, {
+            method: options.method,
+            headers: {
+              authorization: authorization!,
+              ...(options.dpopHeader ? { dpop: options.dpopHeader } : {}),
+            },
+          })
+        : null);
+    if (!req) {
+      return { decision: "DENY", reason: "DPOP_PROOF_INVALID" };
+    }
+    const dpop = await tryResolveDpopTaskTokenPrincipal(env, req, {
+      requestedOrgId,
+      requestedRoomId: options?.roomId,
+      requestedTaskId: options?.taskId,
+      requiredScope,
+      targetPaths: options?.targetPaths,
+    });
+    if (dpop !== null) {
+      if (dpop.decision !== "ALLOW") {
+        return { decision: "DENY", reason: dpop.reason };
+      }
+      return {
+        decision: "ALLOW",
+        orgId: dpop.orgId,
+        actorType: "employee",
+        actorId: dpop.actorId,
+        displayName: dpop.displayName,
+        tokenId: dpop.tokenId,
+        tokenKind: "dpop_ephemeral_task",
+        roles: dpop.roles,
+        permissions: dpop.permissions,
+        scopes: dpop.scopes,
+        dpopBinding: dpop.binding,
+      };
+    }
+  }
   if (!options?.allowWhenV7Disabled && !isV7GatewayEnabled(env)) {
     return { decision: "DENY", reason: "FEATURE_DISABLED" };
   }

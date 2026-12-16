@@ -897,6 +897,28 @@ function isW5PublicApiV1Path(path: string): boolean {
   );
 }
 
+function isV10ProtocolMeshV1Path(path: string): boolean {
+  return (
+    path === "/v1/openapi.json" ||
+    path === "/v1/me" ||
+    path === "/v1/rooms" ||
+    /^\/v1\/rooms\/[^/]+\/(?:messages|activity|elicitations|worktrees|evals|replays)$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/elicitations\/[^/]+$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/worktrees\/[^/]+\/logs$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/evals\/run$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/traces\/(?:spans|[^/]+\/flamegraph)$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/memory\/search$/.test(path) ||
+    /^\/v1\/tasks\/[^/]+\/ephemeral-token$/.test(path) ||
+    path.startsWith("/v1/a2a/") ||
+    path.startsWith("/v1/acp/") ||
+    path.startsWith("/v1/finops/") ||
+    path.startsWith("/v1/policies/") ||
+    path.startsWith("/v1/replays/") ||
+    path === "/v1/mcp/routers" ||
+    path.startsWith("/v1/mcp/routers/")
+  );
+}
+
 function isUltraOwnedV1Path(path: string, env: Env): boolean {
   return (
     path.startsWith("/v1/approvals/callbacks/") ||
@@ -911,7 +933,10 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     path.startsWith("/v1/analytics/") ||
     path.startsWith("/v1/public/replays/") ||
     path.startsWith("/v1/linear/") ||
-    path.startsWith("/v1/figma/")
+    path.startsWith("/v1/figma/") ||
+    (isUltraFlagEnabled(env, "V10_LIVE_DOMAIN_WORKFLOWS_ENABLED") &&
+      path.startsWith("/v1/commerce/")) ||
+    (isUltraFlagEnabled(env, "V10_PROTOCOL_MESH_ENABLED") && isV10ProtocolMeshV1Path(path))
   );
 }
 

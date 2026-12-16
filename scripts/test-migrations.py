@@ -1171,6 +1171,82 @@ class V9PopulatedDatabaseMigrationTests(unittest.TestCase):
 
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_v10_h2_h3_migrations_preserve_prior_data_and_enforce_constraints(self):
+        v10 = [m for m in MIGRATIONS if 127 <= int(m.name[:4]) <= 130]
+        self.assertEqual(len(v10), 4)
+        for migration in v10:
+            first_line = migration.read_text().splitlines()[0].strip()
+            self.assertTrue(
+                first_line.startswith("-- Rollback:"),
+                f"{migration.name} must begin with a '-- Rollback:' header",
+            )
+
+        with database() as db:
+            pre_v10 = [m for m in MIGRATIONS if int(m.name[:4]) <= 126]
+            historical = [m for m in pre_v10 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_v10 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            apply(db, v10)
+
+            # Prior data preserved
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+
+            # 0127: Swarm runs & checkpoints
+            db.execute(
+                "INSERT INTO v10_swarm_runs "
+                "(id, org_id, room_id, goal, topology, stage, current_round, max_rounds, total_budget_microcents, spent_microcents, created_by_type, created_by_id, created_at, updated_at) "
+                "VALUES ('swm_1', 'org_existing', 'room_existing', 'Refactor auth', 'fan_out_debate_synthesize', 'fan_out', 1, 3, 50000000, 0, 'human', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_swarm_runs "
+                    "(id, org_id, room_id, goal, topology, stage, current_round, max_rounds, total_budget_microcents, spent_microcents, created_by_type, created_by_id, created_at, updated_at) "
+                    "VALUES ('swm_bad', 'org_existing', 'room_existing', 'Bad stage', 'fan_out_debate_synthesize', 'teleport', 1, 3, 50000000, 0, 'human', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0128: Knowledge Graph v2
+            db.execute(
+                "INSERT INTO v10_kg_nodes "
+                "(id, org_id, room_id, scope_level, kind, key_slug, title, content, valid_from, created_by_type, created_by_id, created_at, updated_at) "
+                "VALUES ('kgn_1', 'org_existing', 'room_existing', 'org', 'architecture_adr', 'adr-001-dpop', 'Use DPoP', 'All task tokens use RFC 9449 DPoP', 'now', 'human', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_kg_nodes "
+                    "(id, org_id, room_id, scope_level, kind, key_slug, title, content, valid_from, created_by_type, created_by_id, created_at, updated_at) "
+                    "VALUES ('kgn_bad', 'org_existing', 'room_existing', 'planet', 'fact', 'k', 'T', 'C', 'now', 'human', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0129: Screenplay cues & commerce connectors
+            db.execute(
+                "INSERT INTO v10_screenplay_cues "
+                "(id, org_id, room_id, script_slug, cue_index, scene_heading, character_name, track, start_ms, end_ms, body_text, created_by, created_at, updated_at) "
+                "VALUES ('cue_1', 'org_existing', 'room_existing', 'main', 1, 'INT. SERVER ROOM - NIGHT', 'ARIA', 'dialogue', 0, 2500, 'Shields are holding.', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_screenplay_cues "
+                    "(id, org_id, room_id, script_slug, cue_index, scene_heading, character_name, track, start_ms, end_ms, body_text, created_by, created_at, updated_at) "
+                    "VALUES ('cue_bad', 'org_existing', 'room_existing', 'main', 2, 'INT. LAB', 'ARIA', 'dialogue', 3000, 1000, 'End before start', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0130: Compliance bundles, SIEM sinks & Watchdog incidents
+            db.execute(
+                "INSERT INTO v10_siem_stream_sinks "
+                "(id, org_id, name, provider, endpoint_url, signing_secret_enc, min_severity_id, cursor_seq, status, created_by, created_at, updated_at) "
+                "VALUES ('siem_1', 'org_existing', 'Prod Datadog', 'datadog', 'https://http-intake.logs.datadoghq.com/api/v2/logs', 'enc:v2:org_existing:1:aa:bb', 2, 0, 'active', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v10_siem_stream_sinks "
+                    "(id, org_id, name, provider, endpoint_url, signing_secret_enc, min_severity_id, cursor_seq, status, created_by, created_at, updated_at) "
+                    "VALUES ('siem_bad', 'org_existing', 'Unknown SIEM', 'syslog_udp_raw', 'https://example.test', 'enc:v2:org_existing:1:aa:bb', 2, 0, 'active', 'usr_existing', 'now', 'now')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { z } from "zod";
 
 export type BridgeExecutionMode = "readonly" | "autonomous";
@@ -186,6 +186,24 @@ export interface BridgeConfig {
   allowAllRoomMembersTrigger?: boolean;
   replyMaxDepth?: number;
   replyRateLimitPerMinute?: number;
+  orgId?: string | null;
+  evalSuiteId?: string | null;
+  workspaceConfigPath?: string | null;
+}
+
+export interface BridgeWorkspaceKumiroConfig {
+  org_id?: string;
+  room_id?: string;
+  api_url?: string;
+  repo_slug?: string;
+  default_lease_paths?: string[];
+  eval_suite_id?: string;
+}
+
+export interface DiscoveredBridgeWorkspaceConfig {
+  configPath: string;
+  workspaceRoot: string;
+  config: BridgeWorkspaceKumiroConfig;
 }
 
 export interface LoadConfigOptions {
@@ -232,6 +250,297 @@ function resolveMaybeRelative(baseDir: string, target: string): string {
   return isAbsolute(target) ? target : resolve(baseDir, target);
 }
 
+const WORKSPACE_ORG_ID_RE = /^org_[A-Za-z0-9_-]{3,64}$/;
+const WORKSPACE_ROOM_ID_RE = /^room_[0-9a-f]{32}$/;
+const WORKSPACE_REPO_SLUG_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+const WORKSPACE_EVAL_SUITE_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const UNSAFE_WORKSPACE_URL_CHARS_RE = /["'\\`\r\n]/;
+
+const FORBIDDEN_WORKSPACE_SECRET_KEYS = new Set([
+  "token",
+  "bearer",
+  "secret",
+  "api_key",
+  "apikey",
+  "password",
+  "authorization",
+  "headers",
+  "signing_secret",
+  "private_key",
+]);
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLocalhostHostname(hostname: string): boolean {
+  const lowered = hostname.toLowerCase();
+  return (
+    lowered === "127.0.0.1" || lowered === "localhost" || lowered === "[::1]" || lowered === "::1"
+  );
+}
+
+function isSafeRepoRelativeGlob(value: string): boolean {
+  if (!value || value.length > 256 || hasControlChars(value)) {
+    return false;
+  }
+  if (value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:/.test(value)) {
+    return false;
+  }
+  const segments = value.replace(/\\/g, "/").split("/");
+  return !segments.some((seg) => seg === "..");
+}
+
+const WorkspaceApiUrlSchema = z.string().transform((raw, ctx) => {
+  const candidate = raw.trim();
+  if (!candidate) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "api_url must be a non-empty URL" });
+    return z.NEVER;
+  }
+  if (
+    hasControlChars(raw) ||
+    hasControlChars(candidate) ||
+    /\s/.test(candidate) ||
+    UNSAFE_WORKSPACE_URL_CHARS_RE.test(candidate)
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "api_url contains unsafe characters",
+    });
+    return z.NEVER;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Malformed api_url: ${candidate}` });
+    return z.NEVER;
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "api_url must not contain userinfo credentials or fragments",
+    });
+    return z.NEVER;
+  }
+  if (
+    parsed.protocol !== "https:" &&
+    !(parsed.protocol === "http:" && isLocalhostHostname(parsed.hostname))
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "api_url must use https:// (or http://localhost / http://127.0.0.1)",
+    });
+    return z.NEVER;
+  }
+  return parsed.toString().replace(/\/+$/, "");
+});
+
+const WorkspaceLeasePathSchema = z.string().transform((raw, ctx) => {
+  const trimmed = raw.trim();
+  if (hasControlChars(raw) || !isSafeRepoRelativeGlob(trimmed)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Invalid relative lease path "${trimmed}"`,
+    });
+    return z.NEVER;
+  }
+  return trimmed;
+});
+
+const WorkspaceKumiroConfigSchema = z
+  .object({
+    org_id: z.string().trim().regex(WORKSPACE_ORG_ID_RE, "Expected org_<identifier>").optional(),
+    room_id: z
+      .string()
+      .trim()
+      .regex(WORKSPACE_ROOM_ID_RE, "Expected room_<32 lowercase hex chars>")
+      .optional(),
+    api_url: WorkspaceApiUrlSchema.optional(),
+    repo_slug: z
+      .string()
+      .trim()
+      .regex(WORKSPACE_REPO_SLUG_RE, "Expected owner/repo format")
+      .optional(),
+    default_lease_paths: z
+      .array(WorkspaceLeasePathSchema)
+      .max(50)
+      .transform((paths) => [...new Set(paths)])
+      .optional(),
+    eval_suite_id: z
+      .string()
+      .trim()
+      .regex(WORKSPACE_EVAL_SUITE_ID_RE, "Expected 1..80 safe identifier chars")
+      .optional(),
+  })
+  .strict();
+
+function isPathInsideRoot(candidateRealPath: string, rootRealPath: string): boolean {
+  const rel = relative(rootRealPath, candidateRealPath);
+  return rel === "" || (!rel.startsWith("..") && rel !== ".." && !isAbsolute(rel));
+}
+
+function deriveMcpUrl(rawApiUrl: string): string {
+  const parsed = new URL(rawApiUrl.trim());
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  if (normalizedPath === "/mcp" || normalizedPath.endsWith("/mcp")) {
+    parsed.pathname = normalizedPath;
+  } else {
+    parsed.pathname = `${normalizedPath}/mcp`;
+  }
+  return parsed.toString();
+}
+
+function hasGitMarkerSync(dir: string): boolean {
+  const gitPath = join(dir, ".git");
+  if (!existsSync(gitPath)) return false;
+  const stat = lstatSync(gitPath);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked .git boundary at ${gitPath}`);
+  }
+  return stat.isDirectory() || stat.isFile();
+}
+
+/**
+ * Walks upward from `startDir` looking for `.kumiro.json`, bounded strictly to the
+ * nearest `.git` root (or `startDir` itself when outside a git repo) and rejecting
+ * any symlink escaping root.
+ */
+export function discoverBridgeWorkspaceConfig(
+  startDir: string,
+): DiscoveredBridgeWorkspaceConfig | null {
+  const absStart = resolve(startDir);
+  if (!existsSync(absStart)) {
+    return null;
+  }
+
+  let startReal: string;
+  try {
+    startReal = realpathSync(absStart);
+    if (!lstatSync(startReal).isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  // Locate nearest .git root upward to bound discovery strictly within the workspace repository.
+  let gitRootReal: string | null = null;
+  let probe = startReal;
+  const fsRoot = parse(startReal).root;
+  while (true) {
+    if (hasGitMarkerSync(probe)) {
+      gitRootReal = probe;
+      break;
+    }
+    if (probe === fsRoot) break;
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  // When not inside a git repository, stop strictly at startReal (never ascend into /tmp or /).
+  const boundaryRoot = gitRootReal ?? startReal;
+  let current = startReal;
+  while (true) {
+    if (!isPathInsideRoot(current, boundaryRoot)) {
+      break;
+    }
+    const candidatePath = join(current, ".kumiro.json");
+    let stat;
+    try {
+      stat = lstatSync(candidatePath);
+    } catch {
+      stat = null;
+    }
+
+    if (stat !== null) {
+      const symlinkAnchor = gitRootReal ?? current;
+      let readablePath = candidatePath;
+      if (stat.isSymbolicLink()) {
+        let resolvedTarget: string;
+        try {
+          resolvedTarget = realpathSync(candidatePath);
+        } catch {
+          throw new Error(`Refusing dangling symlinked .kumiro.json at ${candidatePath}.`);
+        }
+        if (!isPathInsideRoot(resolvedTarget, symlinkAnchor)) {
+          throw new Error(
+            `Refusing .kumiro.json symlink escaping workspace root ${symlinkAnchor}: ${candidatePath}`,
+          );
+        }
+        if (!lstatSync(resolvedTarget).isFile()) {
+          throw new Error(`Refusing non-regular .kumiro.json target at ${resolvedTarget}.`);
+        }
+        readablePath = resolvedTarget;
+      } else if (!stat.isFile()) {
+        throw new Error(`Refusing non-regular .kumiro.json at ${candidatePath}.`);
+      }
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(readFileSync(readablePath, "utf8"));
+      } catch {
+        throw new Error(`Invalid JSON in workspace config: ${candidatePath}`);
+      }
+      if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+        for (const key of Object.keys(parsedJson as Record<string, unknown>)) {
+          const lowerKey = key.toLowerCase();
+          if (
+            FORBIDDEN_WORKSPACE_SECRET_KEYS.has(lowerKey) ||
+            lowerKey.includes("token") ||
+            lowerKey.includes("secret")
+          ) {
+            throw new Error(
+              `Refusing secret-bearing key "${key}" in workspace config ${candidatePath}: credentials must never be stored in .kumiro.json.`,
+            );
+          }
+        }
+      }
+      const validated = WorkspaceKumiroConfigSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        throw new Error(
+          `Invalid workspace config ${candidatePath}: ${validated.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+        );
+      }
+      return {
+        configPath: candidatePath,
+        workspaceRoot: current,
+        config: validated.data,
+      };
+    }
+
+    if (current === boundaryRoot) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  return null;
+}
+
+function pickEnv(
+  env: NodeJS.ProcessEnv,
+  primaryKey: string,
+  ...fallbackKeys: string[]
+): string | undefined {
+  if (env[primaryKey] !== undefined) {
+    return env[primaryKey];
+  }
+  for (const key of fallbackKeys) {
+    if (env[key] !== undefined) {
+      return env[key];
+    }
+  }
+  return undefined;
+}
+
 function parseExtraHeadersFromEnv(
   env: NodeJS.ProcessEnv,
   extraHeaderEnv: Record<string, string> | undefined,
@@ -254,10 +563,15 @@ function parseExtraHeadersFromEnv(
     }
   }
 
-  if (env.ROOMAGENT_EXTRA_HEADERS_JSON?.trim()) {
+  const rawExtraHeadersJson = pickEnv(
+    env,
+    "ROOMAGENT_EXTRA_HEADERS_JSON",
+    "KUMIRO_EXTRA_HEADERS_JSON",
+  )?.trim();
+  if (rawExtraHeadersJson) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(env.ROOMAGENT_EXTRA_HEADERS_JSON);
+      parsed = JSON.parse(rawExtraHeadersJson);
     } catch {
       throw new Error("ROOMAGENT_EXTRA_HEADERS_JSON must be valid JSON.");
     }
@@ -275,7 +589,10 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const home = options.homeDir ?? homedir();
-  const configPath = options.configPath ?? env.ROOMAGENT_CONFIG ?? defaultConfigPath(home);
+  const configPath =
+    options.configPath ??
+    pickEnv(env, "ROOMAGENT_CONFIG", "KUMIRO_CONFIG") ??
+    defaultConfigPath(home);
 
   let fileData: BridgeConfigFile = {};
   if (existsSync(configPath)) {
@@ -297,7 +614,19 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     throw new Error(`Config file not found: ${options.configPath}`);
   }
 
-  const rawUrl = env.ROOMAGENT_URL?.trim() || fileData.url || "";
+  const workspaceDiscovery = discoverBridgeWorkspaceConfig(cwd);
+  const workspaceData = workspaceDiscovery?.config;
+
+  const envApiUrl = env.KUMIRO_API_URL?.trim();
+  const explicitUrl =
+    env.ROOMAGENT_URL?.trim() ||
+    env.KUMIRO_MCP_URL?.trim() ||
+    env.KUMIRO_URL?.trim() ||
+    (envApiUrl ? deriveMcpUrl(envApiUrl) : "") ||
+    fileData.url ||
+    "";
+  const urlFromWorkspace = !explicitUrl && Boolean(workspaceData?.api_url);
+  const rawUrl = explicitUrl || (workspaceData?.api_url ? deriveMcpUrl(workspaceData.api_url) : "");
   if (rawUrl) {
     let parsedUrl: URL;
     try {
@@ -308,17 +637,35 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
       throw new Error("ROOMAGENT_URL must use http or https.");
     }
+    if (
+      urlFromWorkspace &&
+      (parsedUrl.username !== "" ||
+        parsedUrl.password !== "" ||
+        parsedUrl.hash !== "" ||
+        (parsedUrl.protocol === "http:" && !isLocalhostHostname(parsedUrl.hostname)))
+    ) {
+      throw new Error(
+        "Workspace .kumiro.json api_url must use https:// (or http://localhost / http://127.0.0.1) without credentials or fragments.",
+      );
+    }
   } else if (options.requireUrl) {
-    throw new Error("ROOMAGENT_URL is required (set env ROOMAGENT_URL or url in config).");
+    throw new Error(
+      "ROOMAGENT_URL is required (set env ROOMAGENT_URL / KUMIRO_URL, url in config, or api_url in .kumiro.json).",
+    );
   }
 
   const repoPath = resolveMaybeRelative(
     cwd,
-    env.ROOMAGENT_REPO_PATH?.trim() || fileData.repoPath || cwd,
+    pickEnv(env, "ROOMAGENT_REPO_PATH", "KUMIRO_REPO_PATH")?.trim() ||
+      fileData.repoPath ||
+      workspaceDiscovery?.workspaceRoot ||
+      cwd,
   );
   const worktreeDir = resolveMaybeRelative(
     repoPath,
-    env.ROOMAGENT_WORKTREE_DIR?.trim() || fileData.worktreeDir || "../roomagent-wt",
+    pickEnv(env, "ROOMAGENT_WORKTREE_DIR", "KUMIRO_WORKTREE_DIR")?.trim() ||
+      fileData.worktreeDir ||
+      "../roomagent-wt",
   );
 
   const agents: Record<string, string | string[]> = {
@@ -326,10 +673,11 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     ...(fileData.agents ?? {}),
   };
 
-  if (env.ROOMAGENT_AGENTS_JSON?.trim()) {
+  const rawAgentsJson = pickEnv(env, "ROOMAGENT_AGENTS_JSON", "KUMIRO_AGENTS_JSON")?.trim();
+  if (rawAgentsJson) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(env.ROOMAGENT_AGENTS_JSON);
+      parsed = JSON.parse(rawAgentsJson);
     } catch {
       throw new Error("ROOMAGENT_AGENTS_JSON must be valid JSON.");
     }
@@ -340,21 +688,28 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     Object.assign(agents, validated.data);
   }
 
-  const agent = env.ROOMAGENT_AGENT?.trim() || fileData.agent || "gemini";
-  if (env.ROOMAGENT_AGENT_CMD?.trim()) {
-    agents[agent] = env.ROOMAGENT_AGENT_CMD.trim();
+  const agent =
+    pickEnv(env, "ROOMAGENT_AGENT", "KUMIRO_AGENT")?.trim() || fileData.agent || "gemini";
+  const envAgentCmd = pickEnv(env, "ROOMAGENT_AGENT_CMD", "KUMIRO_AGENT_CMD")?.trim();
+  if (envAgentCmd) {
+    agents[agent] = envAgentCmd;
   }
   if (!agents[agent]) {
     throw new Error(`Agent "${agent}" is not configured in agents map.`);
   }
 
   const maxConcurrent =
-    parseOptionalInt(env.ROOMAGENT_MAX_CONCURRENT, "ROOMAGENT_MAX_CONCURRENT", 1, 16) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_MAX_CONCURRENT", "KUMIRO_MAX_CONCURRENT"),
+      "ROOMAGENT_MAX_CONCURRENT",
+      1,
+      16,
+    ) ??
     fileData.maxConcurrent ??
     2;
   const agentTimeoutMs =
     parseOptionalInt(
-      env.ROOMAGENT_AGENT_TIMEOUT_MS,
+      pickEnv(env, "ROOMAGENT_AGENT_TIMEOUT_MS", "KUMIRO_AGENT_TIMEOUT_MS"),
       "ROOMAGENT_AGENT_TIMEOUT_MS",
       1000,
       24 * 60 * 60 * 1000,
@@ -362,16 +717,26 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     fileData.agentTimeoutMs ??
     45 * 60 * 1000;
   const leaseTtlS =
-    parseOptionalInt(env.ROOMAGENT_LEASE_TTL_S, "ROOMAGENT_LEASE_TTL_S", 60, 3600) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_LEASE_TTL_S", "KUMIRO_LEASE_TTL_S"),
+      "ROOMAGENT_LEASE_TTL_S",
+      60,
+      3600,
+    ) ??
     fileData.leaseTtlS ??
     600;
   const leaseRenewIntervalMs =
-    parseOptionalInt(env.ROOMAGENT_LEASE_RENEW_MS, "ROOMAGENT_LEASE_RENEW_MS", 1000, 1800 * 1000) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_LEASE_RENEW_MS", "KUMIRO_LEASE_RENEW_MS"),
+      "ROOMAGENT_LEASE_RENEW_MS",
+      1000,
+      1800 * 1000,
+    ) ??
     fileData.leaseRenewIntervalMs ??
     Math.max(1000, Math.floor(leaseTtlS * 0.5) * 1000);
   const shutdownGraceMs =
     parseOptionalInt(
-      env.ROOMAGENT_SHUTDOWN_GRACE_MS,
+      pickEnv(env, "ROOMAGENT_SHUTDOWN_GRACE_MS", "KUMIRO_SHUTDOWN_GRACE_MS"),
       "ROOMAGENT_SHUTDOWN_GRACE_MS",
       500,
       300_000,
@@ -379,34 +744,61 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     fileData.shutdownGraceMs ??
     15_000;
   const pollTimeoutMs =
-    parseOptionalInt(env.ROOMAGENT_POLL_TIMEOUT_MS, "ROOMAGENT_POLL_TIMEOUT_MS", 1000, 25_000) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_POLL_TIMEOUT_MS", "KUMIRO_POLL_TIMEOUT_MS"),
+      "ROOMAGENT_POLL_TIMEOUT_MS",
+      1000,
+      25_000,
+    ) ??
     fileData.pollTimeoutMs ??
     20_000;
   const pollFloorMs =
-    parseOptionalInt(env.ROOMAGENT_POLL_FLOOR_MS, "ROOMAGENT_POLL_FLOOR_MS", 250, 60_000) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_POLL_FLOOR_MS", "KUMIRO_POLL_FLOOR_MS"),
+      "ROOMAGENT_POLL_FLOOR_MS",
+      250,
+      60_000,
+    ) ??
     fileData.pollFloorMs ??
     250;
   const artifactPollIntervalMs =
-    parseOptionalInt(env.ROOMAGENT_ARTIFACT_POLL_MS, "ROOMAGENT_ARTIFACT_POLL_MS", 1000, 300_000) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_ARTIFACT_POLL_MS", "KUMIRO_ARTIFACT_POLL_MS"),
+      "ROOMAGENT_ARTIFACT_POLL_MS",
+      1000,
+      300_000,
+    ) ??
     fileData.artifactPollIntervalMs ??
     15_000;
 
-  const envRoomIds = env.ROOMAGENT_ROOM_IDS?.trim()
-    ? env.ROOMAGENT_ROOM_IDS.split(",")
+  const rawEnvRoomIds = pickEnv(env, "ROOMAGENT_ROOM_IDS", "KUMIRO_ROOM_IDS", "KUMIRO_ROOM_ID");
+  const envRoomIds = rawEnvRoomIds?.trim()
+    ? rawEnvRoomIds
+        .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
     : undefined;
-  const roomIds = envRoomIds ?? fileData.roomIds ?? [];
+  const workspaceRoomIds = workspaceData?.room_id ? [workspaceData.room_id] : undefined;
+  const roomIds = envRoomIds ?? fileData.roomIds ?? workspaceRoomIds ?? [];
 
-  const envDefaultPaths = env.ROOMAGENT_DEFAULT_LEASE_PATHS?.trim()
-    ? env.ROOMAGENT_DEFAULT_LEASE_PATHS.split(",")
+  const rawEnvDefaultPaths = pickEnv(
+    env,
+    "ROOMAGENT_DEFAULT_LEASE_PATHS",
+    "KUMIRO_DEFAULT_LEASE_PATHS",
+  );
+  const envDefaultPaths = rawEnvDefaultPaths?.trim()
+    ? rawEnvDefaultPaths
+        .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
     : undefined;
-  const defaultLeasePaths = envDefaultPaths ?? fileData.defaultLeasePaths ?? [];
+  const defaultLeasePaths =
+    envDefaultPaths ?? fileData.defaultLeasePaths ?? workspaceData?.default_lease_paths ?? [];
 
-  const envDenylist = env.ROOMAGENT_AGENT_ENV_DENYLIST?.trim()
-    ? env.ROOMAGENT_AGENT_ENV_DENYLIST.split(",")
+  const rawEnvDenylist = pickEnv(env, "ROOMAGENT_AGENT_ENV_DENYLIST", "KUMIRO_AGENT_ENV_DENYLIST");
+  const envDenylist = rawEnvDenylist?.trim()
+    ? rawEnvDenylist
+        .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
     : [];
@@ -415,8 +807,14 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     ...new Set([...(fileData.agentEnvDenylist ?? []), ...envDenylist, ...extraHeaderEnvVars]),
   ];
 
-  const envAllowlist = env.ROOMAGENT_AGENT_ENV_ALLOWLIST?.trim()
-    ? env.ROOMAGENT_AGENT_ENV_ALLOWLIST.split(",")
+  const rawEnvAllowlist = pickEnv(
+    env,
+    "ROOMAGENT_AGENT_ENV_ALLOWLIST",
+    "KUMIRO_AGENT_ENV_ALLOWLIST",
+  );
+  const envAllowlist = rawEnvAllowlist?.trim()
+    ? rawEnvAllowlist
+        .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
     : undefined;
@@ -424,11 +822,15 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
 
   const sessionPath = resolveMaybeRelative(
     cwd,
-    env.ROOMAGENT_SESSION_PATH?.trim() || fileData.sessionPath || defaultSessionPath(home),
+    pickEnv(env, "ROOMAGENT_SESSION_PATH", "KUMIRO_SESSION_PATH")?.trim() ||
+      fileData.sessionPath ||
+      defaultSessionPath(home),
   );
   const statePath = resolveMaybeRelative(
     cwd,
-    env.ROOMAGENT_STATE_PATH?.trim() || fileData.statePath || defaultStatePath(home),
+    pickEnv(env, "ROOMAGENT_STATE_PATH", "KUMIRO_STATE_PATH")?.trim() ||
+      fileData.statePath ||
+      defaultStatePath(home),
   );
 
   const githubApiUrl = (
@@ -439,28 +841,47 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const rawGhAuth = env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "";
   const githubToken = rawGhAuth.trim() || null;
 
-  const rawReplyEnv = env.ROOMAGENT_REPLY_MESSAGES?.trim().toLowerCase();
+  const rawReplyEnv = pickEnv(env, "ROOMAGENT_REPLY_MESSAGES", "KUMIRO_REPLY_MESSAGES")
+    ?.trim()
+    .toLowerCase();
   const replyToMessages =
     rawReplyEnv === "1" || rawReplyEnv === "true"
       ? true
       : rawReplyEnv === "0" || rawReplyEnv === "false"
         ? false
         : (fileData.replyToMessages ?? false);
-  const rawTrig = env.ROOMAGENT_REPLY_TRIGGER?.trim().toLowerCase();
+  const rawTrig = pickEnv(env, "ROOMAGENT_REPLY_TRIGGER", "KUMIRO_REPLY_TRIGGER")
+    ?.trim()
+    .toLowerCase();
   const replyTrigger: "mention" | "all" =
     rawTrig === "all" || fileData.replyTrigger === "all" ? "all" : "mention";
-  const executionMode = env.ROOMAGENT_EXECUTION_MODE ?? fileData.executionMode ?? "readonly";
+  const executionMode =
+    pickEnv(env, "ROOMAGENT_EXECUTION_MODE", "KUMIRO_EXECUTION_MODE") ??
+    fileData.executionMode ??
+    "readonly";
   if (executionMode !== "readonly" && executionMode !== "autonomous") {
     throw new Error("ROOMAGENT_EXECUTION_MODE must be exactly readonly or autonomous.");
   }
-  const rawExt = env.ROOMAGENT_ALLOW_EXTERNAL_CHAT_TRIGGER?.trim().toLowerCase();
+  const rawExt = pickEnv(
+    env,
+    "ROOMAGENT_ALLOW_EXTERNAL_CHAT_TRIGGER",
+    "KUMIRO_ALLOW_EXTERNAL_CHAT_TRIGGER",
+  )
+    ?.trim()
+    .toLowerCase();
   const allowExternalChatTrigger =
     rawExt === "1" || rawExt === "true"
       ? true
       : rawExt === "0" || rawExt === "false"
         ? false
         : (fileData.allowExternalChatTrigger ?? false);
-  const rawAllMem = env.ROOMAGENT_ALLOW_ALL_MEMBERS_TRIGGER?.trim().toLowerCase();
+  const rawAllMem = pickEnv(
+    env,
+    "ROOMAGENT_ALLOW_ALL_MEMBERS_TRIGGER",
+    "KUMIRO_ALLOW_ALL_MEMBERS_TRIGGER",
+  )
+    ?.trim()
+    .toLowerCase();
   const allowAllRoomMembersTrigger =
     rawAllMem === "1" || rawAllMem === "true"
       ? true
@@ -468,12 +889,17 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
         ? false
         : (fileData.allowAllRoomMembersTrigger ?? false);
   const replyMaxDepth =
-    parseOptionalInt(env.ROOMAGENT_REPLY_MAX_DEPTH, "ROOMAGENT_REPLY_MAX_DEPTH", 1, 5) ??
+    parseOptionalInt(
+      pickEnv(env, "ROOMAGENT_REPLY_MAX_DEPTH", "KUMIRO_REPLY_MAX_DEPTH"),
+      "ROOMAGENT_REPLY_MAX_DEPTH",
+      1,
+      5,
+    ) ??
     fileData.replyMaxDepth ??
     4;
   const replyRateLimitPerMinute =
     parseOptionalInt(
-      env.ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN,
+      pickEnv(env, "ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN", "KUMIRO_REPLY_RATE_LIMIT_PER_MIN"),
       "ROOMAGENT_REPLY_RATE_LIMIT_PER_MIN",
       1,
       60,
@@ -484,8 +910,15 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   return {
     url: rawUrl,
     repoPath,
-    repoFullName: env.ROOMAGENT_REPO?.trim() || fileData.repoFullName || null,
-    defaultBranch: env.ROOMAGENT_DEFAULT_BRANCH?.trim() || fileData.defaultBranch || null,
+    repoFullName:
+      pickEnv(env, "ROOMAGENT_REPO", "KUMIRO_REPO")?.trim() ||
+      fileData.repoFullName ||
+      workspaceData?.repo_slug ||
+      null,
+    defaultBranch:
+      pickEnv(env, "ROOMAGENT_DEFAULT_BRANCH", "KUMIRO_DEFAULT_BRANCH")?.trim() ||
+      fileData.defaultBranch ||
+      null,
     worktreeDir,
     maxConcurrent,
     agent,
@@ -514,6 +947,9 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
     allowAllRoomMembersTrigger,
     replyMaxDepth,
     replyRateLimitPerMinute,
+    orgId: env.KUMIRO_ORG_ID?.trim() || workspaceData?.org_id || null,
+    evalSuiteId: env.KUMIRO_EVAL_SUITE_ID?.trim() || workspaceData?.eval_suite_id || null,
+    workspaceConfigPath: workspaceDiscovery?.configPath ?? null,
   };
 }
 

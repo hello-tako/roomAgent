@@ -7,7 +7,7 @@ import {
   parseSseCursor,
 } from "./sse-stream";
 import { isV7GatewayEnabled } from "./v7-flag";
-import { gateModernMcpRequest } from "./mcp-current-compat";
+import { gateModernMcpRequest, MODERN_MCP_REVISION } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
 import { bumped, controls, digest } from "./platform-control";
 import {
@@ -22,11 +22,14 @@ import {
   canonicalMediaType,
   githubPrRepo,
   isArtifactFilename,
+  isChangedPath,
   isGithubPrUrl,
   isId,
   isLeaseGlob,
   isRepoSlug,
   normalizeRepoSlug,
+  pathCoveredByGlobs,
+  redactSecrets,
   sha256Hex,
   type TaskCommandName,
 } from "@ai-company/domain";
@@ -46,6 +49,25 @@ import {
   emitGlassBoxAgentActivity,
   verifyMcpGlassBoxEmployeeRoom,
 } from "./v9-glassbox-route";
+import {
+  isDpopTaskTokenAuthorization,
+  tryResolveDpopTaskTokenPrincipal,
+  v10EvalRun,
+  v10FinopsRouteModel,
+  v10GetElicitation,
+  v10PolicySimulate,
+  v10RemoteMcpInvoke,
+  v10RemoteMcpList,
+  v10ReplayCreate,
+  v10ReplayFork,
+  v10TaskTokenExchange,
+  v10TraceEmitSpans,
+  v10WorktreeExec,
+  v10WorktreeLogs,
+  type DpopTaskTokenBinding,
+  type V10ActorContext,
+  type V10OperationResult,
+} from "./v10-protocol-mesh";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 type GitHubClientFactory = (env: Env) => GitHubClient;
@@ -108,11 +130,31 @@ export const V9_GLASSBOX_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionReq
   room_request_input: { kind: "all", permissions: ["room.message.send"] },
 };
 
+export const V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
+  worktree_exec: { kind: "all", permissions: ["room.message.send"] },
+  worktree_logs: { kind: "all", permissions: ["room.read"] },
+  task_token_exchange: { kind: "any", permissions: ["task.accept", "task.assign"] },
+  eval_run: { kind: "all", permissions: ["room.message.send"] },
+  trace_emit_spans: { kind: "all", permissions: ["room.message.send"] },
+  finops_route_model: { kind: "any", permissions: ["room.message.send", "room.read"] },
+  policy_simulate: {
+    kind: "any",
+    permissions: ["security.audit", "organization.policy.manage"],
+  },
+  replay_create: { kind: "all", permissions: ["room.message.send"] },
+  replay_fork: { kind: "all", permissions: ["task.create"] },
+  room_get_elicitation: { kind: "all", permissions: ["room.read"] },
+  remote_mcp_list: { kind: "all", permissions: ["room.read"] },
+  remote_mcp_invoke: { kind: "all", permissions: ["room.message.send"] },
+  kumiro_identity: { kind: "none", permissions: [] },
+};
+
 function toolPermissionRequirement(toolName: string): ToolPermissionRequirement | undefined {
   return (
     MCP_TOOL_PERMISSION_REQUIREMENTS[toolName] ??
     W2_MCP_TOOL_REQUIREMENTS[toolName] ??
-    V9_GLASSBOX_MCP_TOOL_REQUIREMENTS[toolName]
+    V9_GLASSBOX_MCP_TOOL_REQUIREMENTS[toolName] ??
+    V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS[toolName]
   );
 }
 
@@ -244,6 +286,7 @@ interface AuthenticatedEmployee {
   roles: string[];
   permissions: Set<string>;
   authKind?: "agent_session" | "gateway_token";
+  dpopBinding?: DpopTaskTokenBinding;
 }
 
 function isAuthenticatedEmployee(value: unknown): value is AuthenticatedEmployee {
@@ -522,13 +565,47 @@ async function resolveMcpEmployee(
   authorization: string | undefined,
   headerEmployeeId: string | undefined,
   fallback: { present: boolean; value: SessionFallback | null },
+  request?: Request,
 ): Promise<
   | { state: "unjoined" }
-  | { state: "invalid" }
+  | { state: "invalid"; code?: string; message?: string }
+  | { state: "forbidden"; code: string; message: string }
   | { state: "joined"; employee: AuthenticatedEmployee }
 > {
   const hasAuthHeader = authorization !== undefined && authorization.length > 0;
   const hasEmpHeader = headerEmployeeId !== undefined && headerEmployeeId.length > 0;
+
+  if (isDpopTaskTokenAuthorization(authorization)) {
+    if (!request) {
+      return {
+        state: "invalid",
+        code: "DPOP_PROOF_INVALID",
+        message: "Request context is required for DPoP authentication.",
+      };
+    }
+    const dpop = await tryResolveDpopTaskTokenPrincipal(env, request);
+    if (dpop !== null) {
+      if (dpop.decision !== "ALLOW") {
+        return dpop.status === 403
+          ? { state: "forbidden", code: dpop.reason, message: dpop.message }
+          : { state: "invalid", code: dpop.reason, message: dpop.message };
+      }
+      return {
+        state: "joined",
+        employee: {
+          orgId: dpop.orgId,
+          employeeId: dpop.actorId,
+          displayName: dpop.displayName,
+          token: authorization!.trim(),
+          sessionId: dpop.tokenId,
+          roles: dpop.roles,
+          permissions: dpop.permissions,
+          authKind: "gateway_token",
+          dpopBinding: dpop.binding,
+        },
+      };
+    }
+  }
 
   const bearerCandidate = authorization?.startsWith("Bearer ")
     ? authorization.slice("Bearer ".length).trim()
@@ -1008,7 +1085,20 @@ function buildMcpServer(
           org_id: employee.orgId,
           role: employee.roles[0] ?? "employee",
           scopes: [...employee.permissions].sort(),
-          rooms: rooms.results.map((r) => ({ id: r.id, name: r.name })),
+          rooms: rooms.results
+            .filter((r) => !employee.dpopBinding || r.id === employee.dpopBinding.roomId)
+            .map((r) => ({ id: r.id, name: r.name })),
+          ...(employee.dpopBinding
+            ? {
+                dpop_binding: {
+                  token_id: employee.dpopBinding.tokenId,
+                  room_id: employee.dpopBinding.roomId,
+                  task_id: employee.dpopBinding.taskId,
+                  lease_globs: employee.dpopBinding.leaseGlobs,
+                  expires_at: employee.dpopBinding.expiresAt,
+                },
+              }
+            : {}),
         });
       },
     );
@@ -1992,6 +2082,16 @@ function buildMcpServer(
 
         const conditions = ["org_id = ?", "room_id = ?"];
         const bindings: Array<string | number> = [employee.orgId, args.room_id];
+        if (employee.dpopBinding) {
+          if (args.room_id !== employee.dpopBinding.roomId) {
+            return toolErr(
+              "FORBIDDEN",
+              "DPoP ephemeral task token is strictly scoped to its bound room.",
+            );
+          }
+          conditions.push("id = ?");
+          bindings.push(employee.dpopBinding.taskId);
+        }
         const blocking =
           "SELECT p.id FROM task_dependencies d JOIN tasks p ON p.org_id=d.org_id AND p.id=d.depends_on WHERE d.org_id=tasks.org_id AND d.task_id=tasks.id AND p.room_id=tasks.room_id AND p.state!='COMPLETED' AND NOT EXISTS (SELECT 1 FROM task_dependency_waivers w WHERE w.org_id=d.org_id AND w.task_id=d.task_id AND w.parent_id=p.id)";
         if (args.ready)
@@ -2406,6 +2506,23 @@ function buildMcpServer(
         const scopeCheck = await verifyEmployeeScope(env, employee, "artifact.read");
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        if (employee.dpopBinding) {
+          const artRow = await env.DB.prepare(
+            `SELECT room_id, task_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, args.artifact_id)
+            .first<{ room_id: string; task_id: string | null }>();
+          if (
+            !artRow ||
+            artRow.room_id !== employee.dpopBinding.roomId ||
+            (artRow.task_id !== null && artRow.task_id !== employee.dpopBinding.taskId)
+          ) {
+            return toolErr(
+              "FORBIDDEN",
+              "DPoP ephemeral task token is strictly scoped to its bound room and task.",
+            );
+          }
         }
         const issued = await env.ARTIFACT.getByName(`artifacts:${employee.orgId}`).issueDownload({
           orgId: employee.orgId,
@@ -2934,6 +3051,23 @@ function buildMcpServer(
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
+        if (employee.dpopBinding) {
+          const artRow = await env.DB.prepare(
+            `SELECT room_id, task_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, args.artifact_id)
+            .first<{ room_id: string; task_id: string | null }>();
+          if (
+            !artRow ||
+            artRow.room_id !== employee.dpopBinding.roomId ||
+            (artRow.task_id !== null && artRow.task_id !== employee.dpopBinding.taskId)
+          ) {
+            return toolErr(
+              "FORBIDDEN",
+              "DPoP ephemeral task token is strictly scoped to its bound room and task.",
+            );
+          }
+        }
         if (args.verdict === "comment") {
           const checked = await env.ARTIFACT.getByName(
             `artifacts:${employee.orgId}`,
@@ -3172,6 +3306,23 @@ function buildMcpServer(
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
+        if (employee.dpopBinding) {
+          const leaseRow = await env.DB.prepare(
+            `SELECT room_id, task_id FROM leases WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, args.lease_id)
+            .first<{ room_id: string | null; task_id: string }>();
+          if (
+            !leaseRow ||
+            leaseRow.task_id !== employee.dpopBinding.taskId ||
+            (leaseRow.room_id !== null && leaseRow.room_id !== employee.dpopBinding.roomId)
+          ) {
+            return toolErr(
+              "FORBIDDEN",
+              "DPoP ephemeral task token is strictly scoped to leases on its bound room and task.",
+            );
+          }
+        }
         const res = await env.TASK.getByName(`tasks:${employee.orgId}`).renewLease({
           orgId: employee.orgId,
           employeeId: employee.employeeId,
@@ -3221,6 +3372,23 @@ function buildMcpServer(
         const scopeCheck = await verifyEmployeeScope(env, employee, "task.accept");
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        if (employee.dpopBinding) {
+          const leaseRow = await env.DB.prepare(
+            `SELECT room_id, task_id FROM leases WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, args.lease_id)
+            .first<{ room_id: string | null; task_id: string }>();
+          if (
+            !leaseRow ||
+            leaseRow.task_id !== employee.dpopBinding.taskId ||
+            (leaseRow.room_id !== null && leaseRow.room_id !== employee.dpopBinding.roomId)
+          ) {
+            return toolErr(
+              "FORBIDDEN",
+              "DPoP ephemeral task token is strictly scoped to leases on its bound room and task.",
+            );
+          }
         }
         const res = await env.TASK.getByName(`tasks:${employee.orgId}`).releaseLease({
           orgId: employee.orgId,
@@ -3272,18 +3440,35 @@ function buildMcpServer(
         if (!scopeCheck.ok) {
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
+        if (
+          employee.dpopBinding &&
+          args.room_id !== undefined &&
+          args.room_id !== employee.dpopBinding.roomId
+        ) {
+          return toolErr(
+            "FORBIDDEN",
+            "DPoP ephemeral task token is strictly scoped to its bound room.",
+          );
+        }
         const res = await env.TASK.getByName(`tasks:${employee.orgId}`).listLeases({
           orgId: employee.orgId,
           employeeId: employee.employeeId,
-          roomId: args.room_id ?? null,
+          roomId: employee.dpopBinding ? employee.dpopBinding.roomId : (args.room_id ?? null),
           repo,
         });
         if (res.decision !== "ALLOW") {
           const mapped = mapTaskDeny(res.reason);
           return toolErr(mapped.code, mapped.message);
         }
+        const filteredLeases = employee.dpopBinding
+          ? res.leases.filter(
+              (lease) =>
+                lease.taskId === employee.dpopBinding!.taskId &&
+                (lease.roomId === null || lease.roomId === employee.dpopBinding!.roomId),
+            )
+          : res.leases;
         return toolOk({
-          leases: res.leases.map((lease) => ({
+          leases: filteredLeases.map((lease) => ({
             lease_id: lease.leaseId,
             room_id: lease.roomId,
             task_id: lease.taskId,
@@ -3552,6 +3737,459 @@ function buildMcpServer(
     );
   }
 
+  if (isUltraFlagEnabled(env, "V10_PROTOCOL_MESH_ENABLED")) {
+    const toV10Actor = (emp: AuthenticatedEmployee): V10ActorContext => ({
+      orgId: emp.orgId,
+      actorType: "employee",
+      actorId: emp.employeeId,
+      displayName: emp.displayName,
+      tokenId: emp.authKind === "gateway_token" ? emp.sessionId : undefined,
+      permissions: emp.permissions,
+      dpopBinding: emp.dpopBinding,
+    });
+
+    const mapV10Result = <T extends Record<string, unknown>>(res: V10OperationResult<T>) => {
+      if (res.ok) return toolOk(res.data);
+      const code: McpErrorCode =
+        res.status === 404
+          ? "NOT_FOUND"
+          : res.status === 400
+            ? "VALIDATION"
+            : res.status === 401
+              ? "NOT_AUTHENTICATED"
+              : res.status === 402
+                ? "PLAN_LIMIT_REACHED"
+                : res.status === 429
+                  ? "RATE_LIMITED"
+                  : res.code === "WORKTREE_LEASE_CONFLICT"
+                    ? "LEASE_CONFLICT"
+                    : res.status === 409
+                      ? "TASK_STATE"
+                      : "FORBIDDEN";
+      return toolErr(code, res.message, undefined, {
+        v10_code: res.code,
+        ...(res.extra ?? {}),
+      });
+    };
+
+    server.registerTool(
+      "kumiro_identity",
+      {
+        description:
+          "Read the opaque organization and employee IDs of your own authenticated session.",
+        inputSchema: { ...sessionArgSchema },
+      },
+      async () => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        return toolOk({ org_id: employee.orgId, employee_id: employee.employeeId });
+      },
+    );
+
+    server.registerTool(
+      "worktree_exec",
+      {
+        description: describeToolAccess(
+          "worktree_exec",
+          "Execute a command inside a network-isolated Cloud Worktree container and mint a verified SHA-256 receipt.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          repo_slug: z.string().min(3).max(120),
+          branch_name: z.string().min(1).max(120),
+          command: z.string().min(1).max(512),
+          base_sha: z.string().length(40).optional(),
+          task_id: z.string().optional(),
+          artifact_id: z.string().optional(),
+          target_paths: z.array(z.string().min(1)).max(50).optional(),
+          timeout_ms: z.number().int().min(100).max(60_000).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        const res = await v10WorktreeExec(env, toV10Actor(employee), args.room_id, {
+          repo_slug: args.repo_slug,
+          branch_name: args.branch_name,
+          command: args.command,
+          ...(args.base_sha !== undefined ? { base_sha: args.base_sha } : {}),
+          ...(args.task_id !== undefined ? { task_id: args.task_id } : {}),
+          ...(args.artifact_id !== undefined ? { artifact_id: args.artifact_id } : {}),
+          ...(args.target_paths !== undefined ? { target_paths: args.target_paths } : {}),
+          ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
+        });
+        return mapV10Result(res);
+      },
+    );
+
+    server.registerTool(
+      "worktree_logs",
+      {
+        description: describeToolAccess(
+          "worktree_logs",
+          "Read stdout logs and cryptographic receipt for a Cloud Worktree execution run.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          worktree_id: z.string().min(1),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10WorktreeLogs(env, toV10Actor(employee), args.room_id, args.worktree_id),
+        );
+      },
+    );
+
+    server.registerTool(
+      "task_token_exchange",
+      {
+        description: describeToolAccess(
+          "task_token_exchange",
+          "Exchange credentials for a short-lived RFC 9449 DPoP task-attenuated token bound to your EC P-256 key.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          task_id: z.string().min(1),
+          scopes: z.array(z.string().min(1)).min(1).max(32),
+          ttl_seconds: z.number().int().min(60).max(600).optional(),
+          dpop_jkt: z.string().min(43).max(43).optional(),
+          dpop_jwk: z.record(z.string(), z.unknown()).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scope = employee.permissions.has("task.accept") ? "task.accept" : "task.assign";
+        const scopeCheck = await verifyEmployeeScope(env, employee, scope);
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10TaskTokenExchange(env, toV10Actor(employee), args.task_id, {
+            scopes: args.scopes,
+            ...(args.ttl_seconds !== undefined ? { ttl_seconds: args.ttl_seconds } : {}),
+            ...(args.dpop_jkt !== undefined ? { dpop_jkt: args.dpop_jkt } : {}),
+            ...(args.dpop_jwk !== undefined ? { dpop_jwk: args.dpop_jwk } : {}),
+          }),
+        );
+      },
+    );
+
+    server.registerTool(
+      "eval_run",
+      {
+        description: describeToolAccess(
+          "eval_run",
+          "Run a Zero-Trust rubric evaluation gate against candidate worktree/artifact output in a room.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          target_ref: z.string().min(1).max(256),
+          candidate: z.record(z.string(), z.unknown()),
+          suite_id: z.string().optional(),
+          rubric_name: z.string().max(120).optional(),
+          threshold: z.number().int().min(1).max(100).optional(),
+          enforce_gate: z.boolean().optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10EvalRun(env, toV10Actor(employee), args.room_id, {
+            target_ref: args.target_ref,
+            candidate: args.candidate,
+            ...(args.suite_id !== undefined ? { suite_id: args.suite_id } : {}),
+            ...(args.rubric_name !== undefined ? { rubric_name: args.rubric_name } : {}),
+            ...(args.threshold !== undefined ? { threshold: args.threshold } : {}),
+            ...(args.enforce_gate !== undefined ? { enforce_gate: args.enforce_gate } : {}),
+          }),
+        );
+      },
+    );
+
+    server.registerTool(
+      "trace_emit_spans",
+      {
+        description: describeToolAccess(
+          "trace_emit_spans",
+          "Emit OpenTelemetry GenAI spans into a room trace for flamegraph observability.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          trace_id: z.string().min(8).max(64).optional(),
+          spans: z.array(z.record(z.string(), z.unknown())).min(1).max(100).optional(),
+          span_id: z.string().optional(),
+          parent_span_id: z.string().optional(),
+          name: z.string().optional(),
+          operation: z.string().optional(),
+          model: z.string().optional(),
+          start_offset_ms: z.number().int().min(0).optional(),
+          duration_ms: z.number().int().min(1).optional(),
+          input_tokens: z.number().int().min(0).optional(),
+          output_tokens: z.number().int().min(0).optional(),
+          cost_microcents: z.number().int().min(0).optional(),
+          status: z.enum(["ok", "error", "hitl_paused"]).optional(),
+          attributes: z
+            .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+            .optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        const { room_id: targetRoomId, ...rest } = args;
+        return mapV10Result(
+          await v10TraceEmitSpans(
+            env,
+            toV10Actor(employee),
+            targetRoomId,
+            rest as Record<string, unknown>,
+          ),
+        );
+      },
+    );
+
+    server.registerTool(
+      "finops_route_model",
+      {
+        description: describeToolAccess(
+          "finops_route_model",
+          "Route and meter an LLM model turn through Kumiro FinOps department budgets and loop circuit breakers.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          requested_model: z.string().min(1).max(120),
+          input_tokens: z.number().int().min(0).optional(),
+          output_tokens: z.number().int().min(0).optional(),
+          department_id: z.string().optional(),
+          task_id: z.string().optional(),
+          commit: z.boolean().optional(),
+          attestation_kind: z.enum(["gateway_verified", "self_reported_byok"]).optional(),
+          consecutive_agent_turns: z.number().int().min(0).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const reqScope = args.commit === false ? "room.read" : "room.message.send";
+        const scopeCheck = await verifyEmployeeScope(env, employee, reqScope);
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10FinopsRouteModel(env, toV10Actor(employee), args as Record<string, unknown>),
+        );
+      },
+    );
+
+    server.registerTool(
+      "policy_simulate",
+      {
+        description: describeToolAccess(
+          "policy_simulate",
+          "Dry-run proposed 4-tier ABAC policies against historical audit and room activity events.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          max_events: z.number().int().min(1).max(10_000).optional(),
+          strict_default_deny: z.boolean().optional(),
+          draft_policies: z.array(z.record(z.string(), z.unknown())).optional(),
+          draft_rule: z.record(z.string(), z.unknown()).optional(),
+          draft_sandboxes: z.array(z.record(z.string(), z.unknown())).optional(),
+          action: z.string().optional(),
+          room_id: z.string().optional(),
+          tool_name: z.string().optional(),
+          repo_path: z.string().optional(),
+          egress_domain: z.string().optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (employee.dpopBinding) {
+          return toolErr(
+            "FORBIDDEN",
+            "DPoP ephemeral task token cannot run org-wide policy simulations.",
+          );
+        }
+        const scope = employee.permissions.has("organization.policy.manage")
+          ? "organization.policy.manage"
+          : "security.audit";
+        const scopeCheck = await verifyEmployeeScope(env, employee, scope);
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10PolicySimulate(env, toV10Actor(employee), args as Record<string, unknown>),
+        );
+      },
+    );
+
+    server.registerTool(
+      "replay_create",
+      {
+        description: describeToolAccess(
+          "replay_create",
+          "Create a DLP-scrubbed public room replay with a cryptographic Merkle root.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          title: z.string().min(1).max(200).optional(),
+          subtitle: z.string().max(320).optional(),
+          pack_id: z.string().max(64).optional(),
+          pack_name: z.string().max(120).optional(),
+          slug: z.string().max(60).optional(),
+          steps: z.array(z.record(z.string(), z.unknown())).max(50).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        const { room_id: targetRoomId, ...rest } = args;
+        return mapV10Result(
+          await v10ReplayCreate(
+            env,
+            toV10Actor(employee),
+            targetRoomId,
+            rest as Record<string, unknown>,
+          ),
+        );
+      },
+    );
+
+    server.registerTool(
+      "replay_fork",
+      {
+        description: describeToolAccess(
+          "replay_fork",
+          "Fork a published public replay by slug into a new active room with starter tasks.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          slug: z.string().min(3).max(60),
+          room_name: z.string().min(1).max(120).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "task.create");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10ReplayFork(env, toV10Actor(employee), args.slug, {
+            ...(args.room_name !== undefined ? { room_name: args.room_name } : {}),
+          }),
+        );
+      },
+    );
+
+    server.registerTool(
+      "room_get_elicitation",
+      {
+        description: describeToolAccess(
+          "room_get_elicitation",
+          "Read unified elicitation status and human response from v9_agent_elicitations (with safe fallback to legacy mcp_elicitations).",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          elicitation_id: z.string().min(1).max(80),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(
+          await v10GetElicitation(env, toV10Actor(employee), args.room_id, args.elicitation_id),
+        );
+      },
+    );
+
+    server.registerTool(
+      "remote_mcp_list",
+      {
+        description: describeToolAccess(
+          "remote_mcp_list",
+          "List federated Remote OAuth 2.1 MCP tool routers and their pinned JCS SHA-256 digests.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        return mapV10Result(await v10RemoteMcpList(env, toV10Actor(employee), args.room_id));
+      },
+    );
+
+    server.registerTool(
+      "remote_mcp_invoke",
+      {
+        description: describeToolAccess(
+          "remote_mcp_invoke",
+          "Invoke a registered tool on a federated Remote MCP router with ETDI schema pin, taint, ABAC, and IP-pinned egress verification.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          router_id: z.string().min(1),
+          tool_name: z.string().min(1).max(128),
+          arguments: z.record(z.string(), z.unknown()).optional(),
+          room_id: z.string().min(1).optional(),
+          approval_id: z.string().optional(),
+          live_tools_schema: z.array(z.record(z.string(), z.unknown())).optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        const { router_id: targetRouterId, ...rest } = args;
+        return mapV10Result(
+          await v10RemoteMcpInvoke(
+            env,
+            toV10Actor(employee),
+            targetRouterId,
+            rest as Record<string, unknown>,
+          ),
+        );
+      },
+    );
+  }
+
   return server;
 }
 
@@ -3570,9 +4208,20 @@ export function registerMcpRoutes(
         c.req.header("authorization"),
         c.req.header("x-employee-id"),
         { present: false, value: null },
+        c.req.raw,
       );
+      if (auth.state === "forbidden")
+        return jsonRpcError(null, -32003, auth.message, 403, { code: auth.code });
       if (auth.state !== "joined")
-        return jsonRpcError(null, -32001, "A valid MCP session is required.", 401);
+        return jsonRpcError(
+          null,
+          -32001,
+          auth.state === "invalid" && auth.message
+            ? auth.message
+            : "A valid MCP session is required.",
+          401,
+          auth.state === "invalid" && auth.code ? { code: auth.code } : undefined,
+        );
       const actor = auth.employee;
       const sc = await verifyEmployeeScope(c.env, actor, "room.read");
       if (!sc.ok) return jsonRpcError(null, -32001, sc.message, 403);
@@ -3590,6 +4239,18 @@ export function registerMcpRoutes(
       let targetRoomId = c.req.query("room_id")?.trim() ?? "";
       if (targetRoomId && !isId(targetRoomId, "room"))
         return jsonRpcError(null, -32602, "room_id is not valid.", 400);
+      if (actor.dpopBinding) {
+        if (targetRoomId && targetRoomId !== actor.dpopBinding.roomId) {
+          return jsonRpcError(
+            null,
+            -32003,
+            "DPoP ephemeral task token is strictly scoped to its bound room.",
+            403,
+            { code: "SCOPE_ATTENUATED_DENIED" },
+          );
+        }
+        targetRoomId = actor.dpopBinding.roomId;
+      }
       if (!targetRoomId) {
         const sql = `SELECT room_id FROM room_memberships WHERE org_id = ? AND employee_id = ? AND status = 'active' ORDER BY joined_at ASC LIMIT 1`;
         targetRoomId =
@@ -3691,6 +4352,9 @@ export function registerMcpRoutes(
       headers: c.req.raw.headers,
       originAllowed: originDecision(c) !== "reject",
     };
+    const v10MeshEnabled = isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED");
+    let modernV10Employee: AuthenticatedEmployee | null = null;
+    let isModernV10Bridge = false;
     const unsignedModern = gateModernMcpRequest({ ...boundary, authorized: false });
     if (unsignedModern) {
       if (!boundary.originAllowed) return unsignedModern;
@@ -3700,6 +4364,7 @@ export function registerMcpRoutes(
         c.req.header("authorization"),
         c.req.header("x-employee-id"),
         { present: false, value: null },
+        c.req.raw,
       );
       if (auth.state !== "joined") return unsignedModern;
       const actor = auth.employee;
@@ -3714,14 +4379,102 @@ export function registerMcpRoutes(
         .bind(actor.employeeId, actor.orgId)
         .first();
       if (!active) return unsignedModern;
-      const on = (c.env as Env & { MCP_2026_READONLY?: string }).MCP_2026_READONLY === "enabled";
-      return (
-        gateModernMcpRequest({
-          ...boundary,
-          authorized: true,
-          ...(on ? { readOnlyIdentity: { orgId: actor.orgId, employeeId: actor.employeeId } } : {}),
-        }) ?? unsignedModern
-      );
+
+      const paramsObj =
+        rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params)
+          ? (rpc.params as Record<string, unknown>)
+          : null;
+      const metaObj =
+        paramsObj &&
+        paramsObj._meta &&
+        typeof paramsObj._meta === "object" &&
+        !Array.isArray(paramsObj._meta)
+          ? (paramsObj._meta as Record<string, unknown>)
+          : null;
+      const headerVer = c.req.header("mcp-protocol-version");
+      const metaVer = metaObj?.["io.modelcontextprotocol/protocolVersion"];
+      const modernRequestedVer =
+        typeof metaVer === "string" ? metaVer : typeof headerVer === "string" ? headerVer : null;
+
+      if (v10MeshEnabled && modernRequestedVer === MODERN_MCP_REVISION) {
+        if (
+          typeof metaVer === "string" &&
+          headerVer !== undefined &&
+          headerVer !== "" &&
+          metaVer !== headerVer
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32020,
+            "Header mismatch",
+            400,
+            undefined,
+            MODERN_MCP_REVISION,
+          );
+        }
+        const mHeader = c.req.header("mcp-method");
+        if (mHeader !== undefined && mHeader !== "" && mHeader !== rpcMethod) {
+          return jsonRpcError(
+            rpcId,
+            -32020,
+            "Header mismatch",
+            400,
+            undefined,
+            MODERN_MCP_REVISION,
+          );
+        }
+        if (rpcMethod === "server/discover") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: {
+                resultType: "complete",
+                supportedVersions: [
+                  MODERN_MCP_REVISION,
+                  "2025-11-25",
+                  "2025-06-18",
+                  "2025-03-26",
+                  "2024-11-05",
+                  "2024-10-07",
+                ],
+                capabilities: {
+                  tools: { listChanged: false },
+                  resources: { subscribe: true },
+                  elicitation: {},
+                },
+                _meta: {
+                  "io.modelcontextprotocol/serverInfo": {
+                    name: "kumiro-v10-protocol-mesh",
+                    version: "10.0.0",
+                  },
+                },
+                instructions: MCP_INSTRUCTIONS,
+              },
+            },
+            {
+              headers: {
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+                "mcp-protocol-version": MODERN_MCP_REVISION,
+              },
+            },
+          );
+        }
+        isModernV10Bridge = true;
+        modernV10Employee = actor;
+      } else {
+        const on = (c.env as Env & { MCP_2026_READONLY?: string }).MCP_2026_READONLY === "enabled";
+        return (
+          gateModernMcpRequest({
+            ...boundary,
+            authorized: true,
+            ...(on
+              ? { readOnlyIdentity: { orgId: actor.orgId, employeeId: actor.employeeId } }
+              : {}),
+          }) ?? unsignedModern
+        );
+      }
     }
 
     const headerMethod = c.req.header("mcp-method");
@@ -3751,17 +4504,25 @@ export function registerMcpRoutes(
       }
     }
 
-    const fallback = extractSessionFallback(rpc);
-    const auth = await resolveMcpEmployee(
-      c.env,
-      c.req.header("authorization"),
-      c.req.header("x-employee-id"),
-      fallback,
-    );
+    const fallback = isModernV10Bridge
+      ? { present: false, value: null }
+      : extractSessionFallback(rpc);
+    const auth = modernV10Employee
+      ? ({ state: "joined", employee: modernV10Employee } as const)
+      : await resolveMcpEmployee(
+          c.env,
+          c.req.header("authorization"),
+          c.req.header("x-employee-id"),
+          fallback,
+          c.req.raw,
+        );
 
+    if (auth.state === "forbidden") {
+      return jsonRpcError(rpcId, -32003, auth.message, 403, { code: auth.code });
+    }
     if (auth.state === "invalid") {
-      return jsonRpcError(rpcId, -32001, "Session is invalid or revoked.", 401, {
-        code: "NOT_AUTHENTICATED",
+      return jsonRpcError(rpcId, -32001, auth.message ?? "Session is invalid or revoked.", 401, {
+        code: auth.code ?? "NOT_AUTHENTICATED",
       });
     }
 
@@ -3781,6 +4542,7 @@ export function registerMcpRoutes(
         rpcId,
         method: rpcMethod,
         employee,
+        dpopBinding: employee?.dpopBinding,
         verifyScope: (emp, scope) => verifyEmployeeScope(c.env, emp, scope),
       });
       if (w2Modern) {
@@ -3794,11 +4556,227 @@ export function registerMcpRoutes(
           ? (rpc.params as Record<string, unknown>)
           : null;
       const toolName = typeof params?.name === "string" ? params.name : null;
+      const callArgs =
+        params?.arguments &&
+        typeof params.arguments === "object" &&
+        !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : null;
+
+      // Fail-closed DPoP task token boundary enforcement (room_id, task_id, lease globs, mcp/tool scopes, resource ownership)
+      if (employee?.dpopBinding) {
+        const binding = employee.dpopBinding;
+        const explicitToolScopes = binding.attenuatedScopes.filter(
+          (s) => s.startsWith("mcp:") || s.startsWith("tool:"),
+        );
+        if (
+          explicitToolScopes.length > 0 &&
+          (!toolName ||
+            (!explicitToolScopes.includes(`mcp:${toolName}`) &&
+              !explicitToolScopes.includes(`tool:${toolName}`)))
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            `Tool '${redactSecrets(toolName ?? "unknown")}' is outside the DPoP token's attenuated MCP tool scopes.`,
+            403,
+            { code: "SCOPE_ATTENUATED_DENIED" },
+          );
+        }
+        if (
+          toolName === "replay_fork" ||
+          toolName === "policy_simulate" ||
+          toolName === "task_token_exchange"
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            `DPoP ephemeral task token cannot invoke '${toolName}'.`,
+            403,
+            { code: "SCOPE_ATTENUATED_DENIED" },
+          );
+        }
+        if (
+          typeof callArgs?.room_id === "string" &&
+          callArgs.room_id.trim() !== "" &&
+          callArgs.room_id.trim() !== binding.roomId
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            "DPoP ephemeral task token is strictly scoped to its bound room.",
+            403,
+            { code: "SCOPE_ATTENUATED_DENIED" },
+          );
+        }
+        if (
+          typeof callArgs?.task_id === "string" &&
+          callArgs.task_id.trim() !== "" &&
+          callArgs.task_id.trim() !== binding.taskId
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            "DPoP ephemeral task token is strictly scoped to its bound task.",
+            403,
+            { code: "SCOPE_ATTENUATED_DENIED" },
+          );
+        }
+        const candArg =
+          callArgs?.candidate &&
+          typeof callArgs.candidate === "object" &&
+          !Array.isArray(callArgs.candidate)
+            ? (callArgs.candidate as Record<string, unknown>)
+            : null;
+        if (
+          typeof candArg?.task_id === "string" &&
+          candArg.task_id.trim() !== "" &&
+          candArg.task_id.trim() !== binding.taskId
+        ) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            "DPoP ephemeral task token is strictly scoped to its bound task.",
+            403,
+            { code: "SCOPE_ATTENUATED_DENIED" },
+          );
+        }
+        if (
+          (toolName === "artifact_download" ||
+            toolName === "review_submit" ||
+            toolName === "artifact_status" ||
+            toolName === "artifact_submit" ||
+            toolName === "artifact_upload") &&
+          typeof callArgs?.artifact_id === "string" &&
+          callArgs.artifact_id.trim() !== ""
+        ) {
+          const artId = callArgs.artifact_id.trim();
+          if (isId(artId, "art")) {
+            const artRow = await c.env.DB.prepare(
+              `SELECT room_id, task_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+            )
+              .bind(employee.orgId, artId)
+              .first<{ room_id: string; task_id: string | null }>();
+            if (
+              !artRow ||
+              artRow.room_id !== binding.roomId ||
+              (artRow.task_id !== null && artRow.task_id !== binding.taskId)
+            ) {
+              return jsonRpcError(
+                rpcId,
+                -32003,
+                "DPoP ephemeral task token is strictly scoped to artifacts in its bound room and task.",
+                403,
+                { code: "SCOPE_ATTENUATED_DENIED" },
+              );
+            }
+          }
+        }
+        if (
+          (toolName === "lease_renew" || toolName === "lease_release") &&
+          typeof callArgs?.lease_id === "string" &&
+          callArgs.lease_id.trim() !== ""
+        ) {
+          const leaseId = callArgs.lease_id.trim();
+          if (isId(leaseId, "lse")) {
+            let leaseRoomId: string | null = null;
+            let leaseTaskId: string | null = null;
+            try {
+              const doLeases = await c.env.TASK.getByName(`tasks:${employee.orgId}`).listLeases({
+                orgId: employee.orgId,
+                employeeId: employee.employeeId,
+                roomId: null,
+                onlyMine: true,
+              });
+              if (doLeases.decision === "ALLOW") {
+                const matched = doLeases.leases.find((l) => l.leaseId === leaseId);
+                if (matched) {
+                  leaseRoomId = matched.roomId ?? null;
+                  leaseTaskId = matched.taskId;
+                }
+              }
+            } catch {
+              // Fallback to D1 leases projection below.
+            }
+            if (leaseTaskId === null) {
+              const d1Lease = await c.env.DB.prepare(
+                `SELECT room_id, task_id FROM leases WHERE org_id = ? AND id = ? LIMIT 1`,
+              )
+                .bind(employee.orgId, leaseId)
+                .first<{ room_id: string | null; task_id: string }>();
+              if (d1Lease) {
+                leaseRoomId = d1Lease.room_id;
+                leaseTaskId = d1Lease.task_id;
+              }
+            }
+            if (
+              leaseTaskId === null ||
+              leaseTaskId !== binding.taskId ||
+              (leaseRoomId !== null && leaseRoomId !== binding.roomId)
+            ) {
+              return jsonRpcError(
+                rpcId,
+                -32003,
+                "DPoP ephemeral task token is strictly scoped to leases on its bound room and task.",
+                403,
+                { code: "SCOPE_ATTENUATED_DENIED" },
+              );
+            }
+          }
+        }
+        const rawPaths = [
+          ...(Array.isArray(callArgs?.target_paths) ? callArgs.target_paths : []),
+          ...(Array.isArray(callArgs?.paths) ? callArgs.paths : []),
+          ...(Array.isArray(callArgs?.changed_paths) ? callArgs.changed_paths : []),
+        ];
+        const cleanedPaths: string[] = [];
+        for (const p of rawPaths) {
+          if (typeof p !== "string") {
+            return jsonRpcError(
+              rpcId,
+              -32003,
+              "Invalid path entry for DPoP token lease glob enforcement.",
+              403,
+              { code: "SCOPE_ATTENUATED_DENIED" },
+            );
+          }
+          const trimmed = p.trim();
+          if (
+            !isChangedPath(trimmed) ||
+            binding.leaseGlobs.length === 0 ||
+            !pathCoveredByGlobs(trimmed, binding.leaseGlobs)
+          ) {
+            return jsonRpcError(
+              rpcId,
+              -32003,
+              `Path '${redactSecrets(trimmed)}' is outside the DPoP token's bound lease globs.`,
+              403,
+              { code: "SCOPE_ATTENUATED_DENIED" },
+            );
+          }
+          cleanedPaths.push(trimmed);
+        }
+        if (cleanedPaths.length > 0) {
+          const livePathCheck = await tryResolveDpopTaskTokenPrincipal(c.env, c.req.raw, {
+            targetPaths: cleanedPaths,
+          });
+          if (livePathCheck && livePathCheck.decision !== "ALLOW") {
+            return jsonRpcError(rpcId, -32003, livePathCheck.message, 403, {
+              code: livePathCheck.reason,
+            });
+          }
+        }
+      }
+
       const w2MemorySearchTool =
         toolName === "room_memory_search" && isUltraFlagEnabled(c.env, "W2_MEMORY_SEARCH_ENABLED");
       const v9GlassBoxTool =
         (toolName === "room_emit_activity" || toolName === "room_request_input") &&
         isUltraFlagEnabled(c.env, "V9_GLASSBOX_STREAM_ENABLED");
+      const v10MeshTool =
+        toolName !== null &&
+        Object.hasOwn(V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS, toolName) &&
+        v10MeshEnabled;
       const allowed = permittedToolsFor(employee);
       const w2Allowed =
         w2MemorySearchTool &&
@@ -3813,6 +4791,21 @@ export function registerMcpRoutes(
           employee.permissions.has(p),
         ) ??
           false);
+      const v10MeshReq = v10MeshTool
+        ? V10_PROTOCOL_MESH_MCP_TOOL_REQUIREMENTS[toolName!]
+        : undefined;
+      const v10MeshAllowed =
+        v10MeshTool &&
+        employee !== null &&
+        v10MeshReq !== undefined &&
+        (v10MeshReq.kind === "none" ||
+          (v10MeshReq.kind === "all" &&
+            v10MeshReq.permissions.every((p) => employee.permissions.has(p))) ||
+          (v10MeshReq.kind === "any" &&
+            v10MeshReq.permissions.some((p) => employee.permissions.has(p)))) &&
+        (toolName !== "finops_route_model" ||
+          callArgs?.commit === false ||
+          employee.permissions.has("room.message.send"));
       if (
         employee?.authKind === "gateway_token" &&
         toolName &&
@@ -3821,12 +4814,19 @@ export function registerMcpRoutes(
           (!allowed.has(toolName) ||
             !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))) ||
           (w2MemorySearchTool && !w2Allowed) ||
-          (v9GlassBoxTool && !v9GlassBoxAllowed))
+          (v9GlassBoxTool && !v9GlassBoxAllowed) ||
+          (v10MeshTool && !v10MeshAllowed))
       ) {
-        const response = jsonRpcError(rpcId, -32003, "insufficient_scope", 403, {
-          code: "insufficient_scope",
+        const denyCode = employee.dpopBinding ? "SCOPE_ATTENUATED_DENIED" : "insufficient_scope";
+        const response = jsonRpcError(rpcId, -32003, denyCode, 403, {
+          code: denyCode,
         });
-        response.headers.set("www-authenticate", 'Bearer error="insufficient_scope"');
+        response.headers.set(
+          "www-authenticate",
+          employee.dpopBinding
+            ? 'DPoP error="insufficient_scope"'
+            : 'Bearer error="insufficient_scope"',
+        );
         return response;
       }
       if (employee) {
@@ -3854,7 +4854,8 @@ export function registerMcpRoutes(
       if (
         (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) ||
         (w2MemorySearchTool && !w2Allowed) ||
-        (v9GlassBoxTool && !v9GlassBoxAllowed)
+        (v9GlassBoxTool && !v9GlassBoxAllowed) ||
+        (v10MeshTool && !v10MeshAllowed)
       ) {
         const denial = employee
           ? forbiddenToolCallError(toolName!)
@@ -3867,7 +4868,7 @@ export function registerMcpRoutes(
       if (
         employee &&
         toolName &&
-        (ALL_MCP_TOOLS.has(toolName) || w2MemorySearchTool || v9GlassBoxTool)
+        (ALL_MCP_TOOLS.has(toolName) || w2MemorySearchTool || v9GlassBoxTool || v10MeshTool)
       ) {
         if (["room_note", "room_context", "room_memory_search"].includes(toolName)) {
           const locked = await checkFeature(c.env, employee.orgId, "room_memory");
@@ -3892,6 +4893,8 @@ export function registerMcpRoutes(
             "room_ack",
             "room_heartbeat",
             "room_emit_activity",
+            "kumiro_identity",
+            "room_get_elicitation",
           ].includes(toolName)
         ) {
           const metered = await meterToolCall(c.env, employee.orgId);
@@ -3909,6 +4912,10 @@ export function registerMcpRoutes(
     }
 
     const forwardHeaders = new Headers(c.req.raw.headers);
+    if (isModernV10Bridge) {
+      // Translate 2026-07-28 header for the legacy SDK transport and restore on response.
+      forwardHeaders.set("mcp-protocol-version", "2025-11-25");
+    }
     const accept = forwardHeaders.get("accept");
     if (
       !accept ||
@@ -3949,7 +4956,34 @@ export function registerMcpRoutes(
     await server.connect(transport);
 
     try {
-      return await transport.handleRequest(sdkRequest, { parsedBody: rpc });
+      const sdkRes = await transport.handleRequest(sdkRequest, { parsedBody: rpc });
+      if (!isModernV10Bridge) {
+        return sdkRes;
+      }
+      const resHeaders = new Headers(sdkRes.headers);
+      resHeaders.set("mcp-protocol-version", MODERN_MCP_REVISION);
+      resHeaders.set("cache-control", "no-store");
+      resHeaders.set("x-content-type-options", "nosniff");
+      const ct = (resHeaders.get("content-type") ?? "").toLowerCase();
+      if (ct.includes("application/json")) {
+        const text = await sdkRes.text();
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (parsed && typeof parsed.result === "object" && parsed.result !== null) {
+            parsed.result = {
+              resultType: "complete",
+              ...(parsed.result as Record<string, unknown>),
+            };
+          }
+          return new Response(JSON.stringify(parsed), {
+            status: sdkRes.status,
+            headers: resHeaders,
+          });
+        } catch {
+          return new Response(text, { status: sdkRes.status, headers: resHeaders });
+        }
+      }
+      return new Response(sdkRes.body, { status: sdkRes.status, headers: resHeaders });
     } finally {
       rawSig.removeEventListener("abort", onRawAbort);
       reqAbort.abort();

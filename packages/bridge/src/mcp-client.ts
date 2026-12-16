@@ -125,6 +125,90 @@ export interface RepoListItem {
   default_branch: string;
 }
 
+export interface RoomEmitActivityInput {
+  room_id: string;
+  activity_id?: string;
+  kind: "thought" | "tool_call";
+  summary: string;
+  tool_name?: string;
+  status?: "running" | "completed" | "failed";
+  duration_ms?: number;
+  task_id?: string;
+}
+
+export interface RoomEmitActivityResult {
+  ok?: boolean;
+  activity_id: string;
+  room_id?: string;
+  kind?: "thought" | "tool_call";
+  status?: "running" | "completed" | "failed";
+  [key: string]: unknown;
+}
+
+export interface RoomRequestInputOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface RoomRequestInputInput {
+  room_id: string;
+  question: string;
+  options: RoomRequestInputOption[];
+  allow_free_text?: boolean;
+  task_id?: string;
+  ttl_seconds?: number;
+}
+
+export interface RoomRequestInputResult {
+  elicitation_id: string;
+  status: string;
+  request_seq?: number;
+  expires_at?: string;
+  elicitation?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface RunRubricEvalInput {
+  room_id: string;
+  target_ref: string;
+  candidate: Record<string, unknown>;
+  suite_id?: string;
+  threshold?: number;
+  enforce_gate?: boolean;
+  criteria?: Array<Record<string, unknown>>;
+}
+
+export interface RunRubricEvalResult {
+  eval?: Record<string, unknown>;
+  score?: number;
+  threshold?: number;
+  passed?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ExchangeTaskTokenInput {
+  room_id: string;
+  task_id: string;
+  scopes: string[];
+  ttl_seconds?: number;
+  dpop_jkt?: string;
+  dpop_jwk?: Record<string, unknown>;
+  employee_id?: string;
+  approval_id?: string;
+}
+
+export interface ExchangeTaskTokenResult {
+  id?: string;
+  token_id?: string;
+  token: string;
+  dpop_jkt: string;
+  scopes: string[];
+  lease_globs?: string[];
+  expires_at: string;
+  [key: string]: unknown;
+}
+
 export interface BridgeMcpClientOptions {
   url: string;
   session?: McpSessionAuth | null;
@@ -398,6 +482,57 @@ export class BridgeMcpClient {
 
   async repoList(): Promise<{ repositories: RepoListItem[] }> {
     return this.callTool<{ repositories: RepoListItem[] }>("repo_list", {});
+  }
+
+  async roomEmitActivity(input: RoomEmitActivityInput): Promise<RoomEmitActivityResult> {
+    return this.callTool<RoomEmitActivityResult>("room_emit_activity", {
+      room_id: input.room_id,
+      ...(input.activity_id ? { activity_id: input.activity_id } : {}),
+      kind: input.kind,
+      summary: input.summary.slice(0, 4096),
+      ...(input.tool_name ? { tool_name: input.tool_name.slice(0, 128) } : {}),
+      status: input.status ?? "running",
+      ...(input.duration_ms !== undefined
+        ? { duration_ms: Math.max(0, Math.trunc(input.duration_ms)) }
+        : {}),
+      ...(input.task_id ? { task_id: input.task_id } : {}),
+    });
+  }
+
+  async roomRequestInput(input: RoomRequestInputInput): Promise<RoomRequestInputResult> {
+    return this.callTool<RoomRequestInputResult>("room_request_input", {
+      room_id: input.room_id,
+      question: input.question.slice(0, 1000),
+      options: input.options,
+      ...(input.allow_free_text !== undefined ? { allow_free_text: input.allow_free_text } : {}),
+      ...(input.task_id ? { task_id: input.task_id } : {}),
+      ...(input.ttl_seconds !== undefined ? { ttl_seconds: input.ttl_seconds } : {}),
+    });
+  }
+
+  async runRubricEval(input: RunRubricEvalInput): Promise<RunRubricEvalResult> {
+    return this.callTool<RunRubricEvalResult>("run_rubric_eval", {
+      room_id: input.room_id,
+      target_ref: input.target_ref,
+      candidate: input.candidate,
+      ...(input.suite_id ? { suite_id: input.suite_id } : {}),
+      ...(input.threshold !== undefined ? { threshold: input.threshold } : {}),
+      ...(input.enforce_gate !== undefined ? { enforce_gate: input.enforce_gate } : {}),
+      ...(input.criteria ? { criteria: input.criteria } : {}),
+    });
+  }
+
+  async exchangeTaskToken(input: ExchangeTaskTokenInput): Promise<ExchangeTaskTokenResult> {
+    return this.callTool<ExchangeTaskTokenResult>("exchange_task_token", {
+      room_id: input.room_id,
+      task_id: input.task_id,
+      scopes: input.scopes,
+      ...(input.ttl_seconds !== undefined ? { ttl_seconds: input.ttl_seconds } : {}),
+      ...(input.dpop_jkt ? { dpop_jkt: input.dpop_jkt } : {}),
+      ...(input.dpop_jwk ? { dpop_jwk: input.dpop_jwk } : {}),
+      ...(input.employee_id ? { employee_id: input.employee_id } : {}),
+      ...(input.approval_id ? { approval_id: input.approval_id } : {}),
+    });
   }
 
   async sessionEnd(): Promise<{ ok: boolean }> {
