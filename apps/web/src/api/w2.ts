@@ -110,7 +110,8 @@ export interface RiskyApprovalRecord {
   task_id: string | null;
   action_kind: RiskyActionKind;
   target: string;
-  payload_json: string;
+  payload: Record<string, unknown>;
+  payload_json?: string;
   estimated_cost_cents: number;
   requested_by_type: "human" | "employee";
   requested_by_id: string;
@@ -151,9 +152,9 @@ export interface RoomScheduleRun {
   ran_at: string;
 }
 
-/** Returns true when a W2 backend route responded with 404 (including FEATURE_DISABLED). */
+/** Returns true only when a W2 backend route responded with 404 FEATURE_DISABLED. */
 export function isFeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 404;
+  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
 }
 
 function parseJsonStringArray(raw: unknown): string[] {
@@ -262,6 +263,60 @@ function normalizeDagPlan(row: Record<string, unknown>): DagPlanRecord {
     approved_at: typeof row.approved_at === "string" ? row.approved_at : null,
     created_at: String(row.created_at ?? ""),
     updated_at: String(row.updated_at ?? ""),
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeApprovalPayload(
+  rawPayload: unknown,
+  rawPayloadJson: unknown,
+): Record<string, unknown> {
+  if (isPlainObject(rawPayload)) {
+    return rawPayload;
+  }
+  if (typeof rawPayload === "string" && rawPayload.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawPayload);
+      if (isPlainObject(parsed)) return parsed;
+    } catch {
+      // fall through to payload_json
+    }
+  }
+  if (typeof rawPayloadJson === "string" && rawPayloadJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawPayloadJson);
+      if (isPlainObject(parsed)) return parsed;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function normalizeRiskyApproval(row: Record<string, unknown>): RiskyApprovalRecord {
+  const payload = normalizeApprovalPayload(row.payload, row.payload_json);
+  return {
+    id: String(row.id ?? ""),
+    org_id: String(row.org_id ?? ""),
+    room_id: String(row.room_id ?? ""),
+    task_id: typeof row.task_id === "string" ? row.task_id : null,
+    action_kind: (row.action_kind as RiskyActionKind) ?? "spend",
+    target: String(row.target ?? ""),
+    payload,
+    payload_json: typeof row.payload_json === "string" ? row.payload_json : JSON.stringify(payload),
+    estimated_cost_cents: Number(row.estimated_cost_cents ?? 0),
+    requested_by_type: row.requested_by_type === "human" ? "human" : "employee",
+    requested_by_id: String(row.requested_by_id ?? ""),
+    status: (row.status as RiskyApprovalStatus) ?? "pending",
+    channel: (row.channel as RiskyApprovalChannel) ?? "console",
+    decision_note: typeof row.decision_note === "string" ? row.decision_note : null,
+    decided_by: typeof row.decided_by === "string" ? row.decided_by : null,
+    decided_at: typeof row.decided_at === "string" ? row.decided_at : null,
+    expires_at: String(row.expires_at ?? ""),
+    created_at: String(row.created_at ?? ""),
   };
 }
 
@@ -461,7 +516,9 @@ export async function listRiskyApprovals(
       ? res.items
       : [];
   return {
-    items: rawList as RiskyApprovalRecord[],
+    items: rawList
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+      .map(normalizeRiskyApproval),
   };
 }
 
@@ -483,9 +540,11 @@ export async function decideRiskyApproval(
       idempotencyKey: makeIdempotencyKey("riskdec"),
     },
   );
-  return (
-    res.approval && typeof res.approval === "object" ? res.approval : res
-  ) as RiskyApprovalRecord;
+  const obj =
+    res.approval && typeof res.approval === "object"
+      ? (res.approval as Record<string, unknown>)
+      : res;
+  return normalizeRiskyApproval(obj);
 }
 
 export async function listRoomSchedules(

@@ -2,7 +2,7 @@ import { ArrowRight, Moon, Palette, Sparkles, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { readW6Text } from "../api/w6";
-import { CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_URL, isW6PackOnboardingEnabled } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { AgentState, type ConsoleMotionState } from "../shared/motion/AgentState";
 import { duration, useReducedMotion } from "../shared/motion/tokens";
@@ -69,6 +69,10 @@ export function W6DesignSystemPage() {
   }, [w6.designSystem.title]);
 
   const effectiveReduced = systemReducedMotion || simulateReduced;
+  const packOnboardingEnabled = isW6PackOnboardingEnabled();
+  const onboardingHref = packOnboardingEnabled
+    ? `${CONSOLE_URL}/onboarding-v2`
+    : `${CONSOLE_URL}/onboarding`;
   const activeStateMeta =
     AGENT_STATES.find((item) => item.state === selectedState) ?? DEFAULT_AGENT_STATE;
 
@@ -169,8 +173,13 @@ export function W6DesignSystemPage() {
                 Body copy stays crisp across dark and light surfaces with high contrast and
                 predictable spacing.
               </p>
-              <pre className="overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--k-accent)]">
-                <code>room_join --lease src/console/W6DesignSystemPage.tsx</code>
+              <pre
+                translate="no"
+                className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--k-accent)]"
+              >
+                <code translate="no" className="notranslate">
+                  room_join --lease src/console/W6DesignSystemPage.tsx
+                </code>
               </pre>
             </div>
           </div>
@@ -200,7 +209,14 @@ export function W6DesignSystemPage() {
               ))}
             </div>
             <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[12px] text-[var(--k-text-secondary)]">
-              Elevation tokens: <code>--k-shadow-card</code> &amp; <code>--k-shadow-modal</code>
+              Elevation tokens:{" "}
+              <code translate="no" className="notranslate">
+                --k-shadow-card
+              </code>{" "}
+              &amp;{" "}
+              <code translate="no" className="notranslate">
+                --k-shadow-modal
+              </code>
             </div>
           </div>
         </div>
@@ -239,11 +255,13 @@ export function W6DesignSystemPage() {
               description="Ready to wire a new agent workflow? Start with a curated pack and issue a one-time MCP join command."
               action={
                 <Link
-                  to={`${CONSOLE_URL}/onboarding-v2`}
+                  to={onboardingHref}
                   className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
                 >
                   <Sparkles className="h-4 w-4" />
-                  <span>Open Starter Pack Onboarding</span>
+                  <span>
+                    {packOnboardingEnabled ? "Open Starter Pack Onboarding" : t.onboarding.title}
+                  </span>
                   <ArrowRight className="h-4 w-4" />
                 </Link>
               }

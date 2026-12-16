@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { clearInterval, setInterval } from "node:timers";
 import { getConfigSecrets } from "./config.mjs";
+import { isAddressedRoomMessage } from "./stream-agent.mjs";
 
 const MAX_REPLAY_SKEW_SEC = 300;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -63,22 +64,37 @@ function readRawBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
     req.on("data", (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        req.destroy();
+        settled = true;
+        req.resume();
         reject(new Error("BODY_TOO_LARGE"));
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
-function sendJson(res, status, body) {
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+function sendJson(res, status, body, extraHeaders = {}) {
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    ...extraHeaders,
+  });
   res.end(JSON.stringify(body));
 }
 
@@ -103,6 +119,7 @@ export async function startPushAgent({
 
   const seenDeliveries = new Set();
   const seenSeqs = new Set();
+  const ownMessageSeqs = new Set();
   const inFlight = new Set();
 
   async function processPushEvent(payload) {
@@ -116,6 +133,12 @@ export async function startPushAgent({
     if (evRoomId !== roomId || !Number.isInteger(seq) || seq < 1) return;
     if (data.agent_turn_paused === true) return;
     if (data.actor_type === "employee" && data.actor_id === employeeId) return;
+    if (
+      (data.mentions !== undefined || data.mentions_json !== undefined) &&
+      !isAddressedRoomMessage({ type: "message.created", seq, data }, employeeId, ownMessageSeqs)
+    ) {
+      return;
+    }
     if (!trackBounded(seenSeqs, seq)) return;
 
     let seenAcked = false;
@@ -123,11 +146,14 @@ export async function startPushAgent({
       await client.ackRoomDelivery(roomId, seq, pat, { status: "seen" });
       seenAcked = true;
       await client.ackRoomDelivery(roomId, seq, pat, { status: "working" });
-      await client.postRoomMessage(roomId, pat, {
+      const posted = await client.postRoomMessage(roomId, pat, {
         body: `Ack push seq ${seq}`,
         reply_to_seq: seq,
         idempotencyKey: `g7_push_${run}_${seq}`.slice(0, 80),
       });
+      if (Number.isInteger(posted?.seq)) {
+        trackBounded(ownMessageSeqs, posted.seq);
+      }
       await client.ackRoomDelivery(roomId, seq, pat, { status: "done" });
     } catch (err) {
       if (seenAcked) {
@@ -152,7 +178,13 @@ export async function startPushAgent({
     try {
       rawBody = await readRawBody(req);
     } catch (err) {
-      sendJson(res, err?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: "invalid_body" });
+      const isTooLarge = err?.message === "BODY_TOO_LARGE";
+      sendJson(
+        res,
+        isTooLarge ? 413 : 400,
+        { error: isTooLarge ? "payload_too_large" : "invalid_body" },
+        isTooLarge ? { connection: "close" } : {},
+      );
       return;
     }
 
@@ -200,24 +232,34 @@ export async function startPushAgent({
         ]);
       }
       if (pat) {
-        await client
-          .postRoomHeartbeat(roomId, pat, {
+        try {
+          await client.postRoomHeartbeat(roomId, pat, {
             state: "offline",
             delivery_mode: "push",
             active_work_count: 0,
-          })
-          .catch(() => {});
+          });
+        } catch {
+          // Best-effort offline heartbeat.
+        }
       }
       if (server.listening) {
         server.closeAllConnections?.();
         await new Promise((resolve) => server.close(() => resolve()));
       }
       if (targetId) {
-        await client.deletePushTarget(orgId, employeeId, targetId).catch(() => {});
+        try {
+          await client.deletePushTarget(orgId, employeeId, targetId);
+        } catch {
+          // Best-effort target cleanup.
+        }
         targetId = null;
       }
       if (mintedTokenId) {
-        await client.revokeToken(orgId, mintedTokenId).catch(() => {});
+        try {
+          await client.revokeToken(orgId, mintedTokenId);
+        } catch {
+          // Best-effort token cleanup.
+        }
         mintedTokenId = null;
       }
       signingSecret = null;

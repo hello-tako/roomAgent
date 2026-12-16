@@ -59,7 +59,7 @@ export function validateTargetUrl(rawUrl) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`INVALID_TARGET_URL: Unsupported protocol "${parsed.protocol}"`);
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
   if (FORBIDDEN_PROD_HOSTS.has(host) || host.endsWith(".kumiro.dev")) {
     throw new Error(
       `PROD_TARGET_FORBIDDEN: Refusing to execute load test against production host "${host}"`,

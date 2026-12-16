@@ -65,33 +65,48 @@ interface AuditLogRow {
 }
 
 interface AuditVerifyRow {
+  org_id: string;
   seq: number;
   prev_hash: string;
   entry_hash: string;
+  actor_type: string;
   actor_id: string;
   category: string;
   action: string;
+  target_type: string | null;
   target_id: string | null;
+  metadata_json: string;
+  ip_hash: string | null;
   created_at: string;
 }
 
-function computeImmutableAuditHash(input: {
+export function computeImmutableAuditHash(input: {
+  org_id: string;
   seq: number;
   prev_hash: string;
   category: string;
   action: string;
+  actor_type: string;
   actor_id: string;
+  target_type: string | null;
   target_id: string | null;
+  metadata_json: string;
+  ip_hash: string | null;
   created_at: string;
 }): Promise<string> {
   return sha256Hex(
     JSON.stringify({
+      org_id: input.org_id,
       seq: input.seq,
       prev_hash: input.prev_hash,
       category: input.category,
       action: input.action,
+      actor_type: input.actor_type,
       actor_id: input.actor_id,
-      target_id: input.target_id,
+      target_type: input.target_type ?? null,
+      target_id: input.target_id ?? null,
+      metadata_json: input.metadata_json,
+      ip_hash: input.ip_hash ?? null,
       created_at: input.created_at,
     }),
   );
@@ -127,12 +142,17 @@ export async function appendImmutableAuditEvent(
     const prevHash = latest ? latest.entry_hash : GENESIS_PREV_HASH;
     const createdAt = new Date().toISOString();
     const entryHash = await computeImmutableAuditHash({
+      org_id: input.orgId,
       seq,
       prev_hash: prevHash,
       category: input.category,
       action: input.action,
+      actor_type: input.actorType,
       actor_id: input.actorId,
+      target_type: targetType,
       target_id: targetId,
+      metadata_json: metadataJson,
+      ip_hash: ipHash,
       created_at: createdAt,
     });
     const id = createId("evt");
@@ -221,7 +241,8 @@ export async function verifyImmutableAuditChain(
   while (true) {
     const batch = await db
       .prepare(
-        `SELECT seq, prev_hash, entry_hash, actor_id, category, action, target_id, created_at
+        `SELECT org_id, seq, prev_hash, entry_hash, actor_type, actor_id, category, action,
+                target_type, target_id, metadata_json, ip_hash, created_at
          FROM org_immutable_audit_logs
          WHERE org_id = ? AND seq > ?
          ORDER BY seq ASC
@@ -239,12 +260,17 @@ export async function verifyImmutableAuditChain(
       if (brokenSeq !== null) continue;
 
       const expectedHash = await computeImmutableAuditHash({
+        org_id: row.org_id,
         seq: row.seq,
         prev_hash: row.prev_hash,
         category: row.category,
         action: row.action,
+        actor_type: row.actor_type,
         actor_id: row.actor_id,
+        target_type: row.target_type ?? null,
         target_id: row.target_id ?? null,
+        metadata_json: row.metadata_json,
+        ip_hash: row.ip_hash ?? null,
         created_at: row.created_at,
       });
 
@@ -268,6 +294,59 @@ export async function verifyImmutableAuditChain(
     count,
     broken_seq: brokenSeq,
   };
+}
+
+/**
+ * Verifies a descending page window of audit rows in O(rows.length):
+ * recomputes entry_hash for each row, enforces seq === 1 => prev_hash === GENESIS_PREV_HASH,
+ * and checks contiguous prev_hash linkage across adjacent rows in the slice.
+ */
+async function verifyImmutableAuditWindow(
+  rows: AuditLogRow[],
+  hasNonContiguousFilter: boolean,
+): Promise<boolean> {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const expectedHash = await computeImmutableAuditHash({
+      org_id: row.org_id,
+      seq: row.seq,
+      prev_hash: row.prev_hash,
+      category: row.category,
+      action: row.action,
+      actor_type: row.actor_type,
+      actor_id: row.actor_id,
+      target_type: row.target_type ?? null,
+      target_id: row.target_id ?? null,
+      metadata_json: row.metadata_json,
+      ip_hash: row.ip_hash ?? null,
+      created_at: row.created_at,
+    });
+    if (row.entry_hash !== expectedHash) {
+      return false;
+    }
+    if (row.seq === 1 && row.prev_hash !== GENESIS_PREV_HASH) {
+      return false;
+    }
+    if (row.seq > 1 && row.prev_hash === GENESIS_PREV_HASH) {
+      return false;
+    }
+    if (i + 1 < rows.length) {
+      const older = rows[i + 1]!;
+      if (!hasNonContiguousFilter) {
+        if (row.seq !== older.seq + 1 || row.prev_hash !== older.entry_hash) {
+          return false;
+        }
+      } else {
+        if (row.seq <= older.seq) {
+          return false;
+        }
+        if (row.seq === older.seq + 1 && row.prev_hash !== older.entry_hash) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 function safeParseMetadata(raw: string): Record<string, unknown> {
@@ -500,6 +579,82 @@ export function registerW1AuditRoutes(app: ApiApp): void {
       conditions.push("category = ?");
       params.push(category);
     }
+
+    const rawBeforeSeq = c.req.query("before_seq");
+    if (rawBeforeSeq !== undefined && rawBeforeSeq.trim() !== "") {
+      const trimmedBefore = rawBeforeSeq.trim();
+      if (!/^\d+$/.test(trimmedBefore) || Number(trimmedBefore) < 1) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "before_seq must be a positive integer.",
+              request_id: requestId,
+            },
+          },
+          400,
+        );
+      }
+      conditions.push("seq < ?");
+      params.push(Number(trimmedBefore));
+    }
+
+    const rawAfter = c.req.query("after");
+    if (rawAfter !== undefined && rawAfter.trim() !== "") {
+      const trimmedAfter = rawAfter.trim();
+      if (/^\d+$/.test(trimmedAfter)) {
+        conditions.push("seq > ?");
+        params.push(Number(trimmedAfter));
+      } else if (isId(trimmedAfter, "evt")) {
+        const cursorRow = await c.env.DB.prepare(
+          `SELECT seq FROM org_immutable_audit_logs WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(auth.orgId, trimmedAfter)
+          .first<{ seq: number }>();
+        if (!cursorRow) {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message: "after cursor event was not found.",
+                request_id: requestId,
+              },
+            },
+            400,
+          );
+        }
+        conditions.push("seq > ?");
+        params.push(cursorRow.seq);
+      } else if (/^\d{4}-\d{2}-\d{2}/.test(trimmedAfter)) {
+        const parsedAfterMs = Date.parse(trimmedAfter);
+        if (!Number.isFinite(parsedAfterMs)) {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message: "after must be a valid sequence, event ID, or ISO timestamp.",
+                request_id: requestId,
+              },
+            },
+            400,
+          );
+        }
+        conditions.push("created_at > ?");
+        params.push(new Date(parsedAfterMs).toISOString());
+      } else {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "after must be a valid sequence, event ID, or ISO timestamp.",
+              request_id: requestId,
+            },
+          },
+          400,
+        );
+      }
+    }
+
     params.push(limit);
 
     const rowsRes = await c.env.DB.prepare(
@@ -549,7 +704,8 @@ export function registerW1AuditRoutes(app: ApiApp): void {
       });
     }
 
-    const chain = await verifyImmutableAuditChain(c.env.DB, auth.orgId);
+    const windowValid = await verifyImmutableAuditWindow(rows, Boolean(category));
+    const nextBeforeSeq = rows.length === limit ? rows[rows.length - 1]!.seq : null;
     c.header("cache-control", "no-store");
     return c.json({
       events: rows.map((row) => ({
@@ -569,7 +725,8 @@ export function registerW1AuditRoutes(app: ApiApp): void {
         ip_hash: row.ip_hash,
         created_at: row.created_at,
       })),
-      chain_valid: chain.valid,
+      chain_valid: windowValid,
+      next_before_seq: nextBeforeSeq,
     });
   });
 

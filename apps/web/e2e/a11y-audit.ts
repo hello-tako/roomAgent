@@ -75,12 +75,13 @@ export async function runA11yAudit(page: Page): Promise<A11yAuditReport> {
       return el.closest('[aria-hidden="true"]') !== null;
     };
 
-    const collectVisibleAccessibleText = (node: Node): string => {
+    const collectVisibleAccessibleText = (node: Node, excludeEl?: Element): string => {
       if (node.nodeType === Node.TEXT_NODE) {
         return node.textContent ?? "";
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return "";
       const el = node as Element;
+      if (excludeEl && el === excludeEl) return "";
       if (el.getAttribute("aria-hidden") === "true") return "";
       if (isHiddenInSubtree(el)) return "";
 
@@ -94,7 +95,7 @@ export async function runA11yAudit(page: Page): Promise<A11yAuditReport> {
 
       let acc = "";
       for (const child of Array.from(el.childNodes)) {
-        acc += collectVisibleAccessibleText(child);
+        acc += collectVisibleAccessibleText(child, excludeEl);
       }
       return acc;
     };
@@ -124,7 +125,7 @@ export async function runA11yAudit(page: Page): Promise<A11yAuditReport> {
         const control = el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
         const labels = control.labels ? Array.from(control.labels) : [];
         const labelText = labels
-          .map((lbl) => collectVisibleAccessibleText(lbl).trim())
+          .map((lbl) => collectVisibleAccessibleText(lbl, el).trim())
           .filter(Boolean)
           .join(" ")
           .trim();
@@ -132,14 +133,14 @@ export async function runA11yAudit(page: Page): Promise<A11yAuditReport> {
 
         const wrappingLabel = el.closest("label");
         if (wrappingLabel) {
-          const text = collectVisibleAccessibleText(wrappingLabel).trim();
+          const text = collectVisibleAccessibleText(wrappingLabel, el).trim();
           if (text) return text;
         }
 
         if (el.id) {
           const explicitLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
           if (explicitLabel) {
-            const text = collectVisibleAccessibleText(explicitLabel).trim();
+            const text = collectVisibleAccessibleText(explicitLabel, el).trim();
             if (text) return text;
           }
         }
@@ -220,7 +221,9 @@ export async function runA11yAudit(page: Page): Promise<A11yAuditReport> {
 
     // 5. Accessible name & 9. non-collapsed touch target check on visible interactive controls
     const controls = Array.from(
-      document.querySelectorAll("button, a, input, textarea, select"),
+      document.querySelectorAll(
+        'button, a[href], input, textarea, select, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="menuitem"]',
+      ),
     ).filter((el) => {
       if (el.tagName === "INPUT" && (el as HTMLInputElement).type.toLowerCase() === "hidden") {
         return false;

@@ -10,7 +10,7 @@ type Ctx = Context<EnvVars>;
 
 const MAX_COMMAND_LENGTH = 512;
 const MAX_STDOUT_EXCERPT_CHARS = 2000;
-const SHELL_METACHAR_RE = /[$;|&`<>\\\r\n\0]/;
+const SHELL_METACHAR_RE = /[$;|&`<>\\*?[\]\r\n\0]/;
 const SAFE_TEST_FLAGS = new Set(["--run", "--no-coverage", "--verbose", "-v", "-q"]);
 const SAFE_REL_ARG_RE = /^[A-Za-z0-9_./:@-]+$/;
 const ENV_ASSIGN_SECRET_RE =
@@ -156,6 +156,9 @@ export function validateSandboxCommand(
     return { allowed: true, normalized, tokens };
   }
   if (head === "echo") {
+    if (hasUnsafeTestArg(tokens.slice(1))) {
+      return { allowed: false, reason: "Unsafe arguments or paths are not allowed for echo." };
+    }
     return { allowed: true, normalized, tokens };
   }
   if (head === "ls") {
@@ -297,12 +300,22 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
 
     const body = await readJsonObj(c);
     const command = typeof body?.command === "string" ? body.command : "";
+    const trimmedCommand = command.trim();
+    if (trimmedCommand.length > MAX_COMMAND_LENGTH) {
+      return jsonErr(
+        c,
+        400,
+        "COMMAND_TOO_LONG",
+        `command must be at most ${MAX_COMMAND_LENGTH} characters.`,
+      );
+    }
+
     const taskId = body?.task_id ?? null;
     const timeoutMs = body?.timeout_ms ?? 15_000;
     const employeeIdRaw = body?.employee_id === undefined ? actor.actorId : body.employee_id;
 
     if (
-      !command.trim() ||
+      !trimmedCommand ||
       (taskId !== null && (typeof taskId !== "string" || !isId(taskId, "task"))) ||
       typeof employeeIdRaw !== "string" ||
       !employeeIdRaw.trim() ||
@@ -323,6 +336,29 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
       !isId(employeeIdRaw, "emp")
     ) {
       return jsonErr(c, 400, "INVALID_INPUT", "employee_id must be a valid emp_ ID.");
+    }
+
+    if (isId(employeeIdRaw, "emp")) {
+      const memberEmp = await c.env.DB.prepare(
+        `SELECT 1
+         FROM room_memberships m
+         JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
+         WHERE m.org_id = ?
+           AND m.room_id = ?
+           AND m.employee_id = ?
+           AND m.status = 'active'
+           AND e.status = 'active'`,
+      )
+        .bind(actor.orgId, actor.roomId, employeeIdRaw)
+        .first();
+      if (!memberEmp) {
+        return jsonErr(
+          c,
+          404,
+          "NOT_FOUND",
+          "Employee was not found as an active member of this room.",
+        );
+      }
     }
 
     if (taskId) {

@@ -105,19 +105,22 @@ export async function resolveHumanCookieSession(
     }
   }
 
-  const [membership, orgOwner] = await Promise.all([
+  const [membership, orgRow] = await Promise.all([
     env.DB.prepare(
       `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
     )
       .bind(orgId, row.user_id)
       .first<{ status: string }>(),
-    env.DB.prepare(
-      `SELECT 1 AS is_owner FROM organizations WHERE id = ? AND status = 'active' AND created_by_user_id = ? LIMIT 1`,
-    )
-      .bind(orgId, row.user_id)
-      .first<{ is_owner: number }>(),
+    env.DB.prepare(`SELECT status, created_by_user_id FROM organizations WHERE id = ? LIMIT 1`)
+      .bind(orgId)
+      .first<{ status: string; created_by_user_id: string }>(),
   ]);
-  const activeMember = membership ? membership.status === "active" : Boolean(orgOwner?.is_owner);
+  if (orgRow?.status !== "active") {
+    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+  }
+  const activeMember = membership
+    ? membership.status === "active"
+    : orgRow.created_by_user_id === row.user_id;
   if (!activeMember) {
     return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
   }

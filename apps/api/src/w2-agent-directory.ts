@@ -603,10 +603,27 @@ export function registerW2AgentDirectoryRoutes(app: ApiApp): void {
       typeof body.display_name === "string" && body.display_name.trim().length > 0
         ? body.display_name.trim()
         : profile.display_name;
-    const providerOverride =
-      typeof body.provider === "string" && body.provider.trim().length > 0
-        ? body.provider.trim().toLowerCase()
-        : profile.provider;
+    let providerOverride = profile.provider;
+    if (body.provider !== undefined) {
+      if (typeof body.provider !== "string") {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "provider override must be a valid provider slug.",
+        );
+      }
+      const normalizedProvider = body.provider.trim().toLowerCase();
+      if (!PROVIDER_RE.test(normalizedProvider)) {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "provider override must match valid provider format.",
+        );
+      }
+      providerOverride = normalizedProvider;
+    }
 
     const agentLimit = await checkResourceLimit(c.env, actor.orgId, "agents");
     if (agentLimit) {

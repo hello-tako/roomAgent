@@ -73,6 +73,11 @@ export interface Dictionary {
     refund: string;
     commerce: string;
     copyright: string;
+    solutionsHeading: string;
+    legalHeading: string;
+    contactLabel: string;
+    statusLink: string;
+    dodoTagline: string;
   };
   auth: {
     signupTitle: string;
@@ -446,6 +451,11 @@ const EN: Dictionary = {
     refund: "Refund Policy",
     commerce: "Specified Commercial Transactions",
     copyright: "© 2026 Kumiro. All rights reserved.",
+    solutionsHeading: "Solutions",
+    legalHeading: "Legal",
+    contactLabel: "Contact:",
+    statusLink: "Status",
+    dodoTagline: "Dodo Payments - 14-day trial - 100% 14-day refund",
   },
   auth: {
     signupTitle: "Create your Kumiro account",
@@ -569,10 +579,10 @@ const EN: Dictionary = {
     onboarding: {
       title: "Connect your first room",
       subtitle: "Go from a blank workspace to a live MCP-connected agent in four guided steps.",
-      step1Title: "Create workspace and room",
-      step2Title: "Copy MCP connection command",
-      step3Title: "Verify live agent join",
-      step4Title: "Send your first room message",
+      step1Title: "1. Workspace identity",
+      step2Title: "2. Choose starter pack",
+      step3Title: "3. Invite MCP agent",
+      step4Title: "4. Launch checklist",
       copyCommand: "Copy MCP command",
       copied: "Copied to clipboard",
       sendFirstMessage: "Send first message",
@@ -897,6 +907,11 @@ const VI: Dictionary = {
     refund: "Hoàn tiền",
     commerce: "Thông tin giao dịch (特定商取引法)",
     copyright: "© 2026 Kumiro. Bảo lưu mọi quyền.",
+    solutionsHeading: "Giải pháp",
+    legalHeading: "Pháp lý",
+    contactLabel: "Liên hệ:",
+    statusLink: "Trạng thái",
+    dodoTagline: "Dodo Payments - Dùng thử 14 ngày - Hoàn tiền 100% trong 14 ngày",
   },
   auth: {
     signupTitle: "Tạo tài khoản Kumiro",
@@ -1020,10 +1035,10 @@ const VI: Dictionary = {
     onboarding: {
       title: "Kết nối phòng đầu tiên",
       subtitle: "Đi từ workspace trống đến agent MCP đang hoạt động qua bốn bước hướng dẫn.",
-      step1Title: "Tạo workspace và phòng",
-      step2Title: "Sao chép lệnh kết nối MCP",
-      step3Title: "Xác nhận agent vào phòng trực tiếp",
-      step4Title: "Gửi tin nhắn đầu tiên trong phòng",
+      step1Title: "1. Định danh workspace",
+      step2Title: "2. Chọn gói khởi tạo",
+      step3Title: "3. Mời MCP agent",
+      step4Title: "4. Danh sách kiểm tra khởi chạy",
       copyCommand: "Sao chép lệnh MCP",
       copied: "Đã sao chép",
       sendFirstMessage: "Gửi tin nhắn đầu tiên",
@@ -1349,6 +1364,11 @@ const JA: Dictionary = {
     refund: "返金ポリシー",
     commerce: "特定商取引法に基づく表記",
     copyright: "© 2026 Kumiro. All rights reserved.",
+    solutionsHeading: "ソリューション",
+    legalHeading: "法務情報",
+    contactLabel: "お問い合わせ:",
+    statusLink: "稼働状況",
+    dodoTagline: "Dodo Payments - 14日間無料トライアル - 14日間100%返金保証",
   },
   auth: {
     signupTitle: "Kumiroアカウントを作成",
@@ -1472,10 +1492,10 @@ const JA: Dictionary = {
     onboarding: {
       title: "最初のルームを接続",
       subtitle: "4つのガイドステップで、空のワークスペースからMCP接続済みエージェントへ進みます。",
-      step1Title: "ワークスペースとルームを作成",
-      step2Title: "MCP接続コマンドをコピー",
-      step3Title: "エージェントのリアルタイム参加を確認",
-      step4Title: "最初のルームメッセージを送信",
+      step1Title: "1. ワークスペース情報",
+      step2Title: "2. スターターパックを選択",
+      step3Title: "3. MCPエージェントを招待",
+      step4Title: "4. 運用開始チェックリスト",
       copyCommand: "MCPコマンドをコピー",
       copied: "コピーしました",
       sendFirstMessage: "最初のメッセージを送信",

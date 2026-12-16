@@ -92,18 +92,41 @@ function jsonErr(c: Ctx, status: 400 | 402 | 403 | 404, code: string, message: s
 
 function resolvePriceRate(provider: string, model: string): ModelPriceRate {
   const p = provider.trim().toLowerCase();
-  const m = model.trim().toLowerCase();
+  if (!p || p === "default") {
+    return MODEL_PRICE_RATES.default!;
+  }
+  let m = model.trim().toLowerCase();
+  if (m.startsWith(`${p}/`)) {
+    m = m.slice(p.length + 1);
+  }
   const combined = `${p}/${m}`;
   if (MODEL_PRICE_RATES[combined]) {
     return MODEL_PRICE_RATES[combined];
   }
   for (const [key, rate] of Object.entries(MODEL_PRICE_RATES)) {
     if (key === "default") continue;
-    if (combined.startsWith(key) || m.startsWith(key.split("/")[1] ?? key)) {
+    const slashIdx = key.indexOf("/");
+    if (slashIdx <= 0) continue;
+    const keyProvider = key.slice(0, slashIdx);
+    const keyModelPrefix = key.slice(slashIdx + 1);
+    if (keyProvider === p && m.startsWith(keyModelPrefix)) {
       return rate;
     }
   }
   return MODEL_PRICE_RATES.default!;
+}
+
+function normalizeBudgetRow(
+  row: CostBudgetRow,
+  nowIso: string = new Date().toISOString(),
+): CostBudgetRow {
+  const currentMonthKey = nowIso.slice(0, 7);
+  const currentDayKey = nowIso.slice(0, 10);
+  return {
+    ...row,
+    spent_month_cents: row.month_key === currentMonthKey ? row.spent_month_cents : 0,
+    spent_day_cents: row.day_key === currentDayKey ? row.spent_day_cents : 0,
+  };
 }
 
 /** Deterministically estimates task LLM cost in integer cents from provider, model, and token counts. */
@@ -211,7 +234,54 @@ export async function checkAndRecordTaskCost(
     const budgets = existing.results ?? [];
 
     if (budgets.length > 0) {
-      const updated = await env.DB.prepare(
+      const insertLedgerStmt = env.DB.prepare(
+        `INSERT INTO task_cost_ledger (
+           id, org_id, room_id, task_id, employee_id, provider, model,
+           estimated_cents, actual_cents, input_tokens, output_tokens, created_at
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM room_cost_budgets b0
+           WHERE b0.org_id = ? AND b0.room_id = ? AND b0.employee_id IN (${placeholders})
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM room_cost_budgets b
+           WHERE b.org_id = ?
+             AND b.room_id = ?
+             AND b.employee_id IN (${placeholders})
+             AND (
+               ? > b.per_task_limit_cents
+               OR (CASE WHEN b.day_key = ? THEN b.spent_day_cents ELSE 0 END) + ? > b.daily_limit_cents
+               OR (CASE WHEN b.month_key = ? THEN b.spent_month_cents ELSE 0 END) + ? > b.monthly_limit_cents
+             )
+         )`,
+      ).bind(
+        entry.id,
+        entry.org_id,
+        entry.room_id,
+        entry.task_id,
+        entry.employee_id,
+        entry.provider,
+        entry.model,
+        entry.estimated_cents,
+        entry.actual_cents,
+        entry.input_tokens,
+        entry.output_tokens,
+        entry.created_at,
+        input.orgId,
+        input.roomId,
+        ...targetKeys,
+        input.orgId,
+        input.roomId,
+        ...targetKeys,
+        actualCents,
+        dayKey,
+        actualCents,
+        monthKey,
+        actualCents,
+      );
+
+      const updateBudgetsStmt = env.DB.prepare(
         `UPDATE room_cost_budgets
          SET spent_month_cents = (CASE WHEN month_key = ? THEN spent_month_cents ELSE 0 END) + ?,
              spent_day_cents = (CASE WHEN day_key = ? THEN spent_day_cents ELSE 0 END) + ?,
@@ -231,35 +301,52 @@ export async function checkAndRecordTaskCost(
                  OR (CASE WHEN b.day_key = ? THEN b.spent_day_cents ELSE 0 END) + ? > b.daily_limit_cents
                  OR (CASE WHEN b.month_key = ? THEN b.spent_month_cents ELSE 0 END) + ? > b.monthly_limit_cents
                )
-           )
-         RETURNING employee_id`,
-      )
-        .bind(
-          monthKey,
-          actualCents,
-          dayKey,
-          actualCents,
-          monthKey,
-          dayKey,
-          nowIso,
-          input.orgId,
-          input.roomId,
-          ...targetKeys,
-          input.orgId,
-          input.roomId,
-          ...targetKeys,
-          actualCents,
-          dayKey,
-          actualCents,
-          monthKey,
-          actualCents,
-        )
-        .all<{ employee_id: string }>();
+           )`,
+      ).bind(
+        monthKey,
+        actualCents,
+        dayKey,
+        actualCents,
+        monthKey,
+        dayKey,
+        nowIso,
+        input.orgId,
+        input.roomId,
+        ...targetKeys,
+        input.orgId,
+        input.roomId,
+        ...targetKeys,
+        actualCents,
+        dayKey,
+        actualCents,
+        monthKey,
+        actualCents,
+      );
 
-      if ((updated.results ?? []).length === 0) {
-        const reason =
-          evaluateBudgetBreachReason(budgets, actualCents, dayKey, monthKey) ??
-          "BUDGET_CAP_REACHED";
+      const [insertRes, updateRes] = await env.DB.batch([insertLedgerStmt, updateBudgetsStmt]);
+
+      if ((updateRes?.meta.changes ?? 0) === 0) {
+        if ((insertRes?.meta.changes ?? 0) > 0) {
+          await env.DB.prepare(`DELETE FROM task_cost_ledger WHERE id = ? AND org_id = ?`)
+            .bind(entry.id, entry.org_id)
+            .run();
+        }
+        let reason = evaluateBudgetBreachReason(budgets, actualCents, dayKey, monthKey);
+        if (!reason) {
+          const fresh = await env.DB.prepare(
+            `SELECT * FROM room_cost_budgets
+             WHERE org_id = ? AND room_id = ? AND employee_id IN (${placeholders})`,
+          )
+            .bind(input.orgId, input.roomId, ...targetKeys)
+            .all<CostBudgetRow>();
+          const freshBudgets = fresh.results ?? [];
+          if (freshBudgets.length === 0) {
+            continue;
+          }
+          reason =
+            evaluateBudgetBreachReason(freshBudgets, actualCents, dayKey, monthKey) ??
+            "BUDGET_CAP_REACHED";
+        }
         return {
           allowed: false,
           code: "BUDGET_CAP_REACHED",
@@ -268,28 +355,6 @@ export async function checkAndRecordTaskCost(
           actual_cents: actualCents,
         };
       }
-
-      await env.DB.prepare(
-        `INSERT INTO task_cost_ledger (
-           id, org_id, room_id, task_id, employee_id, provider, model,
-           estimated_cents, actual_cents, input_tokens, output_tokens, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-        .bind(
-          entry.id,
-          entry.org_id,
-          entry.room_id,
-          entry.task_id,
-          entry.employee_id,
-          entry.provider,
-          entry.model,
-          entry.estimated_cents,
-          entry.actual_cents,
-          entry.input_tokens,
-          entry.output_tokens,
-          entry.created_at,
-        )
-        .run();
 
       return {
         allowed: true,
@@ -426,7 +491,8 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       .bind(actor.orgId, actor.roomId)
       .all<CostBudgetRow>();
 
-    return c.json({ budgets: results ?? [] });
+    const nowIso = new Date().toISOString();
+    return c.json({ budgets: (results ?? []).map((row) => normalizeBudgetRow(row, nowIso)) });
   });
 
   app.put("/orgs/:orgId/rooms/:roomId/cost/budgets", async (c) => {
@@ -506,7 +572,7 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       .first<CostBudgetRow>();
 
     await recordRoomActivity(c.env.DB, actor, "cost_budget.updated", employeeId);
-    return c.json({ budget });
+    return c.json({ budget: budget ? normalizeBudgetRow(budget, nowIso) : null });
   });
 
   app.post("/orgs/:orgId/rooms/:roomId/cost/charge", async (c) => {

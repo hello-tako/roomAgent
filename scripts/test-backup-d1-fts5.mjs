@@ -414,3 +414,233 @@ test("CLI export/verify/restore/sanitize roundtrip handles raw D1 SQL dumps with
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("sanitizeD1SqlDump handles real sqlite iterdump single-quoted FTS5 shadow DDL, leading comments, out-of-order FK tables, and triggers without duplicate FTS rows", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "d1-fts5-iterdump-"));
+  try {
+    const srcDb = join(workDir, "iterdump-src.sqlite");
+    createSampleDb(srcDb, { externalContent: false });
+
+    // 1. Real Python sqlite3 .iterdump() output (single-quoted shadow DDL, no PRAGMA foreign_keys=OFF,
+    //    room_notes before rooms alphabetically, both INSERT INTO "room_notes_fts" and "room_notes_fts_content").
+    const rawIterdump = execFileSync(
+      "python3",
+      [
+        "-c",
+        "import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); sys.stdout.write('\\n'.join(conn.iterdump()) + '\\n'); conn.close()",
+        srcDb,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(rawIterdump, /CREATE TABLE 'room_notes_fts_config'/);
+    assert.match(rawIterdump, /CREATE TABLE 'room_notes_fts_content'/);
+    assert.equal(/PRAGMA\s+foreign_keys/i.test(rawIterdump), false);
+
+    const sanitizedIterdump = sanitizeD1SqlDump(rawIterdump);
+    assert.match(sanitizedIterdump.sql, /^PRAGMA foreign_keys = OFF;/);
+    assert.match(sanitizedIterdump.sql, /PRAGMA foreign_keys = ON;\s*$/);
+    for (const sfx of ["_config", "_content", "_data", "_docsize", "_idx"]) {
+      assert.equal(
+        sanitizedIterdump.sql.includes(`room_notes_fts${sfx}`),
+        false,
+        `expected room_notes_fts${sfx} to be stripped`,
+      );
+    }
+
+    const iterdumpCleanPath = join(workDir, "iterdump-clean.sql");
+    writeFileSync(iterdumpCleanPath, sanitizedIterdump.sql, "utf8");
+    const iterdumpRestoredDb = join(workDir, "iterdump-restored.sqlite");
+    const restoredIter = restoreSqliteWithFtsRebuild(iterdumpCleanPath, iterdumpRestoredDb, {
+      engine: "node",
+    });
+    assert.equal(restoredIter.ok, true);
+
+    const iterConn = new DatabaseSync(iterdumpRestoredDb);
+    try {
+      const ftsCount = Number(
+        iterConn.prepare("SELECT COUNT(*) AS count FROM room_notes_fts").get().count,
+      );
+      const notesCount = Number(
+        iterConn.prepare("SELECT COUNT(*) AS count FROM room_notes").get().count,
+      );
+      assert.equal(notesCount, 2);
+      assert.equal(ftsCount, 2, "must not double-insert standalone FTS5 rows");
+
+      const hits = iterConn
+        .prepare("SELECT rowid FROM room_notes_fts WHERE room_notes_fts MATCH 'rollback'")
+        .all();
+      assert.equal(hits.length, 1);
+
+      // Post-restore trigger sync check (insert + delete)
+      iterConn.exec(
+        "INSERT INTO room_notes(id, org_id, room_id, body, superseded_by) VALUES ('note_post', 'org_01', 'room_01', 'UniquePostRestoreToken', NULL);",
+      );
+      assert.equal(
+        iterConn
+          .prepare(
+            "SELECT rowid FROM room_notes_fts WHERE room_notes_fts MATCH 'UniquePostRestoreToken'",
+          )
+          .all().length,
+        1,
+      );
+    } finally {
+      iterConn.close();
+    }
+
+    // 2. wrangler d1 export-style dump: leading -- and /* */ comments, child FK tables before parent tables,
+    //    early CREATE TRIGGER before data INSERTs, single-quoted shadow DDL, and both direct + _content inserts.
+    const commentedOutOfOrderDump = [
+      "-- D1 export header comment",
+      "/* Block comment before transaction */",
+      "BEGIN TRANSACTION;",
+      "-- Child table appears BEFORE parent tables rooms & organizations!",
+      "CREATE TABLE room_notes (",
+      "  id TEXT PRIMARY KEY,",
+      "  org_id TEXT NOT NULL REFERENCES organizations(id),",
+      "  room_id TEXT NOT NULL REFERENCES rooms(id),",
+      "  body TEXT NOT NULL,",
+      "  superseded_by TEXT",
+      ");",
+      "/* Standalone FTS5 virtual table with leading block comment */",
+      "CREATE VIRTUAL TABLE 'room_notes_fts' USING fts5(body, tokenize='trigram');",
+      "-- Trigger declared BEFORE bulk data INSERTs",
+      "CREATE TRIGGER room_notes_insert AFTER INSERT ON room_notes WHEN NEW.superseded_by IS NULL BEGIN",
+      "  INSERT INTO room_notes_fts(rowid, body) VALUES (NEW.rowid, NEW.body);",
+      "END;",
+      "INSERT INTO room_notes VALUES ('n_a', 'org_1', 'room_1', 'Alpha runbook verification', NULL);",
+      "INSERT INTO room_notes VALUES ('n_b', 'org_1', 'room_1', 'Bravo incident mitigation', NULL);",
+      "-- Direct FTS inserts plus single-quoted shadow tables with leading comments",
+      "INSERT INTO 'room_notes_fts' VALUES ('Alpha runbook verification');",
+      "INSERT INTO 'room_notes_fts' VALUES ('Bravo incident mitigation');",
+      "-- Shadow config",
+      "CREATE TABLE 'room_notes_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;",
+      "INSERT INTO 'room_notes_fts_config' VALUES('version', 4);",
+      "/* Shadow content */",
+      "CREATE TABLE 'room_notes_fts_content'(id INTEGER PRIMARY KEY, c0);",
+      "INSERT INTO 'room_notes_fts_content' VALUES(1, 'Alpha runbook verification');",
+      "INSERT INTO 'room_notes_fts_content' VALUES(2, 'Bravo incident mitigation');",
+      "-- Shadow data, docsize, idx",
+      "CREATE TABLE 'room_notes_fts_data'(id INTEGER PRIMARY KEY, block BLOB);",
+      "INSERT INTO 'room_notes_fts_data' VALUES(1, X'0102');",
+      "CREATE TABLE 'room_notes_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);",
+      "INSERT INTO 'room_notes_fts_docsize' VALUES(1, X'05');",
+      "CREATE TABLE 'room_notes_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;",
+      "INSERT INTO 'room_notes_fts_idx' VALUES(1, X'', 2);",
+      "-- Parent tables appear AFTER child table room_notes",
+      "CREATE TABLE rooms (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id));",
+      "INSERT INTO rooms VALUES ('room_1', 'org_1');",
+      "CREATE TABLE organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL);",
+      "INSERT INTO organizations VALUES ('org_1', 'Kumiro Test Org');",
+      "COMMIT;",
+    ].join("\n");
+
+    const sanitizedCommented = sanitizeD1SqlDump(commentedOutOfOrderDump);
+    assert.match(sanitizedCommented.sql, /^PRAGMA foreign_keys = OFF;/);
+    assert.match(sanitizedCommented.sql, /PRAGMA foreign_keys = ON;\s*$/);
+    assert.match(
+      sanitizedCommented.sql,
+      /INSERT INTO "room_notes_fts"\("room_notes_fts"\) VALUES\('rebuild'\);/,
+    );
+    for (const sfx of ["_config", "_content", "_data", "_docsize", "_idx"]) {
+      assert.equal(sanitizedCommented.sql.includes(`room_notes_fts${sfx}`), false);
+    }
+
+    const commentedCleanPath = join(workDir, "commented-clean.sql");
+    writeFileSync(commentedCleanPath, sanitizedCommented.sql, "utf8");
+    const commentedRestoredDb = join(workDir, "commented-restored.sqlite");
+    const restoredCommented = restoreSqliteWithFtsRebuild(commentedCleanPath, commentedRestoredDb, {
+      engine: "node",
+    });
+    assert.equal(restoredCommented.ok, true);
+
+    const commentedConn = new DatabaseSync(commentedRestoredDb, { readOnly: true });
+    try {
+      const ftsTotal = Number(
+        commentedConn.prepare("SELECT COUNT(*) AS count FROM room_notes_fts").get().count,
+      );
+      assert.equal(
+        ftsTotal,
+        2,
+        "must contain exactly 2 FTS rows without trigger/content duplicates",
+      );
+      const alphaHits = commentedConn
+        .prepare("SELECT rowid FROM room_notes_fts WHERE room_notes_fts MATCH 'Alpha'")
+        .all();
+      assert.equal(alphaHits.length, 1);
+    } finally {
+      commentedConn.close();
+    }
+
+    // 3. _content-only dump (no direct INSERT INTO room_notes_fts) with early CREATE TRIGGER
+    const contentOnlyWithTriggerDump = commentedOutOfOrderDump
+      .split("\n")
+      .filter((line) => !line.startsWith("INSERT INTO 'room_notes_fts' VALUES"))
+      .join("\n");
+    const sanitizedContentOnly = sanitizeD1SqlDump(contentOnlyWithTriggerDump);
+    const contentOnlyDb = join(workDir, "content-only-restored.sqlite");
+    const contentOnlySqlPath = join(workDir, "content-only-clean.sql");
+    writeFileSync(contentOnlySqlPath, sanitizedContentOnly.sql, "utf8");
+    const restoredContentOnly = restoreSqliteWithFtsRebuild(contentOnlySqlPath, contentOnlyDb, {
+      engine: "node",
+    });
+    assert.equal(restoredContentOnly.ok, true);
+    const contentOnlyConn = new DatabaseSync(contentOnlyDb, { readOnly: true });
+    try {
+      const ftsCount = Number(
+        contentOnlyConn.prepare("SELECT COUNT(*) AS count FROM room_notes_fts").get().count,
+      );
+      assert.equal(ftsCount, 2, "rewritten _content + deferred trigger must not double-insert");
+    } finally {
+      contentOnlyConn.close();
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("standalone .sql file ignores unrelated sibling manifest.json while dump.sql still validates sibling manifest.json", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "d1-fts5-manifest-scope-"));
+  try {
+    const cleanExportPath = join(workDir, "clean-export.sql");
+    const targetDb = join(workDir, "restored.sqlite");
+    const cleanSql = [
+      "PRAGMA foreign_keys = OFF;",
+      "BEGIN TRANSACTION;",
+      "CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL);",
+      "INSERT INTO rooms VALUES ('r1', 'Ops Room');",
+      "COMMIT;",
+      "PRAGMA foreign_keys = ON;",
+    ].join("\n");
+    writeFileSync(cleanExportPath, cleanSql, "utf8");
+
+    // Unrelated manifest.json in the same directory with mismatched sha256 and row_counts
+    writeFileSync(
+      join(workDir, "manifest.json"),
+      JSON.stringify({
+        format: 1,
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        tables: ["unrelated_table"],
+        row_counts: { rooms: 999 },
+      }),
+      "utf8",
+    );
+
+    const verified = verifyBackupBundle(cleanExportPath);
+    assert.equal(verified.ok, true);
+
+    const restored = restoreSqliteWithFtsRebuild(cleanExportPath, targetDb, { engine: "node" });
+    assert.equal(restored.ok, true);
+    assert.deepEqual(restored.row_counts, { rooms: 1 });
+
+    // A file explicitly named dump.sql MUST still validate its sibling manifest.json
+    const dumpSqlPath = join(workDir, "dump.sql");
+    writeFileSync(dumpSqlPath, cleanSql, "utf8");
+    assert.throws(() => verifyBackupBundle(dumpSqlPath), /SHA-256 mismatch/);
+    assert.throws(
+      () => restoreSqliteWithFtsRebuild(dumpSqlPath, join(workDir, "restored2.sqlite")),
+      /SHA-256 mismatch/,
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

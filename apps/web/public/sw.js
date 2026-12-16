@@ -9,6 +9,7 @@ const SENSITIVE_PREFIXES = [
   "/api/",
   "/__access/",
   "/auth/",
+  "/mcp",
 ];
 
 function isCacheableStaticPath(pathname) {
@@ -23,8 +24,12 @@ function isCacheableStaticPath(pathname) {
 }
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)));
-  self.skipWaiting();
+  event.waitUntil(
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener("activate", (event) => {
@@ -51,6 +56,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (
+    url.pathname === "/mcp" ||
     SENSITIVE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
     url.searchParams.has("token") ||
     /[?&]token=/i.test(url.search)
@@ -70,12 +76,18 @@ self.addEventListener("fetch", (event) => {
       try {
         const response = await fetch(request);
         const cacheControl = (response.headers.get("cache-control") || "").toLowerCase();
+        const contentType = (response.headers.get("content-type") || "").toLowerCase();
+        const isHtmlAssetFallback =
+          (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/brand/")) &&
+          contentType.includes("text/html");
         if (
           response &&
           response.ok &&
           response.type === "basic" &&
           !cacheControl.includes("no-store") &&
-          !cacheControl.includes("private")
+          !cacheControl.includes("private") &&
+          !isHtmlAssetFallback &&
+          !contentType.includes("text/html")
         ) {
           void cache.put(request, response.clone());
         }
@@ -114,7 +126,14 @@ self.addEventListener("push", (event) => {
         targetUrl = data.url;
       }
     } catch {
-      // Ignore malformed push payloads and fall back to generic notification copy.
+      try {
+        const txt = event.data.text().trim();
+        if (txt) {
+          body = txt.slice(0, 300);
+        }
+      } catch {
+        // Ignore malformed push payloads and fall back to generic notification copy.
+      }
     }
   }
 

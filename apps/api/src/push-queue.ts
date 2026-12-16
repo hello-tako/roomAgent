@@ -1,6 +1,7 @@
 import { isId, redactSecrets, sha256Hex, type DomainEvent } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
+import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { externalApproval, requiresOutboundApproval } from "./room-approvals";
 import {
@@ -280,7 +281,12 @@ export async function gateDirectPush(
   fetcher: typeof fetch,
   timeoutMs: number,
 ) {
-  if (!roomId || !isV7GatewayEnabled(env)) return;
+  if (
+    !roomId ||
+    (!isV7GatewayEnabled(env) &&
+      !(kind === "a2a_push" && isUltraFlagEnabled(env, "W2_MCP_MODERN_ENABLED")))
+  )
+    return;
   const required = await requiresOutboundApproval(env, orgId, roomId);
   if (required === false) return;
   if (required === null) return "skipped";
@@ -306,19 +312,23 @@ export async function executePushDeliveryJob(
   timeoutMs = 5_000,
   dnsFetcher: typeof fetch = (...a) => globalThis.fetch(...a),
 ) {
-  if (!isV7GatewayEnabled(env)) return { outcome: "skipped" as const };
+  const w2A2aPushAllowed =
+    job.job_kind === "a2a_push" && isUltraFlagEnabled(env, "W2_MCP_MODERN_ENABLED");
+  if (!isV7GatewayEnabled(env) && !w2A2aPushAllowed) return { outcome: "skipped" as const };
   let url: string;
   let secretEnc: string | null = null;
+  let a2aNotificationToken: string | null = null;
   let fails = 0;
   let ctxId: string | null = null;
   let roomId = job.room_id ?? job.payload.room_id;
   if (job.job_kind === "a2a_push") {
     const r = await env.DB.prepare(
-      `SELECT push_url, context_id, room_id, task_id FROM a2a_tasks WHERE org_id = ? AND id = ? AND push_url IS NOT NULL`,
+      `SELECT push_url, push_token_hash, context_id, room_id, task_id FROM a2a_tasks WHERE org_id = ? AND id = ? AND push_url IS NOT NULL`,
     )
       .bind(job.org_id, job.target_id)
       .first<{
         push_url: string;
+        push_token_hash: string | null;
         context_id: string | null;
         room_id: string | null;
         task_id: string | null;
@@ -330,8 +340,30 @@ export async function executePushDeliveryJob(
     )
       return { outcome: "skipped" as const };
     roomId = r.room_id ?? roomId;
-    url = r.push_url;
     ctxId = r.context_id;
+    try {
+      url = r.push_url.startsWith("enc:v1:")
+        ? await revealSigningSecret(env, r.push_url)
+        : r.push_url;
+      if (r.push_token_hash?.startsWith("enc:v1:")) {
+        a2aNotificationToken = await revealSigningSecret(env, r.push_token_hash);
+      }
+    } catch (err) {
+      const decryptErr =
+        err instanceof Error ? err.message.slice(0, 200) : "PUSH_SECRET_DECRYPT_FAILED";
+      await recordPushDeadLetter(env, {
+        orgId: job.org_id,
+        jobKind: job.job_kind,
+        targetId: job.target_id,
+        eventId: job.event_id,
+        eventType: job.event_type,
+        attempts: job.attempt,
+        httpStatus: null,
+        error: decryptErr,
+        payload: job,
+      });
+      return { outcome: "dead_letter" as const, httpStatus: null };
+    }
   } else {
     const tbl = job.job_kind === "org_webhook" ? "webhook_endpoints" : "agent_push_targets";
     const r = await env.DB.prepare(
@@ -436,6 +468,9 @@ export async function executePushDeliveryJob(
     } else {
       headers["user-agent"] = "Kumiro-A2A/1.0";
       headers["x-kumiro-a2a-event"] = job.event_type;
+      if (a2aNotificationToken) {
+        headers["x-a2a-notification-token"] = a2aNotificationToken;
+      }
     }
     const res = await fetchWithTimeout(
       fetcher,
