@@ -10,6 +10,8 @@ const ts = require("typescript");
 
 const ROOT_DIR = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const I18N_PATH = resolve(ROOT_DIR, "apps/web/src/shared/i18n.tsx");
+const W6_API_PATH = resolve(ROOT_DIR, "apps/web/src/api/w6.ts");
+const REQUIRED_W6_DEFAULT_SECTIONS = ["nav", "hub", "onboarding", "designSystem"];
 
 function evalAstNode(node, sourceFile, pathLabel) {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
@@ -77,11 +79,88 @@ export function extractDictionaries(filePath = I18N_PATH) {
   return found;
 }
 
+export function extractDefaultW6Dictionary(filePath = W6_API_PATH) {
+  const sourceText = readFileSync(filePath, "utf8");
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  let found = null;
+
+  function visit(node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "DEFAULT_W6_DICTIONARY" &&
+      node.initializer
+    ) {
+      found = evalAstNode(node.initializer, sourceFile, "DEFAULT_W6_DICTIONARY");
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  if (!found) {
+    throw new Error(`DEFAULT_W6_DICTIONARY not found in ${filePath}`);
+  }
+  return found;
+}
+
+export function validateDefaultW6Drift(enW6, defaultW6 = extractDefaultW6Dictionary()) {
+  const errors = [];
+  if (!isPlainObject(defaultW6)) {
+    errors.push("DEFAULT_W6_DICTIONARY is missing or not an object");
+    return errors;
+  }
+  if (!isPlainObject(enW6)) {
+    errors.push("DICTIONARIES.en.w6 is missing or not an object");
+    return errors;
+  }
+
+  for (const section of REQUIRED_W6_DEFAULT_SECTIONS) {
+    if (!(section in defaultW6)) {
+      errors.push(`Missing section in DEFAULT_W6_DICTIONARY: ${section}`);
+    }
+    if (!(section in enW6)) {
+      errors.push(`Missing DEFAULT_W6_DICTIONARY section in DICTIONARIES.en.w6: ${section}`);
+    }
+  }
+
+  function checkSubset(defNode, enNode, keyPath) {
+    if (isPlainObject(defNode)) {
+      if (!isPlainObject(enNode)) {
+        errors.push(`Type mismatch for DEFAULT_W6_DICTIONARY at w6.${keyPath}: expected object`);
+        return;
+      }
+      for (const k of Object.keys(defNode)) {
+        const nextPath = keyPath ? `${keyPath}.${k}` : k;
+        if (!(k in enNode)) {
+          errors.push(`Missing DEFAULT_W6_DICTIONARY key in DICTIONARIES.en.w6: w6.${nextPath}`);
+        } else {
+          checkSubset(defNode[k], enNode[k], nextPath);
+        }
+      }
+      return;
+    }
+    if (typeof defNode !== typeof enNode) {
+      errors.push(
+        `Type mismatch for DEFAULT_W6_DICTIONARY key at w6.${keyPath}: expected ${typeof defNode}, got ${typeof enNode}`,
+      );
+    }
+  }
+
+  checkSubset(defaultW6, enW6, "");
+  return errors;
+}
+
 function isPlainObject(val) {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
-export function validateI18nCompleteness(dicts) {
+export function validateI18nCompleteness(dicts, defaultW6 = extractDefaultW6Dictionary()) {
   const errors = [];
   let leafCount = 0;
 
@@ -189,6 +268,9 @@ export function validateI18nCompleteness(dicts) {
     }
   }
 
+  // Verify DEFAULT_W6_DICTIONARY keys in apps/web/src/api/w6.ts exist in DICTIONARIES.en.w6
+  errors.push(...validateDefaultW6Drift(dicts.EN?.w6, defaultW6));
+
   return { errors, leafCount };
 }
 
@@ -201,6 +283,25 @@ if (isNodeTestRunner) {
     const { errors, leafCount } = validateI18nCompleteness(dicts);
     assert.deepEqual(errors, []);
     assert.ok(leafCount > 100, `Expected >100 translation leaves, got ${leafCount}`);
+  });
+
+  test("DEFAULT_W6_DICTIONARY keys (nav, hub, onboarding, designSystem) exist in DICTIONARIES.en.w6", () => {
+    const dicts = extractDictionaries();
+    const defaultW6 = extractDefaultW6Dictionary();
+    for (const section of REQUIRED_W6_DEFAULT_SECTIONS) {
+      assert.ok(section in defaultW6, `DEFAULT_W6_DICTIONARY missing ${section}`);
+      assert.ok(section in dicts.EN.w6, `DICTIONARIES.en.w6 missing ${section}`);
+    }
+    assert.deepEqual(validateDefaultW6Drift(dicts.EN.w6, defaultW6), []);
+
+    // Confirm drift detection fails when a key is missing from DICTIONARIES.en.w6
+    const drifted = { ...dicts.EN.w6, nav: { ...dicts.EN.w6.nav } };
+    delete drifted.nav.designSystem;
+    const driftErrors = validateDefaultW6Drift(drifted, defaultW6);
+    assert.ok(
+      driftErrors.some((msg) => msg.includes("w6.nav.designSystem")),
+      `Expected drift error for w6.nav.designSystem, got: ${driftErrors.join(", ")}`,
+    );
   });
 } else {
   const dicts = extractDictionaries();

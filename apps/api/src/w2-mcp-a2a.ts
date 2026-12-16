@@ -1,9 +1,10 @@
-import { isId } from "@ai-company/domain";
+import { isId, redactSecrets } from "@ai-company/domain";
 import { isRoomReadonly } from "@ai-company/organization";
 import type { Context } from "hono";
+import { checkFeature, meterToolCall } from "./entitlements";
 import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
-import { readJsonObj } from "./push-queue";
+import { controls } from "./platform-control";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { w2RoomAccess } from "./w2-room-access";
@@ -15,6 +16,8 @@ type Ctx = Context<EnvVars>;
 const RESOURCE_URI_RE = /^kumiro:\/\/rooms\/(room_[0-9a-f]{32})\/(notes|tasks|artifacts)$/;
 const ELICITATION_ID_RE = /^elic_[0-9a-f]{32}$/;
 const MAX_SCHEMA_JSON_BYTES = 16_384;
+const MAX_JSON_BODY_BYTES = 65_536;
+const MAX_RESOURCE_SUBSCRIPTIONS_PER_ROOM = 50;
 
 export interface W2ModernMcpEmployee {
   orgId: string;
@@ -65,6 +68,55 @@ function safeParseJson(raw: string | null): unknown {
   }
 }
 
+function deepRedactStrings(value: unknown, depth = 0): unknown {
+  if (depth > 8) return "[truncated]";
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => deepRedactStrings(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = deepRedactStrings(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function readBoundedJsonBody(
+  c: Ctx,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; reason: "too_large" | "parse_error" | "not_object" }
+> {
+  const declaredLength = c.req.header("content-length");
+  if (declaredLength !== undefined) {
+    const parsedLen = Number(declaredLength);
+    if (!Number.isFinite(parsedLen) || parsedLen > maxBytes) {
+      return { ok: false, reason: "too_large" };
+    }
+  }
+  let rawText: string;
+  try {
+    rawText = await c.req.text();
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+  if (new TextEncoder().encode(rawText).byteLength > maxBytes) {
+    return { ok: false, reason: "too_large" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, reason: "parse_error" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "not_object" };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
+
 async function hasActiveRoomMembership(
   db: D1Database,
   orgId: string,
@@ -102,7 +154,8 @@ export async function tryHandleW2ModernMcpRpc(input: {
     method !== "resources/read" &&
     method !== "resources/subscribe" &&
     method !== "resources/unsubscribe" &&
-    method !== "elicitation/create"
+    method !== "elicitation/create" &&
+    method !== "elicitation/get"
   ) {
     return null;
   }
@@ -112,18 +165,18 @@ export async function tryHandleW2ModernMcpRpc(input: {
     return rpcErr(rpcId, -32001, "Authentication required.", 401, { code: "NOT_AUTHENTICATED" });
   }
 
-  const active = await env.DB.prepare(
-    `SELECT 1 AS ok
-     FROM employees e
-     JOIN organizations o ON o.id = e.org_id
-     WHERE e.id = ? AND e.org_id = ? AND e.status = 'active' AND o.status = 'active'
-       AND NOT EXISTS (
-         SELECT 1 FROM platform_org_controls c WHERE c.org_id = o.id AND c.locked = 1
-       )`,
-  )
-    .bind(employee.employeeId, employee.orgId)
-    .first<{ ok: number }>();
-  if (!active?.ok) {
+  const [active, ctl] = await Promise.all([
+    env.DB.prepare(
+      `SELECT 1 AS ok
+       FROM employees e
+       JOIN organizations o ON o.id = e.org_id
+       WHERE e.id = ? AND e.org_id = ? AND e.status = 'active' AND o.status = 'active'`,
+    )
+      .bind(employee.employeeId, employee.orgId)
+      .first<{ ok: number }>(),
+    controls(env.DB, employee.orgId),
+  ]);
+  if (!active?.ok || ctl.locked) {
     return rpcErr(rpcId, -32001, "Employee or organization is inactive or locked.", 403, {
       code: "FORBIDDEN",
     });
@@ -140,12 +193,43 @@ export async function tryHandleW2ModernMcpRpc(input: {
     );
   }
 
+  const enforceMeter = async (): Promise<Response | null> => {
+    const metered = await meterToolCall(env, employee.orgId);
+    if (!metered.ok) {
+      return rpcErr(rpcId, -32029, "quota_exceeded", 200, {
+        code: "quota_exceeded",
+        plan: metered.plan_code,
+        limit: metered.limit,
+        used: metered.used,
+        reset_at: metered.reset_at,
+      });
+    }
+    return null;
+  };
+
+  const enforceNotesEnabled = async (): Promise<Response | null> => {
+    if (!ctl.memory) {
+      return rpcErr(rpcId, -32001, "Room memory is unavailable.", 403, { code: "FORBIDDEN" });
+    }
+    const locked = await checkFeature(env, employee.orgId, "room_memory");
+    if (locked) {
+      return rpcErr(rpcId, -32001, "Room memory is not included in the workspace plan.", 403, {
+        code: "FORBIDDEN",
+      });
+    }
+    return null;
+  };
+
   const params =
     rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params)
       ? (rpc.params as Record<string, unknown>)
       : {};
 
   if (method === "resources/list") {
+    const meterDenial = await enforceMeter();
+    if (meterDenial) return meterDenial;
+
+    const notesAllowed = ctl.memory && !(await checkFeature(env, employee.orgId, "room_memory"));
     const roomsRes = await env.DB.prepare(
       `SELECT r.id, r.name
        FROM room_memberships m
@@ -158,12 +242,16 @@ export async function tryHandleW2ModernMcpRpc(input: {
       .all<{ id: string; name: string }>();
 
     const resources = (roomsRes.results ?? []).flatMap((room) => [
-      {
-        uri: `kumiro://rooms/${room.id}/notes`,
-        name: `${room.name} Notes`,
-        description: `Active room memory notes for ${room.name}`,
-        mimeType: "application/json",
-      },
+      ...(notesAllowed
+        ? [
+            {
+              uri: `kumiro://rooms/${room.id}/notes`,
+              name: `${room.name} Notes`,
+              description: `Active room memory notes for ${room.name}`,
+              mimeType: "application/json",
+            },
+          ]
+        : []),
       {
         uri: `kumiro://rooms/${room.id}/tasks`,
         name: `${room.name} Tasks`,
@@ -200,6 +288,14 @@ export async function tryHandleW2ModernMcpRpc(input: {
         code: "FORBIDDEN",
       });
     }
+
+    if (kind === "notes") {
+      const notesDenial = await enforceNotesEnabled();
+      if (notesDenial) return notesDenial;
+    }
+
+    const meterDenial = await enforceMeter();
+    if (meterDenial) return meterDenial;
 
     let items: unknown[];
     if (kind === "notes") {
@@ -251,7 +347,7 @@ export async function tryHandleW2ModernMcpRpc(input: {
   if (method === "resources/subscribe" || method === "resources/unsubscribe") {
     const uri = typeof params.uri === "string" ? params.uri.trim() : "";
     const match = RESOURCE_URI_RE.exec(uri);
-    if (!match?.[1]) {
+    if (!match?.[1] || !match[2]) {
       return rpcErr(
         rpcId,
         -32602,
@@ -260,6 +356,7 @@ export async function tryHandleW2ModernMcpRpc(input: {
       );
     }
     const roomId = match[1];
+    const kind = match[2] as "notes" | "tasks" | "artifacts";
     if (!(await hasActiveRoomMembership(env.DB, employee.orgId, roomId, employee.employeeId))) {
       return rpcErr(rpcId, -32001, "Forbidden: no active room membership.", 403, {
         code: "FORBIDDEN",
@@ -267,6 +364,43 @@ export async function tryHandleW2ModernMcpRpc(input: {
     }
 
     if (method === "resources/subscribe") {
+      if (kind === "notes") {
+        const notesDenial = await enforceNotesEnabled();
+        if (notesDenial) return notesDenial;
+      }
+
+      const existingSub = await env.DB.prepare(
+        `SELECT 1 AS ok
+         FROM mcp_resource_subscriptions
+         WHERE org_id = ? AND employee_id = ? AND uri = ?`,
+      )
+        .bind(employee.orgId, employee.employeeId, uri)
+        .first<{ ok: number }>();
+      if (!existingSub?.ok) {
+        const subCount = await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM mcp_resource_subscriptions
+           WHERE org_id = ? AND room_id = ? AND employee_id = ?`,
+        )
+          .bind(employee.orgId, roomId, employee.employeeId)
+          .first<{ cnt: number }>();
+        if ((subCount?.cnt ?? 0) >= MAX_RESOURCE_SUBSCRIPTIONS_PER_ROOM) {
+          return rpcErr(
+            rpcId,
+            -32005,
+            `Subscription limit (${MAX_RESOURCE_SUBSCRIPTIONS_PER_ROOM}) reached for this room.`,
+            429,
+            {
+              code: "SUBSCRIPTION_LIMIT_REACHED",
+              limit: MAX_RESOURCE_SUBSCRIPTIONS_PER_ROOM,
+            },
+          );
+        }
+      }
+
+      const meterDenial = await enforceMeter();
+      if (meterDenial) return meterDenial;
+
       await env.DB.prepare(
         `INSERT INTO mcp_resource_subscriptions (org_id, employee_id, uri, room_id, created_at)
          VALUES (?, ?, ?, ?, ?)
@@ -277,6 +411,9 @@ export async function tryHandleW2ModernMcpRpc(input: {
         .bind(employee.orgId, employee.employeeId, uri, roomId, new Date().toISOString())
         .run();
     } else {
+      const meterDenial = await enforceMeter();
+      if (meterDenial) return meterDenial;
+
       await env.DB.prepare(
         `DELETE FROM mcp_resource_subscriptions
          WHERE org_id = ? AND employee_id = ? AND uri = ?`,
@@ -285,6 +422,95 @@ export async function tryHandleW2ModernMcpRpc(input: {
         .run();
     }
     return rpcOk(rpcId, {});
+  }
+
+  if (method === "elicitation/get") {
+    const elicitationId =
+      typeof params.elicitation_id === "string"
+        ? params.elicitation_id.trim()
+        : typeof params.id === "string"
+          ? params.id.trim()
+          : "";
+    const hasRoomParam = params.room_id !== undefined;
+    const paramRoomId = typeof params.room_id === "string" ? params.room_id.trim() : "";
+    if (!ELICITATION_ID_RE.test(elicitationId) || (hasRoomParam && !isId(paramRoomId, "room"))) {
+      return rpcErr(
+        rpcId,
+        -32602,
+        "Valid elicitation_id (and optional room_id) are required.",
+        400,
+      );
+    }
+
+    if (paramRoomId) {
+      if (
+        !(await hasActiveRoomMembership(env.DB, employee.orgId, paramRoomId, employee.employeeId))
+      ) {
+        return rpcErr(rpcId, -32001, "Forbidden: no active room membership.", 403, {
+          code: "FORBIDDEN",
+        });
+      }
+    }
+
+    const row = await (
+      paramRoomId
+        ? env.DB.prepare(
+            `SELECT id, org_id, room_id, employee_id, prompt, schema_json, status,
+                    response_json, responded_by, created_at, responded_at
+             FROM mcp_elicitations
+             WHERE id = ? AND org_id = ? AND room_id = ?`,
+          ).bind(elicitationId, employee.orgId, paramRoomId)
+        : env.DB.prepare(
+            `SELECT id, org_id, room_id, employee_id, prompt, schema_json, status,
+                    response_json, responded_by, created_at, responded_at
+             FROM mcp_elicitations
+             WHERE id = ? AND org_id = ?`,
+          ).bind(elicitationId, employee.orgId)
+    ).first<{
+      id: string;
+      org_id: string;
+      room_id: string;
+      employee_id: string;
+      prompt: string;
+      schema_json: string;
+      status: string;
+      response_json: string | null;
+      responded_by: string | null;
+      created_at: string;
+      responded_at: string | null;
+    }>();
+
+    if (!row) {
+      return rpcErr(rpcId, -32004, "Elicitation was not found.", 404, { code: "NOT_FOUND" });
+    }
+
+    if (
+      !paramRoomId &&
+      !(await hasActiveRoomMembership(env.DB, employee.orgId, row.room_id, employee.employeeId))
+    ) {
+      return rpcErr(rpcId, -32001, "Forbidden: no active room membership.", 403, {
+        code: "FORBIDDEN",
+      });
+    }
+
+    const meterDenial = await enforceMeter();
+    if (meterDenial) return meterDenial;
+
+    const elicitation = {
+      id: row.id,
+      elicitation_id: row.id,
+      org_id: row.org_id,
+      room_id: row.room_id,
+      employee_id: row.employee_id,
+      prompt: row.prompt,
+      schema: safeParseJson(row.schema_json) ?? {},
+      status: row.status,
+      response: safeParseJson(row.response_json),
+      responded_by: row.responded_by,
+      created_at: row.created_at,
+      responded_at: row.responded_at,
+    };
+    return rpcOk(rpcId, { ...elicitation, elicitation });
   }
 
   // elicitation/create
@@ -306,7 +532,7 @@ export async function tryHandleW2ModernMcpRpc(input: {
       : typeof params.message === "string"
         ? params.message
         : "";
-  const prompt = rawPrompt.trim();
+  const prompt = redactSecrets(rawPrompt.trim());
   if (!isId(roomId, "room") || !prompt || prompt.length > 2000) {
     return rpcErr(rpcId, -32602, "Valid room_id and prompt (1..2000 chars) are required.", 400);
   }
@@ -333,6 +559,9 @@ export async function tryHandleW2ModernMcpRpc(input: {
       code: "FORBIDDEN",
     });
   }
+
+  const meterDenial = await enforceMeter();
+  if (meterDenial) return meterDenial;
 
   const elicitationId = `elic_${randomHex(16)}`;
   const nowIso = new Date().toISOString();
@@ -595,8 +824,20 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
       );
     }
 
-    const body = await readJsonObj(c);
-    if (!body) {
+    const parsedBody = await readBoundedJsonBody(c);
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === "too_large") {
+        return c.json(
+          {
+            error: {
+              code: "PAYLOAD_TOO_LARGE",
+              message: "Request body exceeds 64 KiB limit.",
+              request_id: requestId,
+            },
+          },
+          413,
+        );
+      }
       return c.json(
         {
           error: {
@@ -608,6 +849,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         400,
       );
     }
+    const body = parsedBody.value;
 
     const rawStatus =
       typeof body.status === "string"
@@ -634,7 +876,38 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
       );
     }
 
-    const responseJson = body.response !== undefined ? JSON.stringify(body.response) : null;
+    if (
+      (nextStatus === "answered" && (body.response === undefined || body.response === null)) ||
+      (nextStatus === "rejected" && body.response === null)
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "response must be a non-null JSON value.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    const sanitizedResponse =
+      body.response !== undefined ? deepRedactStrings(body.response) : undefined;
+    const responseJson =
+      sanitizedResponse !== undefined ? (JSON.stringify(sanitizedResponse) ?? null) : null;
+    if (nextStatus === "answered" && responseJson === null) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "response must be a non-null JSON value.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
     if (responseJson && new TextEncoder().encode(responseJson).byteLength > MAX_SCHEMA_JSON_BYTES) {
       return c.json(
         {
@@ -649,10 +922,11 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
     }
 
     const nowIso = new Date().toISOString();
-    const updated = await c.env.DB.prepare(
+    const updatedRow = await c.env.DB.prepare(
       `UPDATE mcp_elicitations
        SET status = ?, response_json = ?, responded_by = ?, responded_at = ?
-       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'`,
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending'
+       RETURNING employee_id`,
     )
       .bind(
         nextStatus,
@@ -663,9 +937,9 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         actor.orgId,
         actor.roomId,
       )
-      .run();
+      .first<{ employee_id: string }>();
 
-    if (updated.meta.changes !== 1) {
+    if (!updatedRow) {
       const existing = await c.env.DB.prepare(
         `SELECT status FROM mcp_elicitations WHERE id = ? AND org_id = ? AND room_id = ?`,
       )
@@ -696,6 +970,23 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
     }
 
     await recordRoomActivity(c.env.DB, actor, `elicitation.${nextStatus}`, elicitationId);
+    try {
+      await c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`).emitSystemEvent({
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        type: `elicitation.${nextStatus}`,
+        data: {
+          elicitation_id: elicitationId,
+          employee_id: updatedRow.employee_id,
+          status: nextStatus,
+          responded_by: actor.actorId,
+          responded_at: nowIso,
+          ...(responseJson !== null ? { response_json: responseJson } : {}),
+        },
+      });
+    } catch {
+      // Best-effort RoomDO wake so waiting agents observe answered elicitations without failing D1 commit.
+    }
 
     return c.json({
       elicitation_id: elicitationId,
@@ -744,6 +1035,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
     const rolesRes = await c.env.DB.prepare(
       `SELECT er.employee_id, r.code, r.name
        FROM employee_roles er
+       JOIN employees e ON e.org_id = er.org_id AND e.id = er.employee_id AND e.status = 'active'
        JOIN roles r ON r.org_id = er.org_id AND r.id = er.role_id
        JOIN room_memberships rm
          ON rm.org_id = er.org_id AND rm.employee_id = er.employee_id
@@ -810,17 +1102,20 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
       return rpcErr(null, -32004, "Room was not found.", 404);
     }
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return rpcErr(null, -32700, "Parse error.", 400);
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
+    const parsedBody = await readBoundedJsonBody(c, MAX_JSON_BODY_BYTES);
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === "too_large") {
+        return rpcErr(null, -32000, "Request body exceeds 64 KiB limit.", 413, {
+          code: "PAYLOAD_TOO_LARGE",
+        });
+      }
+      if (parsedBody.reason === "parse_error") {
+        return rpcErr(null, -32700, "Parse error.", 400);
+      }
       return rpcErr(null, -32600, "Invalid Request.", 400);
     }
 
-    const rpc = body as Record<string, unknown>;
+    const rpc = parsedBody.value;
     const rpcId = typeof rpc.id === "string" || typeof rpc.id === "number" ? rpc.id : null;
     const method = typeof rpc.method === "string" ? rpc.method : "";
     const params =
@@ -841,6 +1136,12 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
     if (!principal.ok) {
       return rpcErr(rpcId, -32001, `${principal.code}: ${principal.message}`, principal.status, {
         code: principal.code,
+      });
+    }
+
+    if ((await controls(c.env.DB, principal.orgId)).locked) {
+      return rpcErr(rpcId, -32001, "FORBIDDEN: Organization is locked.", 403, {
+        code: "FORBIDDEN",
       });
     }
 
@@ -886,23 +1187,27 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         typeof params.contextId === "string"
           ? params.contextId.slice(0, 80)
           : `ctx_${randomHex(8)}`;
-      const parts = Array.isArray(message.parts) ? message.parts : [];
-      const firstText =
+      const sanitizedMessage = deepRedactStrings(message) as Record<string, unknown>;
+      const parts = Array.isArray(sanitizedMessage.parts) ? sanitizedMessage.parts : [];
+      const rawFirstText =
         parts.find(
           (p): p is { text: string } =>
             !!p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string",
-        )?.text ?? (typeof message.text === "string" ? message.text : undefined);
+        )?.text ?? (typeof sanitizedMessage.text === "string" ? sanitizedMessage.text : undefined);
+      const firstText = rawFirstText !== undefined ? redactSecrets(rawFirstText).trim() : undefined;
 
       let linkedTaskId: string | null = null;
       if (firstText) {
-        const created = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({
+        const taskStub = c.env.TASK.getByName(`tasks:${principal.orgId}`);
+        const idempBase = `a2a_${randomHex(10)}`;
+        const created = await taskStub.execute({
           orgId: principal.orgId,
           actorType: principal.actorType,
           actorId: principal.actorId,
-          idempotencyKey: `a2a_${randomHex(10)}`,
+          idempotencyKey: idempBase,
           command: "create",
           taskId: null,
-          assigneeId: null,
+          assigneeId: employeeId,
           title: firstText.slice(0, 120),
           objective: firstText.slice(0, 2000),
           roomId,
@@ -914,8 +1219,50 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
           });
         }
         linkedTaskId = created.taskId;
+
+        const existingTaskRow = await c.env.DB.prepare(
+          `SELECT assignee_id FROM tasks WHERE org_id = ? AND id = ?`,
+        )
+          .bind(principal.orgId, linkedTaskId)
+          .first<{ assignee_id: string | null }>();
+        if (existingTaskRow?.assignee_id !== employeeId) {
+          const assigned = await taskStub.execute({
+            orgId: principal.orgId,
+            actorType: principal.actorType,
+            actorId: principal.actorId,
+            idempotencyKey: `${idempBase}_asg`,
+            command: "assign",
+            taskId: linkedTaskId,
+            assigneeId: employeeId,
+            title: null,
+            objective: null,
+            roomId: null,
+            dependsOn: [],
+          });
+          if (
+            assigned.decision !== "ALLOW" &&
+            principal.actorType === "employee" &&
+            principal.actorId === employeeId
+          ) {
+            await taskStub.claim({
+              orgId: principal.orgId,
+              employeeId,
+              taskId: linkedTaskId,
+              idempotencyKey: `${idempBase}_clm`,
+            });
+          }
+        }
+
+        await c.env.DB.prepare(
+          `INSERT INTO room_board (org_id, room_id, task_id)
+           VALUES (?, ?, ?)
+           ON CONFLICT DO NOTHING`,
+        )
+          .bind(principal.orgId, roomId, linkedTaskId)
+          .run();
       }
 
+      const lastMessageJson = redactSecrets(JSON.stringify(sanitizedMessage));
       const a2aTaskId = `a2a_${randomHex(16)}`;
       await c.env.DB.prepare(
         `INSERT INTO a2a_tasks (
@@ -930,7 +1277,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
           linkedTaskId,
           employeeId,
           contextId,
-          JSON.stringify(message),
+          lastMessageJson,
           nowIso,
           nowIso,
         )
@@ -942,7 +1289,7 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         contextId,
         task_id: linkedTaskId,
         status: { state: "submitted", timestamp: nowIso },
-        history: [message],
+        history: [sanitizedMessage],
       });
     }
 
@@ -996,6 +1343,16 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
       }
 
       if (row.task_id) {
+        const roomTask = await c.env.DB.prepare(
+          `SELECT id FROM tasks WHERE org_id = ? AND id = ? AND room_id = ?`,
+        )
+          .bind(principal.orgId, row.task_id, roomId)
+          .first<{ id: string }>();
+        if (!roomTask) {
+          return rpcErr(rpcId, -32004, "Linked task does not belong to this room.", 404, {
+            code: "NOT_FOUND",
+          });
+        }
         const canceled = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({
           orgId: principal.orgId,
           actorType: principal.actorType,

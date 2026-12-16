@@ -9,10 +9,12 @@ type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
 
 const DOC_ID_RE = /^doc_[0-9a-f]{32}$/;
+const CURSOR_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const CURSOR_STATUSES = new Set(["viewing", "editing", "idle"]);
 const MAX_TITLE_CHARS = 200;
 const MAX_INITIAL_TEXT_CHARS = 500_000;
 const MAX_UPDATE_B64_CHARS = 1_000_000;
+const MAX_CURSOR_OFFSET = 1_000_000;
 
 interface CollabDocRow {
   id: string;
@@ -59,6 +61,12 @@ interface CollabSnapshotRow {
 
 function makeCollabId(prefix: "doc" | "snap"): string {
   return `${prefix}_${crypto.randomUUID().replaceAll("-", "")}`;
+}
+
+function collabSyncErrStatus(reason: string): 400 | 404 | 413 {
+  if (reason === "TENANT_MISMATCH") return 404;
+  if (reason === "PAYLOAD_TOO_LARGE") return 413;
+  return 400;
 }
 
 function jsonErr(
@@ -190,7 +198,7 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
           `initial_text must be a string up to ${MAX_INITIAL_TEXT_CHARS} characters.`,
         );
       }
-      initialText = body.initial_text;
+      initialText = redactSecrets(body.initial_text);
     }
 
     const docId = makeCollabId("doc");
@@ -202,55 +210,57 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
       initialText,
     });
     if (!synced.ok) {
-      const status = synced.reason === "TENANT_MISMATCH" ? 404 : 400;
-      return jsonErr(c, status, synced.reason, "Failed to initialize CRDT document.");
+      return jsonErr(
+        c,
+        collabSyncErrStatus(synced.reason),
+        synced.reason,
+        "Failed to initialize CRDT document.",
+      );
     }
 
     const nowIso = new Date().toISOString();
     const snapId = makeCollabId("snap");
+    const safePlainText = redactSecrets(synced.plainText);
 
-    await c.env.DB.prepare(
-      `INSERT INTO w3_collab_documents (
-         id, org_id, room_id, title, yjs_state_b64, yjs_sv_b64, plain_text,
-         version, updated_by_type, updated_by_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO w3_collab_documents (
+           id, org_id, room_id, title, yjs_state_b64, yjs_sv_b64, plain_text,
+           version, updated_by_type, updated_by_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
         docId,
         actor.orgId,
         actor.roomId,
         title,
         synced.yjsStateB64,
         synced.stateVectorB64,
-        synced.plainText,
+        safePlainText,
         synced.version,
         actor.actorType,
         actor.actorId,
         nowIso,
         nowIso,
-      )
-      .run();
-
-    await c.env.DB.prepare(
-      `INSERT INTO w3_collab_snapshots (
-         id, doc_id, org_id, room_id, version, yjs_state_b64, plain_text,
-         actor_type, actor_id, restored_from_version, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(doc_id, version) DO NOTHING`,
-    )
-      .bind(
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO w3_collab_snapshots (
+           id, doc_id, org_id, room_id, version, yjs_state_b64, plain_text,
+           actor_type, actor_id, restored_from_version, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(doc_id, version) DO NOTHING`,
+      ).bind(
         snapId,
         docId,
         actor.orgId,
         actor.roomId,
         synced.version,
         synced.yjsStateB64,
-        synced.plainText,
+        safePlainText,
         actor.actorType,
         actor.actorId,
         nowIso,
-      )
-      .run();
+      ),
+    ]);
 
     await recordRoomActivity(c.env.DB, actor, "collab.doc.created", docId);
 
@@ -375,7 +385,7 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
       }
       textDelta = {
         index: td.index,
-        ...(typeof td.insert === "string" ? { insert: td.insert } : {}),
+        ...(typeof td.insert === "string" ? { insert: redactSecrets(td.insert) } : {}),
         ...(typeof td.delete_count === "number" ? { deleteCount: td.delete_count } : {}),
       };
     }
@@ -389,18 +399,27 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
       roomId: actor.roomId,
       docId: doc.id,
       operation: "sync",
+      seedYjsStateB64: doc.yjs_state_b64,
+      seedVersion: doc.version,
       ...(updateB64 !== undefined ? { updateB64 } : {}),
       ...(textDelta !== undefined ? { textDelta } : {}),
     });
 
     if (!synced.ok) {
-      const status = synced.reason === "TENANT_MISMATCH" ? 404 : 400;
-      return jsonErr(c, status, synced.reason, "Failed to apply CRDT update.");
+      return jsonErr(
+        c,
+        collabSyncErrStatus(synced.reason),
+        synced.reason,
+        "Failed to apply CRDT update.",
+      );
     }
 
     const nowIso = new Date().toISOString();
-    const updatedDoc =
-      (await c.env.DB.prepare(
+    const snapId = makeCollabId("snap");
+    const safePlainText = redactSecrets(synced.plainText);
+
+    await c.env.DB.batch([
+      c.env.DB.prepare(
         `UPDATE w3_collab_documents
          SET yjs_state_b64 = ?,
              yjs_sv_b64 = ?,
@@ -409,51 +428,48 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
              updated_by_type = ?,
              updated_by_id = ?,
              updated_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ? AND version < ?
-         RETURNING *`,
-      )
-        .bind(
-          synced.yjsStateB64,
-          synced.stateVectorB64,
-          synced.plainText,
-          synced.version,
-          actor.actorType,
-          actor.actorId,
-          nowIso,
-          doc.id,
-          actor.orgId,
-          actor.roomId,
-          synced.version,
-        )
-        .first<CollabDocRow>()) ?? (await loadDoc(c.env.DB, actor.orgId, actor.roomId, doc.id));
-
-    const snapId = makeCollabId("snap");
-    await c.env.DB.prepare(
-      `INSERT INTO w3_collab_snapshots (
-         id, doc_id, org_id, room_id, version, yjs_state_b64, plain_text,
-         actor_type, actor_id, restored_from_version, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(doc_id, version) DO NOTHING`,
-    )
-      .bind(
+         WHERE id = ? AND org_id = ? AND room_id = ? AND version < ?`,
+      ).bind(
+        synced.yjsStateB64,
+        synced.stateVectorB64,
+        safePlainText,
+        synced.version,
+        actor.actorType,
+        actor.actorId,
+        nowIso,
+        doc.id,
+        actor.orgId,
+        actor.roomId,
+        synced.version,
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO w3_collab_snapshots (
+           id, doc_id, org_id, room_id, version, yjs_state_b64, plain_text,
+           actor_type, actor_id, restored_from_version, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(doc_id, version) DO NOTHING`,
+      ).bind(
         snapId,
         doc.id,
         actor.orgId,
         actor.roomId,
         synced.version,
         synced.yjsStateB64,
-        synced.plainText,
+        safePlainText,
         actor.actorType,
         actor.actorId,
         nowIso,
-      )
-      .run();
+      ),
+    ]);
 
-    const snapRow = await c.env.DB.prepare(
-      `SELECT * FROM w3_collab_snapshots WHERE doc_id = ? AND org_id = ? AND room_id = ? AND version = ?`,
-    )
-      .bind(doc.id, actor.orgId, actor.roomId, synced.version)
-      .first<CollabSnapshotRow>();
+    const [updatedDoc, snapRow] = await Promise.all([
+      loadDoc(c.env.DB, actor.orgId, actor.roomId, doc.id),
+      c.env.DB.prepare(
+        `SELECT * FROM w3_collab_snapshots WHERE doc_id = ? AND org_id = ? AND room_id = ? AND version = ?`,
+      )
+        .bind(doc.id, actor.orgId, actor.roomId, synced.version)
+        .first<CollabSnapshotRow>(),
+    ]);
 
     return c.json({
       doc: updatedDoc ? serializeDoc(updatedDoc) : null,
@@ -476,13 +492,33 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
     }
 
     const anchor = body.anchor === undefined ? 0 : body.anchor;
-    if (typeof anchor !== "number" || !Number.isSafeInteger(anchor) || anchor < 0) {
-      return jsonErr(c, 400, "INVALID_INPUT", "anchor must be a non-negative integer.");
+    if (
+      typeof anchor !== "number" ||
+      !Number.isSafeInteger(anchor) ||
+      anchor < 0 ||
+      anchor > MAX_CURSOR_OFFSET
+    ) {
+      return jsonErr(
+        c,
+        400,
+        "INVALID_INPUT",
+        `anchor must be an integer between 0 and ${MAX_CURSOR_OFFSET}.`,
+      );
     }
 
     const head = body.head === undefined ? anchor : body.head;
-    if (typeof head !== "number" || !Number.isSafeInteger(head) || head < 0) {
-      return jsonErr(c, 400, "INVALID_INPUT", "head must be a non-negative integer.");
+    if (
+      typeof head !== "number" ||
+      !Number.isSafeInteger(head) ||
+      head < 0 ||
+      head > MAX_CURSOR_OFFSET
+    ) {
+      return jsonErr(
+        c,
+        400,
+        "INVALID_INPUT",
+        `head must be an integer between 0 and ${MAX_CURSOR_OFFSET}.`,
+      );
     }
 
     const color =
@@ -491,8 +527,8 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
         : typeof body.color === "string"
           ? body.color.trim()
           : "";
-    if (!color || color.length > 32) {
-      return jsonErr(c, 400, "INVALID_INPUT", "color must be a string up to 32 characters.");
+    if (!CURSOR_COLOR_RE.test(color)) {
+      return jsonErr(c, 400, "INVALID_INPUT", "color must be a 6-digit hex color (#RRGGBB).");
     }
 
     const status = body.status === undefined ? "editing" : body.status;
@@ -606,16 +642,25 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
       roomId: actor.roomId,
       docId: doc.id,
       operation: "restore",
-      replaceText: targetSnap.plain_text,
+      seedYjsStateB64: doc.yjs_state_b64,
+      seedVersion: doc.version,
+      replaceText: redactSecrets(targetSnap.plain_text),
     });
     if (!synced.ok) {
-      const status = synced.reason === "TENANT_MISMATCH" ? 404 : 400;
-      return jsonErr(c, status, synced.reason, "Failed to restore document snapshot.");
+      return jsonErr(
+        c,
+        collabSyncErrStatus(synced.reason),
+        synced.reason,
+        "Failed to restore document snapshot.",
+      );
     }
 
     const nowIso = new Date().toISOString();
-    const updatedDoc =
-      (await c.env.DB.prepare(
+    const snapId = makeCollabId("snap");
+    const safePlainText = redactSecrets(synced.plainText);
+
+    await c.env.DB.batch([
+      c.env.DB.prepare(
         `UPDATE w3_collab_documents
          SET yjs_state_b64 = ?,
              yjs_sv_b64 = ?,
@@ -624,54 +669,51 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
              updated_by_type = ?,
              updated_by_id = ?,
              updated_at = ?
-         WHERE id = ? AND org_id = ? AND room_id = ? AND version < ?
-         RETURNING *`,
-      )
-        .bind(
-          synced.yjsStateB64,
-          synced.stateVectorB64,
-          synced.plainText,
-          synced.version,
-          actor.actorType,
-          actor.actorId,
-          nowIso,
-          doc.id,
-          actor.orgId,
-          actor.roomId,
-          synced.version,
-        )
-        .first<CollabDocRow>()) ?? (await loadDoc(c.env.DB, actor.orgId, actor.roomId, doc.id));
-
-    const snapId = makeCollabId("snap");
-    await c.env.DB.prepare(
-      `INSERT INTO w3_collab_snapshots (
-         id, doc_id, org_id, room_id, version, yjs_state_b64, plain_text,
-         actor_type, actor_id, restored_from_version, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(doc_id, version) DO NOTHING`,
-    )
-      .bind(
+         WHERE id = ? AND org_id = ? AND room_id = ? AND version < ?`,
+      ).bind(
+        synced.yjsStateB64,
+        synced.stateVectorB64,
+        safePlainText,
+        synced.version,
+        actor.actorType,
+        actor.actorId,
+        nowIso,
+        doc.id,
+        actor.orgId,
+        actor.roomId,
+        synced.version,
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO w3_collab_snapshots (
+           id, doc_id, org_id, room_id, version, yjs_state_b64, plain_text,
+           actor_type, actor_id, restored_from_version, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(doc_id, version) DO NOTHING`,
+      ).bind(
         snapId,
         doc.id,
         actor.orgId,
         actor.roomId,
         synced.version,
         synced.yjsStateB64,
-        synced.plainText,
+        safePlainText,
         actor.actorType,
         actor.actorId,
         version,
         nowIso,
-      )
-      .run();
+      ),
+    ]);
 
     await recordRoomActivity(c.env.DB, actor, "collab.doc.restored", doc.id);
 
-    const newSnap = await c.env.DB.prepare(
-      `SELECT * FROM w3_collab_snapshots WHERE doc_id = ? AND org_id = ? AND room_id = ? AND version = ?`,
-    )
-      .bind(doc.id, actor.orgId, actor.roomId, synced.version)
-      .first<CollabSnapshotRow>();
+    const [updatedDoc, newSnap] = await Promise.all([
+      loadDoc(c.env.DB, actor.orgId, actor.roomId, doc.id),
+      c.env.DB.prepare(
+        `SELECT * FROM w3_collab_snapshots WHERE doc_id = ? AND org_id = ? AND room_id = ? AND version = ?`,
+      )
+        .bind(doc.id, actor.orgId, actor.roomId, synced.version)
+        .first<CollabSnapshotRow>(),
+    ]);
 
     return c.json({
       doc: updatedDoc ? serializeDoc(updatedDoc) : null,

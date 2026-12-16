@@ -59,6 +59,7 @@ import {
 import { readW6Text } from "../api/w6";
 import { KumiroLogoMark, KumiroWordmark } from "../shared/brand";
 import {
+  BRAND_URLS,
   CONSOLE_URL,
   isW4GalleryEnabled,
   isW4PacksEnabled,
@@ -66,9 +67,11 @@ import {
   isW5MarketplaceEnabled,
   isW6ConsoleV2Enabled,
   isW6PackOnboardingEnabled,
+  isW6PwaPushEnabled,
 } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { PageTransition } from "../shared/motion/PageTransition";
+import { registerKumiroServiceWorker } from "../shared/pwa";
 import "../shared/task-board.css";
 import { useTheme } from "../shared/theme";
 import { Badge, KeyboardShortcutsModal, Modal, SkeletonRows, useToast } from "../shared/ui";
@@ -90,6 +93,19 @@ export function useConsole(): ConsoleContextValue {
   const ctx = useContext(ConsoleContext);
   if (!ctx) throw new Error("useConsole must be used inside ConsoleLayout");
   return ctx;
+}
+
+function deriveUserInitials(displayName?: string | null): string {
+  const trimmed = (displayName ?? "").trim();
+  if (!trimmed) return "KM";
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    const first = Array.from(parts[0]!)[0] ?? "";
+    const last = Array.from(parts[parts.length - 1]!)[0] ?? "";
+    const pair = `${first}${last}`.toUpperCase();
+    if (pair) return pair;
+  }
+  return Array.from(trimmed).slice(0, 2).join("").toUpperCase() || "KM";
 }
 
 export function ConsoleLayout({ children }: { children?: ReactNode }) {
@@ -118,6 +134,12 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [newRoomName, setNewRoomName] = useState("");
+  const [creatingRoom, setCreatingRoom] = useState(false);
+
+  useEffect(() => {
+    if (!isW6PwaPushEnabled()) return;
+    void registerKumiroServiceWorker();
+  }, []);
 
   const syncSession = useCallback(async () => {
     const s = await getSession();
@@ -215,13 +237,24 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
 
   const handleCreateRoom = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !newRoomName.trim()) return;
-    const created = await createRoom(orgId, newRoomName.trim());
-    setNewRoomName("");
-    setNewRoomOpen(false);
-    await refreshRooms();
-    pushToast({ tone: "success", title: `Created #${created.name}` });
-    void navigate(`${CONSOLE_URL}/rooms/${created.id}`);
+    if (!orgId || !newRoomName.trim() || creatingRoom) return;
+    setCreatingRoom(true);
+    try {
+      const created = await createRoom(orgId, newRoomName.trim());
+      setNewRoomName("");
+      setNewRoomOpen(false);
+      await refreshRooms();
+      pushToast({ tone: "success", title: `Created #${created.name}` });
+      void navigate(`${CONSOLE_URL}/rooms/${created.id}`);
+    } catch (err: unknown) {
+      pushToast({
+        tone: "error",
+        title: "Could not create room",
+        description: err instanceof Error ? err.message : "Please try again.",
+      });
+    } finally {
+      setCreatingRoom(false);
+    }
   };
 
   const handleSignOut = async () => {
@@ -244,6 +277,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   );
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const userInitials = useMemo(() => deriveUserInitials(user?.display_name), [user?.display_name]);
 
   const navItems = [
     {
@@ -413,7 +447,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         label: "View Landing Page",
         keywords: "marketing home landing",
         group: "Marketing",
-        to: "/",
+        to: "",
+        action: () => window.location.assign(BRAND_URLS.SITE_URL || "/"),
       },
     ];
     const q = paletteQuery.trim().toLowerCase();
@@ -754,7 +789,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                   className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--k-text)] sm:min-h-[36px]"
                 >
                   <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--k-violet-soft)] font-mono text-[11px] font-semibold text-[var(--k-violet)]">
-                    WO
+                    {userInitials}
                   </span>
                   <span className="hidden max-w-[100px] truncate sm:inline">
                     {user?.display_name}
@@ -916,10 +951,11 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             </button>
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+              disabled={creatingRoom}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
             >
               <ShieldCheck className="h-4 w-4" />
-              Create room
+              <span>{creatingRoom ? "Creating…" : "Create room"}</span>
             </button>
           </div>
         </form>

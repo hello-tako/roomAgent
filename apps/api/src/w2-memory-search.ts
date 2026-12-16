@@ -39,6 +39,22 @@ export function normalizeMemoryTag(raw: string): string | null {
   return TAG_RE.test(tag) ? tag : null;
 }
 
+/** Slices a UTF-8 string to at most `maxBytes` bytes on a valid UTF-8 code-point boundary. */
+export function sliceUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0 || input.length === 0) {
+    return "";
+  }
+  const bytes = new TextEncoder().encode(input);
+  if (bytes.length <= maxBytes) {
+    return input;
+  }
+  let end = maxBytes;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return new TextDecoder().decode(bytes.subarray(0, end));
+}
+
 /** Searches active room_memory rows using FTS5 trigram (>=3 chars) or escaped LIKE, plus optional tag and kind filters. */
 export async function searchRoomMemoryWithFilters(
   db: D1Database,
@@ -354,7 +370,7 @@ export function registerW2MemorySearchRoutes(app: ApiApp): void {
           actorType: actor.actorType,
           actorId: actor.actorId,
           kind: "summary",
-          body: `${title}: ${summary}`.slice(0, 4000),
+          body: sliceUtf8Bytes(`${title}: ${summary}`, 4000),
           idempotencyKey: `milestone_${milestoneId}`,
         });
         if (noted.decision === "ALLOW" && noted.id) {

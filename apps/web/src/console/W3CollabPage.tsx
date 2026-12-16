@@ -24,12 +24,14 @@ import {
   Share2,
   ShieldOff,
   Sparkles,
+  Upload,
   User,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { errorText } from "../api/kumiro";
+import { apiHref } from "../api/origin";
 import {
   addArtifactComment,
   createArtifactShare,
@@ -37,9 +39,11 @@ import {
   createRichArtifact,
   createThread,
   downloadArtifactExport,
+  downloadArtifactMedia,
   getCollabDoc,
   getRichArtifact,
   getThread,
+  hasExplicitCursors,
   isFeatureDisabledError,
   listArtifactShares,
   listCollabDocs,
@@ -54,6 +58,7 @@ import {
   summarizeThread,
   syncCollabDoc,
   updateCollabCursor,
+  uploadArtifactMedia,
   type ArtifactCommentAnchorKind,
   type ArtifactCommentRecord,
   type ArtifactExportFormat,
@@ -153,6 +158,43 @@ function reviewLabel(status: ArtifactReviewStatus): string {
     case "published":
       return "Published";
   }
+}
+
+function canPerformReviewAction(
+  status: ArtifactReviewStatus,
+  action: ArtifactReviewAction,
+): boolean {
+  switch (action) {
+    case "submit_review":
+      return status === "draft" || status === "changes_requested";
+    case "request_changes":
+      return status === "in_review";
+    case "approve":
+      return status === "in_review";
+    case "publish":
+      return status === "approved";
+  }
+}
+
+function resolveShareUrl(sharePath: string): string {
+  const href = apiHref(sharePath);
+  const baseOrigin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "http://localhost";
+  try {
+    return new URL(href, baseOrigin).href;
+  } catch {
+    return href;
+  }
+}
+
+function isShareExpired(shr: ExternalShareRecord): boolean {
+  return (
+    !shr.revoked_at &&
+    Number.isFinite(Date.parse(shr.expires_at)) &&
+    Date.parse(shr.expires_at) <= Date.now()
+  );
 }
 
 function kindIcon(kind: RichArtifactKind) {
@@ -262,6 +304,91 @@ function colName(index: number): string {
 
 const MAX_UI_SHEET_RANGE_CELLS = 500;
 const MAX_UI_SHEET_EVAL_STEPS = 2_000;
+const SHEET_ERROR_CODES = new Set(["#CYCLE!", "#ERROR!", "#DIV/0!", "#VALUE!"]);
+const SUPPORTED_SHEET_FUNCTIONS = new Set(["SUM", "AVG", "AVERAGE", "MIN", "MAX", "COUNT"]);
+
+function isSheetErrorCode(value: string): boolean {
+  return SHEET_ERROR_CODES.has(value);
+}
+
+function formatSheetNumber(n: number): string {
+  if (!Number.isFinite(n)) return "#ERROR!";
+  if (Object.is(n, -0) || n === 0) return "0";
+  if (Number.isInteger(n)) return String(n);
+  if (Math.abs(n) >= 1e-9 && Math.abs(n) < 1e15) {
+    return String(Number(n.toFixed(10)));
+  }
+  return String(n);
+}
+
+type SheetLexeme =
+  | { type: "number"; value: number }
+  | { type: "op"; value: "+" | "-" | "*" | "/" }
+  | { type: "lparen" | "rparen" | "comma" | "colon" }
+  | { type: "cell"; value: string }
+  | { type: "ident"; value: string };
+
+type SheetEvalResult = { ok: true; value: number } | { ok: false; error: string };
+
+function tokenizeSheetFormula(expr: string): SheetLexeme[] | null {
+  const tokens: SheetLexeme[] = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i]!;
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ type: "lparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ type: "rparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      tokens.push({ type: "comma" });
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      tokens.push({ type: "colon" });
+      i += 1;
+      continue;
+    }
+    if (ch === "+" || ch === "-" || ch === "*" || ch === "/") {
+      tokens.push({ type: "op", value: ch });
+      i += 1;
+      continue;
+    }
+    const rest = expr.slice(i);
+    const numMatch = /^(?:\d+(?:\.\d+)?|\.\d+)/.exec(rest);
+    if (numMatch) {
+      const parsed = Number(numMatch[0]);
+      if (!Number.isFinite(parsed)) return null;
+      tokens.push({ type: "number", value: parsed });
+      i += numMatch[0].length;
+      continue;
+    }
+    const cellMatch = /^\$?([A-Za-z]+)\$?(\d+)(?![A-Za-z0-9_(])/.exec(rest);
+    if (cellMatch && cellMatch[1] && cellMatch[2]) {
+      tokens.push({ type: "cell", value: `${cellMatch[1].toUpperCase()}${cellMatch[2]}` });
+      i += cellMatch[0].length;
+      continue;
+    }
+    const identMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest);
+    if (identMatch) {
+      tokens.push({ type: "ident", value: identMatch[0].toUpperCase() });
+      i += identMatch[0].length;
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
 
 function expandRangeValues(
   startRef: string,
@@ -270,24 +397,31 @@ function expandRangeValues(
   visited: Set<string>,
   memo: Map<string, string>,
   evalState: { steps: number },
-): number[] {
+): { ok: true; values: number[] } | { ok: false; error: string } {
   const start = parseCellCoord(startRef);
   const end = parseCellCoord(endRef);
-  if (!start || !end) return [];
+  if (!start || !end) return { ok: false, error: "#ERROR!" };
   const rowSpan = Math.abs(end.row - start.row) + 1;
   const colSpan = Math.abs(end.col - start.col) + 1;
   if (rowSpan * colSpan > MAX_UI_SHEET_RANGE_CELLS) {
-    return [];
+    return { ok: false, error: "#ERROR!" };
   }
   const nums: number[] = [];
   for (let r = Math.min(start.row, end.row); r <= Math.max(start.row, end.row); r++) {
     for (let c = Math.min(start.col, end.col); c <= Math.max(start.col, end.col); c++) {
       const key = `${colName(c)}${r + 1}`;
-      const val = Number(evaluateSheetCell(key, cells, visited, memo, evalState));
-      if (Number.isFinite(val)) nums.push(val);
+      const evaluated = evaluateSheetCell(key, cells, visited, memo, evalState);
+      if (isSheetErrorCode(evaluated)) {
+        return { ok: false, error: evaluated };
+      }
+      if (evaluated === "") continue;
+      const val = Number(evaluated);
+      if (Number.isFinite(val)) {
+        nums.push(val);
+      }
     }
   }
-  return nums;
+  return { ok: true, values: nums };
 }
 
 export function evaluateSheetCell(
@@ -297,91 +431,283 @@ export function evaluateSheetCell(
   memo = new Map<string, string>(),
   evalState: { steps: number } = { steps: 0 },
 ): string {
-  const cached = memo.get(cellKey);
+  const normalizedKey = cellKey.trim().toUpperCase();
+  if (visited.has(normalizedKey)) return "#CYCLE!";
+  const cached = memo.get(normalizedKey);
   if (cached !== undefined) return cached;
+
   evalState.steps += 1;
-  if (evalState.steps > MAX_UI_SHEET_EVAL_STEPS) return "#LIMIT";
-  const raw = cells[cellKey];
+  if (evalState.steps > MAX_UI_SHEET_EVAL_STEPS) return "#ERROR!";
+
+  const raw = cells[normalizedKey] ?? cells[cellKey];
   if (raw === undefined || raw === null) return "";
-  if (typeof raw === "number") return String(raw);
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? formatSheetNumber(raw) : "#ERROR!";
+  }
   const text = String(raw).trim();
   if (!text.startsWith("=")) return text;
-  if (visited.has(cellKey)) return "#CYCLE";
-  const nextVisited = new Set(visited);
-  nextVisited.add(cellKey);
 
-  let out = text;
-  const fnMatch = /^=(SUM|AVG|MIN|MAX)\(([A-Z]+\d+):([A-Z]+\d+)\)$/i.exec(text);
-  if (fnMatch && fnMatch[1] && fnMatch[2] && fnMatch[3]) {
-    const fn = fnMatch[1].toUpperCase();
-    const values = expandRangeValues(fnMatch[2], fnMatch[3], cells, nextVisited, memo, evalState);
-    if (values.length === 0) out = "0";
-    else if (fn === "SUM") out = String(values.reduce((a, b) => a + b, 0));
-    else if (fn === "AVG") out = (values.reduce((a, b) => a + b, 0) / values.length).toFixed(2);
-    else if (fn === "MIN") out = String(Math.min(...values));
-    else if (fn === "MAX") out = String(Math.max(...values));
-    memo.set(cellKey, out);
-    return out;
+  const expr = text.slice(1).trim();
+  if (!expr) {
+    memo.set(normalizedKey, "#ERROR!");
+    return "#ERROR!";
   }
 
-  const binMatch = /^=([A-Z]+\d+|\d+(?:\.\d+)?)\s*([+\-*/])\s*([A-Z]+\d+|\d+(?:\.\d+)?)$/i.exec(
-    text,
-  );
-  if (binMatch && binMatch[1] && binMatch[2] && binMatch[3]) {
-    const resolveOperand = (op: string): number => {
-      if (/^[A-Z]+\d+$/i.test(op)) {
-        return Number(evaluateSheetCell(op.toUpperCase(), cells, nextVisited, memo, evalState));
-      }
-      return Number(op);
-    };
-    const left = resolveOperand(binMatch[1]);
-    const right = resolveOperand(binMatch[3]);
-    if (!Number.isFinite(left) || !Number.isFinite(right)) {
-      out = "#ERR";
-    } else {
-      switch (binMatch[2]) {
-        case "+":
-          out = String(left + right);
-          break;
-        case "-":
-          out = String(left - right);
-          break;
-        case "*":
-          out = String(left * right);
-          break;
-        case "/":
-          out = right === 0 ? "#DIV/0" : String(left / right);
-          break;
+  const tokens = tokenizeSheetFormula(expr);
+  if (!tokens || tokens.length === 0) {
+    memo.set(normalizedKey, "#ERROR!");
+    return "#ERROR!";
+  }
+
+  const nextVisited = new Set(visited);
+  nextVisited.add(normalizedKey);
+
+  let pos = 0;
+  const peek = (offset = 0): SheetLexeme | undefined => tokens[pos + offset];
+  const consume = (): SheetLexeme => {
+    const tok = tokens[pos]!;
+    pos += 1;
+    return tok;
+  };
+
+  const parseExpression = (): SheetEvalResult => {
+    let left = parseTerm();
+    if (!left.ok) return left;
+    while (true) {
+      const next = peek();
+      if (next?.type !== "op" || (next.value !== "+" && next.value !== "-")) break;
+      const op = next.value;
+      consume();
+      const right = parseTerm();
+      if (!right.ok) return right;
+      left = {
+        ok: true,
+        value: op === "+" ? left.value + right.value : left.value - right.value,
+      };
+    }
+    return left;
+  };
+
+  const parseTerm = (): SheetEvalResult => {
+    let left = parseUnary();
+    if (!left.ok) return left;
+    while (true) {
+      const next = peek();
+      if (next?.type !== "op" || (next.value !== "*" && next.value !== "/")) break;
+      const op = next.value;
+      consume();
+      const right = parseUnary();
+      if (!right.ok) return right;
+      if (op === "/") {
+        if (right.value === 0) return { ok: false, error: "#DIV/0!" };
+        left = { ok: true, value: left.value / right.value };
+      } else {
+        left = { ok: true, value: left.value * right.value };
       }
     }
-  }
+    return left;
+  };
 
-  memo.set(cellKey, out);
+  const parseUnary = (): SheetEvalResult => {
+    const next = peek();
+    if (next?.type === "op" && (next.value === "-" || next.value === "+")) {
+      consume();
+      const operand = parseUnary();
+      if (!operand.ok) return operand;
+      return { ok: true, value: next.value === "-" ? -operand.value : operand.value };
+    }
+    return parsePrimary();
+  };
+
+  const parseFunctionCall = (fnName: string): SheetEvalResult => {
+    consume(); // consume "("
+    if (!SUPPORTED_SHEET_FUNCTIONS.has(fnName)) {
+      return { ok: false, error: "#ERROR!" };
+    }
+    if (peek()?.type === "rparen") {
+      return { ok: false, error: "#ERROR!" };
+    }
+
+    const values: number[] = [];
+    while (true) {
+      const first = peek();
+      const second = peek(1);
+      if (first?.type === "cell" && second?.type === "colon") {
+        const startLexeme = consume() as { type: "cell"; value: string };
+        consume(); // ":"
+        const endLexeme = peek();
+        if (endLexeme?.type !== "cell") {
+          return { ok: false, error: "#ERROR!" };
+        }
+        consume();
+        const afterRange = peek();
+        if (afterRange?.type !== "comma" && afterRange?.type !== "rparen") {
+          return { ok: false, error: "#ERROR!" };
+        }
+        const rangeRes = expandRangeValues(
+          startLexeme.value,
+          endLexeme.value,
+          cells,
+          nextVisited,
+          memo,
+          evalState,
+        );
+        if (!rangeRes.ok) return rangeRes;
+        values.push(...rangeRes.values);
+      } else if (
+        first?.type === "cell" &&
+        (second?.type === "comma" || second?.type === "rparen")
+      ) {
+        const cellTok = consume() as { type: "cell"; value: string };
+        if (!parseCellCoord(cellTok.value)) {
+          return { ok: false, error: "#ERROR!" };
+        }
+        const evaluated = evaluateSheetCell(cellTok.value, cells, nextVisited, memo, evalState);
+        if (isSheetErrorCode(evaluated)) {
+          return { ok: false, error: evaluated };
+        }
+        if (evaluated !== "") {
+          const num = Number(evaluated);
+          if (Number.isFinite(num)) {
+            values.push(num);
+          }
+        }
+      } else {
+        const argRes = parseExpression();
+        if (!argRes.ok) return argRes;
+        values.push(argRes.value);
+      }
+
+      if (peek()?.type === "comma") {
+        consume();
+        if (peek()?.type === "rparen" || !peek()) {
+          return { ok: false, error: "#ERROR!" };
+        }
+        continue;
+      }
+      break;
+    }
+
+    if (peek()?.type !== "rparen") {
+      return { ok: false, error: "#ERROR!" };
+    }
+    consume();
+
+    switch (fnName) {
+      case "COUNT":
+        return { ok: true, value: values.length };
+      case "SUM":
+        return { ok: true, value: values.reduce((a, b) => a + b, 0) };
+      case "AVG":
+      case "AVERAGE":
+        if (values.length === 0) return { ok: false, error: "#DIV/0!" };
+        return { ok: true, value: values.reduce((a, b) => a + b, 0) / values.length };
+      case "MIN":
+        return { ok: true, value: values.length === 0 ? 0 : Math.min(...values) };
+      case "MAX":
+        return { ok: true, value: values.length === 0 ? 0 : Math.max(...values) };
+      default:
+        return { ok: false, error: "#ERROR!" };
+    }
+  };
+
+  const parsePrimary = (): SheetEvalResult => {
+    const tok = peek();
+    if (!tok) return { ok: false, error: "#ERROR!" };
+
+    if (tok.type === "number") {
+      consume();
+      return { ok: true, value: tok.value };
+    }
+
+    if (tok.type === "lparen") {
+      consume();
+      const inner = parseExpression();
+      if (!inner.ok) return inner;
+      if (peek()?.type !== "rparen") {
+        return { ok: false, error: "#ERROR!" };
+      }
+      consume();
+      return inner;
+    }
+
+    if ((tok.type === "ident" || tok.type === "cell") && peek(1)?.type === "lparen") {
+      consume();
+      return parseFunctionCall(tok.value);
+    }
+
+    if (tok.type === "cell") {
+      consume();
+      if (!parseCellCoord(tok.value)) {
+        return { ok: false, error: "#ERROR!" };
+      }
+      const evaluated = evaluateSheetCell(tok.value, cells, nextVisited, memo, evalState);
+      if (isSheetErrorCode(evaluated)) {
+        return { ok: false, error: evaluated };
+      }
+      if (evaluated === "") {
+        return { ok: true, value: 0 };
+      }
+      const num = Number(evaluated);
+      if (!Number.isFinite(num)) {
+        return { ok: false, error: "#VALUE!" };
+      }
+      return { ok: true, value: num };
+    }
+
+    return { ok: false, error: "#ERROR!" };
+  };
+
+  const result = parseExpression();
+  const out = !result.ok
+    ? result.error
+    : pos !== tokens.length
+      ? "#ERROR!"
+      : formatSheetNumber(result.value);
+
+  memo.set(normalizedKey, out);
   return out;
 }
 
 function RichArtifactPreview({
   artifact,
+  linkedDocPlainText,
   showFormulas,
   onToggleFormulas,
+  uploadingMedia = false,
+  onUploadMedia,
+  onDownloadMedia,
 }: {
   artifact: RichArtifactRecord;
+  linkedDocPlainText?: string | null;
   showFormulas: boolean;
   onToggleFormulas: () => void;
+  uploadingMedia?: boolean;
+  onUploadMedia?: (file: File) => void | Promise<void>;
+  onDownloadMedia?: () => void | Promise<void>;
 }) {
   const content = artifact.content ?? {};
 
   if (artifact.kind === "doc") {
     const markdown =
-      typeof content.markdown === "string"
-        ? content.markdown
-        : typeof content.body === "string"
-          ? content.body
-          : JSON.stringify(content, null, 2);
+      typeof artifact.collab_plain_text === "string"
+        ? artifact.collab_plain_text
+        : typeof content.collab_plain_text === "string"
+          ? content.collab_plain_text
+          : typeof content.plain_text === "string"
+            ? content.plain_text
+            : typeof content.markdown === "string"
+              ? content.markdown
+              : typeof content.body === "string"
+                ? content.body
+                : typeof linkedDocPlainText === "string"
+                  ? linkedDocPlainText
+                  : JSON.stringify(content, null, 2);
     return (
       <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
-        <div className="mb-2 font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
-          Markdown Document
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+          <span>Markdown Document</span>
+          {artifact.doc_id && <span>CRDT: {artifact.doc_id}</span>}
         </div>
         <pre className="m-0 max-h-64 overflow-auto font-sans text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--k-text-secondary)]">
           {markdown}
@@ -530,6 +856,7 @@ function RichArtifactPreview({
     const mime = artifact.mime_type ?? String(content.mime_type ?? "application/octet-stream");
     const filename = String(content.filename ?? artifact.title);
     const caption = typeof content.caption === "string" ? content.caption : "";
+    const hasUploadedBinary = Boolean(artifact.r2_key) || artifact.byte_size !== null;
     return (
       <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -539,7 +866,19 @@ function RichArtifactPreview({
               {filename}
             </span>
           </div>
-          <Badge tone="neutral">{mime}</Badge>
+          <div className="flex items-center gap-2">
+            <Badge tone="neutral">{mime}</Badge>
+            {hasUploadedBinary && onDownloadMedia && (
+              <button
+                type="button"
+                onClick={() => void onDownloadMedia()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+              >
+                <Download className="h-3 w-3 text-[var(--k-accent)]" aria-hidden="true" />
+                Download Media
+              </button>
+            )}
+          </div>
         </div>
         {caption && (
           <p className="mt-2 mb-0 text-[12.5px] text-[var(--k-text-secondary)]">{caption}</p>
@@ -549,6 +888,31 @@ function RichArtifactPreview({
           {artifact.sha256 && <span>sha256: {artifact.sha256.slice(0, 12)}…</span>}
           {artifact.r2_key && <span className="truncate">r2: {artifact.r2_key}</span>}
         </div>
+        {artifact.review_status !== "published" && onUploadMedia && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--k-border)] pt-3">
+            <label
+              htmlFor="w3-media-upload"
+              className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+            >
+              <Upload className="h-3.5 w-3.5 text-[var(--k-accent)]" aria-hidden="true" />
+              <span>{uploadingMedia ? "Uploading binary…" : "Upload Media Binary"}</span>
+            </label>
+            <input
+              id="w3-media-upload"
+              type="file"
+              aria-label="Upload media binary"
+              disabled={uploadingMedia}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  void onUploadMedia(file);
+                  e.target.value = "";
+                }
+              }}
+              className="max-w-full text-[12px] text-[var(--k-text-secondary)] file:mr-2.5 file:rounded-lg file:border file:border-[var(--k-border-strong)] file:bg-[var(--k-surface)] file:px-2.5 file:py-1 file:font-mono file:text-[11px] file:font-medium file:text-[var(--k-text)]"
+            />
+          </div>
+        )}
       </div>
     );
   }
@@ -559,11 +923,15 @@ function RichArtifactPreview({
       ? (content.cells as Record<string, unknown>)
       : {};
   const computedCells =
-    content.computed_cells &&
-    typeof content.computed_cells === "object" &&
-    !Array.isArray(content.computed_cells)
-      ? (content.computed_cells as Record<string, unknown>)
-      : null;
+    artifact.computed_cells &&
+    typeof artifact.computed_cells === "object" &&
+    !Array.isArray(artifact.computed_cells)
+      ? artifact.computed_cells
+      : content.computed_cells &&
+          typeof content.computed_cells === "object" &&
+          !Array.isArray(content.computed_cells)
+        ? (content.computed_cells as Record<string, unknown>)
+        : null;
   let maxCol = 1;
   let maxRow = 3;
   for (const key of Object.keys(cells)) {
@@ -616,7 +984,7 @@ function RichArtifactPreview({
                     ? rawVal === undefined
                       ? ""
                       : String(rawVal)
-                    : serverComputed !== undefined
+                    : serverComputed !== undefined && serverComputed !== null
                       ? String(serverComputed)
                       : evaluateSheetCell(key, cells);
                   const isFormula = typeof rawVal === "string" && rawVal.startsWith("=");
@@ -689,6 +1057,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   const [newArtPrUrl, setNewArtPrUrl] = useState("");
   const [newArtMime, setNewArtMime] = useState("image/png");
   const [creatingArt, setCreatingArt] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
 
   const [reviewNote, setReviewNote] = useState("");
   const [reviewing, setReviewing] = useState(false);
@@ -717,6 +1086,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   const [shareDisabled, setShareDisabled] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [shareArtifactId, setShareArtifactId] = useState<string>("");
+  const [shareArtifactRoomId, setShareArtifactRoomId] = useState<string>("");
   const [shares, setShares] = useState<ExternalShareRecord[]>([]);
   const [shareTtl, setShareTtl] = useState("86400");
   const [sharePassword, setSharePassword] = useState("");
@@ -724,11 +1094,56 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   const [creatingShare, setCreatingShare] = useState(false);
   const [latestCreatedShare, setLatestCreatedShare] = useState<ExternalShareRecord | null>(null);
 
+  const roomLoadSeqRef = useRef(0);
+  const prevRoomIdRef = useRef(selectedRoomId);
+
+  const resetRoomScopedState = useCallback(() => {
+    setShareArtifactId("");
+    setShareArtifactRoomId("");
+    setLatestCreatedShare(null);
+    setShares([]);
+    setDocs([]);
+    setActiveDoc(null);
+    setEditorText("");
+    setVersions([]);
+    setArtifacts([]);
+    setActiveArtifact(null);
+    setReviews([]);
+    setComments([]);
+    setThreads([]);
+    setActiveThread(null);
+    setDocsError(null);
+    setArtError(null);
+    setThreadsError(null);
+    setShareError(null);
+    setDocsDisabled(false);
+    setArtDisabled(false);
+    setThreadsDisabled(false);
+    setShareDisabled(false);
+  }, []);
+
+  const handleSelectRoom = useCallback(
+    (nextRoomId: string) => {
+      if (nextRoomId === selectedRoomId) return;
+      prevRoomIdRef.current = nextRoomId;
+      resetRoomScopedState();
+      setSelectedRoomId(nextRoomId);
+    },
+    [resetRoomScopedState, selectedRoomId],
+  );
+
   useEffect(() => {
-    if (!selectedRoomId && rooms[0]?.id) {
-      setSelectedRoomId(rooms[0].id);
+    if (prevRoomIdRef.current !== selectedRoomId) {
+      prevRoomIdRef.current = selectedRoomId;
+      resetRoomScopedState();
     }
-  }, [rooms, selectedRoomId]);
+  }, [resetRoomScopedState, selectedRoomId]);
+
+  useEffect(() => {
+    if (rooms.length > 0 && (!selectedRoomId || !rooms.some((r) => r.id === selectedRoomId))) {
+      handleSelectRoom(rooms[0]!.id);
+    }
+  }, [handleSelectRoom, rooms, selectedRoomId]);
 
   useEffect(() => {
     document.title = "Collaboration & Artifacts · Kumiro Console";
@@ -829,18 +1244,22 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
 
   const loadRoomW3 = useCallback(async () => {
     if (!orgId || !selectedRoomId) return;
+    const seq = ++roomLoadSeqRef.current;
+    const targetRoomId = selectedRoomId;
     setDocsLoading(true);
     setArtLoading(true);
     setThreadsLoading(true);
     setDocsError(null);
     setArtError(null);
     setThreadsError(null);
+    setShareError(null);
 
     const [docsRes, artsRes, thrRes] = await Promise.allSettled([
-      listCollabDocs(orgId, selectedRoomId),
-      listRichArtifacts(orgId, selectedRoomId),
-      listThreads(orgId, selectedRoomId),
+      listCollabDocs(orgId, targetRoomId),
+      listRichArtifacts(orgId, targetRoomId),
+      listThreads(orgId, targetRoomId),
     ]);
+    if (roomLoadSeqRef.current !== seq) return;
 
     if (docsRes.status === "fulfilled") {
       setDocsDisabled(false);
@@ -850,6 +1269,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
         setActiveDoc(firstDoc);
         setEditorText(firstDoc.plain_text);
         await loadDocDetail(firstDoc.id);
+        if (roomLoadSeqRef.current !== seq) return;
       } else {
         setActiveDoc(null);
         setEditorText("");
@@ -870,10 +1290,15 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       const firstArt = artsRes.value.items[0] ?? null;
       if (firstArt) {
         setActiveArtifact(firstArt);
-        setShareArtifactId((prev) => prev || firstArt.id);
+        setShareArtifactId(firstArt.id);
+        setShareArtifactRoomId(targetRoomId);
         await loadArtifactDetail(firstArt.id);
+        if (roomLoadSeqRef.current !== seq) return;
       } else {
         setActiveArtifact(null);
+        setShareArtifactId("");
+        setShareArtifactRoomId(targetRoomId);
+        setShares([]);
         setReviews([]);
         setComments([]);
       }
@@ -881,6 +1306,9 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       setArtDisabled(true);
       setArtifacts([]);
       setActiveArtifact(null);
+      setShareArtifactId("");
+      setShareArtifactRoomId(targetRoomId);
+      setShares([]);
     } else {
       setArtError(errorText(artsRes.reason, "Unable to load rich artifacts."));
     }
@@ -893,6 +1321,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       if (firstThread) {
         setActiveThread(firstThread);
         await loadThreadDetail(firstThread.id);
+        if (roomLoadSeqRef.current !== seq) return;
       } else {
         setActiveThread(null);
       }
@@ -911,20 +1340,28 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   }, [loadRoomW3]);
 
   useEffect(() => {
-    if (shareArtifactId) {
+    if (shareArtifactId && shareArtifactRoomId === selectedRoomId) {
       void loadSharesForArtifact(shareArtifactId);
     }
-  }, [loadSharesForArtifact, shareArtifactId]);
+  }, [loadSharesForArtifact, selectedRoomId, shareArtifactId, shareArtifactRoomId]);
 
   const filteredArtifacts = useMemo(() => {
     if (kindFilter === "all") return artifacts;
     return artifacts.filter((a) => a.kind === kindFilter);
   }, [artifacts, kindFilter]);
 
-  const selectedShareArtifact = useMemo(
-    () => artifacts.find((a) => a.id === shareArtifactId) ?? activeArtifact ?? artifacts[0] ?? null,
-    [activeArtifact, artifacts, shareArtifactId],
-  );
+  const selectedShareArtifact = useMemo(() => {
+    const roomArtifacts = artifacts.filter((a) => !a.room_id || a.room_id === selectedRoomId);
+    const matched =
+      shareArtifactRoomId === selectedRoomId
+        ? roomArtifacts.find((a) => a.id === shareArtifactId)
+        : undefined;
+    const activeForRoom =
+      activeArtifact && (!activeArtifact.room_id || activeArtifact.room_id === selectedRoomId)
+        ? activeArtifact
+        : null;
+    return matched ?? activeForRoom ?? roomArtifacts[0] ?? null;
+  }, [activeArtifact, artifacts, selectedRoomId, shareArtifactId, shareArtifactRoomId]);
 
   // Handlers: Tab 1 (Live Doc)
   const handleCreateDoc = async (e: FormEvent) => {
@@ -960,14 +1397,32 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
     if (!orgId || !selectedRoomId || !activeDoc || syncingDoc) return;
     setSyncingDoc(true);
     setDocsError(null);
+    const docSnapshot = activeDoc;
     try {
-      const updated = await syncCollabDoc(orgId, selectedRoomId, activeDoc.id, {
+      const updated = await syncCollabDoc(orgId, selectedRoomId, docSnapshot.id, {
+        previous_text: docSnapshot.plain_text,
         replace_text: editorText,
-        previous_length: activeDoc.plain_text.length,
+        previous_length: docSnapshot.plain_text.length,
       });
-      setActiveDoc(updated);
+      setActiveDoc((prev) => {
+        const preservedCursors = hasExplicitCursors(updated)
+          ? updated.cursors
+          : prev && prev.id === updated.id
+            ? prev.cursors
+            : docSnapshot.cursors;
+        return { ...updated, cursors: preservedCursors };
+      });
       setEditorText(updated.plain_text);
-      setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      setDocs((prev) =>
+        prev.map((d) =>
+          d.id === updated.id
+            ? {
+                ...updated,
+                cursors: hasExplicitCursors(updated) ? updated.cursors : d.cursors,
+              }
+            : d,
+        ),
+      );
       const vers = await listDocVersions(orgId, selectedRoomId, updated.id);
       setVersions(vers.items);
       pushToast({ tone: "success", title: `Synced document v${updated.version}` });
@@ -1007,11 +1462,28 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
     if (!orgId || !selectedRoomId || !activeDoc || restoringVer !== null) return;
     setRestoringVer(version);
     setDocsError(null);
+    const docSnapshot = activeDoc;
     try {
-      const restored = await restoreDocVersion(orgId, selectedRoomId, activeDoc.id, version);
-      setActiveDoc(restored);
+      const restored = await restoreDocVersion(orgId, selectedRoomId, docSnapshot.id, version);
+      setActiveDoc((prev) => {
+        const preservedCursors = hasExplicitCursors(restored)
+          ? restored.cursors
+          : prev && prev.id === restored.id
+            ? prev.cursors
+            : docSnapshot.cursors;
+        return { ...restored, cursors: preservedCursors };
+      });
       setEditorText(restored.plain_text);
-      setDocs((prev) => prev.map((d) => (d.id === restored.id ? restored : d)));
+      setDocs((prev) =>
+        prev.map((d) =>
+          d.id === restored.id
+            ? {
+                ...restored,
+                cursors: hasExplicitCursors(restored) ? restored.cursors : d.cursors,
+              }
+            : d,
+        ),
+      );
       const vers = await listDocVersions(orgId, selectedRoomId, restored.id);
       setVersions(vers.items);
       pushToast({ tone: "success", title: `Restored v${version} as v${restored.version}` });
@@ -1046,7 +1518,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       setActiveArtifact(created);
       setReviews(created.reviews ?? []);
       setComments(created.comments ?? []);
-      setShareArtifactId((prev) => prev || created.id);
+      if (!shareArtifactId || shareArtifactRoomId !== selectedRoomId) {
+        setShareArtifactId(created.id);
+        setShareArtifactRoomId(selectedRoomId);
+      }
       setNewArtTitle("");
       setNewArtBody("");
       setNewArtPath("");
@@ -1075,7 +1550,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       setActiveArtifact(res.artifact);
       setArtifacts((prev) => prev.map((a) => (a.id === res.artifact.id ? res.artifact : a)));
       if (res.review) {
-        setReviews((prev) => [res.review!, ...prev]);
+        setReviews((prev) => [...prev, res.review!]);
       }
       setReviewNote("");
       pushToast({
@@ -1143,6 +1618,68 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
         setArtDisabled(true);
       } else {
         setArtError(errorText(err, "Failed to resolve comment."));
+      }
+    }
+  };
+
+  const handleUploadArtifactMedia = async (file: File) => {
+    if (!orgId || !selectedRoomId || !activeArtifact || uploadingMedia) return;
+    setUploadingMedia(true);
+    setArtError(null);
+    try {
+      const mime = file.type || activeArtifact.mime_type || "application/octet-stream";
+      const updated = await uploadArtifactMedia(
+        orgId,
+        selectedRoomId,
+        activeArtifact.id,
+        file,
+        mime,
+      );
+      const merged: RichArtifactRecord = {
+        ...activeArtifact,
+        ...updated,
+        id: updated.id || activeArtifact.id,
+        kind: activeArtifact.kind,
+        title:
+          updated.title && updated.title !== "Untitled Artifact"
+            ? updated.title
+            : activeArtifact.title,
+        content:
+          Object.keys(updated.content).length > 0
+            ? { ...activeArtifact.content, ...updated.content }
+            : {
+                ...activeArtifact.content,
+                ...(file.name ? { filename: file.name } : {}),
+                mime_type: mime,
+              },
+        review_status: updated.id ? updated.review_status : activeArtifact.review_status,
+      };
+      setActiveArtifact(merged);
+      setArtifacts((prev) => prev.map((a) => (a.id === merged.id ? merged : a)));
+      pushToast({ tone: "success", title: "Uploaded media binary" });
+    } catch (err) {
+      if (isFeatureDisabledError(err)) {
+        setArtDisabled(true);
+      } else {
+        setArtError(errorText(err, "Failed to upload media binary."));
+      }
+    } finally {
+      setUploadingMedia(false);
+    }
+  };
+
+  const handleDownloadArtifactMedia = async () => {
+    if (!orgId || !selectedRoomId || !activeArtifact) return;
+    setArtError(null);
+    try {
+      const filename = String(activeArtifact.content?.filename ?? activeArtifact.title);
+      await downloadArtifactMedia(orgId, selectedRoomId, activeArtifact.id, filename);
+      pushToast({ tone: "success", title: "Downloaded media binary" });
+    } catch (err) {
+      if (isFeatureDisabledError(err)) {
+        setArtDisabled(true);
+      } else {
+        setArtError(errorText(err, "Failed to download media binary."));
       }
     }
   };
@@ -1296,11 +1833,12 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   };
 
   const copySharePath = async (sharePath: string) => {
+    const fullUrl = resolveShareUrl(sharePath);
     try {
-      await navigator.clipboard?.writeText(sharePath);
+      await navigator.clipboard?.writeText(fullUrl);
       pushToast({ tone: "success", title: "Share path copied" });
     } catch {
-      pushToast({ tone: "info", title: sharePath });
+      pushToast({ tone: "info", title: fullUrl });
     }
   };
 
@@ -1355,7 +1893,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
           <select
             id="w3-room-select"
             value={selectedRoomId}
-            onChange={(e) => setSelectedRoomId(e.target.value)}
+            onChange={(e) => handleSelectRoom(e.target.value)}
             disabled={rooms.length === 0}
             className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
           >
@@ -1865,6 +2403,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           onClick={() => {
                             setActiveArtifact(art);
                             setShareArtifactId(art.id);
+                            setShareArtifactRoomId(selectedRoomId);
                             void loadArtifactDetail(art.id);
                           }}
                           className={`flex w-full flex-col gap-1.5 rounded-2xl border p-3.5 text-left transition-colors ${
@@ -1919,8 +2458,19 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                       {/* 6-Type Preview */}
                       <RichArtifactPreview
                         artifact={activeArtifact}
+                        linkedDocPlainText={
+                          activeArtifact.doc_id
+                            ? ((activeDoc?.id === activeArtifact.doc_id
+                                ? activeDoc.plain_text
+                                : docs.find((d) => d.id === activeArtifact.doc_id)?.plain_text) ??
+                              null)
+                            : null
+                        }
                         showFormulas={showFormulas}
                         onToggleFormulas={() => setShowFormulas((v) => !v)}
+                        uploadingMedia={uploadingMedia}
+                        onUploadMedia={handleUploadArtifactMedia}
+                        onDownloadMedia={handleDownloadArtifactMedia}
                       />
 
                       {/* Review Status Workflow Bar */}
@@ -1974,7 +2524,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
-                            disabled={reviewing}
+                            disabled={
+                              reviewing ||
+                              !canPerformReviewAction(activeArtifact.review_status, "submit_review")
+                            }
                             onClick={() => void handleReviewAction("submit_review")}
                             className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
                           >
@@ -1982,7 +2535,13 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           </button>
                           <button
                             type="button"
-                            disabled={reviewing}
+                            disabled={
+                              reviewing ||
+                              !canPerformReviewAction(
+                                activeArtifact.review_status,
+                                "request_changes",
+                              )
+                            }
                             onClick={() => void handleReviewAction("request_changes")}
                             className="inline-flex items-center gap-1.5 rounded-xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-warning)] hover:opacity-90 disabled:opacity-50"
                           >
@@ -1991,7 +2550,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           </button>
                           <button
                             type="button"
-                            disabled={reviewing}
+                            disabled={
+                              reviewing ||
+                              !canPerformReviewAction(activeArtifact.review_status, "approve")
+                            }
                             onClick={() => void handleReviewAction("approve")}
                             className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
                           >
@@ -2000,7 +2562,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           </button>
                           <button
                             type="button"
-                            disabled={reviewing}
+                            disabled={
+                              reviewing ||
+                              !canPerformReviewAction(activeArtifact.review_status, "publish")
+                            }
                             onClick={() => void handleReviewAction("publish")}
                             className="rounded-xl border border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-violet)] hover:opacity-90 disabled:opacity-50"
                           >
@@ -2201,7 +2766,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                       type="text"
                       value={newThreadTaskId}
                       onChange={(e) => setNewThreadTaskId(e.target.value)}
-                      placeholder="tsk_placeholder_01"
+                      placeholder="task_00000000000000000000000000000001"
                       className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                     />
                   </div>
@@ -2391,7 +2956,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                               type="text"
                               value={replyTaskId}
                               onChange={(e) => setReplyTaskId(e.target.value)}
-                              placeholder="tsk_placeholder_02"
+                              placeholder="task_00000000000000000000000000000002"
                               className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                             />
                           </div>
@@ -2446,7 +3011,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                     <select
                       id="w3-share-artifact-select"
                       value={selectedShareArtifact.id}
-                      onChange={(e) => setShareArtifactId(e.target.value)}
+                      onChange={(e) => {
+                        setShareArtifactId(e.target.value);
+                        setShareArtifactRoomId(selectedRoomId);
+                      }}
                       className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                     >
                       {artifacts.map((art) => (
@@ -2560,7 +3128,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                       Share link ready (shown once)
                     </div>
                     <div className="mt-0.5 break-all font-mono text-[12px] text-[var(--k-accent)]">
-                      {latestCreatedShare.share_path}
+                      {resolveShareUrl(latestCreatedShare.share_path)}
                     </div>
                   </div>
                   <button
@@ -2593,60 +3161,67 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                 />
               ) : (
                 <div className="space-y-3">
-                  {shares.map((shr) => (
-                    <div
-                      key={shr.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-[12.5px] font-semibold text-[var(--k-text)]">
-                            {shr.id}
-                          </span>
-                          <Badge tone={shr.revoked_at ? "danger" : "success"}>
-                            {shr.revoked_at ? "Revoked" : "Active"}
-                          </Badge>
-                          {shr.has_password && (
-                            <Badge tone="violet">
-                              <Lock className="h-3 w-3" aria-hidden="true" />
-                              Protected
+                  {shares.map((shr) => {
+                    const expired = isShareExpired(shr);
+                    return (
+                      <div
+                        key={shr.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[12.5px] font-semibold text-[var(--k-text)]">
+                              {shr.id}
+                            </span>
+                            <Badge
+                              tone={shr.revoked_at ? "danger" : expired ? "warning" : "success"}
+                            >
+                              {shr.revoked_at ? "Revoked" : expired ? "Expired" : "Active"}
                             </Badge>
-                          )}
-                          <Badge tone="neutral">
-                            {shr.allow_export ? "Exportable" : "View only"}
-                          </Badge>
+                            {shr.has_password && (
+                              <Badge tone="violet">
+                                <Lock className="h-3 w-3" aria-hidden="true" />
+                                Protected
+                              </Badge>
+                            )}
+                            <Badge tone="neutral">
+                              {shr.allow_export ? "Exportable" : "View only"}
+                            </Badge>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                            <span>expires: {shr.expires_at}</span>
+                            <span>views: {shr.view_count}</span>
+                            {shr.share_path && (
+                              <span className="break-all">{resolveShareUrl(shr.share_path)}</span>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                          <span>expires: {shr.expires_at}</span>
-                          <span>views: {shr.view_count}</span>
-                          {shr.share_path && <span className="break-all">{shr.share_path}</span>}
-                        </div>
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {shr.share_path && (
-                          <button
-                            type="button"
-                            onClick={() => void copySharePath(shr.share_path!)}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-                          >
-                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                            Copy
-                          </button>
-                        )}
-                        {!shr.revoked_at && (
-                          <button
-                            type="button"
-                            onClick={() => void handleRevokeShare(shr.id)}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)] hover:opacity-90"
-                          >
-                            <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
-                            Revoke
-                          </button>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {shr.share_path && (
+                            <button
+                              type="button"
+                              onClick={() => void copySharePath(shr.share_path!)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                            >
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              Copy
+                            </button>
+                          )}
+                          {!shr.revoked_at && !expired && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRevokeShare(shr.id)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)] hover:opacity-90"
+                            >
+                              <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+                              Revoke
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>

@@ -22,7 +22,15 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { errorText } from "../api/kumiro";
 import {
   approveCommerceProduct,
@@ -30,13 +38,13 @@ import {
   approveSupportTicketReply,
   createAgencyClient,
   createCommerceProduct,
+  createCreatorAsset,
   createCreatorStoryboard,
   createEducationRubric,
   createEducationSubmission,
   createResearchReport,
   createResearchSource,
   createSupportTicket,
-  draftSupportTicketReply,
   exportCommerceProductsCsv,
   exportCreatorStoryboardSrt,
   getPack,
@@ -46,6 +54,7 @@ import {
   isW4FeatureDisabledError,
   listAgencyClients,
   listCommerceProducts,
+  listCreatorAssets,
   listCreatorStoryboards,
   listEducationRubrics,
   listEducationSubmissions,
@@ -58,10 +67,15 @@ import {
   requestCommerceApproval,
   reviewEducationSubmission,
   runPackStep,
+  saveSupportTicketDraft,
+  transitionCreatorStoryboard,
   verifyResearchSource,
   type AgencyClientRecord,
   type CommerceProductRecord,
+  type CreatorAssetRecord,
+  type CreatorAssetType,
   type CreatorStoryboardRecord,
+  type CreatorStoryboardTargetStatus,
   type EducationRubricRecord,
   type EducationSubmissionRecord,
   type IndustryPackDetail,
@@ -78,12 +92,15 @@ import {
   type SupportTicketRecord,
 } from "../api/w4";
 import { useI18n } from "../shared/i18n";
-import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
+import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
 type W4ViewTab = "gallery" | "workspace";
 type CategoryFilter = "all" | PackCategory;
 type DomainOpsTab = "creator" | "commerce" | "research" | "support" | "agency" | "education";
+
+const NEW_ROOM_OPTION = "__new__";
+const PRIMARY_VIEW_TABS: readonly W4ViewTab[] = ["gallery", "workspace"];
 
 const CATEGORY_FILTERS: readonly CategoryFilter[] = [
   "all",
@@ -241,6 +258,68 @@ function commerceStatusTone(
   }
 }
 
+function storyboardStatusTone(
+  status: CreatorStoryboardRecord["status"],
+): "neutral" | "accent" | "warning" | "success" {
+  switch (status) {
+    case "exported":
+    case "approved":
+      return "success";
+    case "fact_checked":
+      return "accent";
+    default:
+      return "neutral";
+  }
+}
+
+function triggerTextFileDownload(filename: string, content: string, mimeType: string): void {
+  if (
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function" ||
+    typeof Blob === "undefined" ||
+    typeof document === "undefined" ||
+    typeof document.createElement !== "function"
+  ) {
+    return;
+  }
+  let objectUrl: string | null = null;
+  try {
+    const blob = new Blob([content], { type: mimeType });
+    objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    link.setAttribute?.("href", objectUrl);
+    link.setAttribute?.("download", filename);
+    link.style.display = "none";
+    const parent = document.body ?? (document.documentElement as HTMLElement | undefined);
+    const canAppend =
+      Boolean(parent) &&
+      typeof parent?.appendChild === "function" &&
+      typeof parent?.removeChild === "function";
+    if (canAppend && parent) parent.appendChild(link);
+    if (typeof link.click === "function" && link.click.length === 0) {
+      link.click();
+    } else if (typeof link.dispatchEvent === "function") {
+      link.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+    }
+    if (canAppend && parent) parent.removeChild(link);
+  } catch {
+    // Headless / test environment fallback: inline preview text remains visible.
+  } finally {
+    if (objectUrl && typeof URL.revokeObjectURL === "function") {
+      const urlToRevoke = objectUrl;
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(urlToRevoke);
+        } catch {
+          // ignore cleanup failure
+        }
+      }, 0);
+    }
+  }
+}
+
 const SAMPLE_CUSTOM_PACK_JSON = JSON.stringify(
   {
     id: "custom-ops",
@@ -311,8 +390,15 @@ export function W4PacksPage() {
   const [featureDisabled, setFeatureDisabled] = useState(false);
 
   const [selectedRoomId, setSelectedRoomId] = useState("");
+  const [newRoomName, setNewRoomName] = useState("");
   const [extraRooms, setExtraRooms] = useState<Array<{ id: string; name: string }>>([]);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
+
+  const primaryTabRefs = useRef<Record<W4ViewTab, HTMLButtonElement | null>>({
+    gallery: null,
+    workspace: null,
+  });
+  const domainTabRefs = useRef<Partial<Record<DomainOpsTab, HTMLButtonElement | null>>>({});
 
   const [detailPack, setDetailPack] = useState<IndustryPackDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -335,6 +421,12 @@ export function W4PacksPage() {
   const [sceneTitle, setSceneTitle] = useState("");
   const [sceneSpeaker, setSceneSpeaker] = useState("Narrator");
   const [sceneDialogue, setSceneDialogue] = useState("");
+  const [creatorAssets, setCreatorAssets] = useState<CreatorAssetRecord[]>([]);
+  const [assetType, setAssetType] = useState<CreatorAssetType>("image");
+  const [assetTitle, setAssetTitle] = useState("");
+  const [assetLicenseName, setAssetLicenseName] = useState("");
+  const [assetLicenseUrl, setAssetLicenseUrl] = useState("");
+  const [assetUri, setAssetUri] = useState("");
 
   const [products, setProducts] = useState<CommerceProductRecord[]>([]);
   const [prodSku, setProdSku] = useState("");
@@ -366,12 +458,12 @@ export function W4PacksPage() {
   const [rubrics, setRubrics] = useState<EducationRubricRecord[]>([]);
   const [submissions, setSubmissions] = useState<EducationSubmissionRecord[]>([]);
   const [rubricTitle, setRubricTitle] = useState("");
+  const [rubricMaxScore, setRubricMaxScore] = useState("100");
+  const [selectedRubricId, setSelectedRubricId] = useState("");
   const [submissionLearner, setSubmissionLearner] = useState("learner-01");
   const [submissionText, setSubmissionText] = useState("");
-
-  useEffect(() => {
-    document.title = `${t.w4.title} · Kumiro Console`;
-  }, [t.w4.title]);
+  const [submissionDraftScore, setSubmissionDraftScore] = useState("88");
+  const [scoreEditedByUser, setScoreEditedByUser] = useState(false);
 
   const availableRooms = useMemo(() => {
     const map = new Map<string, { id: string; name: string }>();
@@ -382,12 +474,54 @@ export function W4PacksPage() {
     return Array.from(map.values());
   }, [extraRooms, rooms]);
 
+  const effectiveSelectedRoomId =
+    selectedRoomId === "" ? (availableRooms[0]?.id ?? NEW_ROOM_OPTION) : selectedRoomId;
+
+  const activeRoomId =
+    effectiveSelectedRoomId && effectiveSelectedRoomId !== NEW_ROOM_OPTION
+      ? effectiveSelectedRoomId
+      : "";
+
   useEffect(() => {
-    if (availableRooms.length === 0) return;
-    if (!selectedRoomId || !availableRooms.some((r) => r.id === selectedRoomId)) {
-      setSelectedRoomId(availableRooms[0]?.id ?? "");
+    document.title = `${t.w4.title} · Kumiro Console`;
+  }, [t.w4.title]);
+
+  useEffect(() => {
+    if (selectedRoomId === NEW_ROOM_OPTION) return;
+    if (selectedRoomId === "") {
+      if (availableRooms.length > 0) {
+        setSelectedRoomId(availableRooms[0]!.id);
+      }
+      return;
+    }
+    if (!availableRooms.some((r) => r.id === selectedRoomId)) {
+      setSelectedRoomId(availableRooms[0]?.id ?? NEW_ROOM_OPTION);
     }
   }, [availableRooms, selectedRoomId]);
+
+  const selectedRubric = useMemo(
+    () => rubrics.find((r) => r.id === selectedRubricId) ?? rubrics[0] ?? null,
+    [rubrics, selectedRubricId],
+  );
+
+  useEffect(() => {
+    if (rubrics.length === 0) {
+      if (selectedRubricId !== "") setSelectedRubricId("");
+      return;
+    }
+    if (!selectedRubricId || !rubrics.some((r) => r.id === selectedRubricId)) {
+      const first = rubrics[0]!;
+      setSelectedRubricId(first.id);
+      setSubmissionDraftScore((prev) => {
+        if (!scoreEditedByUser) {
+          return String(Math.round(first.max_score * 0.88));
+        }
+        const parsed = Number.parseInt(prev, 10);
+        if (!Number.isFinite(parsed)) return String(Math.round(first.max_score * 0.88));
+        return String(Math.min(Math.max(0, parsed), first.max_score));
+      });
+    }
+  }, [rubrics, scoreEditedByUser, selectedRubricId]);
 
   const loadCatalog = useCallback(async () => {
     if (!orgId) return;
@@ -417,8 +551,12 @@ export function W4PacksPage() {
       if (!orgId || !roomId) return;
       try {
         if (domain === "creator") {
-          const res = await listCreatorStoryboards(orgId, roomId);
-          setStoryboards(res.storyboards);
+          const [sbRes, assetRes] = await Promise.all([
+            listCreatorStoryboards(orgId, roomId),
+            listCreatorAssets(orgId, roomId),
+          ]);
+          setStoryboards(sbRes.storyboards);
+          setCreatorAssets(assetRes.assets);
         } else if (domain === "commerce") {
           const res = await listCommerceProducts(orgId, roomId);
           setProducts(res.products);
@@ -476,32 +614,80 @@ export function W4PacksPage() {
   );
 
   useEffect(() => {
-    if (!selectedRoomId || activeTab !== "workspace") return;
-    void loadRoomWorkspace(selectedRoomId);
-    void loadDomainOps(selectedRoomId, domainTab);
-  }, [activeTab, domainTab, loadDomainOps, loadRoomWorkspace, selectedRoomId]);
+    if (!activeRoomId || activeTab !== "workspace") return;
+    void loadRoomWorkspace(activeRoomId);
+    void loadDomainOps(activeRoomId, domainTab);
+  }, [activeRoomId, activeTab, domainTab, loadDomainOps, loadRoomWorkspace]);
 
   const filteredPacks = useMemo(() => {
     if (categoryFilter === "all") return packs;
     return packs.filter((p) => packCategory(p) === categoryFilter);
   }, [categoryFilter, packs]);
 
+  const handlePrimaryTabKeyDown = (
+    e: ReactKeyboardEvent<HTMLButtonElement>,
+    current: W4ViewTab,
+  ) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") {
+      return;
+    }
+    e.preventDefault();
+    const idx = PRIMARY_VIEW_TABS.indexOf(current);
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % PRIMARY_VIEW_TABS.length;
+    else if (e.key === "ArrowLeft")
+      nextIdx = (idx - 1 + PRIMARY_VIEW_TABS.length) % PRIMARY_VIEW_TABS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = PRIMARY_VIEW_TABS.length - 1;
+    const nextTab = PRIMARY_VIEW_TABS[nextIdx]!;
+    setActiveTab(nextTab);
+    primaryTabRefs.current[nextTab]?.focus?.();
+  };
+
+  const handleDomainTabKeyDown = (
+    e: ReactKeyboardEvent<HTMLButtonElement>,
+    current: DomainOpsTab,
+  ) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") {
+      return;
+    }
+    e.preventDefault();
+    const idx = DOMAIN_OPS_TABS.findIndex((item) => item.id === current);
+    let nextIdx = idx >= 0 ? idx : 0;
+    if (e.key === "ArrowRight") nextIdx = (nextIdx + 1) % DOMAIN_OPS_TABS.length;
+    else if (e.key === "ArrowLeft")
+      nextIdx = (nextIdx - 1 + DOMAIN_OPS_TABS.length) % DOMAIN_OPS_TABS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = DOMAIN_OPS_TABS.length - 1;
+    const nextTab = DOMAIN_OPS_TABS[nextIdx]!.id;
+    setDomainTab(nextTab);
+    domainTabRefs.current[nextTab]?.focus?.();
+  };
+
   const handleInstallPack = async (pack: IndustryPackSummary) => {
     if (!orgId) return;
     setInstallingPackId(pack.id);
     try {
-      const res = await installPackIntoRoom(orgId, pack.id, {
-        ...(selectedRoomId ? { room_id: selectedRoomId } : { room_name: `${pack.id}-room` }),
-      });
+      const isNewRoom = !activeRoomId;
+      const trimmedCustomName = newRoomName.trim();
+      const installPayload: { room_id?: string; room_name?: string } = isNewRoom
+        ? trimmedCustomName
+          ? { room_name: trimmedCustomName }
+          : {}
+        : { room_id: activeRoomId };
+      const res = await installPackIntoRoom(orgId, pack.id, installPayload);
       if (res.room?.id) {
         setExtraRooms((prev) =>
           prev.some((r) => r.id === res.room.id)
             ? prev
             : [...prev, { id: res.room.id, name: res.room.name }],
         );
-        setSelectedRoomId(res.room.id);
       }
       await refreshRooms();
+      if (res.room?.id) {
+        setSelectedRoomId(res.room.id);
+        setNewRoomName("");
+      }
       const cat = packCategory(pack);
       if (isDomainOpsTab(cat)) {
         setDomainTab(cat);
@@ -572,11 +758,11 @@ export function W4PacksPage() {
   };
 
   const handleRunStep = async (installationId: string, step: PackWorkflowStep) => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
     const key = `${installationId}:${step.id}`;
     setRunningStepKey(key);
     try {
-      const res = await runPackStep(orgId, selectedRoomId, installationId, step.id, {
+      const res = await runPackStep(orgId, activeRoomId, installationId, step.id, {
         sample: true,
         step_title: step.title,
       });
@@ -593,10 +779,10 @@ export function W4PacksPage() {
   };
 
   const handleApproveRun = async (runId: string) => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
     setApprovingRunId(runId);
     try {
-      const res = await approvePackStep(orgId, selectedRoomId, runId, "Approved in W4 console");
+      const res = await approvePackStep(orgId, activeRoomId, runId, "Approved in W4 console");
       setStepRuns((prev) => prev.map((r) => (r.id === runId ? res.step_run : r)));
       pushToast({ tone: "success", title: "Step approved" });
     } catch (err) {
@@ -609,11 +795,12 @@ export function W4PacksPage() {
   // Domain action handlers
   const handleCreateStoryboard = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !sceneTitle.trim()) return;
+    if (!orgId || !activeRoomId || !sceneTitle.trim()) return;
+    const nextSceneNo = storyboards.reduce((max, s) => Math.max(max, s.scene_no), 0) + 1;
     try {
-      const res = await createCreatorStoryboard(orgId, selectedRoomId, {
+      const res = await createCreatorStoryboard(orgId, activeRoomId, {
         title: sceneTitle.trim(),
-        scene_no: storyboards.length + 1,
+        scene_no: nextSceneNo,
         speaker: sceneSpeaker.trim() || "Narrator",
         dialogue: sceneDialogue.trim() || "Opening scene narration.",
         duration_sec: 8,
@@ -626,11 +813,55 @@ export function W4PacksPage() {
     }
   };
 
-  const handleExportSrt = async () => {
-    if (!orgId || !selectedRoomId) return;
+  const handleTransitionStoryboard = async (
+    storyboardId: string,
+    toStatus: CreatorStoryboardTargetStatus,
+  ) => {
+    if (!orgId || !activeRoomId) return;
     try {
-      const srt = await exportCreatorStoryboardSrt(orgId, selectedRoomId);
+      const res = await transitionCreatorStoryboard(orgId, activeRoomId, storyboardId, toStatus);
+      setStoryboards((prev) => prev.map((s) => (s.id === storyboardId ? res.storyboard : s)));
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Storyboard transition failed") });
+    }
+  };
+
+  const handleCreateAsset = async (e: FormEvent) => {
+    e.preventDefault();
+    if (
+      !orgId ||
+      !activeRoomId ||
+      !assetTitle.trim() ||
+      !assetLicenseName.trim() ||
+      !assetUri.trim()
+    ) {
+      return;
+    }
+    try {
+      const trimmedUrl = assetLicenseUrl.trim();
+      const res = await createCreatorAsset(orgId, activeRoomId, {
+        asset_type: assetType,
+        title: assetTitle.trim(),
+        license_name: assetLicenseName.trim(),
+        ...(trimmedUrl ? { license_url: trimmedUrl } : {}),
+        asset_uri: assetUri.trim(),
+      });
+      setCreatorAssets((prev) => [res.asset, ...prev.filter((a) => a.id !== res.asset.id)]);
+      setAssetTitle("");
+      setAssetLicenseName("");
+      setAssetLicenseUrl("");
+      setAssetUri("");
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Could not register asset license") });
+    }
+  };
+
+  const handleExportSrt = async () => {
+    if (!orgId || !activeRoomId) return;
+    try {
+      const srt = await exportCreatorStoryboardSrt(orgId, activeRoomId);
       setSrtPreview(srt);
+      triggerTextFileDownload("storyboard.srt", srt, "text/plain;charset=utf-8");
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "SRT export failed") });
     }
@@ -638,9 +869,9 @@ export function W4PacksPage() {
 
   const handleCreateProduct = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !prodSku.trim() || !prodTitle.trim()) return;
+    if (!orgId || !activeRoomId || !prodSku.trim() || !prodTitle.trim()) return;
     try {
-      const res = await createCommerceProduct(orgId, selectedRoomId, {
+      const res = await createCommerceProduct(orgId, activeRoomId, {
         sku: prodSku.trim(),
         title: prodTitle.trim(),
         locale: "en",
@@ -648,7 +879,7 @@ export function W4PacksPage() {
         currency: "USD",
         publish_channel: "shopify",
       });
-      setProducts((prev) => [res.product, ...prev]);
+      setProducts((prev) => [res.product, ...prev.filter((p) => p.id !== res.product.id)]);
       setProdSku("");
       setProdTitle("");
     } catch (err) {
@@ -657,10 +888,10 @@ export function W4PacksPage() {
   };
 
   const handleImportCsv = async () => {
-    if (!orgId || !selectedRoomId || !csvImportText.trim()) return;
+    if (!orgId || !activeRoomId || !csvImportText.trim()) return;
     try {
-      const res = await importCommerceProductsCsv(orgId, selectedRoomId, csvImportText);
-      const list = await listCommerceProducts(orgId, selectedRoomId);
+      const res = await importCommerceProductsCsv(orgId, activeRoomId, csvImportText);
+      const list = await listCommerceProducts(orgId, activeRoomId);
       setProducts(list.products);
       pushToast({ tone: "success", title: `Imported ${res.imported} catalog row(s)` });
     } catch (err) {
@@ -669,10 +900,11 @@ export function W4PacksPage() {
   };
 
   const handleExportCsv = async () => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
     try {
-      const csv = await exportCommerceProductsCsv(orgId, selectedRoomId);
+      const csv = await exportCommerceProductsCsv(orgId, activeRoomId);
       setCsvExportPreview(csv);
+      triggerTextFileDownload("commerce-products.csv", csv, "text/csv;charset=utf-8");
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "CSV export failed") });
     }
@@ -682,14 +914,14 @@ export function W4PacksPage() {
     productId: string,
     action: "request" | "approve" | "publish",
   ) => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
     try {
       const res =
         action === "request"
-          ? await requestCommerceApproval(orgId, selectedRoomId, productId)
+          ? await requestCommerceApproval(orgId, activeRoomId, productId)
           : action === "approve"
-            ? await approveCommerceProduct(orgId, selectedRoomId, productId)
-            : await publishCommerceProduct(orgId, selectedRoomId, productId);
+            ? await approveCommerceProduct(orgId, activeRoomId, productId)
+            : await publishCommerceProduct(orgId, activeRoomId, productId);
       setProducts((prev) => prev.map((p) => (p.id === productId ? res.product : p)));
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Commerce transition failed") });
@@ -698,9 +930,9 @@ export function W4PacksPage() {
 
   const handleAddSource = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !sourceTitle.trim() || !sourceUrl.trim()) return;
+    if (!orgId || !activeRoomId || !sourceTitle.trim() || !sourceUrl.trim()) return;
     try {
-      const res = await createResearchSource(orgId, selectedRoomId, {
+      const res = await createResearchSource(orgId, activeRoomId, {
         claim_id: sourceClaimId.trim() || "claim-1",
         title: sourceTitle.trim(),
         source_url: sourceUrl.trim(),
@@ -713,9 +945,9 @@ export function W4PacksPage() {
   };
 
   const handleVerifySource = async (sourceId: string, status: "verified" | "disputed") => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
     try {
-      const res = await verifyResearchSource(orgId, selectedRoomId, sourceId, status);
+      const res = await verifyResearchSource(orgId, activeRoomId, sourceId, status);
       setSources((prev) => prev.map((s) => (s.id === sourceId ? res.source : s)));
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Verification update failed") });
@@ -724,7 +956,7 @@ export function W4PacksPage() {
 
   const handleCreateReport = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !reportTitle.trim()) return;
+    if (!orgId || !activeRoomId || !reportTitle.trim()) return;
     const verifiedIds = sources
       .filter((s) => s.verification_status === "verified")
       .map((s) => s.id);
@@ -736,7 +968,7 @@ export function W4PacksPage() {
       return;
     }
     try {
-      const res = await createResearchReport(orgId, selectedRoomId, {
+      const res = await createResearchReport(orgId, activeRoomId, {
         title: reportTitle.trim(),
         body_md: reportBodyMd,
         source_ids: verifiedIds,
@@ -750,9 +982,9 @@ export function W4PacksPage() {
 
   const handleCreateTicket = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !ticketSubject.trim()) return;
+    if (!orgId || !activeRoomId || !ticketSubject.trim()) return;
     try {
-      const res = await createSupportTicket(orgId, selectedRoomId, {
+      const res = await createSupportTicket(orgId, activeRoomId, {
         channel: ticketChannel,
         requester_ref: ticketRequester.trim() || "customer-01",
         subject: ticketSubject.trim(),
@@ -765,10 +997,13 @@ export function W4PacksPage() {
   };
 
   const handleDraftTicket = async (ticketId: string) => {
-    if (!orgId || !selectedRoomId) return;
-    const text = draftReplies[ticketId]?.trim() || "We are investigating and will update shortly.";
+    if (!orgId || !activeRoomId) return;
+    const existing = tickets.find((item) => item.id === ticketId);
+    const text =
+      (draftReplies[ticketId] ?? existing?.draft_reply ?? "").trim() ||
+      "We are investigating and will update shortly.";
     try {
-      const res = await draftSupportTicketReply(orgId, selectedRoomId, ticketId, text);
+      const res = await saveSupportTicketDraft(orgId, activeRoomId, ticketId, text);
       setTickets((prev) => prev.map((tk) => (tk.id === ticketId ? res.ticket : tk)));
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Draft reply failed") });
@@ -776,10 +1011,12 @@ export function W4PacksPage() {
   };
 
   const handleApproveTicket = async (ticketId: string) => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
+    const tk = tickets.find((item) => item.id === ticketId);
+    const finalReply = (draftReplies[ticketId] ?? tk?.draft_reply ?? "").trim() || undefined;
     try {
-      const res = await approveSupportTicketReply(orgId, selectedRoomId, ticketId);
-      setTickets((prev) => prev.map((tk) => (tk.id === ticketId ? res.ticket : tk)));
+      const res = await approveSupportTicketReply(orgId, activeRoomId, ticketId, finalReply);
+      setTickets((prev) => prev.map((item) => (item.id === ticketId ? res.ticket : item)));
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Ticket approval failed") });
     }
@@ -787,20 +1024,22 @@ export function W4PacksPage() {
 
   const handleCreateClient = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !clientName.trim()) return;
-    const slug =
-      clientSlug.trim() ||
-      clientName
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "");
+    if (!orgId || !activeRoomId || !clientName.trim()) return;
+    const trimmedSlug = clientSlug.trim();
     try {
-      const res = await createAgencyClient(orgId, selectedRoomId, {
+      const res = await createAgencyClient(orgId, activeRoomId, {
         client_name: clientName.trim(),
-        client_slug: slug || "client-room",
+        ...(trimmedSlug ? { client_slug: trimmedSlug } : {}),
       });
-      setClients((prev) => [res.client, ...prev]);
+      setClients((prev) => [res.client, ...prev.filter((c) => c.id !== res.client.id)]);
+      if (res.workspace_room?.id) {
+        setExtraRooms((prev) =>
+          prev.some((r) => r.id === res.workspace_room!.id)
+            ? prev
+            : [...prev, { id: res.workspace_room!.id, name: res.workspace_room!.name }],
+        );
+      }
+      await refreshRooms();
       setClientName("");
       setClientSlug("");
     } catch (err) {
@@ -810,32 +1049,59 @@ export function W4PacksPage() {
 
   const handleCreateRubric = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || !rubricTitle.trim()) return;
+    if (!orgId || !activeRoomId || !rubricTitle.trim()) return;
+    const maxScore = Math.min(1000, Math.max(1, Number.parseInt(rubricMaxScore, 10) || 100));
+    const firstPoints = Math.floor(maxScore / 2);
+    const secondPoints = maxScore - firstPoints;
     try {
-      const res = await createEducationRubric(orgId, selectedRoomId, {
+      const res = await createEducationRubric(orgId, activeRoomId, {
         title: rubricTitle.trim(),
-        max_score: 100,
+        max_score: maxScore,
         criteria: [
-          { name: "Clarity & Structure", points: 50 },
-          { name: "Evidence & Accuracy", points: 50 },
+          { name: "Clarity & Structure", points: firstPoints },
+          { name: "Evidence & Accuracy", points: secondPoints },
         ],
       });
       setRubrics((prev) => [res.rubric, ...prev]);
+      setSelectedRubricId(res.rubric.id);
+      setSubmissionDraftScore((prev) => {
+        if (!scoreEditedByUser) return String(Math.round(res.rubric.max_score * 0.88));
+        const parsed = Number.parseInt(prev, 10);
+        if (!Number.isFinite(parsed)) return String(Math.round(res.rubric.max_score * 0.88));
+        return String(Math.min(Math.max(0, parsed), res.rubric.max_score));
+      });
       setRubricTitle("");
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Rubric creation failed") });
     }
   };
 
+  const handleSelectRubric = (nextRubricId: string) => {
+    setSelectedRubricId(nextRubricId);
+    const target = rubrics.find((r) => r.id === nextRubricId);
+    if (!target) return;
+    setSubmissionDraftScore((prev) => {
+      if (!scoreEditedByUser) return String(Math.round(target.max_score * 0.88));
+      const parsed = Number.parseInt(prev, 10);
+      if (!Number.isFinite(parsed)) return String(Math.round(target.max_score * 0.88));
+      return String(Math.min(Math.max(0, parsed), target.max_score));
+    });
+  };
+
   const handleCreateSubmission = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !selectedRoomId || rubrics.length === 0 || !submissionText.trim()) return;
+    const targetRubric = selectedRubric ?? rubrics[0];
+    if (!orgId || !activeRoomId || !targetRubric || !submissionText.trim()) return;
+    const rawScore = Number.parseInt(submissionDraftScore, 10);
+    const boundedScore = Number.isFinite(rawScore)
+      ? Math.min(Math.max(0, rawScore), targetRubric.max_score)
+      : Math.round(targetRubric.max_score * 0.88);
     try {
-      const res = await createEducationSubmission(orgId, selectedRoomId, {
-        rubric_id: rubrics[0]!.id,
+      const res = await createEducationSubmission(orgId, activeRoomId, {
+        rubric_id: targetRubric.id,
         learner_ref: submissionLearner.trim() || "learner-01",
         submission_text: submissionText.trim(),
-        draft_score: 88,
+        draft_score: boundedScore,
         draft_feedback: "Well-structured argument; awaiting instructor review.",
       });
       setSubmissions((prev) => [res.submission, ...prev]);
@@ -849,9 +1115,9 @@ export function W4PacksPage() {
     submissionId: string,
     decision: "approved" | "returned",
   ) => {
-    if (!orgId || !selectedRoomId) return;
+    if (!orgId || !activeRoomId) return;
     try {
-      const res = await reviewEducationSubmission(orgId, selectedRoomId, submissionId, {
+      const res = await reviewEducationSubmission(orgId, activeRoomId, submissionId, {
         decision,
       });
       setSubmissions((prev) => prev.map((s) => (s.id === submissionId ? res.submission : s)));
@@ -904,42 +1170,58 @@ export function W4PacksPage() {
       </header>
 
       {/* Primary View Switcher */}
-      <div
-        role="tablist"
-        aria-label="W4 Packs sections"
-        className="flex flex-wrap items-center gap-2 border-b border-[var(--k-border)] pb-3"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "gallery"}
-          onClick={() => setActiveTab("gallery")}
-          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
-            activeTab === "gallery"
-              ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-              : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-          }`}
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--k-border)] pb-3">
+        <div
+          role="tablist"
+          aria-label="W4 Packs sections"
+          className="flex flex-wrap items-center gap-2"
         >
-          <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{t.w4.galleryTab}</span>
-        </button>
+          <button
+            ref={(el) => {
+              primaryTabRefs.current.gallery = el;
+            }}
+            id="w4-tab-gallery"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "gallery"}
+            aria-controls="w4-tabpanel-gallery"
+            tabIndex={activeTab === "gallery" ? 0 : -1}
+            onClick={() => setActiveTab("gallery")}
+            onKeyDown={(e) => handlePrimaryTabKeyDown(e, "gallery")}
+            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+              activeTab === "gallery"
+                ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+            }`}
+          >
+            <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{t.w4.galleryTab}</span>
+          </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "workspace"}
-          onClick={() => setActiveTab("workspace")}
-          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
-            activeTab === "workspace"
-              ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-              : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-          }`}
-        >
-          <PackageCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{t.w4.workspaceTab}</span>
-        </button>
+          <button
+            ref={(el) => {
+              primaryTabRefs.current.workspace = el;
+            }}
+            id="w4-tab-workspace"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "workspace"}
+            aria-controls="w4-tabpanel-workspace"
+            tabIndex={activeTab === "workspace" ? 0 : -1}
+            onClick={() => setActiveTab("workspace")}
+            onKeyDown={(e) => handlePrimaryTabKeyDown(e, "workspace")}
+            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+              activeTab === "workspace"
+                ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+            }`}
+          >
+            <PackageCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{t.w4.workspaceTab}</span>
+          </button>
+        </div>
 
-        <div className="ml-auto flex min-w-0 items-center gap-2">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
           <label
             htmlFor="w4-room-select"
             className="text-[12px] font-medium text-[var(--k-text-muted)]"
@@ -949,17 +1231,27 @@ export function W4PacksPage() {
           <select
             id="w4-room-select"
             aria-label={t.w4.selectRoom}
-            value={selectedRoomId}
+            value={effectiveSelectedRoomId}
             onChange={(e) => setSelectedRoomId(e.target.value)}
             className="min-h-[44px] max-w-[190px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
           >
-            <option value="">New room on install</option>
+            <option value={NEW_ROOM_OPTION}>New room on install</option>
             {availableRooms.map((r) => (
               <option key={r.id} value={r.id}>
                 #{r.name}
               </option>
             ))}
           </select>
+          {effectiveSelectedRoomId === NEW_ROOM_OPTION && availableRooms.length > 0 && (
+            <input
+              type="text"
+              aria-label="Custom room name"
+              placeholder="Optional room name"
+              value={newRoomName}
+              onChange={(e) => setNewRoomName(e.target.value)}
+              className="min-h-[44px] max-w-[170px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            />
+          )}
         </div>
       </div>
 
@@ -983,7 +1275,12 @@ export function W4PacksPage() {
 
       {/* TAB 1: TEMPLATE GALLERY */}
       {activeTab === "gallery" && (
-        <section className="min-w-0 space-y-4">
+        <section
+          id="w4-tabpanel-gallery"
+          role="tabpanel"
+          aria-labelledby="w4-tab-gallery"
+          className="min-w-0 space-y-4"
+        >
           {/* Category Filter Bar */}
           <div
             role="group"
@@ -1188,8 +1485,13 @@ export function W4PacksPage() {
 
       {/* TAB 2: ACTIVE ROOM PACK WORKSPACE */}
       {activeTab === "workspace" && (
-        <section className="min-w-0 space-y-6">
-          {!selectedRoomId ? (
+        <section
+          id="w4-tabpanel-workspace"
+          role="tabpanel"
+          aria-labelledby="w4-tab-workspace"
+          className="min-w-0 space-y-6"
+        >
+          {!activeRoomId ? (
             <EmptyState
               title={t.w4.noRoomSelected}
               description="Install any pack from the Template Gallery to spin up a configured room."
@@ -1213,7 +1515,7 @@ export function W4PacksPage() {
                   </h2>
                   <button
                     type="button"
-                    onClick={() => void loadRoomWorkspace(selectedRoomId)}
+                    onClick={() => void loadRoomWorkspace(activeRoomId)}
                     className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1357,10 +1659,17 @@ export function W4PacksPage() {
                     return (
                       <button
                         key={tab.id}
+                        ref={(el) => {
+                          domainTabRefs.current[tab.id] = el;
+                        }}
+                        id={`w4-domain-tab-${tab.id}`}
                         type="button"
                         role="tab"
                         aria-selected={selected}
+                        aria-controls={`w4-domain-tabpanel-${tab.id}`}
+                        tabIndex={selected ? 0 : -1}
                         onClick={() => setDomainTab(tab.id)}
+                        onKeyDown={(e) => handleDomainTabKeyDown(e, tab.id)}
                         className={`min-h-[44px] rounded-xl border px-3 py-1.5 text-[12.5px] font-medium transition-colors sm:min-h-[38px] ${
                           selected
                             ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
@@ -1373,766 +1682,984 @@ export function W4PacksPage() {
                   })}
                 </div>
 
-                {/* 1. Creator Storyboard & SRT */}
-                {domainTab === "creator" && (
-                  <div className="space-y-4">
-                    <form
-                      onSubmit={(e) => void handleCreateStoryboard(e)}
-                      className="grid grid-cols-1 gap-2 sm:grid-cols-4"
-                    >
-                      <input
-                        type="text"
-                        aria-label="Scene title"
-                        placeholder="Scene title"
-                        value={sceneTitle}
-                        onChange={(e) => setSceneTitle(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Speaker"
-                        placeholder="Speaker"
-                        value={sceneSpeaker}
-                        onChange={(e) => setSceneSpeaker(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Dialogue"
-                        placeholder="Dialogue line"
-                        value={sceneDialogue}
-                        onChange={(e) => setSceneDialogue(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="submit"
-                          className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                        >
-                          <Video className="h-4 w-4" aria-hidden="true" />
-                          <span>Add Scene</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleExportSrt()}
-                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
-                        >
-                          <Download className="h-4 w-4" aria-hidden="true" />
-                          <span>Export SRT</span>
-                        </button>
-                      </div>
-                    </form>
-
-                    {storyboards.length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
-                        No storyboard scenes yet. Add a scene and export timed SRT captions.
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {storyboards.map((scene) => (
-                          <div
-                            key={scene.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                <div
+                  id={`w4-domain-tabpanel-${domainTab}`}
+                  role="tabpanel"
+                  aria-labelledby={`w4-domain-tab-${domainTab}`}
+                  className="min-w-0"
+                >
+                  {/* 1. Creator Storyboard, Transitions & Asset License Ledger */}
+                  {domainTab === "creator" && (
+                    <div className="space-y-4">
+                      <form
+                        onSubmit={(e) => void handleCreateStoryboard(e)}
+                        className="grid grid-cols-1 gap-2 sm:grid-cols-4"
+                      >
+                        <input
+                          type="text"
+                          aria-label="Scene title"
+                          placeholder="Scene title"
+                          value={sceneTitle}
+                          onChange={(e) => setSceneTitle(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="text"
+                          aria-label="Speaker"
+                          placeholder="Speaker"
+                          value={sceneSpeaker}
+                          onChange={(e) => setSceneSpeaker(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="text"
+                          aria-label="Dialogue"
+                          placeholder="Dialogue line"
+                          value={sceneDialogue}
+                          onChange={(e) => setSceneDialogue(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="submit"
+                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
                           >
-                            <div className="min-w-0">
-                              <div className="font-medium text-[var(--k-text)]">
-                                Scene {scene.scene_no}: {scene.title}
-                              </div>
-                              <div className="text-[12px] text-[var(--k-text-muted)]">
-                                {scene.speaker}: {scene.dialogue} ({scene.duration_sec}s)
-                              </div>
-                            </div>
-                            <Badge tone="accent">{scene.status}</Badge>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {srtPreview !== null && (
-                      <pre className="overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[12px] text-[var(--k-text-secondary)]">
-                        {srtPreview}
-                      </pre>
-                    )}
-                  </div>
-                )}
-
-                {/* 2. Commerce Catalog & Mandatory Approval Gate */}
-                {domainTab === "commerce" && (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-warning)]">
-                      <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>
-                        {t.w4.mandatoryGateBadge}: Catalog items cannot publish until
-                        human-approved.
-                      </span>
-                    </div>
-
-                    <form
-                      onSubmit={(e) => void handleCreateProduct(e)}
-                      className="grid grid-cols-1 gap-2 sm:grid-cols-4"
-                    >
-                      <input
-                        type="text"
-                        aria-label="Product SKU"
-                        placeholder="SKU (e.g. SKU-101)"
-                        value={prodSku}
-                        onChange={(e) => setProdSku(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Product title"
-                        placeholder="Product title"
-                        value={prodTitle}
-                        onChange={(e) => setProdTitle(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="number"
-                        min={0}
-                        aria-label="Price in cents"
-                        placeholder="Price cents"
-                        value={prodPriceCents}
-                        onChange={(e) => setProdPriceCents(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <button
-                        type="submit"
-                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                      >
-                        <ShoppingBag className="h-4 w-4" aria-hidden="true" />
-                        <span>Add Product</span>
-                      </button>
-                    </form>
-
-                    <div className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
-                      <label
-                        htmlFor="w4-commerce-csv"
-                        className="block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                      >
-                        Catalog CSV Import / Export
-                      </label>
-                      <textarea
-                        id="w4-commerce-csv"
-                        aria-label="Catalog CSV payload"
-                        rows={2}
-                        value={csvImportText}
-                        onChange={(e) => setCsvImportText(e.target.value)}
-                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 font-mono text-[12px] text-[var(--k-text)]"
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleImportCsv()}
-                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
-                        >
-                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Import CSV</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleExportCsv()}
-                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
-                        >
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Export CSV</span>
-                        </button>
-                      </div>
-                      {csvExportPreview !== null && (
-                        <pre className="overflow-x-auto rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 font-mono text-[11.5px] text-[var(--k-text-secondary)]">
-                          {csvExportPreview}
-                        </pre>
-                      )}
-                    </div>
-
-                    {products.length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
-                        No catalog items yet. Add a product or import CSV to test the approval gate.
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {products.map((prod) => (
-                          <div
-                            key={prod.id}
-                            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                            <Video className="h-4 w-4" aria-hidden="true" />
+                            <span>Add Scene</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExportSrt()}
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
                           >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-semibold text-[var(--k-text)]">
-                                  {prod.title}
-                                </span>
-                                <span className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                                  {prod.sku} · {(prod.price_cents / 100).toFixed(2)} {prod.currency}
-                                </span>
-                                <Badge tone={commerceStatusTone(prod.publish_status)}>
-                                  {prod.publish_status}
-                                </Badge>
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              {prod.publish_status === "draft" && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleProductTransition(prod.id, "request")}
-                                  className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
-                                >
-                                  Request Approval
-                                </button>
-                              )}
-                              {prod.publish_status === "pending_approval" && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleProductTransition(prod.id, "approve")}
-                                  className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-                                >
-                                  Approve Catalog Item
-                                </button>
-                              )}
-                              {prod.publish_status === "approved" && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleProductTransition(prod.id, "publish")}
-                                  className="min-h-[44px] rounded-xl bg-[var(--k-success)] px-3 py-1.5 text-[12px] font-semibold text-black"
-                                >
-                                  Publish
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                            <Download className="h-4 w-4" aria-hidden="true" />
+                            <span>Export SRT</span>
+                          </button>
+                        </div>
+                      </form>
 
-                {/* 3. Research Citations & TOC Reports */}
-                {domainTab === "research" && (
-                  <div className="space-y-4">
-                    <form
-                      onSubmit={(e) => void handleAddSource(e)}
-                      className="grid grid-cols-1 gap-2 sm:grid-cols-4"
-                    >
-                      <input
-                        type="text"
-                        aria-label="Claim ID"
-                        placeholder="Claim ID"
-                        value={sourceClaimId}
-                        onChange={(e) => setSourceClaimId(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Source title"
-                        placeholder="Source title"
-                        value={sourceTitle}
-                        onChange={(e) => setSourceTitle(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="url"
-                        aria-label="Citation URL"
-                        placeholder="https://..."
-                        value={sourceUrl}
-                        onChange={(e) => setSourceUrl(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <button
-                        type="submit"
-                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                      >
-                        <BookOpen className="h-4 w-4" aria-hidden="true" />
-                        <span>Add Citation</span>
-                      </button>
-                    </form>
-
-                    {sources.length > 0 && (
-                      <div className="space-y-2">
-                        {sources.map((src) => {
-                          const safeUrl = safeExternalHttpUrl(src.source_url);
-                          return (
+                      {storyboards.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
+                          No storyboard scenes yet. Add a scene and export timed SRT captions.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {storyboards.map((scene) => (
                             <div
-                              key={src.id}
+                              key={scene.id}
                               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
                             >
                               <div className="min-w-0">
+                                <div className="font-medium text-[var(--k-text)]">
+                                  Scene {scene.scene_no}: {scene.title}
+                                </div>
+                                <div className="text-[12px] text-[var(--k-text-muted)]">
+                                  {scene.speaker}: {scene.dialogue} ({scene.duration_sec}s)
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Badge tone={storyboardStatusTone(scene.status)}>
+                                  {scene.status}
+                                </Badge>
+                                {scene.status === "draft" && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTransitionStoryboard(scene.id, "fact_checked")
+                                    }
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                  >
+                                    Mark Fact-Checked
+                                  </button>
+                                )}
+                                {scene.status === "fact_checked" && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTransitionStoryboard(scene.id, "approved")
+                                    }
+                                    className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+                                  >
+                                    Approve Scene
+                                  </button>
+                                )}
+                                {scene.status === "approved" && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTransitionStoryboard(scene.id, "exported")
+                                    }
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                  >
+                                    Mark Exported
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {srtPreview !== null && (
+                        <pre className="overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[12px] text-[var(--k-text-secondary)]">
+                          {srtPreview}
+                        </pre>
+                      )}
+
+                      {/* Asset License Ledger */}
+                      <div className="space-y-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="m-0 text-[14px] font-semibold text-[var(--k-text)]">
+                            Asset License Ledger
+                          </h3>
+                          <Badge tone="neutral">{creatorAssets.length} licensed</Badge>
+                        </div>
+
+                        <form
+                          onSubmit={(e) => void handleCreateAsset(e)}
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+                        >
+                          <select
+                            aria-label="Asset type"
+                            value={assetType}
+                            onChange={(e) => setAssetType(e.target.value as CreatorAssetType)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          >
+                            <option value="image">Image</option>
+                            <option value="font">Font</option>
+                            <option value="audio">Audio</option>
+                            <option value="video">Video</option>
+                          </select>
+                          <input
+                            type="text"
+                            aria-label="Asset title"
+                            placeholder="Asset title"
+                            value={assetTitle}
+                            onChange={(e) => setAssetTitle(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <input
+                            type="text"
+                            aria-label="License name"
+                            placeholder="License (e.g. SIL OFL 1.1)"
+                            value={assetLicenseName}
+                            onChange={(e) => setAssetLicenseName(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <input
+                            type="url"
+                            aria-label="License URL"
+                            placeholder="License URL (optional)"
+                            value={assetLicenseUrl}
+                            onChange={(e) => setAssetLicenseUrl(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <input
+                            type="text"
+                            aria-label="Asset URI"
+                            placeholder="Asset URI (e.g. r2://assets/inter.woff2)"
+                            value={assetUri}
+                            onChange={(e) => setAssetUri(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <button
+                            type="submit"
+                            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                          >
+                            <Plus className="h-4 w-4" aria-hidden="true" />
+                            <span>Register Asset</span>
+                          </button>
+                        </form>
+
+                        {creatorAssets.length === 0 ? (
+                          <div className="rounded-lg border border-dashed border-[var(--k-border)] p-3 text-[12.5px] text-[var(--k-text-muted)]">
+                            No licensed assets registered in this room ledger yet.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {creatorAssets.map((asset) => {
+                              const safeLicenseUrl = safeExternalHttpUrl(asset.license_url);
+                              return (
+                                <div
+                                  key={asset.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 text-[12.5px]"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <Badge tone="violet">{asset.asset_type}</Badge>
+                                      <span className="font-semibold text-[var(--k-text)]">
+                                        {asset.title}
+                                      </span>
+                                      <Badge tone="accent">{asset.license_name}</Badge>
+                                    </div>
+                                    <div className="mt-1 font-mono text-[11px] text-[var(--k-text-muted)] break-all">
+                                      {asset.asset_uri}
+                                    </div>
+                                  </div>
+                                  {safeLicenseUrl && (
+                                    <a
+                                      href={safeLicenseUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--k-accent)] hover:underline"
+                                    >
+                                      <span>License</span>
+                                      <ExternalLink
+                                        className="h-3 w-3 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                    </a>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 2. Commerce Catalog & Mandatory Approval Gate */}
+                  {domainTab === "commerce" && (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-warning)]">
+                        <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>
+                          {t.w4.mandatoryGateBadge}: Catalog items cannot publish until
+                          human-approved.
+                        </span>
+                      </div>
+
+                      <form
+                        onSubmit={(e) => void handleCreateProduct(e)}
+                        className="grid grid-cols-1 gap-2 sm:grid-cols-4"
+                      >
+                        <input
+                          type="text"
+                          aria-label="Product SKU"
+                          placeholder="SKU (e.g. SKU-101)"
+                          value={prodSku}
+                          onChange={(e) => setProdSku(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="text"
+                          aria-label="Product title"
+                          placeholder="Product title"
+                          value={prodTitle}
+                          onChange={(e) => setProdTitle(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          aria-label="Price in cents"
+                          placeholder="Price cents"
+                          value={prodPriceCents}
+                          onChange={(e) => setProdPriceCents(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <button
+                          type="submit"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                        >
+                          <ShoppingBag className="h-4 w-4" aria-hidden="true" />
+                          <span>Add Product</span>
+                        </button>
+                      </form>
+
+                      <div className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <label
+                          htmlFor="w4-commerce-csv"
+                          className="block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                        >
+                          Catalog CSV Import / Export
+                        </label>
+                        <textarea
+                          id="w4-commerce-csv"
+                          aria-label="Catalog CSV payload"
+                          rows={2}
+                          value={csvImportText}
+                          onChange={(e) => setCsvImportText(e.target.value)}
+                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 font-mono text-[12px] text-[var(--k-text)]"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleImportCsv()}
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
+                          >
+                            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Import CSV</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExportCsv()}
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Export CSV</span>
+                          </button>
+                        </div>
+                        {csvExportPreview !== null && (
+                          <pre className="overflow-x-auto rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 font-mono text-[11.5px] text-[var(--k-text-secondary)]">
+                            {csvExportPreview}
+                          </pre>
+                        )}
+                      </div>
+
+                      {products.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
+                          No catalog items yet. Add a product or import CSV to test the approval
+                          gate.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {products.map((prod) => (
+                            <div
+                              key={prod.id}
+                              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                            >
+                              <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-medium text-[var(--k-text)]">
-                                    [{src.claim_id}] {src.title}
+                                  <span className="font-semibold text-[var(--k-text)]">
+                                    {prod.title}
+                                  </span>
+                                  <span className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                                    {prod.sku} · {(prod.price_cents / 100).toFixed(2)}{" "}
+                                    {prod.currency}
+                                  </span>
+                                  <Badge tone={commerceStatusTone(prod.publish_status)}>
+                                    {prod.publish_status}
+                                  </Badge>
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                {prod.publish_status === "draft" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleProductTransition(prod.id, "request")}
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                  >
+                                    Request Approval
+                                  </button>
+                                )}
+                                {prod.publish_status === "pending_approval" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleProductTransition(prod.id, "approve")}
+                                    className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+                                  >
+                                    Approve Catalog Item
+                                  </button>
+                                )}
+                                {prod.publish_status === "approved" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleProductTransition(prod.id, "publish")}
+                                    className="min-h-[44px] rounded-xl bg-[var(--k-success)] px-3 py-1.5 text-[12px] font-semibold text-black"
+                                  >
+                                    Publish
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 3. Research Citations & TOC Reports */}
+                  {domainTab === "research" && (
+                    <div className="space-y-4">
+                      <form
+                        onSubmit={(e) => void handleAddSource(e)}
+                        className="grid grid-cols-1 gap-2 sm:grid-cols-4"
+                      >
+                        <input
+                          type="text"
+                          aria-label="Claim ID"
+                          placeholder="Claim ID"
+                          value={sourceClaimId}
+                          onChange={(e) => setSourceClaimId(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="text"
+                          aria-label="Source title"
+                          placeholder="Source title"
+                          value={sourceTitle}
+                          onChange={(e) => setSourceTitle(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="url"
+                          aria-label="Citation URL"
+                          placeholder="https://..."
+                          value={sourceUrl}
+                          onChange={(e) => setSourceUrl(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <button
+                          type="submit"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                        >
+                          <BookOpen className="h-4 w-4" aria-hidden="true" />
+                          <span>Add Citation</span>
+                        </button>
+                      </form>
+
+                      {sources.length > 0 && (
+                        <div className="space-y-2">
+                          {sources.map((src) => {
+                            const safeUrl = safeExternalHttpUrl(src.source_url);
+                            return (
+                              <div
+                                key={src.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-medium text-[var(--k-text)]">
+                                      [{src.claim_id}] {src.title}
+                                    </span>
+                                    <Badge
+                                      tone={
+                                        src.verification_status === "verified"
+                                          ? "success"
+                                          : src.verification_status === "disputed"
+                                            ? "danger"
+                                            : "warning"
+                                      }
+                                    >
+                                      {src.verification_status}
+                                    </Badge>
+                                  </div>
+                                  {safeUrl && (
+                                    <a
+                                      href={safeUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="mt-1 inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--k-accent)] hover:underline break-all"
+                                    >
+                                      <span>{safeUrl}</span>
+                                      <ExternalLink
+                                        className="h-3 w-3 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                    </a>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleVerifySource(src.id, "verified")}
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                  >
+                                    Verify
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleVerifySource(src.id, "disputed")}
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)]"
+                                  >
+                                    Dispute
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={(e) => void handleCreateReport(e)}
+                        className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <input
+                            type="text"
+                            aria-label="Report title"
+                            placeholder="TOC Report title"
+                            value={reportTitle}
+                            onChange={(e) => setReportTitle(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] sm:col-span-2"
+                          />
+                          <button
+                            type="submit"
+                            className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                          >
+                            Generate TOC Report
+                          </button>
+                        </div>
+                        <textarea
+                          aria-label="Report markdown"
+                          rows={2}
+                          value={reportBodyMd}
+                          onChange={(e) => setReportBodyMd(e.target.value)}
+                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 font-mono text-[12px] text-[var(--k-text)]"
+                        />
+                      </form>
+
+                      {reports.map((rpt) => {
+                        const toc =
+                          rpt.toc ??
+                          parseJsonSafe<Array<{ level?: number; text?: string; title?: string }>>(
+                            rpt.toc_json,
+                            [],
+                          );
+                        return (
+                          <div
+                            key={rpt.id}
+                            className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-[var(--k-text)]">
+                                {rpt.title}
+                              </span>
+                              <Badge tone="accent">{rpt.citation_count} citations</Badge>
+                            </div>
+                            {toc.length > 0 && (
+                              <ul className="mt-2 mb-0 list-disc pl-5 text-[12px] text-[var(--k-text-secondary)]">
+                                {toc.map((item, idx) => (
+                                  <li key={`${rpt.id}-toc-${idx}`}>
+                                    {item.text ?? item.title ?? "Section"}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* 4. Support Omnichannel SLA Inbox */}
+                  {domainTab === "support" && (
+                    <div className="space-y-4">
+                      <form
+                        onSubmit={(e) => void handleCreateTicket(e)}
+                        className="grid grid-cols-1 gap-2 sm:grid-cols-4"
+                      >
+                        <select
+                          aria-label="Support channel"
+                          value={ticketChannel}
+                          onChange={(e) =>
+                            setTicketChannel(e.target.value as SupportTicketRecord["channel"])
+                          }
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        >
+                          <option value="slack">Slack</option>
+                          <option value="discord">Discord</option>
+                          <option value="telegram">Telegram</option>
+                          <option value="line">LINE</option>
+                          <option value="email">Email</option>
+                          <option value="web">Web</option>
+                        </select>
+                        <input
+                          type="text"
+                          aria-label="Requester handle"
+                          placeholder="Requester ref"
+                          value={ticketRequester}
+                          onChange={(e) => setTicketRequester(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="text"
+                          aria-label="Ticket subject"
+                          placeholder="Ticket subject"
+                          value={ticketSubject}
+                          onChange={(e) => setTicketSubject(e.target.value)}
+                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <button
+                          type="submit"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                        >
+                          <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                          <span>Create Ticket</span>
+                        </button>
+                      </form>
+
+                      {tickets.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
+                          No support tickets in this room inbox.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {tickets.map((tk) => (
+                            <div
+                              key={tk.id}
+                              className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Badge tone="violet">{tk.channel}</Badge>
+                                  <span className="font-semibold text-[var(--k-text)]">
+                                    {tk.subject}
                                   </span>
                                   <Badge
                                     tone={
-                                      src.verification_status === "verified"
+                                      tk.approval_status === "approved" ||
+                                      tk.approval_status === "sent"
                                         ? "success"
-                                        : src.verification_status === "disputed"
+                                        : tk.approval_status === "rejected"
                                           ? "danger"
                                           : "warning"
                                     }
                                   >
-                                    {src.verification_status}
+                                    {tk.approval_status}
                                   </Badge>
+                                  {Boolean(tk.sla_breached) && (
+                                    <Badge tone="danger">SLA Breached</Badge>
+                                  )}
                                 </div>
-                                {safeUrl && (
-                                  <a
-                                    href={safeUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="mt-1 inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--k-accent)] hover:underline break-all"
-                                  >
-                                    <span>{safeUrl}</span>
-                                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                  </a>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleVerifySource(src.id, "verified")}
-                                  className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
-                                >
-                                  Verify
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleVerifySource(src.id, "disputed")}
-                                  className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)]"
-                                >
-                                  Dispute
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <form
-                      onSubmit={(e) => void handleCreateReport(e)}
-                      className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
-                    >
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        <input
-                          type="text"
-                          aria-label="Report title"
-                          placeholder="TOC Report title"
-                          value={reportTitle}
-                          onChange={(e) => setReportTitle(e.target.value)}
-                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] sm:col-span-2"
-                        />
-                        <button
-                          type="submit"
-                          className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                        >
-                          Generate TOC Report
-                        </button>
-                      </div>
-                      <textarea
-                        aria-label="Report markdown"
-                        rows={2}
-                        value={reportBodyMd}
-                        onChange={(e) => setReportBodyMd(e.target.value)}
-                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 font-mono text-[12px] text-[var(--k-text)]"
-                      />
-                    </form>
-
-                    {reports.map((rpt) => {
-                      const toc =
-                        rpt.toc ??
-                        parseJsonSafe<Array<{ level?: number; text?: string; title?: string }>>(
-                          rpt.toc_json,
-                          [],
-                        );
-                      return (
-                        <div
-                          key={rpt.id}
-                          className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-semibold text-[var(--k-text)]">{rpt.title}</span>
-                            <Badge tone="accent">{rpt.citation_count} citations</Badge>
-                          </div>
-                          {toc.length > 0 && (
-                            <ul className="mt-2 mb-0 list-disc pl-5 text-[12px] text-[var(--k-text-secondary)]">
-                              {toc.map((item, idx) => (
-                                <li key={`${rpt.id}-toc-${idx}`}>
-                                  {item.text ?? item.title ?? "Section"}
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* 4. Support Omnichannel SLA Inbox */}
-                {domainTab === "support" && (
-                  <div className="space-y-4">
-                    <form
-                      onSubmit={(e) => void handleCreateTicket(e)}
-                      className="grid grid-cols-1 gap-2 sm:grid-cols-4"
-                    >
-                      <select
-                        aria-label="Support channel"
-                        value={ticketChannel}
-                        onChange={(e) =>
-                          setTicketChannel(e.target.value as SupportTicketRecord["channel"])
-                        }
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      >
-                        <option value="slack">Slack</option>
-                        <option value="discord">Discord</option>
-                        <option value="telegram">Telegram</option>
-                        <option value="line">LINE</option>
-                        <option value="email">Email</option>
-                        <option value="web">Web</option>
-                      </select>
-                      <input
-                        type="text"
-                        aria-label="Requester handle"
-                        placeholder="Requester ref"
-                        value={ticketRequester}
-                        onChange={(e) => setTicketRequester(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Ticket subject"
-                        placeholder="Ticket subject"
-                        value={ticketSubject}
-                        onChange={(e) => setTicketSubject(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <button
-                        type="submit"
-                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                      >
-                        <MessageSquare className="h-4 w-4" aria-hidden="true" />
-                        <span>Create Ticket</span>
-                      </button>
-                    </form>
-
-                    {tickets.length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
-                        No support tickets in this room inbox.
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {tickets.map((tk) => (
-                          <div
-                            key={tk.id}
-                            className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <Badge tone="violet">{tk.channel}</Badge>
-                                <span className="font-semibold text-[var(--k-text)]">
-                                  {tk.subject}
+                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--k-text-muted)]">
+                                  <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                                  SLA: {tk.sla_due_at}
                                 </span>
-                                <Badge
-                                  tone={
-                                    tk.approval_status === "approved" ||
-                                    tk.approval_status === "sent"
-                                      ? "success"
-                                      : "warning"
-                                  }
-                                >
-                                  {tk.approval_status}
-                                </Badge>
                               </div>
-                              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--k-text-muted)]">
-                                <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                                SLA: {tk.sla_due_at}
-                              </span>
-                            </div>
 
-                            <div className="flex flex-wrap items-center gap-2">
-                              <input
-                                type="text"
-                                aria-label={`Draft reply for ${tk.subject}`}
-                                placeholder="Agent draft reply..."
-                                value={draftReplies[tk.id] ?? tk.draft_reply}
-                                onChange={(e) =>
-                                  setDraftReplies((prev) => ({ ...prev, [tk.id]: e.target.value }))
-                                }
-                                className="min-h-[44px] min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => void handleDraftTicket(tk.id)}
-                                className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
-                              >
-                                Save Draft
-                              </button>
-                              {(tk.approval_status === "pending" ||
-                                tk.approval_status === "rejected") && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleApproveTicket(tk.id)}
-                                  className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-                                >
-                                  Approve Reply
-                                </button>
+                              {tk.approval_status === "pending" ||
+                              tk.approval_status === "rejected" ? (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    aria-label={`Draft reply for ${tk.subject}`}
+                                    placeholder="Agent draft reply..."
+                                    value={draftReplies[tk.id] ?? tk.draft_reply}
+                                    onChange={(e) =>
+                                      setDraftReplies((prev) => ({
+                                        ...prev,
+                                        [tk.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="min-h-[44px] min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)]"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDraftTicket(tk.id)}
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                  >
+                                    {tk.approval_status === "rejected"
+                                      ? "Save Revised Draft"
+                                      : "Save Draft"}
+                                  </button>
+                                  {tk.approval_status === "pending" && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleApproveTicket(tk.id)}
+                                      className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+                                    >
+                                      Approve Reply
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                (tk.final_reply ?? tk.draft_reply) && (
+                                  <div className="rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12.5px] text-[var(--k-text-secondary)]">
+                                    {tk.final_reply ?? tk.draft_reply}
+                                  </div>
+                                )
                               )}
                             </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
-                {/* 5. Agency Multi-Client Rooms */}
-                {domainTab === "agency" && (
-                  <div className="space-y-4">
-                    <form
-                      onSubmit={(e) => void handleCreateClient(e)}
-                      className="grid grid-cols-1 gap-2 sm:grid-cols-3"
-                    >
-                      <input
-                        type="text"
-                        aria-label="Client name"
-                        placeholder="Client name"
-                        value={clientName}
-                        onChange={(e) => setClientName(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <input
-                        type="text"
-                        aria-label="Client slug"
-                        placeholder="client-slug"
-                        value={clientSlug}
-                        onChange={(e) => setClientSlug(e.target.value)}
-                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <button
-                        type="submit"
-                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                      >
-                        <Users className="h-4 w-4" aria-hidden="true" />
-                        <span>Create Client Room</span>
-                      </button>
-                    </form>
-
-                    {clients.length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
-                        No isolated client rooms configured yet.
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {clients.map((cl) => (
-                          <div
-                            key={cl.id}
-                            className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold text-[var(--k-text)]">
-                                {cl.client_name}
-                              </span>
-                              <Badge tone="success">{cl.status}</Badge>
-                            </div>
-                            <div className="mt-1 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                              slug: {cl.client_slug} · room: {cl.workspace_room_id}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* 6. Education Rubrics & Submissions */}
-                {domainTab === "education" && (
-                  <div className="space-y-4">
-                    <form
-                      onSubmit={(e) => void handleCreateRubric(e)}
-                      className="flex flex-wrap gap-2"
-                    >
-                      <input
-                        type="text"
-                        aria-label="Rubric title"
-                        placeholder="Rubric title (e.g. Week 4 Essay)"
-                        value={rubricTitle}
-                        onChange={(e) => setRubricTitle(e.target.value)}
-                        className="min-h-[44px] min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
-                      />
-                      <button
-                        type="submit"
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                      >
-                        <FolderKanban className="h-4 w-4" aria-hidden="true" />
-                        <span>Create Rubric</span>
-                      </button>
-                    </form>
-
-                    {rubrics.length > 0 && (
+                  {/* 5. Agency Multi-Client Rooms */}
+                  {domainTab === "agency" && (
+                    <div className="space-y-4">
                       <form
-                        onSubmit={(e) => void handleCreateSubmission(e)}
+                        onSubmit={(e) => void handleCreateClient(e)}
                         className="grid grid-cols-1 gap-2 sm:grid-cols-3"
                       >
                         <input
                           type="text"
-                          aria-label="Learner ID"
-                          placeholder="Learner ref"
-                          value={submissionLearner}
-                          onChange={(e) => setSubmissionLearner(e.target.value)}
+                          aria-label="Client name"
+                          placeholder="Client name"
+                          value={clientName}
+                          onChange={(e) => setClientName(e.target.value)}
                           className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
                         />
                         <input
                           type="text"
-                          aria-label="Submission excerpt"
-                          placeholder="Submission text..."
-                          value={submissionText}
-                          onChange={(e) => setSubmissionText(e.target.value)}
+                          aria-label="Client slug"
+                          placeholder="Optional client-slug"
+                          value={clientSlug}
+                          onChange={(e) => setClientSlug(e.target.value)}
                           className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
                         />
                         <button
                           type="submit"
-                          className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
                         >
-                          Submit for Draft Grade
+                          <Users className="h-4 w-4" aria-hidden="true" />
+                          <span>Create Client Room</span>
                         </button>
                       </form>
-                    )}
 
-                    {submissions.length > 0 && (
-                      <div className="space-y-2">
-                        {submissions.map((sub) => (
-                          <div
-                            key={sub.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
+                      {clients.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
+                          No isolated client rooms configured yet.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {clients.map((cl) => (
+                            <div
+                              key={cl.id}
+                              className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                            >
+                              <div className="flex items-center justify-between gap-2">
                                 <span className="font-semibold text-[var(--k-text)]">
-                                  {sub.learner_ref}
+                                  {cl.client_name}
                                 </span>
-                                <Badge
-                                  tone={sub.review_status === "approved" ? "success" : "warning"}
-                                >
-                                  {sub.review_status}
-                                </Badge>
-                                {sub.draft_score !== null && (
-                                  <span className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                                    score: {sub.draft_score}
-                                  </span>
-                                )}
+                                <Badge tone="success">{cl.status}</Badge>
                               </div>
-                              <div className="mt-0.5 text-[12px] text-[var(--k-text-secondary)]">
-                                {sub.draft_feedback || sub.submission_text}
+                              <div className="mt-1 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                                slug: {cl.client_slug} · room: {cl.workspace_room_id}
                               </div>
                             </div>
-                            {(sub.review_status === "draft_graded" ||
-                              sub.review_status === "pending_review") && (
-                              <div className="flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleReviewSubmission(sub.id, "approved")}
-                                  className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-                                >
-                                  Approve Grade
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleReviewSubmission(sub.id, "returned")}
-                                  className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
-                                >
-                                  Return
-                                </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 6. Education Rubrics & Submissions */}
+                  {domainTab === "education" && (
+                    <div className="space-y-4">
+                      <form
+                        onSubmit={(e) => void handleCreateRubric(e)}
+                        className="flex flex-wrap gap-2"
+                      >
+                        <input
+                          type="text"
+                          aria-label="Rubric title"
+                          placeholder="Rubric title (e.g. Week 4 Essay)"
+                          value={rubricTitle}
+                          onChange={(e) => setRubricTitle(e.target.value)}
+                          className="min-h-[44px] min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <input
+                          type="number"
+                          min={1}
+                          max={1000}
+                          aria-label="Rubric max score"
+                          placeholder="Max score"
+                          value={rubricMaxScore}
+                          onChange={(e) => setRubricMaxScore(e.target.value)}
+                          className="min-h-[44px] w-[115px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                        />
+                        <button
+                          type="submit"
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                        >
+                          <FolderKanban className="h-4 w-4" aria-hidden="true" />
+                          <span>Create Rubric</span>
+                        </button>
+                      </form>
+
+                      {rubrics.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[13px] text-[var(--k-text-muted)]">
+                          No grading rubrics created in this room yet.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {rubrics.map((rub) => {
+                            const criteriaList =
+                              rub.criteria ??
+                              parseJsonSafe<Array<{ name: string; points: number }>>(
+                                rub.criteria_json,
+                                [],
+                              );
+                            return (
+                              <div
+                                key={rub.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-[var(--k-text)]">
+                                    {rub.title}
+                                  </div>
+                                  <div className="mt-0.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                                    Max score: {rub.max_score} · {criteriaList.length} criteria
+                                  </div>
+                                </div>
+                                <Badge tone="accent">{rub.max_score} pts</Badge>
                               </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {rubrics.length > 0 && (
+                        <form
+                          onSubmit={(e) => void handleCreateSubmission(e)}
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-5"
+                        >
+                          <select
+                            aria-label="Select rubric"
+                            value={selectedRubric?.id ?? ""}
+                            onChange={(e) => handleSelectRubric(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          >
+                            {rubrics.map((rub) => (
+                              <option key={rub.id} value={rub.id}>
+                                {rub.title} ({rub.max_score} pts)
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            aria-label="Learner ID"
+                            placeholder="Learner ref"
+                            value={submissionLearner}
+                            onChange={(e) => setSubmissionLearner(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <input
+                            type="text"
+                            aria-label="Submission excerpt"
+                            placeholder="Submission text..."
+                            value={submissionText}
+                            onChange={(e) => setSubmissionText(e.target.value)}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            max={selectedRubric?.max_score ?? 100}
+                            aria-label="Draft score"
+                            placeholder="Score"
+                            value={submissionDraftScore}
+                            onChange={(e) => {
+                              setScoreEditedByUser(true);
+                              setSubmissionDraftScore(e.target.value);
+                            }}
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          />
+                          <button
+                            type="submit"
+                            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
+                          >
+                            Submit for Draft Grade
+                          </button>
+                        </form>
+                      )}
+
+                      {submissions.length > 0 && (
+                        <div className="space-y-2">
+                          {submissions.map((sub) => (
+                            <div
+                              key={sub.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-[var(--k-text)]">
+                                    {sub.learner_ref}
+                                  </span>
+                                  <Badge
+                                    tone={sub.review_status === "approved" ? "success" : "warning"}
+                                  >
+                                    {sub.review_status}
+                                  </Badge>
+                                  {sub.draft_score !== null && (
+                                    <span className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                                      score: {sub.draft_score}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 text-[12px] text-[var(--k-text-secondary)]">
+                                  {sub.draft_feedback || sub.submission_text}
+                                </div>
+                              </div>
+                              {(sub.review_status === "draft_graded" ||
+                                sub.review_status === "pending_review") && (
+                                <div className="flex flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleReviewSubmission(sub.id, "approved")}
+                                    className="min-h-[44px] rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
+                                  >
+                                    Approve Grade
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleReviewSubmission(sub.id, "returned")}
+                                    className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)]"
+                                  >
+                                    Return
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}
         </section>
       )}
 
-      {/* Custom Pack JSON Import Drawer */}
-      {customDrawerOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t.w4.customPackTitle}
-          className="fixed inset-0 z-[80] flex justify-end"
-        >
-          <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
-            onClick={() => setCustomDrawerOpen(false)}
-            aria-hidden="true"
+      {/* Custom Pack JSON Import Modal */}
+      <Modal
+        open={customDrawerOpen}
+        onClose={() => setCustomDrawerOpen(false)}
+        title={t.w4.customPackTitle}
+        subtitle="Register an organization-scoped declarative pack manifest without core code edits."
+        maxWidth="max-w-lg"
+      >
+        <form onSubmit={(e) => void handleImportCustomPack(e)} className="flex flex-col gap-3">
+          <label
+            htmlFor="w4-custom-pack-json"
+            className="text-[12.5px] font-medium text-[var(--k-text-secondary)]"
+          >
+            Manifest JSON
+          </label>
+          <textarea
+            id="w4-custom-pack-json"
+            aria-label={t.w4.customPackPlaceholder}
+            value={customJson}
+            onChange={(e) => setCustomJson(e.target.value)}
+            rows={14}
+            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
           />
-          <div className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[var(--k-border-strong)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-modal)]">
-            <div className="flex items-start justify-between gap-3 border-b border-[var(--k-border)] pb-3">
-              <div>
-                <h2 className="m-0 text-[17px] font-semibold text-[var(--k-text)]">
-                  {t.w4.customPackTitle}
-                </h2>
-                <p className="mt-1 mb-0 text-[12.5px] text-[var(--k-text-muted)]">
-                  Register an organization-scoped declarative pack manifest without core code edits.
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close custom pack drawer"
-                onClick={() => setCustomDrawerOpen(false)}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <form
-              onSubmit={(e) => void handleImportCustomPack(e)}
-              className="mt-4 flex flex-1 flex-col gap-3"
+          {customError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] text-[var(--k-danger)]"
             >
-              <label
-                htmlFor="w4-custom-pack-json"
-                className="text-[12.5px] font-medium text-[var(--k-text-secondary)]"
-              >
-                Manifest JSON
-              </label>
-              <textarea
-                id="w4-custom-pack-json"
-                aria-label={t.w4.customPackPlaceholder}
-                value={customJson}
-                onChange={(e) => setCustomJson(e.target.value)}
-                rows={14}
-                className="w-full flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-              />
-              {customError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] text-[var(--k-danger)]"
-                >
-                  {customError}
-                </div>
-              )}
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setCustomDrawerOpen(false)}
-                  className="min-h-[44px] rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={importingCustom}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-                >
-                  <Upload className="h-4 w-4" aria-hidden="true" />
-                  <span>{t.w4.customPackImport}</span>
-                </button>
-              </div>
-            </form>
+              {customError}
+            </div>
+          )}
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCustomDrawerOpen(false)}
+              className="min-h-[44px] rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={importingCustom}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+            >
+              <Upload className="h-4 w-4" aria-hidden="true" />
+              <span>{t.w4.customPackImport}</span>
+            </button>
           </div>
-        </div>
-      )}
+        </form>
+      </Modal>
     </div>
   );
 }

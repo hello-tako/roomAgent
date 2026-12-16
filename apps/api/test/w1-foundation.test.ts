@@ -2,10 +2,15 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { strictSurfaceSecurityHeaders } from "../src/http-guard";
-import { appendImmutableAuditEvent } from "../src/w1-audit-log";
+import { buildSurfaceCsp, strictSurfaceSecurityHeaders } from "../src/http-guard";
+import { appendImmutableAuditEvent, computeImmutableAuditHash } from "../src/w1-audit-log";
 import { evaluateAndDispatchW1Alerts } from "../src/w1-observability";
-import { canExecuteDeletion, executeOrgDeletion } from "../src/w1-privacy";
+import {
+  canExecuteDeletion,
+  executeOrgDeletion,
+  runW1PrivacyLifecycleSweep,
+} from "../src/w1-privacy";
+import { consumeRateLimit } from "../src/w1-rate-limit";
 import { recordObservabilityBucket } from "../src/telemetry";
 import { createId, sha256Hex } from "@ai-company/domain";
 import {
@@ -101,7 +106,8 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     vi.restoreAllMocks();
   });
 
-  it("enforces default-OFF feature flags (returns 404 FEATURE_DISABLED when W1 flags are 0)", async () => {
+  it("enforces default-OFF feature flags (returns 403 unauthenticated on /admin/w1/* and 404 FEATURE_DISABLED when authenticated)", async () => {
+    const adminJwt = await signAdminJwt(ADMIN_EMAIL);
     const { org } = await createStudio("W1 Flag Off Org");
     const ownerStub = organizationStub(org.id);
     const issued = await ownerStub.issueHumanSession({
@@ -118,9 +124,30 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       W1_SECURITY_HARDENING_ENABLED: "0",
     });
 
+    // Unauthenticated callers on /admin/w1/* get 403 FORBIDDEN even when flags are 0 (no flag probing).
+    for (const adminPath of ["/admin/w1/telemetry", "/admin/w1/rate-limits"] as const) {
+      const unauthRes = await worker.fetch(
+        new Request(`https://placeholder-api.test${adminPath}`, {
+          headers: { authorization: `Bearer ${issued.token}` },
+        }),
+        offEnv,
+        ctx,
+      );
+      expect(unauthRes.status, `unauth ${adminPath}`).toBe(403);
+
+      const adminRes = await worker.fetch(
+        new Request(`https://placeholder-api.test${adminPath}`, {
+          headers: { "cf-access-jwt-assertion": adminJwt },
+        }),
+        offEnv,
+        ctx,
+      );
+      expect(adminRes.status, `admin ${adminPath}`).toBe(404);
+      const adminBody = (await adminRes.json()) as { error?: { code?: string } };
+      expect(adminBody.error?.code).toBe("FEATURE_DISABLED");
+    }
+
     for (const [method, path] of [
-      ["GET", "/admin/w1/telemetry"],
-      ["GET", "/admin/w1/rate-limits"],
       ["GET", `/orgs/${org.id}/immutable-audit`],
       ["GET", `/orgs/${org.id}/privacy/retention`],
       ["GET", "/me/2fa/totp/status"],
@@ -941,5 +968,776 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
         (d) => d.url.includes("hooks.kumiro.example") && d.sig?.startsWith("sha256="),
       ),
     ).toBe(true);
+  });
+
+  it("verifies Wave W1 backend audit fixes (C-1, C-3, C-4, C-5, C-6, C-7, C-8, M-2, M-3)", async () => {
+    const adminJwt = await signAdminJwt(ADMIN_EMAIL);
+    const onEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0" });
+
+    // ── [C-3] & CORS Hardening ──────────────────────────────────────────────────────────────────
+    for (const surface of ["landing", "console", "admin"] as const) {
+      const cspStr = buildSurfaceCsp(surface, onEnv);
+      expect(cspStr).toContain("style-src 'self'");
+      expect(cspStr).toContain("style-src-attr 'unsafe-inline'");
+    }
+    const corsOpt = await worker.fetch(
+      new Request("https://placeholder-api.test/health", {
+        method: "OPTIONS",
+        headers: { origin: "https://placeholder-console.example" },
+      }),
+      { ...onEnv, WEB_ORIGIN: "https://placeholder-console.example" } as Env,
+      ctx,
+    );
+    expect(corsOpt.status).toBe(204);
+    expect(corsOpt.headers.get("access-control-allow-methods")).toBe(
+      "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    );
+    const exposed = corsOpt.headers.get("access-control-expose-headers") ?? "";
+    for (const h of [
+      "content-disposition",
+      "x-checksum-sha256",
+      "x-request-id",
+      "retry-after",
+      "x-ratelimit-limit",
+      "x-ratelimit-remaining",
+      "mcp-session-id",
+    ]) {
+      expect(exposed).toContain(h);
+    }
+    const allowedHeaders = corsOpt.headers.get("access-control-allow-headers") ?? "";
+    for (const h of [
+      "x-org-id",
+      "x-correlation-id",
+      "x-filename",
+      "x-task-id",
+      "x-checksum-sha256",
+      "x-artifact-size",
+      "last-event-id",
+      "x-share-password",
+      "x-marketplace-moderator-token",
+    ]) {
+      expect(allowedHeaders).toContain(h);
+    }
+
+    // ── [C-1] & [C-8] OAuth workspace deletion, policy contract, truncation, and sweep ──────────
+    const { store, org } = await createStudio("W1 OAuth Deletion Org");
+    const r1 = await store.createRoom(org.id, { name: "W1 Room 1", departmentId: null });
+    await store.createRoom(org.id, { name: "W1 Room 2", departmentId: null });
+    const emp = await hire(store, org.id, "placeholder-push-emp");
+    const ownerStub = organizationStub(org.id);
+    const ownerSession = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+
+    // Insert real oauth_identities + oauth_workspace_links (immutable delete trigger!) + push targets & DLQ.
+    const oauthId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO oauth_identities (id, provider, provider_subject, user_id, email, profile_name, created_at, last_login_at)
+       VALUES (?, 'github', ?, ?, 'placeholder-oauth-owner@kumiro.example', 'Placeholder Owner', ?, ?)`,
+    )
+      .bind(oauthId, `gh_${oauthId}`, org.createdByUserId, nowIso, nowIso)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO oauth_workspace_links (oauth_identity_id, org_id, linked_by_user_id, created_at)
+       VALUES (?, ?, ?, ?)`,
+    )
+      .bind(oauthId, org.id, org.createdByUserId, nowIso)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO agent_push_targets (id, org_id, employee_id, kind, url, signing_secret, status, consecutive_failures, created_by_user_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'webhook', 'https://hooks.kumiro.example/push', 'placeholder_push_secret', 'active', 0, ?, ?, ?)`,
+    )
+      .bind(createId("whk"), org.id, emp.id, org.createdByUserId, nowIso, nowIso)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO push_delivery_dead_letters (id, org_id, job_kind, target_id, event_id, event_type, attempts, payload_json, created_at)
+       VALUES (?, ?, 'agent_push', 'tgt_1', 'evt_1', 'room.message', 3, '{}', ?)`,
+    )
+      .bind(`dlq_${crypto.randomUUID().replaceAll("-", "")}`, org.id, nowIso)
+      .run();
+
+    // Cancel when not pending_deletion -> 409 INVALID_STATE.
+    const prematureCancel = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-cancel`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(prematureCancel.status).toBe(409);
+    const prematureCancelBody = (await prematureCancel.json()) as { error?: { code?: string } };
+    expect(prematureCancelBody.error?.code).toBe("INVALID_STATE");
+
+    // Set retention to 30 days, request deletion -> returns full serializePolicy; cancel -> returns full serializePolicy + audit event.
+    await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/retention`, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${ownerSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ message_retention_days: 30, audit_retention_days: 90 }),
+      }),
+      onEnv,
+      ctx,
+    );
+    const delReqRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-request`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(delReqRes.status).toBe(202);
+    const delReqBody = (await delReqRes.json()) as {
+      message_retention_days: number;
+      audit_retention_days: number;
+      deletion_status: string;
+      deletion_scheduled_for: string | null;
+    };
+    expect(delReqBody.message_retention_days).toBe(30);
+    expect(delReqBody.audit_retention_days).toBe(90);
+    expect(delReqBody.deletion_status).toBe("pending_deletion");
+    expect(delReqBody.deletion_scheduled_for).toBeTruthy();
+
+    const delCancelRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-cancel`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(delCancelRes.status).toBe(200);
+    const delCancelBody = (await delCancelRes.json()) as {
+      message_retention_days: number;
+      audit_retention_days: number;
+      deletion_status: string;
+      deletion_scheduled_for: string | null;
+      deletion_cancelled_at: string | null;
+    };
+    expect(delCancelBody.message_retention_days).toBe(30);
+    expect(delCancelBody.deletion_status).toBe("active");
+    expect(delCancelBody.deletion_scheduled_for).toBeNull();
+    expect(delCancelBody.deletion_cancelled_at).toBeTruthy();
+
+    const cancelAuditRow = await env.DB.prepare(
+      `SELECT action FROM org_immutable_audit_logs WHERE org_id = ? AND action = 'privacy.deletion.cancel'`,
+    )
+      .bind(org.id)
+      .first<{ action: string }>();
+    expect(cancelAuditRow?.action).toBe("privacy.deletion.cancel");
+
+    // Export truncation metadata when table exceeds row_limit.
+    const truncExpRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/exports`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ format: "json", row_limit: 1 }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(truncExpRes.status).toBe(201);
+    const truncExpBody = (await truncExpRes.json()) as {
+      export_id: string;
+      manifest: { any_truncated: boolean; truncated: Record<string, boolean> };
+      data: { rooms: unknown[] };
+    };
+    expect(truncExpBody.manifest.any_truncated).toBe(true);
+    expect(truncExpBody.manifest.truncated.rooms).toBe(true);
+    expect(truncExpBody.data.rooms).toHaveLength(1);
+
+    // Seed old room_activity (>30d), fresh room_activity, expired export, stale rate_limit_event (>24h), and re-schedule deletion.
+    const oldActivityTs = new Date(Date.now() - 45 * 86_400_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject, created_at)
+       VALUES (?, ?, ?, 'room.note', 'old', ?), (?, ?, ?, 'room.note', 'fresh', ?)`,
+    )
+      .bind(
+        org.id,
+        r1.id,
+        org.createdByUserId,
+        oldActivityTs,
+        org.id,
+        r1.id,
+        org.createdByUserId,
+        nowIso,
+      )
+      .run();
+    const { org: activeExportOrg } = await createStudio("W1 Active Expired Export Org");
+    const activeExpId = `exp_${crypto.randomUUID().replaceAll("-", "")}`;
+    await env.DB.prepare(
+      `INSERT INTO org_data_exports (id, org_id, requested_by_user_id, format, status, manifest_json, sha256, created_at, expires_at)
+       VALUES (?, ?, ?, 'json', 'ready', '{}', ?, ?, ?)`,
+    )
+      .bind(
+        activeExpId,
+        activeExportOrg.id,
+        activeExportOrg.createdByUserId,
+        "0".repeat(64),
+        nowIso,
+        new Date(Date.now() - 60_000).toISOString(),
+      )
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+       VALUES ('2020-01-01T00:00', 'org', ?, 1, 0, ?)`,
+    )
+      .bind(org.id, new Date(Date.now() - 48 * 3_600_000).toISOString())
+      .run();
+
+    await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-request`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+
+    const sweepFutureMs = Date.now() + 8 * 86_400_000;
+    const sweepRes = await runW1PrivacyLifecycleSweep(onEnv, sweepFutureMs);
+    expect(sweepRes.deleted_orgs).toBeGreaterThanOrEqual(1);
+    expect(sweepRes.expired_exports).toBeGreaterThanOrEqual(1);
+    expect(sweepRes.pruned_room_activity).toBeGreaterThanOrEqual(1);
+    expect(sweepRes.pruned_rate_limit_events).toBeGreaterThanOrEqual(1);
+
+    // OAuth link row survived immutable trigger, push targets + DLQ deleted, OrganizationDO session revoked.
+    const oauthLinkStill = await env.DB.prepare(
+      `SELECT 1 AS ok FROM oauth_workspace_links WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .first<{ ok: number }>();
+    expect(oauthLinkStill?.ok).toBe(1);
+    const pushLeft = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM agent_push_targets WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .first<{ n: number }>();
+    expect(pushLeft?.n).toBe(0);
+    const dlqLeft = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM push_delivery_dead_letters WHERE org_id = ?`,
+    )
+      .bind(org.id)
+      .first<{ n: number }>();
+    expect(dlqLeft?.n).toBe(0);
+    const verifyAfterDelete = await ownerStub.verifyHumanSession({
+      orgId: org.id,
+      token: ownerSession.token!,
+    });
+    expect(verifyAfterDelete.decision).toBe("DENY");
+
+    // ── [C-4] & [M-2] Alert Dispatch redirect:manual, standard signature, completed minute preference ──
+    const alertNowMs = Date.now();
+    const completedMin = new Date(alertNowMs - 60_000).toISOString().slice(0, 16);
+    const currentMin = new Date(alertNowMs).toISOString().slice(0, 16);
+    await env.DB.prepare(
+      `INSERT INTO system_request_metrics (bucket_minute, route_group, request_count, error_5xx_count, do_busy_count, queue_depth, max_latency_ms, total_latency_ms, updated_at)
+       VALUES (?, 'completed_test', 10, 9, 0, 0, 1200, 5000, ?)
+       ON CONFLICT(bucket_minute, route_group) DO UPDATE SET error_5xx_count = 9, max_latency_ms = 1200`,
+    )
+      .bind(completedMin, nowIso)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO system_request_metrics (bucket_minute, route_group, request_count, error_5xx_count, do_busy_count, queue_depth, max_latency_ms, total_latency_ms, updated_at)
+       VALUES (?, 'in_progress_test', 1, 0, 0, 0, 10, 10, ?)
+       ON CONFLICT(bucket_minute, route_group) DO UPDATE SET error_5xx_count = 0, max_latency_ms = 10`,
+    )
+      .bind(currentMin, nowIso)
+      .run();
+    await env.DB.prepare(`UPDATE admin_alert_webhooks SET last_fired_at = NULL`).run();
+
+    const capturedCalls: Array<{
+      redirect?: RequestInit["redirect"];
+      stdSig: string | null;
+      sig256: string | null;
+      bucketMinute?: string;
+    }> = [];
+    const redirectEval = await evaluateAndDispatchW1Alerts(onEnv, alertNowMs, async (url, init) => {
+      if (String(url).includes("cloudflare-dns.com")) {
+        return new Response(JSON.stringify({ Answer: [] }), {
+          status: 200,
+          headers: { "content-type": "application/dns-json" },
+        });
+      }
+      const parsedBody = JSON.parse(String(init?.body ?? "{}")) as { bucket_minute?: string };
+      const hdrs = new Headers(init?.headers);
+      capturedCalls.push({
+        redirect: init?.redirect,
+        stdSig: hdrs.get("x-kumiro-signature"),
+        sig256: hdrs.get("x-kumiro-signature-256"),
+        bucketMinute: parsedBody.bucket_minute,
+      });
+      return new Response(null, {
+        status: 302,
+        headers: { location: "http://127.0.0.1/internal" },
+      });
+    });
+    expect(redirectEval.fired).toBe(0);
+    expect(redirectEval.failed).toBeGreaterThanOrEqual(1);
+    expect(capturedCalls[0]?.redirect).toBe("manual");
+    expect(capturedCalls[0]?.stdSig).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+    expect(capturedCalls[0]?.sig256).toMatch(/^sha256=[0-9a-f]{64}$/);
+    expect(capturedCalls[0]?.bucketMinute).toBe(completedMin);
+
+    // ── [C-5] & [C-6] Cookie Max-Age, Clear-Cookie on 403 logout, Cookie fallbacks, Active TOTP 2FA & Suspended Org ──
+    const secStudio = await createStudio("W1 Cookie TOTP Hardening Org");
+    const secOrg = secStudio.org;
+    const secStub = organizationStub(secOrg.id);
+    const secSession = await secStub.issueHumanSession({
+      orgId: secOrg.id,
+      actorType: "human",
+      actorId: secOrg.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    // Add explicit active membership row to verify suspended org still denies cookie access.
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO organization_human_memberships (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'owner', 'active', ?, ?, ?)`,
+    )
+      .bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        secOrg.id,
+        secOrg.createdByUserId,
+        secOrg.createdByUserId,
+        nowIso,
+        nowIso,
+      )
+      .run();
+
+    const cookieLogin1 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${secSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieLogin1.status).toBe(200);
+    const loginSetCookies = cookieLogin1.headers.getSetCookie?.() ?? [
+      cookieLogin1.headers.get("set-cookie") ?? "",
+    ];
+    expect(
+      loginSetCookies.some((c) => c.startsWith("kumiro_csrf=") && c.includes("Max-Age=86400")),
+    ).toBe(true);
+    const c1 = (await cookieLogin1.json()) as { session_id: string; csrf_token: string };
+    const cookieHeader1 = `kumiro_session=${c1.session_id}; kumiro_csrf=${c1.csrf_token}`;
+
+    // Cookie-only fallback on /me/2fa/totp/* (setup + verify) and /orgs/:orgId/tokens/:tokenId/rotate!
+    const cookieTotpStatus = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/status", {
+        headers: { cookie: cookieHeader1 },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieTotpStatus.status).toBe(200);
+
+    const cookieTotpSetup = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/setup", {
+        method: "POST",
+        headers: { cookie: cookieHeader1, "x-csrf-token": c1.csrf_token },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieTotpSetup.status).toBe(200);
+    const setupData = (await cookieTotpSetup.json()) as {
+      secret_base32: string;
+      recovery_codes: string[];
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Verify using step-1 so current step (nowSec) remains unused for subsequent cookie login test.
+    const stepMinusOneCode = await generateTotpCode(
+      base32Decode(setupData.secret_base32),
+      nowSec - 30,
+    );
+    const cookieTotpVerify = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+        method: "POST",
+        headers: {
+          cookie: cookieHeader1,
+          "x-csrf-token": c1.csrf_token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ code: stepMinusOneCode }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieTotpVerify.status).toBe(200);
+
+    // Cookie-authenticated PAT token rotation (without Authorization header).
+    const secEmp = await hire(secStudio.store, secOrg.id, "placeholder-cookie-rot-agent");
+    const secRole = await env.DB.prepare(
+      `SELECT id FROM roles WHERE org_id = ? AND code = 'employee'`,
+    )
+      .bind(secOrg.id)
+      .first<{ id: string }>();
+    await secStub.adoptEmployee({
+      orgId: secOrg.id,
+      actorType: "human",
+      actorId: secOrg.createdByUserId,
+      employeeId: secEmp.id,
+    });
+    await secStub.assignRole({
+      orgId: secOrg.id,
+      actorType: "human",
+      actorId: secOrg.createdByUserId,
+      employeeId: secEmp.id,
+      roleId: secRole!.id,
+    });
+    const patIssue = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          employee_id: secEmp.id,
+          name: "placeholder-cookie-rot-pat",
+          scopes: ["room.read"],
+          expires_in_days: 7,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(patIssue.status).toBe(201);
+    const patIssued = (await patIssue.json()) as { id: string };
+
+    const cookieRotateNoCsrf = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens/${patIssued.id}/rotate`, {
+        method: "POST",
+        headers: { cookie: cookieHeader1 },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieRotateNoCsrf.status).toBe(403);
+
+    const cookieRotateOk = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens/${patIssued.id}/rotate`, {
+        method: "POST",
+        headers: { cookie: cookieHeader1, "x-csrf-token": c1.csrf_token },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieRotateOk.status).toBe(201);
+
+    // Active TOTP blocks POST /orgs/:orgId/human-sessions/cookie without totp_code (401 TOTP_REQUIRED),
+    // blocks invalid/replayed code (401 TOTP_INVALID), and succeeds with current step totp_code and single-use recovery_code!
+    const cookieMissingTotp = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${secSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieMissingTotp.status).toBe(401);
+    expect(((await cookieMissingTotp.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "TOTP_REQUIRED",
+    );
+
+    const cookieReplayTotp = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ totp_code: stepMinusOneCode }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieReplayTotp.status).toBe(401);
+    expect(((await cookieReplayTotp.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "TOTP_INVALID",
+    );
+
+    const currentStepCode = await generateTotpCode(base32Decode(setupData.secret_base32), nowSec);
+    const cookieValidTotp = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ totp_code: currentStepCode }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieValidTotp.status).toBe(200);
+
+    const cookieRecoveryOk = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ recovery_code: setupData.recovery_codes[0] }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieRecoveryOk.status).toBe(200);
+    const c2 = (await cookieRecoveryOk.json()) as { session_id: string; csrf_token: string };
+
+    // Reusing the same recovery code fails 401 TOTP_INVALID.
+    const cookieRecoveryReuse = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ recovery_code: setupData.recovery_codes[0] }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(cookieRecoveryReuse.status).toBe(401);
+
+    // Logout without CSRF returns 403 AND sends Max-Age=0 clear-cookie headers so trapped clients clear cookies.
+    const trappedLogout = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie/logout`, {
+        method: "POST",
+        headers: { cookie: `kumiro_session=${c2.session_id}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(trappedLogout.status).toBe(403);
+    const clearCookies = (
+      trappedLogout.headers.getSetCookie?.() ?? [trappedLogout.headers.get("set-cookie") ?? ""]
+    ).join("; ");
+    expect(clearCookies).toContain(
+      "kumiro_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+    expect(clearCookies).toContain("kumiro_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0");
+
+    // Suspended org immediately denies cookie session even when membership row is active.
+    await env.DB.prepare(`UPDATE organizations SET status = 'suspended' WHERE id = ?`)
+      .bind(secOrg.id)
+      .run();
+    const suspendedWhoami = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        headers: { cookie: `kumiro_session=${c2.session_id}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(suspendedWhoami.status).toBe(401);
+
+    // ── [C-7] Immutable Audit Full-Field Hash & Window / Cursor Pagination ───────────────────────
+    const audStudio = await createStudio("W1 Hash Coverage Org");
+    const audOrg = audStudio.org;
+    const audStub = organizationStub(audOrg.id);
+    const audSession = await audStub.issueHumanSession({
+      orgId: audOrg.id,
+      actorType: "human",
+      actorId: audOrg.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const baseHashInput = {
+      org_id: audOrg.id,
+      seq: 1,
+      prev_hash: "0".repeat(64),
+      category: "auth.login",
+      action: "login",
+      actor_type: "human",
+      actor_id: audOrg.createdByUserId,
+      target_type: "session",
+      target_id: "ses_1",
+      metadata_json: '{"role":"owner"}',
+      ip_hash: "iphash_a",
+      created_at: nowIso,
+    };
+    const baseHash = await computeImmutableAuditHash(baseHashInput);
+    expect(await computeImmutableAuditHash({ ...baseHashInput, org_id: "org_tampered" })).not.toBe(
+      baseHash,
+    );
+    expect(await computeImmutableAuditHash({ ...baseHashInput, actor_type: "system" })).not.toBe(
+      baseHash,
+    );
+    expect(await computeImmutableAuditHash({ ...baseHashInput, target_type: "org" })).not.toBe(
+      baseHash,
+    );
+    expect(
+      await computeImmutableAuditHash({ ...baseHashInput, metadata_json: '{"role":"viewer"}' }),
+    ).not.toBe(baseHash);
+    expect(await computeImmutableAuditHash({ ...baseHashInput, ip_hash: "iphash_b" })).not.toBe(
+      baseHash,
+    );
+
+    const e1 = await appendImmutableAuditEvent(env.DB, {
+      orgId: audOrg.id,
+      actorType: "human",
+      actorId: audOrg.createdByUserId,
+      category: "auth.login",
+      action: "a1",
+      metadata: { step: 1 },
+      ipHash: "ip_1",
+    });
+    await appendImmutableAuditEvent(env.DB, {
+      orgId: audOrg.id,
+      actorType: "human",
+      actorId: audOrg.createdByUserId,
+      category: "token.issue",
+      action: "a2",
+      metadata: { step: 2 },
+      ipHash: "ip_2",
+    });
+    await appendImmutableAuditEvent(env.DB, {
+      orgId: audOrg.id,
+      actorType: "human",
+      actorId: audOrg.createdByUserId,
+      category: "token.rotate",
+      action: "a3",
+      metadata: { step: 3 },
+      ipHash: "ip_3",
+    });
+
+    const page1Res = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${audOrg.id}/immutable-audit?limit=2&before_seq=3`,
+        { headers: { authorization: `Bearer ${audSession.token}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      events: Array<{ seq: number }>;
+      chain_valid: boolean;
+    };
+    expect(page1.chain_valid).toBe(true);
+    expect(page1.events.map((e) => e.seq)).toEqual([2, 1]);
+
+    const afterRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${audOrg.id}/immutable-audit?after=${e1.id}`, {
+        headers: { authorization: `Bearer ${audSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(afterRes.status).toBe(200);
+    const afterPage = (await afterRes.json()) as {
+      events: Array<{ seq: number }>;
+      chain_valid: boolean;
+    };
+    expect(afterPage.chain_valid).toBe(true);
+    expect(afterPage.events.map((e) => e.seq)).toEqual([3, 2]);
+
+    // ── [M-3] Rate Limit Burst Remaining=0, Min-Remaining Summary, Policy Guard, No Forged Bloat ──
+    const emptyGuard = await consumeRateLimit(env.DB, { scopeType: "ip", scopeId: "" });
+    expect(emptyGuard.allowed).toBe(true);
+
+    const rlHardEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "1" });
+    const badBurstPolicy = await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/rate-limits/policies", {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": adminJwt, "content-type": "application/json" },
+        body: JSON.stringify({
+          scope_type: "ip",
+          scope_id: "203.0.113.77",
+          rpm_limit: 5,
+          burst_limit: 10,
+        }),
+      }),
+      rlHardEnv,
+      ctx,
+    );
+    expect(badBurstPolicy.status).toBe(400);
+
+    // Forged bearer without cf-connecting-ip creates 0 token or unknown-IP rows in rate_limit_events.
+    const beforeRlCount =
+      (await env.DB.prepare(`SELECT COUNT(*) AS n FROM rate_limit_events`).first<{ n: number }>())
+        ?.n ?? 0;
+    const forgedRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${audOrg.id}/rooms`, {
+        headers: { authorization: "Bearer placeholder_forged_unmatched_bearer_token" },
+      }),
+      rlHardEnv,
+      ctx,
+    );
+    expect(forgedRes.status).toBe(401);
+    const afterRlCount =
+      (await env.DB.prepare(`SELECT COUNT(*) AS n FROM rate_limit_events`).first<{ n: number }>())
+        ?.n ?? 0;
+    expect(afterRlCount).toBe(beforeRlCount);
+
+    // Tighter IP burst policy (rpm=10, burst=1) vs looser org policy (rpm=20, burst=20):
+    // 1st request allowed with X-RateLimit-Remaining: 0 (min across IP=0 and org=19), 2nd blocked 429 with X-RateLimit-Remaining: 0.
+    await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/rate-limits/policies", {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": adminJwt, "content-type": "application/json" },
+        body: JSON.stringify({
+          scope_type: "ip",
+          scope_id: "203.0.113.88",
+          rpm_limit: 10,
+          burst_limit: 1,
+        }),
+      }),
+      rlHardEnv,
+      ctx,
+    );
+    await worker.fetch(
+      new Request("https://placeholder-api.test/admin/w1/rate-limits/policies", {
+        method: "POST",
+        headers: { "cf-access-jwt-assertion": adminJwt, "content-type": "application/json" },
+        body: JSON.stringify({
+          scope_type: "org",
+          scope_id: audOrg.id,
+          rpm_limit: 20,
+          burst_limit: 20,
+        }),
+      }),
+      rlHardEnv,
+      ctx,
+    );
+
+    const burstReq1 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${audOrg.id}/rooms`, {
+        headers: {
+          authorization: `Bearer ${audSession.token}`,
+          "cf-connecting-ip": "203.0.113.88",
+        },
+      }),
+      rlHardEnv,
+      ctx,
+    );
+    expect(burstReq1.status).toBe(200);
+    expect(burstReq1.headers.get("x-ratelimit-remaining")).toBe("0");
+
+    const burstReq2 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${audOrg.id}/rooms`, {
+        headers: {
+          authorization: `Bearer ${audSession.token}`,
+          "cf-connecting-ip": "203.0.113.88",
+        },
+      }),
+      rlHardEnv,
+      ctx,
+    );
+    expect(burstReq2.status).toBe(429);
+    expect(burstReq2.headers.get("x-ratelimit-remaining")).toBe("0");
   });
 });

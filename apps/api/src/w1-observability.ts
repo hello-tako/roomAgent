@@ -1,5 +1,5 @@
 import { createId, redactSecrets, sha256Hex } from "@ai-company/domain";
-import type { Context, Hono } from "hono";
+import type { Context, Hono, MiddlewareHandler } from "hono";
 import { randomHex } from "./gateway-auth";
 import { securityHeaders } from "./http-guard";
 import { verifyPlatformAdmin } from "./platform-admin";
@@ -11,6 +11,7 @@ import {
   protectSigningSecret,
   resolveAndAssertSafeWebhookUrl,
   revealSigningSecret,
+  signWebhookPayload,
 } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -71,7 +72,8 @@ export async function evaluateAndDispatchW1Alerts(
     return { evaluated: 0, fired: 0, failed: 0 };
   }
 
-  const recentCutoff = new Date(nowMs - 2 * 60_000).toISOString().slice(0, 16);
+  const recentCutoff = new Date(nowMs - 5 * 60_000).toISOString().slice(0, 16);
+  const currentMinute = new Date(nowMs).toISOString().slice(0, 16);
   const minuteAgg = await env.DB.prepare(
     `SELECT bucket_minute,
             SUM(request_count) AS requests,
@@ -82,10 +84,10 @@ export async function evaluateAndDispatchW1Alerts(
      FROM system_request_metrics
      WHERE bucket_minute >= ?
      GROUP BY bucket_minute
-     ORDER BY bucket_minute DESC
+     ORDER BY CASE WHEN bucket_minute < ? THEN 0 ELSE 1 END, bucket_minute DESC
      LIMIT 1`,
   )
-    .bind(recentCutoff)
+    .bind(recentCutoff, currentMinute)
     .first<{
       bucket_minute: string;
       requests: number;
@@ -140,15 +142,19 @@ export async function evaluateAndDispatchW1Alerts(
         },
         triggered_at: nowIso,
       });
+      const unixSec = Math.floor(nowMs / 1000);
+      const standardSignature = await signWebhookPayload(signingSecret, unixSec, body);
       const signature = await hmacSha256Hex(signingSecret, `${nowIso}.${body}`);
       const res = await fetchWithTimeout(
         fetchImpl,
         safeUrl.url.toString(),
         {
           method: "POST",
+          redirect: "manual",
           headers: {
             "content-type": "application/json",
             "x-kumiro-timestamp": nowIso,
+            "x-kumiro-signature": standardSignature,
             "x-kumiro-signature-256": `sha256=${signature}`,
           },
           body,
@@ -211,9 +217,18 @@ function invalidInput(c: Ctx, message: string, code = "INVALID_INPUT"): Response
 
 /** Registers W1 platform observability and alert webhook admin routes. */
 export function registerW1ObservabilityRoutes(app: ApiApp): void {
-  app.use("/admin/w1/telemetry", requireUltraFlag("W1_OBSERVABILITY_ADMIN_ENABLED"));
-  app.use("/admin/w1/alert-webhooks", requireUltraFlag("W1_OBSERVABILITY_ADMIN_ENABLED"));
-  app.use("/admin/w1/alert-webhooks/*", requireUltraFlag("W1_OBSERVABILITY_ADMIN_ENABLED"));
+  const requireAdminGuard: MiddlewareHandler<EnvVars> = async (c, next) => {
+    const admin = await requireAdmin(c);
+    if (!admin) {
+      return forbidden(c);
+    }
+    await next();
+  };
+  const requireObsFlag = requireUltraFlag("W1_OBSERVABILITY_ADMIN_ENABLED");
+
+  app.use("/admin/w1/telemetry", requireAdminGuard, requireObsFlag);
+  app.use("/admin/w1/alert-webhooks", requireAdminGuard, requireObsFlag);
+  app.use("/admin/w1/alert-webhooks/*", requireAdminGuard, requireObsFlag);
 
   app.get("/admin/w1/telemetry", async (c) => {
     const admin = await requireAdmin(c);

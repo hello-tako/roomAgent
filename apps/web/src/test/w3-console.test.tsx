@@ -1,7 +1,15 @@
 import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api/kumiro";
 import { clearSession, saveSession } from "../api/session";
+import {
+  computeMinimalTextDelta,
+  downloadArtifactExport,
+  downloadArtifactMedia,
+  isFeatureDisabledError,
+  uploadArtifactMedia,
+} from "../api/w3";
 import { W3CollabPage, evaluateSheetCell } from "../console/W3CollabPage";
 import { I18nProvider } from "../shared/i18n";
 import { ToastProvider } from "../shared/ui";
@@ -15,6 +23,7 @@ vi.hoisted(() => {
 
 const ORG_ID = "org_placeholder_w3_01";
 const ROOM_ID = "room_placeholder_w3_01";
+const ROOM_B_ID = "room_placeholder_w3_02";
 
 vi.mock("../console/ConsoleLayout", () => ({
   useConsole: () => ({
@@ -32,6 +41,13 @@ vi.mock("../console/ConsoleLayout", () => ({
         department_id: null,
         status: "active",
         created_at: "2026-12-16T00:00:00.000Z",
+      },
+      {
+        id: ROOM_B_ID,
+        name: "release-ops",
+        department_id: null,
+        status: "active",
+        created_at: "2026-12-16T00:01:00.000Z",
       },
     ],
     activeWorkspace: {
@@ -336,10 +352,151 @@ afterEach(async () => {
 
 describe("W3CollabPage", () => {
   it("evaluates deterministic spreadsheet formulas safely without eval", () => {
-    const cells = { A1: 10, A2: 20, A3: 30, B1: "=SUM(A1:A3)", B2: "=AVG(A1:A3)", B3: "=A1+A2" };
+    const cells = {
+      A1: 10,
+      A2: 20,
+      A3: 30,
+      A4: "Header",
+      A5: "",
+      B1: "=SUM(A1:A3)",
+      B2: "=AVG(A1:A3)",
+      B3: "=A1+A2",
+      B4: "=AVERAGE(A1:A3, 60)",
+      B5: "=COUNT(A1:A5, 99)",
+      B6: "=(A1 + A2) * 2 - -5",
+      B7: "=-A1 + (A3 / (2 + 3))",
+      C1: "=C2",
+      C2: "=C1",
+      C3: "=A1 / 0",
+      C4: "=A4 * 2",
+      C5: "=UNKNOWN_FN(A1)",
+    };
     expect(evaluateSheetCell("B1", cells)).toBe("60");
-    expect(evaluateSheetCell("B2", cells)).toBe("20.00");
+    expect(evaluateSheetCell("B2", cells)).toBe("20");
     expect(evaluateSheetCell("B3", cells)).toBe("30");
+    expect(evaluateSheetCell("B4", cells)).toBe("30");
+    expect(evaluateSheetCell("B5", cells)).toBe("4");
+    expect(evaluateSheetCell("B6", cells)).toBe("65");
+    expect(evaluateSheetCell("B7", cells)).toBe("-4");
+    expect(evaluateSheetCell("C1", cells)).toBe("#CYCLE!");
+    expect(evaluateSheetCell("C3", cells)).toBe("#DIV/0!");
+    expect(evaluateSheetCell("C4", cells)).toBe("#VALUE!");
+    expect(evaluateSheetCell("C5", cells)).toBe("#ERROR!");
+  });
+
+  it("checks FEATURE_DISABLED error code specifically on 404 and orders ApiError arguments in downloadArtifactExport", async () => {
+    expect(isFeatureDisabledError(new ApiError(404, "FEATURE_DISABLED", "Disabled"))).toBe(true);
+    expect(isFeatureDisabledError(new ApiError(404, "NOT_FOUND", "Artifact not found"))).toBe(
+      false,
+    );
+    expect(isFeatureDisabledError(new ApiError(403, "FEATURE_DISABLED", "Forbidden"))).toBe(false);
+    expect(isFeatureDisabledError(new Error("404"))).toBe(false);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: "NOT_FOUND", message: "Artifact missing from room." } },
+          { status: 404 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response("Upstream renderer unavailable", { status: 502 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    let err1: unknown;
+    try {
+      await downloadArtifactExport(ORG_ID, ROOM_ID, "art_missing", "pdf");
+    } catch (e) {
+      err1 = e;
+    }
+    expect(err1).toBeInstanceOf(ApiError);
+    expect((err1 as ApiError).status).toBe(404);
+    expect((err1 as ApiError).code).toBe("NOT_FOUND");
+    expect((err1 as ApiError).message).toContain("Artifact missing from room.");
+    expect(isFeatureDisabledError(err1)).toBe(false);
+
+    let err2: unknown;
+    try {
+      await downloadArtifactExport(ORG_ID, ROOM_ID, "art_missing", "md");
+    } catch (e) {
+      err2 = e;
+    }
+    expect(err2).toBeInstanceOf(ApiError);
+    expect((err2 as ApiError).status).toBe(502);
+    expect((err2 as ApiError).code).toBe("EXPORT_FAILED");
+    expect((err2 as ApiError).message).toContain("Upstream renderer unavailable");
+  });
+
+  it("computes minimal UTF-16 text deltas without splitting surrogate pairs and uploads/downloads media", async () => {
+    const applyDelta = (
+      base: string,
+      delta: { index: number; delete_count: number; insert: string },
+    ) => base.slice(0, delta.index) + delta.insert + base.slice(delta.index + delta.delete_count);
+
+    const prev = "Header line\nDraft body section\nFooter line";
+    const next = "Header line\nApproved body section\nFooter line";
+    const delta = computeMinimalTextDelta(prev, next);
+    expect(delta).toEqual({
+      index: "Header line\n".length,
+      delete_count: "Draft".length,
+      insert: "Approved",
+    });
+    expect(applyDelta(prev, delta)).toBe(next);
+
+    // Emoji pair sharing identical 0xD83D high surrogate: 😀 (\uD83D\uDE00) -> 😎 (\uD83D\uDE0E)
+    const emojiPrev = "Status 😀 Ready";
+    const emojiNext = "Status 😎 Ready";
+    const emojiDelta = computeMinimalTextDelta(emojiPrev, emojiNext);
+    expect(emojiDelta).toEqual({
+      index: "Status ".length,
+      delete_count: 2,
+      insert: "😎",
+    });
+    expect(applyDelta(emojiPrev, emojiDelta)).toBe(emojiNext);
+
+    const prependEmoji = computeMinimalTextDelta("😀", "😎😀");
+    expect(prependEmoji).toEqual({ index: 0, delete_count: 0, insert: "😎" });
+    expect(applyDelta("😀", prependEmoji)).toBe("😎😀");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit = {}) => {
+        const u = new URL(url);
+        const method = init.method ?? "GET";
+        expect(new Headers(init.headers).get("authorization")).toBe(
+          "Bearer placeholder-w3-session",
+        );
+        if (u.pathname.endsWith("/collab/artifacts/art_media_05/media") && method === "POST") {
+          return Response.json({
+            artifact: {
+              ...SAMPLE_ARTIFACTS[4],
+              byte_size: 4,
+              mime_type: "image/png",
+            },
+          });
+        }
+        if (u.pathname.endsWith("/collab/artifacts/art_media_05/media") && method === "GET") {
+          return new Response(new Uint8Array([137, 80, 78, 71]), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }
+        throw new Error(`Unexpected media request: ${method} ${u.pathname}`);
+      }),
+    );
+
+    const uploaded = await uploadArtifactMedia(
+      ORG_ID,
+      ROOM_ID,
+      "art_media_05",
+      new Uint8Array([137, 80, 78, 71]),
+      "image/png",
+    );
+    expect(uploaded.byte_size).toBe(4);
+
+    const downloaded = await downloadArtifactMedia(ORG_ID, ROOM_ID, "art_media_05");
+    expect(downloaded.contentType).toBe("image/png");
+    expect(downloaded.sizeBytes).toBe(4);
   });
 
   it("renders a graceful feature-disabled banner on 404 FEATURE_DISABLED across all modules", async () => {
@@ -413,19 +570,30 @@ describe("W3CollabPage", () => {
           return Response.json({ cursors: SAMPLE_DOC.cursors });
         }
         if (u.pathname.endsWith("/collab/docs/doc_placeholder_01/sync") && method === "POST") {
-          const td = (body as { text_delta?: { insert?: string } }).text_delta;
+          const td = (
+            body as { text_delta?: { index?: number; delete_count?: number; insert?: string } }
+          ).text_delta;
+          const idx = td?.index ?? 0;
+          const del = td?.delete_count ?? 0;
+          const ins = td?.insert ?? "";
+          const nextPlain =
+            SAMPLE_DOC.plain_text.slice(0, idx) + ins + SAMPLE_DOC.plain_text.slice(idx + del);
+          const docWithoutCursors: Partial<typeof SAMPLE_DOC> = { ...SAMPLE_DOC };
+          delete docWithoutCursors.cursors;
           return Response.json({
             doc: {
-              ...SAMPLE_DOC,
+              ...docWithoutCursors,
               version: 3,
-              plain_text: td?.insert ?? "",
+              plain_text: nextPlain,
             },
           });
         }
         if (u.pathname.endsWith("/collab/docs/doc_placeholder_01/restore") && method === "POST") {
+          const docWithoutCursors: Partial<typeof SAMPLE_DOC> = { ...SAMPLE_DOC };
+          delete docWithoutCursors.cursors;
           return Response.json({
             doc: {
-              ...SAMPLE_DOC,
+              ...docWithoutCursors,
               version: 4,
               plain_text: "Baseline v1 text",
             },
@@ -440,7 +608,25 @@ describe("W3CollabPage", () => {
           const found = SAMPLE_ARTIFACTS.find((a) => a.id === id) ?? SAMPLE_ARTIFACTS[0]!;
           return Response.json({
             artifact: found,
-            reviews: [],
+            reviews:
+              found.id === "art_doc_01"
+                ? [
+                    {
+                      id: "rev_00",
+                      artifact_id: "art_doc_01",
+                      org_id: ORG_ID,
+                      room_id: ROOM_ID,
+                      version: 1,
+                      action: "submit_review",
+                      from_status: "draft",
+                      to_status: "in_review",
+                      reviewer_type: "employee",
+                      reviewer_id: "emp_placeholder_codex",
+                      note: "Initial submission.",
+                      created_at: "2026-12-16T00:01:00.000Z",
+                    },
+                  ]
+                : [],
             comments: [
               {
                 id: "cmt_01",
@@ -536,7 +722,7 @@ describe("W3CollabPage", () => {
                 room_id: ROOM_ID,
                 root_event_seq: 12,
                 title: "CRDT Convergence Review",
-                linked_task_id: "tsk_placeholder_01",
+                linked_task_id: "task_00000000000000000000000000000001",
                 summary_text: null,
                 summarized_at: null,
                 message_count: 1,
@@ -557,7 +743,7 @@ describe("W3CollabPage", () => {
               room_id: ROOM_ID,
               root_event_seq: 12,
               title: "CRDT Convergence Review",
-              linked_task_id: "tsk_placeholder_01",
+              linked_task_id: "task_00000000000000000000000000000001",
               summary_text: null,
               summarized_at: null,
               message_count: 1,
@@ -575,7 +761,7 @@ describe("W3CollabPage", () => {
                 author_type: "employee",
                 author_id: "emp_placeholder_claude",
                 body: "Two concurrent updates converged cleanly.",
-                linked_task_id: "tsk_placeholder_01",
+                linked_task_id: "task_00000000000000000000000000000001",
                 created_at: "2026-12-16T00:01:00.000Z",
               },
             ],
@@ -607,9 +793,9 @@ describe("W3CollabPage", () => {
               room_id: ROOM_ID,
               root_event_seq: 12,
               title: "CRDT Convergence Review",
-              linked_task_id: "tsk_placeholder_01",
+              linked_task_id: "task_00000000000000000000000000000001",
               summary_text:
-                "Participants: Placeholder Lead, Claude Architect. Linked tasks: tsk_placeholder_01, tsk_placeholder_02. Action items: Ship W3.",
+                "Participants: Placeholder Lead, Claude Architect. Linked tasks: task_00000000000000000000000000000001, task_00000000000000000000000000000002. Action items: Ship W3.",
               summarized_at: "2026-12-16T00:06:00.000Z",
               message_count: 2,
               created_by_type: "human",
@@ -713,6 +899,8 @@ describe("W3CollabPage", () => {
       },
     });
     expect(host.container.text()).toContain("v3");
+    // Collaborator cursors remain preserved when /sync omits res.cursors
+    expect(host.container.text()).toContain("Claude Architect");
 
     await host.container.click("Restore");
     await flushUi();
@@ -722,6 +910,7 @@ describe("W3CollabPage", () => {
       body: { version: 1 },
     });
     expect(host.container.text()).toContain("v4");
+    expect(host.container.text()).toContain("Claude Architect");
 
     // 2. Rich Artifacts: 6 types, approve review, add & resolve comment
     await host.container.click("Rich Artifacts");
@@ -742,6 +931,11 @@ describe("W3CollabPage", () => {
       method: "POST",
       body: { action: "approve", note: "Ready for release." },
     });
+    // Chronological ascending review log: initial submit_review appears before new approve entry
+    const pageTextAfterApprove = host.container.text();
+    expect(pageTextAfterApprove.indexOf("Initial submission.")).toBeLessThan(
+      pageTextAfterApprove.indexOf("Ready for release."),
+    );
 
     await setField(host.container, "w3-comment-ref", "L22");
     await setField(host.container, "w3-comment-body", "Confirm rollback SQL.");
@@ -796,13 +990,16 @@ describe("W3CollabPage", () => {
     expect(host.container.text()).toContain("Two concurrent updates converged cleanly.");
 
     await setField(host.container, "w3-reply-body", "Follow-up task linked.");
-    await setField(host.container, "w3-reply-task-id", "tsk_placeholder_02");
+    await setField(host.container, "w3-reply-task-id", "task_00000000000000000000000000000002");
     await submitFormContaining(host.container, "Send Reply");
     await flushUi();
     expect(calls).toContainEqual({
       path: `/orgs/${ORG_ID}/rooms/${ROOM_ID}/threads/thr_01/replies`,
       method: "POST",
-      body: { body: "Follow-up task linked.", linked_task_id: "tsk_placeholder_02" },
+      body: {
+        body: "Follow-up task linked.",
+        linked_task_id: "task_00000000000000000000000000000002",
+      },
     });
 
     await host.container.click("Summarize Thread");
@@ -854,5 +1051,212 @@ describe("W3CollabPage", () => {
       body: {},
     });
     expect(host.container.text()).toContain("Revoked");
+  });
+
+  it("resets shareArtifactId on room switch without querying Room A artifact against Room B and renders Expired shares", async () => {
+    const requestedPaths: string[] = [];
+    const roomBArtifact = {
+      id: "art_room_b_01",
+      org_id: ORG_ID,
+      room_id: ROOM_B_ID,
+      kind: "doc",
+      title: "Room B Incident Postmortem",
+      doc_id: "doc_room_b_01",
+      content: {},
+      collab_plain_text: "Live CRDT postmortem text from Room B",
+      r2_key: null,
+      mime_type: null,
+      byte_size: null,
+      sha256: null,
+      linked_pr_url: null,
+      review_status: "approved",
+      current_version: 1,
+      created_by_type: "human",
+      created_by_id: "usr_placeholder_w3_01",
+      created_at: "2026-12-16T00:00:00.000Z",
+      updated_at: "2026-12-16T00:00:00.000Z",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit = {}) => {
+        const u = new URL(url);
+        const method = init.method ?? "GET";
+        requestedPaths.push(`${method} ${u.pathname}`);
+
+        // Room A endpoints
+        if (u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_ID}/collab/docs` && method === "GET") {
+          return Response.json({ docs: [] });
+        }
+        if (
+          u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_ID}/collab/artifacts` &&
+          method === "GET"
+        ) {
+          return Response.json({ artifacts: [SAMPLE_ARTIFACTS[0]] });
+        }
+        if (
+          u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_ID}/collab/artifacts/art_doc_01` &&
+          method === "GET"
+        ) {
+          return Response.json({ artifact: SAMPLE_ARTIFACTS[0], reviews: [], comments: [] });
+        }
+        if (
+          u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_ID}/collab/artifacts/art_doc_01/shares` &&
+          method === "GET"
+        ) {
+          return Response.json({ shares: [] });
+        }
+        if (u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_ID}/threads` && method === "GET") {
+          return Response.json({ threads: [] });
+        }
+
+        // Room B endpoints — querying art_doc_01 here would be a 404 NOT_FOUND cross-room leak
+        if (
+          u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_B_ID}/collab/artifacts/art_doc_01/shares`
+        ) {
+          return Response.json(
+            { error: { code: "NOT_FOUND", message: "Artifact belongs to another room." } },
+            { status: 404 },
+          );
+        }
+        if (u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_B_ID}/collab/docs` && method === "GET") {
+          return Response.json({ docs: [] });
+        }
+        if (
+          u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_B_ID}/collab/artifacts` &&
+          method === "GET"
+        ) {
+          return Response.json({ artifacts: [roomBArtifact] });
+        }
+        if (
+          u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_B_ID}/collab/artifacts/art_room_b_01` &&
+          method === "GET"
+        ) {
+          return Response.json({ artifact: roomBArtifact, reviews: [], comments: [] });
+        }
+        if (
+          u.pathname ===
+            `/orgs/${ORG_ID}/rooms/${ROOM_B_ID}/collab/artifacts/art_room_b_01/shares` &&
+          method === "GET"
+        ) {
+          return Response.json({
+            shares: [
+              {
+                id: "shr_expired_01",
+                org_id: ORG_ID,
+                room_id: ROOM_B_ID,
+                artifact_id: "art_room_b_01",
+                share_path: "/v1/shares/expired-token-01",
+                allow_export: false,
+                has_password: false,
+                expires_at: "2020-01-01T00:00:00.000Z",
+                revoked_at: null,
+                view_count: 3,
+                last_viewed_at: "2019-12-31T23:00:00.000Z",
+                created_by_type: "human",
+                created_by_id: "usr_placeholder_w3_01",
+                created_at: "2019-12-31T00:00:00.000Z",
+              },
+            ],
+          });
+        }
+        if (u.pathname === `/orgs/${ORG_ID}/rooms/${ROOM_B_ID}/threads` && method === "GET") {
+          return Response.json({ threads: [] });
+        }
+
+        throw new Error(`Unexpected request: ${method} ${u.pathname}`);
+      }),
+    );
+
+    await renderW3Page("share");
+    await flushUi();
+    expect(host.container.text()).toContain("Release Runbook (doc)");
+
+    // Switch from Room A to Room B
+    await changeSelectById(host.container, "w3-room-select", ROOM_B_ID);
+    await flushUi();
+
+    // Never queried Room A's art_doc_01 against Room B
+    expect(requestedPaths).not.toContain(
+      `GET /orgs/${ORG_ID}/rooms/${ROOM_B_ID}/collab/artifacts/art_doc_01/shares`,
+    );
+
+    // Share tab remains active (NOT disabled) and displays Room B's expired share badge without Revoke button
+    expect(host.container.text()).not.toContain(
+      "This W3 collaboration module is disabled by workspace feature flags.",
+    );
+    expect(host.container.text()).toContain("Room B Incident Postmortem (doc)");
+    expect(host.container.text()).toContain("Expired");
+    expect(host.container.text()).toContain("http");
+    expect(host.container.text()).toContain("/v1/shares/expired-token-01");
+    const revokeButtons = host.container
+      .all()
+      .filter((n) => n.tagName === "button" && n.text().trim() === "Revoke");
+    expect(revokeButtons).toHaveLength(0);
+
+    // Switch to Rich Artifacts tab to verify CRDT-linked doc displays collab_plain_text and review button gating
+    await host.container.click("Rich Artifacts");
+    await flushUi();
+    expect(host.container.text()).toContain("Live CRDT postmortem text from Room B");
+    expect(host.container.button("Publish").attributes.disabled).toBeUndefined();
+    expect(host.container.button("Approve").attributes.disabled).toBeDefined();
+  });
+
+  it("renders media binary file input on unpublished media artifacts and hides it once published", async () => {
+    const draftMedia = {
+      ...SAMPLE_ARTIFACTS[4]!,
+      id: "art_media_draft",
+      review_status: "draft",
+    };
+    const publishedMedia = {
+      ...SAMPLE_ARTIFACTS[4]!,
+      id: "art_media_published",
+      title: "Published Media PNG",
+      review_status: "published",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const u = new URL(url);
+        if (u.pathname.endsWith("/collab/docs")) return Response.json({ docs: [] });
+        if (u.pathname.endsWith("/collab/artifacts")) {
+          return Response.json({ artifacts: [draftMedia, publishedMedia] });
+        }
+        if (u.pathname.endsWith("/collab/artifacts/art_media_draft")) {
+          return Response.json({ artifact: draftMedia, reviews: [], comments: [] });
+        }
+        if (u.pathname.endsWith("/collab/artifacts/art_media_published")) {
+          return Response.json({ artifact: publishedMedia, reviews: [], comments: [] });
+        }
+        if (u.pathname.endsWith("/shares")) return Response.json({ shares: [] });
+        if (u.pathname.endsWith("/threads")) return Response.json({ threads: [] });
+        throw new Error(`Unexpected request: ${u.pathname}`);
+      }),
+    );
+
+    await renderW3Page("artifacts");
+    await flushUi();
+
+    const fileInputDraft = host.container
+      .all()
+      .find((n) => n.tagName === "input" && n.attributes.id === "w3-media-upload");
+    expect(fileInputDraft).toBeDefined();
+
+    const pubBtn = host.container
+      .all()
+      .find((n) => n.tagName === "button" && n.text().includes("Published Media PNG"));
+    if (!pubBtn) throw new Error("Missing Published Media PNG button");
+    const clickEvt = new Event("click", { bubbles: true });
+    Object.defineProperty(clickEvt, "target", { value: pubBtn });
+    await act(async () => {
+      host.container.dispatchEvent(clickEvt);
+    });
+    await flushUi();
+
+    const fileInputPublished = host.container
+      .all()
+      .find((n) => n.tagName === "input" && n.attributes.id === "w3-media-upload");
+    expect(fileInputPublished).toBeUndefined();
   });
 });

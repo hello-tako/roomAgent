@@ -233,7 +233,25 @@ async function cleanExternalStores(
   const prefix = `org/${orgId}/project/${roomId}/`;
   const page = await env.ARTIFACTS.list({ prefix, limit: 500 });
   if (page.objects.length) await env.ARTIFACTS.delete(page.objects.map(({ key }) => key));
-  return page.truncated ? cursor : null;
+  const w3MediaRows = await env.DB.prepare(
+    "SELECT id, r2_key FROM w3_rich_artifacts WHERE org_id = ? AND room_id = ? AND r2_key IS NOT NULL LIMIT 501",
+  )
+    .bind(orgId, roomId)
+    .all<{ id: string; r2_key: string }>();
+  const w3Slice = w3MediaRows.results.slice(0, 500);
+  if (w3Slice.length) {
+    await env.ARTIFACTS.delete(w3Slice.map((r) => r.r2_key));
+    if (w3MediaRows.results.length > 500) {
+      await env.DB.batch(
+        w3Slice.map((r) =>
+          env.DB.prepare(
+            "UPDATE w3_rich_artifacts SET r2_key = NULL WHERE org_id = ? AND room_id = ? AND id = ?",
+          ).bind(orgId, roomId, r.id),
+        ),
+      );
+    }
+  }
+  return page.truncated || w3MediaRows.results.length > 500 ? cursor : null;
 }
 
 export async function purgeDeletedRooms(env: Env, nowMs: number) {
@@ -270,12 +288,66 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
           .run();
         continue;
       }
-      const result = await env.DB.prepare(
-        "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
-      )
-        .bind(orgId, roomId, cutoff)
-        .run();
-      if (result.meta.changes) count++;
+      const purgeGuard =
+        "AND EXISTS (SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=?) AND EXISTS (SELECT 1 FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?)";
+      const w2ChildTables = [
+        "mcp_resource_subscriptions",
+        "mcp_elicitations",
+        "room_dag_plans",
+        "task_cost_ledger",
+        "room_cost_budgets",
+        "risky_action_approvals",
+        "room_schedule_runs",
+        "room_schedules",
+        "sandbox_execution_runs",
+      ] as const;
+      const w3ChildTables = [
+        "w3_external_shares",
+        "w3_artifact_comments",
+        "w3_artifact_reviews",
+        "w3_rich_artifacts",
+        "w3_collab_cursors",
+        "w3_collab_snapshots",
+        "w3_collab_documents",
+        "w3_thread_messages",
+        "w3_message_threads",
+      ] as const;
+      const w4ChildTables = [
+        "w4_pack_step_runs",
+        "w4_pack_installations",
+        "w4_creator_assets",
+        "w4_creator_storyboards",
+        "w4_commerce_products",
+        "w4_research_reports",
+        "w4_research_sources",
+        "w4_support_tickets",
+        "w4_education_submissions",
+        "w4_education_rubrics",
+      ] as const;
+      const batchResults = await env.DB.batch([
+        ...[...w2ChildTables, ...w3ChildTables, ...w4ChildTables].map((table) =>
+          env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
+            orgId,
+            roomId,
+            orgId,
+            roomId,
+            orgId,
+            roomId,
+            cutoff,
+          ),
+        ),
+        env.DB.prepare(
+          `UPDATE w4_agency_clients SET hub_room_id=NULL WHERE org_id=? AND hub_room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w4_agency_clients WHERE org_id=? AND workspace_room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
+        ).bind(orgId, roomId, cutoff),
+      ]);
+      const result = batchResults[batchResults.length - 1];
+      if (result?.meta.changes) count++;
     } catch {
       console.error(JSON.stringify({ event: "room_purge_failed", orgId, roomId }));
     }

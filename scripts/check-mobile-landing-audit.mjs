@@ -1,8 +1,8 @@
 /* global window, document, performance */
 import { createServer } from "node:http";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { extname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const LANDING_DIST = join(ROOT, "apps/landing/dist");
@@ -23,13 +23,21 @@ const MIME = {
   ".woff2": "font/woff2",
 };
 
-function startStaticServer(rootDir) {
+export function startStaticServer(inputRootDir) {
+  const rootDir = resolve(inputRootDir);
   return new Promise((resolveServer) => {
     const server = createServer((req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-      let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
-      let filePath = join(rootDir, rel);
-      if (!filePath.startsWith(rootDir)) {
+      let decodedPathname;
+      try {
+        decodedPathname = decodeURIComponent(reqUrl.pathname);
+      } catch {
+        res.writeHead(400).end("Bad Request");
+        return;
+      }
+      const rel = decodedPathname.replace(/^\/+/, "");
+      let filePath = resolve(rootDir, rel);
+      if (filePath !== rootDir && !filePath.startsWith(rootDir + sep)) {
         res.writeHead(403).end();
         return;
       }
@@ -161,7 +169,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -17,6 +17,7 @@ import {
   cancelOrgDeletion,
   disableTotp,
   errorText,
+  executeOrgDeletion,
   getOrgBilling,
   getPrivacyRetention,
   getTotpStatus,
@@ -26,6 +27,7 @@ import {
   listLinkedRepos,
   listPrivacyExports,
   listWorkspaceMembers,
+  mergePrivacyPolicy,
   openBillingPortal,
   requestOrgDeletion,
   requestPrivacyExport,
@@ -451,6 +453,7 @@ export function SettingsPage() {
   // W1-4 Privacy lifecycle state
   const [privacyFeature, setPrivacyFeature] = useState<"ready" | "disabled">("disabled");
   const [privacyPolicy, setPrivacyPolicy] = useState<OrgPrivacyPolicy | null>(null);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
   const [messageRetentionDays, setMessageRetentionDays] = useState("365");
   const [auditRetentionDays, setAuditRetentionDays] = useState("365");
   const [exportsList, setExportsList] = useState<OrgDataExportRecord[]>([]);
@@ -461,6 +464,7 @@ export function SettingsPage() {
   // W1-5 2FA TOTP state
   const [totpFeature, setTotpFeature] = useState<"ready" | "disabled">("disabled");
   const [totpStatus, setTotpStatus] = useState<TotpStatus | null>(null);
+  const [totpError, setTotpError] = useState<string | null>(null);
   const [totpSetup, setTotpSetup] = useState<TotpSetupResponse | null>(null);
   const [totpCode, setTotpCode] = useState("");
   const [totpDisableCode, setTotpDisableCode] = useState("");
@@ -492,23 +496,37 @@ export function SettingsPage() {
       setPrivacyPolicy(retentionRes.value);
       setMessageRetentionDays(String(retentionRes.value.message_retention_days));
       setAuditRetentionDays(String(retentionRes.value.audit_retention_days));
-      setExportsList(exportsRes.status === "fulfilled" ? exportsRes.value : []);
+      if (exportsRes.status === "fulfilled") {
+        setExportsList(exportsRes.value);
+        setPrivacyError(null);
+      } else if (exportsRes.reason instanceof ApiError && exportsRes.reason.status === 404) {
+        setExportsList([]);
+        setPrivacyError(null);
+      } else {
+        setExportsList([]);
+        setPrivacyError(errorText(exportsRes.reason, "Could not load workspace exports."));
+      }
     } else if (retentionRes.reason instanceof ApiError && retentionRes.reason.status === 404) {
       setPrivacyFeature("disabled");
       setPrivacyPolicy(null);
       setExportsList([]);
+      setPrivacyError(null);
     } else {
-      setPrivacyFeature("disabled");
+      setPrivacyFeature("ready");
+      setPrivacyError(errorText(retentionRes.reason, "Could not load privacy settings."));
     }
 
     if (totpRes.status === "fulfilled") {
       setTotpFeature("ready");
       setTotpStatus(totpRes.value);
+      setTotpError(null);
     } else if (totpRes.reason instanceof ApiError && totpRes.reason.status === 404) {
       setTotpFeature("disabled");
       setTotpStatus(null);
+      setTotpError(null);
     } else {
-      setTotpFeature("disabled");
+      setTotpFeature("ready");
+      setTotpError(errorText(totpRes.reason, "Could not load 2FA status."));
     }
 
     setLoading(false);
@@ -581,18 +599,23 @@ export function SettingsPage() {
         message_retention_days: msgDays,
         audit_retention_days: audDays,
       });
-      setPrivacyPolicy(updated);
-      setMessageRetentionDays(String(updated.message_retention_days));
-      setAuditRetentionDays(String(updated.audit_retention_days));
+      const merged = mergePrivacyPolicy(privacyPolicy, updated);
+      setPrivacyPolicy(merged);
+      setMessageRetentionDays(String(merged.message_retention_days));
+      setAuditRetentionDays(String(merged.audit_retention_days));
+      setPrivacyError(null);
       pushToast({ tone: "success", title: "Retention policy saved" });
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setPrivacyFeature("disabled");
+        setPrivacyError(null);
       } else {
+        const msg = errorText(err, "Try again.");
+        setPrivacyError(msg);
         pushToast({
           tone: "error",
           title: "Could not save retention policy",
-          description: errorText(err, "Try again."),
+          description: msg,
         });
       }
     } finally {
@@ -606,6 +629,7 @@ export function SettingsPage() {
     try {
       const created = await requestPrivacyExport(orgId, exportFormat);
       setExportsList((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      setPrivacyError(null);
       const payload = JSON.stringify(
         created.data !== undefined ? created.data : created.manifest,
         null,
@@ -616,11 +640,14 @@ export function SettingsPage() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setPrivacyFeature("disabled");
+        setPrivacyError(null);
       } else {
+        const msg = errorText(err, "Try again.");
+        setPrivacyError(msg);
         pushToast({
           tone: "error",
           title: "Could not export workspace data",
-          description: errorText(err, "Try again."),
+          description: msg,
         });
       }
     } finally {
@@ -633,23 +660,30 @@ export function SettingsPage() {
     setPrivacyBusy(true);
     try {
       const updated = await requestOrgDeletion(orgId);
-      setPrivacyPolicy(updated);
+      const merged = mergePrivacyPolicy(privacyPolicy, updated);
+      setPrivacyPolicy(merged);
+      setMessageRetentionDays(String(merged.message_retention_days));
+      setAuditRetentionDays(String(merged.audit_retention_days));
+      setPrivacyError(null);
       setDeleteConfirmText("");
       pushToast({
         tone: "warning",
         title: "Workspace deletion scheduled",
-        description: updated.deletion_scheduled_for
-          ? `Scheduled for ${updated.deletion_scheduled_for} (7-day grace window).`
+        description: merged.deletion_scheduled_for
+          ? `Scheduled for ${merged.deletion_scheduled_for} (7-day grace window).`
           : "Scheduled after the 7-day grace window.",
       });
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setPrivacyFeature("disabled");
+        setPrivacyError(null);
       } else {
+        const msg = errorText(err, "Try again.");
+        setPrivacyError(msg);
         pushToast({
           tone: "error",
           title: "Could not schedule deletion",
-          description: errorText(err, "Try again."),
+          description: msg,
         });
       }
     } finally {
@@ -662,16 +696,58 @@ export function SettingsPage() {
     setPrivacyBusy(true);
     try {
       const updated = await cancelOrgDeletion(orgId);
-      setPrivacyPolicy(updated);
+      const merged = mergePrivacyPolicy(privacyPolicy, updated);
+      setPrivacyPolicy(merged);
+      setMessageRetentionDays(String(merged.message_retention_days));
+      setAuditRetentionDays(String(merged.audit_retention_days));
+      setPrivacyError(null);
       pushToast({ tone: "success", title: "Workspace deletion cancelled" });
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setPrivacyFeature("disabled");
+        setPrivacyError(null);
       } else {
+        const msg = errorText(err, "Try again.");
+        setPrivacyError(msg);
         pushToast({
           tone: "error",
           title: "Could not cancel deletion",
-          description: errorText(err, "Try again."),
+          description: msg,
+        });
+      }
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const handleExecuteDeletion = async () => {
+    if (privacyBusy) return;
+    setPrivacyBusy(true);
+    try {
+      const executed = await executeOrgDeletion(orgId);
+      setPrivacyError(null);
+      setPrivacyPolicy((prev) =>
+        prev
+          ? {
+              ...prev,
+              deletion_status: executed.deletion_status || "deleted",
+              can_execute: false,
+              deletion_scheduled_for: null,
+            }
+          : prev,
+      );
+      pushToast({ tone: "warning", title: "Workspace permanently deleted" });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setPrivacyFeature("disabled");
+        setPrivacyError(null);
+      } else {
+        const msg = errorText(err, "Could not execute workspace deletion.");
+        setPrivacyError(msg);
+        pushToast({
+          tone: "error",
+          title: "Could not execute permanent deletion",
+          description: msg,
         });
       }
     } finally {
@@ -685,6 +761,8 @@ export function SettingsPage() {
     try {
       const setup = await setupTotp();
       setTotpSetup(setup);
+      setTotpError(null);
+      setCopiedSecret(false);
       if (setup.recovery_codes?.length) {
         setRecoveryCodes(setup.recovery_codes);
       }
@@ -693,11 +771,14 @@ export function SettingsPage() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setTotpFeature("disabled");
+        setTotpError(null);
       } else {
+        const msg = errorText(err, "Try again.");
+        setTotpError(msg);
         pushToast({
           tone: "error",
           title: "Could not start 2FA setup",
-          description: errorText(err, "Try again."),
+          description: msg,
         });
       }
     } finally {
@@ -716,6 +797,7 @@ export function SettingsPage() {
         status: "active",
         verified_at: verified.verified_at,
       });
+      setTotpError(null);
       if (verified.recovery_codes?.length) {
         setRecoveryCodes(verified.recovery_codes);
       }
@@ -725,11 +807,14 @@ export function SettingsPage() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setTotpFeature("disabled");
+        setTotpError(null);
       } else {
+        const msg = errorText(err, "Check your 6-digit code and try again.");
+        setTotpError(msg);
         pushToast({
           tone: "error",
           title: "Verification failed",
-          description: errorText(err, "Check your 6-digit code and try again."),
+          description: msg,
         });
       }
     } finally {
@@ -748,15 +833,19 @@ export function SettingsPage() {
       setTotpSetup(null);
       setRecoveryCodes([]);
       setTotpDisableCode("");
+      setTotpError(null);
       pushToast({ tone: "info", title: "Two-factor authentication disabled" });
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setTotpFeature("disabled");
+        setTotpError(null);
       } else {
+        const msg = errorText(err, "Verify your code and try again.");
+        setTotpError(msg);
         pushToast({
           tone: "error",
           title: "Could not disable 2FA",
-          description: errorText(err, "Verify your code and try again."),
+          description: msg,
         });
       }
     } finally {
@@ -764,8 +853,56 @@ export function SettingsPage() {
     }
   };
 
+  const handleCopySecret = async (secret: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(secret);
+    } catch {
+      setCopiedSecret(false);
+      pushToast({
+        tone: "error",
+        title: "Could not copy secret",
+        description: "Copy the manual setup key directly.",
+      });
+      return;
+    }
+    setCopiedSecret(true);
+    setTimeout(() => setCopiedSecret(false), 1500);
+  };
+
+  const handleCopyRecoveryCodes = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(recoveryCodes.join("\n"));
+      pushToast({ tone: "success", title: "Recovery codes copied" });
+    } catch {
+      pushToast({
+        tone: "error",
+        title: "Could not copy recovery codes",
+        description: "Select and copy the codes manually.",
+      });
+    }
+  };
+
   const deletionScheduled =
-    Boolean(privacyPolicy?.deletion_scheduled_for) && !privacyPolicy?.deletion_cancelled_at;
+    privacyPolicy?.deletion_status === "pending_deletion" ||
+    (Boolean(privacyPolicy?.deletion_scheduled_for) &&
+      !privacyPolicy?.deletion_cancelled_at &&
+      privacyPolicy?.deletion_status !== "deleted" &&
+      privacyPolicy?.deletion_status !== "cancelled" &&
+      privacyPolicy?.deletion_status !== "active");
+
+  const scheduledForMs = privacyPolicy?.deletion_scheduled_for
+    ? Date.parse(privacyPolicy.deletion_scheduled_for)
+    : Number.NaN;
+  const canExecuteDeletion =
+    privacyPolicy?.deletion_status === "pending_deletion" &&
+    (privacyPolicy.can_execute === true ||
+      (Number.isFinite(scheduledForMs) && scheduledForMs <= Date.now()));
 
   if (loading) {
     return (
@@ -919,6 +1056,10 @@ export function SettingsPage() {
           </div>
           {privacyFeature === "disabled" ? (
             <Badge tone="neutral">Not enabled on this workspace</Badge>
+          ) : privacyError && !privacyPolicy ? (
+            <Badge tone="danger">Error</Badge>
+          ) : privacyPolicy?.deletion_status === "deleted" ? (
+            <Badge tone="danger">Deleted</Badge>
           ) : deletionScheduled ? (
             <Badge tone="danger">Deletion scheduled</Badge>
           ) : (
@@ -928,6 +1069,14 @@ export function SettingsPage() {
 
         {privacyFeature === "ready" && (
           <div className="mt-4 space-y-5">
+            {privacyError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+              >
+                {privacyError}
+              </div>
+            )}
             <form
               onSubmit={(e) => void handleSaveRetention(e)}
               className="grid gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 sm:grid-cols-2"
@@ -1013,38 +1162,47 @@ export function SettingsPage() {
 
               {exportsList.length > 0 && (
                 <div className="mt-3 space-y-2">
-                  {exportsList.map((exp) => (
-                    <div
-                      key={exp.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12px]"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-[var(--k-text)]">
-                          {exp.id} · {exp.format}
-                        </div>
-                        <div className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                          {exp.sha256 ? `sha256:${exp.sha256.slice(0, 12)}` : exp.status}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          triggerFileDownload(
-                            `kumiro-export-${orgId}-${exp.id}.json`,
-                            JSON.stringify(
-                              exp.data !== undefined ? exp.data : exp.manifest,
-                              null,
-                              2,
-                            ),
-                            "application/json",
-                          )
-                        }
-                        className="rounded-lg border border-[var(--k-border-strong)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
+                  {exportsList.map((exp) => {
+                    const isExpired = exp.status === "expired";
+                    const hasFullPayload = exp.data !== undefined;
+                    const downloadLabel = isExpired
+                      ? "Expired"
+                      : hasFullPayload
+                        ? "Download JSON"
+                        : "Download Manifest";
+                    return (
+                      <div
+                        key={exp.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12px]"
                       >
-                        Download JSON
-                      </button>
-                    </div>
-                  ))}
+                        <div className="min-w-0">
+                          <div className="truncate font-mono text-[var(--k-text)]">
+                            {exp.id} · {exp.format}
+                          </div>
+                          <div className="font-mono text-[11px] text-[var(--k-text-muted)]">
+                            {exp.sha256 ? `sha256:${exp.sha256.slice(0, 12)}` : exp.status}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isExpired}
+                          onClick={() => {
+                            if (isExpired) return;
+                            triggerFileDownload(
+                              hasFullPayload
+                                ? `kumiro-export-${orgId}-${exp.id}.json`
+                                : `kumiro-export-manifest-${orgId}-${exp.id}.json`,
+                              JSON.stringify(hasFullPayload ? exp.data : exp.manifest, null, 2),
+                              "application/json",
+                            );
+                          }}
+                          className="rounded-lg border border-[var(--k-border-strong)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {downloadLabel}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1060,14 +1218,36 @@ export function SettingsPage() {
                       Scheduled for {privacyPolicy?.deletion_scheduled_for} (7-day grace window).
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={privacyBusy}
-                    onClick={() => void handleCancelDeletion()}
-                    className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] disabled:opacity-50"
-                  >
-                    Cancel deletion request
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canExecuteDeletion && (
+                      <button
+                        type="button"
+                        disabled={privacyBusy}
+                        onClick={() => void handleExecuteDeletion()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-white disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Execute permanent deletion
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={privacyBusy}
+                      onClick={() => void handleCancelDeletion()}
+                      className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] disabled:opacity-50"
+                    >
+                      Cancel deletion request
+                    </button>
+                  </div>
+                </div>
+              ) : privacyPolicy?.deletion_status === "deleted" ? (
+                <div>
+                  <div className="text-[13.5px] font-semibold text-[var(--k-danger)]">
+                    Workspace permanently deleted
+                  </div>
+                  <p className="mt-0.5 text-[12px] text-[var(--k-text-secondary)]">
+                    Permanent workspace data purge has been executed.
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1126,6 +1306,8 @@ export function SettingsPage() {
           </div>
           {totpFeature === "disabled" ? (
             <Badge tone="neutral">Not enabled on this workspace</Badge>
+          ) : totpError && !totpStatus ? (
+            <Badge tone="danger">Error</Badge>
           ) : (
             <Badge
               tone={
@@ -1150,6 +1332,14 @@ export function SettingsPage() {
 
         {totpFeature === "ready" && (
           <div className="mt-4 space-y-4">
+            {totpError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+              >
+                {totpError}
+              </div>
+            )}
             {!totpStatus?.enabled && !totpSetup && (
               <button
                 type="button"
@@ -1180,11 +1370,7 @@ export function SettingsPage() {
                     </code>
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(totpSetup.secret);
-                        setCopiedSecret(true);
-                        window.setTimeout(() => setCopiedSecret(false), 1500);
-                      }}
+                      onClick={() => void handleCopySecret(totpSetup.secret)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
                     >
                       {copiedSecret ? (
@@ -1192,7 +1378,9 @@ export function SettingsPage() {
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
-                      {copiedSecret ? "Copied" : "Copy secret"}
+                      <span key={copiedSecret ? "copied" : "copy"}>
+                        {copiedSecret ? "Copied" : "Copy secret"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1232,6 +1420,9 @@ export function SettingsPage() {
                     onClick={() => {
                       setTotpSetup(null);
                       setTotpCode("");
+                      setRecoveryCodes([]);
+                      setTotpError(null);
+                      setCopiedSecret(false);
                     }}
                     className="rounded-xl border border-[var(--k-border-strong)] px-3.5 py-2 text-[13px] text-[var(--k-text-secondary)]"
                   >
@@ -1249,10 +1440,7 @@ export function SettingsPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(recoveryCodes.join("\n"));
-                      pushToast({ tone: "success", title: "Recovery codes copied" });
-                    }}
+                    onClick={() => void handleCopyRecoveryCodes()}
                     className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
                   >
                     <Copy className="h-3 w-3" />
