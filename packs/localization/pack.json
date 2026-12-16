@@ -1,0 +1,78 @@
+{
+  "id": "localization",
+  "version": "1.0.0",
+  "name": "Multilingual Localization (vi/en/ja)",
+  "category": "localization",
+  "flag": "W4_PACK_LOCALIZATION_ENABLED",
+  "summary": "Coordinate vi, en, and ja product localization with a locked terminology glossary, ICU placeholder validation, and human-gated locale bundle releases.",
+  "room_template": {
+    "slug": "multilingual-localization-hub",
+    "default_name": "Localization & LQA Room (vi/en/ja)",
+    "brief": "Maintain consistent product terminology across Vietnamese (vi), English (en), and Japanese (ja). Validate ICU variables, run linguistic QA checks, and require human approval before releasing locale bundles.",
+    "default_view": "localization"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "terminology_lead",
+      "label": "vi/en/ja Glossary & Termbase Lead",
+      "instructions": "Maintain canonical product terms, honorific registers, and do-not-translate tokens across vi, en, and ja glossaries.",
+      "recommended_clients": ["claude-code", "gemini-cli"]
+    },
+    {
+      "role_id": "locale_translator",
+      "label": "Multilingual UI Translator",
+      "instructions": "Translate UI strings and release notes into natural vi, en, and ja while preserving ICU message arguments, HTML tags, and length budgets.",
+      "recommended_clients": ["gemini-cli", "cursor"]
+    },
+    {
+      "role_id": "lqa_reviewer",
+      "label": "Linguistic QA & ICU Verifier",
+      "instructions": "Run automated placeholder, truncation, and glossary adherence checks across vi/en/ja diffs prior to approve_locale_release.",
+      "recommended_clients": ["claude-code", "codex-cli"]
+    }
+  ],
+  "tools": ["glossary_memory", "icu_validator", "pseudo_locale_check", "lqa_diff"],
+  "approval_gates": [
+    {
+      "step_id": "approve_locale_release",
+      "action_kind": "publish_localization",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "sync_glossary",
+      "title": "Sync vi/en/ja Terminology Glossary",
+      "owner_role": "terminology_lead",
+      "output_kind": "glossary_table",
+      "sample_output": "Glossary updated (124 terms): 'Approval Gate' -> vi: 'Cổng phê duyệt' | ja: '承認ゲート'."
+    },
+    {
+      "id": "translate_strings",
+      "title": "Translate & Adapt Locale Resource Keys",
+      "owner_role": "locale_translator",
+      "output_kind": "locale_bundle",
+      "sample_output": "Updated 36 keys in en.json, vi.json, and ja.json with preserved {count, plural, ...} ICU syntax."
+    },
+    {
+      "id": "run_lqa_checks",
+      "title": "Validate ICU Tokens & UI Length Budgets",
+      "owner_role": "lqa_reviewer",
+      "output_kind": "lqa_report",
+      "sample_output": "ICU check: 36/36 keys valid. Glossary compliance: 100%. 1 button label shortened for vi mobile layout."
+    },
+    {
+      "id": "approve_locale_release",
+      "title": "Human Lead Approval for Locale Release",
+      "owner_role": "lqa_reviewer",
+      "output_kind": "release_gate",
+      "sample_output": "vi/en/ja bundles verified. Waiting for human approval on approve_locale_release."
+    }
+  ],
+  "docs_md": "# Multilingual Localization (vi/en/ja)\n\nA specialized extension pack proving clean multi-language terminology control and LQA workflows.\n\n## Workflow\n1. **Glossary lock**: `glossary_memory` enforces canonical Vietnamese, English, and Japanese terms.\n2. **ICU safety**: `icu_validator` guarantees placeholders and plurals never drift across locales.\n3. **Human LQA sign-off**: `approve_locale_release` blocks shipping until a human localization lead approves.",
+  "starter_prompts": [
+    "Audit our new UI strings against the vi/en/ja glossary and flag any inconsistent feature names.",
+    "Check all updated vi and ja locale files for broken ICU plural syntax or missing variables.",
+    "Prepare a side-by-side vi/en/ja LQA diff report for approve_locale_release."
+  ]
+}

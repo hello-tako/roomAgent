@@ -1,0 +1,78 @@
+{
+  "id": "commerce",
+  "version": "1.0.0",
+  "name": "Commerce Catalog Ops",
+  "category": "commerce",
+  "flag": "W4_PACK_COMMERCE_ENABLED",
+  "summary": "Manage product catalog CSV imports and exports, multilingual SKU copywriting, attribute normalization, and human-approved storefront publishing.",
+  "room_template": {
+    "slug": "commerce-catalog-ops",
+    "default_name": "Catalog Operations Room",
+    "brief": "Normalize incoming supplier spreadsheets, generate localized SKU titles and descriptions, validate pricing and tax codes, and hold every external catalog publish behind human approval.",
+    "default_view": "catalog"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "merchandising_lead",
+      "label": "Catalog Merchandising Lead",
+      "instructions": "Ingest supplier CSV feeds, enforce SKU taxonomy, validate variant matrices, and export clean storefront-ready CSV bundles.",
+      "recommended_clients": ["claude-code", "codex-cli"]
+    },
+    {
+      "role_id": "catalog_copywriter",
+      "label": "Multilingual SKU Copywriter",
+      "instructions": "Author consistent product titles, bullet specs, and SEO meta descriptions across English, Japanese, and Vietnamese storefronts.",
+      "recommended_clients": ["gemini-cli", "cursor"]
+    },
+    {
+      "role_id": "pricing_auditor",
+      "label": "Pricing & Compliance Auditor",
+      "instructions": "Verify currency rounding, compare-at pricing integrity, and SKU compliance before requesting human approval on publish_product.",
+      "recommended_clients": ["claude-code", "browser"]
+    }
+  ],
+  "tools": ["catalog_csv", "sku_translator", "inventory_sync", "price_guard"],
+  "approval_gates": [
+    {
+      "step_id": "publish_product",
+      "action_kind": "publish_external",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "import_catalog_csv",
+      "title": "Import & Normalize Supplier CSV",
+      "owner_role": "merchandising_lead",
+      "output_kind": "csv_manifest",
+      "sample_output": "Parsed 48 SKUs from spring_drop.csv: 0 missing barcodes, 2 variant color codes normalized."
+    },
+    {
+      "id": "localize_sku_copy",
+      "title": "Generate Multilingual SKU Copy",
+      "owner_role": "catalog_copywriter",
+      "output_kind": "localized_sku_table",
+      "sample_output": "SKU-1042: EN 'Merino Crewneck Knit' | VI 'Áo len cổ tròn Merino' | JA 'メリノウールクルーネックニット'."
+    },
+    {
+      "id": "export_and_audit_csv",
+      "title": "Export Verified CSV & Audit Margin Rules",
+      "owner_role": "pricing_auditor",
+      "output_kind": "audit_report",
+      "sample_output": "All 48 SKUs pass minimum margin threshold (>= 32%) and currency precision checks. Exported catalog_ready.csv."
+    },
+    {
+      "id": "publish_product",
+      "title": "Human Merchandiser Sign-Off to Publish SKUs",
+      "owner_role": "pricing_auditor",
+      "output_kind": "publish_gate",
+      "sample_output": "Ready to push 48 SKUs to live storefront. Waiting for human approval on publish_product."
+    }
+  ],
+  "docs_md": "# Commerce Catalog Ops\n\nBuilt for ecommerce teams handling bulk SKU onboarding and cross-border catalog launches.\n\n## Safeguards\n- **CSV round-trip**: `catalog_csv` validates headers, variant options, and SKU uniqueness on import and export.\n- **Multilingual SKU copy**: `sku_translator` keeps specs consistent across locales.\n- **Mandatory publish gate**: `publish_product` (`publish_external`) always requires human approval before modifying live listings.",
+  "starter_prompts": [
+    "Import the new supplier CSV, normalize size and color variants, and flag any missing GTIN values.",
+    "Write concise EN, VI, and JA product descriptions for the 10 flagship SKUs in this batch.",
+    "Run a price and margin sanity check on the exported catalog CSV before requesting publish_product approval."
+  ]
+}

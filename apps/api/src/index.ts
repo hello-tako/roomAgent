@@ -75,6 +75,7 @@ import { registerW3CrdtCollabRoutes } from "./w3-crdt-collab";
 import { registerW3RichArtifactRoutes } from "./w3-rich-artifacts";
 import { registerW3ShareExportRoutes } from "./w3-share-export";
 import { registerW3ThreadRoutes } from "./w3-threads";
+import { registerW4PacksRoutes } from "./w4-packs-engine";
 import { registerW6PwaPushRoutes } from "./w6-pwa-push";
 
 export { AgentDO } from "@ai-company/agent";
@@ -763,6 +764,7 @@ registerW3RichArtifactRoutes(app);
 registerW3ThreadRoutes(app);
 registerW3ShareExportRoutes(app);
 registerW6PwaPushRoutes(app);
+registerW4PacksRoutes(app);
 
 app.notFound((c) =>
   c.json(

@@ -239,6 +239,42 @@ export interface Dictionary {
       budgetAlert: { subject: string; preview: string };
     };
   };
+  w4: {
+    navPacks: string;
+    title: string;
+    subtitle: string;
+    installPack: string;
+    installingPack: string;
+    installedBadge: string;
+    customPackTitle: string;
+    customPackImport: string;
+    customPackPlaceholder: string;
+    runSampleStep: string;
+    approveStep: string;
+    galleryTab: string;
+    workspaceTab: string;
+    selectRoom: string;
+    noRoomSelected: string;
+    rolesLabel: string;
+    toolsLabel: string;
+    approvalGatesLabel: string;
+    workflowStepsLabel: string;
+    enabledBadge: string;
+    disabledBadge: string;
+    mandatoryGateBadge: string;
+    packOpsTitle: string;
+    categories: {
+      all: string;
+      dev: string;
+      creator: string;
+      commerce: string;
+      research: string;
+      support: string;
+      agency: string;
+      education: string;
+      localization: string;
+    };
+  };
 }
 
 const EN: Dictionary = {
@@ -656,6 +692,43 @@ const EN: Dictionary = {
         preview:
           "Hosted agent runner spend crossed your configured warning limit; review console guardrails.",
       },
+    },
+  },
+  w4: {
+    navPacks: "Pack Gallery",
+    title: "Industry Packs & Template Gallery",
+    subtitle:
+      "Install declarative multi-agent workflows into rooms, import custom pack manifests, and operate domain-specific human approval gates.",
+    installPack: "Install into Room",
+    installingPack: "Installing...",
+    installedBadge: "Installed",
+    customPackTitle: "Import Custom Pack JSON",
+    customPackImport: "Import Pack",
+    customPackPlaceholder: "Paste declarative pack manifest JSON...",
+    runSampleStep: "Run sample step",
+    approveStep: "Approve",
+    galleryTab: "Template Gallery",
+    workspaceTab: "Active Room Pack Workspace",
+    selectRoom: "Target Room",
+    noRoomSelected: "Create or select a room to operate installed packs.",
+    rolesLabel: "Suggested roles",
+    toolsLabel: "Tools",
+    approvalGatesLabel: "Approval gates",
+    workflowStepsLabel: "Workflow steps",
+    enabledBadge: "Enabled",
+    disabledBadge: "Disabled",
+    mandatoryGateBadge: "Mandatory Human Approval Gate",
+    packOpsTitle: "Domain Pack Workspace Tools",
+    categories: {
+      all: "All Packs",
+      dev: "Engineering",
+      creator: "Creator Studio",
+      commerce: "Commerce",
+      research: "Research",
+      support: "Support",
+      agency: "Agency",
+      education: "Education",
+      localization: "Localization",
     },
   },
 };
@@ -1078,6 +1151,43 @@ const VI: Dictionary = {
       },
     },
   },
+  w4: {
+    navPacks: "Thư viện Pack",
+    title: "Thư viện Pack & Mẫu quy trình",
+    subtitle:
+      "Cài đặt quy trình đa agent theo ngành vào phòng làm việc, nhập manifest Pack tùy chỉnh và vận hành cổng phê duyệt chuyên biệt.",
+    installPack: "Cài vào phòng",
+    installingPack: "Đang cài...",
+    installedBadge: "Đã cài đặt",
+    customPackTitle: "Nhập JSON Pack tùy chỉnh",
+    customPackImport: "Nhập Pack",
+    customPackPlaceholder: "Dán manifest JSON của Pack...",
+    runSampleStep: "Chạy bước mẫu",
+    approveStep: "Phê duyệt",
+    galleryTab: "Thư viện mẫu",
+    workspaceTab: "Không gian Pack đang hoạt động",
+    selectRoom: "Phòng mục tiêu",
+    noRoomSelected: "Hãy tạo hoặc chọn phòng để vận hành các Pack đã cài.",
+    rolesLabel: "Vai trò gợi ý",
+    toolsLabel: "Công cụ",
+    approvalGatesLabel: "Cổng phê duyệt",
+    workflowStepsLabel: "Các bước quy trình",
+    enabledBadge: "Đang bật",
+    disabledBadge: "Đang tắt",
+    mandatoryGateBadge: "Bắt buộc con người phê duyệt",
+    packOpsTitle: "Công cụ nghiệp vụ theo Pack",
+    categories: {
+      all: "Tất cả Pack",
+      dev: "Kỹ thuật phần mềm",
+      creator: "Sáng tạo nội dung",
+      commerce: "Thương mại",
+      research: "Nghiên cứu",
+      support: "Hỗ trợ",
+      agency: "Agency",
+      education: "Giáo dục",
+      localization: "Bản địa hóa",
+    },
+  },
 };
 
 const JA: Dictionary = {
@@ -1494,6 +1604,43 @@ const JA: Dictionary = {
         subject: "Kumiro ルーム予算しきい値のアラート",
         preview: "ホステッドランナーの利用額が設定上限に近づきました。コンソールでご確認ください。",
       },
+    },
+  },
+  w4: {
+    navPacks: "パック一覧",
+    title: "業種別パック & テンプレートギャラリー",
+    subtitle:
+      "宣言型マルチエージェント・ワークフローをルームに導入し、カスタムパックJSONの読み込みや承認ゲート運用を行えます。",
+    installPack: "ルームに導入",
+    installingPack: "導入中...",
+    installedBadge: "導入済み",
+    customPackTitle: "カスタムパック JSON をインポート",
+    customPackImport: "パックを読み込む",
+    customPackPlaceholder: "宣言型パックのマニフェストJSONを貼り付け...",
+    runSampleStep: "サンプル手順を実行",
+    approveStep: "承認",
+    galleryTab: "テンプレートギャラリー",
+    workspaceTab: "稼働中ルームパック作業領域",
+    selectRoom: "対象ルーム",
+    noRoomSelected: "導入済みパックを操作するにはルームを作成または選択してください。",
+    rolesLabel: "推奨ロール",
+    toolsLabel: "ツール",
+    approvalGatesLabel: "承認ゲート",
+    workflowStepsLabel: "ワークフローステップ",
+    enabledBadge: "有効",
+    disabledBadge: "無効",
+    mandatoryGateBadge: "人間による承認が必須",
+    packOpsTitle: "パック別専用オペレーションツール",
+    categories: {
+      all: "すべて",
+      dev: "開発",
+      creator: "クリエイター",
+      commerce: "コマース",
+      research: "リサーチ",
+      support: "サポート",
+      agency: "エージェンシー",
+      education: "教育",
+      localization: "ローカライズ",
     },
   },
 };

@@ -316,6 +316,46 @@
     {
       "name": "0079_w3_reserved_slot.sql",
       "sha256": "70ae7006d2e2bd14142fa835e572d2d41ddb5d030be03f152023b5d597aa4e49"
+    },
+    {
+      "name": "0080_w4_pack_installations.sql",
+      "sha256": "e192e33037789edcd00284870aee9e96b4e684d6f14eb4280dcaf7be88a8850c"
+    },
+    {
+      "name": "0081_w4_creator_pack.sql",
+      "sha256": "cf8be942c19809d24aea97e0febe571f5e3d71838747e76548dab2ade59ed1bf"
+    },
+    {
+      "name": "0082_w4_commerce_pack.sql",
+      "sha256": "db6858e97c81aa309ef14387d2644ea85e509326ff4cd3ee0ed53c9313028e44"
+    },
+    {
+      "name": "0083_w4_research_pack.sql",
+      "sha256": "a2427fd78fc86b56b3d0a3fb086568c82619e97261182b53723ce27fac29677b"
+    },
+    {
+      "name": "0084_w4_support_pack.sql",
+      "sha256": "37a3ee65abb1afb723cdb4adf9a5a4af381933773c94693b5f8d6f15be9f51b1"
+    },
+    {
+      "name": "0085_w4_agency_pack.sql",
+      "sha256": "3bc5af46a0090ed0f212400b73730678d2d7f4d1e5863beb17658a13734d7c09"
+    },
+    {
+      "name": "0086_w4_education_pack.sql",
+      "sha256": "a14d57730b4b7040c8cb82ef1ff81fb69cdc9a2c80ff5ca6e38de62affd3e855"
+    },
+    {
+      "name": "0087_w4_pack_custom_manifests.sql",
+      "sha256": "b8569f0d08647d25bbf28810adaf4d660dbdff94d91c294c7b7a49201c9512f6"
+    },
+    {
+      "name": "0088_w4_indexes.sql",
+      "sha256": "e89e238c8a20cf508fa1c7d87e0f83063dfefed07a593cd578f138a54d89fb0e"
+    },
+    {
+      "name": "0089_w4_reserved_slot.sql",
+      "sha256": "f9797332cf112e5a0d3aff15146f90ea1c43490506ca36f5eb99b8f32c1a4aa1"
     }
   ]
 }

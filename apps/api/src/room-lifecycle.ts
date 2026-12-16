@@ -312,8 +312,20 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "w3_thread_messages",
         "w3_message_threads",
       ] as const;
+      const w4ChildTables = [
+        "w4_pack_step_runs",
+        "w4_pack_installations",
+        "w4_creator_assets",
+        "w4_creator_storyboards",
+        "w4_commerce_products",
+        "w4_research_reports",
+        "w4_research_sources",
+        "w4_support_tickets",
+        "w4_education_submissions",
+        "w4_education_rubrics",
+      ] as const;
       const batchResults = await env.DB.batch([
-        ...[...w2ChildTables, ...w3ChildTables].map((table) =>
+        ...[...w2ChildTables, ...w3ChildTables, ...w4ChildTables].map((table) =>
           env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
             orgId,
             roomId,
@@ -324,6 +336,12 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
             cutoff,
           ),
         ),
+        env.DB.prepare(
+          `UPDATE w4_agency_clients SET hub_room_id=NULL WHERE org_id=? AND hub_room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w4_agency_clients WHERE org_id=? AND workspace_room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
         env.DB.prepare(
           "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
         ).bind(orgId, roomId, cutoff),

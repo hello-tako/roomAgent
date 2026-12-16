@@ -288,6 +288,42 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM w3_message_threads WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM w4_pack_step_runs WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_pack_installations WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_creator_assets WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_creator_storyboards WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_commerce_products WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_research_reports WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_research_sources WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_support_tickets WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_agency_clients WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_education_submissions WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_education_rubrics WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w4_custom_pack_manifests WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(
         `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}'
          WHERE org_id = ? ${guardSql}`,

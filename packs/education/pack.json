@@ -1,0 +1,78 @@
+{
+  "id": "education",
+  "version": "1.0.0",
+  "name": "Course & Rubric Studio",
+  "category": "education",
+  "flag": "W4_PACK_EDUCATION_ENABLED",
+  "summary": "Author structured lessons, formative quizzes, and transparent grading rubrics while keeping final grade releases strictly behind human instructor approval.",
+  "room_template": {
+    "slug": "course-rubric-studio",
+    "default_name": "Curriculum & Grading Room",
+    "brief": "Design learning modules, generate diagnostic quizzes with answer rationales, evaluate submissions against explicit rubric criteria, and pause for instructor approval before releasing grades.",
+    "default_view": "rubric"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "curriculum_author",
+      "label": "Lesson & Curriculum Author",
+      "instructions": "Write clear learning objectives, worked examples, and scaffolded exercises aligned to the syllabus level.",
+      "recommended_clients": ["claude-code", "gemini-cli"]
+    },
+    {
+      "role_id": "quiz_builder",
+      "label": "Assessment & Quiz Designer",
+      "instructions": "Create balanced formative quizzes with distractors that diagnose common misconceptions and clear answer explanations.",
+      "recommended_clients": ["gemini-cli", "cursor"]
+    },
+    {
+      "role_id": "rubric_grader",
+      "label": "Rubric Assessment Assistant",
+      "instructions": "Score sample or student submissions strictly against rubric criteria with line-level feedback; never release final grades without human instructor approval.",
+      "recommended_clients": ["claude-code", "codex-cli"]
+    }
+  ],
+  "tools": ["lesson_planner", "quiz_bank", "rubric_matrix", "gradebook_gate"],
+  "approval_gates": [
+    {
+      "step_id": "release_grade",
+      "action_kind": "publish_grade",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "author_lesson",
+      "title": "Draft Lesson Plan & Worked Examples",
+      "owner_role": "curriculum_author",
+      "output_kind": "lesson_md",
+      "sample_output": "Module 3: State Machines in Distributed Workflows — 3 learning outcomes, 2 diagrams, 1 guided lab."
+    },
+    {
+      "id": "build_quiz",
+      "title": "Generate Formative Quiz & Answer Key",
+      "owner_role": "quiz_builder",
+      "output_kind": "quiz_json",
+      "sample_output": "8-question formative check covering idempotency, retries, and dead-letter queues with rationales."
+    },
+    {
+      "id": "evaluate_with_rubric",
+      "title": "Score Submission Against Rubric Matrix",
+      "owner_role": "rubric_grader",
+      "output_kind": "rubric_evaluation",
+      "sample_output": "Criterion A (Correctness): 18/20 | Criterion B (Edge Cases): 14/15 | Criterion C (Clarity): 13/15. Total draft: 45/50."
+    },
+    {
+      "id": "release_grade",
+      "title": "Human Instructor Approval to Release Grade",
+      "owner_role": "rubric_grader",
+      "output_kind": "grade_gate",
+      "sample_output": "Rubric breakdown and written feedback ready. Awaiting human instructor sign-off on release_grade."
+    }
+  ],
+  "docs_md": "# Course & Rubric Studio\n\nSupports instructors and instructional designers building rigorous lessons and transparent evaluations.\n\n## Academic Integrity & Oversight\n- **Lesson + Quiz alignment**: Every quiz item maps back to a lesson learning objective.\n- **Criterion-referenced grading**: `rubric_matrix` enforces point-by-point justification.\n- **Human grade gate**: `release_grade` (`publish_grade`) always requires human instructor confirmation.",
+  "starter_prompts": [
+    "Create a 45-minute lesson outline and 6-question formative quiz for introductory SQL indexing.",
+    "Draft a 4-criterion grading rubric for the capstone architecture assignment.",
+    "Evaluate the sample lab submission against our rubric and prepare the feedback for release_grade approval."
+  ]
+}

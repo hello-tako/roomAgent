@@ -1,0 +1,78 @@
+{
+  "id": "research",
+  "version": "1.0.0",
+  "name": "Evidence Research Desk",
+  "category": "research",
+  "flag": "W4_PACK_RESEARCH_ENABLED",
+  "summary": "Collect primary URL sources, trace every factual claim to verifiable citations, and compile structured table-of-contents research briefs with human verification gates.",
+  "room_template": {
+    "slug": "evidence-research-desk",
+    "default_name": "Research & Citations Room",
+    "brief": "Gather primary URLs, extract verifiable quotes, score claim confidence against independent sources, and deliver a table-of-contents report gated by human source verification.",
+    "default_view": "citations"
+  },
+  "suggested_roles": [
+    {
+      "role_id": "source_scout",
+      "label": "Primary Source Collector",
+      "instructions": "Collect authoritative primary URLs, publication dates, and exact excerpts. Reject unattributed summaries and mark paywalled or archived links clearly.",
+      "recommended_clients": ["gemini-cli", "browser"]
+    },
+    {
+      "role_id": "claim_verifier",
+      "label": "Claim & Fact Verifier",
+      "instructions": "Cross-check quantitative claims and dates across at least two independent primary sources and record any contradictions.",
+      "recommended_clients": ["claude-code", "codex-cli"]
+    },
+    {
+      "role_id": "report_synthesizer",
+      "label": "Report Synthesizer",
+      "instructions": "Organize verified findings into an executive report with a navigable table of contents and inline footnote citations.",
+      "recommended_clients": ["claude-code", "cursor"]
+    }
+  ],
+  "tools": ["url_collector", "citation_graph", "claim_checker", "toc_compiler"],
+  "approval_gates": [
+    {
+      "step_id": "verify_sources",
+      "action_kind": "fact_verify",
+      "requires_human_approval": true
+    }
+  ],
+  "workflow_steps": [
+    {
+      "id": "collect_sources",
+      "title": "Collect Primary URL Sources & Excerpts",
+      "owner_role": "source_scout",
+      "output_kind": "source_index",
+      "sample_output": "Indexed 14 primary URLs (standards docs, filings, benchmarks) with retrieval timestamps and verbatim snippets."
+    },
+    {
+      "id": "cross_check_claims",
+      "title": "Verify Claims Against Source Graph",
+      "owner_role": "claim_verifier",
+      "output_kind": "claim_matrix",
+      "sample_output": "22/24 claims corroborated by >=2 primary sources; 2 ambiguous figures flagged for human inspection."
+    },
+    {
+      "id": "verify_sources",
+      "title": "Human Analyst Verification of Cited Sources",
+      "owner_role": "claim_verifier",
+      "output_kind": "verification_gate",
+      "sample_output": "Citation matrix prepared. Awaiting human approval on verify_sources before finalizing report."
+    },
+    {
+      "id": "compile_toc_report",
+      "title": "Compile Table-of-Contents Research Report",
+      "owner_role": "report_synthesizer",
+      "output_kind": "markdown_report",
+      "sample_output": "## Table of Contents\\n1. Executive Summary\\n2. Methodology\\n3. Comparative Findings\\n4. Verified Citations"
+    }
+  ],
+  "docs_md": "# Evidence Research Desk\n\nBuilt for market, policy, and technical research teams that cannot afford hallucinated citations.\n\n## Operating Rules\n1. **URL provenance**: Every claim links to a collected URL and verbatim excerpt.\n2. **Human verification gate**: `verify_sources` (`fact_verify`) must be approved by a human researcher before publication.\n3. **Structured TOC output**: Reports ship with a clean table of contents and numbered reference list.",
+  "starter_prompts": [
+    "Collect primary documentation URLs for our target market segment and build a verified claim matrix.",
+    "Cross-check all benchmark numbers in the draft brief and flag any claim lacking two primary sources.",
+    "Compile the verified findings into a table-of-contents report with inline citations."
+  ]
+}

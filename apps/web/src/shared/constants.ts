@@ -20,28 +20,35 @@ export const BRAND_URLS = __KUMIRO_ORIGINS__;
 const uiFlag = import.meta.env.VITE_V7_UI_ENABLED;
 export const V7_UI = uiFlag === "1" || uiFlag === "true";
 
-export type W6UiFlagKey =
+export type UltraUiFlagKey =
   | "W6_CONSOLE_V2_ENABLED"
   | "W6_PACK_ONBOARDING_ENABLED"
   | "W6_PWA_PUSH_ENABLED"
-  | "W6_PERSONA_LANDING_ENABLED";
+  | "W6_PERSONA_LANDING_ENABLED"
+  | "W4_PACKS_ENGINE_ENABLED"
+  | "W4_GALLERY_ENABLED";
 
-function readW6UiFlag(key: W6UiFlagKey): boolean {
-  const globalOverrides = (
-    globalThis as { __KUMIRO_W6_FLAGS__?: Partial<Record<W6UiFlagKey, boolean>> }
-  ).__KUMIRO_W6_FLAGS__;
-  if (typeof globalOverrides?.[key] === "boolean") {
-    return globalOverrides[key];
+function readUltraUiFlag(key: UltraUiFlagKey): boolean {
+  const globalOverrides = globalThis as {
+    __KUMIRO_W6_FLAGS__?: Partial<Record<UltraUiFlagKey, boolean>>;
+    __KUMIRO_ULTRA_FLAGS__?: Partial<Record<UltraUiFlagKey, boolean>>;
+  };
+  const ov =
+    globalOverrides.__KUMIRO_ULTRA_FLAGS__?.[key] ?? globalOverrides.__KUMIRO_W6_FLAGS__?.[key];
+  if (typeof ov === "boolean") {
+    return ov;
   }
   const envMap = import.meta.env as Record<string, string | undefined>;
   const raw = envMap[`VITE_${key}`];
   return raw === "1" || raw === "true";
 }
 
-export const isW6ConsoleV2Enabled = () => readW6UiFlag("W6_CONSOLE_V2_ENABLED");
-export const isW6PackOnboardingEnabled = () => readW6UiFlag("W6_PACK_ONBOARDING_ENABLED");
-export const isW6PwaPushEnabled = () => readW6UiFlag("W6_PWA_PUSH_ENABLED");
-export const isW6PersonaLandingEnabled = () => readW6UiFlag("W6_PERSONA_LANDING_ENABLED");
+export const isW6ConsoleV2Enabled = () => readUltraUiFlag("W6_CONSOLE_V2_ENABLED");
+export const isW6PackOnboardingEnabled = () => readUltraUiFlag("W6_PACK_ONBOARDING_ENABLED");
+export const isW6PwaPushEnabled = () => readUltraUiFlag("W6_PWA_PUSH_ENABLED");
+export const isW6PersonaLandingEnabled = () => readUltraUiFlag("W6_PERSONA_LANDING_ENABLED");
+export const isW4PacksEnabled = () => readUltraUiFlag("W4_PACKS_ENGINE_ENABLED");
+export const isW4GalleryEnabled = () => readUltraUiFlag("W4_GALLERY_ENABLED");
 
 /** Route prefix of the console app on its own host. */
 export const CONSOLE_BASE = "/app";

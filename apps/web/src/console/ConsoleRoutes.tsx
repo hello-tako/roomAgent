@@ -1,7 +1,13 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { PageTransition } from "../shared/motion/PageTransition";
-import { isW6ConsoleV2Enabled, isW6PackOnboardingEnabled, V7_UI } from "../shared/constants";
+import {
+  isW4GalleryEnabled,
+  isW4PacksEnabled,
+  isW6ConsoleV2Enabled,
+  isW6PackOnboardingEnabled,
+  V7_UI,
+} from "../shared/constants";
 import { AuthCallbackPage, AuthPage } from "./AuthFlowPages";
 import { BillingPage, SettingsPage } from "./BillingAndSettingsPages";
 import { CheckoutPage } from "./CheckoutPage";
@@ -18,6 +24,7 @@ const W3CollabPage = lazy(() => import("./W3CollabPage"));
 const W6DesignSystemPage = lazy(() => import("./W6DesignSystemPage"));
 const W6WorkspaceHubPage = lazy(() => import("./W6WorkspaceHubPage"));
 const W6PackOnboardingPage = lazy(() => import("./W6PackOnboardingPage"));
+const W4PacksPage = lazy(() => import("./W4PacksPage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -136,6 +143,24 @@ export default function ConsoleRoutes() {
                   }
                 >
                   <W6DesignSystemPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="packs"
+            element={
+              isW4GalleryEnabled() || isW4PacksEnabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                      Loading pack gallery…
+                    </div>
+                  }
+                >
+                  <W4PacksPage />
                 </Suspense>
               ) : (
                 <Navigate to="overview" replace />

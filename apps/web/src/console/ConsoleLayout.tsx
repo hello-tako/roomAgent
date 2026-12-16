@@ -15,6 +15,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Package,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
@@ -58,6 +59,8 @@ import { KumiroLogoMark, KumiroWordmark } from "../shared/brand";
 import {
   BRAND_URLS,
   CONSOLE_URL,
+  isW4GalleryEnabled,
+  isW4PacksEnabled,
   isW6ConsoleV2Enabled,
   isW6PackOnboardingEnabled,
   isW6PwaPushEnabled,
@@ -366,6 +369,16 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             to: `${CONSOLE_URL}/design-system`,
             matchPrefix: `${CONSOLE_URL}/design-system`,
             icon: Palette,
+          },
+        ]
+      : []),
+    ...(isW4GalleryEnabled() || isW4PacksEnabled()
+      ? [
+          {
+            label: t.w4.navPacks,
+            to: `${CONSOLE_URL}/packs`,
+            matchPrefix: `${CONSOLE_URL}/packs`,
+            icon: Package,
           },
         ]
       : []),
