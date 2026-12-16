@@ -3,6 +3,7 @@ import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type Bindings = { Bindings: Env; Variables: { requestId: string } };
 export type ApiApp = Hono<Bindings>;
@@ -139,6 +140,16 @@ export function registerRoomRoles(app: ApiApp) {
       if (!result.meta.changes) return c.json({ error: { code: "NOT_FOUND" } }, 404);
     }
     await recordRoomActivity(c.env.DB, actor, `role.${role ?? "removed"}`, id);
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId,
+      actorType: "human",
+      actorId: actor.actorId,
+      category: "role.change",
+      action: `room.role.${role ?? "removed"}`,
+      targetType: employee ? "employee" : "human",
+      targetId: id,
+      metadata: { room_id: roomId, role: role ?? null },
+    });
     return c.json({ actor_id: id, role });
   });
 }

@@ -539,5 +539,36 @@ class WorkflowHoldPolicyTests(unittest.TestCase):
         self.db.execute("UPDATE human_identities SET status = 'disabled'")
 
 
+class W1PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w1_migrations_preserve_tasks_rooms_billing_and_immutable_audit(self):
+        with database() as db:
+            pre_w1 = [m for m in MIGRATIONS if int(m.name[:4]) <= 49]
+            w1 = [m for m in MIGRATIONS if 50 <= int(m.name[:4]) <= 59]
+            self.assertEqual(len(w1), 10)
+            historical = [m for m in pre_w1 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w1 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_1', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w1)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO org_immutable_audit_logs VALUES "
+                "('aud_1', 'org_existing', 1, '0000', '1111', 'human', 'usr_existing', 'auth.login', 'login', NULL, NULL, '{}', NULL, '2026-12-16T00:00:00Z')"
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_AUDIT_LOG"):
+                db.execute("UPDATE org_immutable_audit_logs SET action = 'tamper' WHERE id = 'aud_1'")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_AUDIT_LOG"):
+                db.execute("DELETE FROM org_immutable_audit_logs WHERE id = 'aud_1'")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

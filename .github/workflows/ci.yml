@@ -35,6 +35,7 @@ jobs:
       - run: pnpm test
       - run: pnpm test:operator
       - run: node handoff/c1-a2/operator/secret-safety.mjs
+      - run: node scripts/check-deps-security.mjs
       - run: node handoff/c1-a2/operator/c1-runner.mjs --verify-bundle
       - run: python3 scripts/test-migrations.py
       - run: python3 scripts/test-d1-preflight.py

@@ -558,7 +558,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return m && m.status === "active" ? m.role : null;
   }
 
-  async verifyHumanSession(command: { orgId: string; token: string }) {
+  async verifyHumanSession(command: { orgId: string; token: string; allowTotpPending?: boolean }) {
     if (this.boundary(command.orgId) || !/^hum_[0-9a-f]{64}$/.test(command.token)) {
       return {
         decision: "DENY" as const,
@@ -587,34 +587,94 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     )
       .bind(command.orgId, await sha256Hex(command.token), this.now())
       .first<{ id: string; user_id: string; expires_at: string }>();
-    return row
-      ? {
-          decision: "ALLOW" as const,
-          reason: "ALLOWED",
-          userId: row.user_id,
-          sessionId: row.id,
-          expiresAt: row.expires_at,
+    if (!row) {
+      return {
+        decision: "DENY" as const,
+        reason: "SESSION_INVALID",
+        userId: null,
+        sessionId: null,
+        expiresAt: null as string | null,
+      };
+    }
+
+    if (!command.allowTotpPending) {
+      let hasActiveTotp: boolean;
+      try {
+        const factor = await this.env.DB.prepare(
+          `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+        )
+          .bind(row.user_id)
+          .first<{ active: number }>();
+        hasActiveTotp = Boolean(factor?.active);
+      } catch {
+        hasActiveTotp = false;
+      }
+      if (hasActiveTotp) {
+        const verifiedRow =
+          this.ctx.storage.sql
+            .exec<{ session_id: string }>(
+              `SELECT session_id FROM totp_verified_sessions WHERE session_id = ? AND user_id = ? LIMIT 1`,
+              row.id,
+              row.user_id,
+            )
+            .toArray()[0] ?? null;
+        if (!verifiedRow) {
+          return {
+            decision: "DENY" as const,
+            reason: "TOTP_REQUIRED",
+            userId: null,
+            sessionId: null,
+            expiresAt: null as string | null,
+          };
         }
-      : {
-          decision: "DENY" as const,
-          reason: "SESSION_INVALID",
-          userId: null,
-          sessionId: null,
-          expiresAt: null as string | null,
-        };
+      }
+    }
+
+    return {
+      decision: "ALLOW" as const,
+      reason: "ALLOWED",
+      userId: row.user_id,
+      sessionId: row.id,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  async markHumanSessionTotpVerified(command: {
+    orgId: string;
+    sessionId: string;
+    userId: string;
+  }): Promise<{ ok: boolean }> {
+    if (this.boundary(command.orgId) || !command.sessionId || !isId(command.userId, "usr")) {
+      return { ok: false };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO totp_verified_sessions (session_id, user_id, verified_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET
+         user_id = excluded.user_id,
+         verified_at = excluded.verified_at`,
+      command.sessionId,
+      command.userId,
+      this.now(),
+    );
+    return { ok: true };
   }
 
   async revokeHumanSession(command: ActorCommand & { sessionId: string }) {
     const gate = await this.gate(command, "runtime.bind");
     if (gate.decision === "DENY") return gate;
     if (command.actorType !== "human") return deny("NO_PERMISSION", gate.policy_version);
+    this.ctx.storage.sql.exec(
+      `DELETE FROM totp_verified_sessions WHERE session_id = ?`,
+      command.sessionId,
+    );
     await this.revokeSession(command.orgId, command.sessionId, command.actorId);
     return gate;
   }
 
   // Self-revocation by bearer token; a session can always end itself.
   async revokeHumanSessionToken(command: { orgId: string; token: string }) {
-    const verified = await this.verifyHumanSession(command);
+    const verified = await this.verifyHumanSession({ ...command, allowTotpPending: true });
     if (verified.decision === "DENY" || !verified.sessionId || !verified.userId) {
       return {
         decision: "DENY" as const,
@@ -622,12 +682,100 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         sessionId: null,
       };
     }
+    this.ctx.storage.sql.exec(
+      `DELETE FROM totp_verified_sessions WHERE session_id = ?`,
+      verified.sessionId,
+    );
     await this.revokeSession(command.orgId, verified.sessionId, verified.userId);
     return {
       decision: "ALLOW" as const,
       reason: "ALLOWED",
       sessionId: verified.sessionId,
     };
+  }
+
+  // Revokes all active human bearer and cookie sessions and evicts cached authority memberships on org deletion.
+  async revokeAllHumanSessions(orgId: string): Promise<{
+    decision: "ALLOW" | "DENY";
+    reason: string;
+    revoked: number;
+  }> {
+    if (this.boundary(orgId)) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", revoked: 0 };
+    }
+    const at = this.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE human_memberships SET status = 'removed' WHERE status != 'removed'`,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE employees SET status = 'suspended' WHERE status != 'suspended'`,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE join_codes SET status = 'revoked', revoked_at = ? WHERE status = 'active'`,
+        at,
+      );
+      if (this.isReady()) {
+        const nextVersion = this.policyVersion() + 1;
+        this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, nextVersion);
+      }
+      this.invalidateSnapshot();
+      this.invalidateControlCache();
+    });
+
+    const pendingAuditRows = await this.env.DB.prepare(
+      `SELECT s.id, s.user_id, s.identity_id, s.auth_source
+       FROM human_sessions s
+       WHERE s.org_id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM human_session_audit a
+           WHERE a.session_id = s.id AND a.action = 'revoked'
+         )
+       LIMIT 500`,
+    )
+      .bind(orgId)
+      .all<{
+        id: string;
+        user_id: string;
+        identity_id: string | null;
+        auth_source: string;
+      }>();
+
+    const stmts: D1PreparedStatement[] = [
+      this.env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+      ).bind(at, orgId),
+      this.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+      ).bind(at, orgId),
+    ];
+    for (const s of pendingAuditRows.results ?? []) {
+      stmts.push(
+        this.env.DB.prepare(
+          `INSERT INTO human_session_audit
+             (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
+           SELECT ?, ?, ?, ?, ?, 'revoked', ?, ?, ?
+           WHERE NOT EXISTS (
+             SELECT 1 FROM human_session_audit
+             WHERE session_id = ? AND action = 'revoked'
+           )`,
+        ).bind(
+          createId("evt"),
+          orgId,
+          s.id,
+          s.user_id,
+          s.identity_id,
+          s.identity_id === null ? "trusted_rpc" : "cloudflare_access",
+          at,
+          s.auth_source || "trusted_rpc",
+          s.id,
+        ),
+      );
+    }
+
+    const batchRes = await this.env.DB.batch(stmts);
+    const revokedCount = (batchRes[0]?.meta?.changes ?? 0) + (batchRes[1]?.meta?.changes ?? 0);
+    return { decision: "ALLOW", reason: "ALLOWED", revoked: revokedCount };
   }
 
   // Socket revalidation after hello. The raw bearer is not stored on the socket.
@@ -1688,6 +1836,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         created_at TEXT NOT NULL,
         used_at TEXT,
         revoked_at TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS totp_verified_sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        verified_at TEXT NOT NULL
       )`,
       `CREATE UNIQUE INDEX IF NOT EXISTS join_codes_hash ON join_codes (code_hash)`,
       `CREATE TABLE IF NOT EXISTS join_redemption_failures (

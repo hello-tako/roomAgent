@@ -13,6 +13,7 @@
 //             -> explicit link of this provider identity to the signed-in user, then session
 //      Each POST consumes the pending sign-in exactly once.
 import type { Context, Hono } from "hono";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import { bumped, digest } from "./platform-control";
@@ -370,6 +371,26 @@ async function linkAndIssue(
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
+  await recordSensitiveAuditIfEnabled(c.env, {
+    orgId: workspaceId,
+    actorType: "human",
+    actorId: userId,
+    category: "auth.login",
+    action: "oauth.session",
+    targetType: "session",
+    targetId: issued.sessionId,
+  });
+  let totpRequired: boolean;
+  try {
+    const factor = await c.env.DB.prepare(
+      `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(userId)
+      .first<{ active: number }>();
+    totpRequired = Boolean(factor?.active);
+  } catch {
+    totpRequired = false;
+  }
   c.header("cache-control", "no-store");
   c.header("set-cookie", humanSessionCookie(workspaceId, issued.token), { append: true });
   return c.json(
@@ -380,6 +401,7 @@ async function linkAndIssue(
       token: issued.token,
       expires_at: issued.expiresAt,
       token_type: "Bearer",
+      totp_required: totpRequired,
     },
     status,
   );
@@ -457,7 +479,8 @@ async function switchWorkspace(c: Ctx) {
   if (!target) {
     return error(c, "WORKSPACE_FORBIDDEN", 403);
   }
-  const issued = await c.env.ORGANIZATION.getByName(`org:${targetOrgId}`).issueHumanSession({
+  const targetStub = c.env.ORGANIZATION.getByName(`org:${targetOrgId}`);
+  const issued = await targetStub.issueHumanSession({
     orgId: targetOrgId,
     actorType: "human",
     actorId: verified.userId,
@@ -466,6 +489,32 @@ async function switchWorkspace(c: Ctx) {
   if (issued.decision !== "ALLOW" || !issued.token || !issued.sessionId) {
     return error(c, issued.reason || "SESSION_DENIED", 403);
   }
+  // Carry over verified TOTP posture when switching workspaces from an already-verified session.
+  try {
+    const factor = await c.env.DB.prepare(
+      `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(verified.userId)
+      .first<{ active: number }>();
+    if (factor?.active) {
+      await targetStub.markHumanSessionTotpVerified({
+        orgId: targetOrgId,
+        sessionId: issued.sessionId,
+        userId: verified.userId,
+      });
+    }
+  } catch {
+    // Non-fatal when factor table is absent.
+  }
+  await recordSensitiveAuditIfEnabled(c.env, {
+    orgId: targetOrgId,
+    actorType: "human",
+    actorId: verified.userId,
+    category: "auth.login",
+    action: "oauth.workspace_switch",
+    targetType: "session",
+    targetId: issued.sessionId,
+  });
   c.header("cache-control", "no-store");
   c.header(
     "set-cookie",

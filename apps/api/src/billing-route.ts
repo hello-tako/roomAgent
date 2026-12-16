@@ -2,6 +2,7 @@ import type { Context, Hono } from "hono";
 import { isId } from "@ai-company/domain";
 import { resolveHttpPrincipal } from "./http-principal";
 import { configuredOrigin } from "./http-guard";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import {
   PLAN_LIMITS,
   TEAM_MAX_SEATS,
@@ -775,6 +776,18 @@ async function processEvent(
     // H4: an older (or foreign) event never overwrites newer subscription state.
     await recordEvent(c, eventId, type, digest, "processed", "STALE_EVENT");
     return { status: 200, body: { ok: true, stale: true } };
+  }
+  if (orgId) {
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId,
+      actorType: "system",
+      actorId: "dodo_webhook",
+      category: "billing.event",
+      action: type,
+      targetType: "subscription",
+      targetId: subId,
+      metadata: { plan_code: planCode, entitlement, seats: seatCount },
+    });
   }
   return { status: 200, body: { ok: true } };
 }

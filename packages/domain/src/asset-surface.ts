@@ -3,6 +3,30 @@ type Surface = "landing" | "console" | "admin";
 /** Same-origin console path that returns the Access application token for this request. */
 export const ACCESS_ASSERTION_PATH = "/__access/assertion";
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const KNOWN_LANDING_ROUTES = new Set([
+  "/",
+  "/pricing",
+  "/docs",
+  "/security",
+  "/changelog",
+  "/privacy",
+  "/terms",
+  "/refund",
+  "/legal/commerce",
+  "/support",
+  "/tokushoho",
+  "/legal/privacy",
+  "/legal/terms",
+  "/legal/refund",
+  "/status",
+  "/for/dev",
+  "/for/creator",
+  "/for/commerce",
+  "/for/research",
+  "/for/support",
+  "/for/agency",
+]);
+const LANDING_DOCS_SUBPATH = /^\/docs\/[A-Za-z0-9/_-]+$/;
 type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
 export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kumiro") {
   const urls = brandUrls(env),
@@ -21,10 +45,11 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "permissions-policy": "camera=(), microphone=(), geolocation=()",
+    "cross-origin-opener-policy": "same-origin",
   };
   const analyticsScript = surface === "landing" ? " https://static.cloudflareinsights.com" : "";
   const analyticsConnect = surface === "landing" ? " https://cloudflareinsights.com" : "";
-  const csp = [
+  const cspDirectives = [
     "default-src 'self'",
     "base-uri 'none'",
     "frame-ancestors 'none'",
@@ -38,7 +63,8 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
     "connect-src 'self' " + urls.API_URL + " " + websocket.origin + analyticsConnect,
     "form-action 'self'",
     "frame-src 'none'",
-  ].join("; ");
+  ];
+  const csp = cspDirectives.join("; ");
   return {
     async fetch(request: Request, env: Env) {
       const url = new URL(request.url);
@@ -70,23 +96,12 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       }
       if (!["GET", "HEAD"].includes(request.method))
         return new Response(null, { status: 405, headers: { ...base, allow: "GET, HEAD" } });
-      const KNOWN_LANDING_ROUTES = new Set([
-        "/",
-        "/pricing",
-        "/docs",
-        "/security",
-        "/changelog",
-        "/privacy",
-        "/terms",
-        "/refund",
-        "/legal/commerce",
-      ]);
       let asset = await env.ASSETS.fetch(request);
       const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
       if (
         surface === "landing" &&
         asset.status === 404 &&
-        KNOWN_LANDING_ROUTES.has(normalizedPath)
+        (KNOWN_LANDING_ROUTES.has(normalizedPath) || LANDING_DOCS_SUBPATH.test(normalizedPath))
       ) {
         asset = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
       }

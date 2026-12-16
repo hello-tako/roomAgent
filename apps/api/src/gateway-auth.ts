@@ -1,6 +1,7 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -443,6 +444,17 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
       )
       .run();
 
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: actor.orgId,
+      actorType: "human",
+      actorId: actor.userId,
+      category: "token.issue",
+      action: "gateway_token.issue",
+      targetType: "token",
+      targetId: tokenId,
+      metadata: { employee_id: employeeId, scope_count: scopes.length },
+    });
+
     c.header("cache-control", "no-store");
     return c.json(
       {
@@ -532,6 +544,15 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         404,
       );
     }
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: actor.orgId,
+      actorType: "human",
+      actorId: actor.userId,
+      category: "token.revoke",
+      action: "gateway_token.revoke",
+      targetType: "token",
+      targetId: tokenId,
+    });
     return c.json({ id: tokenId, revoked: true, revoked_at: now });
   });
 }

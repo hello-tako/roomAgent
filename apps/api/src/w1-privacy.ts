@@ -1,0 +1,1180 @@
+import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import type { Context, Hono } from "hono";
+import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import { resolveHttpPrincipal } from "./http-principal";
+import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+
+type EnvVars = { Bindings: Env; Variables: { requestId: string } };
+type ApiApp = Hono<EnvVars>;
+type Ctx = Context<EnvVars>;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 500;
+
+const RETENTION_DEFAULT_DAYS = 365;
+const MESSAGE_RETENTION_MIN = 7;
+const AUDIT_RETENTION_MIN = 30;
+const RETENTION_MAX_DAYS = 3650;
+const DELETION_COOLING_OFF_MS = 7 * 86_400_000;
+const EXPORT_TTL_MS = 7 * 86_400_000;
+const EXPORT_ROW_LIMIT = 5000;
+const EXPORT_ID_PREFIX = "exp_";
+
+interface PrivacyPolicyRow {
+  org_id: string;
+  message_retention_days: number;
+  audit_retention_days: number;
+  deletion_requested_at: string | null;
+  deletion_scheduled_for: string | null;
+  deletion_cancelled_at: string | null;
+  requested_by_user_id: string | null;
+  updated_at: string;
+}
+
+export type OrgDeletionExecutionResult =
+  | {
+      ok: true;
+      status: 200;
+      org_id: string;
+      deletion_status: "deleted";
+      executed_at: string;
+      anonymized: true;
+    }
+  | {
+      ok: false;
+      status: 404 | 409;
+      code: "NOT_FOUND" | "DELETION_NOT_SCHEDULED" | "DELETION_COOLING_OFF_ACTIVE";
+      message: string;
+    };
+
+/** Returns true only when W1_PRIVACY_LIFECYCLE_ENABLED is set to "1". */
+export function isW1PrivacyLifecycleEnabled(env: Env): boolean {
+  return (env as unknown as Record<string, unknown>).W1_PRIVACY_LIFECYCLE_ENABLED === "1";
+}
+
+/** Returns true if a scheduled deletion timestamp is valid and at or past nowMs. */
+export function canExecuteDeletion(
+  scheduledFor: string | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!scheduledFor || typeof scheduledFor !== "string") {
+    return false;
+  }
+  const scheduledMs = Date.parse(scheduledFor);
+  if (!Number.isFinite(scheduledMs)) {
+    return false;
+  }
+  return nowMs >= scheduledMs;
+}
+
+/**
+ * Executes an organization's scheduled deletion once the 7-day cooling-off period has elapsed.
+ * Marks the organization suspended and anonymizes PII/content while preserving immutable records.
+ */
+export async function executeOrgDeletion(
+  db: D1Database,
+  orgId: string,
+  nowMs: number = Date.now(),
+  env?: Pick<Env, "ORGANIZATION">,
+): Promise<OrgDeletionExecutionResult> {
+  if (!isId(orgId, "org")) {
+    return {
+      ok: false,
+      status: 404,
+      code: "NOT_FOUND",
+      message: "Organization was not found.",
+    };
+  }
+
+  const org = await db
+    .prepare(`SELECT id, name, status FROM organizations WHERE id = ?`)
+    .bind(orgId)
+    .first<{ id: string; name: string; status: string }>();
+  if (!org) {
+    return {
+      ok: false,
+      status: 404,
+      code: "NOT_FOUND",
+      message: "Organization was not found.",
+    };
+  }
+
+  const policy = await db
+    .prepare(
+      `SELECT deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+    .bind(orgId)
+    .first<{
+      deletion_requested_at: string | null;
+      deletion_scheduled_for: string | null;
+      deletion_cancelled_at: string | null;
+    }>();
+
+  if (!policy || !policy.deletion_scheduled_for) {
+    return {
+      ok: false,
+      status: 409,
+      code: "DELETION_NOT_SCHEDULED",
+      message: "No active organization deletion request is scheduled.",
+    };
+  }
+
+  if (!canExecuteDeletion(policy.deletion_scheduled_for, nowMs)) {
+    return {
+      ok: false,
+      status: 409,
+      code: "DELETION_COOLING_OFF_ACTIVE",
+      message: "Deletion cannot be executed before the 7-day cooling-off period ends.",
+    };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const guardSql =
+    "AND EXISTS (SELECT 1 FROM org_privacy_policies p WHERE p.org_id = ? AND p.deletion_scheduled_for IS NOT NULL AND p.deletion_scheduled_for <= ?)";
+  // organizations.status CHECK constraint allows ('active', 'suspended'); suspend + anonymize name.
+  // Every statement checks the active cooling-off predicate atomically inside the D1 batch.
+  const batchResults = await db.batch([
+    db
+      .prepare(
+        `UPDATE organizations SET status = 'suspended', name = '[deleted]', updated_at = ?
+         WHERE id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE employees SET display_name = '[deleted]', status = 'suspended', updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE rooms SET name = '[deleted]', status = 'archived'
+         WHERE org_id = ? AND deleted_at_ms IS NULL ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE tasks SET title = '[deleted]', objective = '', pause_reason = NULL, updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE room_memory SET superseded_by = NULL
+         WHERE org_id = ? AND superseded_by IS NOT NULL ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db.prepare(`DELETE FROM room_memory WHERE org_id = ? ${guardSql}`).bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE gateway_tokens SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE organization_human_memberships SET status = 'removed', updated_at = ?
+         WHERE org_id = ? AND status != 'removed' ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE organization_human_invites SET status = 'revoked'
+         WHERE org_id = ? AND status = 'pending' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE runtime_bindings SET status = 'revoked', revoked_at = ?
+         WHERE org_id = ? AND status = 'active' ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE join_codes SET status = 'revoked', revoked_at = ?
+         WHERE org_id = ? AND status = 'active' ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE runtime_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM webhook_endpoints WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM inbound_webhook_hooks WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM chat_app_bridges WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM hosted_agent_runners WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM agent_push_targets WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM push_delivery_dead_letters WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}'
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE org_privacy_policies
+         SET deletion_scheduled_for = NULL, updated_at = ?
+         WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,
+      )
+      .bind(nowIso, orgId, nowIso),
+  ]);
+
+  const policyUpdate = batchResults[batchResults.length - 1];
+  if ((policyUpdate?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: "DELETION_COOLING_OFF_ACTIVE",
+      message: "Deletion request was cancelled or its cooling-off period has not completed.",
+    };
+  }
+
+  if (env?.ORGANIZATION) {
+    await env.ORGANIZATION.getByName(`org:${orgId}`).revokeAllHumanSessions(orgId);
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    org_id: orgId,
+    deletion_status: "deleted",
+    executed_at: nowIso,
+    anonymized: true,
+  };
+}
+
+export interface W1PrivacyLifecycleSweepResult {
+  deleted_orgs: number;
+  expired_exports: number;
+  pruned_room_activity: number;
+  pruned_rate_limit_events: number;
+  pruned_audit_logs?: number;
+}
+
+/**
+ * Scheduled privacy lifecycle sweep behind W1_PRIVACY_LIFECYCLE_ENABLED:
+ * - Executes due org deletions (up to 10 active orgs past 7-day cooling-off).
+ * - Marks expired ready org_data_exports as 'expired'.
+ * - Prunes room_activity rows older than each org's message_retention_days (bounded batch)
+ *   and stale rate_limit_events older than 24 hours.
+ */
+export async function runW1PrivacyLifecycleSweep(
+  env: Env,
+  nowMs: number = Date.now(),
+): Promise<W1PrivacyLifecycleSweepResult> {
+  if (!isW1PrivacyLifecycleEnabled(env) || !env?.DB) {
+    return {
+      deleted_orgs: 0,
+      expired_exports: 0,
+      pruned_room_activity: 0,
+      pruned_rate_limit_events: 0,
+    };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const dueOrgs = await env.DB.prepare(
+    `SELECT p.org_id
+     FROM org_privacy_policies p
+     JOIN organizations o ON o.id = p.org_id
+     WHERE o.status = 'active'
+       AND p.deletion_scheduled_for IS NOT NULL
+       AND p.deletion_scheduled_for <= ?
+     ORDER BY p.deletion_scheduled_for ASC
+     LIMIT 10`,
+  )
+    .bind(nowIso)
+    .all<{ org_id: string }>();
+
+  let deletedOrgs = 0;
+  for (const row of dueOrgs.results ?? []) {
+    const res = await executeOrgDeletion(env.DB, row.org_id, nowMs, env);
+    if (res.ok) {
+      deletedOrgs += 1;
+      await recordSensitiveAuditIfEnabled(env, {
+        orgId: row.org_id,
+        actorType: "system",
+        actorId: "system:privacy_sweep",
+        category: "privacy.delete",
+        action: "privacy.deletion.execute",
+        targetType: "org",
+        targetId: row.org_id,
+        metadata: { executed_at: res.executed_at, trigger: "scheduled_sweep" },
+      });
+    }
+  }
+
+  const expiredRes = await env.DB.prepare(
+    `UPDATE org_data_exports
+     SET status = 'expired'
+     WHERE status = 'ready' AND expires_at <= ?`,
+  )
+    .bind(nowIso)
+    .run();
+
+  const activityRes = await env.DB.prepare(
+    `DELETE FROM room_activity
+     WHERE id IN (
+       SELECT ra.id
+       FROM room_activity ra
+       LEFT JOIN org_privacy_policies p ON p.org_id = ra.org_id
+       WHERE ra.created_at <= strftime(
+         '%Y-%m-%dT%H:%M:%fZ',
+         ?,
+         '-' || COALESCE(p.message_retention_days, ?) || ' days'
+       )
+       LIMIT 500
+     )`,
+  )
+    .bind(nowIso, RETENTION_DEFAULT_DAYS)
+    .run();
+
+  const rateLimitCutoffIso = new Date(nowMs - 24 * 3_600_000).toISOString();
+  const rateLimitRes = await env.DB.prepare(
+    `DELETE FROM rate_limit_events
+     WHERE rowid IN (
+       SELECT rowid FROM rate_limit_events WHERE updated_at <= ? LIMIT 1000
+     )`,
+  )
+    .bind(rateLimitCutoffIso)
+    .run();
+
+  let prunedAuditLogs: number;
+  try {
+    const auditRes = await env.DB.prepare(
+      `DELETE FROM org_immutable_audit_logs
+       WHERE id IN (
+         SELECT a.id
+         FROM org_immutable_audit_logs a
+         LEFT JOIN org_privacy_policies p ON p.org_id = a.org_id
+         WHERE a.created_at <= strftime(
+           '%Y-%m-%dT%H:%M:%fZ',
+           ?,
+           '-' || MAX(30, COALESCE(p.audit_retention_days, ?)) || ' days'
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM org_immutable_audit_logs prior
+           WHERE prior.org_id = a.org_id
+             AND prior.seq < a.seq
+             AND prior.created_at > strftime(
+               '%Y-%m-%dT%H:%M:%fZ',
+               ?,
+               '-' || MAX(30, COALESCE(p.audit_retention_days, ?)) || ' days'
+             )
+         )
+         ORDER BY a.org_id ASC, a.seq ASC
+         LIMIT 500
+       )`,
+    )
+      .bind(nowIso, RETENTION_DEFAULT_DAYS, nowIso, RETENTION_DEFAULT_DAYS)
+      .run();
+    prunedAuditLogs = auditRes.meta?.changes ?? 0;
+  } catch {
+    // Pre-0115 databases retain strict BEFORE DELETE trigger; query-layer retention filter still enforces cutoff.
+    prunedAuditLogs = 0;
+  }
+
+  return {
+    deleted_orgs: deletedOrgs,
+    expired_exports: expiredRes.meta?.changes ?? 0,
+    pruned_room_activity: activityRes.meta?.changes ?? 0,
+    pruned_rate_limit_events: rateLimitRes.meta?.changes ?? 0,
+    pruned_audit_logs: prunedAuditLogs,
+  };
+}
+
+function errorJson(c: Ctx, status: ErrorStatus, code: string, message: string): Response {
+  return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
+}
+
+async function requireOrgOwner(
+  c: Ctx,
+): Promise<{ ok: true; orgId: string; userId: string } | { ok: false; response: Response }> {
+  if (!isW1PrivacyLifecycleEnabled(c.env)) {
+    return {
+      ok: false,
+      response: errorJson(c, 404, "FEATURE_DISABLED", "Privacy lifecycle feature is disabled."),
+    };
+  }
+
+  const orgId = c.req.param("orgId");
+  if (!isId(orgId, "org")) {
+    return {
+      ok: false,
+      response: errorJson(c, 404, "NOT_FOUND", "Organization was not found."),
+    };
+  }
+
+  const authorization = c.req.header("authorization");
+  const bearer = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  let actorType: "human" | "employee";
+  let actorId: string;
+
+  if (isGatewayBearerToken(bearer)) {
+    const gw = await resolveGatewayPrincipal(
+      c.env,
+      authorization,
+      orgId,
+      "organization.policy.manage",
+    );
+    if (gw.decision !== "ALLOW") {
+      const status: ErrorStatus =
+        gw.reason === "TENANT_BOUNDARY"
+          ? 404
+          : gw.reason === "NO_SCOPE" || gw.reason === "SUSPENDED_AGENT_DENY"
+            ? 403
+            : 401;
+      return {
+        ok: false,
+        response: errorJson(c, status, gw.reason, "A valid human owner session is required."),
+      };
+    }
+    actorType = gw.actorType;
+    actorId = gw.actorId;
+  } else {
+    const principal = await resolveHttpPrincipal(
+      c.env,
+      orgId,
+      authorization,
+      c.req.header("x-employee-id"),
+      "",
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+      },
+    );
+    if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
+      const status: ErrorStatus =
+        principal.reason === "TENANT_BOUNDARY"
+          ? 404
+          : principal.reason === "NO_SCOPE" ||
+              principal.reason === "SUSPENDED_AGENT_DENY" ||
+              principal.reason === "CSRF_INVALID"
+            ? 403
+            : 401;
+      return {
+        ok: false,
+        response: errorJson(
+          c,
+          status,
+          principal.reason === "SESSION_INVALID" ? "SESSION_INVALID" : principal.reason,
+          "A valid session is required.",
+        ),
+      };
+    }
+    actorType = principal.actorType;
+    actorId = principal.actorId;
+  }
+
+  if (actorType !== "human" || !actorId) {
+    return {
+      ok: false,
+      response: errorJson(
+        c,
+        403,
+        "NO_PERMISSION",
+        "Only organization owners may manage privacy lifecycle settings.",
+      ),
+    };
+  }
+
+  const ownerRow = await c.env.DB.prepare(
+    `SELECT o.id
+     FROM organizations o
+     WHERE o.id = ?
+       AND o.status = 'active'
+       AND (
+         o.created_by_user_id = ?
+         OR EXISTS (
+           SELECT 1 FROM organization_human_memberships m
+           WHERE m.org_id = o.id
+             AND m.user_id = ?
+             AND m.role = 'owner'
+             AND m.status = 'active'
+         )
+       )`,
+  )
+    .bind(orgId, actorId, actorId)
+    .first<{ id: string }>();
+
+  if (!ownerRow) {
+    return {
+      ok: false,
+      response: errorJson(
+        c,
+        403,
+        "NO_PERMISSION",
+        "Organization owner role is required for privacy lifecycle operations.",
+      ),
+    };
+  }
+
+  return { ok: true, orgId, userId: actorId };
+}
+
+type PrivacyDeletionStatus = "active" | "pending_deletion" | "deleted";
+
+function deriveDeletionStatus(
+  row: Pick<
+    PrivacyPolicyRow,
+    "deletion_requested_at" | "deletion_scheduled_for" | "deletion_cancelled_at"
+  > | null,
+): PrivacyDeletionStatus {
+  if (row?.deletion_scheduled_for) {
+    return "pending_deletion";
+  }
+  if (row?.deletion_requested_at && !row.deletion_cancelled_at) {
+    return "deleted";
+  }
+  return "active";
+}
+
+function serializePolicy(orgId: string, row: PrivacyPolicyRow | null) {
+  return {
+    org_id: orgId,
+    message_retention_days: row?.message_retention_days ?? RETENTION_DEFAULT_DAYS,
+    audit_retention_days: row?.audit_retention_days ?? RETENTION_DEFAULT_DAYS,
+    deletion_status: deriveDeletionStatus(row),
+    deletion_requested_at: row?.deletion_requested_at ?? null,
+    deletion_scheduled_for: row?.deletion_scheduled_for ?? null,
+    deletion_cancelled_at: row?.deletion_cancelled_at ?? null,
+    requested_by_user_id: row?.requested_by_user_id ?? null,
+    updated_at: row?.updated_at ?? null,
+  };
+}
+
+/** Registers W1-4 organization privacy lifecycle routes behind W1_PRIVACY_LIFECYCLE_ENABLED. */
+export function registerW1PrivacyRoutes(app: ApiApp): void {
+  app.get("/orgs/:orgId/privacy/retention", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    const row = await c.env.DB.prepare(
+      `SELECT org_id, message_retention_days, audit_retention_days,
+              deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+              requested_by_user_id, updated_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<PrivacyPolicyRow>();
+
+    return c.json(serializePolicy(auth.orgId, row ?? null), 200);
+  });
+
+  app.put("/orgs/:orgId/privacy/retention", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+
+    const rec = body as Record<string, unknown>;
+    const hasMsg = rec.message_retention_days !== undefined;
+    const hasAudit = rec.audit_retention_days !== undefined;
+    if (!hasMsg && !hasAudit) {
+      return errorJson(
+        c,
+        400,
+        "INVALID_INPUT",
+        "At least one of message_retention_days or audit_retention_days is required.",
+      );
+    }
+
+    if (
+      hasMsg &&
+      (typeof rec.message_retention_days !== "number" ||
+        !Number.isInteger(rec.message_retention_days) ||
+        rec.message_retention_days < MESSAGE_RETENTION_MIN ||
+        rec.message_retention_days > RETENTION_MAX_DAYS)
+    ) {
+      return errorJson(
+        c,
+        400,
+        "INVALID_INPUT",
+        `message_retention_days must be an integer between ${MESSAGE_RETENTION_MIN} and ${RETENTION_MAX_DAYS}.`,
+      );
+    }
+
+    if (
+      hasAudit &&
+      (typeof rec.audit_retention_days !== "number" ||
+        !Number.isInteger(rec.audit_retention_days) ||
+        rec.audit_retention_days < AUDIT_RETENTION_MIN ||
+        rec.audit_retention_days > RETENTION_MAX_DAYS)
+    ) {
+      return errorJson(
+        c,
+        400,
+        "INVALID_INPUT",
+        `audit_retention_days must be an integer between ${AUDIT_RETENTION_MIN} and ${RETENTION_MAX_DAYS}.`,
+      );
+    }
+
+    const existing = await c.env.DB.prepare(
+      `SELECT org_id, message_retention_days, audit_retention_days,
+              deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+              requested_by_user_id, updated_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<PrivacyPolicyRow>();
+
+    const messageRetentionDays = hasMsg
+      ? (rec.message_retention_days as number)
+      : (existing?.message_retention_days ?? RETENTION_DEFAULT_DAYS);
+    const auditRetentionDays = hasAudit
+      ? (rec.audit_retention_days as number)
+      : (existing?.audit_retention_days ?? RETENTION_DEFAULT_DAYS);
+    const nowIso = new Date().toISOString();
+
+    await c.env.DB.prepare(
+      `INSERT INTO org_privacy_policies (
+         org_id, message_retention_days, audit_retention_days, updated_at
+       ) VALUES (?, ?, ?, ?)
+       ON CONFLICT(org_id) DO UPDATE SET
+         message_retention_days = excluded.message_retention_days,
+         audit_retention_days = excluded.audit_retention_days,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(auth.orgId, messageRetentionDays, auditRetentionDays, nowIso)
+      .run();
+
+    const updated = await c.env.DB.prepare(
+      `SELECT org_id, message_retention_days, audit_retention_days,
+              deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+              requested_by_user_id, updated_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<PrivacyPolicyRow>();
+
+    return c.json(serializePolicy(auth.orgId, updated ?? null), 200);
+  });
+
+  app.post("/orgs/:orgId/privacy/exports", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    let format: "json" | "bundle" = "json";
+    let rowLimit = EXPORT_ROW_LIMIT;
+    const rawBody = await c.req.text().catch(() => "");
+    if (rawBody.trim().length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
+      }
+      const reqRecord = parsed as Record<string, unknown>;
+      const reqFormat = reqRecord.format;
+      if (reqFormat !== undefined) {
+        if (reqFormat !== "json" && reqFormat !== "bundle") {
+          return errorJson(c, 400, "INVALID_INPUT", "format must be 'json' or 'bundle'.");
+        }
+        format = reqFormat;
+      }
+      if (reqRecord.row_limit !== undefined) {
+        if (
+          typeof reqRecord.row_limit !== "number" ||
+          !Number.isInteger(reqRecord.row_limit) ||
+          reqRecord.row_limit < 1 ||
+          reqRecord.row_limit > EXPORT_ROW_LIMIT
+        ) {
+          return errorJson(
+            c,
+            400,
+            "INVALID_INPUT",
+            `row_limit must be an integer between 1 and ${EXPORT_ROW_LIMIT}.`,
+          );
+        }
+        rowLimit = reqRecord.row_limit;
+      }
+    }
+
+    const queryLimit = rowLimit + 1;
+    const [orgRow, roomsRes, employeesRes, tasksRes, memoryRes, artifactsRes] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id, name, status, created_by_user_id, created_at, updated_at
+         FROM organizations
+         WHERE id = ?`,
+      )
+        .bind(auth.orgId)
+        .first<{
+          id: string;
+          name: string;
+          status: string;
+          created_by_user_id: string;
+          created_at: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, name, department_id, status, created_at
+         FROM rooms
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          name: string;
+          department_id: string | null;
+          status: string;
+          created_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, display_name, status, created_at, updated_at
+         FROM employees
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          display_name: string;
+          status: string;
+          created_at: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, title, objective, state, creator_type, creator_id, assignee_id,
+                room_id, handoff_count, human_review_required, version, created_at, updated_at
+         FROM tasks
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          title: string;
+          objective: string;
+          state: string;
+          creator_type: string;
+          creator_id: string;
+          assignee_id: string | null;
+          room_id: string | null;
+          handoff_count: number;
+          human_review_required: number;
+          version: number;
+          created_at: string;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT id, room_id, kind, body, source_event_from, source_event_to,
+                created_by, created_at, superseded_by
+         FROM room_memory
+         WHERE org_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          kind: string;
+          body: string;
+          source_event_from: number | null;
+          source_event_to: number | null;
+          created_by: string;
+          created_at: string;
+          superseded_by: string | null;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT a.id, a.room_id, a.task_id, a.creator_type, a.creator_id,
+                a.canonical_version, a.created_at, a.updated_at,
+                v.filename, v.media_type, v.size, v.sha256
+         FROM artifacts a
+         LEFT JOIN artifact_versions v
+           ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+         WHERE a.org_id = ?
+         ORDER BY a.created_at ASC, a.id ASC
+         LIMIT ?`,
+      )
+        .bind(auth.orgId, queryLimit)
+        .all<{
+          id: string;
+          room_id: string;
+          task_id: string | null;
+          creator_type: string;
+          creator_id: string;
+          canonical_version: number;
+          created_at: string;
+          updated_at: string;
+          filename: string | null;
+          media_type: string | null;
+          size: number | null;
+          sha256: string | null;
+        }>(),
+    ]);
+
+    if (!orgRow) {
+      return errorJson(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
+
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + EXPORT_TTL_MS).toISOString();
+    const exportId = `${EXPORT_ID_PREFIX}${randomHex(16)}`;
+
+    const rawRooms = roomsRes.results ?? [];
+    const rawEmployees = employeesRes.results ?? [];
+    const rawTasks = tasksRes.results ?? [];
+    const rawMemory = memoryRes.results ?? [];
+    const rawArtifacts = artifactsRes.results ?? [];
+
+    const truncated: Record<string, boolean> = {
+      rooms: rawRooms.length > rowLimit,
+      employees: rawEmployees.length > rowLimit,
+      tasks: rawTasks.length > rowLimit,
+      room_memory: rawMemory.length > rowLimit,
+      artifacts: rawArtifacts.length > rowLimit,
+    };
+    const anyTruncated = Object.values(truncated).some(Boolean);
+
+    const data = {
+      export_version: 1,
+      org_id: auth.orgId,
+      generated_at: createdAt,
+      organization: {
+        id: orgRow.id,
+        name: orgRow.name,
+        status: orgRow.status,
+        created_by_user_id: orgRow.created_by_user_id,
+        created_at: orgRow.created_at,
+        updated_at: orgRow.updated_at,
+      },
+      rooms: truncated.rooms ? rawRooms.slice(0, rowLimit) : rawRooms,
+      employees: truncated.employees ? rawEmployees.slice(0, rowLimit) : rawEmployees,
+      tasks: (truncated.tasks ? rawTasks.slice(0, rowLimit) : rawTasks).map((t) => ({
+        ...t,
+        title: redactSecrets(t.title),
+        objective: redactSecrets(t.objective),
+      })),
+      room_memory: (truncated.room_memory ? rawMemory.slice(0, rowLimit) : rawMemory).map((m) => ({
+        ...m,
+        body: redactSecrets(m.body),
+      })),
+      artifacts: truncated.artifacts ? rawArtifacts.slice(0, rowLimit) : rawArtifacts,
+    };
+
+    const sha256 = await sha256Hex(JSON.stringify(data));
+    const manifest = {
+      export_id: exportId,
+      org_id: auth.orgId,
+      format,
+      sha256,
+      created_at: createdAt,
+      expires_at: expiresAt,
+      row_limit: rowLimit,
+      any_truncated: anyTruncated,
+      truncated,
+      counts: {
+        rooms: data.rooms.length,
+        employees: data.employees.length,
+        tasks: data.tasks.length,
+        room_memory: data.room_memory.length,
+        artifacts: data.artifacts.length,
+      },
+    };
+
+    await c.env.DB.prepare(
+      `INSERT INTO org_data_exports (
+         id, org_id, requested_by_user_id, format, status, manifest_json, sha256, created_at, expires_at
+       ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?)`,
+    )
+      .bind(
+        exportId,
+        auth.orgId,
+        auth.userId,
+        format,
+        JSON.stringify(manifest),
+        sha256,
+        createdAt,
+        expiresAt,
+      )
+      .run();
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.orgId,
+      actorType: "human",
+      actorId: auth.userId,
+      category: "data.export",
+      action: "privacy.export",
+      targetType: "org",
+      targetId: auth.orgId,
+      metadata: { export_id: exportId, format, sha256 },
+    });
+
+    c.header("cache-control", "no-store");
+    return c.json(
+      {
+        export_id: exportId,
+        org_id: auth.orgId,
+        format,
+        status: "ready",
+        sha256,
+        created_at: createdAt,
+        expires_at: expiresAt,
+        manifest,
+        data,
+      },
+      201,
+    );
+  });
+
+  app.get("/orgs/:orgId/privacy/exports", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    const rows = await c.env.DB.prepare(
+      `SELECT id, format, status, manifest_json, sha256, created_at, expires_at
+       FROM org_data_exports
+       WHERE org_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 100`,
+    )
+      .bind(auth.orgId)
+      .all<{
+        id: string;
+        format: string;
+        status: string;
+        manifest_json: string;
+        sha256: string;
+        created_at: string;
+        expires_at: string;
+      }>();
+
+    const nowIso = new Date().toISOString();
+    return c.json(
+      {
+        exports: (rows.results ?? []).map((row) => {
+          let manifest: unknown;
+          try {
+            manifest = JSON.parse(row.manifest_json);
+          } catch {
+            manifest = {};
+          }
+          return {
+            id: row.id,
+            format: row.format,
+            status: row.expires_at <= nowIso ? "expired" : row.status,
+            manifest,
+            sha256: row.sha256,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+          };
+        }),
+      },
+      200,
+    );
+  });
+
+  app.post("/orgs/:orgId/privacy/deletion-request", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const scheduledFor = new Date(nowMs + DELETION_COOLING_OFF_MS).toISOString();
+
+    await c.env.DB.prepare(
+      `INSERT INTO org_privacy_policies (
+         org_id, message_retention_days, audit_retention_days,
+         deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+         requested_by_user_id, updated_at
+       ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+       ON CONFLICT(org_id) DO UPDATE SET
+         deletion_requested_at = excluded.deletion_requested_at,
+         deletion_scheduled_for = excluded.deletion_scheduled_for,
+         deletion_cancelled_at = NULL,
+         requested_by_user_id = excluded.requested_by_user_id,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(
+        auth.orgId,
+        RETENTION_DEFAULT_DAYS,
+        RETENTION_DEFAULT_DAYS,
+        nowIso,
+        scheduledFor,
+        auth.userId,
+        nowIso,
+      )
+      .run();
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.orgId,
+      actorType: "human",
+      actorId: auth.userId,
+      category: "privacy.delete",
+      action: "privacy.deletion.schedule",
+      targetType: "org",
+      targetId: auth.orgId,
+      metadata: { deletion_scheduled_for: scheduledFor },
+    });
+
+    const updated = await c.env.DB.prepare(
+      `SELECT org_id, message_retention_days, audit_retention_days,
+              deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+              requested_by_user_id, updated_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<PrivacyPolicyRow>();
+
+    return c.json(
+      {
+        ...serializePolicy(auth.orgId, updated ?? null),
+        status: "scheduled",
+      },
+      202,
+    );
+  });
+
+  app.post("/orgs/:orgId/privacy/deletion-cancel", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    const existing = await c.env.DB.prepare(
+      `SELECT org_id, message_retention_days, audit_retention_days,
+              deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+              requested_by_user_id, updated_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<PrivacyPolicyRow>();
+
+    if (deriveDeletionStatus(existing ?? null) !== "pending_deletion") {
+      return errorJson(
+        c,
+        409,
+        "INVALID_STATE",
+        "Organization deletion can only be cancelled while pending_deletion.",
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const cancelRes = await c.env.DB.prepare(
+      `UPDATE org_privacy_policies
+       SET deletion_scheduled_for = NULL,
+           deletion_cancelled_at = ?,
+           updated_at = ?
+       WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL`,
+    )
+      .bind(nowIso, nowIso, auth.orgId)
+      .run();
+
+    if ((cancelRes.meta?.changes ?? 0) !== 1) {
+      return errorJson(
+        c,
+        409,
+        "INVALID_STATE",
+        "Organization deletion can only be cancelled while pending_deletion.",
+      );
+    }
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.orgId,
+      actorType: "human",
+      actorId: auth.userId,
+      category: "privacy.delete",
+      action: "privacy.deletion.cancel",
+      targetType: "org",
+      targetId: auth.orgId,
+      metadata: {
+        deletion_cancelled_at: nowIso,
+        previous_scheduled_for: existing?.deletion_scheduled_for ?? null,
+      },
+    });
+
+    const updated = await c.env.DB.prepare(
+      `SELECT org_id, message_retention_days, audit_retention_days,
+              deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+              requested_by_user_id, updated_at
+       FROM org_privacy_policies
+       WHERE org_id = ?`,
+    )
+      .bind(auth.orgId)
+      .first<PrivacyPolicyRow>();
+
+    return c.json(
+      {
+        ...serializePolicy(auth.orgId, updated ?? null),
+        status: "cancelled",
+      },
+      200,
+    );
+  });
+
+  app.post("/orgs/:orgId/privacy/deletion-execute", async (c) => {
+    const auth = await requireOrgOwner(c);
+    if (!auth.ok) return auth.response;
+
+    const result = await executeOrgDeletion(c.env.DB, auth.orgId, Date.now(), c.env);
+    if (!result.ok) {
+      return errorJson(c, result.status, result.code, result.message);
+    }
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.orgId,
+      actorType: "human",
+      actorId: auth.userId,
+      category: "privacy.delete",
+      action: "privacy.deletion.execute",
+      targetType: "org",
+      targetId: auth.orgId,
+      metadata: { executed_at: result.executed_at },
+    });
+
+    return c.json(
+      {
+        ok: true,
+        org_id: result.org_id,
+        status: result.deletion_status,
+        executed_at: result.executed_at,
+        anonymized: result.anonymized,
+      },
+      200,
+    );
+  });
+}
