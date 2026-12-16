@@ -1888,7 +1888,25 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
         ttlSeconds: 3600,
       });
 
-      // Every unverified hum_ bearer token MUST be rejected (401/403) before TOTP step completes.
+      // Every unverified hum_ bearer token MUST be rejected (401/403) before TOTP step completes, including POST /v1/invites/accept.
+      const invRawToken = `kmr_inv_${"a".repeat(48)}`;
+      const { org: inviteSourceOrg } = await createStudio("R14-7 Invite Source Org");
+      await env.DB.prepare(
+        `INSERT INTO organization_human_invites (
+           id, org_id, email_hash, role, token_hash, invited_by_user_id, status, expires_at, created_at
+         ) VALUES (?, ?, ?, 'member', ?, ?, 'pending', ?, ?)`,
+      )
+        .bind(
+          `hinv_${crypto.randomUUID().replaceAll("-", "")}`,
+          inviteSourceOrg.id,
+          await sha256Hex(otpEmail),
+          await sha256Hex(invRawToken),
+          inviteSourceOrg.createdByUserId,
+          new Date(Date.now() + 3_600_000).toISOString(),
+          nowIso,
+        )
+        .run();
+
       for (const candidateBearer of [otpJson.session.token, oauthIssued.token!, rpcIssued.token!]) {
         const bypassRooms = await worker.fetch(
           new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
@@ -1898,6 +1916,20 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
           ctx,
         );
         expect([401, 403]).toContain(bypassRooms.status);
+
+        const bypassInvite = await worker.fetch(
+          new Request("https://placeholder-api.test/v1/invites/accept", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${candidateBearer}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ invite_token: invRawToken }),
+          }),
+          onEnv,
+          ctx,
+        );
+        expect([401, 403]).toContain(bypassInvite.status);
       }
 
       // Completing TOTP verification with the Email OTP bearer unlocks access for that session.
@@ -2122,6 +2154,29 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       .first<{ session_id: string }>();
     expect(stored?.session_id).toBe(await sha256Hex(rawCookieVal));
     expect(stored?.session_id.startsWith("cses_")).toBe(false);
+
+    // Rate-limit middleware resolves cookie principal by SHA-256 hash so org/token rate-limit buckets apply
+    const rlEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "1",
+      TOTP_ENCRYPTION_KEY: "placeholder-w1-totp-encryption-key-32",
+    });
+    const cookieAuthedGet = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/retention`, {
+        headers: {
+          cookie: `__Host-kumiro_session=${rawCookieVal}`,
+          "cf-connecting-ip": "203.0.113.149",
+        },
+      }),
+      rlEnv,
+      ctx,
+    );
+    expect(cookieAuthedGet.status).toBe(200);
+    const cookieRlRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM rate_limit_events WHERE scope_type = 'token' AND scope_id = ?`,
+    )
+      .bind((await sha256Hex(rawCookieVal)).slice(0, 32))
+      .first<{ n: number }>();
+    expect(cookieRlRow?.n ?? 0).toBeGreaterThanOrEqual(1);
   });
 
   it("R14-14 signs immutable audit hash chain with HMAC AUDIT_CHAIN_KEY (warning fallback when unset) and enforces audit_retention_days", async () => {
