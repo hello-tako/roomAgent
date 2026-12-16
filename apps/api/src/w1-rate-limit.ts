@@ -410,6 +410,7 @@ export function registerW1RateLimitRoutes(app: ApiApp): void {
       c.env.DB.prepare(
         `SELECT window_key, scope_type, scope_id, hits, blocked_hits, updated_at
          FROM rate_limit_events
+         WHERE window_key != 'totp_lockout_v1'
          ORDER BY updated_at DESC, blocked_hits DESC
          LIMIT 100`,
       ).all<EventRow>(),

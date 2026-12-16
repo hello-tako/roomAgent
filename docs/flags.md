@@ -90,3 +90,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `VITE_W7_ENTERPRISE_ENABLED`        | W7  | Web Console          | `"0"`         | Bật tab cấu hình SSO/SCIM/Residency & Contact Sales trong Console `/app/commercial` (sau flag Phần D1/D5).                                     |
 | `VITE_W7_REFERRALS_ENABLED`         | W7  | Web Console          | `"0"`         | Bật tab Giới thiệu & Affiliate (chỉ ghi nhận) trong Console `/app/commercial`.                                                                 |
 | `VITE_W7_ADMIN_OPS_ENABLED`         | W7  | Admin Console        | `"0"`         | Bật mục tra cứu thương mại, ghi chú hoàn tiền thủ công và khóa lạm dụng trong Admin Console.                                                   |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
