@@ -9,36 +9,36 @@
       "filename": "w2-runtime-375.png",
       "viewport": 375,
       "route": "/app/runtime",
-      "size_bytes": 98125,
-      "sha256": "ab10e6caabbada5cab843cb1b15fe99ed2469afbe4a7a92a12bb597ade9e9af6"
+      "size_bytes": 96629,
+      "sha256": "83d04be420b99eb3fa8f2fd9599a618d6364708849c842b4bd5596be23c049be"
     },
     {
       "filename": "w2-runtime-390.png",
       "viewport": 390,
       "route": "/app/runtime",
-      "size_bytes": 97855,
-      "sha256": "5ffff178810c40666388e1df23eb02b7b32f76495457345f75ab3abb058a2394"
+      "size_bytes": 96509,
+      "sha256": "f2cd2dc53c00a401348f7a7d9f77ce59afffb56ac83da3e4be73821de7fd7314"
     },
     {
       "filename": "w2-runtime-430.png",
       "viewport": 430,
       "route": "/app/runtime",
-      "size_bytes": 98328,
-      "sha256": "d2394923184f3336a4ad2e643791af1e1a28d0ad83e5c4f60a65beaaf27c4700"
+      "size_bytes": 97366,
+      "sha256": "d48c25d5ca69967bf8bdb44cf5e04ab796b800ebc7e95513e0dd138851f391ef"
     },
     {
       "filename": "w2-runtime-768.png",
       "viewport": 768,
       "route": "/app/runtime",
-      "size_bytes": 90462,
-      "sha256": "3f4d5ff9620fadc849f63f86a81cc88ff70c1e5af3f19286a35ec2668ac3aca1"
+      "size_bytes": 90205,
+      "sha256": "d2964df9e63be81ae7f71845fbc3f029e157fa14f5e96f1a48231ab9ebc60a41"
     },
     {
       "filename": "w2-runtime-1280.png",
       "viewport": 1280,
       "route": "/app/runtime",
-      "size_bytes": 102890,
-      "sha256": "b4912f023e189c7a54e9b3d2ebc210fbae48e4c8c576a603d0bd4195e578f525"
+      "size_bytes": 120930,
+      "sha256": "599219a8d801d19c5d61c3955cf6b5d3fcbe129ffa21979ea0601fa6bca6b72b"
     }
   ]
 }

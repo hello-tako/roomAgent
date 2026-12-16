@@ -778,6 +778,60 @@ async function processEvent(
     return { status: 200, body: { ok: true, stale: true } };
   }
   if (orgId) {
+    const v2PlanCode = planCode.startsWith("team_") ? "team" : "pro";
+    const v2Interval = planCode.endsWith("_yearly") ? "yearly" : "monthly";
+    const v2Status =
+      entitlement === "active"
+        ? (status ?? "").toLowerCase() === "trialing"
+          ? "trialing"
+          : "active"
+        : entitlement === "grace"
+          ? "dunning"
+          : "cancelled";
+    const nowIso = now.toISOString();
+    const refundableUntilIso =
+      v2Status === "active" ? new Date(now.getTime() + 14 * 86_400_000).toISOString() : null;
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO w7_billing_subscriptions_v2 (
+           org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status,
+           trial_started_at, trial_ends_at, paid_started_at, refundable_until,
+           current_period_start, current_period_end, dunning_attempt, next_retry_at,
+           cancel_at_period_end, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ON CONFLICT(org_id) DO UPDATE SET
+           dodo_subscription_id = excluded.dodo_subscription_id,
+           plan_code = excluded.plan_code,
+           billing_interval = excluded.billing_interval,
+           seat_quantity = excluded.seat_quantity,
+           status = excluded.status,
+           paid_started_at = COALESCE(w7_billing_subscriptions_v2.paid_started_at, excluded.paid_started_at),
+           refundable_until = COALESCE(w7_billing_subscriptions_v2.refundable_until, excluded.refundable_until),
+           current_period_start = COALESCE(w7_billing_subscriptions_v2.current_period_start, excluded.current_period_start),
+           current_period_end = COALESCE(excluded.current_period_end, w7_billing_subscriptions_v2.current_period_end),
+           dunning_attempt = CASE WHEN excluded.status = 'dunning' THEN MAX(1, w7_billing_subscriptions_v2.dunning_attempt) ELSE 0 END,
+           cancel_at_period_end = excluded.cancel_at_period_end,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(
+          orgId,
+          subId,
+          v2PlanCode,
+          v2Interval,
+          seatCount,
+          v2Status,
+          v2Status === "active" ? nowIso : null,
+          refundableUntilIso,
+          nowIso,
+          periodEnd,
+          v2Status === "dunning" ? 1 : 0,
+          cancelAtEnd,
+          nowIso,
+        )
+        .run();
+    } catch {
+      // w7_billing_subscriptions_v2 absent only on pre-0101 isolated schemas.
+    }
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId,
       actorType: "system",

@@ -560,7 +560,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       return deny("NO_PERMISSION", this.policyVersion());
     }
     const prevOwnerId = snap.ownerHumanId;
-    const targetRow =
+    let targetRow =
       this.ctx.storage.sql
         .exec<{ role: string; status: string }>(
           `SELECT role, status FROM human_memberships WHERE user_id = ?`,
@@ -568,8 +568,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         )
         .toArray()[0] ?? null;
     if (!targetRow || targetRow.status !== "active") {
+      targetRow = await this.syncHumanMemberFromD1IfMissing(command.orgId, command.targetUserId);
+    }
+    if (!targetRow || targetRow.status !== "active") {
       return deny("NO_PERMISSION", this.policyVersion());
     }
+    const hadPriorTargetRow = Boolean(snap.humanMembers?.has(command.targetUserId));
     const d1TargetRow = await this.env.DB.prepare(
       `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
     )
@@ -601,12 +605,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         );
         return () => {
           this.ctx.storage.sql.exec(`UPDATE meta SET owner_human_id = ?`, prevOwnerId);
-          this.ctx.storage.sql.exec(
-            `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
-            targetRow.role,
-            targetRow.status,
-            command.targetUserId,
-          );
+          if (hadPriorTargetRow) {
+            this.ctx.storage.sql.exec(
+              `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
+              targetRow.role,
+              targetRow.status,
+              command.targetUserId,
+            );
+          } else {
+            this.ctx.storage.sql.exec(
+              `DELETE FROM human_memberships WHERE user_id = ?`,
+              command.targetUserId,
+            );
+          }
           if (prevOwnerRow) {
             this.ctx.storage.sql.exec(
               `UPDATE human_memberships SET role = ?, status = ? WHERE user_id = ?`,
@@ -629,9 +640,19 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     const statements: D1PreparedStatement[] = [
       this.env.DB.prepare(
         `UPDATE organizations
-         SET created_by_user_id = ?
+         SET created_by_user_id = ?, updated_at = ?
          WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
-      ).bind(command.targetUserId, command.orgId, prevOwnerId),
+      ).bind(command.targetUserId, at, command.orgId, prevOwnerId),
+      this.env.DB.prepare(
+        `UPDATE billing_subscriptions
+         SET user_id = ?, updated_at = ?
+         WHERE org_id = ? AND user_id = ?`,
+      ).bind(command.targetUserId, at, command.orgId, prevOwnerId),
+      this.env.DB.prepare(
+        `UPDATE human_cookie_sessions
+         SET revoked_at = ?
+         WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+      ).bind(at, command.orgId, prevOwnerId),
       this.env.DB.prepare(
         `INSERT INTO oauth_workspace_links (oauth_identity_id, org_id, linked_by_user_id, created_at)
          SELECT oi.id, ?, ?, ?
@@ -999,7 +1020,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return m && m.status === "active" ? m.role : null;
   }
 
-  async verifyHumanSession(command: { orgId: string; token: string }) {
+  async verifyHumanSession(command: { orgId: string; token: string; allowTotpPending?: boolean }) {
     if (this.boundary(command.orgId) || !/^hum_[0-9a-f]{64}$/.test(command.token)) {
       return {
         decision: "DENY" as const,
@@ -1028,34 +1049,94 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     )
       .bind(command.orgId, await sha256Hex(command.token), this.now())
       .first<{ id: string; user_id: string; expires_at: string }>();
-    return row
-      ? {
-          decision: "ALLOW" as const,
-          reason: "ALLOWED",
-          userId: row.user_id,
-          sessionId: row.id,
-          expiresAt: row.expires_at,
+    if (!row) {
+      return {
+        decision: "DENY" as const,
+        reason: "SESSION_INVALID",
+        userId: null,
+        sessionId: null,
+        expiresAt: null as string | null,
+      };
+    }
+
+    if (!command.allowTotpPending) {
+      let hasActiveTotp: boolean;
+      try {
+        const factor = await this.env.DB.prepare(
+          `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+        )
+          .bind(row.user_id)
+          .first<{ active: number }>();
+        hasActiveTotp = Boolean(factor?.active);
+      } catch {
+        hasActiveTotp = false;
+      }
+      if (hasActiveTotp) {
+        const verifiedRow =
+          this.ctx.storage.sql
+            .exec<{ session_id: string }>(
+              `SELECT session_id FROM totp_verified_sessions WHERE session_id = ? AND user_id = ? LIMIT 1`,
+              row.id,
+              row.user_id,
+            )
+            .toArray()[0] ?? null;
+        if (!verifiedRow) {
+          return {
+            decision: "DENY" as const,
+            reason: "TOTP_REQUIRED",
+            userId: null,
+            sessionId: null,
+            expiresAt: null as string | null,
+          };
         }
-      : {
-          decision: "DENY" as const,
-          reason: "SESSION_INVALID",
-          userId: null,
-          sessionId: null,
-          expiresAt: null as string | null,
-        };
+      }
+    }
+
+    return {
+      decision: "ALLOW" as const,
+      reason: "ALLOWED",
+      userId: row.user_id,
+      sessionId: row.id,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  async markHumanSessionTotpVerified(command: {
+    orgId: string;
+    sessionId: string;
+    userId: string;
+  }): Promise<{ ok: boolean }> {
+    if (this.boundary(command.orgId) || !command.sessionId || !isId(command.userId, "usr")) {
+      return { ok: false };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO totp_verified_sessions (session_id, user_id, verified_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET
+         user_id = excluded.user_id,
+         verified_at = excluded.verified_at`,
+      command.sessionId,
+      command.userId,
+      this.now(),
+    );
+    return { ok: true };
   }
 
   async revokeHumanSession(command: ActorCommand & { sessionId: string }) {
     const gate = await this.gate(command, "runtime.bind");
     if (gate.decision === "DENY") return gate;
     if (command.actorType !== "human") return deny("NO_PERMISSION", gate.policy_version);
+    this.ctx.storage.sql.exec(
+      `DELETE FROM totp_verified_sessions WHERE session_id = ?`,
+      command.sessionId,
+    );
     await this.revokeSession(command.orgId, command.sessionId, command.actorId);
     return gate;
   }
 
   // Self-revocation by bearer token; a session can always end itself.
   async revokeHumanSessionToken(command: { orgId: string; token: string }) {
-    const verified = await this.verifyHumanSession(command);
+    const verified = await this.verifyHumanSession({ ...command, allowTotpPending: true });
     if (verified.decision === "DENY" || !verified.sessionId || !verified.userId) {
       return {
         decision: "DENY" as const,
@@ -1063,6 +1144,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         sessionId: null,
       };
     }
+    this.ctx.storage.sql.exec(
+      `DELETE FROM totp_verified_sessions WHERE session_id = ?`,
+      verified.sessionId,
+    );
     await this.revokeSession(command.orgId, verified.sessionId, verified.userId);
     return {
       decision: "ALLOW" as const,
@@ -1478,6 +1563,28 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return { aborted: true };
   }
 
+  private async syncHumanMemberFromD1IfMissing(
+    orgId: string,
+    userId: string,
+  ): Promise<{ role: HumanWorkspaceRole; status: string } | null> {
+    const d1Row = await this.env.DB.prepare(
+      `SELECT role, status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(orgId, userId)
+      .first<{ role: string; status: string }>();
+    if (!d1Row || d1Row.status !== "active" || !isHumanWorkspaceRole(d1Row.role)) {
+      return null;
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO human_memberships (user_id, role, status) VALUES (?, ?, 'active')
+       ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = 'active'`,
+      userId,
+      d1Row.role,
+    );
+    this.invalidateSnapshot();
+    return { role: d1Row.role, status: "active" };
+  }
+
   private async issueSession(
     actor: ActorCommand,
     ttlSeconds: number,
@@ -1494,8 +1601,15 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         sessionId: null,
       };
     }
-    const snap = this.snapshot();
-    const humanRole = actor.actorType === "human" ? this.humanRoleOf(snap, actor.actorId) : null;
+    let snap = this.snapshot();
+    let humanRole = actor.actorType === "human" ? this.humanRoleOf(snap, actor.actorId) : null;
+    if (!humanRole && actor.actorType === "human") {
+      const synced = await this.syncHumanMemberFromD1IfMissing(actor.orgId, actor.actorId);
+      if (synced) {
+        snap = this.snapshot();
+        humanRole = this.humanRoleOf(snap, actor.actorId);
+      }
+    }
     if (!humanRole) {
       return {
         decision: "DENY" as const,
@@ -2213,6 +2327,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         created_at TEXT NOT NULL,
         used_at TEXT,
         revoked_at TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS totp_verified_sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        verified_at TEXT NOT NULL
       )`,
       `CREATE UNIQUE INDEX IF NOT EXISTS join_codes_hash ON join_codes (code_hash)`,
       `CREATE TABLE IF NOT EXISTS join_redemption_failures (

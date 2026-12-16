@@ -23,22 +23,22 @@
       "filename": "gate5-step3-agent-connected-375.png",
       "viewport": 375,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 46136,
-      "sha256": "3d138dfa4510ca549f8668ca822f9b226aa9345cc08d7be9fda625b5d2272777"
+      "size_bytes": 46231,
+      "sha256": "dbc94a7d403dbcdcfd1a8a7ede9280a3d7ac5203230abcfbbd33e7ef624f02b8"
     },
     {
       "filename": "gate5-step4-agent-reply-375.png",
       "viewport": 375,
       "route": "/app/rooms/room_22222222222222222222222222222222",
-      "size_bytes": 45473,
-      "sha256": "aba23f1246682a47178a2237f58b3effc31cb5b62fc53e6dacb0f401c8e18a83"
+      "size_bytes": 44793,
+      "sha256": "a0b7f94e344f010402e22a54227d34a285670e3eec4454cfc7e87c4559ee211c"
     },
     {
       "filename": "gate5-step5-second-agent-375.png",
       "viewport": 375,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 45370,
-      "sha256": "c96628b88ec5e9595ad464799fab82c04441fd957448470c48e7f8359269f082"
+      "size_bytes": 45011,
+      "sha256": "bb155510e425379b8bc5b99cd34b833dd266969ac675327668798aaaa702c182"
     },
     {
       "filename": "gate5-step1-signup-390.png",
@@ -58,22 +58,22 @@
       "filename": "gate5-step3-agent-connected-390.png",
       "viewport": 390,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 45731,
-      "sha256": "86d5c3d0267fdd1773810d49a05872375b6ab527bc72731c4455b82004b49923"
+      "size_bytes": 45593,
+      "sha256": "65abd9b73d3b6c5d1706e01e6735826cf6bd9983b56cc30e3a5dc9af8228aa26"
     },
     {
       "filename": "gate5-step4-agent-reply-390.png",
       "viewport": 390,
       "route": "/app/rooms/room_22222222222222222222222222222222",
-      "size_bytes": 45631,
-      "sha256": "d7fa14ab250c7a226c2c7ee950401d556d3566f24a90c9ec860a0bf56d7a0425"
+      "size_bytes": 45245,
+      "sha256": "920ace6215f620a1406ef60b65c7f8324028dc3b2b1d8944fbfc557dc551ea73"
     },
     {
       "filename": "gate5-step5-second-agent-390.png",
       "viewport": 390,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 45361,
-      "sha256": "671a7556ccc78ae8ecd63b99aad4962cacd2019091a81b8253a29d85fb2e94e1"
+      "size_bytes": 45331,
+      "sha256": "66bf469a6fe8e48e8d0742efc8e231af728d64d60fbe4ad0f06e9307079a3bfc"
     },
     {
       "filename": "gate5-step1-signup-430.png",
@@ -93,22 +93,22 @@
       "filename": "gate5-step3-agent-connected-430.png",
       "viewport": 430,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 46233,
-      "sha256": "2c8b7abfcabc3ec1cffb3c828ffa6c08b79659ac3e2a113fb6a11c7a9f473b8d"
+      "size_bytes": 46286,
+      "sha256": "c0c61616bea55d65c5f2373c78cd834dd0762ade4d8449f4f88f63d8589833ec"
     },
     {
       "filename": "gate5-step4-agent-reply-430.png",
       "viewport": 430,
       "route": "/app/rooms/room_22222222222222222222222222222222",
-      "size_bytes": 44565,
-      "sha256": "d96fae01c1331bebd114a38adca7fd755c8d7759ae3c0fdd3ac85f9219eba5c6"
+      "size_bytes": 45061,
+      "sha256": "deb555ffcca8a67bae277fe2f9beb19f6d5eb4a5309dac79295487f891f07920"
     },
     {
       "filename": "gate5-step5-second-agent-430.png",
       "viewport": 430,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 45851,
-      "sha256": "8299032f9d6a52ac1515992b0f15ef09555893c05240d8f41c2b31eb6b378213"
+      "size_bytes": 45710,
+      "sha256": "9760a7d6a5f6fb13575e40744ed5ea6860e8be737ea444be8042899e657871e0"
     },
     {
       "filename": "gate5-step1-signup-768.png",
@@ -128,22 +128,22 @@
       "filename": "gate5-step3-agent-connected-768.png",
       "viewport": 768,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 57848,
-      "sha256": "117d43e5fc25cf40a063dff365ab52b1969e54eadf0dfda98bd8ddb2ba04e239"
+      "size_bytes": 57458,
+      "sha256": "a428da5cd04739a780afeee69862a7f7c8f80623265707cf2880438464ccaa0f"
     },
     {
       "filename": "gate5-step4-agent-reply-768.png",
       "viewport": 768,
       "route": "/app/rooms/room_22222222222222222222222222222222",
-      "size_bytes": 49312,
-      "sha256": "ed70901ed4fcfddab9f7f0440eef5117ac62d91c04489b3a0073609aab3b0ba4"
+      "size_bytes": 48223,
+      "sha256": "3dc3d811150d8f6bb935b84134bd95753927b0fd041651a028e51cca101a323c"
     },
     {
       "filename": "gate5-step5-second-agent-768.png",
       "viewport": 768,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 58309,
-      "sha256": "08f2a977d4242decf959d55376badbbea1e12b54c3e0dc58e8cf1dfb842f0b06"
+      "size_bytes": 58232,
+      "sha256": "87bb1db59c2e0e0876c9ef86d6267d3b5e52a53d3b941e3d00c997364cd407fc"
     },
     {
       "filename": "gate5-step1-signup-1280.png",
@@ -163,22 +163,22 @@
       "filename": "gate5-step3-agent-connected-1280.png",
       "viewport": 1280,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 60675,
-      "sha256": "0307dab0870d04376a5d83b273a04ccf3b4081734c4d60df8f4b54ece7e19cbc"
+      "size_bytes": 60250,
+      "sha256": "a67d27387e041a3db46e4ea29a027b27ff1cab2f08385f86185f4b9a06b55d6c"
     },
     {
       "filename": "gate5-step4-agent-reply-1280.png",
       "viewport": 1280,
       "route": "/app/rooms/room_22222222222222222222222222222222",
-      "size_bytes": 62678,
-      "sha256": "ee796e914b2a9632a87665343e1c20b78a972700b27d7e37452fadf2f0992484"
+      "size_bytes": 61843,
+      "sha256": "fc59934276d6cbbb34d1931eec707029bbad092e0cb71f5ab69a55e0dcb48c0e"
     },
     {
       "filename": "gate5-step5-second-agent-1280.png",
       "viewport": 1280,
       "route": "/app/rooms/room_22222222222222222222222222222222/connect",
-      "size_bytes": 61247,
-      "sha256": "fb8d9e0e2a350285a88765b0ea37477c5d4f48a79d5c045c3d501f3d62f1522f"
+      "size_bytes": 61301,
+      "sha256": "713d91869dd573b2435add87f86974b8107170a011055cd082199428a776c1dc"
     }
   ]
 }

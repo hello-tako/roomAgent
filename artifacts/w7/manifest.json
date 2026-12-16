@@ -9,36 +9,36 @@
       "filename": "w7-commercial-375.png",
       "viewport": 375,
       "route": "/app/commercial",
-      "size_bytes": 51726,
-      "sha256": "eb3f3d667722c7bc68d037b51765a9f9aeae3f27b2b22d4579e09b75bbf37836"
+      "size_bytes": 51512,
+      "sha256": "6a656b066f9b4cc8f81f4f468454d40dfafb16b1944fb7581989df9b85794551"
     },
     {
       "filename": "w7-commercial-390.png",
       "viewport": 390,
       "route": "/app/commercial",
-      "size_bytes": 51826,
-      "sha256": "7078b6526abed96b30054603b3391c2c3e4291acd9aa8f8a9fd23bbb394d91ba"
+      "size_bytes": 51633,
+      "sha256": "59000a89fb317d13294b53642072814fd8f68cdc95de1a05bc408d6761902c7f"
     },
     {
       "filename": "w7-commercial-430.png",
       "viewport": 430,
       "route": "/app/commercial",
-      "size_bytes": 51974,
-      "sha256": "c158c50af85c05ed82e018c0683d6dd1fe5b5cfa539417bf8212582489419af6"
+      "size_bytes": 51758,
+      "sha256": "3ba23103148f5a699405701392d87c18a070d38e08eb4d48120bb176484c953d"
     },
     {
       "filename": "w7-commercial-768.png",
       "viewport": 768,
       "route": "/app/commercial",
-      "size_bytes": 76429,
-      "sha256": "107857c4c4cd5bc048b8662c7293c49e05a61fedc3abe6140d12e189b63fb848"
+      "size_bytes": 76269,
+      "sha256": "2673364a1a83728c299a8a0a8d9ac9966354aa003a1aace6148a033f91f60bef"
     },
     {
       "filename": "w7-commercial-1280.png",
       "viewport": 1280,
       "route": "/app/commercial",
-      "size_bytes": 119876,
-      "sha256": "e0e05193de85f8fccb119a89a0a5f9497ffbdd9ca88fe0c8f17a9a4f7b3d8784"
+      "size_bytes": 119682,
+      "sha256": "ac296e2845a98be2d824ef827b6faa84a372f76830aed533a658abd310d2f787"
     }
   ]
 }

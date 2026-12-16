@@ -25,6 +25,64 @@ export type ImmutableAuditActorType = "human" | "employee" | "system";
 const CATEGORY_SET = new Set<string>(IMMUTABLE_AUDIT_CATEGORIES);
 const GENESIS_PREV_HASH = "0".repeat(64);
 const MAX_SEQ_RETRIES = 6;
+const DEFAULT_AUDIT_RETENTION_DAYS = 365;
+const MIN_AUDIT_RETENTION_DAYS = 30;
+
+async function hmacSha256Hex(keyMaterial: string, payload: string): Promise<string> {
+  const enc = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(keyMaterial),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, enc.encode(payload)));
+  let hex = "";
+  for (const byte of sig) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+/** Reads AUDIT_CHAIN_KEY from env; logs a warning and returns null (SHA-256 fallback) when unset. */
+export function resolveAuditChainKey(
+  env?: Partial<Env> | { AUDIT_CHAIN_KEY?: unknown } | null,
+  warnOnMissing: boolean = true,
+): string | null {
+  const raw =
+    env && typeof (env as { AUDIT_CHAIN_KEY?: unknown }).AUDIT_CHAIN_KEY === "string"
+      ? ((env as { AUDIT_CHAIN_KEY: string }).AUDIT_CHAIN_KEY ?? "").trim()
+      : "";
+  if (raw.length > 0) {
+    return raw;
+  }
+  if (warnOnMissing) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "audit.chain_key_missing",
+        message: "AUDIT_CHAIN_KEY is not configured; falling back to SHA-256 audit chain hash.",
+      }),
+    );
+  }
+  return null;
+}
+
+async function resolveOrgAuditRetentionDays(db: D1Database, orgId: string): Promise<number> {
+  try {
+    const row = await db
+      .prepare(`SELECT audit_retention_days FROM org_privacy_policies WHERE org_id = ? LIMIT 1`)
+      .bind(orgId)
+      .first<{ audit_retention_days: number }>();
+    if (row && Number.isFinite(row.audit_retention_days)) {
+      return Math.max(MIN_AUDIT_RETENTION_DAYS, Math.floor(row.audit_retention_days));
+    }
+  } catch {
+    // Fallback to default retention when privacy policy table or row is absent.
+  }
+  return DEFAULT_AUDIT_RETENTION_DAYS;
+}
 
 export interface AppendImmutableAuditInput {
   orgId: string;
@@ -80,46 +138,54 @@ interface AuditVerifyRow {
   created_at: string;
 }
 
-export function computeImmutableAuditHash(input: {
-  org_id: string;
-  seq: number;
-  prev_hash: string;
-  category: string;
-  action: string;
-  actor_type: string;
-  actor_id: string;
-  target_type: string | null;
-  target_id: string | null;
-  metadata_json: string;
-  ip_hash: string | null;
-  created_at: string;
-}): Promise<string> {
-  return sha256Hex(
-    JSON.stringify({
-      org_id: input.org_id,
-      seq: input.seq,
-      prev_hash: input.prev_hash,
-      category: input.category,
-      action: input.action,
-      actor_type: input.actor_type,
-      actor_id: input.actor_id,
-      target_type: input.target_type ?? null,
-      target_id: input.target_id ?? null,
-      metadata_json: input.metadata_json,
-      ip_hash: input.ip_hash ?? null,
-      created_at: input.created_at,
-    }),
-  );
+export function computeImmutableAuditHash(
+  input: {
+    org_id: string;
+    seq: number;
+    prev_hash: string;
+    category: string;
+    action: string;
+    actor_type: string;
+    actor_id: string;
+    target_type: string | null;
+    target_id: string | null;
+    metadata_json: string;
+    ip_hash: string | null;
+    created_at: string;
+  },
+  auditChainKey?: string | null,
+): Promise<string> {
+  const canonical = JSON.stringify({
+    org_id: input.org_id,
+    seq: input.seq,
+    prev_hash: input.prev_hash,
+    category: input.category,
+    action: input.action,
+    actor_type: input.actor_type,
+    actor_id: input.actor_id,
+    target_type: input.target_type ?? null,
+    target_id: input.target_id ?? null,
+    metadata_json: input.metadata_json,
+    ip_hash: input.ip_hash ?? null,
+    created_at: input.created_at,
+  });
+  const trimmedKey = typeof auditChainKey === "string" ? auditChainKey.trim() : "";
+  if (trimmedKey.length > 0) {
+    return hmacSha256Hex(trimmedKey, canonical);
+  }
+  return sha256Hex(canonical);
 }
 
-/** Appends a SHA-256 hash-chained immutable audit log event, retrying briefly on (org_id, seq) races. */
+/** Appends a keyed HMAC-SHA256 (or fallback SHA-256) hash-chained immutable audit log event. */
 export async function appendImmutableAuditEvent(
   db: D1Database,
   input: AppendImmutableAuditInput,
+  options?: { auditChainKey?: string | null },
 ): Promise<ImmutableAuditReceipt> {
   if (!CATEGORY_SET.has(input.category)) {
     throw new Error(`INVALID_AUDIT_CATEGORY:${input.category}`);
   }
+  const auditChainKey = options?.auditChainKey ?? null;
   const targetId = input.targetId ?? null;
   const targetType = input.targetType ?? null;
   const ipHash = input.ipHash ?? null;
@@ -141,20 +207,23 @@ export async function appendImmutableAuditEvent(
     const seq = latest ? latest.seq + 1 : 1;
     const prevHash = latest ? latest.entry_hash : GENESIS_PREV_HASH;
     const createdAt = new Date().toISOString();
-    const entryHash = await computeImmutableAuditHash({
-      org_id: input.orgId,
-      seq,
-      prev_hash: prevHash,
-      category: input.category,
-      action: input.action,
-      actor_type: input.actorType,
-      actor_id: input.actorId,
-      target_type: targetType,
-      target_id: targetId,
-      metadata_json: metadataJson,
-      ip_hash: ipHash,
-      created_at: createdAt,
-    });
+    const entryHash = await computeImmutableAuditHash(
+      {
+        org_id: input.orgId,
+        seq,
+        prev_hash: prevHash,
+        category: input.category,
+        action: input.action,
+        actor_type: input.actorType,
+        actor_id: input.actorId,
+        target_type: targetType,
+        target_id: targetId,
+        metadata_json: metadataJson,
+        ip_hash: ipHash,
+        created_at: createdAt,
+      },
+      auditChainKey,
+    );
     const id = createId("evt");
 
     try {
@@ -220,8 +289,9 @@ export async function recordSensitiveAuditIfEnabled(
   if (!isUltraFlagEnabled(env, "W1_IMMUTABLE_AUDIT_ENABLED") || !env?.DB) {
     return;
   }
+  const auditChainKey = resolveAuditChainKey(env, true);
   try {
-    await appendImmutableAuditEvent(env.DB, input);
+    await appendImmutableAuditEvent(env.DB, input, { auditChainKey });
   } catch {
     // Non-blocking audit hook for cross-route callers; direct audit endpoints propagate DB errors.
   }
@@ -231,10 +301,12 @@ export async function recordSensitiveAuditIfEnabled(
 export async function verifyImmutableAuditChain(
   db: D1Database,
   orgId: string,
+  options?: { auditChainKey?: string | null },
 ): Promise<{ valid: boolean; count: number; broken_seq: number | null }> {
+  const auditChainKey = options?.auditChainKey ?? null;
   let lastSeq = 0;
-  let expectedSeq = 1;
-  let expectedPrevHash = GENESIS_PREV_HASH;
+  let expectedSeq: number | null = null;
+  let expectedPrevHash: string | null = null;
   let count = 0;
   let brokenSeq: number | null = null;
 
@@ -242,7 +314,7 @@ export async function verifyImmutableAuditChain(
     const batch = await db
       .prepare(
         `SELECT org_id, seq, prev_hash, entry_hash, actor_type, actor_id, category, action,
-                target_type, target_id, metadata_json, ip_hash, created_at
+                 target_type, target_id, metadata_json, ip_hash, created_at
          FROM org_immutable_audit_logs
          WHERE org_id = ? AND seq > ?
          ORDER BY seq ASC
@@ -259,22 +331,38 @@ export async function verifyImmutableAuditChain(
       lastSeq = row.seq;
       if (brokenSeq !== null) continue;
 
-      const expectedHash = await computeImmutableAuditHash({
-        org_id: row.org_id,
-        seq: row.seq,
-        prev_hash: row.prev_hash,
-        category: row.category,
-        action: row.action,
-        actor_type: row.actor_type,
-        actor_id: row.actor_id,
-        target_type: row.target_type ?? null,
-        target_id: row.target_id ?? null,
-        metadata_json: row.metadata_json,
-        ip_hash: row.ip_hash ?? null,
-        created_at: row.created_at,
-      });
+      const expectedHash = await computeImmutableAuditHash(
+        {
+          org_id: row.org_id,
+          seq: row.seq,
+          prev_hash: row.prev_hash,
+          category: row.category,
+          action: row.action,
+          actor_type: row.actor_type,
+          actor_id: row.actor_id,
+          target_type: row.target_type ?? null,
+          target_id: row.target_id ?? null,
+          metadata_json: row.metadata_json,
+          ip_hash: row.ip_hash ?? null,
+          created_at: row.created_at,
+        },
+        auditChainKey,
+      );
 
-      if (
+      if (expectedSeq === null) {
+        const anchorValid =
+          row.seq === 1
+            ? row.prev_hash === GENESIS_PREV_HASH
+            : row.seq > 1 &&
+              row.prev_hash !== GENESIS_PREV_HASH &&
+              /^[0-9a-f]{64}$/.test(row.prev_hash);
+        if (!anchorValid || row.entry_hash !== expectedHash) {
+          brokenSeq = row.seq;
+        } else {
+          expectedSeq = row.seq + 1;
+          expectedPrevHash = row.entry_hash;
+        }
+      } else if (
         row.seq !== expectedSeq ||
         row.prev_hash !== expectedPrevHash ||
         row.entry_hash !== expectedHash
@@ -304,23 +392,27 @@ export async function verifyImmutableAuditChain(
 async function verifyImmutableAuditWindow(
   rows: AuditLogRow[],
   hasNonContiguousFilter: boolean,
+  auditChainKey?: string | null,
 ): Promise<boolean> {
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]!;
-    const expectedHash = await computeImmutableAuditHash({
-      org_id: row.org_id,
-      seq: row.seq,
-      prev_hash: row.prev_hash,
-      category: row.category,
-      action: row.action,
-      actor_type: row.actor_type,
-      actor_id: row.actor_id,
-      target_type: row.target_type ?? null,
-      target_id: row.target_id ?? null,
-      metadata_json: row.metadata_json,
-      ip_hash: row.ip_hash ?? null,
-      created_at: row.created_at,
-    });
+    const expectedHash = await computeImmutableAuditHash(
+      {
+        org_id: row.org_id,
+        seq: row.seq,
+        prev_hash: row.prev_hash,
+        category: row.category,
+        action: row.action,
+        actor_type: row.actor_type,
+        actor_id: row.actor_id,
+        target_type: row.target_type ?? null,
+        target_id: row.target_id ?? null,
+        metadata_json: row.metadata_json,
+        ip_hash: row.ip_hash ?? null,
+        created_at: row.created_at,
+      },
+      auditChainKey,
+    );
     if (row.entry_hash !== expectedHash) {
       return false;
     }
@@ -573,8 +665,10 @@ export function registerW1AuditRoutes(app: ApiApp): void {
       );
     }
 
-    const conditions = ["org_id = ?"];
-    const params: Array<string | number> = [auth.orgId];
+    const retentionDays = await resolveOrgAuditRetentionDays(c.env.DB, auth.orgId);
+    const retentionCutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+    const conditions = ["org_id = ?", "created_at > ?"];
+    const params: Array<string | number> = [auth.orgId, retentionCutoffIso];
     if (category) {
       conditions.push("category = ?");
       params.push(category);
@@ -704,7 +798,8 @@ export function registerW1AuditRoutes(app: ApiApp): void {
       });
     }
 
-    const windowValid = await verifyImmutableAuditWindow(rows, Boolean(category));
+    const auditChainKey = resolveAuditChainKey(c.env, rows.length > 0);
+    const windowValid = await verifyImmutableAuditWindow(rows, Boolean(category), auditChainKey);
     const nextBeforeSeq = rows.length === limit ? rows[rows.length - 1]!.seq : null;
     c.header("cache-control", "no-store");
     return c.json({
@@ -734,7 +829,8 @@ export function registerW1AuditRoutes(app: ApiApp): void {
     const auth = await requireHumanOrgAuditAdmin(c);
     if (!auth.ok) return auth.response;
 
-    const result = await verifyImmutableAuditChain(c.env.DB, auth.orgId);
+    const auditChainKey = resolveAuditChainKey(c.env, true);
+    const result = await verifyImmutableAuditChain(c.env.DB, auth.orgId, { auditChainKey });
     c.header("cache-control", "no-store");
     return c.json(result);
   });

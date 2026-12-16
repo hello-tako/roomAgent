@@ -456,6 +456,10 @@
     {
       "name": "0114_w8_cross_wave_indexes.sql",
       "sha256": "e55ed48cda46e8e6d597922e52154d0d4a6303b70037c93d3b28cd7501508905"
+    },
+    {
+      "name": "0115_w8_r14_hardening.sql",
+      "sha256": "0438820f417829f1532638ad1c208b73006a7f1ec50741b359ba9697d99cdcc6"
     }
   ]
 }

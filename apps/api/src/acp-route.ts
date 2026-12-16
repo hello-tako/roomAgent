@@ -2,6 +2,8 @@ import { isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { recordServerUsageMeters } from "./w7-metering-billing";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -242,6 +244,13 @@ export function registerAcpRoutes(app: ApiApp): void {
           `Prompt rejected: ${posted.reason}`,
           posted.reason === "TENANT_BOUNDARY" ? 404 : 403,
         );
+      }
+      if (
+        !posted.duplicate &&
+        principal.actorType === "employee" &&
+        isUltraFlagEnabled(c.env, "W7_METERING_V2_ENABLED")
+      ) {
+        await recordServerUsageMeters(c.env, orgId, { agent_messages: 1 }).catch(() => {});
       }
 
       let createdTaskId: string | null = null;

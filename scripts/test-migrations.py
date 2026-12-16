@@ -777,8 +777,8 @@ class W8PopulatedDatabaseMigrationTests(unittest.TestCase):
     def test_w8_migrations_preserve_prior_data_and_enforce_constraints(self):
         with database() as db:
             pre_w8 = [m for m in MIGRATIONS if int(m.name[:4]) <= 109]
-            w8 = [m for m in MIGRATIONS if 110 <= int(m.name[:4]) <= 114]
-            self.assertEqual(len(w8), 5)
+            w8 = [m for m in MIGRATIONS if 110 <= int(m.name[:4]) <= 115]
+            self.assertEqual(len(w8), 6)
             historical = [m for m in pre_w8 if int(m.name[:4]) <= 10]
             upgrades = [m for m in pre_w8 if int(m.name[:4]) > 10]
             apply(db, historical)
@@ -789,10 +789,62 @@ class W8PopulatedDatabaseMigrationTests(unittest.TestCase):
                 "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
                 "VALUES ('sub_test_w8', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
             )
+            db.execute(
+                "INSERT INTO human_cookie_sessions "
+                "(session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at) "
+                "VALUES ('cses_legacy_plain_1234', 'org_existing', 'usr_existing', 'csrf_h', NULL, '2026-12-01T00:00:00.000Z', NULL)"
+            )
+            hashed_cookie = "a" * 64
+            db.execute(
+                "INSERT INTO human_cookie_sessions "
+                "(session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at) "
+                "VALUES (?, 'org_existing', 'usr_existing', 'csrf_h', NULL, '2026-12-01T00:00:00.000Z', NULL)",
+                (hashed_cookie,),
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices VALUES "
+                "('inv_legacy_fake', 'org_existing', 'dinv_fabricated_01', 'pro', 'monthly', 1, 800, 'USD', 'paid', 'activate', NULL, NULL, 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices VALUES "
+                "('inv_real_pay', 'org_existing', 'pay_real_dodo_01', 'pro', 'monthly', 1, 800, 'USD', 'paid', 'activate', NULL, NULL, 0, '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z')"
+            )
             apply(db, w8)
             self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
             self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
             self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            self.assertEqual(
+                db.execute("SELECT session_id FROM human_cookie_sessions").fetchall(),
+                [(hashed_cookie,)],
+            )
+            self.assertEqual(
+                db.execute("SELECT dodo_invoice_id FROM w7_billing_invoices WHERE id = 'inv_legacy_fake'").fetchone(),
+                (None,),
+            )
+            self.assertEqual(
+                db.execute("SELECT dodo_invoice_id FROM w7_billing_invoices WHERE id = 'inv_real_pay'").fetchone(),
+                ("pay_real_dodo_01",),
+            )
+            db.execute(
+                "INSERT INTO w7_billing_invoices VALUES "
+                "('inv_null_2', 'org_existing', NULL, 'pro', 'monthly', 1, 800, 'USD', 'paid', 'renew', NULL, NULL, 0, '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO org_privacy_policies "
+                "(org_id, message_retention_days, audit_retention_days, updated_at) "
+                "VALUES ('org_existing', 365, 30, '2026-12-16T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO org_immutable_audit_logs VALUES "
+                "('aud_old', 'org_existing', 1, 'GENESIS', 'h1', 'human', 'usr_existing', 'auth.login', 'login', NULL, NULL, '{}', NULL, '2020-01-01T00:00:00.000Z')"
+            )
+            db.execute(
+                "INSERT INTO org_immutable_audit_logs VALUES "
+                "('aud_recent', 'org_existing', 2, 'h1', 'h2', 'human', 'usr_existing', 'auth.login', 'login', NULL, NULL, '{}', NULL, '2099-01-01T00:00:00.000Z')"
+            )
+            db.execute("DELETE FROM org_immutable_audit_logs WHERE id = 'aud_old'")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "IMMUTABLE_AUDIT_LOG"):
+                db.execute("DELETE FROM org_immutable_audit_logs WHERE id = 'aud_recent'")
             db.execute(
                 "INSERT INTO w8_status_components VALUES ('cmp_api', 'api-gateway', 'API Gateway', 'Cổng API', 'API ゲートウェイ', 'operational', 1, 'now')"
             )

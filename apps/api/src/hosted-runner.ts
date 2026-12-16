@@ -14,7 +14,9 @@ import {
   type HostedRunnerQueueJob,
 } from "./push-queue";
 import { saveParticipantMode } from "./sse-stream";
+import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { recordServerUsageMeters } from "./w7-metering-billing";
 import {
   assertSafeWebhookUrl,
   fetchWithTimeout,
@@ -566,6 +568,7 @@ export async function executeHostedRunnerJob(
   await ack("seen");
   await ack("working", `Running ${runner.provider}/${runner.model}`);
 
+  const runnerStartedAtMs = Date.now();
   const res = await revealSigningSecret(env, runner.api_key_enc).then(
     (apiKey) =>
       callByok(
@@ -582,6 +585,15 @@ export async function executeHostedRunnerJob(
       ),
     () => errRes("RUNNER_KEY_UNAVAILABLE"),
   );
+  if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
+    const runnerMinutes = Math.max(
+      0.01,
+      Math.round(((Date.now() - runnerStartedAtMs) / 60_000) * 1000) / 1000,
+    );
+    await recordServerUsageMeters(env, job.org_id, { runner_minutes: runnerMinutes }).catch(
+      () => {},
+    );
+  }
   const settledCost =
     res.pt === 0 && res.ct === 0
       ? res.ok
@@ -606,6 +618,14 @@ export async function executeHostedRunnerJob(
           replyToSeq: job.trigger_seq,
         });
     if (posted.decision === "ALLOW") {
+      if (
+        !summary &&
+        "duplicate" in posted &&
+        !posted.duplicate &&
+        isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")
+      ) {
+        await recordServerUsageMeters(env, job.org_id, { agent_messages: 1 }).catch(() => {});
+      }
       await env.DB.prepare(SQL.settleRun)
         .bind(
           "completed",

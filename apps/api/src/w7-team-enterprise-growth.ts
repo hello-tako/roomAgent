@@ -4485,6 +4485,58 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
   // W7-7: Privacy-First D1 Funnel Analytics
   // =========================================================================
 
+  async function verifyFunnelAnalyticsSignature(
+    env: Env,
+    sigHeader: string | undefined,
+    rawBody: string,
+  ): Promise<boolean> {
+    if (!sigHeader) return false;
+    const rec = env as unknown as Record<string, unknown>;
+    const secret =
+      (typeof rec.ANALYTICS_INGEST_SECRET === "string" && rec.ANALYTICS_INGEST_SECRET.trim()) ||
+      (typeof rec.WEBHOOK_ENCRYPTION_KEY === "string" && rec.WEBHOOK_ENCRYPTION_KEY.trim()) ||
+      "";
+    if (secret.length < 16) return false;
+    let ts = "";
+    let v1 = "";
+    for (const part of sigHeader.split(",")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const k = part.slice(0, eq).trim();
+      const v = part.slice(eq + 1).trim();
+      if (k === "t") ts = v;
+      if (k === "v1") v1 = v.toLowerCase();
+    }
+    if (!/^\d{1,12}$/.test(ts) || !/^[0-9a-f]{64}$/.test(v1)) {
+      return false;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - Number(ts)) > 300) {
+      return false;
+    }
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const mac = new Uint8Array(
+      await crypto.subtle.sign("HMAC", key, enc.encode(`${ts}.${rawBody}`)),
+    );
+    let expectedHex = "";
+    for (const b of mac) {
+      expectedHex += b.toString(16).padStart(2, "0");
+    }
+    if (expectedHex.length !== v1.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expectedHex.length; i += 1) {
+      diff |= expectedHex.charCodeAt(i) ^ v1.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
   app.post("/v1/analytics/funnel", async (c) => {
     const clientIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "local";
     const rl = await consumeRateLimit(c.env.DB, {
@@ -4497,10 +4549,20 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 429, "RATE_LIMITED", "Too many analytics events. Try again later.");
     }
 
-    const body = await readJsonObj(c);
-    if (!body) {
+    const rawText = await c.req.text();
+    if (!rawText || rawText.length > 65_536) {
       return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
     }
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(rawText);
+    } catch {
+      return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+    const body = parsedRaw as Record<string, unknown>;
 
     for (const key of Object.keys(body)) {
       if (PII_FORBIDDEN_KEYS.has(key.toLowerCase())) {
@@ -4544,8 +4606,25 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 400, "INVALID_INPUT", "day_bucket must be a valid calendar YYYY-MM-DD date.");
     }
 
+    const sigHeader = c.req.header("x-kumiro-analytics-signature");
     const hasCallerAuth = Boolean(c.req.header("authorization") || c.req.header("cookie"));
-    if (hasCallerAuth) {
+    let authorizedBySig = false;
+    if (sigHeader) {
+      authorizedBySig = await verifyFunnelAnalyticsSignature(c.env, sigHeader, rawText);
+      if (!authorizedBySig && !hasCallerAuth) {
+        return w7Err(c, 401, "SIGNATURE_INVALID", "Analytics signature verification failed.");
+      }
+    }
+
+    if (!authorizedBySig) {
+      if (!hasCallerAuth) {
+        return w7Err(
+          c,
+          401,
+          "AUTH_REQUIRED",
+          "Valid authentication token or analytics signature is required.",
+        );
+      }
       const principal = await resolveHttpPrincipal(
         c.env,
         orgId,
@@ -4562,8 +4641,12 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         if (principal.reason === "TENANT_BOUNDARY") {
           return w7Err(c, 404, "NOT_FOUND", "Organization was not found.");
         }
-        if (principal.reason === "SESSION_INVALID" || principal.reason === "SESSION_EXPIRED") {
-          return w7Err(c, 401, "SESSION_INVALID", "Valid authentication is required.");
+        if (
+          principal.reason === "SESSION_INVALID" ||
+          principal.reason === "SESSION_EXPIRED" ||
+          principal.reason === "TOTP_REQUIRED"
+        ) {
+          return w7Err(c, 401, principal.reason, "Valid authentication is required.");
         }
         return w7Err(c, 403, "FORBIDDEN", "Not authorized to emit analytics for this org.");
       }
@@ -4574,7 +4657,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     )
       .bind(orgId)
       .first<{ ok: number }>();
-    if (!orgRow && hasCallerAuth) {
+    if (!orgRow) {
       return w7Err(c, 404, "NOT_FOUND", "Organization was not found.");
     }
 

@@ -454,6 +454,7 @@ export interface W1PrivacyLifecycleSweepResult {
   expired_exports: number;
   pruned_room_activity: number;
   pruned_rate_limit_events: number;
+  pruned_audit_logs?: number;
 }
 
 /**
@@ -543,11 +544,36 @@ export async function runW1PrivacyLifecycleSweep(
     .bind(rateLimitCutoffIso)
     .run();
 
+  let prunedAuditLogs: number;
+  try {
+    const auditRes = await env.DB.prepare(
+      `DELETE FROM org_immutable_audit_logs
+       WHERE id IN (
+         SELECT a.id
+         FROM org_immutable_audit_logs a
+         LEFT JOIN org_privacy_policies p ON p.org_id = a.org_id
+         WHERE a.created_at <= strftime(
+           '%Y-%m-%dT%H:%M:%fZ',
+           ?,
+           '-' || MAX(30, COALESCE(p.audit_retention_days, ?)) || ' days'
+         )
+         LIMIT 500
+       )`,
+    )
+      .bind(nowIso, RETENTION_DEFAULT_DAYS)
+      .run();
+    prunedAuditLogs = auditRes.meta?.changes ?? 0;
+  } catch {
+    // Pre-0115 databases retain strict BEFORE DELETE trigger; query-layer retention filter still enforces cutoff.
+    prunedAuditLogs = 0;
+  }
+
   return {
     deleted_orgs: deletedOrgs,
     expired_exports: expiredRes.meta?.changes ?? 0,
     pruned_room_activity: activityRes.meta?.changes ?? 0,
     pruned_rate_limit_events: rateLimitRes.meta?.changes ?? 0,
+    pruned_audit_logs: prunedAuditLogs,
   };
 }
 
@@ -648,7 +674,7 @@ async function requireOrgOwner(
   }
 
   const ownerRow = await c.env.DB.prepare(
-    `SELECT o.id
+    `SELECT o.id, o.created_by_user_id
      FROM organizations o
      WHERE o.id = ?
        AND o.status = 'active'
@@ -664,7 +690,7 @@ async function requireOrgOwner(
        )`,
   )
     .bind(orgId, actorId, actorId)
-    .first<{ id: string }>();
+    .first<{ id: string; created_by_user_id: string }>();
 
   if (!ownerRow) {
     return {
@@ -676,6 +702,29 @@ async function requireOrgOwner(
         "Organization owner role is required for privacy lifecycle operations.",
       ),
     };
+  }
+
+  if (ownerRow.created_by_user_id !== actorId) {
+    try {
+      const w7Binding = await c.env.DB.prepare(
+        `SELECT role, status FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(orgId, actorId)
+        .first<{ role: string; status: string }>();
+      if (w7Binding && (w7Binding.status !== "active" || w7Binding.role !== "owner")) {
+        return {
+          ok: false,
+          response: errorJson(
+            c,
+            403,
+            "NO_PERMISSION",
+            "Organization owner role is required for privacy lifecycle operations.",
+          ),
+        };
+      }
+    } catch {
+      // w7_org_role_bindings absent on pre-W7 migration subsets.
+    }
   }
 
   return { ok: true, orgId, userId: actorId };

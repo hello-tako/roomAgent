@@ -97,3 +97,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W8_SYSTEM_EMAILS_ENABLED`          | W8  | API Worker           | `"0"`         | Cờ Phần D7 bật động cơ email hệ thống 3 ngôn ngữ (`welcome`, `trial_expiring`, `invoice`, `member_invite`, `budget_alert`), mặc định chế độ `dry_run`.   |
 | `VITE_W8_DOCS_V2_ENABLED`           | W8  | Landing              | `"0"`         | Bật trang tài liệu đa ngôn ngữ v2 (`/docs`) và nhật ký thay đổi (`/changelog`) nạp lười trên landing, giữ ngân sách bundle `<= 204,800 B`.               |
 | `VITE_W8_PUBLIC_STATUS_ENABLED`     | W8  | Landing              | `"0"`         | Bật liên kết và trang trạng thái công khai `/status` nạp lười trên landing.                                                                              |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
