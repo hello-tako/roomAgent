@@ -100,7 +100,8 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 
 ## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
 
-| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
-| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
-| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
-| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
+| Secret                    | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| ------------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY`     | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`         | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
+| `ANALYTICS_INGEST_SECRET` | W7  | API Worker | Khóa HMAC-SHA256 riêng (`>= 16` ký tự) cho chữ ký `x-kumiro-analytics-signature` tại `POST /v1/analytics/funnel`.  |

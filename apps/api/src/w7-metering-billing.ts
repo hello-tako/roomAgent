@@ -1120,7 +1120,12 @@ async function getSubscriptionRow(
   if (!v1Ent || v1Ent.tier === "free" || v1Ent.status === "free") {
     return v2Row;
   }
-  if (v2Row && v2Row.dodo_subscription_id && v1Ent.subscription_id === v2Row.dodo_subscription_id) {
+  if (
+    v2Row &&
+    v2Row.status !== "free" &&
+    v2Row.dodo_subscription_id &&
+    v1Ent.subscription_id === v2Row.dodo_subscription_id
+  ) {
     return v2Row;
   }
   const v2Eff = resolveEffectivePlanState(v2Row, now);
@@ -2411,7 +2416,9 @@ export function registerW7MeteringBillingRoutes(
     }
 
     const pendingSubId: string | null = synced?.dodo_subscription_id ?? upstreamSubId ?? null;
-    if (!hasActiveUpstreamSub && pendingSubId) {
+    const isTerminalPriorState =
+      existing?.status === "cancelled" || existing?.status === "refunded";
+    if (!hasActiveUpstreamSub && !isTerminalPriorState && pendingSubId) {
       await c.env.DB.prepare(
         `INSERT INTO w7_billing_subscriptions_v2 (
            org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status,
@@ -2420,8 +2427,7 @@ export function registerW7MeteringBillingRoutes(
            cancel_at_period_end, updated_at
          ) VALUES (?, ?, 'free', ?, 1, 'free', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, ?)
          ON CONFLICT(org_id) DO UPDATE SET
-           dodo_subscription_id = excluded.dodo_subscription_id,
-           updated_at = excluded.updated_at`,
+           dodo_subscription_id = excluded.dodo_subscription_id`,
       )
         .bind(actor.orgId, pendingSubId, interval, nowIso)
         .run();
@@ -2479,7 +2485,11 @@ export function registerW7MeteringBillingRoutes(
       return jsonErr(c, 400, "INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input.");
     }
 
-    const existing = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
+    const rawExisting = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
+    const existing =
+      rawExisting && rawExisting.status !== "free"
+        ? rawExisting
+        : await getSubscriptionRow(c.env.DB, actor.orgId);
     if (!existing || existing.status === "free") {
       return jsonErr(c, 404, "NO_SUBSCRIPTION", "No active subscription to cancel.");
     }
@@ -2521,11 +2531,35 @@ export function registerW7MeteringBillingRoutes(
     }
 
     await c.env.DB.prepare(
-      `UPDATE w7_billing_subscriptions_v2
-       SET status = ?, cancel_at_period_end = ?, updated_at = ?
-       WHERE org_id = ?`,
+      `INSERT INTO w7_billing_subscriptions_v2 (
+         org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status,
+         trial_started_at, trial_ends_at, paid_started_at, refundable_until,
+         current_period_start, current_period_end, dunning_attempt, next_retry_at,
+         cancel_at_period_end, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(org_id) DO UPDATE SET
+         status = excluded.status,
+         cancel_at_period_end = excluded.cancel_at_period_end,
+         updated_at = excluded.updated_at`,
     )
-      .bind(cancelAtEnd ? existing.status : "cancelled", cancelAtEnd ? 1 : 0, nowIso, actor.orgId)
+      .bind(
+        actor.orgId,
+        existing.dodo_subscription_id,
+        existing.plan_code,
+        existing.billing_interval,
+        existing.seat_quantity,
+        cancelAtEnd ? existing.status : "cancelled",
+        existing.trial_started_at,
+        existing.trial_ends_at,
+        existing.paid_started_at,
+        existing.refundable_until,
+        existing.current_period_start,
+        existing.current_period_end,
+        existing.dunning_attempt,
+        existing.next_retry_at,
+        cancelAtEnd ? 1 : 0,
+        nowIso,
+      )
       .run();
 
     await syncV1BillingSubscriptionFromV2(c.env.DB, {
@@ -2642,7 +2676,8 @@ export function registerW7MeteringBillingRoutes(
           "The 14-day 100% refund window has expired.",
         );
       }
-      if (withinWindow.some((inv) => !inv.dodo_invoice_id)) {
+      const refundableWithinWindow = withinWindow.filter((inv) => Boolean(inv.dodo_invoice_id));
+      if (refundableWithinWindow.length === 0) {
         return jsonErr(
           c,
           409,
@@ -2650,7 +2685,7 @@ export function registerW7MeteringBillingRoutes(
           "Invoice cannot be refunded automatically because upstream payment ID is missing.",
         );
       }
-      targetInvoices = withinWindow;
+      targetInvoices = refundableWithinWindow;
     }
 
     const w7Env = c.env as W7Env;
@@ -3154,11 +3189,15 @@ function effectiveRefundDeadlineMs(
 
 function isWebhookStaleAgainstTerminalState(
   existing: SubscriptionV2Row,
+  dodoSubId: string | null,
   event: Record<string, unknown>,
   data: Record<string, unknown>,
   headerTimestamp: string,
 ): boolean {
   if (existing.status !== "cancelled" && existing.status !== "refunded") {
+    return false;
+  }
+  if (dodoSubId && existing.dodo_subscription_id && dodoSubId !== existing.dodo_subscription_id) {
     return false;
   }
   const existingMs = Date.parse(existing.updated_at);
@@ -3273,7 +3312,7 @@ async function processW7WebhookEvent(
   if (
     existing &&
     canResurrectActiveOrDunning &&
-    isWebhookStaleAgainstTerminalState(existing, event, data, headerTimestamp)
+    isWebhookStaleAgainstTerminalState(existing, dodoSubId, event, data, headerTimestamp)
   ) {
     return {
       rejected: false,
@@ -3559,12 +3598,12 @@ async function processW7WebhookEvent(
   }
 
   if (eventType === "payment.succeeded") {
-    if (!existing) {
+    if (!existing || existing.plan_code === "free") {
       return {
         rejected: true,
         status: 422,
         code: "SUBSCRIPTION_NOT_FOUND",
-        message: "No subscription exists for payment succeeded event.",
+        message: "No active paid subscription exists for payment succeeded event.",
       };
     }
     const hasPriorRefund =

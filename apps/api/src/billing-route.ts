@@ -789,6 +789,10 @@ async function processEvent(
           ? "dunning"
           : "cancelled";
     const nowIso = now.toISOString();
+    const trialEndsIso =
+      v2Status === "trialing"
+        ? (periodEnd ?? new Date(now.getTime() + 14 * 86_400_000).toISOString())
+        : null;
     const refundableUntilIso =
       v2Status === "active" ? new Date(now.getTime() + 14 * 86_400_000).toISOString() : null;
     try {
@@ -798,13 +802,15 @@ async function processEvent(
            trial_started_at, trial_ends_at, paid_started_at, refundable_until,
            current_period_start, current_period_end, dunning_attempt, next_retry_at,
            cancel_at_period_end, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
          ON CONFLICT(org_id) DO UPDATE SET
            dodo_subscription_id = excluded.dodo_subscription_id,
            plan_code = excluded.plan_code,
            billing_interval = excluded.billing_interval,
            seat_quantity = excluded.seat_quantity,
            status = excluded.status,
+           trial_started_at = COALESCE(w7_billing_subscriptions_v2.trial_started_at, excluded.trial_started_at),
+           trial_ends_at = COALESCE(excluded.trial_ends_at, w7_billing_subscriptions_v2.trial_ends_at),
            paid_started_at = COALESCE(w7_billing_subscriptions_v2.paid_started_at, excluded.paid_started_at),
            refundable_until = COALESCE(w7_billing_subscriptions_v2.refundable_until, excluded.refundable_until),
            current_period_start = COALESCE(w7_billing_subscriptions_v2.current_period_start, excluded.current_period_start),
@@ -820,6 +826,8 @@ async function processEvent(
           v2Interval,
           seatCount,
           v2Status,
+          v2Status === "trialing" ? nowIso : null,
+          trialEndsIso,
           v2Status === "active" ? nowIso : null,
           refundableUntilIso,
           nowIso,

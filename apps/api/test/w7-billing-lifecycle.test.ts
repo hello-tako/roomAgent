@@ -2269,6 +2269,19 @@ describe("Wave W7-1 / W7-2 / W7-3: Metering, Dodo Billing Lifecycle, and Entitle
     const evalTeamRooms = await evaluateW7ResourceCreation(testEnv, teamOrg.id, "rooms");
     expect(evalTeamRooms.allow).toBe(true);
     expect(evalTeamRooms.current_plan).toBe("team");
+
+    // Pending free v2 placeholder row with the SAME dodo_subscription_id never shadows an active v1 plan
+    await env.DB.prepare(
+      `INSERT INTO w7_billing_subscriptions_v2 (
+         org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status,
+         dunning_attempt, cancel_at_period_end, updated_at
+       ) VALUES (?, ?, 'free', 'monthly', 1, 'free', 0, 0, ?)`,
+    )
+      .bind(teamOrg.id, `sub_v1_team_${teamOrg.id.slice(-8)}`, nowIso)
+      .run();
+    const evalWithPendingV2 = await evaluateW7ResourceCreation(testEnv, teamOrg.id, "rooms");
+    expect(evalWithPendingV2.allow).toBe(true);
+    expect(evalWithPendingV2.current_plan).toBe("team");
   });
 
   it("R14-13 evaluateW7ResourceCreation does not query w7_billing_subscriptions_v2 when W7_ENTITLEMENTS_V2_ENABLED is disabled", async () => {
