@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "./App";
-import { HomePage, LandingLayout } from "./landing";
+import { LandingLayout } from "./landing/LandingLayout";
 import { useLandingSeo } from "./landing/seo";
 import {
   BRAND_URLS,
@@ -11,8 +11,11 @@ import {
   isW8DocsV2Enabled,
   isW8PublicStatusEnabled,
 } from "./shared/constants";
-import { useI18n } from "./shared/i18n";
+import { preloadInitialLocale, useI18n } from "./shared/i18n";
 
+export { preloadInitialLocale };
+
+const HomeRoute = lazy(() => import("./landing/HomePage").then((m) => ({ default: m.HomePage })));
 const PricingRoute = lazy(() =>
   import("./landing/SatellitePages").then((m) => ({ default: m.PricingPage })),
 );
@@ -96,7 +99,14 @@ export default function LandingApp() {
     <AppShell>
       <LandingSeoSync />
       <Routes>
-        <Route path="/" element={page(<HomePage />)} />
+        <Route
+          path="/"
+          element={page(
+            <Suspense fallback={<div className="min-h-[70vh]" aria-busy="true" />}>
+              <HomeRoute />
+            </Suspense>,
+          )}
+        />
         <Route
           path="/support"
           element={page(

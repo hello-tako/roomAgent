@@ -1,8 +1,9 @@
 import { lazy, Suspense, type ReactNode } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Link, Navigate, Route, Routes } from "react-router-dom";
 import { PageTransition } from "../shared/motion/PageTransition";
 import { ThemeToggle } from "../shared/theme";
 import {
+  CONSOLE_URL,
   isW4GalleryEnabled,
   isW4PacksEnabled,
   isW5IntegrationsEnabled,
@@ -15,16 +16,50 @@ import {
   isW7TeamRbacV2Enabled,
   V7_UI,
 } from "../shared/constants";
-import { AuthCallbackPage, AuthPage } from "./AuthFlowPages";
-import { BillingPage, SettingsPage } from "./BillingAndSettingsPages";
-import { CheckoutPage } from "./CheckoutPage";
 import { ConsoleLayout } from "./ConsoleLayout";
-import { OnboardingPage } from "./OnboardingPage";
-import { OverviewPage } from "./OverviewPage";
-import { McpDeviceApprovePage, McpOAuthConsentPage } from "./McpOAuthConsentPage";
-import { ApprovalsPage, AuditPage, PullRequestsPage } from "./PullRequestsAndGovernancePages";
-import { RoomPage } from "./RoomPage";
-import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
+
+// All 9 core console pages are lazy-split so ConsoleApp initial JS stays ultra-lean (< 145 KB gz).
+const AuthPage = lazy(() => import("./AuthFlowPages").then((m) => ({ default: m.AuthPage })));
+const AuthCallbackPage = lazy(() =>
+  import("./AuthFlowPages").then((m) => ({ default: m.AuthCallbackPage })),
+);
+const BillingPage = lazy(() =>
+  import("./BillingAndSettingsPages").then((m) => ({ default: m.BillingPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./BillingAndSettingsPages").then((m) => ({ default: m.SettingsPage })),
+);
+const CheckoutPage = lazy(() =>
+  import("./CheckoutPage").then((m) => ({ default: m.CheckoutPage })),
+);
+const OnboardingPage = lazy(() =>
+  import("./OnboardingPage").then((m) => ({ default: m.OnboardingPage })),
+);
+const OverviewPage = lazy(() =>
+  import("./OverviewPage").then((m) => ({ default: m.OverviewPage })),
+);
+const McpOAuthConsentPage = lazy(() =>
+  import("./McpOAuthConsentPage").then((m) => ({ default: m.McpOAuthConsentPage })),
+);
+const McpDeviceApprovePage = lazy(() =>
+  import("./McpOAuthConsentPage").then((m) => ({ default: m.McpDeviceApprovePage })),
+);
+const PullRequestsPage = lazy(() =>
+  import("./PullRequestsAndGovernancePages").then((m) => ({ default: m.PullRequestsPage })),
+);
+const ApprovalsPage = lazy(() =>
+  import("./PullRequestsAndGovernancePages").then((m) => ({ default: m.ApprovalsPage })),
+);
+const AuditPage = lazy(() =>
+  import("./PullRequestsAndGovernancePages").then((m) => ({ default: m.AuditPage })),
+);
+const RoomPage = lazy(() => import("./RoomPage").then((m) => ({ default: m.RoomPage })));
+const TasksPage = lazy(() =>
+  import("./TasksAndAgentsPages").then((m) => ({ default: m.TasksPage })),
+);
+const AgentsPage = lazy(() =>
+  import("./TasksAndAgentsPages").then((m) => ({ default: m.AgentsPage })),
+);
 
 const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
 const W3CollabPage = lazy(() => import("./W3CollabPage"));
@@ -44,6 +79,29 @@ const studio = Studio && (
   </Suspense>
 );
 
+function RouteLoading({ label }: { label: string }) {
+  return <div className="p-6 text-[13px] text-[var(--k-text-muted)]">{label}</div>;
+}
+
+function AuthRouteFallback({ mode }: { mode: "login" | "signup" }) {
+  const alternateHref = mode === "login" ? `${CONSOLE_URL}/signup` : `${CONSOLE_URL}/login`;
+  const alternateLabel = mode === "login" ? "Create an account" : "Sign in";
+  return (
+    <div className="k-mesh-bg flex min-h-screen items-center justify-center bg-[var(--k-bg)] p-6">
+      <div className="w-full max-w-md rounded-[22px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 text-center shadow-[var(--k-shadow-card)]">
+        <div className="text-[14px] font-semibold text-[var(--k-text)]">
+          {mode === "login" ? "Loading sign-in…" : "Loading sign-up…"}
+        </div>
+        <p className="mt-2 text-[12.5px] text-[var(--k-text-muted)]">
+          <Link to={alternateHref} className="font-medium text-[var(--k-accent)] hover:underline">
+            {alternateLabel}
+          </Link>
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function StandaloneThemeShell({ children }: { children: ReactNode }) {
   return (
     <div className="relative min-h-screen">
@@ -59,19 +117,62 @@ export default function ConsoleRoutes() {
   return (
     <PageTransition focus={false}>
       <Routes>
-        <Route path="signup" element={studio ?? <AuthPage mode="signup" />} />
-        <Route path="login" element={studio ?? <AuthPage mode="login" />} />
-        <Route path="auth/callback" element={<AuthCallbackPage />} />
-        <Route path="onboarding" element={studio ?? <OnboardingPage />} />
+        <Route
+          path="signup"
+          element={
+            studio ?? (
+              <Suspense fallback={<AuthRouteFallback mode="signup" />}>
+                <AuthPage mode="signup" />
+              </Suspense>
+            )
+          }
+        />
+        <Route
+          path="login"
+          element={
+            studio ?? (
+              <Suspense fallback={<AuthRouteFallback mode="login" />}>
+                <AuthPage mode="login" />
+              </Suspense>
+            )
+          }
+        />
+        <Route
+          path="auth/callback"
+          element={
+            <Suspense fallback={<RouteLoading label="Completing sign-in…" />}>
+              <AuthCallbackPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="onboarding"
+          element={
+            studio ?? (
+              <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
+                <OnboardingPage />
+              </Suspense>
+            )
+          }
+        />
         {studio && <Route index element={studio} />}
         {studio && <Route path="rooms/:roomId?" element={studio} />}
         {studio && <Route path="rooms/:roomId/connect" element={studio} />}
-        <Route path="checkout" element={<CheckoutPage />} />
+        <Route
+          path="checkout"
+          element={
+            <Suspense fallback={<RouteLoading label="Loading checkout…" />}>
+              <CheckoutPage />
+            </Suspense>
+          }
+        />
         <Route
           path="oauth/mcp/consent"
           element={
             <StandaloneThemeShell>
-              <McpOAuthConsentPage />
+              <Suspense fallback={<RouteLoading label="Loading MCP authorization…" />}>
+                <McpOAuthConsentPage />
+              </Suspense>
             </StandaloneThemeShell>
           }
         />
@@ -79,33 +180,101 @@ export default function ConsoleRoutes() {
           path="device"
           element={
             <StandaloneThemeShell>
-              <McpDeviceApprovePage />
+              <Suspense fallback={<RouteLoading label="Loading device verification…" />}>
+                <McpDeviceApprovePage />
+              </Suspense>
             </StandaloneThemeShell>
           }
         />
 
         <Route element={<ConsoleLayout />}>
           {!studio && <Route index element={<Navigate to="overview" replace />} />}
-          <Route path="overview" element={<OverviewPage />} />
-          {!studio && <Route path="rooms" element={<RoomPage />} />}
-          <Route path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"} element={<RoomPage />} />
-          <Route path="tasks" element={<TasksPage />} />
-          <Route path="agents" element={<AgentsPage />} />
-          <Route path="prs" element={<PullRequestsPage />} />
-          <Route path="approvals" element={<ApprovalsPage />} />
-          <Route path="audit" element={<AuditPage />} />
-          <Route path="billing" element={<BillingPage />} />
-          <Route path="settings" element={<SettingsPage />} />
+          <Route
+            path="overview"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading overview…" />}>
+                <OverviewPage />
+              </Suspense>
+            }
+          />
+          {!studio && (
+            <Route
+              path="rooms"
+              element={
+                <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
+                  <RoomPage />
+                </Suspense>
+              }
+            />
+          )}
+          <Route
+            path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"}
+            element={
+              <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
+                <RoomPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="tasks"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading tasks…" />}>
+                <TasksPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="agents"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading agents…" />}>
+                <AgentsPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="prs"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading pull requests…" />}>
+                <PullRequestsPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="approvals"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading approvals…" />}>
+                <ApprovalsPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="audit"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading audit log…" />}>
+                <AuditPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="billing"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading billing…" />}>
+                <BillingPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="settings"
+            element={
+              <Suspense fallback={<RouteLoading label="Loading settings…" />}>
+                <SettingsPage />
+              </Suspense>
+            }
+          />
           <Route
             path="v9-control"
             element={
-              <Suspense
-                fallback={
-                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                    Loading V9 Control Center…
-                  </div>
-                }
-              >
+              <Suspense fallback={<RouteLoading label="Loading V9/V10 Control Center…" />}>
                 <V9ControlCenterPage />
               </Suspense>
             }
@@ -113,13 +282,7 @@ export default function ConsoleRoutes() {
           <Route
             path="replays/:slug"
             element={
-              <Suspense
-                fallback={
-                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                    Loading room replay…
-                  </div>
-                }
-              >
+              <Suspense fallback={<RouteLoading label="Loading room replay…" />}>
                 <RoomReplayPage inConsole />
               </Suspense>
             }
@@ -127,11 +290,7 @@ export default function ConsoleRoutes() {
           <Route
             path="runtime"
             element={
-              <Suspense
-                fallback={
-                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading runtime…</div>
-                }
-              >
+              <Suspense fallback={<RouteLoading label="Loading runtime…" />}>
                 <W2RuntimePage initialTab="directory" />
               </Suspense>
             }
@@ -139,13 +298,7 @@ export default function ConsoleRoutes() {
           <Route
             path="directory"
             element={
-              <Suspense
-                fallback={
-                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                    Loading directory…
-                  </div>
-                }
-              >
+              <Suspense fallback={<RouteLoading label="Loading directory…" />}>
                 <W2RuntimePage initialTab="directory" />
               </Suspense>
             }
@@ -153,11 +306,7 @@ export default function ConsoleRoutes() {
           <Route
             path="collab"
             element={
-              <Suspense
-                fallback={
-                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading collab…</div>
-                }
-              >
+              <Suspense fallback={<RouteLoading label="Loading collab…" />}>
                 <W3CollabPage />
               </Suspense>
             }
@@ -166,11 +315,7 @@ export default function ConsoleRoutes() {
             path="hub"
             element={
               isW6ConsoleV2Enabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading hub…</div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading hub…" />}>
                   <W6WorkspaceHubPage />
                 </Suspense>
               ) : (
@@ -182,13 +327,7 @@ export default function ConsoleRoutes() {
             path="onboarding-v2"
             element={
               isW6PackOnboardingEnabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                      Loading onboarding…
-                    </div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
                   <W6PackOnboardingPage />
                 </Suspense>
               ) : (
@@ -200,13 +339,7 @@ export default function ConsoleRoutes() {
             path="design-system"
             element={
               isW6ConsoleV2Enabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                      Loading design system…
-                    </div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading design system…" />}>
                   <W6DesignSystemPage />
                 </Suspense>
               ) : (
@@ -218,13 +351,7 @@ export default function ConsoleRoutes() {
             path="packs"
             element={
               isW4GalleryEnabled() || isW4PacksEnabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                      Loading pack gallery…
-                    </div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading pack gallery…" />}>
                   <W4PacksPage />
                 </Suspense>
               ) : (
@@ -236,13 +363,7 @@ export default function ConsoleRoutes() {
             path="integrations"
             element={
               isW5IntegrationsEnabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                      Loading integrations…
-                    </div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading integrations…" />}>
                   <W5IntegrationsPage />
                 </Suspense>
               ) : (
@@ -254,13 +375,7 @@ export default function ConsoleRoutes() {
             path="marketplace"
             element={
               isW5MarketplaceEnabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                      Loading marketplace…
-                    </div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading marketplace…" />}>
                   <W5MarketplacePage />
                 </Suspense>
               ) : (
@@ -275,13 +390,7 @@ export default function ConsoleRoutes() {
               isW7TeamRbacV2Enabled() ||
               isW7EnterpriseEnabled() ||
               isW7ReferralsEnabled() ? (
-                <Suspense
-                  fallback={
-                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
-                      Loading commercial…
-                    </div>
-                  }
-                >
+                <Suspense fallback={<RouteLoading label="Loading commercial…" />}>
                   <W7CommercialPage />
                 </Suspense>
               ) : (

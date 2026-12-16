@@ -30,6 +30,7 @@ import {
 } from "../shared/kumiro-icons";
 import { useMotionActivity } from "../shared/motion";
 import { DemoAgentState, type AgentMotionState } from "../shared/motion/AgentState";
+import { MotionLazyBoundary } from "../shared/motion/MotionLazyBoundary";
 import { duration } from "../shared/motion/tokens";
 import { Badge, navigateWithTransition } from "../shared/ui";
 
@@ -697,6 +698,14 @@ export function ScrollStorytelling() {
 }
 
 export function LandingBelowFold() {
+  return (
+    <MotionLazyBoundary>
+      <LandingBelowFoldInner />
+    </MotionLazyBoundary>
+  );
+}
+
+function LandingBelowFoldInner() {
   const { t } = useI18n();
   const navigate = useNavigate();
   const [activePackId, setActivePackId] = useState<PackIconId>("dev");

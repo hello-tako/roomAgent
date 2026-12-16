@@ -7,6 +7,7 @@ import {
   type TaskCommandName,
 } from "../../../../packages/domain/src/task-machine";
 import { errorText } from "../api/kumiro";
+import { MotionLazyBoundary } from "./motion/MotionLazyBoundary";
 import { duration, useReducedMotion } from "./motion/tokens";
 import "./task-board.css";
 
@@ -88,86 +89,88 @@ export function TaskBoard({
   );
 
   return (
-    <div className="v8-board-wrap" ref={root}>
-      {limit && (
-        <p className="mb-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">First 100 tasks</p>
-      )}
-      {error && (
-        <p role="alert" className="v8-board-error">
-          {error}
-        </p>
-      )}
-      <div className="v8-board" aria-label="Task board">
-        {columns.map((state) => {
-          const colTasks = current.filter((task) => task.status === state);
-          return (
-            <section
-              key={state}
-              aria-label={state}
-              className="v8-board-column"
-              onDragOver={(event) => {
-                if (dragged && allowedBoardMoves(dragged).includes(state) && !pending)
+    <MotionLazyBoundary>
+      <div className="v8-board-wrap" ref={root}>
+        {limit && (
+          <p className="mb-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">First 100 tasks</p>
+        )}
+        {error && (
+          <p role="alert" className="v8-board-error">
+            {error}
+          </p>
+        )}
+        <div className="v8-board" aria-label="Task board">
+          {columns.map((state) => {
+            const colTasks = current.filter((task) => task.status === state);
+            return (
+              <section
+                key={state}
+                aria-label={state}
+                className="v8-board-column"
+                onDragOver={(event) => {
+                  if (dragged && allowedBoardMoves(dragged).includes(state) && !pending)
+                    event.preventDefault();
+                }}
+                onDrop={(event) => {
                   event.preventDefault();
-              }}
-              onDrop={(event) => {
-                event.preventDefault();
-                if (dragged) void update(dragged, state);
-              }}
-              data-drop-enabled={!!dragged && allowedBoardMoves(dragged).includes(state)}
-            >
-              <h3>
-                {state} <span>{colTasks.length}</span>
-              </h3>
-              {colTasks.map((task) => {
-                const moves = allowedBoardMoves(task);
-                const isBlocked = task.blocked_by.length > 0;
-                return (
-                  <m.div
-                    key={task.id}
-                    layoutId={`task-${task.id}`}
-                    layout={reduced ? false : "position"}
-                    transition={{ duration: duration.slow }}
-                    className="v8-board-card"
-                    data-blocked={isBlocked ? "true" : undefined}
-                    draggable={!pending && !!moves.length}
-                    onDragStartCapture={(event) => {
-                      event.dataTransfer.setData("text/plain", task.id);
-                      setDragging(task.id);
-                    }}
-                    onDragEndCapture={() => setDragging(null)}
-                    aria-busy={pending === task.id}
-                  >
-                    <b>{task.title}</b>
-                    <small>{task.status}</small>
-                    {isBlocked && (
-                      <small className="v8-board-blocked">
-                        BLOCKED · {task.blocked_by.length} dependencies
-                      </small>
-                    )}
-                    {!!moves.length && (
-                      <select
-                        data-task-id={task.id}
-                        aria-label={`Move ${task.title}`}
-                        disabled={!!pending}
-                        value={task.status}
-                        onChange={(event) => void update(task, event.target.value)}
-                      >
-                        <option value={task.status}>{task.status}</option>
-                        {moves.map((target) => (
-                          <option key={target} value={target}>
-                            {target}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    {pending === task.id && <small role="status">Waiting for server…</small>}
-                  </m.div>
-                );
-              })}
-            </section>
-          );
-        })}
+                  if (dragged) void update(dragged, state);
+                }}
+                data-drop-enabled={!!dragged && allowedBoardMoves(dragged).includes(state)}
+              >
+                <h3>
+                  {state} <span>{colTasks.length}</span>
+                </h3>
+                {colTasks.map((task) => {
+                  const moves = allowedBoardMoves(task);
+                  const isBlocked = task.blocked_by.length > 0;
+                  return (
+                    <m.div
+                      key={task.id}
+                      layoutId={`task-${task.id}`}
+                      layout={reduced ? false : "position"}
+                      transition={{ duration: duration.slow }}
+                      className="v8-board-card"
+                      data-blocked={isBlocked ? "true" : undefined}
+                      draggable={!pending && !!moves.length}
+                      onDragStartCapture={(event) => {
+                        event.dataTransfer.setData("text/plain", task.id);
+                        setDragging(task.id);
+                      }}
+                      onDragEndCapture={() => setDragging(null)}
+                      aria-busy={pending === task.id}
+                    >
+                      <b>{task.title}</b>
+                      <small>{task.status}</small>
+                      {isBlocked && (
+                        <small className="v8-board-blocked">
+                          BLOCKED · {task.blocked_by.length} dependencies
+                        </small>
+                      )}
+                      {!!moves.length && (
+                        <select
+                          data-task-id={task.id}
+                          aria-label={`Move ${task.title}`}
+                          disabled={!!pending}
+                          value={task.status}
+                          onChange={(event) => void update(task, event.target.value)}
+                        >
+                          <option value={task.status}>{task.status}</option>
+                          {moves.map((target) => (
+                            <option key={target} value={target}>
+                              {target}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {pending === task.id && <small role="status">Waiting for server…</small>}
+                    </m.div>
+                  );
+                })}
+              </section>
+            );
+          })}
+        </div>
       </div>
-    </div>
+    </MotionLazyBoundary>
   );
 }

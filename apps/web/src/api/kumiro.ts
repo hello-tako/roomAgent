@@ -1044,15 +1044,7 @@ export { rememberedOAuthProvider };
 
 /* ---------- Session facade ---------- */
 
-export async function getSession(): Promise<{
-  user: SessionUser;
-  workspaces: WorkspaceSummary[];
-  activeWorkspaceId: string;
-} | null> {
-  const s = getStoredSession();
-  if (!s) return null;
-  return { user: s.user, workspaces: s.workspaces, activeWorkspaceId: s.orgId };
-}
+export { getSession } from "./session-probe";
 
 /** Issues a fresh org-scoped human session for another workspace owned/joined by the user. */
 export async function switchWorkspaceSession(

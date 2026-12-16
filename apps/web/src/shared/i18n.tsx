@@ -1910,7 +1910,21 @@ const JA: Dictionary = {
   },
 };
 
-const DICTIONARIES: Record<Locale, Dictionary> = { en: EN, vi: VI, ja: JA };
+/* @kumiro-i18n-dict-start */
+const DICTIONARIES: Partial<Record<Locale, Dictionary>> = { en: EN, vi: VI, ja: JA };
+const LOCALE_LOADERS: Partial<Record<Locale, () => Promise<Dictionary>>> = {};
+/* @kumiro-i18n-dict-end */
+
+export async function preloadLocale(locale: Locale): Promise<void> {
+  if (DICTIONARIES[locale]) return;
+  const loader = LOCALE_LOADERS[locale];
+  if (!loader) return;
+  DICTIONARIES[locale] = await loader();
+}
+
+export async function preloadInitialLocale(): Promise<void> {
+  await preloadLocale(initialLocale());
+}
 
 interface I18nContextValue {
   locale: Locale;
@@ -1974,9 +1988,13 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     if (typeof window === "undefined") return "en";
     return initialLocale();
   });
+  const [dictVersion, setDictVersion] = useState(0);
 
   const setLocale = (next: Locale) => {
     setLocaleState(next);
+    if (!DICTIONARIES[next]) {
+      void preloadLocale(next).then(() => setDictVersion((v) => v + 1));
+    }
     if (typeof window !== "undefined") {
       try {
         window.localStorage.setItem("kumiro_locale", next);
@@ -1988,6 +2006,19 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       }
     }
   };
+
+  useEffect(() => {
+    if (!DICTIONARIES[locale]) {
+      let alive = true;
+      void preloadLocale(locale).then(() => {
+        if (alive) setDictVersion((v) => v + 1);
+      });
+      return () => {
+        alive = false;
+      };
+    }
+    return undefined;
+  }, [locale]);
 
   useEffect(() => {
     if (document.documentElement) {
@@ -2010,8 +2041,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<I18nContextValue>(
-    () => ({ locale, setLocale, t: DICTIONARIES[locale] }),
-    [locale],
+    () => ({ locale, setLocale, t: DICTIONARIES[locale] ?? EN }),
+    // dictVersion triggers re-memoization once a lazy VI/JA chunk finishes loading.
+    [locale, dictVersion],
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

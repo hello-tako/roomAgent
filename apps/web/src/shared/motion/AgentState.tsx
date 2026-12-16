@@ -10,9 +10,6 @@ import {
   Orbit,
   Workflow,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { AnimationItem } from "lottie-web";
-import { useMotionActivity } from "./index";
 import { useReducedMotion } from "./tokens";
 
 const icons = {
@@ -27,10 +24,18 @@ const icons = {
   "empty-room": Inbox,
   "onboarding-connect": Workflow,
 };
+
 export type AgentMotionState = keyof typeof icons;
 export type ConsoleMotionState = "online" | "idle" | "working" | "done" | "error" | "offline";
-const assets = import.meta.glob("./assets/*.json", { import: "default" });
-let runtime: Promise<typeof import("lottie-web")> | undefined;
+
+const ANIMATED_STATES = new Set<AgentMotionState>([
+  "listening",
+  "thinking",
+  "typing",
+  "working",
+  "loading",
+  "onboarding-connect",
+]);
 
 function StateArt({
   state,
@@ -39,68 +44,38 @@ function StateArt({
   state: AgentMotionState;
   reducedMotionOverride?: boolean;
 }) {
-  const { ref, active, reduced } = useMotionActivity();
+  const reduced = useReducedMotion();
   const effectiveReduced = Boolean(reducedMotionOverride) || reduced;
-  const instance = useRef<AnimationItem | null>(null);
-  const [ready, setReady] = useState(false);
-  const played = useRef(new Set<string>());
   const Icon = icons[state];
-  useEffect(() => {
-    if (!active || effectiveReduced || !ref.current) {
-      instance.current?.pause();
-      return;
-    }
-    let cancelled = false;
-    const loader = assets[`./assets/${state}.json`];
-    if (!loader) return;
-    void Promise.all([(runtime ??= import("lottie-web/build/player/lottie_light")), loader()])
-      .then(([module, data]) => {
-        if (cancelled || !ref.current) return;
-        const animation = module.default.loadAnimation({
-          container: ref.current,
-          renderer: "svg",
-          loop: false,
-          autoplay: !played.current.has(state),
-          animationData: structuredClone(data),
-        });
-        animation.addEventListener("DOMLoaded", () => {
-          if (played.current.has(state)) animation.goToAndStop(animation.totalFrames - 1, true);
-          played.current.add(state);
-          if (!cancelled) setReady(true);
-        });
-        instance.current = animation;
-      })
-      .catch(() => {
-        /* The static icon remains available if either lazy import fails. */
-      });
-    return () => {
-      cancelled = true;
-      instance.current?.destroy();
-      instance.current = null;
-      setReady(false);
-    };
-  }, [active, effectiveReduced, state, ref]);
+  const animateRing = !effectiveReduced && ANIMATED_STATES.has(state);
+
   return (
     <span
       aria-hidden="true"
       data-reduced-motion={effectiveReduced ? "true" : "false"}
+      data-agent-state={state}
       className="v8-state-art"
-      style={{ position: "relative" }}
     >
-      <span className="v8-static-state" style={{ visibility: ready ? "hidden" : "visible" }}>
+      {animateRing && (
+        <svg viewBox="0 0 24 24" fill="none" className="v8-state-ring" aria-hidden="true">
+          <circle
+            cx="12"
+            cy="12"
+            r="10"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeDasharray="16 48"
+            strokeLinecap="round"
+          />
+        </svg>
+      )}
+      <span className="v8-static-state">
         <Icon size={20} />
       </span>
-      <span
-        ref={ref}
-        style={{
-          position: "absolute",
-          inset: 0,
-          background: "transparent",
-        }}
-      />
     </span>
   );
 }
+
 export function AgentState({
   state,
   label,
@@ -128,6 +103,7 @@ export function AgentState({
     </span>
   );
 }
+
 export function DemoAgentState({ state }: { state: AgentMotionState }) {
   return (
     <span className="v8-state">
@@ -136,6 +112,7 @@ export function DemoAgentState({ state }: { state: AgentMotionState }) {
     </span>
   );
 }
+
 export function StateIllustration({
   kind,
 }: {

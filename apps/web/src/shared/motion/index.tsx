@@ -1,15 +1,16 @@
-import { LazyMotion, domMax, m, MotionConfig } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { motionVariants, useReducedMotion } from "./tokens";
+import { useReducedMotion } from "./tokens";
 import "./motion.css";
 
+/**
+ * Zero-JS-overhead root motion provider.
+ * Heavy `motion/react` features are lazy-loaded via `MotionLazyBoundary` (`domAnimation`)
+ * only by rich motion modules (ScrollStorytelling, TaskBoard).
+ */
 export function MotionProvider({ children }: { children: ReactNode }) {
-  return (
-    <MotionConfig reducedMotion="user">
-      <LazyMotion features={domMax}>{children}</LazyMotion>
-    </MotionConfig>
-  );
+  return <>{children}</>;
 }
+
 export function Reveal({
   children,
   className,
@@ -20,17 +21,17 @@ export function Reveal({
   panel?: boolean;
 }) {
   const reduced = useReducedMotion();
+  const baseClass = panel ? "v8-reveal v8-reveal-panel" : "v8-reveal";
   return (
-    <m.div
-      className={className}
-      initial="hidden"
-      animate="visible"
-      variants={motionVariants(reduced)[panel ? "slidePanel" : "fadeUp"]}
+    <div
+      data-reduced-motion={reduced ? "true" : "false"}
+      className={className ? `${baseClass} ${className}` : baseClass}
     >
       {children}
-    </m.div>
+    </div>
   );
 }
+
 export function useMotionActivity() {
   const ref = useRef<HTMLDivElement>(null);
   const reduced = useReducedMotion();

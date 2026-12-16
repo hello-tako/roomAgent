@@ -12,9 +12,9 @@ import {
   type ReactNode,
 } from "react";
 import type { NavigateFunction } from "react-router-dom";
+import { reportBackgroundError, subscribeBackgroundErrors } from "./error-bus";
 import { ToastMotion } from "./ToastMotion";
 import { Reveal } from "./motion";
-import { StateIllustration } from "./motion/AgentState";
 
 /**
  * View Transitions API wrapper for smooth cross-page transitions with clean fallback.
@@ -79,12 +79,7 @@ interface ToastContextValue {
 const ToastContext = createContext<ToastContextValue | null>(null);
 
 /** Errors raised outside React (unhandled promise rejections) surface as a toast. */
-const errorListeners = new Set<(message: string) => void>();
-export function reportBackgroundError(error: unknown): void {
-  const message =
-    error instanceof Error && error.message ? error.message : "Something went wrong. Try again.";
-  for (const l of errorListeners) l(message);
-}
+export { reportBackgroundError };
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -95,11 +90,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const listener = (message: string) => pushToast({ tone: "error", title: message });
-    errorListeners.add(listener);
-    return () => {
-      errorListeners.delete(listener);
-    };
+    return subscribeBackgroundErrors((message) => pushToast({ tone: "error", title: message }));
   }, [pushToast]);
 
   const dismiss = (id: string) => setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -280,7 +271,24 @@ export function EmptyState({
 }) {
   return (
     <div className="k-grid-bg flex flex-col items-center justify-center rounded-[18px] border border-dashed border-[var(--k-border-strong)] bg-[var(--k-surface)] px-6 py-12 text-center shadow-[var(--k-shadow-xs)]">
-      <StateIllustration kind="empty-room" />
+      <span
+        aria-hidden="true"
+        className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-accent)]"
+      >
+        <svg
+          width="20"
+          height="20"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+          <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+        </svg>
+      </span>
       <div className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--k-text)]">
         {title}
       </div>
