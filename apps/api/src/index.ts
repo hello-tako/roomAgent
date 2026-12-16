@@ -908,7 +908,10 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") && isW5PublicApiV1Path(path)) ||
     path.startsWith("/v1/scim/") ||
     path.startsWith("/v1/enterprise/") ||
-    path.startsWith("/v1/analytics/")
+    path.startsWith("/v1/analytics/") ||
+    path.startsWith("/v1/public/replays/") ||
+    path.startsWith("/v1/linear/") ||
+    path.startsWith("/v1/figma/")
   );
 }
 

@@ -480,6 +480,18 @@
     {
       "name": "0120_v9_n3_cloud_worktrees.sql",
       "sha256": "7a2d2cd0a31be89ed93ef2ac4a7df06f3739647d03c93bb49b4fb08421ff0a49"
+    },
+    {
+      "name": "0121_v9_n4_abac_and_capability_sandboxes.sql",
+      "sha256": "7d2806de022ef47b9a084b29ac185e77f6584a8772c7b06fbc5c12aeee004577"
+    },
+    {
+      "name": "0122_v9_n4_finops_microcents_and_kms_v2.sql",
+      "sha256": "99141ef7f246042becc0d196eb254631d5a0ff78a5a537f887eb94945ec52873"
+    },
+    {
+      "name": "0123_v9_n4_dpop_merkle_and_admin2.sql",
+      "sha256": "696f937b9d23403173dd1699cb2a609616fd5dab433debf60c50d53de0177549"
     }
   ]
 }

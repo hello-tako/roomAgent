@@ -7,6 +7,7 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { registerV9DpopMerkleAdmin2Routes } from "./v9-dpop-merkle-admin2";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { consumeRateLimit } from "./w1-rate-limit";
 import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
@@ -1907,4 +1908,6 @@ export function registerW8StatusEmailRoutes(
       outbox: (rowsRes.results ?? []).map(sanitizeOutboxRow),
     });
   });
+
+  registerV9DpopMerkleAdmin2Routes(app);
 }

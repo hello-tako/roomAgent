@@ -2,6 +2,7 @@ import type { GovernanceResult } from "@ai-company/artifact";
 import { isId, isReviewResult } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
+import { registerV9AbacSimulatorRoutes } from "./v9-abac-simulator";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -21,6 +22,7 @@ export function registerGovernanceRoutes(app: App): void {
   app.post("/orgs/:orgId/artifacts/:artifactId/security-approvals", async (c) => {
     return submit(c, "security");
   });
+  registerV9AbacSimulatorRoutes(app);
 }
 
 async function submit(

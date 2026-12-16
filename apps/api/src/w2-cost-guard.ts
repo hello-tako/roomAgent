@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { registerV9FinopsKmsV2Routes } from "./v9-finops-kms-v2";
 import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -732,4 +733,6 @@ export function registerW2CostGuardRoutes(app: ApiApp): void {
       entries: entries.results ?? [],
     });
   });
+
+  registerV9FinopsKmsV2Routes(app);
 }
