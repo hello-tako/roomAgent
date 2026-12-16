@@ -5132,3 +5132,16 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     );
   });
 }
+
+/** Checks whether an organization is currently locked in w7_org_abuse_locks. */
+export async function isOrgAbuseLocked(
+  db: Pick<D1Database, "prepare">,
+  orgId: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
