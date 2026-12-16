@@ -999,7 +999,10 @@ export function W1PlatformOps({
     </div>
   );
 }
-const columns: Record<Exclude<Section, "overview" | "flags" | "commercial">, [string, string][]> = {
+const columns: Record<
+  Exclude<Section, "overview" | "flags" | "commercial" | "control-plane">,
+  [string, string][]
+> = {
   orgs: [
     ["name", "Organization"],
     ["id", "ID"],
@@ -1067,7 +1070,7 @@ function display(row: Row, key: string) {
   }
   return raw;
 }
-const emptyCopy: Record<Exclude<Section, "overview" | "commercial">, string> = {
+const emptyCopy: Record<Exclude<Section, "overview" | "commercial" | "control-plane">, string> = {
   orgs: "No organizations found.",
   agents: "No agents found.",
   tasks: "No task exceptions found.",
@@ -1167,7 +1170,7 @@ export function Records({
   rows,
   actions,
 }: {
-  kind: Exclude<Section, "overview" | "commercial">;
+  kind: Exclude<Section, "overview" | "commercial" | "control-plane">;
   rows: Row[];
   actions: Actions;
 }) {

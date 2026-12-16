@@ -14,8 +14,8 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
-  Terminal,
   UserPlus,
   Wifi,
   WifiOff,
@@ -32,7 +32,7 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   applyRoomControl,
   createTask,
@@ -81,7 +81,16 @@ import {
 import { AgentState } from "../shared/motion/AgentState";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+import {
+  AgentMentionPopover,
+  SlashCommandPopover,
+  deriveAgentRoleLabel,
+  filterStructuredSlashCommands,
+  type RoomMentionCandidate,
+  type StructuredSlashCommand,
+} from "./RoomComposerMenus";
 import { RoomEventCard, type ElicitationAnswerState } from "./RoomEventCard";
+import { useRoomMode } from "./room-mode";
 import { useRoomSocket, type RoomSocketStatus } from "./useRoomSocket";
 
 function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: boolean } {
@@ -111,16 +120,15 @@ const STAGE_MIN_WIDTH = 340;
 const STAGE_MAX_WIDTH = 580;
 const STAGE_DEFAULT_WIDTH = 416;
 
-const SLASH_COMMANDS = [
-  { cmd: "/task ", hint: "Create a room task (e.g. /task Audit auth middleware)" },
-  { cmd: "/playbook daily-standup-digest", hint: "Run Daily Standup Digest playbook" },
-  { cmd: "/playbook research-brief-pipeline", hint: "Run Research & Fact-Check Brief DAG" },
-  { cmd: "/playbook meeting-to-action-items", hint: "Extract action items from discussion" },
-  { cmd: "/playbook pr-review-triage", hint: "Run PR Security & Quality Triage DAG" },
-  { cmd: "/pause", hint: "Emergency pause all room activity" },
-  { cmd: "/resume", hint: "Resume paused room" },
-  { cmd: "/invite", hint: "Open agent connection & 1-click bot template modal" },
-] as const;
+const STRUCTURED_ROOM_COMMANDS = new Set([
+  "/assign",
+  "/handoff",
+  "/plan",
+  "/doc",
+  "/remember",
+  "/budget",
+  "/worktree",
+]);
 
 export function RoomPage() {
   const { roomId: paramRoomId } = useParams();
@@ -147,7 +155,10 @@ export function RoomPage() {
   const [sending, setSending] = useState(false);
   const [rightTab, setRightTab] = useState<InspectorTab>("tasks");
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>("all");
-  const [operatorMode, setOperatorMode] = useState(false);
+  const { operatorMode, toggleRoomMode } = useRoomMode();
+  const [manualComposerMenu, setManualComposerMenu] = useState<"slash" | "mention" | null>(null);
+  const [dismissedMenuKey, setDismissedMenuKey] = useState<string | null>(null);
+  const [menuActiveIndex, setMenuActiveIndex] = useState(0);
   const [stageOpen, setStageOpen] = useState(true);
   const [mobileStageOpen, setMobileStageOpen] = useState(false);
   const [stageWidth, setStageWidth] = useState(STAGE_DEFAULT_WIDTH);
@@ -391,7 +402,7 @@ export function RoomPage() {
   });
 
   useEffect(() => {
-    timelineEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    timelineEndRef.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [events.length]);
 
   const inviteCandidates = useMemo(() => {
@@ -557,48 +568,176 @@ export function RoomPage() {
       } else {
         const posted = await postRoomMessage(orgId, activeRoomId, body);
         mergeIncomingEvents([posted.event]);
+        const headCmd = body.split(/\s+/)[0]?.toLowerCase() ?? "";
+        if (STRUCTURED_ROOM_COMMANDS.has(headCmd)) {
+          pushToast({ tone: "success", title: `Dispatched ${headCmd} command` });
+        }
       }
     } catch {
       setMessage(body);
       pushToast({ tone: "error", title: "Failed to send message" });
     } finally {
       setSending(false);
-      composerRef.current?.focus();
+      composerRef.current?.focus?.();
     }
   };
 
+  const presenceMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { state: string; deliveryMode?: string; activeWorkCount: number }
+    >();
+    for (const p of detail?.presence ?? []) {
+      map.set(p.employee_id, {
+        state: p.state,
+        activeWorkCount: p.active_work_count ?? 0,
+        ...(p.delivery_mode ? { deliveryMode: p.delivery_mode } : {}),
+      });
+    }
+    return map;
+  }, [detail?.presence]);
+
+  const employeeRoleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of orgEmployees) {
+      const role = (e as EmployeeSummary & { role?: string }).role;
+      if (role) map.set(e.id, role);
+    }
+    return map;
+  }, [orgEmployees]);
+
+  const mentionRoster = useMemo<RoomMentionCandidate[]>(() => {
+    const list = inviteCandidates.length > 0 ? inviteCandidates : [];
+    return list.map((cand) => {
+      const info = presenceMap.get(cand.id);
+      const memberPresence = info?.state ?? "offline";
+      const avatarStatus: "online" | "working" | "idle" | "tripped" =
+        memberPresence === "overloaded"
+          ? "tripped"
+          : (info?.activeWorkCount ?? 0) > 0
+            ? "working"
+            : memberPresence === "online"
+              ? "online"
+              : "idle";
+      return {
+        id: cand.id,
+        displayName: cand.name,
+        role: deriveAgentRoleLabel(cand.name, employeeRoleMap.get(cand.id)),
+        presence: memberPresence,
+        avatarStatus,
+        inRoom: cand.inRoom,
+      };
+    });
+  }, [employeeRoleMap, inviteCandidates, presenceMap]);
+
+  const autoSlashActive = message.startsWith("/") && !message.includes(" ");
+  const mentionRegexMatch = /(?:^|\s)@([A-Za-z0-9._-]{0,24})$/.exec(message);
+  const autoMentionActive = Boolean(mentionRegexMatch);
+
+  const slashMenuOpen =
+    manualComposerMenu === "slash" || (autoSlashActive && dismissedMenuKey !== `slash:${message}`);
+  const mentionMenuOpen =
+    !slashMenuOpen &&
+    (manualComposerMenu === "mention" ||
+      (autoMentionActive && dismissedMenuKey !== `mention:${message}`));
+
+  const slashMatches = useMemo<StructuredSlashCommand[]>(() => {
+    if (!slashMenuOpen) return [];
+    const query = autoSlashActive ? (message.split(/\s/)[0] ?? "/") : "/";
+    return filterStructuredSlashCommands(query);
+  }, [autoSlashActive, message, slashMenuOpen]);
+
+  const mentionMatches = useMemo<RoomMentionCandidate[]>(() => {
+    if (!mentionMenuOpen) return [];
+    const query = (mentionRegexMatch?.[1] ?? "").toLowerCase();
+    return mentionRoster
+      .filter(
+        (m) =>
+          !query ||
+          m.displayName.toLowerCase().replace(/\s+/g, "-").includes(query) ||
+          m.displayName.toLowerCase().includes(query) ||
+          m.role.toLowerCase().includes(query),
+      )
+      .slice(0, 6);
+  }, [mentionMenuOpen, mentionRegexMatch, mentionRoster]);
+
+  const activeMenuKind: "slash" | "mention" | null =
+    slashMatches.length > 0 ? "slash" : mentionMatches.length > 0 ? "mention" : null;
+  const activeMenuCount =
+    activeMenuKind === "slash"
+      ? slashMatches.length
+      : activeMenuKind === "mention"
+        ? mentionMatches.length
+        : 0;
+  const boundedMenuIndex = activeMenuCount > 0 ? menuActiveIndex % activeMenuCount : 0;
+
+  const closeComposerMenu = useCallback(() => {
+    setManualComposerMenu(null);
+    if (autoSlashActive) setDismissedMenuKey(`slash:${message}`);
+    else if (autoMentionActive) setDismissedMenuKey(`mention:${message}`);
+  }, [autoMentionActive, autoSlashActive, message]);
+
+  const applySlashCommand = useCallback((item: StructuredSlashCommand) => {
+    setManualComposerMenu(null);
+    setDismissedMenuKey(null);
+    setMenuActiveIndex(0);
+    setMessage(item.insertText);
+    composerRef.current?.focus?.();
+  }, []);
+
+  const insertMention = useCallback((displayName: string) => {
+    const handle = displayName.replace(/\s+/g, "-");
+    setManualComposerMenu(null);
+    setDismissedMenuKey(null);
+    setMenuActiveIndex(0);
+    setMessage((prev) => {
+      if (/(?:^|\s)@[A-Za-z0-9._-]*$/.test(prev)) {
+        return prev.replace(/@[A-Za-z0-9._-]*$/, `@${handle} `);
+      }
+      const sep = prev && !prev.endsWith(" ") && !prev.endsWith("\n") ? " " : "";
+      return `${prev}${sep}@${handle} `;
+    });
+    composerRef.current?.focus?.();
+  }, []);
+
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (activeMenuKind && activeMenuCount > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMenuActiveIndex((idx) => (idx + 1) % activeMenuCount);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMenuActiveIndex((idx) => (idx - 1 + activeMenuCount) % activeMenuCount);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeComposerMenu();
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        e.preventDefault();
+        if (activeMenuKind === "slash") {
+          const picked = slashMatches[boundedMenuIndex];
+          if (picked) applySlashCommand(picked);
+        } else {
+          const picked = mentionMatches[boundedMenuIndex];
+          if (picked) insertMention(picked.displayName);
+        }
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
     }
   };
 
-  const slashMatches = useMemo(() => {
-    if (!message.startsWith("/")) return [];
-    const token = message.split(/\s/)[0]?.toLowerCase() ?? "";
-    if (message.includes(" ")) return [];
-    return SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().startsWith(token));
-  }, [message]);
-
-  const mentionMatches = useMemo(() => {
-    const match = /(?:^|\s)@([A-Za-z0-9._-]{0,24})$/.exec(message);
-    if (!match) return [];
-    const query = (match[1] ?? "").toLowerCase();
-    return (detail?.members ?? [])
-      .filter((m) => m.display_name.toLowerCase().replace(/\s+/g, "-").includes(query))
-      .slice(0, 5);
-  }, [detail?.members, message]);
-
-  const insertMention = (displayName: string) => {
-    const handle = displayName.replace(/\s+/g, "-");
-    setMessage((prev) => prev.replace(/@[A-Za-z0-9._-]*$/, `@${handle} `));
-    composerRef.current?.focus();
-  };
-
   const insertCodeSnippet = () => {
     setMessage((prev) => `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}\`\`\`ts\n\n\`\`\``);
-    composerRef.current?.focus();
+    composerRef.current?.focus?.();
   };
 
   const memberNameMap = useMemo(() => {
@@ -748,21 +887,6 @@ export function RoomPage() {
     }
     return AGENT_BRANDS[inviteAgent].mcpSnippet(issuedSecret, detail?.room.name ?? "Room");
   }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError, quickConnectResult]);
-
-  const presenceMap = useMemo(() => {
-    const map = new Map<
-      string,
-      { state: string; deliveryMode?: string; activeWorkCount: number }
-    >();
-    for (const p of detail?.presence ?? []) {
-      map.set(p.employee_id, {
-        state: p.state,
-        activeWorkCount: p.active_work_count ?? 0,
-        ...(p.delivery_mode ? { deliveryMode: p.delivery_mode } : {}),
-      });
-    }
-    return map;
-  }, [detail?.presence]);
 
   const activeLeases = useMemo(() => leases.filter((l) => l.status === "active"), [leases]);
   const activeTasksCount = useMemo(
@@ -1203,17 +1327,19 @@ export function RoomPage() {
             <span>{activeLeases.length} leases</span>
           </div>
 
-          {/* Focus / Operator Mode Toggle */}
+          {/* Focus / Operator Mode Toggle (persisted kumiro:room-mode, Alt+Shift+O) */}
           <button
             type="button"
+            data-testid="room-mode-toggle"
+            data-room-mode={operatorMode ? "operator" : "focus"}
             aria-pressed={operatorMode}
             aria-label={
               operatorMode
                 ? "Operator mode active, switch to Focus mode"
                 : "Focus mode active, switch to Operator mode"
             }
-            onClick={() => setOperatorMode((v) => !v)}
-            title="Toggle between Focus Mode and Operator Telemetry Mode"
+            onClick={toggleRoomMode}
+            title="Toggle between Focus Mode and Operator Telemetry Mode (Alt+Shift+O)"
             className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
               operatorMode
                 ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
@@ -1304,7 +1430,7 @@ export function RoomPage() {
           className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--k-bg)]"
         >
           {/* Timeline Filter Strip */}
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-surface)]/80 px-3 py-1.5 sm:px-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-[var(--k-border)] bg-[var(--k-surface)]/80 px-3 py-1.5 sm:px-4">
             <div className="flex items-center gap-1 overflow-x-auto">
               {(
                 [
@@ -1329,12 +1455,31 @@ export function RoomPage() {
               ))}
             </div>
             <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-              {operatorMode && (
-                <span className="rounded bg-[var(--k-accent-soft)] px-1.5 py-0.5 font-semibold text-[var(--k-accent)]">
-                  OPERATOR
+              {operatorMode ? (
+                <>
+                  <span
+                    data-testid="operator-mode-badge"
+                    className="rounded bg-[var(--k-accent-soft)] px-1.5 py-0.5 font-semibold text-[var(--k-accent)]"
+                  >
+                    OPERATOR
+                  </span>
+                  <span translate="no" className="notranslate">
+                    seq #{lastSeq}
+                  </span>
+                  {activeLeases.length > 0 && (
+                    <span
+                      translate="no"
+                      className="notranslate hidden rounded border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 sm:inline"
+                    >
+                      {activeLeases[0]?.paths[0] ?? "leased"}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span data-testid="focus-mode-badge" className="text-[11px] font-sans">
+                  Focus Mode
                 </span>
               )}
-              <span>seq #{lastSeq}</span>
             </div>
           </div>
 
@@ -1499,43 +1644,23 @@ export function RoomPage() {
           >
             <div className={operatorMode ? "mx-auto max-w-5xl" : "mx-auto max-w-3xl"}>
               {slashMatches.length > 0 && (
-                <div className="mb-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-1.5 shadow-[var(--k-shadow-float)]">
-                  {slashMatches.map((item) => (
-                    <button
-                      key={item.cmd}
-                      type="button"
-                      onClick={() => {
-                        setMessage(item.cmd);
-                        composerRef.current?.focus();
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
-                    >
-                      <span className="font-mono font-semibold text-[var(--k-accent)]">
-                        {item.cmd.trim()}
-                      </span>
-                      <span className="truncate text-[var(--k-text-muted)]">{item.hint}</span>
-                    </button>
-                  ))}
-                </div>
+                <SlashCommandPopover
+                  items={slashMatches}
+                  activeIndex={boundedMenuIndex}
+                  onHighlight={setMenuActiveIndex}
+                  onSelect={applySlashCommand}
+                  onClose={closeComposerMenu}
+                />
               )}
 
               {mentionMatches.length > 0 && (
-                <div className="mb-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-1.5 shadow-[var(--k-shadow-float)]">
-                  {mentionMatches.map((m) => (
-                    <button
-                      key={m.employee_id}
-                      type="button"
-                      onClick={() => insertMention(m.display_name)}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
-                    >
-                      <AgentBadgeAvatar brandId={resolveAgentBrandId(m.display_name)} size={20} />
-                      <span className="font-medium text-[var(--k-text)]">{m.display_name}</span>
-                      <span className="ml-auto font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                        {presenceMap.get(m.employee_id)?.state ?? "offline"}
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                <AgentMentionPopover
+                  items={mentionMatches}
+                  activeIndex={boundedMenuIndex}
+                  onHighlight={setMenuActiveIndex}
+                  onSelect={(cand) => insertMention(cand.displayName)}
+                  onClose={closeComposerMenu}
+                />
               )}
 
               <div className="flex flex-col gap-2 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 shadow-[var(--k-shadow-xs)] transition-colors focus-within:border-[var(--k-accent)]">
@@ -1543,35 +1668,106 @@ export function RoomPage() {
                   ref={composerRef}
                   rows={2}
                   aria-label="Room message composer"
+                  aria-controls={
+                    activeMenuKind === "slash"
+                      ? "room-slash-listbox"
+                      : activeMenuKind === "mention"
+                        ? "room-mention-listbox"
+                        : undefined
+                  }
+                  aria-activedescendant={
+                    activeMenuKind === "slash" && slashMatches[boundedMenuIndex]
+                      ? `slash-opt-${slashMatches[boundedMenuIndex].id}`
+                      : activeMenuKind === "mention" && mentionMatches[boundedMenuIndex]
+                        ? `mention-opt-${mentionMatches[boundedMenuIndex].id}`
+                        : undefined
+                  }
                   value={message}
-                  onChange={(e) => setMessage(e.target.value)}
+                  onChange={(e) => {
+                    setMessage(e.target.value);
+                    setMenuActiveIndex(0);
+                    setDismissedMenuKey(null);
+                    if (manualComposerMenu) setManualComposerMenu(null);
+                  }}
                   onKeyDown={handleComposerKeyDown}
                   disabled={isPaused || sending}
                   placeholder={
                     isPaused
                       ? "Room is paused. Resume room to send messages."
-                      : "Message room… (Enter to send · Shift+Enter newline · /task · @agent)"
+                      : "Message room… (Type / for structured commands · @ for agents · Enter to send)"
                   }
                   className="max-h-36 min-h-[2.5rem] w-full resize-none bg-transparent text-[13.5px] text-[var(--k-text)] outline-none placeholder:text-[var(--k-text-muted)] disabled:opacity-50"
                 />
-                <div className="flex items-center justify-between border-t border-[var(--k-border-subtle)] pt-2">
-                  <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--k-border-subtle)] pt-2">
+                  <div className="flex flex-wrap items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => setMessage((m) => (m.startsWith("/task ") ? m : `/task ${m}`))}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                      disabled={isPaused || sending}
+                      data-testid="composer-slash-trigger"
+                      aria-expanded={slashMatches.length > 0}
+                      aria-controls={slashMatches.length > 0 ? "room-slash-listbox" : undefined}
+                      onClick={() => {
+                        if (slashMatches.length > 0) {
+                          closeComposerMenu();
+                        } else {
+                          setMenuActiveIndex(0);
+                          setDismissedMenuKey(null);
+                          setManualComposerMenu("slash");
+                        }
+                        composerRef.current?.focus?.();
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-medium transition-colors disabled:opacity-45 ${
+                        slashMatches.length > 0
+                          ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                          : "border-transparent text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                      }`}
                     >
-                      <Terminal className="h-3 w-3" />
-                      /task
+                      <span translate="no" className="notranslate">
+                        &gt;_ /command
+                      </span>
                     </button>
                     <button
                       type="button"
+                      disabled={isPaused || sending}
+                      data-testid="composer-mention-trigger"
+                      aria-expanded={mentionMatches.length > 0}
+                      aria-controls={mentionMatches.length > 0 ? "room-mention-listbox" : undefined}
+                      onClick={() => {
+                        if (mentionMatches.length > 0) {
+                          closeComposerMenu();
+                        } else {
+                          setMenuActiveIndex(0);
+                          setDismissedMenuKey(null);
+                          setManualComposerMenu("mention");
+                        }
+                        composerRef.current?.focus?.();
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-medium transition-colors disabled:opacity-45 ${
+                        mentionMatches.length > 0
+                          ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                          : "border-transparent text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                      }`}
+                    >
+                      <span translate="no" className="notranslate">
+                        @agent
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isPaused || sending}
                       onClick={insertCodeSnippet}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)] disabled:opacity-45"
                     >
                       <Code2 className="h-3 w-3" />
                       Code
                     </button>
+                    <Link
+                      to={`${CONSOLE_URL}/v9-control`}
+                      className="hidden items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-accent)] sm:inline-flex"
+                    >
+                      <ShieldCheck className="h-3 w-3" />
+                      Zero-Trust
+                    </Link>
                   </div>
 
                   <button

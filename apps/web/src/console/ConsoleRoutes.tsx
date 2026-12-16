@@ -35,6 +35,8 @@ const W4PacksPage = lazy(() => import("./W4PacksPage"));
 const W5IntegrationsPage = lazy(() => import("./W5IntegrationsPage"));
 const W5MarketplacePage = lazy(() => import("./W5MarketplacePage"));
 const W7CommercialPage = lazy(() => import("./W7CommercialPage"));
+const V9ControlCenterPage = lazy(() => import("./V9ControlCenterPage"));
+const RoomReplayPage = lazy(() => import("../replay/RoomReplayPage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -94,6 +96,34 @@ export default function ConsoleRoutes() {
           <Route path="audit" element={<AuditPage />} />
           <Route path="billing" element={<BillingPage />} />
           <Route path="settings" element={<SettingsPage />} />
+          <Route
+            path="v9-control"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                    Loading V9 Control Center…
+                  </div>
+                }
+              >
+                <V9ControlCenterPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="replays/:slug"
+            element={
+              <Suspense
+                fallback={
+                  <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                    Loading room replay…
+                  </div>
+                }
+              >
+                <RoomReplayPage inConsole />
+              </Suspense>
+            }
+          />
           <Route
             path="runtime"
             element={

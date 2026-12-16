@@ -1,6 +1,6 @@
 # Kumiro V9 Design System — "Precision Optical Tech-SaaS"
 
-**Version:** `9.5` (Dual-Theme: Optical Alabaster Light & Optical Obsidian Dark)  
+**Version:** `9.6` (Dual-Theme: Optical Alabaster Light & Optical Obsidian Dark + V9-UI-6 Commercial Studios)  
 **Canonical Token Sources:** `packages/brand/src/tokens.css`, `packages/brand/src/tokens.ts`  
 **Contract Compliance:** Default `color-scheme: light` (`:root`) with explicit opt-in `:root[data-theme="dark"]` (`color-scheme: dark`), zero hardcoded color literals outside `packages/brand/src/tokens.{css,ts}`, zero `prefers-color-scheme: dark` media overrides, WCAG 2.1 AA (`>= 4.5:1` text, `>= 3.0:1` UI borders/focus) on both Light and Dark surfaces, `relativeLuminance > 0.88` on Light canvas and `< 0.05` on Dark canvas.
 
@@ -185,3 +185,43 @@ All `<AgentBadgeAvatar />` badges reference CSS variables (`var(--k-agent-*)` / 
 | GitHub Copilot / Grok | `#E2E8F0`            | `#1E293B`                 | `11.87:1` |
 | Windsurf / Kimi       | `#2DD4BF`            | `#062A29`                 | `8.23:1`  |
 | Custom MCP / A2A      | `#C4B5FD`            | `#221545`                 | `9.02:1`  |
+
+---
+
+## 6. Commercial Studios, Public Replay & Control Plane v2 (`V9-UI-6`)
+
+`V9-UI-6` extends the Dual-Theme Optical Alabaster / Optical Obsidian design system across four high-value commercial surfaces while keeping `0` hardcoded color literals outside `packages/brand/src/tokens.{css,ts}` and preserving strict `React.lazy` initial-bundle budgets (`landing <= 204,800 B` gzip, `web <= 358,400 B` gzip):
+
+### 6.1. Smart Room Studio Composer & Progressive Disclosure (`Focus Mode` vs `Operator Mode`)
+
+- **Structured `/` Command Builder (`RoomComposerMenus.tsx`):** Typing `/` at the start of the composer (or clicking `>_ /command`) opens an accessible floating command palette (`role="listbox"`) covering `/assign`, `/handoff`, `/plan`, `/doc`, `/remember`, `/budget`, and `/worktree` with `ArrowUp`/`ArrowDown` navigation, `Enter`/`Tab` structured template insertion, and `Esc` dismissal.
+- **Live `@agent` Mention Picker (`RoomComposerMenus.tsx`):** Typing `@` (or clicking `@agent`) opens a presence-aware agent directory displaying `<AgentBadgeAvatar />`, live status indicators (`online` / `busy` / `offline`), and member roles.
+- **Progressive Disclosure (`room-mode.ts`, `localStorage["kumiro:room-mode"]`):**
+  - Toggleable via the compact Room Header switch, global `Alt+Shift+O` shortcut, or `Cmd+K` Command Palette (`Switch to Operator Mode` / `Switch to Focus Mode`), synchronized across browser tabs.
+  - **`Focus Mode` (Default):** Decluttered collaboration stream optimized for product, design, and operations users — keeps messages, structured tasks, and HITL approval gates prominent while hiding low-level sequence/digest telemetry.
+  - **`Operator Mode`:** Reveals `seq #`, server-emitted short `sha256:` digests, atomic lease globs & TTL telemetry, and auto-expands Glass-Box trace drawers.
+
+### 6.2. Zero-Trust, Passkeys, 4-Tier ABAC Simulator, FinOps & OTel Trace Studio (`/app/v9-control`)
+
+Lazy-loaded via `React.lazy` (`apps/web/src/console/V9ControlCenterPage.tsx`) and backed by typed REST client `apps/web/src/api/v9.ts` with graceful `404 FEATURE_DISABLED` commercial preview cards and explicit error/retry states for transient failures:
+
+1. **Tab 1 — Passkeys & FIDO2 Transaction Step-Up (`/orgs/:orgId/security/webauthn/*`):** Enrolls hardware/platform passkeys via `navigator.credentials.create` (supporting both camelCase WebAuthn JSON and live snake_case options + COSE `-7`/`-8`/`-257` algorithms), revokes keys, and updates `require_for_merge`, `require_for_risky_approval`, and `require_for_critical_spend_cents`.
+2. **Tab 2 — 4-Tier ABAC Policy & Blast-Radius Simulator (`/orgs/:orgId/policies/*`):** Visual composer (`FORBID > ESCALATE_HITL > PERMIT`, `SHADOW_ENFORCE` vs `ENFORCE`), `Agent Capability Sandbox` (`max_data_classification`, `allowed_mcp_tools`, `allowed_repo_path_globs`, `egress_domain_allowlist`, `max_spend_microcents_per_turn`) with explicit `Save Sandbox`, and a **"Run 10,000-Event Dry-Run Simulation"** visualizer comparing `allow_to_deny`, `deny_to_allow`, `escalate_hitl_count`, `unchanged_count`, and `top_affected_actions`.
+3. **Tab 3 — FinOps Microcent Router, Circuit-Breaker & KMS Envelope v2:** Department budget ledgers in microcents (`1 USD = 100,000,000 µ¢`) with `70%` / `90%` model auto-downgrade threshold markers, EWMA & 6-Turn Loop Circuit-Breaker one-click resets, and Per-Org KMS DEK (`enc:v2:`) 90-day rotation controls.
+4. **Tab 4 — OTel GenAI Trace Flamegraph, Rubric Eval Gate & 2-Way Ecosystem:** Interactive `gen_ai.*` waterfall flamegraph with per-span latency (`ms`), token counts, microcent cost, and attribute inspection; Rubric Eval Gate scorecards; Remote OAuth 2.1 PKCE/DPoP MCP Tool Routers; and an interactive 2-Way Figma Spatial Pin canvas linked to Linear issue keys.
+
+### 6.3. Public Room Replay & Viral PLG `1-Click Fork Pack` (`/replay/:slug` & `/app/replays/:slug`)
+
+- Lazy-loaded via `React.lazy` (`apps/web/src/replay/RoomReplayPage.tsx`) on both the public Landing surface and inside Console (automatically omitting nested `<main>` landmarks when embedded in Console).
+- Calls `GET /v1/public/replays/:slug`, rendering honest `"Replay not found or private"` states for unknown slugs and explicit `"Interactive Architecture Preview"` labeling only for `architecture-preview` or in-console feature-flag fallback (zero fabricated customer data).
+- Includes step-by-step playback (`Play`/`Pause`, `1x`/`2x`), timeline scrubbing, `All` / `Agent` / `Diff` / `Approval` filtering, conditional `DLP Scrubbed & SHA-256 Verified` vs `Unscrubbed Replay` cryptographic badges, `<ThemeToggle compact />`, and **`1-Click Fork Pack to Workspace`** (`POST /orgs/:orgId/replays/:slug/fork`).
+
+### 6.4. Platform Admin Control Plane v2 (`apps/admin/src/ControlPlaneV2.tsx`)
+
+Accessible at `/control-plane` under Platform Admin (`adminApi` hitting `/admin/v2/*`, with graceful `404` degradation when `V9_DPOP_MERKLE_ADMIN2_ENABLED=0` and full Light + Dark token parity):
+
+1. **Status, Incidents & Email Outbox (`GET /admin/v2/status-outbox`)**
+2. **DLQ Inspector & Throttled Bulk Replay (`GET /admin/v2/dlq`, `POST /admin/v2/dlq/replay-batch`)**
+3. **Noisy-Neighbor Leaderboard & 1-Click Surgical Throttle (`GET /admin/v2/noisy-neighbors`, `POST /admin/v2/tenants/:orgId/throttle`)**
+4. **RFC 9162 Merkle Audit & Hash-Chain Verifier (`GET /admin/v2/orgs/:orgId/merkle-verify`)**
+5. **Dual-Control Break-Glass (`GET /admin/v2/break-glass`, `POST .../request`, `POST .../:id/countersign`)** enforcing two independent Platform Admins, live 15-minute TTL countdowns, and automatic tamper-evident customer audit receipts.

@@ -317,6 +317,7 @@ export function KeyboardShortcutsModal({
   const rows = [
     ["⌘K / Ctrl+K", "Open command palette"],
     ["Alt+Shift+T", "Toggle Dark / Light theme"],
+    ["Alt+Shift+O", "Toggle Room Focus / Operator mode"],
     ["?", "Show keyboard shortcuts"],
     ["G then R", "Go to active room"],
     ["G then T", "Go to Tasks"],
