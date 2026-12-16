@@ -6,6 +6,8 @@ import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { registerV10KnowledgeGraphRoutes } from "./v10-knowledge-graph";
+import { registerV10TimeTravelBranchingRoutes } from "./v10-time-travel-branching";
 import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -435,4 +437,7 @@ export function registerW2MemorySearchRoutes(app: ApiApp): void {
 
     return c.json({ milestones: res.results ?? [] });
   });
+
+  registerV10TimeTravelBranchingRoutes(app);
+  registerV10KnowledgeGraphRoutes(app);
 }

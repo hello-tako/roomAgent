@@ -9,6 +9,7 @@ import type { Context } from "hono";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { registerV10SwarmOrchestratorRoutes } from "./v10-swarm-orchestrator";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { BUILT_IN_AGENT_CATALOG, type AgentDirectoryProfile } from "./w2-agent-directory";
 import { w2RoomAccess } from "./w2-room-access";
@@ -563,6 +564,7 @@ async function pickTaskPlanCreatorEmployee(
 
 /** Registers Wave W2 DAG planner routes under /orgs/:orgId/rooms/:roomId/dag-plans. */
 export function registerW2DagPlannerRoutes(app: ApiApp): void {
+  registerV10SwarmOrchestratorRoutes(app);
   const flag = requireUltraFlag("W2_DAG_PLANNER_ENABLED");
   app.use("/orgs/:orgId/rooms/:roomId/dag-plans", flag);
   app.use("/orgs/:orgId/rooms/:roomId/dag-plans/*", flag);
