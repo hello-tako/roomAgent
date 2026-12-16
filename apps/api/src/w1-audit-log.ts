@@ -2,6 +2,7 @@ import { createId, isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { registerV10ComplianceSiemWatchdogRoutes } from "./v10-compliance-siem-watchdog";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -600,6 +601,7 @@ async function requireHumanOrgAuditAdmin(
 
 /** Registers W1 immutable hash-chained org audit log routes. */
 export function registerW1AuditRoutes(app: ApiApp): void {
+  registerV10ComplianceSiemWatchdogRoutes(app);
   app.use("/orgs/:orgId/immutable-audit", requireUltraFlag("W1_IMMUTABLE_AUDIT_ENABLED"));
   app.use("/orgs/:orgId/immutable-audit/*", requireUltraFlag("W1_IMMUTABLE_AUDIT_ENABLED"));
 

@@ -3766,6 +3766,22 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         .bind(KMS_SHREDDED_TOMBSTONE, auth.orgId)
         .run()
         .catch(() => undefined),
+      c.env.DB.prepare(
+        `UPDATE v10_commerce_connectors
+         SET signing_secret_enc = ?, api_token_enc = NULL, status = 'paused', updated_at = ?
+         WHERE org_id = ?`,
+      )
+        .bind(KMS_SHREDDED_TOMBSTONE, shreddedAt, auth.orgId)
+        .run()
+        .catch(() => undefined),
+      c.env.DB.prepare(
+        `UPDATE v10_siem_stream_sinks
+         SET signing_secret_enc = ?, auth_secret_enc = NULL, status = 'paused', updated_at = ?
+         WHERE org_id = ?`,
+      )
+        .bind(KMS_SHREDDED_TOMBSTONE, shreddedAt, auth.orgId)
+        .run()
+        .catch(() => undefined),
     ]);
 
     await recordSensitiveAuditIfEnabled(c.env, {

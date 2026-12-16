@@ -12,6 +12,7 @@ import { randomHex } from "./gateway-auth";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { registerV10LiveDomainWorkflowRoutes } from "./v10-live-domain-workflows";
 import { escapeCsvCell, recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
@@ -530,6 +531,7 @@ interface SubmissionRow {
 
 /** Registers Wave W4 domain-pack operational endpoints under `/orgs/:orgId/rooms/:roomId/pack-ops/...`. */
 export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
+  registerV10LiveDomainWorkflowRoutes(app);
   const base = "/orgs/:orgId/rooms/:roomId/pack-ops";
   app.use(`${base}/*`, requireUltraFlag("W4_PACKS_ENGINE_ENABLED"));
   app.use(`${base}/creator/*`, requireUltraFlag("W4_PACK_CREATOR_ENABLED"));
