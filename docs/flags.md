@@ -67,3 +67,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W4_PACK_AGENCY_ENABLED`            | W4  | API Worker           | `"0"`         | Cờ bật riêng gói ngành Agency (Phần D4).                                                                                                       |
 | `W4_PACK_EDUCATION_ENABLED`         | W4  | API Worker           | `"0"`         | Cờ bật riêng gói ngành Education (Phần D4).                                                                                                    |
 | `W4_PACK_LOCALIZATION_ENABLED`      | W4  | API Worker           | `"0"`         | Cờ bật riêng gói ngành Localization mẫu mở rộng (Phần D4).                                                                                     |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |

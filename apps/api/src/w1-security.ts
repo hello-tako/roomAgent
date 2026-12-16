@@ -16,26 +16,205 @@ import {
   verifyDoubleSubmitCsrf,
 } from "./http-principal";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
-import {
-  WebhookKeyMissingError,
-  protectSigningSecret,
-  revealSigningSecret,
-} from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
-type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 500 | 503;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const TOTP_CODE_RE = /^\d{6}$/;
 const RECOVERY_CODE_COUNT = 8;
+const TOTP_MAX_FAILURES = 5;
+const TOTP_LOCKOUT_MS = 15 * 60 * 1000;
+const TOTP_LOCKOUT_WINDOW_KEY = "totp_lockout_v1";
+const TOTP_ENC_PREFIX = "totp:enc:v1:";
 const COOKIE_SESSION_MAX_AGE_SEC = 86_400;
 const COOKIE_SESSION_PREFIX = "cses_";
 const CSRF_PREFIX = "csrf_";
 const DEFAULT_ROTATE_EXPIRES_DAYS = 90;
+
+class TotpEncryptionKeyMissingError extends Error {
+  constructor() {
+    super("TOTP_ENCRYPTION_KEY (>=16 chars) is required.");
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (const b of bytes) {
+    out += b.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function deriveTotpAesKey(env: Env): Promise<CryptoKey> {
+  const rawKey = (env as Env & { TOTP_ENCRYPTION_KEY?: string }).TOTP_ENCRYPTION_KEY?.trim() ?? "";
+  if (rawKey.length < 16) {
+    throw new TotpEncryptionKeyMissingError();
+  }
+  const material = new TextEncoder().encode(`kumiro:w1:totp:v1:${rawKey}`);
+  const digest = await crypto.subtle.digest("SHA-256", material);
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function protectTotpSecret(env: Env, plaintext: string): Promise<string> {
+  const key = await deriveTotpAesKey(env);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const encrypted = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext)),
+  );
+  return `${TOTP_ENC_PREFIX}${bytesToHex(iv)}:${bytesToHex(encrypted)}`;
+}
+
+async function revealTotpSecret(env: Env, stored: string): Promise<string> {
+  const key = await deriveTotpAesKey(env);
+  if (!stored.startsWith(TOTP_ENC_PREFIX)) {
+    throw new TotpEncryptionKeyMissingError();
+  }
+  const rest = stored.slice(TOTP_ENC_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) {
+    throw new Error("Malformed encrypted TOTP factor.");
+  }
+  const iv = hexToBytes(rest.slice(0, sep));
+  const cipher = hexToBytes(rest.slice(sep + 1));
+  if (!iv || iv.length !== 12 || !cipher || cipher.length === 0) {
+    throw new Error("Malformed encrypted TOTP factor.");
+  }
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: iv as BufferSource },
+    key,
+    cipher as BufferSource,
+  );
+  return new TextDecoder().decode(plainBuf);
+}
+
+async function checkTotpUserLockout(
+  db: D1Database,
+  userId: string,
+  nowMs: number = Date.now(),
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  const row = await db
+    .prepare(
+      `SELECT hits, updated_at
+       FROM rate_limit_events
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?
+       LIMIT 1`,
+    )
+    .bind(TOTP_LOCKOUT_WINDOW_KEY, `totp_user:${userId}`)
+    .first<{ hits: number; updated_at: string }>();
+  if (!row) {
+    return { locked: false, retryAfterSeconds: 0 };
+  }
+  const updatedMs = Date.parse(row.updated_at);
+  if (!Number.isFinite(updatedMs) || nowMs - updatedMs >= TOTP_LOCKOUT_MS) {
+    return { locked: false, retryAfterSeconds: 0 };
+  }
+  if (row.hits >= TOTP_MAX_FAILURES) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((updatedMs + TOTP_LOCKOUT_MS - nowMs) / 1000));
+    return { locked: true, retryAfterSeconds };
+  }
+  return { locked: false, retryAfterSeconds: 0 };
+}
+
+async function recordTotpUserFailure(
+  env: Env,
+  orgId: string,
+  userId: string,
+  reason: string,
+  nowMs: number = Date.now(),
+): Promise<{ locked: boolean; retryAfterSeconds: number; attempts: number }> {
+  const scopeId = `totp_user:${userId}`;
+  const nowIso = new Date(nowMs).toISOString();
+  const existing = await env.DB.prepare(
+    `SELECT hits, updated_at
+     FROM rate_limit_events
+     WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?
+     LIMIT 1`,
+  )
+    .bind(TOTP_LOCKOUT_WINDOW_KEY, scopeId)
+    .first<{ hits: number; updated_at: string }>();
+
+  const existingMs = existing ? Date.parse(existing.updated_at) : Number.NaN;
+  const expired =
+    !existing || !Number.isFinite(existingMs) || nowMs - existingMs >= TOTP_LOCKOUT_MS;
+  const nextHits = expired ? 1 : existing.hits + 1;
+  const anchorIso = !expired && existing.hits >= TOTP_MAX_FAILURES ? existing.updated_at : nowIso;
+
+  await env.DB.prepare(
+    `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+     VALUES (?, 'token', ?, ?, ?, ?)
+     ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
+       hits = excluded.hits,
+       blocked_hits = excluded.blocked_hits,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(
+      TOTP_LOCKOUT_WINDOW_KEY,
+      scopeId,
+      nextHits,
+      nextHits >= TOTP_MAX_FAILURES ? 1 : 0,
+      anchorIso,
+    )
+    .run();
+
+  await recordSensitiveAuditIfEnabled(env, {
+    orgId,
+    actorType: "human",
+    actorId: userId,
+    category: "auth.login",
+    action: "totp.failure",
+    targetType: "user",
+    targetId: userId,
+    metadata: { reason, attempts: nextHits },
+  });
+
+  if (nextHits >= TOTP_MAX_FAILURES) {
+    const anchorMs = Date.parse(anchorIso);
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil(((Number.isFinite(anchorMs) ? anchorMs : nowMs) + TOTP_LOCKOUT_MS - nowMs) / 1000),
+    );
+    await recordSensitiveAuditIfEnabled(env, {
+      orgId,
+      actorType: "human",
+      actorId: userId,
+      category: "auth.login",
+      action: "totp.lockout",
+      targetType: "user",
+      targetId: userId,
+      metadata: { reason, attempts: nextHits, retry_after_seconds: retryAfterSeconds },
+    });
+    return { locked: true, retryAfterSeconds, attempts: nextHits };
+  }
+
+  return { locked: false, retryAfterSeconds: 0, attempts: nextHits };
+}
+
+async function clearTotpUserFailures(db: D1Database, userId: string): Promise<void> {
+  await db
+    .prepare(
+      `DELETE FROM rate_limit_events
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+    )
+    .bind(TOTP_LOCKOUT_WINDOW_KEY, `totp_user:${userId}`)
+    .run();
+}
 
 export { extractCookieSessionToken, verifyDoubleSubmitCsrf };
 
@@ -187,7 +366,11 @@ function generateRecoveryCodes(): string[] {
 
 async function resolveHumanBearerGlobal(
   c: Ctx,
-): Promise<{ ok: true; userId: string; orgId: string } | { ok: false; response: Response }> {
+  opts?: { allowTotpPending?: boolean },
+): Promise<
+  | { ok: true; userId: string; orgId: string; sessionId: string | null }
+  | { ok: false; response: Response }
+> {
   const authorization = c.req.header("authorization") ?? "";
   const bearer = authorization.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
 
@@ -205,10 +388,11 @@ async function resolveHumanBearerGlobal(
         ),
       };
     }
+    const sessionTokenHash = await sha256Hex(sessionToken);
     const cookieRow = await c.env.DB.prepare(
       `SELECT org_id FROM human_cookie_sessions WHERE session_id = ? AND revoked_at IS NULL LIMIT 1`,
     )
-      .bind(sessionToken)
+      .bind(sessionTokenHash)
       .first<{ org_id: string }>();
     if (!cookieRow) {
       return {
@@ -237,7 +421,7 @@ async function resolveHumanBearerGlobal(
             : errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid."),
       };
     }
-    return { ok: true, userId: cookiePrincipal.actorId, orgId: cookieRow.org_id };
+    return { ok: true, userId: cookiePrincipal.actorId, orgId: cookieRow.org_id, sessionId: null };
   }
 
   if (!bearer) {
@@ -266,7 +450,7 @@ async function resolveHumanBearerGlobal(
         response: errorJson(c, 403, "NO_PERMISSION", "Human account is required."),
       };
     }
-    return { ok: true, userId: gw.actorId, orgId: gw.orgId };
+    return { ok: true, userId: gw.actorId, orgId: gw.orgId, sessionId: null };
   }
 
   if (!/^hum_[0-9a-f]{64}$/.test(bearer)) {
@@ -293,15 +477,28 @@ async function resolveHumanBearerGlobal(
   const verified = await c.env.ORGANIZATION.getByName(`org:${row.org_id}`).verifyHumanSession({
     orgId: row.org_id,
     token: bearer,
+    allowTotpPending: opts?.allowTotpPending === true,
   });
   if (verified.decision !== "ALLOW" || !verified.userId) {
     return {
       ok: false,
-      response: errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
+      response: errorJson(
+        c,
+        401,
+        verified.reason === "TOTP_REQUIRED" ? "TOTP_REQUIRED" : "SESSION_INVALID",
+        verified.reason === "TOTP_REQUIRED"
+          ? "Two-factor TOTP verification is required for this session."
+          : "Human session is not valid.",
+      ),
     };
   }
 
-  return { ok: true, userId: verified.userId, orgId: row.org_id };
+  return {
+    ok: true,
+    userId: verified.userId,
+    orgId: row.org_id,
+    sessionId: verified.sessionId,
+  };
 }
 
 async function requireHumanForTokens(
@@ -404,17 +601,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       .bind(caller.userId)
       .first<{ display_name: string }>();
 
-    const encKeyMaterial =
-      (c.env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY?.trim() ?? "";
-    if (encKeyMaterial.length < 16) {
-      return errorJson(
-        c,
-        503,
-        "WEBHOOK_ENCRYPTION_KEY_MISSING",
-        "WEBHOOK_ENCRYPTION_KEY (>=16 chars) is required to configure TOTP 2FA.",
-      );
-    }
-
     const secretBytes = new Uint8Array(20);
     crypto.getRandomValues(secretBytes);
     const secretBase32 = base32Encode(secretBytes);
@@ -422,14 +608,19 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     const recoveryHashes = await Promise.all(
       recoveryCodes.map((code) => sha256Hex(normalizeRecoveryCode(code))),
     );
-    const encryptedSecret = await protectSigningSecret(c.env, secretBase32);
-    if (!encryptedSecret.startsWith("enc:v1:")) {
-      return errorJson(
-        c,
-        503,
-        "WEBHOOK_ENCRYPTION_KEY_MISSING",
-        "Refusing unencrypted TOTP factor storage.",
-      );
+    let encryptedSecret: string;
+    try {
+      encryptedSecret = await protectTotpSecret(c.env, secretBase32);
+    } catch (err) {
+      if (err instanceof TotpEncryptionKeyMissingError) {
+        return errorJson(
+          c,
+          503,
+          "TOTP_ENCRYPTION_KEY_MISSING",
+          "TOTP_ENCRYPTION_KEY (>=16 chars) is required to configure TOTP 2FA.",
+        );
+      }
+      throw err;
     }
     const nowIso = new Date().toISOString();
 
@@ -470,8 +661,28 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
     }
-    const caller = await resolveHumanBearerGlobal(c);
+    const caller = await resolveHumanBearerGlobal(c, { allowTotpPending: true });
     if (!caller.ok) return caller.response;
+
+    const lock = await checkTotpUserLockout(c.env.DB, caller.userId);
+    if (lock.locked) {
+      c.header("retry-after", String(lock.retryAfterSeconds));
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: caller.orgId,
+        actorType: "human",
+        actorId: caller.userId,
+        category: "auth.login",
+        action: "totp.locked_reject",
+        targetType: "user",
+        targetId: caller.userId,
+      });
+      return errorJson(
+        c,
+        429,
+        "TOTP_LOCKED",
+        "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+      );
+    }
 
     let body: unknown;
     try {
@@ -482,22 +693,31 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
     }
-    const code =
-      typeof (body as Record<string, unknown>).code === "string"
-        ? ((body as Record<string, unknown>).code as string).trim()
-        : "";
-    if (!TOTP_CODE_RE.test(code)) {
+    const recBody = body as Record<string, unknown>;
+    const code = typeof recBody.code === "string" ? recBody.code.trim() : "";
+    const recoveryCode =
+      typeof recBody.recovery_code === "string" ? recBody.recovery_code.trim() : "";
+    if (!code && !recoveryCode) {
+      return errorJson(
+        c,
+        400,
+        "INVALID_INPUT",
+        "A 6-digit TOTP code or recovery_code is required.",
+      );
+    }
+    if (code && !TOTP_CODE_RE.test(code)) {
       return errorJson(c, 400, "INVALID_INPUT", "A 6-digit TOTP code is required.");
     }
 
     const factor = await c.env.DB.prepare(
-      `SELECT secret_enc, status, verified_at, last_used_step
+      `SELECT secret_enc, recovery_codes_hash_json, status, verified_at, last_used_step
        FROM human_totp_factors
        WHERE user_id = ?`,
     )
       .bind(caller.userId)
       .first<{
         secret_enc: string;
+        recovery_codes_hash_json: string;
         status: string;
         verified_at: string | null;
         last_used_step: number | null;
@@ -510,63 +730,168 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       return errorJson(c, 409, "TOTP_DISABLED", "TOTP factor is disabled; run setup again.");
     }
 
-    let secretBase32: string;
-    try {
-      secretBase32 = await revealSigningSecret(c.env, factor.secret_enc);
-    } catch (err) {
-      if (err instanceof WebhookKeyMissingError) {
-        return errorJson(
-          c,
-          503,
-          "WEBHOOK_ENCRYPTION_KEY_MISSING",
-          "Encryption key is required to read TOTP factor.",
-        );
-      }
-      throw err;
-    }
-
-    const secretBytes = base32Decode(secretBase32);
-    const matchedStep = await findMatchingTotpStep(
-      secretBytes,
-      code,
-      Math.floor(Date.now() / 1000),
-      1,
-    );
-    if (matchedStep === null) {
-      return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
-    }
-
-    if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
-      return errorJson(
-        c,
-        409,
-        "TOTP_REPLAY",
-        "TOTP code has already been used for this time step.",
-      );
-    }
-
     const nowIso = new Date().toISOString();
     const verifiedAt = factor.verified_at ?? nowIso;
-    const updated = await c.env.DB.prepare(
-      `UPDATE human_totp_factors
-       SET status = 'active',
-           verified_at = COALESCE(verified_at, ?),
-           last_used_step = ?,
-           updated_at = ?
-       WHERE user_id = ?
-         AND status IN ('pending', 'active')
-         AND (last_used_step IS NULL OR last_used_step < ?)`,
-    )
-      .bind(verifiedAt, matchedStep, nowIso, caller.userId, matchedStep)
-      .run();
 
-    if ((updated.meta?.changes ?? 0) !== 1) {
-      return errorJson(
-        c,
-        409,
-        "TOTP_REPLAY",
-        "TOTP code has already been used for this time step.",
+    if (code) {
+      let secretBase32: string;
+      try {
+        secretBase32 = await revealTotpSecret(c.env, factor.secret_enc);
+      } catch (err) {
+        if (err instanceof TotpEncryptionKeyMissingError) {
+          return errorJson(
+            c,
+            503,
+            "TOTP_ENCRYPTION_KEY_MISSING",
+            "TOTP_ENCRYPTION_KEY is required to read TOTP factor.",
+          );
+        }
+        throw err;
+      }
+
+      const secretBytes = base32Decode(secretBase32);
+      const matchedStep = await findMatchingTotpStep(
+        secretBytes,
+        code,
+        Math.floor(Date.now() / 1000),
+        1,
       );
+      if (matchedStep === null) {
+        const fail = await recordTotpUserFailure(
+          c.env,
+          caller.orgId,
+          caller.userId,
+          "totp_invalid",
+        );
+        if (fail.locked) {
+          c.header("retry-after", String(fail.retryAfterSeconds));
+          return errorJson(
+            c,
+            429,
+            "TOTP_LOCKED",
+            "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+          );
+        }
+        return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
+      }
+
+      if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
+        await recordSensitiveAuditIfEnabled(c.env, {
+          orgId: caller.orgId,
+          actorType: "human",
+          actorId: caller.userId,
+          category: "auth.login",
+          action: "totp.replay_blocked",
+          targetType: "user",
+          targetId: caller.userId,
+        });
+        return errorJson(
+          c,
+          409,
+          "TOTP_REPLAY",
+          "TOTP code has already been used for this time step.",
+        );
+      }
+
+      const updated = await c.env.DB.prepare(
+        `UPDATE human_totp_factors
+         SET status = 'active',
+             verified_at = COALESCE(verified_at, ?),
+             last_used_step = ?,
+             updated_at = ?
+         WHERE user_id = ?
+           AND status IN ('pending', 'active')
+           AND (last_used_step IS NULL OR last_used_step < ?)`,
+      )
+        .bind(verifiedAt, matchedStep, nowIso, caller.userId, matchedStep)
+        .run();
+
+      if ((updated.meta?.changes ?? 0) !== 1) {
+        await recordSensitiveAuditIfEnabled(c.env, {
+          orgId: caller.orgId,
+          actorType: "human",
+          actorId: caller.userId,
+          category: "auth.login",
+          action: "totp.replay_blocked",
+          targetType: "user",
+          targetId: caller.userId,
+        });
+        return errorJson(
+          c,
+          409,
+          "TOTP_REPLAY",
+          "TOTP code has already been used for this time step.",
+        );
+      }
+    } else {
+      if (factor.status !== "active") {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "Initial TOTP activation requires a 6-digit authenticator code.",
+        );
+      }
+      const normalized = normalizeRecoveryCode(recoveryCode);
+      if (!normalized) {
+        return errorJson(c, 400, "INVALID_INPUT", "Valid recovery_code is required.");
+      }
+      let hashes: string[] = [];
+      try {
+        const parsedHashes: unknown = JSON.parse(factor.recovery_codes_hash_json);
+        if (Array.isArray(parsedHashes)) {
+          hashes = parsedHashes.filter((item): item is string => typeof item === "string");
+        }
+      } catch {
+        hashes = [];
+      }
+      const candidateHash = await sha256Hex(normalized);
+      let matchIdx = -1;
+      for (let i = 0; i < hashes.length; i += 1) {
+        if (sameSecret(hashes[i]!, candidateHash) && matchIdx === -1) {
+          matchIdx = i;
+        }
+      }
+      if (matchIdx === -1) {
+        const fail = await recordTotpUserFailure(
+          c.env,
+          caller.orgId,
+          caller.userId,
+          "recovery_invalid",
+        );
+        if (fail.locked) {
+          c.header("retry-after", String(fail.retryAfterSeconds));
+          return errorJson(
+            c,
+            429,
+            "TOTP_LOCKED",
+            "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+          );
+        }
+        return errorJson(c, 401, "RECOVERY_CODE_INVALID", "Invalid or already used recovery code.");
+      }
+      const remaining = hashes.filter((_, idx) => idx !== matchIdx);
+      const updated = await c.env.DB.prepare(
+        `UPDATE human_totp_factors
+         SET recovery_codes_hash_json = ?, updated_at = ?
+         WHERE user_id = ?
+           AND status = 'active'
+           AND recovery_codes_hash_json = ?`,
+      )
+        .bind(JSON.stringify(remaining), nowIso, caller.userId, factor.recovery_codes_hash_json)
+        .run();
+      if ((updated.meta?.changes ?? 0) !== 1) {
+        return errorJson(c, 409, "RECOVERY_CODE_ALREADY_USED", "Recovery code was already used.");
+      }
+    }
+
+    await clearTotpUserFailures(c.env.DB, caller.userId);
+    if (caller.sessionId) {
+      await c.env.ORGANIZATION.getByName(`org:${caller.orgId}`).markHumanSessionTotpVerified({
+        orgId: caller.orgId,
+        sessionId: caller.sessionId,
+        userId: caller.userId,
+      });
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {
@@ -574,7 +899,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       actorType: "human",
       actorId: caller.userId,
       category: "auth.login",
-      action: "totp.verify",
+      action: code ? "totp.verify" : "totp.recovery_verify",
       targetType: "user",
       targetId: caller.userId,
     });
@@ -595,7 +920,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
     }
-    const caller = await resolveHumanBearerGlobal(c);
+    const caller = await resolveHumanBearerGlobal(c, { allowTotpPending: true });
     if (!caller.ok) return caller.response;
 
     const factor = await c.env.DB.prepare(
@@ -619,8 +944,28 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
     }
-    const caller = await resolveHumanBearerGlobal(c);
+    const caller = await resolveHumanBearerGlobal(c, { allowTotpPending: true });
     if (!caller.ok) return caller.response;
+
+    const lock = await checkTotpUserLockout(c.env.DB, caller.userId);
+    if (lock.locked) {
+      c.header("retry-after", String(lock.retryAfterSeconds));
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: caller.orgId,
+        actorType: "human",
+        actorId: caller.userId,
+        category: "auth.login",
+        action: "totp.locked_reject",
+        targetType: "user",
+        targetId: caller.userId,
+      });
+      return errorJson(
+        c,
+        429,
+        "TOTP_LOCKED",
+        "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+      );
+    }
 
     let body: unknown;
     try {
@@ -670,14 +1015,14 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (totpCode) {
       let secretBase32: string;
       try {
-        secretBase32 = await revealSigningSecret(c.env, factor.secret_enc);
+        secretBase32 = await revealTotpSecret(c.env, factor.secret_enc);
       } catch (err) {
-        if (err instanceof WebhookKeyMissingError) {
+        if (err instanceof TotpEncryptionKeyMissingError) {
           return errorJson(
             c,
             503,
-            "WEBHOOK_ENCRYPTION_KEY_MISSING",
-            "Encryption key is required to read TOTP factor.",
+            "TOTP_ENCRYPTION_KEY_MISSING",
+            "TOTP_ENCRYPTION_KEY is required to read TOTP factor.",
           );
         }
         throw err;
@@ -690,9 +1035,33 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         1,
       );
       if (matchedStep === null) {
+        const fail = await recordTotpUserFailure(
+          c.env,
+          caller.orgId,
+          caller.userId,
+          "totp_disable_invalid",
+        );
+        if (fail.locked) {
+          c.header("retry-after", String(fail.retryAfterSeconds));
+          return errorJson(
+            c,
+            429,
+            "TOTP_LOCKED",
+            "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+          );
+        }
         return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
       }
       if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
+        await recordSensitiveAuditIfEnabled(c.env, {
+          orgId: caller.orgId,
+          actorType: "human",
+          actorId: caller.userId,
+          category: "auth.login",
+          action: "totp.replay_blocked",
+          targetType: "user",
+          targetId: caller.userId,
+        });
         return errorJson(c, 409, "TOTP_REPLAY", "TOTP code has already been used.");
       }
 
@@ -732,6 +1101,21 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         }
       }
       if (matchIdx === -1) {
+        const fail = await recordTotpUserFailure(
+          c.env,
+          caller.orgId,
+          caller.userId,
+          "recovery_disable_invalid",
+        );
+        if (fail.locked) {
+          c.header("retry-after", String(fail.retryAfterSeconds));
+          return errorJson(
+            c,
+            429,
+            "TOTP_LOCKED",
+            "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+          );
+        }
         return errorJson(c, 401, "RECOVERY_CODE_INVALID", "Invalid or already used recovery code.");
       }
 
@@ -751,6 +1135,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }
     }
 
+    await clearTotpUserFailures(c.env.DB, caller.userId);
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: caller.orgId,
       actorType: "human",
@@ -1002,12 +1387,14 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       return errorJson(c, 404, "NOT_FOUND", "Organization was not found.");
     }
 
+    const authHeader = c.req.header("authorization");
     const principal = await resolveHttpPrincipal(
       c.env,
       orgId,
-      c.req.header("authorization"),
+      authHeader,
       c.req.header("x-employee-id"),
       "",
+      { allowTotpPending: true },
     );
     if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
       const status: ErrorStatus =
@@ -1041,6 +1428,26 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }>();
 
     if (activeFactor) {
+      const lock = await checkTotpUserLockout(c.env.DB, principal.actorId);
+      if (lock.locked) {
+        c.header("retry-after", String(lock.retryAfterSeconds));
+        await recordSensitiveAuditIfEnabled(c.env, {
+          orgId,
+          actorType: "human",
+          actorId: principal.actorId,
+          category: "auth.login",
+          action: "totp.locked_reject",
+          targetType: "user",
+          targetId: principal.actorId,
+        });
+        return errorJson(
+          c,
+          429,
+          "TOTP_LOCKED",
+          "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+        );
+      }
+
       let totpCode = "";
       let recoveryCode = "";
       const rawBody = await c.req.text().catch(() => "");
@@ -1076,18 +1483,33 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       const factorNowIso = new Date().toISOString();
       if (totpCode) {
         if (!TOTP_CODE_RE.test(totpCode)) {
+          const fail = await recordTotpUserFailure(
+            c.env,
+            orgId,
+            principal.actorId,
+            "cookie_totp_format",
+          );
+          if (fail.locked) {
+            c.header("retry-after", String(fail.retryAfterSeconds));
+            return errorJson(
+              c,
+              429,
+              "TOTP_LOCKED",
+              "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+            );
+          }
           return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
         }
         let secretBase32: string;
         try {
-          secretBase32 = await revealSigningSecret(c.env, activeFactor.secret_enc);
+          secretBase32 = await revealTotpSecret(c.env, activeFactor.secret_enc);
         } catch (err) {
-          if (err instanceof WebhookKeyMissingError) {
+          if (err instanceof TotpEncryptionKeyMissingError) {
             return errorJson(
               c,
               503,
-              "WEBHOOK_ENCRYPTION_KEY_MISSING",
-              "Encryption key is required to read TOTP factor.",
+              "TOTP_ENCRYPTION_KEY_MISSING",
+              "TOTP_ENCRYPTION_KEY is required to read TOTP factor.",
             );
           }
           throw err;
@@ -1098,10 +1520,34 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
           Math.floor(Date.now() / 1000),
           1,
         );
-        if (
-          matchedStep === null ||
-          (activeFactor.last_used_step !== null && matchedStep <= activeFactor.last_used_step)
-        ) {
+        if (matchedStep === null) {
+          const fail = await recordTotpUserFailure(
+            c.env,
+            orgId,
+            principal.actorId,
+            "cookie_totp_invalid",
+          );
+          if (fail.locked) {
+            c.header("retry-after", String(fail.retryAfterSeconds));
+            return errorJson(
+              c,
+              429,
+              "TOTP_LOCKED",
+              "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+            );
+          }
+          return errorJson(c, 401, "TOTP_INVALID", "Invalid or replayed TOTP verification code.");
+        }
+        if (activeFactor.last_used_step !== null && matchedStep <= activeFactor.last_used_step) {
+          await recordSensitiveAuditIfEnabled(c.env, {
+            orgId,
+            actorType: "human",
+            actorId: principal.actorId,
+            category: "auth.login",
+            action: "totp.replay_blocked",
+            targetType: "user",
+            targetId: principal.actorId,
+          });
           return errorJson(c, 401, "TOTP_INVALID", "Invalid or replayed TOTP verification code.");
         }
         const stepUpdate = await c.env.DB.prepare(
@@ -1138,6 +1584,21 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
           }
         }
         if (matchIdx === -1) {
+          const fail = await recordTotpUserFailure(
+            c.env,
+            orgId,
+            principal.actorId,
+            "cookie_recovery_invalid",
+          );
+          if (fail.locked) {
+            c.header("retry-after", String(fail.retryAfterSeconds));
+            return errorJson(
+              c,
+              429,
+              "TOTP_LOCKED",
+              "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+            );
+          }
           return errorJson(c, 401, "TOTP_INVALID", "Invalid or already used recovery code.");
         }
         const remaining = hashes.filter((_, idx) => idx !== matchIdx);
@@ -1159,16 +1620,35 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
           return errorJson(c, 401, "TOTP_INVALID", "Recovery code was already used.");
         }
       }
+
+      await clearTotpUserFailures(c.env.DB, principal.actorId);
+      const rawBearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (/^hum_[0-9a-f]{64}$/.test(rawBearer)) {
+        const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+        const verifiedBearer = await orgStub.verifyHumanSession({
+          orgId,
+          token: rawBearer,
+          allowTotpPending: true,
+        });
+        if (verifiedBearer.decision === "ALLOW" && verifiedBearer.sessionId) {
+          await orgStub.markHumanSessionTotpVerified({
+            orgId,
+            sessionId: verifiedBearer.sessionId,
+            userId: principal.actorId,
+          });
+        }
+      }
     }
 
-    const prevSessionId = extractCookieSessionToken(c.req.header("cookie"));
+    const prevSessionToken = extractCookieSessionToken(c.req.header("cookie"));
     let rotatedFromId: string | null = null;
-    if (prevSessionId) {
+    if (prevSessionToken) {
+      const prevSessionHash = await sha256Hex(prevSessionToken);
       const prevRow = await c.env.DB.prepare(
         `SELECT session_id FROM human_cookie_sessions
          WHERE session_id = ? AND org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       )
-        .bind(prevSessionId, orgId, principal.actorId)
+        .bind(prevSessionHash, orgId, principal.actorId)
         .first<{ session_id: string }>();
       if (prevRow) {
         rotatedFromId = prevRow.session_id;
@@ -1176,6 +1656,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     }
 
     const sessionToken = `${COOKIE_SESSION_PREFIX}${randomHex(24)}`;
+    const sessionTokenHash = await sha256Hex(sessionToken);
     const csrfToken = `${CSRF_PREFIX}${randomHex(24)}`;
     const csrfTokenHash = await sha256Hex(csrfToken);
     const nowIso = new Date().toISOString();
@@ -1195,7 +1676,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         `INSERT INTO human_cookie_sessions (
            session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at
          ) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-      ).bind(sessionToken, orgId, principal.actorId, csrfTokenHash, rotatedFromId, nowIso),
+      ).bind(sessionTokenHash, orgId, principal.actorId, csrfTokenHash, rotatedFromId, nowIso),
     );
     await c.env.DB.batch(stmts);
 
@@ -1206,7 +1687,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       category: "auth.login",
       action: "human_session.cookie_issue",
       targetType: "session",
-      targetId: sessionToken.slice(0, 12),
+      targetId: sessionTokenHash.slice(0, 12),
       metadata: { rotated: Boolean(rotatedFromId) },
     });
 
@@ -1221,7 +1702,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       `${CSRF_COOKIE_NAME}=${csrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${COOKIE_SESSION_MAX_AGE_SEC}`,
       { append: true },
     );
-    return c.json({ ok: true, session_id: sessionToken, csrf_token: csrfToken }, 200);
+    return c.json({ ok: true, csrf_token: csrfToken }, 200);
   });
 
   app.get("/orgs/:orgId/human-sessions/cookie", async (c) => {
@@ -1301,16 +1782,18 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }
     }
 
+    const sessionTokenHash = sessionToken ? await sha256Hex(sessionToken) : null;
+
     if (hasCookieCredentials || headerCsrf !== undefined) {
       if (!verifyDoubleSubmitCsrf(cookieHeader, headerCsrf)) {
         appendClearCookies();
         return errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.");
       }
-      if (sessionToken) {
+      if (sessionTokenHash) {
         const cookieRow = await c.env.DB.prepare(
           `SELECT csrf_token_hash FROM human_cookie_sessions WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
         )
-          .bind(orgId, sessionToken)
+          .bind(orgId, sessionTokenHash)
           .first<{ csrf_token_hash: string }>();
         if (cookieRow) {
           const headerHash = await sha256Hex((headerCsrf ?? "").trim());
@@ -1322,13 +1805,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }
     }
 
-    if (sessionToken) {
+    if (sessionTokenHash) {
       await c.env.DB.prepare(
         `UPDATE human_cookie_sessions
          SET revoked_at = ?
          WHERE org_id = ? AND session_id = ? AND revoked_at IS NULL`,
       )
-        .bind(nowIso, orgId, sessionToken)
+        .bind(nowIso, orgId, sessionTokenHash)
         .run();
     }
 
