@@ -9,6 +9,9 @@ import {
   computeMerkleInclusionProof,
   computeMerkleLeafHashHex,
   computeMerkleTreeHeadHex,
+  getActiveBreakGlassSession,
+  normalizeDpopHtu,
+  verifyDpopProofJwt,
   verifyMerkleInclusionProof,
   verifyMerkleSthEd25519Signature,
   type EcP256PublicJwk,
@@ -1809,5 +1812,479 @@ describe("Wave N4-C: RFC 9449 DPoP + Ephemeral Task Tokens, RFC 9162 Merkle WORM
       .bind(org.id)
       .first<{ n: number }>();
     expect(auditCount?.n).toBe(7);
+  });
+
+  it("[HIGH-06], [MED-02], [MED-04], [LOW-01..03] enforces live surgical tenant throttle, 4-tier ABAC mint attenuation & live lease/actor verification, Merkle key pinning & prod/staging fail-closed & non-null R2 WORM, DPoP jti pruning, RFC 3986 htu normalization, and stale pending break-glass expiry", async () => {
+    await seedPlatformAdmins();
+    const fx = await setupTaskRoomFixture("N4-C Audit Remediation Suite", ["apps/api/src/**"]);
+    const dpopKey = await generateDpopKeyPair();
+
+    const edPairA = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const pkcs8KeyA = bytesToBase64(
+      new Uint8Array((await crypto.subtle.exportKey("pkcs8", edPairA.privateKey)) as ArrayBuffer),
+    );
+    const edPairB = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const pkcs8KeyB = bytesToBase64(
+      new Uint8Array((await crypto.subtle.exportKey("pkcs8", edPairB.privateKey)) as ArrayBuffer),
+    );
+
+    const activeEnv = n4cEnv({
+      V9_ABAC_SIMULATOR_ENABLED: "1",
+      MERKLE_SIGNING_KEY_PKCS8_B64: pkcs8KeyA,
+    });
+
+    onTestFinished(async () => {
+      await env.DB.prepare(`DELETE FROM v9_abac_policies WHERE org_id = ?`).bind(fx.org.id).run();
+      await env.DB.prepare(`DELETE FROM departments WHERE org_id = ?`)
+        .bind(fx.org.id)
+        .run()
+        .catch(() => undefined);
+      await env.DB.prepare(`DELETE FROM platform_rate_window WHERE bucket = ?`)
+        .bind(`v9_admin_throttle:${fx.org.id}`)
+        .run()
+        .catch(() => undefined);
+      await env.ARTIFACTS.delete(`audit-worm/${fx.org.id}/sth-1.json`).catch(() => undefined);
+    });
+
+    // -------------------------------------------------------------------------
+    // 1. [LOW-02] RFC 3986 §6.2.2.2 unreserved percent-encoding normalization
+    // -------------------------------------------------------------------------
+    expect(
+      normalizeDpopHtu(
+        "https://api.kumiro.test/orgs/%6Frg_1/%7Eagent/%41%5a%61%7a%30%39%2d%2e%5f%7e/keep%2fslash?x=1#frag",
+      ),
+    ).toBe("https://api.kumiro.test/orgs/org_1/~agent/AZaz09-._~/keep%2Fslash");
+
+    // -------------------------------------------------------------------------
+    // 2. [LOW-01] Opportunistic pruning of expired v9_dpop_jti_replays rows
+    // -------------------------------------------------------------------------
+    const staleJtiHash = await sha256Hex(`${fx.org.id}:expired_jti_seed`);
+    await env.DB.prepare(
+      `INSERT INTO v9_dpop_jti_replays (jti_hash, org_id, expires_at)
+       VALUES (?, ?, ?)`,
+    )
+      .bind(staleJtiHash, fx.org.id, new Date(Date.now() - 60_000).toISOString())
+      .run();
+
+    const pruneProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      headerJwk: { ...dpopKey.publicJwk },
+      htm: "POST",
+      htu: "https://api.kumiro.test/orgs/%6Frg_1/~check",
+    });
+    const pruneVerify = await verifyDpopProofJwt({
+      dpopJwt: pruneProof,
+      expectedMethod: "POST",
+      expectedUrl: "https://api.kumiro.test/orgs/org_1/%7Echeck?query=strip",
+      db: env.DB,
+      orgId: fx.org.id,
+    });
+    expect(pruneVerify.ok).toBe(true);
+
+    const remainingExpired = await env.DB.prepare(
+      `SELECT jti_hash FROM v9_dpop_jti_replays WHERE jti_hash = ?`,
+    )
+      .bind(staleJtiHash)
+      .first<{ jti_hash: string }>();
+    expect(remainingExpired).toBeNull();
+
+    // -------------------------------------------------------------------------
+    // 3. [HIGH-06] Part 1: Live surgical tenant throttle enforcement + cache clear
+    // -------------------------------------------------------------------------
+    const setThrottleRes = await worker.fetch(
+      new Request(`https://api.kumiro.test/admin/v2/tenants/${fx.org.id}/throttle`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": admin1Jwt,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          max_rpm: 2,
+          ttl_minutes: 10,
+          reason: "Surgical noisy neighbor cap test",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(setThrottleRes.status).toBe(200);
+
+    const tenantUrl = `https://api.kumiro.test/orgs/${fx.org.id}/audit/merkle/checkpoints`;
+    const req1 = await worker.fetch(
+      new Request(tenantUrl, { headers: { authorization: `Bearer ${fx.ownerToken}` } }),
+      activeEnv,
+      ctx,
+    );
+    expect(req1.status).toBe(200);
+
+    const req2 = await worker.fetch(
+      new Request(tenantUrl, { headers: { authorization: `Bearer ${fx.ownerToken}` } }),
+      activeEnv,
+      ctx,
+    );
+    expect(req2.status).toBe(200);
+
+    const req3 = await worker.fetch(
+      new Request(tenantUrl, { headers: { authorization: `Bearer ${fx.ownerToken}` } }),
+      activeEnv,
+      ctx,
+    );
+    expect(req3.status).toBe(429);
+    expect(req3.headers.get("retry-after")).toBe("60");
+    expect(((await req3.json()) as { error: { code: string } }).error.code).toBe("RATE_LIMITED");
+
+    // Clearing throttle immediately invalidates isolate cache and unblocks traffic
+    const clearRes = await worker.fetch(
+      new Request(`https://api.kumiro.test/admin/v2/tenants/${fx.org.id}/throttle`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": admin1Jwt,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          clear: true,
+          reason: "Tenant traffic normalized",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(clearRes.status).toBe(200);
+
+    const req4 = await worker.fetch(
+      new Request(tenantUrl, { headers: { authorization: `Bearer ${fx.ownerToken}` } }),
+      activeEnv,
+      ctx,
+    );
+    expect(req4.status).toBe(200);
+
+    // -------------------------------------------------------------------------
+    // 4. [MED-02] Mint-time 4-Tier ABAC attenuation (department hierarchy + wildcards + conditions + ESCALATE_HITL)
+    //    AND verification-time live TaskDO lease & employee/membership/task checks
+    // -------------------------------------------------------------------------
+    const parentDeptId = `dept_${"1".repeat(32)}`;
+    const childDeptId = `dept_${"2".repeat(32)}`;
+    const nowIso = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO departments (id, org_id, name, parent_department_id, created_at)
+         VALUES (?, ?, 'Parent Eng', NULL, ?)`,
+      ).bind(parentDeptId, fx.org.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO departments (id, org_id, name, parent_department_id, created_at)
+         VALUES (?, ?, 'Child Platform', ?, ?)`,
+      ).bind(childDeptId, fx.org.id, parentDeptId, nowIso),
+      env.DB.prepare(`UPDATE rooms SET department_id = ? WHERE org_id = ? AND id = ?`).bind(
+        childDeptId,
+        fx.org.id,
+        fx.room.id,
+      ),
+      // Ancestor department FORBID using wildcard action 'artifact.*' AND non-empty conditions_json
+      env.DB.prepare(
+        `INSERT INTO v9_abac_policies (
+           id, org_id, scope_tier, department_id, name, effect, enforcement_mode,
+           actions_json, conditions_json, priority, created_by, created_at, updated_at
+         ) VALUES (?, ?, 'department', ?, 'Parent Dept Block Artifact Writes', 'FORBID', 'ENFORCE',
+                   '["artifact.*"]', '{"actor_type":"employee"}', 10, ?, ?, ?)`,
+      ).bind(
+        `v9ap_${"3".repeat(32)}`,
+        fx.org.id,
+        parentDeptId,
+        fx.org.createdByUserId,
+        nowIso,
+        nowIso,
+      ),
+      // Room ESCALATE_HITL on task.accept (unapproved at mint time -> must be stripped!)
+      env.DB.prepare(
+        `INSERT INTO v9_abac_policies (
+           id, org_id, scope_tier, room_id, name, effect, enforcement_mode,
+           actions_json, conditions_json, priority, created_by, created_at, updated_at
+         ) VALUES (?, ?, 'room', ?, 'Escalate Task Accept', 'ESCALATE_HITL', 'ENFORCE',
+                   '["task.accept"]', '{}', 20, ?, ?, ?)`,
+      ).bind(
+        `v9ap_${"4".repeat(32)}`,
+        fx.org.id,
+        fx.room.id,
+        fx.org.createdByUserId,
+        nowIso,
+        nowIso,
+      ),
+    ]);
+
+    const mintUrl = `https://api.kumiro.test/orgs/${fx.org.id}/rooms/${fx.room.id}/tasks/${fx.taskId}/ephemeral-token`;
+    const verifyUrl = `${mintUrl}/verify`;
+
+    const abacMintRes = await worker.fetch(
+      new Request(mintUrl, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${fx.ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          employee_id: fx.agent.id,
+          ttl_seconds: 300,
+          dpop_jkt: dpopKey.jkt,
+          scopes: ["room.read", "room.message.send", "artifact.modify", "task.accept"],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(abacMintRes.status).toBe(201);
+    const abacMinted = (await abacMintRes.json()) as {
+      token: string;
+      attenuated_scopes: string[];
+      lease_globs: string[];
+    };
+    // Both 'artifact.modify' (ancestor dept wildcard+condition FORBID) and 'task.accept' (unapproved ESCALATE_HITL) stripped!
+    expect(abacMinted.attenuated_scopes).toEqual(["room.read", "room.message.send"]);
+    expect(abacMinted.lease_globs).toEqual(["apps/api/src/**"]);
+
+    // Verify repo_path succeeds while TaskDO lease is active
+    const preReleaseProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      headerJwk: { ...dpopKey.publicJwk },
+      htm: "POST",
+      htu: verifyUrl,
+      accessToken: abacMinted.token,
+    });
+    const preReleaseRes = await worker.fetch(
+      new Request(verifyUrl, {
+        method: "POST",
+        headers: {
+          authorization: `DPoP ${abacMinted.token}`,
+          dpop: preReleaseProof,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          scope: "room.message.send",
+          repo_path: "apps/api/src/index.ts",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(preReleaseRes.status).toBe(200);
+
+    // Release active lease in TaskDO -> live re-check immediately revokes path access (403 SCOPE_ATTENUATED_DENIED)!
+    const listedLeases = await taskStub(fx.org.id).listLeases({
+      orgId: fx.org.id,
+      employeeId: fx.agent.id,
+      roomId: fx.room.id,
+      onlyMine: true,
+    });
+    expect(listedLeases.decision).toBe("ALLOW");
+    expect(listedLeases.leases.length).toBeGreaterThan(0);
+    for (const l of listedLeases.leases) {
+      await taskStub(fx.org.id).releaseLease({
+        orgId: fx.org.id,
+        employeeId: fx.agent.id,
+        leaseId: l.leaseId,
+        idempotencyKey: `rel_${crypto.randomUUID().slice(0, 12)}`,
+      });
+    }
+
+    const postReleaseProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      headerJwk: { ...dpopKey.publicJwk },
+      htm: "POST",
+      htu: verifyUrl,
+      accessToken: abacMinted.token,
+    });
+    const postReleaseRes = await worker.fetch(
+      new Request(verifyUrl, {
+        method: "POST",
+        headers: {
+          authorization: `DPoP ${abacMinted.token}`,
+          dpop: postReleaseProof,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          scope: "room.message.send",
+          repo_path: "apps/api/src/index.ts",
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(postReleaseRes.status).toBe(403);
+    expect(((await postReleaseRes.json()) as { error: { code: string } }).error.code).toBe(
+      "SCOPE_ATTENUATED_DENIED",
+    );
+
+    // Suspend employee in D1 -> even non-path read scope verification immediately denies with 403 SCOPE_ATTENUATED_DENIED!
+    await env.DB.prepare(`UPDATE employees SET status = 'suspended' WHERE org_id = ? AND id = ?`)
+      .bind(fx.org.id, fx.agent.id)
+      .run();
+
+    const suspendedProof = await signDpopProof({
+      privateKey: dpopKey.privateKey,
+      headerJwk: { ...dpopKey.publicJwk },
+      htm: "POST",
+      htu: verifyUrl,
+      accessToken: abacMinted.token,
+    });
+    const suspendedRes = await worker.fetch(
+      new Request(verifyUrl, {
+        method: "POST",
+        headers: {
+          authorization: `DPoP ${abacMinted.token}`,
+          dpop: suspendedProof,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ scope: "room.read" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(suspendedRes.status).toBe(403);
+    expect(((await suspendedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "SCOPE_ATTENUATED_DENIED",
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. [MED-04] Merkle staging/prod fail-closed (503 MERKLE_SIGNING_KEY_UNCONFIGURED),
+    //    pinned key substitution detection, and non-null R2 WORM enforcement
+    // -------------------------------------------------------------------------
+    for (const strictStage of ["production", "staging"]) {
+      const unconfiguredProdEnv = n4cEnv({
+        ENVIRONMENT: strictStage,
+        MERKLE_SIGNING_KEY_PKCS8_B64: "",
+      });
+      const failClosedRes = await worker.fetch(
+        new Request(`https://api.kumiro.test/orgs/${fx.org.id}/audit/merkle/checkpoint`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${fx.ownerToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({}),
+        }),
+        unconfiguredProdEnv,
+        ctx,
+      );
+      expect(failClosedRes.status).toBe(503);
+      expect(((await failClosedRes.json()) as { error: { code: string } }).error.code).toBe(
+        "MERKLE_SIGNING_KEY_UNCONFIGURED",
+      );
+    }
+
+    // Create valid checkpoint signed by Key A (note: mint audit event already exists in org_immutable_audit_logs)
+    const cpKeyARes = await worker.fetch(
+      new Request(`https://api.kumiro.test/orgs/${fx.org.id}/audit/merkle/checkpoint`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${fx.ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(cpKeyARes.status).toBe(201);
+    const cpKeyA = (await cpKeyARes.json()) as { checkpoint: { id: string; tree_size: number } };
+
+    // Verify under rotated/different pinned Worker Key B -> detects D1 ed25519_pub_b64 mismatch against pinned key!
+    const keyBMismatchEnv = n4cEnv({ MERKLE_SIGNING_KEY_PKCS8_B64: pkcs8KeyB });
+    const proofKeyMismatch = await worker.fetch(
+      new Request(`https://api.kumiro.test/orgs/${fx.org.id}/audit/merkle/proof/1`, {
+        headers: { authorization: `Bearer ${fx.ownerToken}` },
+      }),
+      keyBMismatchEnv,
+      ctx,
+    );
+    expect(proofKeyMismatch.status).toBe(200);
+    expect(((await proofKeyMismatch.json()) as { verified: boolean }).verified).toBe(false);
+
+    const adminKeyMismatch = await worker.fetch(
+      new Request(`https://api.kumiro.test/admin/v2/orgs/${fx.org.id}/merkle-verify`, {
+        headers: { "cf-access-jwt-assertion": admin1Jwt },
+      }),
+      keyBMismatchEnv,
+      ctx,
+    );
+    expect(adminKeyMismatch.status).toBe(200);
+    const adminKeyMismatchBody = (await adminKeyMismatch.json()) as {
+      verified: boolean;
+      merkle_checkpoint: { sth_signature_valid: boolean };
+    };
+    expect(adminKeyMismatchBody.verified).toBe(false);
+    expect(adminKeyMismatchBody.merkle_checkpoint.sth_signature_valid).toBe(false);
+
+    // Nullifying r2_worm_key in D1 CANNOT bypass R2 WORM verification when ARTIFACTS bucket is bound!
+    await env.DB.prepare(`UPDATE v9_audit_merkle_checkpoints SET r2_worm_key = NULL WHERE id = ?`)
+      .bind(cpKeyA.checkpoint.id)
+      .run();
+
+    const adminNullWorm = await worker.fetch(
+      new Request(`https://api.kumiro.test/admin/v2/orgs/${fx.org.id}/merkle-verify`, {
+        headers: { "cf-access-jwt-assertion": admin1Jwt },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(adminNullWorm.status).toBe(200);
+    const adminNullWormBody = (await adminNullWorm.json()) as {
+      verified: boolean;
+      merkle_checkpoint: { r2_worm_present: boolean; r2_worm_verified: boolean };
+    };
+    expect(adminNullWormBody.verified).toBe(false);
+    expect(adminNullWormBody.merkle_checkpoint.r2_worm_present).toBe(false);
+    expect(adminNullWormBody.merkle_checkpoint.r2_worm_verified).toBe(false);
+
+    // -------------------------------------------------------------------------
+    // 6. [LOW-03] Stale pending_countersign (>15 min) break-glass session expires automatically
+    // -------------------------------------------------------------------------
+    const staleBgId = `bgs_${"9".repeat(32)}`;
+    const sixteenMinAgoIso = new Date(Date.now() - 16 * 60_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO v9_admin_break_glass_sessions (
+         id, org_id, reason, scope, requested_by_admin, countersigned_by_admin,
+         status, customer_audit_receipt_id, expires_at, created_at, activated_at
+       ) VALUES (?, ?, 'Stale un-countersigned request test', 'metadata_inspect', ?, NULL, 'pending_countersign', NULL, NULL, ?, NULL)`,
+    )
+      .bind(staleBgId, fx.org.id, ADMIN1_EMAIL, sixteenMinAgoIso)
+      .run();
+
+    const lateCountersignRes = await worker.fetch(
+      new Request(`https://api.kumiro.test/admin/v2/break-glass/${staleBgId}/countersign`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": admin2Jwt,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(lateCountersignRes.status).toBe(409);
+    expect(((await lateCountersignRes.json()) as { error: { code: string } }).error.code).toBe(
+      "INVALID_SESSION_STATE",
+    );
+
+    const activeBg = await getActiveBreakGlassSession(env.DB, fx.org.id);
+    expect(activeBg).toBeNull();
+
+    const listStaleBg = await worker.fetch(
+      new Request(`https://api.kumiro.test/admin/v2/break-glass?org_id=${fx.org.id}`, {
+        headers: { "cf-access-jwt-assertion": admin1Jwt },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(listStaleBg.status).toBe(200);
+    const listedStale = (
+      (await listStaleBg.json()) as { sessions: Array<{ id: string; status: string }> }
+    ).sessions.find((s) => s.id === staleBgId);
+    expect(listedStale?.status).toBe("expired");
   });
 });

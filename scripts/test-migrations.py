@@ -1022,6 +1022,155 @@ class V9PopulatedDatabaseMigrationTests(unittest.TestCase):
 
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_v9_n4_n5_migrations_preserve_prior_data_and_enforce_constraints(self):
+        v9_n45 = [m for m in MIGRATIONS if 121 <= int(m.name[:4]) <= 126]
+        self.assertEqual(len(v9_n45), 6)
+        for migration in v9_n45:
+            first_line = migration.read_text().splitlines()[0].strip()
+            self.assertTrue(
+                first_line.startswith("-- Rollback:"),
+                f"{migration.name} must begin with a '-- Rollback:' header",
+            )
+
+        with database() as db:
+            pre_n4 = [m for m in MIGRATIONS if int(m.name[:4]) <= 120]
+            historical = [m for m in pre_n4 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_n4 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+
+            db.execute(
+                "INSERT INTO organizations VALUES "
+                "('org_second', 'Second organization', 'active', 'usr_existing', '2026-10-08', '2026-10-08')"
+            )
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_n45', 'usr_existing', 'org_existing', 'team_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO departments (id, org_id, name, parent_department_id, created_at) "
+                "VALUES ('dept_core_01', 'org_existing', 'Core Platform', NULL, 'now')"
+            )
+
+            apply(db, v9_n45)
+
+            # 0126 (HIGH-01): Per-org v9_model_pricing_catalog PRIMARY KEY (org_id, model_id)
+            db.execute(
+                "INSERT INTO v9_model_pricing_catalog "
+                "(org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m, downgrade_model_id, updated_at) "
+                "VALUES ('org_existing', 'gpt-5.4', 'openai', 'flagship', 500000000, 1500000000, 'gpt-5.4-mini', 'now')"
+            )
+            db.execute(
+                "INSERT INTO v9_model_pricing_catalog "
+                "(org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m, downgrade_model_id, updated_at) "
+                "VALUES ('org_second', 'gpt-5.4', 'openai', 'flagship', 250000000, 1000000000, 'gpt-5.4-mini', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_model_pricing_catalog "
+                    "(org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m, downgrade_model_id, updated_at) "
+                    "VALUES ('org_existing', 'gpt-5.4', 'openai', 'flagship', 100, 100, NULL, 'now')"
+                )
+
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(
+                db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(),
+                ("team_monthly",),
+            )
+
+            # 0121: ABAC policies & capability sandboxes
+            db.execute(
+                "INSERT INTO v9_abac_policies "
+                "(id, org_id, scope_tier, department_id, room_id, employee_id, name, effect, enforcement_mode, actions_json, conditions_json, priority, created_by, created_at, updated_at) "
+                "VALUES ('v9ap_1', 'org_existing', 'department', 'dept_core_01', NULL, NULL, 'Block prod writes', 'FORBID', 'ENFORCE', '[\"*\"]', '{}', 10, 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_abac_policies "
+                    "(id, org_id, scope_tier, name, effect, enforcement_mode, actions_json, conditions_json, priority, created_by, created_at, updated_at) "
+                    "VALUES ('v9ap_bad', 'org_existing', 'org', 'Invalid Effect', 'ALLOW_ALL', 'ENFORCE', '[\"*\"]', '{}', 10, 'usr_existing', 'now', 'now')"
+                )
+
+            db.execute(
+                "INSERT INTO v9_agent_capability_sandboxes "
+                "(id, org_id, employee_id, department_id, max_data_classification, updated_by, created_at, updated_at) "
+                "VALUES ('v9cs_1', 'org_existing', 'emp_existing', 'dept_core_01', 'confidential', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_agent_capability_sandboxes "
+                    "(id, org_id, employee_id, max_data_classification, updated_by, created_at, updated_at) "
+                    "VALUES ('v9cs_dup', 'org_existing', 'emp_existing', 'internal', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0122: FinOps microcents & KMS DEKs
+            db.execute(
+                "INSERT INTO v9_department_budgets "
+                "(id, org_id, department_id, monthly_limit_microcents, daily_limit_microcents, soft_downgrade_pct, hard_stop_pct, month_key, day_key, updated_by, updated_at) "
+                "VALUES ('v9db_1', 'org_existing', 'dept_core_01', 1000000000, 100000000, 70, 100, '2026-12', '2026-12-16', 'usr_existing', 'now')"
+            )
+            db.execute(
+                "INSERT INTO v9_org_kms_deks "
+                "(id, org_id, dek_version, wrapped_dek_b64, wrap_iv_b64, kek_id, status, rotate_due_at, created_at) "
+                "VALUES ('dek_1', 'org_existing', 1, 'AA==', 'BB==', 'kek_v1', 'active', '2027-03-16T00:00:00Z', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_org_kms_deks "
+                    "(id, org_id, dek_version, wrapped_dek_b64, wrap_iv_b64, kek_id, status, rotate_due_at, created_at) "
+                    "VALUES ('dek_dup', 'org_existing', 1, 'AA==', 'BB==', 'kek_v1', 'active', '2027-03-16T00:00:00Z', 'now')"
+                )
+
+            # 0123: Ephemeral tokens, Merkle checkpoints & Break-Glass
+            db.execute(
+                "INSERT INTO v9_ephemeral_task_tokens "
+                "(id, org_id, room_id, task_id, employee_id, issued_by_user_id, token_sha256, dpop_jkt, attenuated_scopes_json, lease_globs_json, status, expires_at, created_at) "
+                "VALUES ('ett_1', 'org_existing', 'room_existing', ?, 'emp_existing', 'usr_existing', 'sha256_unique_1', 'jkt_1', '[\"room.read\"]', '[]', 'active', '2027-01-01T00:10:00Z', 'now')",
+                (TASK_ID,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_admin_break_glass_sessions "
+                    "(id, org_id, reason, scope, requested_by_admin, status, created_at) "
+                    "VALUES ('bgs_bad', 'org_existing', 'Reason here', 'full_root_shell', 'admin@example.test', 'pending_countersign', 'now')"
+                )
+
+            # 0124: Linear sessions, Figma spatial pins & Remote MCP routers
+            db.execute(
+                "INSERT INTO v9_figma_frame_pins "
+                "(id, org_id, room_id, frame_name, figma_node_id, x_pct, y_pct, comment, assignee_agent, status, created_by, created_at, updated_at) "
+                "VALUES ('fpin_1', 'org_existing', 'room_existing', 'Studio Header', '412:89', 42.5, 68.0, 'Check contrast', 'Claude Code', 'open', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_figma_frame_pins "
+                    "(id, org_id, room_id, frame_name, figma_node_id, x_pct, y_pct, comment, assignee_agent, status, created_by, created_at, updated_at) "
+                    "VALUES ('fpin_bad', 'org_existing', 'room_existing', 'Studio Header', '412:89', 142.5, 68.0, 'Out of range', 'Claude Code', 'open', 'usr_existing', 'now', 'now')"
+                )
+
+            # 0125: OTel GenAI spans, Rubric evals & Public Room Replays
+            db.execute(
+                "INSERT INTO v9_otel_genai_spans "
+                "(id, org_id, room_id, trace_id, span_id, parent_span_id, depth, name, operation, model, start_offset_ms, duration_ms, input_tokens, output_tokens, cost_microcents, status, attributes_json, created_at) "
+                "VALUES ('osp_1', 'org_existing', 'room_existing', 'trc_1', 'sp_1', NULL, 0, 'gen_ai.chat', 'chat', 'gemini-4', 0, 120, 100, 40, 50000, 'ok', '{}', 'now')"
+            )
+            db.execute(
+                "INSERT INTO v9_public_room_replays "
+                "(id, slug, org_id, room_id, title, subtitle, pack_id, pack_name, dlp_scrubbed, merkle_root_sha256, steps_json, fork_config_json, fork_count, status, published_by, verified_at, created_at) "
+                "VALUES ('rep_1', 'oauth-pkce-hardening', 'org_existing', 'room_existing', 'PKCE Replay', '', 'dev', 'Dev Pack', 1, 'sha256:abcd', '[]', '{}', 0, 'published', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_public_room_replays "
+                    "(id, slug, org_id, room_id, title, subtitle, pack_id, pack_name, dlp_scrubbed, merkle_root_sha256, steps_json, fork_config_json, fork_count, status, published_by, verified_at, created_at) "
+                    "VALUES ('rep_dup', 'oauth-pkce-hardening', 'org_existing', 'room_existing', 'Dup Slug', '', 'dev', 'Dev Pack', 1, 'sha256:abcd', '[]', '{}', 0, 'published', 'usr_existing', 'now', 'now')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

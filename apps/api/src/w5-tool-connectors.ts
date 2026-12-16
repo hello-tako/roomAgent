@@ -17,6 +17,9 @@ import {
   markRoomTaintedFromExternalInboundIfEnabled,
   registerV9AgentFirewallRoutes,
 } from "./v9-agent-firewall";
+import { enforceV9AbacAndCapabilitySandboxIfEnabled } from "./v9-abac-simulator";
+import { registerV9Ecosystem2WayRoutes } from "./v9-ecosystem-2way";
+import { decryptOrgEnvelopeV2, KmsEnvelopeError } from "./v9-finops-kms-v2";
 import {
   createIpPinnedFetch,
   EgressDnsRebindError,
@@ -143,7 +146,7 @@ const syncToolSchema = z.object({
 
 function jsonError(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409 | 413 | 502 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 502 | 503,
   code: string,
   message: string,
 ) {
@@ -175,9 +178,65 @@ async function encryptSecretStrict(env: Env, plaintext: string): Promise<string>
   return encrypted;
 }
 
-async function decryptSecretStrict(env: Env, stored: string): Promise<string> {
+class ConnectorSecretShreddedError extends Error {
+  constructor(
+    message = "Organization connector secret has been permanently crypto-shredded.",
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "ConnectorSecretShreddedError";
+  }
+}
+
+async function decryptConnectorSecretStrict(
+  env: Env,
+  orgId: string,
+  stored: string,
+): Promise<string> {
+  if (stored === "shredded:v2") {
+    throw new ConnectorSecretShreddedError();
+  }
+  if (stored.startsWith("enc:v2:")) {
+    try {
+      return await decryptOrgEnvelopeV2(env, orgId, stored);
+    } catch (err) {
+      if (err instanceof KmsEnvelopeError) {
+        if (err.code === "KMS_KEK_UNCONFIGURED") {
+          throw Object.assign(new WebhookKeyMissingError(), { cause: err });
+        }
+        if (err.code === "KMS_ORG_CRYPTO_SHREDDED") {
+          throw new ConnectorSecretShreddedError(err.message, { cause: err });
+        }
+      }
+      throw new Error("WEBHOOK_SECRET_UNAVAILABLE", { cause: err });
+    }
+  }
   if (getEncryptionKey(env).length < 16) {
     throw new WebhookKeyMissingError();
+  }
+  if (isUltraFlagEnabled(env, "V9_FINOPS_ROUTER_KMS_V2_ENABLED")) {
+    const shreddedRow = await env.DB.prepare(
+      `SELECT 1 FROM v9_org_kms_deks WHERE org_id = ? AND status = 'shredded' LIMIT 1`,
+    )
+      .bind(orgId)
+      .first()
+      .catch(() => null);
+    if (shreddedRow) {
+      throw new ConnectorSecretShreddedError();
+    }
+    try {
+      return await decryptOrgEnvelopeV2(env, orgId, stored);
+    } catch (err) {
+      if (err instanceof KmsEnvelopeError) {
+        if (err.code === "KMS_KEK_UNCONFIGURED") {
+          throw Object.assign(new WebhookKeyMissingError(), { cause: err });
+        }
+        if (err.code === "KMS_ORG_CRYPTO_SHREDDED") {
+          throw new ConnectorSecretShreddedError(err.message, { cause: err });
+        }
+      }
+      throw new Error("WEBHOOK_SECRET_UNAVAILABLE", { cause: err });
+    }
   }
   return revealSigningSecret(env, stored);
 }
@@ -1035,7 +1094,7 @@ export function registerW5ToolConnectorRoutes(
 
     let plainSecret: string;
     try {
-      plainSecret = await decryptSecretStrict(c.env, connector.secret_enc);
+      plainSecret = await decryptConnectorSecretStrict(c.env, actor.orgId, connector.secret_enc);
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return jsonError(
@@ -1044,6 +1103,9 @@ export function registerW5ToolConnectorRoutes(
           "WEBHOOK_ENCRYPTION_UNCONFIGURED",
           "WEBHOOK_ENCRYPTION_KEY is not configured.",
         );
+      }
+      if (err instanceof ConnectorSecretShreddedError) {
+        return jsonError(c, 410, "WEBHOOK_SECRET_UNAVAILABLE", err.message);
       }
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
@@ -1092,6 +1154,34 @@ export function registerW5ToolConnectorRoutes(
         );
       }
       verifiedTargetUrl = urlCheck.url;
+    }
+
+    const abac = await enforceV9AbacAndCapabilitySandboxIfEnabled(c.env, {
+      orgId: actor.orgId,
+      roomId: actor.roomId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "connector.sync",
+      mcpTool: connector.provider,
+      egressDomain: verifiedTargetUrl.hostname,
+      approvalId: input.approval_id ?? null,
+    });
+    if (!abac.ok) {
+      return c.json(
+        {
+          reason: abac.reason,
+          deciding_tier: abac.decidingTier,
+          matched_policy_id: abac.matchedPolicyId,
+          matched_sandbox_id: abac.matchedSandboxId,
+          violations: abac.violations,
+          error: {
+            code: abac.code,
+            message: abac.reason,
+            request_id: c.get("requestId"),
+          },
+        },
+        403,
+      );
     }
 
     // Never forward provider API credentials to ANY caller-supplied outbound_url override.
@@ -1331,7 +1421,11 @@ export function registerW5ToolConnectorRoutes(
 
     let plainSecret: string;
     try {
-      plainSecret = await decryptSecretStrict(c.env, connector.secret_enc);
+      plainSecret = await decryptConnectorSecretStrict(
+        c.env,
+        connector.org_id,
+        connector.secret_enc,
+      );
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return jsonError(
@@ -1340,6 +1434,9 @@ export function registerW5ToolConnectorRoutes(
           "WEBHOOK_ENCRYPTION_UNCONFIGURED",
           "WEBHOOK_ENCRYPTION_KEY is not configured.",
         );
+      }
+      if (err instanceof ConnectorSecretShreddedError) {
+        return jsonError(c, 410, "WEBHOOK_SECRET_UNAVAILABLE", err.message);
       }
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
@@ -1457,4 +1554,5 @@ export function registerW5ToolConnectorRoutes(
   });
 
   registerV9AgentFirewallRoutes(app);
+  registerV9Ecosystem2WayRoutes(app);
 }

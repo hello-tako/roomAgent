@@ -5,6 +5,7 @@ import { securityHeaders } from "./http-guard";
 import { verifyPlatformAdmin } from "./platform-admin";
 import type { AnalyticsEngineDataset } from "./telemetry";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { registerV9OtelEvalGateRoutes } from "./v9-otel-eval-gate";
 import {
   assertSafeWebhookUrl,
   fetchWithTimeout,
@@ -504,4 +505,6 @@ export function registerW1ObservabilityRoutes(app: ApiApp): void {
 
     return c.json({ id, deleted: true });
   });
+
+  registerV9OtelEvalGateRoutes(app);
 }

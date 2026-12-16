@@ -15,6 +15,13 @@ import { verifyPlatformAdmin } from "./platform-admin";
 import { bumped, limitedBody } from "./platform-control";
 import { isHostedRunnerJob, isPushDeliveryJob } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import {
+  compileAbacPolicySet,
+  evaluateAbacDecision,
+  type AbacDefaultEffect,
+  type V9AbacPolicyRow,
+  type V9AgentCapabilitySandboxRow,
+} from "./v9-abac-simulator";
 import { canonicalizeJcs } from "./v9-agent-firewall";
 import {
   appendImmutableAuditEvent,
@@ -23,14 +30,23 @@ import {
   resolveAuditChainKey,
   verifyImmutableAuditChain,
 } from "./w1-audit-log";
+import { clearAdminTenantThrottleCache } from "./w1-rate-limit";
 import {
   enforceW7RoomRbacIfEnabled,
   isOrgAbuseLocked,
   resolveW7HumanRole,
 } from "./w7-team-enterprise-growth";
 
+declare global {
+  interface Env {
+    MERKLE_SIGNING_KEY_PKCS8_B64?: string;
+    ENVIRONMENT?: string;
+  }
+}
+
 type EnvWithV9N4C = Env & {
   MERKLE_SIGNING_KEY_PKCS8_B64?: string;
+  ENVIRONMENT?: string;
 };
 
 type EnvVars<TBindings extends Env = Env> = {
@@ -48,6 +64,7 @@ const DPOP_CLOCK_SKEW_SEC = 120;
 const DPOP_REPLAY_RETENTION_SEC = 300;
 const MAX_DPOP_JWT_CHARS = 8_192;
 const MAX_DLQ_REPLAY_BATCH = 25;
+const MAX_MERKLE_CHECKPOINT_LEAVES = 10_000;
 const BREAK_GLASS_TTL_MS = 15 * 60_000;
 const BREAK_GLASS_MIN_REASON_LEN = 12;
 
@@ -394,13 +411,39 @@ export async function computeDpopAccessTokenHashB64Url(accessTokenAscii: string)
   return bytesToBase64Url(new Uint8Array(digest));
 }
 
-/** Strips query (`?`) and fragment (`#`) per RFC 9449 Section 4.2 (`htu`). */
+function isUnreservedRfc3986Octet(byte: number): boolean {
+  return (
+    (byte >= 0x41 && byte <= 0x5a) || // A-Z
+    (byte >= 0x61 && byte <= 0x7a) || // a-z
+    (byte >= 0x30 && byte <= 0x39) || // 0-9
+    byte === 0x2d || // -
+    byte === 0x2e || // .
+    byte === 0x5f || // _
+    byte === 0x7e // ~
+  );
+}
+
+function normalizeRfc3986Pathname(pathname: string): string {
+  return pathname.replace(/%([0-9A-Fa-f]{2})/g, (_match, hex: string) => {
+    const byte = Number.parseInt(hex, 16);
+    if (isUnreservedRfc3986Octet(byte)) {
+      return String.fromCharCode(byte);
+    }
+    return `%${hex.toUpperCase()}`;
+  });
+}
+
+/**
+ * Strips query (`?`) and fragment (`#`) per RFC 9449 Section 4.2 (`htu`),
+ * and normalizes unreserved percent-encoded octets in `pathname` per RFC 3986 Section 6.2.2.2.
+ */
 export function normalizeDpopHtu(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return null;
     }
+    parsed.pathname = normalizeRfc3986Pathname(parsed.pathname);
     parsed.search = "";
     parsed.hash = "";
     return parsed.toString();
@@ -527,7 +570,7 @@ export async function verifyDpopProofJwt(
     typeof payload.htu !== "string" ||
     payload.htu.includes("?") ||
     payload.htu.includes("#") ||
-    payload.htu !== expectedHtu
+    normalizeDpopHtu(payload.htu) !== expectedHtu
   ) {
     return {
       ok: false,
@@ -648,6 +691,18 @@ export async function verifyDpopProofJwt(
   }
 
   if (input.db && input.orgId) {
+    const nowIso = new Date(nowSec * 1000).toISOString();
+    await input.db
+      .prepare(
+        `DELETE FROM v9_dpop_jti_replays
+         WHERE jti_hash IN (
+           SELECT jti_hash FROM v9_dpop_jti_replays WHERE expires_at <= ? LIMIT 100
+         )`,
+      )
+      .bind(nowIso)
+      .run()
+      .catch(() => undefined);
+
     const jtiHash = await sha256Hex(`${input.orgId}:${payload.jti}`);
     const replayTtl = Math.max(
       DPOP_CLOCK_SKEW_SEC,
@@ -809,12 +864,71 @@ export async function verifyDpopEphemeralTaskToken(
     return proof;
   }
 
+  const liveActorState = await env.DB.prepare(
+    `SELECT
+       (SELECT e.status FROM employees e WHERE e.org_id = ? AND e.id = ? LIMIT 1) AS emp_status,
+       (SELECT m.status FROM room_memberships m
+        WHERE m.org_id = ? AND m.room_id = ? AND m.employee_id = ?
+        LIMIT 1) AS membership_status,
+       (SELECT rr.role FROM room_roles rr
+        WHERE rr.org_id = ? AND rr.room_id = ? AND rr.actor_type = 'employee' AND rr.actor_id = ?
+        LIMIT 1) AS emp_room_role,
+       (SELECT t.state FROM tasks t
+        WHERE t.org_id = ? AND t.room_id = ? AND t.id = ?
+        LIMIT 1) AS task_state`,
+  )
+    .bind(
+      row.org_id,
+      row.employee_id,
+      row.org_id,
+      row.room_id,
+      row.employee_id,
+      row.org_id,
+      row.room_id,
+      row.employee_id,
+      row.org_id,
+      row.room_id,
+      row.task_id,
+    )
+    .first<{
+      emp_status: string | null;
+      membership_status: string | null;
+      emp_room_role: string | null;
+      task_state: string | null;
+    }>();
+
+  if (!liveActorState || liveActorState.emp_status !== "active") {
+    return {
+      ok: false,
+      status: 403,
+      code: "SCOPE_ATTENUATED_DENIED",
+      message: "Bound employee is no longer active.",
+    };
+  }
+  if (liveActorState.membership_status !== "active") {
+    return {
+      ok: false,
+      status: 403,
+      code: "SCOPE_ATTENUATED_DENIED",
+      message: "Bound employee is no longer an active member of this room.",
+    };
+  }
+  if (!liveActorState.task_state || TERMINAL_TASK_STATES.has(liveActorState.task_state)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "SCOPE_ATTENUATED_DENIED",
+      message: "Bound task is no longer active.",
+    };
+  }
+
   const attenuatedScopes = parseJsonArrayStrings(row.attenuated_scopes_json);
   const attenuatedSet = new Set(attenuatedScopes);
   const leaseGlobs = parseJsonArrayStrings(row.lease_globs_json);
+  const liveReadonlyRole = liveActorState.emp_room_role === "agent_readonly";
 
   for (const reqScope of input.requiredScopes ?? []) {
-    if (!attenuatedSet.has(reqScope)) {
+    if (!attenuatedSet.has(reqScope) || (liveReadonlyRole && !READONLY_SCOPES.has(reqScope))) {
       return {
         ok: false,
         status: 403,
@@ -826,6 +940,125 @@ export async function verifyDpopEphemeralTaskToken(
 
   const targetPaths = input.targetPaths ?? [];
   if (targetPaths.length > 0) {
+    const liveTaskLeaseGlobs = new Set<string>();
+    let queriedTaskDo = false;
+    if (env.TASK && typeof env.TASK.getByName === "function") {
+      try {
+        const orgTaskStub = env.TASK.getByName(`tasks:${row.org_id}`);
+        const doLeases = await orgTaskStub.listLeases({
+          orgId: row.org_id,
+          employeeId: row.employee_id,
+          roomId: row.room_id,
+          onlyMine: true,
+        });
+        if (doLeases && doLeases.decision === "ALLOW" && Array.isArray(doLeases.leases)) {
+          queriedTaskDo = true;
+          for (const lease of doLeases.leases) {
+            const holder = (lease as { holderId?: string }).holderId ?? lease.employeeId;
+            const expiresOk =
+              typeof lease.expiresAt === "string" && Date.parse(lease.expiresAt) > nowMs;
+            const statusOk = lease.status === undefined || lease.status === "active";
+            if (
+              lease.taskId === row.task_id &&
+              holder === row.employee_id &&
+              statusOk &&
+              expiresOk
+            ) {
+              for (const glob of lease.paths ?? []) {
+                if (typeof glob === "string" && glob.trim()) {
+                  liveTaskLeaseGlobs.add(glob.trim());
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fallback to task:<taskId> handle below if mocked by task:<taskId>.
+      }
+
+      if (!queriedTaskDo) {
+        try {
+          const perTaskStub = env.TASK.getByName(`task:${row.task_id}`) as unknown as {
+            listLeases: (arg?: unknown) => Promise<unknown>;
+          };
+          const rawRes = await perTaskStub.listLeases({
+            orgId: row.org_id,
+            employeeId: row.employee_id,
+            roomId: row.room_id,
+            onlyMine: true,
+          });
+          const leaseArr = Array.isArray(rawRes)
+            ? rawRes
+            : rawRes &&
+                typeof rawRes === "object" &&
+                (!("decision" in rawRes) ||
+                  (rawRes as { decision?: string }).decision === "ALLOW") &&
+                Array.isArray((rawRes as { leases?: unknown }).leases)
+              ? (rawRes as { leases: unknown[] }).leases
+              : null;
+          if (leaseArr) {
+            queriedTaskDo = true;
+            for (const item of leaseArr) {
+              if (!item || typeof item !== "object") continue;
+              const rec = item as Record<string, unknown>;
+              const holder =
+                typeof rec.holderId === "string"
+                  ? rec.holderId
+                  : typeof rec.employeeId === "string"
+                    ? rec.employeeId
+                    : "";
+              const expStr =
+                typeof rec.expiresAt === "string"
+                  ? rec.expiresAt
+                  : typeof rec.expires_at === "string"
+                    ? rec.expires_at
+                    : "";
+              const expiresOk = expStr ? Date.parse(expStr) > nowMs : false;
+              const statusOk = rec.status === undefined || rec.status === "active";
+              const taskMatches = rec.taskId === undefined || rec.taskId === row.task_id;
+              const rawPaths = Array.isArray(rec.paths)
+                ? rec.paths
+                : Array.isArray(rec.globs)
+                  ? rec.globs
+                  : typeof rec.glob === "string"
+                    ? [rec.glob]
+                    : [];
+              if (taskMatches && holder === row.employee_id && statusOk && expiresOk) {
+                for (const g of rawPaths) {
+                  if (typeof g === "string" && g.trim()) {
+                    liveTaskLeaseGlobs.add(g.trim());
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore fallback RPC error; fail closed below if liveTaskLeaseGlobs is empty.
+        }
+      }
+    }
+
+    if (!queriedTaskDo) {
+      const nowIso = new Date(nowMs).toISOString();
+      const d1Leases = await env.DB.prepare(
+        `SELECT paths_json
+         FROM leases
+         WHERE org_id = ? AND task_id = ? AND employee_id = ?
+           AND status = 'active' AND expires_at > ?`,
+      )
+        .bind(row.org_id, row.task_id, row.employee_id, nowIso)
+        .all<{ paths_json: string }>()
+        .catch(() => ({ results: [] as Array<{ paths_json: string }> }));
+      for (const lr of d1Leases.results ?? []) {
+        for (const g of parseJsonArrayStrings(lr.paths_json)) {
+          if (g.trim()) {
+            liveTaskLeaseGlobs.add(g.trim());
+          }
+        }
+      }
+    }
+
+    const activeLiveGlobs = Array.from(liveTaskLeaseGlobs);
     const sandboxRow = await env.DB.prepare(
       `SELECT allowed_repo_path_globs_json, enforcement_mode
        FROM v9_agent_capability_sandboxes
@@ -850,7 +1083,12 @@ export async function verifyDpopEphemeralTaskToken(
           message: "Target repository path is invalid.",
         };
       }
-      if (leaseGlobs.length === 0 || !pathCoveredByGlobs(cleaned, leaseGlobs)) {
+      if (
+        leaseGlobs.length === 0 ||
+        !pathCoveredByGlobs(cleaned, leaseGlobs) ||
+        activeLiveGlobs.length === 0 ||
+        !pathCoveredByGlobs(cleaned, activeLiveGlobs)
+      ) {
         return {
           ok: false,
           status: 403,
@@ -1093,6 +1331,42 @@ export function canonicalizeMerkleSthJcs(input: {
   });
 }
 
+class MerkleSigningKeyError extends Error {
+  constructor(
+    readonly code: "MERKLE_SIGNING_KEY_UNCONFIGURED" | "MERKLE_SIGNING_KEY_INVALID",
+    message: string,
+  ) {
+    super(message);
+    this.name = "MerkleSigningKeyError";
+  }
+}
+
+function isProductionOrStagingMerkleEnv(env: EnvWithV9N4C): boolean {
+  const environment =
+    typeof env.ENVIRONMENT === "string" ? env.ENVIRONMENT.trim().toLowerCase() : "";
+  const legacyEnv =
+    typeof (env as { ENV?: unknown }).ENV === "string"
+      ? ((env as { ENV: string }).ENV ?? "").trim().toLowerCase()
+      : "";
+  return (
+    environment === "production" ||
+    environment === "staging" ||
+    environment === "prod-kumiro" ||
+    environment === "staging-kumiro" ||
+    legacyEnv === "production" ||
+    legacyEnv === "staging" ||
+    legacyEnv === "prod-kumiro" ||
+    legacyEnv === "staging-kumiro"
+  );
+}
+
+function hasConfiguredMerkleSigningKey(env: EnvWithV9N4C): boolean {
+  return (
+    typeof env.MERKLE_SIGNING_KEY_PKCS8_B64 === "string" &&
+    env.MERKLE_SIGNING_KEY_PKCS8_B64.trim().length > 0
+  );
+}
+
 async function resolveMerkleEd25519Signer(env: EnvWithV9N4C): Promise<{
   privateKey: CryptoKey;
   publicKeySpkiB64: string;
@@ -1104,18 +1378,32 @@ async function resolveMerkleEd25519Signer(env: EnvWithV9N4C): Promise<{
   if (configuredPkcs8.length > 0) {
     const pkcs8Bytes = decodeFlexibleBase64(configuredPkcs8);
     if (!pkcs8Bytes) {
-      throw new Error("MERKLE_SIGNING_KEY_PKCS8_INVALID");
+      throw new MerkleSigningKeyError(
+        "MERKLE_SIGNING_KEY_INVALID",
+        "MERKLE_SIGNING_KEY_PKCS8_B64 is not valid base64 PKCS#8.",
+      );
     }
-    const privateKey = await crypto.subtle.importKey(
-      "pkcs8",
-      pkcs8Bytes as BufferSource,
-      { name: "Ed25519" },
-      true,
-      ["sign"],
-    );
+    let privateKey: CryptoKey;
+    try {
+      privateKey = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8Bytes as BufferSource,
+        { name: "Ed25519" },
+        true,
+        ["sign"],
+      );
+    } catch {
+      throw new MerkleSigningKeyError(
+        "MERKLE_SIGNING_KEY_INVALID",
+        "MERKLE_SIGNING_KEY_PKCS8_B64 could not be imported as an Ed25519 PKCS#8 private key.",
+      );
+    }
     const exportedJwk = (await crypto.subtle.exportKey("jwk", privateKey)) as JsonWebKey;
     if (typeof exportedJwk.x !== "string") {
-      throw new Error("MERKLE_SIGNING_KEY_PUBLIC_EXTRACT_FAILED");
+      throw new MerkleSigningKeyError(
+        "MERKLE_SIGNING_KEY_INVALID",
+        "Ed25519 public component could not be derived from MERKLE_SIGNING_KEY_PKCS8_B64.",
+      );
     }
     const pubKey = await crypto.subtle.importKey(
       "jwk",
@@ -1129,6 +1417,13 @@ async function resolveMerkleEd25519Signer(env: EnvWithV9N4C): Promise<{
       privateKey,
       publicKeySpkiB64: bytesToBase64(spkiBuf),
     };
+  }
+
+  if (isProductionOrStagingMerkleEnv(env)) {
+    throw new MerkleSigningKeyError(
+      "MERKLE_SIGNING_KEY_UNCONFIGURED",
+      "MERKLE_SIGNING_KEY_PKCS8_B64 must be configured in production and staging environments.",
+    );
   }
 
   if (!ephemeralIsolateMerkleKeyPromise) {
@@ -1663,6 +1958,61 @@ export async function getActiveAdminTenantThrottle(
   return row ?? null;
 }
 
+async function expireStaleBreakGlassSessions(
+  db: Pick<D1Database, "prepare">,
+  nowMs = Date.now(),
+): Promise<void> {
+  const nowIso = new Date(nowMs).toISOString();
+  const fifteenMinAgoIso = new Date(nowMs - BREAK_GLASS_TTL_MS).toISOString();
+  await db
+    .prepare(
+      `UPDATE v9_admin_break_glass_sessions
+       SET status = 'expired'
+       WHERE (status IN ('active', 'pending_countersign') AND expires_at IS NOT NULL AND expires_at <= ?)
+          OR (status = 'pending_countersign' AND created_at <= ?)`,
+    )
+    .bind(nowIso, fifteenMinAgoIso)
+    .run()
+    .catch(() => undefined);
+}
+
+/** Returns the active dual-control break-glass session for `orgId` (and optional `scope`), pruning expired sessions first. */
+export async function getActiveBreakGlassSession(
+  db: Pick<D1Database, "prepare">,
+  orgId: string,
+  scope?: BreakGlassScope,
+  nowMs = Date.now(),
+): Promise<BreakGlassSessionRow | null> {
+  await expireStaleBreakGlassSessions(db, nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const row = scope
+    ? await db
+        .prepare(
+          `SELECT id, org_id, reason, scope, requested_by_admin, countersigned_by_admin,
+                  status, customer_audit_receipt_id, expires_at, created_at, activated_at
+           FROM v9_admin_break_glass_sessions
+           WHERE org_id = ? AND scope = ? AND status = 'active'
+             AND expires_at IS NOT NULL AND expires_at > ?
+           ORDER BY activated_at DESC, id ASC
+           LIMIT 1`,
+        )
+        .bind(orgId, scope, nowIso)
+        .first<BreakGlassSessionRow>()
+    : await db
+        .prepare(
+          `SELECT id, org_id, reason, scope, requested_by_admin, countersigned_by_admin,
+                  status, customer_audit_receipt_id, expires_at, created_at, activated_at
+           FROM v9_admin_break_glass_sessions
+           WHERE org_id = ? AND status = 'active'
+             AND expires_at IS NOT NULL AND expires_at > ?
+           ORDER BY activated_at DESC, id ASC
+           LIMIT 1`,
+        )
+        .bind(orgId, nowIso)
+        .first<BreakGlassSessionRow>();
+  return row ?? null;
+}
+
 // ============================================================================
 // Route Registration
 // ============================================================================
@@ -1871,7 +2221,21 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     }
 
     const orgDo = c.env.ORGANIZATION.getByName(`org:${auth.orgId}`);
-    const [callerDesc, empDesc, sandboxRow, forbidPoliciesRes] = await Promise.all([
+    const approvalId =
+      typeof body.approval_id === "string" && body.approval_id.trim().length > 0
+        ? body.approval_id.trim()
+        : null;
+    const mintNowIso = new Date().toISOString();
+
+    const [
+      callerDesc,
+      empDesc,
+      sandboxRow,
+      abacPoliciesRes,
+      departmentsRes,
+      roomDeptRow,
+      hitlApprovalRow,
+    ] = await Promise.all([
       orgDo.describeActor({
         orgId: auth.orgId,
         actorType: "human",
@@ -1883,34 +2247,57 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         actorId: employeeId,
       }),
       c.env.DB.prepare(
-        `SELECT allowed_mcp_tools_json, allowed_repo_path_globs_json, can_delegate_to_agents, enforcement_mode
-         FROM v9_agent_capability_sandboxes
+        `SELECT * FROM v9_agent_capability_sandboxes
          WHERE org_id = ? AND employee_id = ?
          LIMIT 1`,
       )
         .bind(auth.orgId, employeeId)
-        .first<{
-          allowed_mcp_tools_json: string;
-          allowed_repo_path_globs_json: string;
-          can_delegate_to_agents: number;
-          enforcement_mode: string;
-        }>()
+        .first<V9AgentCapabilitySandboxRow>()
         .catch(() => null),
       c.env.DB.prepare(
-        `SELECT actions_json, conditions_json
-         FROM v9_abac_policies
-         WHERE org_id = ?
-           AND enforcement_mode = 'ENFORCE'
-           AND effect = 'FORBID'
-           AND (
-             scope_tier = 'org'
-             OR (scope_tier = 'room' AND room_id = ?)
-             OR (scope_tier = 'agent' AND employee_id = ?)
-           )`,
+        `SELECT * FROM v9_abac_policies
+         WHERE org_id = ? AND enforcement_mode IN ('ENFORCE', 'SHADOW_ENFORCE')`,
       )
-        .bind(auth.orgId, auth.roomId, employeeId)
-        .all<{ actions_json: string; conditions_json: string }>()
-        .catch(() => ({ results: [] as Array<{ actions_json: string; conditions_json: string }> })),
+        .bind(auth.orgId)
+        .all<V9AbacPolicyRow>()
+        .catch(() => ({ results: [] as V9AbacPolicyRow[] })),
+      c.env.DB.prepare(`SELECT id, parent_department_id FROM departments WHERE org_id = ?`)
+        .bind(auth.orgId)
+        .all<{ id: string; parent_department_id: string | null }>()
+        .catch(() => ({
+          results: [] as Array<{ id: string; parent_department_id: string | null }>,
+        })),
+      c.env.DB.prepare(`SELECT id, department_id FROM rooms WHERE org_id = ? AND id = ? LIMIT 1`)
+        .bind(auth.orgId, auth.roomId)
+        .first<{ id: string; department_id: string | null }>()
+        .catch(() => null),
+      approvalId
+        ? c.env.DB.prepare(
+            `SELECT id FROM risky_action_approvals
+             WHERE id = ? AND org_id = ? AND room_id = ?
+               AND status = 'approved' AND expires_at > ?
+             UNION ALL
+             SELECT id FROM room_approvals
+             WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'approved'
+             UNION ALL
+             SELECT id FROM approvals
+             WHERE id = ? AND org_id = ? AND decision = 'PASS'
+             LIMIT 1`,
+          )
+            .bind(
+              approvalId,
+              auth.orgId,
+              auth.roomId,
+              mintNowIso,
+              approvalId,
+              auth.orgId,
+              auth.roomId,
+              approvalId,
+              auth.orgId,
+            )
+            .first<{ id: string }>()
+            .catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     if (callerDesc.decision !== "ALLOW" || empDesc.decision !== "ALLOW") {
@@ -1937,42 +2324,93 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
       return false;
     };
 
-    // 2. agentCapabilitySandboxScopes (Employee RBAC ∩ v9_agent_capability_sandboxes ∩ v9_abac_policies)
+    // 2. agentCapabilitySandboxScopes (Employee RBAC ∩ 4-Tier ABAC + Capability Sandbox via evaluateAbacDecision)
     const empPerms = new Set<string>(empDesc.permissions);
-    const sandboxEnforced = sandboxRow?.enforcement_mode === "ENFORCE";
-    const allowedMcpTools = sandboxEnforced
-      ? parseJsonArrayStrings(sandboxRow?.allowed_mcp_tools_json)
-      : ["*"];
-    const allowAllMcp = allowedMcpTools.includes("*");
-    const forbiddenAbacActions = new Set<string>();
-    for (const pol of forbidPoliciesRes.results ?? []) {
-      const condTrimmed = (pol.conditions_json ?? "").trim();
-      if (condTrimmed === "" || condTrimmed === "{}") {
-        for (const act of parseJsonArrayStrings(pol.actions_json)) {
-          forbiddenAbacActions.add(act);
+    const normalizedSandbox: V9AgentCapabilitySandboxRow | null = sandboxRow
+      ? {
+          ...sandboxRow,
+          allowed_mcp_tools_json: JSON.stringify(
+            Array.from(
+              new Set(
+                parseJsonArrayStrings(sandboxRow.allowed_mcp_tools_json).flatMap((pat) => {
+                  const trimmed = pat.trim();
+                  if (!trimmed) return [];
+                  if (trimmed.startsWith("mcp:")) return [trimmed, trimmed.slice(4)];
+                  if (trimmed.startsWith("tool:")) return [trimmed, trimmed.slice(5)];
+                  return [trimmed];
+                }),
+              ),
+            ),
+          ),
         }
-      }
-    }
+      : null;
+
+    const compiledAbacSet = compileAbacPolicySet({
+      policies: abacPoliciesRes.results ?? [],
+      sandboxes: normalizedSandbox ? [normalizedSandbox] : [],
+      departments: departmentsRes.results ?? [],
+      rooms: roomDeptRow ? [roomDeptRow] : [],
+      defaultPolicyEnforcementMode: "SHADOW_ENFORCE",
+    });
+    const abacDefaultEffect: AbacDefaultEffect =
+      body.strict_default_deny === true ? "DEFAULT_DENY" : "RBAC_FALLBACK";
+    const hitlApproved = Boolean(hitlApprovalRow);
 
     const isAgentSandboxAllowed = (scope: string): boolean => {
-      if (forbiddenAbacActions.has("*") || forbiddenAbacActions.has(scope)) {
+      const isMcpOrToolScope = scope.startsWith("mcp:") || scope.startsWith("tool:");
+      const toolName = isMcpOrToolScope ? scope.slice(scope.indexOf(":") + 1) : null;
+
+      if (isMcpOrToolScope) {
+        if (!empPerms.has("room.message.send") && !empPerms.has("task.accept")) {
+          return false;
+        }
+      } else if (!empPerms.has(scope)) {
         return false;
       }
-      if (
-        sandboxEnforced &&
-        sandboxRow?.can_delegate_to_agents === 0 &&
-        DELEGATION_SCOPES.has(scope)
-      ) {
+
+      const scopeDecision = evaluateAbacDecision({
+        orgId: auth.orgId,
+        actorType: "employee",
+        actorId: employeeId,
+        action: scope,
+        roomId: auth.roomId,
+        mcpTool: toolName,
+        delegateToAgent: DELEGATION_SCOPES.has(scope),
+        hitlApproved,
+        defaultEffect: abacDefaultEffect,
+        attributes: {
+          task_id: auth.taskId,
+          room_id: auth.roomId,
+        },
+        compiledSet: compiledAbacSet,
+      });
+      if (!scopeDecision.allowed) {
         return false;
       }
-      if (scope.startsWith("mcp:") || scope.startsWith("tool:")) {
-        const toolName = scope.slice(scope.indexOf(":") + 1);
-        return (
-          (empPerms.has("room.message.send") || empPerms.has("task.accept")) &&
-          (allowAllMcp || allowedMcpTools.includes(toolName) || allowedMcpTools.includes(scope))
-        );
+
+      if (isMcpOrToolScope) {
+        const invokeDecision = evaluateAbacDecision({
+          orgId: auth.orgId,
+          actorType: "employee",
+          actorId: employeeId,
+          action: "mcp.invoke",
+          roomId: auth.roomId,
+          mcpTool: toolName,
+          delegateToAgent: false,
+          hitlApproved,
+          defaultEffect: "RBAC_FALLBACK",
+          attributes: {
+            task_id: auth.taskId,
+            room_id: auth.roomId,
+          },
+          compiledSet: compiledAbacSet,
+        });
+        if (!invokeDecision.allowed) {
+          return false;
+        }
       }
-      return empPerms.has(scope);
+
+      return true;
     };
 
     // 3. roomReadonlyPolicy
@@ -2283,13 +2721,36 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     const bodyRes = await readLimitedJsonObject(c, { allowEmpty: true });
     if (!bodyRes.ok) return bodyRes.response;
 
+    let signer: { privateKey: CryptoKey; publicKeySpkiB64: string };
+    try {
+      signer = await resolveMerkleEd25519Signer(c.env as EnvWithV9N4C);
+    } catch (err) {
+      if (err instanceof MerkleSigningKeyError) {
+        return jsonErr(c, 503, err.code, err.message);
+      }
+      throw err;
+    }
+
+    const auditChainKey = resolveAuditChainKey(c.env, false);
+    const chainVerify = await verifyImmutableAuditChain(c.env.DB, auth.orgId, { auditChainKey });
+    if (!chainVerify.valid) {
+      return jsonErr(
+        c,
+        409,
+        "MERKLE_TAMPER_DETECTED",
+        "Cannot create Merkle checkpoint because immutable audit hash-chain verification failed.",
+        { broken_seq: chainVerify.broken_seq },
+      );
+    }
+
     const auditRowsRes = await c.env.DB.prepare(
       `SELECT seq, entry_hash
        FROM org_immutable_audit_logs
        WHERE org_id = ?
-       ORDER BY seq ASC`,
+       ORDER BY seq ASC
+       LIMIT ?`,
     )
-      .bind(auth.orgId)
+      .bind(auth.orgId, MAX_MERKLE_CHECKPOINT_LEAVES + 1)
       .all<{ seq: number; entry_hash: string }>();
 
     const auditRows = auditRowsRes.results ?? [];
@@ -2299,6 +2760,14 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         409,
         "AUDIT_LOG_EMPTY",
         "Cannot create Merkle checkpoint when org_immutable_audit_logs has no entries.",
+      );
+    }
+    if (auditRows.length > MAX_MERKLE_CHECKPOINT_LEAVES) {
+      return jsonErr(
+        c,
+        409,
+        "MERKLE_CHECKPOINT_BATCH_LIMIT",
+        `Audit log exceeds the ${MAX_MERKLE_CHECKPOINT_LEAVES}-entry Merkle checkpoint batch limit.`,
       );
     }
 
@@ -2333,6 +2802,7 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         );
       }
       c.header("cache-control", "no-store");
+      c.header("x-content-type-options", "nosniff");
       return c.json({
         deduplicated: true,
         checkpoint: existing,
@@ -2348,7 +2818,6 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
       tree_size: treeSize,
     });
 
-    const signer = await resolveMerkleEd25519Signer(c.env as EnvWithV9N4C);
     const sigBuf = new Uint8Array(
       await crypto.subtle.sign(
         { name: "Ed25519" },
@@ -2387,11 +2856,12 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
       r2WormKey = candidateKey;
     }
 
-    await c.env.DB.prepare(
+    const insertRes = await c.env.DB.prepare(
       `INSERT INTO v9_audit_merkle_checkpoints (
          id, org_id, tree_size, last_seq, root_hash_hex,
          ed25519_pub_b64, sth_sig_b64, r2_worm_key, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(org_id, tree_size) DO NOTHING`,
     )
       .bind(
         checkpointId,
@@ -2405,6 +2875,38 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         createdAt,
       )
       .run();
+
+    if ((insertRes.meta?.changes ?? 0) === 0) {
+      const racedExisting = await c.env.DB.prepare(
+        `SELECT id, org_id, tree_size, last_seq, root_hash_hex, ed25519_pub_b64,
+                sth_sig_b64, r2_worm_key, created_at
+         FROM v9_audit_merkle_checkpoints
+         WHERE org_id = ? AND tree_size = ?
+         LIMIT 1`,
+      )
+        .bind(auth.orgId, treeSize)
+        .first<AuditMerkleCheckpointRow>();
+      if (racedExisting) {
+        if (!sameSecret(racedExisting.root_hash_hex.toLowerCase(), rootHashHex.toLowerCase())) {
+          return jsonErr(
+            c,
+            409,
+            "MERKLE_TAMPER_DETECTED",
+            "Existing checkpoint root hash does not match current audit log entries for this tree_size.",
+            {
+              expected_root_hash_hex: racedExisting.root_hash_hex,
+              actual_root_hash_hex: rootHashHex,
+            },
+          );
+        }
+        c.header("cache-control", "no-store");
+        c.header("x-content-type-options", "nosniff");
+        return c.json({
+          deduplicated: true,
+          checkpoint: racedExisting,
+        });
+      }
+    }
 
     const checkpoint: AuditMerkleCheckpointRow = {
       id: checkpointId,
@@ -2622,11 +3124,24 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
       timestamp: checkpoint.created_at,
       tree_size: checkpoint.tree_size,
     });
-    const sthSigValid = await verifyMerkleSthEd25519Signature(
+    let sthSigValid = await verifyMerkleSthEd25519Signature(
       checkpoint.ed25519_pub_b64,
       checkpoint.sth_sig_b64,
       sthJcs,
     );
+    const merkleEnv = c.env as EnvWithV9N4C;
+    if (hasConfiguredMerkleSigningKey(merkleEnv)) {
+      try {
+        const configuredSigner = await resolveMerkleEd25519Signer(merkleEnv);
+        if (!sameSecret(checkpoint.ed25519_pub_b64, configuredSigner.publicKeySpkiB64)) {
+          sthSigValid = false;
+        }
+      } catch {
+        sthSigValid = false;
+      }
+    } else if (isProductionOrStagingMerkleEnv(merkleEnv)) {
+      sthSigValid = false;
+    }
 
     const verified = rowsIntegrityValid && inclusionValid && sthSigValid;
 
@@ -3216,9 +3731,13 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     }
 
     if (isClear) {
-      await c.env.DB.prepare(`DELETE FROM v9_admin_tenant_throttles WHERE org_id = ?`)
-        .bind(orgId)
-        .run();
+      await c.env.DB.batch([
+        c.env.DB.prepare(`DELETE FROM v9_admin_tenant_throttles WHERE org_id = ?`).bind(orgId),
+        c.env.DB.prepare(`DELETE FROM platform_rate_window WHERE bucket = ?`).bind(
+          `v9_admin_throttle:${orgId}`,
+        ),
+      ]);
+      clearAdminTenantThrottleCache(orgId);
       await recordPlatformAdminV2Audit(c.env.DB, {
         orgId,
         actorEmail: admin.email,
@@ -3270,6 +3789,8 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     )
       .bind(orgId, maxRpm, rawReason, expiresAt, admin.email, updatedAt)
       .run();
+
+    clearAdminTenantThrottleCache(orgId);
 
     await recordPlatformAdminV2Audit(c.env.DB, {
       orgId,
@@ -3379,16 +3900,33 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         timestamp: latestCheckpoint.created_at,
         tree_size: latestCheckpoint.tree_size,
       });
-      const sthSignatureValid = await verifyMerkleSthEd25519Signature(
+      let sthSignatureValid = await verifyMerkleSthEd25519Signature(
         latestCheckpoint.ed25519_pub_b64,
         latestCheckpoint.sth_sig_b64,
         sthJcs,
       );
+      const merkleEnv = c.env as EnvWithV9N4C;
+      if (hasConfiguredMerkleSigningKey(merkleEnv)) {
+        try {
+          const configuredSigner = await resolveMerkleEd25519Signer(merkleEnv);
+          if (!sameSecret(latestCheckpoint.ed25519_pub_b64, configuredSigner.publicKeySpkiB64)) {
+            sthSignatureValid = false;
+          }
+        } catch {
+          sthSignatureValid = false;
+        }
+      } else if (isProductionOrStagingMerkleEnv(merkleEnv)) {
+        sthSignatureValid = false;
+      }
 
       let r2WormPresent = false;
       let r2WormVerified = false;
       const artifactsBucket = (c.env as Env & { ARTIFACTS?: R2Bucket }).ARTIFACTS;
-      if (latestCheckpoint.r2_worm_key && artifactsBucket) {
+      const hasBoundArtifactsBucket = Boolean(
+        artifactsBucket &&
+        (typeof artifactsBucket.get === "function" || typeof artifactsBucket.head === "function"),
+      );
+      if (latestCheckpoint.r2_worm_key && hasBoundArtifactsBucket && artifactsBucket) {
         if (typeof artifactsBucket.get === "function") {
           const obj = await artifactsBucket.get(latestCheckpoint.r2_worm_key);
           if (obj) {
@@ -3420,7 +3958,7 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
             r2WormVerified = headObj.customMetadata?.worm_retention === "immutable";
           }
         }
-      } else if (!latestCheckpoint.r2_worm_key && !artifactsBucket) {
+      } else if (!latestCheckpoint.r2_worm_key && !hasBoundArtifactsBucket) {
         r2WormVerified = true;
       }
 
@@ -3439,7 +3977,11 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         created_at: latestCheckpoint.created_at,
       };
 
-      const wormRequirementMet = latestCheckpoint.r2_worm_key ? r2WormVerified : true;
+      const wormRequirementMet = hasBoundArtifactsBucket
+        ? Boolean(latestCheckpoint.r2_worm_key) && r2WormVerified
+        : latestCheckpoint.r2_worm_key
+          ? r2WormVerified
+          : true;
       overallVerified = linearChain.valid && rootMatches && sthSignatureValid && wormRequirementMet;
     }
 
@@ -3475,15 +4017,7 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     if (orgFilter && !isId(orgFilter, "org")) {
       return jsonErr(c, 400, "INVALID_INPUT", "Invalid org_id filter.");
     }
-    const nowIso = new Date().toISOString();
-    await c.env.DB.prepare(
-      `UPDATE v9_admin_break_glass_sessions
-       SET status = 'expired'
-       WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?`,
-    )
-      .bind(nowIso)
-      .run()
-      .catch(() => undefined);
+    await expireStaleBreakGlassSessions(c.env.DB);
 
     const rowsRes = orgFilter
       ? await c.env.DB.prepare(
@@ -3642,6 +4176,8 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
       return jsonErr(c, 404, "NOT_FOUND", "Break-glass session was not found.");
     }
 
+    await expireStaleBreakGlassSessions(c.env.DB);
+
     const session = await c.env.DB.prepare(
       `SELECT id, org_id, reason, scope, requested_by_admin, countersigned_by_admin,
               status, customer_audit_receipt_id, expires_at, created_at, activated_at
@@ -3791,6 +4327,8 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     if (!BREAK_GLASS_SESSION_ID_RE.test(sessionId)) {
       return jsonErr(c, 404, "NOT_FOUND", "Break-glass session was not found.");
     }
+
+    await expireStaleBreakGlassSessions(c.env.DB);
 
     const session = await c.env.DB.prepare(
       `SELECT id, org_id, reason, scope, requested_by_admin, countersigned_by_admin,

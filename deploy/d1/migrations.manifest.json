@@ -492,6 +492,18 @@
     {
       "name": "0123_v9_n4_dpop_merkle_and_admin2.sql",
       "sha256": "696f937b9d23403173dd1699cb2a609616fd5dab433debf60c50d53de0177549"
+    },
+    {
+      "name": "0124_v9_n5_ecosystem_2way_and_mcp_routers.sql",
+      "sha256": "1606bde2f577159e572808883e57637f66237f2df2cadb399f33f81a55c7344a"
+    },
+    {
+      "name": "0125_v9_n5_otel_evals_and_public_replays.sql",
+      "sha256": "02cb0d8956158d34f789e411018771999b297c31ff2ae936024bb5af603a7cba"
+    },
+    {
+      "name": "0126_v9_n5_org_scoped_pricing_catalog.sql",
+      "sha256": "8f5675650538c21206526692c135f5bf1aec7c62397d3aa973412192b42edabf"
     }
   ]
 }

@@ -5,6 +5,7 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { gateDirectPush } from "./push-queue";
 import { bumped } from "./platform-control";
 import { markRoomTaintedFromExternalInboundIfEnabled } from "./v9-agent-firewall";
+import { decryptOrgEnvelopeV2 } from "./v9-finops-kms-v2";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -503,6 +504,12 @@ export async function protectSigningSecret(env: Env, plaintext: string): Promise
 }
 
 export async function revealSigningSecret(env: Env, stored: string): Promise<string> {
+  if (stored === "shredded:v2" || stored.startsWith("shredded:")) {
+    throw new Error("KMS_ORG_CRYPTO_SHREDDED");
+  }
+  if (stored.startsWith("enc:v") && !stored.startsWith("enc:v1:")) {
+    throw new Error("UNSUPPORTED_ENVELOPE_VERSION");
+  }
   if (!stored.startsWith("enc:v1:")) return stored;
   const rawKey = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
   const keyMaterial = typeof rawKey === "string" ? rawKey.trim() : "";
@@ -585,7 +592,7 @@ export async function dispatchOrgWebhooks(
   timeoutMs: number = OUTBOUND_TIMEOUT_MS,
 ): Promise<{ attempted: number; delivered: number; failed: number; blocked: number }> {
   const rows = await env.DB.prepare(
-    `SELECT id, url, signing_secret, events_json, consecutive_failures
+    `SELECT id, org_id, url, signing_secret, events_json, consecutive_failures
      FROM webhook_endpoints
      WHERE org_id = ? AND status = 'active'
      LIMIT 25`,
@@ -593,6 +600,7 @@ export async function dispatchOrgWebhooks(
     .bind(orgId)
     .all<{
       id: string;
+      org_id: string;
       url: string;
       signing_secret: string;
       events_json: string;
@@ -672,7 +680,10 @@ export async function dispatchOrgWebhooks(
 
       try {
         const ts = Math.floor(Date.now() / 1000);
-        const plainSecret = await revealSigningSecret(env, endpoint.signing_secret);
+        const endpointOrgId = endpoint.org_id || orgId;
+        const plainSecret = endpoint.signing_secret.startsWith("enc:v2:")
+          ? await decryptOrgEnvelopeV2(env, endpointOrgId, endpoint.signing_secret)
+          : await revealSigningSecret(env, endpoint.signing_secret);
         const sig = await signWebhookPayload(plainSecret, ts, rawBody);
         const res = await fetchWithTimeout(
           fetcher,
@@ -1258,7 +1269,9 @@ export function registerWebhookRoutes(app: ApiApp): void {
     const sigHeader = c.req.header("x-kumiro-signature-256");
     let plainSecret: string;
     try {
-      plainSecret = await revealSigningSecret(c.env, hook.signing_secret);
+      plainSecret = hook.signing_secret.startsWith("enc:v2:")
+        ? await decryptOrgEnvelopeV2(c.env, hook.org_id, hook.signing_secret)
+        : await revealSigningSecret(c.env, hook.signing_secret);
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return c.json(

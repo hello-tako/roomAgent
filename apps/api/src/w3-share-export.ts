@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { randomHex } from "./gateway-auth";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import { registerV9PublicReplayPlgRoutes } from "./v9-public-replay-plg";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
@@ -2065,4 +2066,6 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
 
   app.get("/v1/shares/:token/media", handlePublicShareMedia);
   app.post("/v1/shares/:token/media", handlePublicShareMedia);
+
+  registerV9PublicReplayPlgRoutes(app);
 }

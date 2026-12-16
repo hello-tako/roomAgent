@@ -7,7 +7,7 @@ import {
   extractCookieSessionToken,
   resolveHttpPrincipal,
 } from "./http-principal";
-import { limitedBody } from "./platform-control";
+import { bumped, limitedBody } from "./platform-control";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { isOrgAbuseLocked, resolveW7HumanRole } from "./w7-team-enterprise-growth";
@@ -15,7 +15,7 @@ import { isOrgAbuseLocked, resolveW7HumanRole } from "./w7-team-enterprise-growt
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
-type AbacErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 500;
+type AbacErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500;
 
 const MAX_JSON_BODY_BYTES = 65_536;
 const MAX_CONDITIONS_BYTES = 16_384;
@@ -2936,15 +2936,19 @@ export function registerV9AbacSimulatorRoutes(app: ApiApp): void {
       draftPolicies = validated.policies;
     } else if (isPlainObject(body.draft_rule)) {
       const dr = body.draft_rule;
+      const rawRuleTier = dr.scope_tier !== undefined ? dr.scope_tier : dr.tier;
       const mappedTier =
-        dr.scope_tier ??
-        (dr.tier === "platform" || dr.tier === "department" || dr.tier === "room"
+        rawRuleTier === undefined || rawRuleTier === null
           ? "org"
-          : dr.tier);
+          : typeof rawRuleTier === "string"
+            ? rawRuleTier.trim() === "platform"
+              ? "org"
+              : rawRuleTier.trim()
+            : "";
       const validated = validateDraftPoliciesList([
         {
           ...dr,
-          scope_tier: typeof mappedTier === "string" ? mappedTier : "org",
+          scope_tier: mappedTier,
         },
       ]);
       if (!validated.ok) {
@@ -2961,6 +2965,19 @@ export function registerV9AbacSimulatorRoutes(app: ApiApp): void {
       }
       draftSandboxes = validated.sandboxes;
     }
+
+    const simRateLimited = await bumped(c.env.DB, `abac_sim:${auth.orgId}`, 6, 1);
+    if (simRateLimited) {
+      c.header("Retry-After", "60");
+      return jsonErr(
+        c,
+        429,
+        "RATE_LIMITED",
+        "Too many ABAC policy simulations for this organization. Retry in 60 seconds.",
+      );
+    }
+
+    const perTableScanLimit = Math.min(maxEvents, Math.ceil(MAX_SIMULATION_EVENTS / 2));
 
     const readSession = openReadDbSession(c.env.DB, c.env, c.req.header("x-d1-bookmark"));
     const [
@@ -3000,7 +3017,7 @@ export function registerV9AbacSimulatorRoutes(app: ApiApp): void {
            ORDER BY created_at DESC, seq DESC
            LIMIT ?`,
         )
-        .bind(auth.orgId, maxEvents)
+        .bind(auth.orgId, perTableScanLimit)
         .all<{
           id: string;
           actor_type: string;
@@ -3020,7 +3037,7 @@ export function registerV9AbacSimulatorRoutes(app: ApiApp): void {
            ORDER BY created_at DESC, id DESC
            LIMIT ?`,
         )
-        .bind(auth.orgId, maxEvents)
+        .bind(auth.orgId, perTableScanLimit)
         .all<{
           id: number;
           room_id: string;
@@ -3507,19 +3524,128 @@ export function registerV9AbacSimulatorRoutes(app: ApiApp): void {
       binds.push(effect);
     }
 
-    const rowsRes = await readSession.db
-      .prepare(
-        `SELECT * FROM v9_abac_policies
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY priority ASC, created_at DESC, id ASC
-         LIMIT 500`,
-      )
-      .bind(...binds)
-      .all<V9AbacPolicyRow>();
+    const [rowsRes, defaultSandboxRow] = await Promise.all([
+      readSession.db
+        .prepare(
+          `SELECT * FROM v9_abac_policies
+           WHERE ${conditions.join(" AND ")}
+           ORDER BY priority ASC, created_at DESC, id ASC
+           LIMIT 500`,
+        )
+        .bind(...binds)
+        .all<V9AbacPolicyRow>(),
+      readSession.db
+        .prepare(
+          `SELECT * FROM v9_agent_capability_sandboxes
+           WHERE org_id = ?
+           ORDER BY updated_at DESC, employee_id ASC
+           LIMIT 1`,
+        )
+        .bind(auth.orgId)
+        .first<V9AgentCapabilitySandboxRow>(),
+    ]);
 
     applyD1BookmarkHeader(c, readSession);
     return c.json({
       policies: (rowsRes.results ?? []).map(serializeAbacPolicy),
+      ...(defaultSandboxRow ? { sandbox: serializeCapabilitySandbox(defaultSandboxRow) } : {}),
+    });
+  });
+
+  app.put("/orgs/:orgId/policies/sandbox", async (c) => {
+    const auth = await requireHumanOrgOwnerOrAdmin(c);
+    if (!auth.ok) return auth.response;
+
+    const parsedBody = await readBoundedJsonObject(c);
+    if (!parsedBody.ok) return parsedBody.response;
+    const body = parsedBody.value;
+
+    const validated = validateDraftSandboxesList([
+      {
+        ...body,
+        employee_id:
+          typeof body.employee_id === "string" && body.employee_id.trim()
+            ? body.employee_id.trim()
+            : "emp_org_default",
+      },
+    ]);
+    if (!validated.ok) {
+      return jsonErr(c, 400, "INVALID_INPUT", validated.message);
+    }
+    const sbx = validated.sandboxes[0]!;
+
+    const activeEmployees = await c.env.DB.prepare(
+      `SELECT id FROM employees WHERE org_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 200`,
+    )
+      .bind(auth.orgId)
+      .all<{ id: string }>();
+
+    const nowIso = new Date().toISOString();
+    const targetEmployees = activeEmployees.results ?? [];
+    for (const emp of targetEmployees) {
+      await c.env.DB.prepare(
+        `INSERT INTO v9_agent_capability_sandboxes (
+           id, org_id, employee_id, max_data_classification, allowed_mcp_tools_json,
+           allowed_repo_path_globs_json, egress_domain_allowlist_json, can_delegate_to_agents,
+           max_spend_microcents_per_turn, enforcement_mode, updated_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(org_id, employee_id) DO UPDATE SET
+           max_data_classification = excluded.max_data_classification,
+           allowed_mcp_tools_json = excluded.allowed_mcp_tools_json,
+           allowed_repo_path_globs_json = excluded.allowed_repo_path_globs_json,
+           egress_domain_allowlist_json = excluded.egress_domain_allowlist_json,
+           can_delegate_to_agents = excluded.can_delegate_to_agents,
+           max_spend_microcents_per_turn = excluded.max_spend_microcents_per_turn,
+           enforcement_mode = excluded.enforcement_mode,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(
+          `v9cs_${randomHex(16)}`,
+          auth.orgId,
+          emp.id,
+          sbx.max_data_classification ?? "confidential",
+          JSON.stringify(sbx.allowed_mcp_tools ?? ["*"]),
+          JSON.stringify(sbx.allowed_repo_path_globs ?? ["**"]),
+          JSON.stringify(sbx.egress_domain_allowlist ?? []),
+          sbx.can_delegate_to_agents === false ? 0 : 1,
+          sbx.max_spend_microcents_per_turn ?? 25_000_000,
+          sbx.enforcement_mode ?? "ENFORCE",
+          auth.userId,
+          nowIso,
+          nowIso,
+        )
+        .run();
+    }
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.orgId,
+      actorType: "human",
+      actorId: auth.userId,
+      category: "role.change",
+      action: "v9.abac.org_sandbox.updated",
+      targetType: "organization",
+      targetId: auth.orgId,
+      metadata: {
+        updated_employees: targetEmployees.length,
+        max_data_classification: sbx.max_data_classification ?? "confidential",
+        enforcement_mode: sbx.enforcement_mode ?? "ENFORCE",
+      },
+    });
+
+    return c.json({
+      ok: true,
+      updated_employees: targetEmployees.length,
+      sandbox: {
+        max_data_classification: sbx.max_data_classification ?? "confidential",
+        allowed_mcp_tools: sbx.allowed_mcp_tools ?? ["*"],
+        allowed_repo_path_globs: sbx.allowed_repo_path_globs ?? ["**"],
+        egress_domain_allowlist: sbx.egress_domain_allowlist ?? [],
+        can_delegate_to_agents: sbx.can_delegate_to_agents !== false,
+        max_spend_microcents_per_turn: sbx.max_spend_microcents_per_turn ?? 25_000_000,
+        enforcement_mode: sbx.enforcement_mode ?? "ENFORCE",
+        updated_at: nowIso,
+      },
     });
   });
 
@@ -3535,16 +3661,9 @@ export function registerV9AbacSimulatorRoutes(app: ApiApp): void {
       typeof body.scope_tier === "string"
         ? body.scope_tier.trim()
         : typeof body.tier === "string"
-          ? body.tier.trim() === "platform"
-            ? "org"
-            : body.tier.trim()
+          ? body.tier.trim()
           : "";
-    const scopeTier =
-      rawTierInput === "department" && !body.department_id
-        ? "org"
-        : rawTierInput === "room" && !body.room_id
-          ? "org"
-          : rawTierInput;
+    const scopeTier = rawTierInput === "platform" ? "org" : rawTierInput;
     if (!SCOPE_TIERS.has(scopeTier)) {
       return jsonErr(
         c,

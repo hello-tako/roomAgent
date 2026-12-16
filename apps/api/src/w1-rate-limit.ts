@@ -4,8 +4,10 @@ import { isGatewayBearerToken, randomHex } from "./gateway-auth";
 import { securityHeaders } from "./http-guard";
 import { extractCookieSessionToken, resolveHttpPrincipalDetails } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
+import { bumped } from "./platform-control";
 import { type AnalyticsEngineDataset, tenantIdFromPath } from "./telemetry";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { getActiveAdminTenantThrottle, type AdminTenantThrottleRow } from "./v9-dpop-merkle-admin2";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -101,6 +103,54 @@ const policySnapshotCache = new WeakMap<D1Database, PolicySnapshotCacheState>();
 /** Immediately invalidates the 30-second in-isolate rate_limit_policies cache. */
 export function clearRateLimitPolicyCache(): void {
   policyCacheGeneration += 1;
+}
+
+const ADMIN_TENANT_THROTTLE_CACHE_TTL_MS = 5_000;
+const ADMIN_TENANT_THROTTLE_CACHE_MAX_ENTRIES = 500;
+const adminTenantThrottleCache = new Map<
+  string,
+  { db: D1Database; value: AdminTenantThrottleRow | null; expiresAtMs: number }
+>();
+
+/** Immediately invalidates the 5-second in-isolate v9_admin_tenant_throttles cache. */
+export function clearAdminTenantThrottleCache(orgId?: string): void {
+  if (orgId !== undefined) {
+    adminTenantThrottleCache.delete(orgId);
+    return;
+  }
+  adminTenantThrottleCache.clear();
+}
+
+async function getCachedActiveAdminTenantThrottle(
+  db: D1Database,
+  orgId: string,
+  nowMs = Date.now(),
+): Promise<AdminTenantThrottleRow | null> {
+  const nowIso = new Date(nowMs).toISOString();
+  const cached = adminTenantThrottleCache.get(orgId);
+  if (cached && cached.db === db && cached.expiresAtMs > nowMs) {
+    if (cached.value && cached.value.expires_at <= nowIso) {
+      adminTenantThrottleCache.delete(orgId);
+    } else {
+      return cached.value;
+    }
+  }
+  const active = await getActiveAdminTenantThrottle(db, orgId, nowIso).catch(() => null);
+  if (
+    adminTenantThrottleCache.size >= ADMIN_TENANT_THROTTLE_CACHE_MAX_ENTRIES &&
+    !adminTenantThrottleCache.has(orgId)
+  ) {
+    const oldestKey = adminTenantThrottleCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      adminTenantThrottleCache.delete(oldestKey);
+    }
+  }
+  adminTenantThrottleCache.set(orgId, {
+    db,
+    value: active,
+    expiresAtMs: nowMs + ADMIN_TENANT_THROTTLE_CACHE_TTL_MS,
+  });
+  return active;
 }
 
 async function lookupMatchedPolicies(
@@ -502,6 +552,26 @@ async function resolveAuthenticatedTokenAndOrg(
   if (!c.env?.DB) {
     return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
   }
+  const dpopEttMatch = /^DPoP\s+(kmr_ett_[0-9a-f]{48})$/i.exec(auth.trim());
+  if (dpopEttMatch?.[1] && isUltraFlagEnabled(c.env, "V9_DPOP_MERKLE_ADMIN2_ENABLED")) {
+    const ettHash = await sha256Hex(dpopEttMatch[1]);
+    const ettRow = await c.env.DB.prepare(
+      `SELECT id, org_id FROM v9_ephemeral_task_tokens
+       WHERE token_sha256 = ? AND status = 'active' AND revoked_at IS NULL
+       LIMIT 1`,
+    )
+      .bind(ettHash)
+      .first<{ id: string; org_id: string }>()
+      .catch(() => null);
+    if (ettRow) {
+      return {
+        tokenScopeId: ettHash.slice(0, 32),
+        tokenAliases: [ettRow.id],
+        verifiedOrgId: !candidateOrgId || ettRow.org_id === candidateOrgId ? ettRow.org_id : null,
+      };
+    }
+    return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
+  }
   const isKnownBearerFormat =
     bearer.length > 0 &&
     (isGatewayBearerToken(bearer) ||
@@ -625,14 +695,77 @@ async function resolveAuthenticatedTokenAndOrg(
  */
 export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars> {
   return async (c: Ctx, next: Next): Promise<Response | void> => {
+    const w1RlEnabled = isUltraFlagEnabled(c.env, "W1_RATE_LIMIT_ENABLED");
+    const admin2ThrottleEnabled = isUltraFlagEnabled(c.env, "V9_DPOP_MERKLE_ADMIN2_ENABLED");
     if (
-      !isUltraFlagEnabled(c.env, "W1_RATE_LIMIT_ENABLED") ||
+      (!w1RlEnabled && !admin2ThrottleEnabled) ||
       !c.env?.DB ||
       c.req.path === "/health" ||
       c.req.path === "/healthz" ||
       c.req.path === "/admin" ||
       c.req.path.startsWith("/admin/")
     ) {
+      await next();
+      return;
+    }
+
+    const enforceSurgicalAdminThrottle = async (orgId: string): Promise<Response | null> => {
+      const activeThrottle = await getCachedActiveAdminTenantThrottle(c.env.DB, orgId);
+      if (!activeThrottle) {
+        return null;
+      }
+      const exceeded = await bumped(
+        c.env.DB,
+        `v9_admin_throttle:${orgId}`,
+        activeThrottle.max_rpm,
+        1,
+      );
+      if (!exceeded) {
+        return null;
+      }
+      c.header("X-RateLimit-Limit", String(activeThrottle.max_rpm));
+      c.header("X-RateLimit-Remaining", "0");
+      c.header("Retry-After", "60");
+      return c.json(
+        {
+          error: {
+            code: "RATE_LIMITED",
+            message: "Organization request rate exceeded active platform throttle.",
+            scope: "org",
+            retry_after_seconds: 60,
+            request_id: c.get("requestId"),
+          },
+        },
+        429,
+      );
+    };
+
+    if (!w1RlEnabled) {
+      // Only V9_DPOP_MERKLE_ADMIN2_ENABLED is active: check surgical tenant throttle with minimal overhead.
+      const requestedOrgId = extractRequestedOrgId(c);
+      if (requestedOrgId) {
+        const candidateThrottle = await getCachedActiveAdminTenantThrottle(
+          c.env.DB,
+          requestedOrgId,
+        );
+        if (candidateThrottle) {
+          const resolved = await resolveAuthenticatedTokenAndOrg(c, requestedOrgId);
+          if (resolved.verifiedOrgId === requestedOrgId) {
+            const blockedResponse = await enforceSurgicalAdminThrottle(resolved.verifiedOrgId);
+            if (blockedResponse) {
+              return blockedResponse;
+            }
+          }
+        }
+      } else if (c.req.header("authorization") || c.req.header("cookie")) {
+        const resolved = await resolveAuthenticatedTokenAndOrg(c, null);
+        if (resolved.verifiedOrgId) {
+          const blockedResponse = await enforceSurgicalAdminThrottle(resolved.verifiedOrgId);
+          if (blockedResponse) {
+            return blockedResponse;
+          }
+        }
+      }
       await next();
       return;
     }
@@ -655,6 +788,12 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
 
     const requestedOrgId = extractRequestedOrgId(c);
     const resolved = await resolveAuthenticatedTokenAndOrg(c, requestedOrgId);
+    if (admin2ThrottleEnabled && resolved.verifiedOrgId) {
+      const blockedResponse = await enforceSurgicalAdminThrottle(resolved.verifiedOrgId);
+      if (blockedResponse) {
+        return blockedResponse;
+      }
+    }
     if (resolved.tokenScopeId) {
       checks.push({
         scopeType: "token",

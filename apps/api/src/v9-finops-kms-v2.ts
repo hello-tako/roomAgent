@@ -14,6 +14,13 @@ import {
 } from "./w7-team-enterprise-growth";
 import { revealSigningSecret, WebhookKeyMissingError } from "./webhooks-route";
 
+declare global {
+  interface Env {
+    KMS_MASTER_KEK?: string;
+    WEBHOOK_ENCRYPTION_KEY?: string;
+  }
+}
+
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
@@ -33,6 +40,11 @@ const EWMA_BASELINE_LOOKBACK_MS = 15 * 60_000;
 const EWMA_MIN_TURNS_FOR_SPIKE = 3;
 const EWMA_ALPHA = 0.3;
 const KMS_ROTATION_INTERVAL_MS = 90 * 86_400_000;
+const KMS_KEK_ID_MASTER_V2 = "kek_master_v2";
+const KMS_KEK_ID_WEBHOOK_V1 = "kek_webhook_v1";
+const KMS_REWRAP_LIMIT = 500;
+const KMS_REWRAP_BATCH_CHUNK_SIZE = 25;
+const KMS_SHREDDED_TOMBSTONE = "shredded:v2";
 const READONLY_SCOPES = new Set(["room.read", "task.read", "artifact.read"]);
 
 const HKDF_SALT = new TextEncoder().encode("kumiro:kms:hkdf:salt:v2");
@@ -46,6 +58,7 @@ export type V9CircuitBreakerStatus = "tripped" | "reset";
 export type V9KmsDekStatus = "active" | "retiring" | "shredded";
 
 export interface V9ModelPricingCatalogRow {
+  org_id?: string;
   model_id: string;
   provider: string;
   tier: V9ModelTier;
@@ -682,9 +695,10 @@ async function requireHumanTrueOrgOwner(
 // Part 1: FinOps Microcents Catalog, Department Budgets, Router & Breakers
 // ============================================================================
 
-/** Loads the merged pricing catalog (canonical built-in defaults overlaid by D1 overrides/custom models). */
+/** Loads the org-scoped merged pricing catalog (canonical built-in defaults overlaid by per-org D1 overrides/custom models). */
 export async function loadMergedModelPricingCatalog(
   db: Pick<D1Database, "prepare">,
+  orgId: string,
 ): Promise<Map<string, V9ModelPricingCatalogEntry>> {
   const map = new Map<string, V9ModelPricingCatalogEntry>();
   for (const item of DEFAULT_V9_MODEL_PRICING_CATALOG) {
@@ -692,11 +706,13 @@ export async function loadMergedModelPricingCatalog(
   }
   const overrides = await db
     .prepare(
-      `SELECT model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m,
+      `SELECT org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m,
               downgrade_model_id, updated_at
        FROM v9_model_pricing_catalog
+       WHERE org_id = ?
        ORDER BY model_id ASC`,
     )
+    .bind(orgId)
     .all<V9ModelPricingCatalogRow>();
   for (const row of overrides.results ?? []) {
     map.set(row.model_id, {
@@ -706,6 +722,30 @@ export async function loadMergedModelPricingCatalog(
     });
   }
   return map;
+}
+
+function wouldIntroduceDowngradeCycle(
+  catalog: Map<string, V9ModelPricingCatalogEntry>,
+  modelId: string,
+  downgradeModelId: string | null,
+): boolean {
+  if (!downgradeModelId) {
+    return false;
+  }
+  if (downgradeModelId === modelId) {
+    return true;
+  }
+  const visited = new Set<string>([modelId]);
+  let cursor: string | null = downgradeModelId;
+  while (cursor) {
+    if (visited.has(cursor)) {
+      return true;
+    }
+    visited.add(cursor);
+    cursor =
+      cursor === modelId ? downgradeModelId : (catalog.get(cursor)?.downgrade_model_id ?? null);
+  }
+  return false;
 }
 
 /**
@@ -946,6 +986,7 @@ async function detectA2APingPong6TurnLoop(
     actorType: "human" | "employee";
     actorId: string;
     reportedConsecutiveAgentTurns?: number;
+    skipOnZeroTokenNoOpPing?: boolean;
     latestResetAtIso: string | null;
     nowMs: number;
   },
@@ -955,6 +996,15 @@ async function detectA2APingPong6TurnLoop(
   distinctAgents: string[];
   source: "caller_reported" | "room_messages" | "finops_ledger" | "none";
 }> {
+  if (input.skipOnZeroTokenNoOpPing) {
+    return {
+      tripped: false,
+      consecutiveTurns: 0,
+      distinctAgents: [],
+      source: "none",
+    };
+  }
+
   if (
     input.reportedConsecutiveAgentTurns !== undefined &&
     input.reportedConsecutiveAgentTurns >= PING_PONG_TURN_THRESHOLD
@@ -1052,6 +1102,7 @@ async function detectA2APingPong6TurnLoop(
     `SELECT employee_id, created_at
      FROM v9_finops_microcent_ledger
      WHERE org_id = ? AND room_id = ? AND created_at > ?
+       AND (input_tokens + output_tokens) > 0
      ORDER BY created_at DESC
      LIMIT 12`,
   )
@@ -1213,6 +1264,7 @@ export interface RouteAndMeterFinopsTurnInput {
   outputTokens?: number;
   attestationKind?: V9FinopsAttestationKind;
   consecutiveAgentTurns?: number;
+  skipPingPongOnZeroTokenNoOp?: boolean;
   ewmaSpikeLimitMicrocentsPerMin?: number;
   commit?: boolean;
   actorType?: "human" | "employee";
@@ -1312,8 +1364,8 @@ export async function routeAndMeterFinopsTurn(
     };
   }
 
-  // 2. Look up requested model in pricing catalog (fail-closed on unknown models).
-  const catalog = await loadMergedModelPricingCatalog(env.DB);
+  // 2. Look up requested model in org-scoped pricing catalog (fail-closed on unknown models).
+  const catalog = await loadMergedModelPricingCatalog(env.DB, input.orgId);
   const requestedPricing = catalog.get(requestedModelId);
   if (!requestedPricing) {
     return {
@@ -1332,6 +1384,7 @@ export async function routeAndMeterFinopsTurn(
     actorType: input.actorType ?? "employee",
     actorId: input.actorId ?? input.employeeId,
     reportedConsecutiveAgentTurns: input.consecutiveAgentTurns,
+    skipOnZeroTokenNoOpPing: input.skipPingPongOnZeroTokenNoOp,
     latestResetAtIso: latestResetRow?.latest_reset_at ?? null,
     nowMs,
   });
@@ -1581,6 +1634,10 @@ export async function routeAndMeterFinopsTurn(
            WHERE b.org_id = ? AND b.department_id = ?
              AND b.monthly_limit_microcents > 0
              AND b.daily_limit_microcents > 0
+             AND (CASE WHEN b.month_key = ? THEN b.spent_month_microcents ELSE 0 END) * 100
+                 < b.monthly_limit_microcents * b.hard_stop_pct
+             AND (CASE WHEN b.day_key = ? THEN b.spent_day_microcents ELSE 0 END) * 100
+                 < b.daily_limit_microcents * b.hard_stop_pct
              AND ((CASE WHEN b.month_key = ? THEN b.spent_month_microcents ELSE 0 END) + ?) * 100
                  <= b.monthly_limit_microcents * b.hard_stop_pct
              AND ((CASE WHEN b.day_key = ? THEN b.spent_day_microcents ELSE 0 END) + ?) * 100
@@ -1604,6 +1661,8 @@ export async function routeAndMeterFinopsTurn(
         input.orgId,
         departmentId,
         monthKey,
+        dayKey,
+        monthKey,
         costMicrocents,
         dayKey,
         costMicrocents,
@@ -1619,6 +1678,10 @@ export async function routeAndMeterFinopsTurn(
          WHERE org_id = ? AND department_id = ?
            AND monthly_limit_microcents > 0
            AND daily_limit_microcents > 0
+           AND (CASE WHEN month_key = ? THEN spent_month_microcents ELSE 0 END) * 100
+               < monthly_limit_microcents * hard_stop_pct
+           AND (CASE WHEN day_key = ? THEN spent_day_microcents ELSE 0 END) * 100
+               < daily_limit_microcents * hard_stop_pct
            AND ((CASE WHEN month_key = ? THEN spent_month_microcents ELSE 0 END) + ?) * 100
                <= monthly_limit_microcents * hard_stop_pct
            AND ((CASE WHEN day_key = ? THEN spent_day_microcents ELSE 0 END) + ?) * 100
@@ -1634,6 +1697,8 @@ export async function routeAndMeterFinopsTurn(
         input.orgId,
         departmentId,
         monthKey,
+        dayKey,
+        monthKey,
         costMicrocents,
         dayKey,
         costMicrocents,
@@ -1646,6 +1711,14 @@ export async function routeAndMeterFinopsTurn(
             .bind(entry.id, entry.org_id)
             .run();
         }
+        const concurrentRow = await env.DB.prepare(
+          `SELECT * FROM v9_department_budgets WHERE org_id = ? AND department_id = ? LIMIT 1`,
+        )
+          .bind(input.orgId, departmentId)
+          .first<V9DepartmentBudgetRow>();
+        const concurrentBudget = concurrentRow
+          ? normalizeDepartmentBudgetRow(concurrentRow, nowIso)
+          : normalizedBudget;
         const trip = await insertOrReuseActiveTrip(env.DB, {
           orgId: input.orgId,
           roomId: input.roomId,
@@ -1654,6 +1727,8 @@ export async function routeAndMeterFinopsTurn(
           details: {
             department_id: departmentId,
             turn_cost_microcents: costMicrocents,
+            utilization_pct: concurrentBudget.utilization_pct,
+            hard_stop_pct: concurrentBudget.hard_stop_pct,
             concurrent_guard: true,
           },
           nowIso,
@@ -1665,8 +1740,8 @@ export async function routeAndMeterFinopsTurn(
           message: "Department budget hard stop cap reached during atomic commit.",
           trip: serializeCircuitBreakerTrip(trip),
           department_id: departmentId,
-          utilization_pct: normalizedBudget.utilization_pct,
-          hard_stop_pct: normalizedBudget.hard_stop_pct,
+          utilization_pct: concurrentBudget.utilization_pct,
+          hard_stop_pct: concurrentBudget.hard_stop_pct,
         };
       }
 
@@ -1734,24 +1809,44 @@ export async function routeAndMeterFinopsTurn(
 // Part 2: 2-Tier KMS Envelope Encryption v2 (KEK -> Per-Org DEK, enc:v2:)
 // ============================================================================
 
-function resolveRawKekMaterial(env: Env): { material: string; kekId: string } {
-  const rawEnv = (env ?? {}) as unknown as Record<string, unknown>;
-  const kmsMaster = typeof rawEnv.KMS_MASTER_KEK === "string" ? rawEnv.KMS_MASTER_KEK.trim() : "";
+function resolveConfiguredKekIdLabel(env: Env): string {
+  const kmsMaster = typeof env?.KMS_MASTER_KEK === "string" ? env.KMS_MASTER_KEK.trim() : "";
+  if (kmsMaster.length >= 16) {
+    return KMS_KEK_ID_MASTER_V2;
+  }
   const webhookFallback =
-    typeof rawEnv.WEBHOOK_ENCRYPTION_KEY === "string" ? rawEnv.WEBHOOK_ENCRYPTION_KEY.trim() : "";
-  const material = kmsMaster || webhookFallback;
-  if (material.length < 16) {
+    typeof env?.WEBHOOK_ENCRYPTION_KEY === "string" ? env.WEBHOOK_ENCRYPTION_KEY.trim() : "";
+  if (webhookFallback.length >= 16) {
+    return KMS_KEK_ID_WEBHOOK_V1;
+  }
+  return KMS_KEK_ID_MASTER_V2;
+}
+
+function resolveRawKekMaterial(env: Env): { material: string; kekId: string } {
+  const kmsMaster = typeof env?.KMS_MASTER_KEK === "string" ? env.KMS_MASTER_KEK.trim() : "";
+  const webhookFallback =
+    typeof env?.WEBHOOK_ENCRYPTION_KEY === "string" ? env.WEBHOOK_ENCRYPTION_KEY.trim() : "";
+  if (kmsMaster.length > 0) {
+    if (kmsMaster.length < 16) {
+      throw new KmsEnvelopeError(
+        "KMS_KEK_UNCONFIGURED",
+        "Master KEK (KMS_MASTER_KEK) must be at least 16 characters.",
+        503,
+      );
+    }
+    return { material: kmsMaster, kekId: KMS_KEK_ID_MASTER_V2 };
+  }
+  if (webhookFallback.length < 16) {
     throw new KmsEnvelopeError(
       "KMS_KEK_UNCONFIGURED",
       "Master KEK (KMS_MASTER_KEK or WEBHOOK_ENCRYPTION_KEY) must be at least 16 characters.",
       503,
     );
   }
-  return { material, kekId: "kek_v1" };
+  return { material: webhookFallback, kekId: KMS_KEK_ID_WEBHOOK_V1 };
 }
 
-async function deriveMasterKek(env: Env): Promise<{ kek: CryptoKey; kekId: string }> {
-  const { material, kekId } = resolveRawKekMaterial(env);
+async function importHkdfAesKek(material: string): Promise<CryptoKey> {
   const baseKey = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(material) as BufferSource,
@@ -1759,7 +1854,7 @@ async function deriveMasterKek(env: Env): Promise<{ kek: CryptoKey; kekId: strin
     false,
     ["deriveKey"],
   );
-  const kek = await crypto.subtle.deriveKey(
+  return crypto.subtle.deriveKey(
     {
       name: "HKDF",
       hash: "SHA-256",
@@ -1771,7 +1866,56 @@ async function deriveMasterKek(env: Env): Promise<{ kek: CryptoKey; kekId: strin
     false,
     ["encrypt", "decrypt"],
   );
+}
+
+async function deriveMasterKek(env: Env): Promise<{ kek: CryptoKey; kekId: string }> {
+  const { material, kekId } = resolveRawKekMaterial(env);
+  const kek = await importHkdfAesKek(material);
   return { kek, kekId };
+}
+
+async function deriveKekForId(
+  env: Env,
+  requestedKekId?: string | null,
+): Promise<{ kek: CryptoKey; kekId: string; fallbackKek: CryptoKey | null }> {
+  const kmsMaster = typeof env?.KMS_MASTER_KEK === "string" ? env.KMS_MASTER_KEK.trim() : "";
+  const webhookFallback =
+    typeof env?.WEBHOOK_ENCRYPTION_KEY === "string" ? env.WEBHOOK_ENCRYPTION_KEY.trim() : "";
+
+  if (requestedKekId === KMS_KEK_ID_WEBHOOK_V1) {
+    if (webhookFallback.length < 16) {
+      throw new KmsEnvelopeError(
+        "KMS_KEK_UNCONFIGURED",
+        "WEBHOOK_ENCRYPTION_KEY (at least 16 characters) is required to unwrap kek_webhook_v1 DEK.",
+        503,
+      );
+    }
+    const kek = await importHkdfAesKek(webhookFallback);
+    return { kek, kekId: KMS_KEK_ID_WEBHOOK_V1, fallbackKek: null };
+  }
+
+  if (requestedKekId === KMS_KEK_ID_MASTER_V2) {
+    if (kmsMaster.length < 16) {
+      throw new KmsEnvelopeError(
+        "KMS_KEK_UNCONFIGURED",
+        "KMS_MASTER_KEK (at least 16 characters) is required to unwrap kek_master_v2 DEK.",
+        503,
+      );
+    }
+    const kek = await importHkdfAesKek(kmsMaster);
+    return { kek, kekId: KMS_KEK_ID_MASTER_V2, fallbackKek: null };
+  }
+
+  const primary = await deriveMasterKek(env);
+  let fallbackKek: CryptoKey | null = null;
+  if (
+    primary.kekId === KMS_KEK_ID_MASTER_V2 &&
+    webhookFallback.length >= 16 &&
+    webhookFallback !== kmsMaster
+  ) {
+    fallbackKek = await importHkdfAesKek(webhookFallback);
+  }
+  return { kek: primary.kek, kekId: primary.kekId, fallbackKek };
 }
 
 function buildDekWrapAad(orgId: string, dekVersion: number): Uint8Array {
@@ -1818,9 +1962,12 @@ async function generateAndWrapOrgDek(
 }
 
 async function unwrapOrgDek(
-  kek: CryptoKey,
+  env: Env,
   orgId: string,
-  row: Pick<V9OrgKmsDekRow, "dek_version" | "wrapped_dek_b64" | "wrap_iv_b64" | "status">,
+  row: Pick<
+    V9OrgKmsDekRow,
+    "dek_version" | "wrapped_dek_b64" | "wrap_iv_b64" | "kek_id" | "status"
+  >,
 ): Promise<CryptoKey> {
   if (row.status === "shredded" || !row.wrapped_dek_b64 || !row.wrap_iv_b64) {
     throw new KmsEnvelopeError(
@@ -1837,6 +1984,7 @@ async function unwrapOrgDek(
   } catch {
     throw new KmsEnvelopeError("KMS_DECRYPT_FAILED", "Corrupt wrapped DEK encoding.", 500);
   }
+  const { kek, fallbackKek } = await deriveKekForId(env, row.kek_id);
   const aad = buildDekWrapAad(orgId, row.dek_version);
   let rawDekBuf: ArrayBuffer;
   try {
@@ -1850,11 +1998,30 @@ async function unwrapOrgDek(
       wrappedBytes as BufferSource,
     );
   } catch {
-    throw new KmsEnvelopeError(
-      "KMS_DECRYPT_FAILED",
-      "Failed to unwrap organization DEK under master KEK.",
-      500,
-    );
+    if (!fallbackKek) {
+      throw new KmsEnvelopeError(
+        "KMS_DECRYPT_FAILED",
+        "Failed to unwrap organization DEK under master KEK.",
+        500,
+      );
+    }
+    try {
+      rawDekBuf = await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: wrapIv as BufferSource,
+          additionalData: aad as BufferSource,
+        },
+        fallbackKek,
+        wrappedBytes as BufferSource,
+      );
+    } catch {
+      throw new KmsEnvelopeError(
+        "KMS_DECRYPT_FAILED",
+        "Failed to unwrap organization DEK under master KEK.",
+        500,
+      );
+    }
   }
   const rawBytes = new Uint8Array(rawDekBuf);
   try {
@@ -1875,8 +2042,6 @@ async function unwrapOrgDek(
 
 async function ensureActiveOrgDek(
   env: Env,
-  kek: CryptoKey,
-  kekId: string,
   orgId: string,
 ): Promise<{ dekVersion: number; dekKey: CryptoKey }> {
   const existing = await env.DB.prepare(
@@ -1890,7 +2055,7 @@ async function ensureActiveOrgDek(
   const rows = existing.results ?? [];
   const activeRow = rows.find((r) => r.status === "active");
   if (activeRow) {
-    const dekKey = await unwrapOrgDek(kek, orgId, activeRow);
+    const dekKey = await unwrapOrgDek(env, orgId, activeRow);
     return { dekVersion: activeRow.dek_version, dekKey };
   }
 
@@ -1902,6 +2067,7 @@ async function ensureActiveOrgDek(
     );
   }
 
+  const { kek, kekId } = await deriveMasterKek(env);
   const nextVersion = rows.length > 0 ? (rows[0]?.dek_version ?? 0) + 1 : 1;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -1946,8 +2112,28 @@ async function ensureActiveOrgDek(
       500,
     );
   }
-  const dekKey = await unwrapOrgDek(kek, orgId, winner);
+  const dekKey = await unwrapOrgDek(env, orgId, winner);
   return { dekVersion: winner.dek_version, dekKey };
+}
+
+async function encryptPlaintextWithOrgDek(
+  orgId: string,
+  dekVersion: number,
+  dekKey: CryptoKey,
+  plaintext: string,
+): Promise<string> {
+  const dataIv = crypto.getRandomValues(new Uint8Array(12));
+  const dataAad = buildDataEnvelopeAad(orgId, dekVersion);
+  const cipherBuf = await crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: dataIv as BufferSource,
+      additionalData: dataAad as BufferSource,
+    },
+    dekKey,
+    new TextEncoder().encode(plaintext) as BufferSource,
+  );
+  return `enc:v2:${orgId}:${dekVersion}:${bytesToHex(dataIv)}:${bytesToHex(new Uint8Array(cipherBuf))}`;
 }
 
 /**
@@ -1962,22 +2148,9 @@ export async function encryptOrgEnvelopeV2(
   if (!isId(orgId, "org")) {
     throw new KmsEnvelopeError("KMS_TENANT_MISMATCH", "Valid organization ID is required.", 400);
   }
-  const { kek, kekId } = await deriveMasterKek(env);
-  const { dekVersion, dekKey } = await ensureActiveOrgDek(env, kek, kekId, orgId);
-
-  const dataIv = crypto.getRandomValues(new Uint8Array(12));
-  const dataAad = buildDataEnvelopeAad(orgId, dekVersion);
-  const cipherBuf = await crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv: dataIv as BufferSource,
-      additionalData: dataAad as BufferSource,
-    },
-    dekKey,
-    new TextEncoder().encode(plaintext) as BufferSource,
-  );
-
-  return `enc:v2:${orgId}:${dekVersion}:${bytesToHex(dataIv)}:${bytesToHex(new Uint8Array(cipherBuf))}`;
+  resolveRawKekMaterial(env);
+  const { dekVersion, dekKey } = await ensureActiveOrgDek(env, orgId);
+  return encryptPlaintextWithOrgDek(orgId, dekVersion, dekKey, plaintext);
 }
 
 /**
@@ -1995,6 +2168,35 @@ export async function decryptOrgEnvelopeV2(
   }
   if (typeof ciphertext !== "string" || ciphertext.length === 0) {
     throw new KmsEnvelopeError("KMS_CIPHERTEXT_INVALID", "Ciphertext is required.", 400);
+  }
+
+  if (ciphertext === KMS_SHREDDED_TOMBSTONE || ciphertext.startsWith("shredded:")) {
+    throw new KmsEnvelopeError(
+      "KMS_ORG_CRYPTO_SHREDDED",
+      "Organization secret has been permanently crypto-shredded.",
+      410,
+    );
+  }
+
+  if (env.DB) {
+    const shreddedOrg = await env.DB.prepare(
+      `SELECT 1 FROM v9_org_kms_deks
+       WHERE org_id = ? AND status = 'shredded'
+         AND NOT EXISTS (
+           SELECT 1 FROM v9_org_kms_deks
+           WHERE org_id = ? AND status IN ('active', 'retiring')
+         )
+       LIMIT 1`,
+    )
+      .bind(orgId, orgId)
+      .first();
+    if (shreddedOrg) {
+      throw new KmsEnvelopeError(
+        "KMS_ORG_CRYPTO_SHREDDED",
+        "Organization DEK has been permanently crypto-shredded.",
+        410,
+      );
+    }
   }
 
   if (ciphertext.startsWith("enc:v1:")) {
@@ -2024,7 +2226,6 @@ export async function decryptOrgEnvelopeV2(
     );
   }
 
-  const { kek } = await deriveMasterKek(env);
   const parts = ciphertext.split(":");
   if (parts.length !== 6) {
     throw new KmsEnvelopeError("KMS_CIPHERTEXT_INVALID", "Malformed enc:v2 envelope.", 400);
@@ -2105,7 +2306,7 @@ export async function decryptOrgEnvelopeV2(
     throw new KmsEnvelopeError("KMS_DECRYPT_FAILED", "Organization DEK is not usable.", 403);
   }
 
-  const dekKey = await unwrapOrgDek(kek, orgId, dekRow);
+  const dekKey = await unwrapOrgDek(env, orgId, dekRow);
   const dataAad = buildDataEnvelopeAad(orgId, dekVersion);
 
   try {
@@ -2240,7 +2441,7 @@ async function authorizeRoomRouteCaller(
   return { ok: true, roomDepartmentId: row.department_id, role };
 }
 
-function serializeKmsMetadata(orgId: string, rows: V9OrgKmsDekMetadataRow[]) {
+function serializeKmsMetadata(orgId: string, rows: V9OrgKmsDekMetadataRow[], env?: Env) {
   const active = rows.find((r) => r.status === "active") ?? null;
   const retiringVersions = rows
     .filter((r) => r.status === "retiring")
@@ -2249,6 +2450,7 @@ function serializeKmsMetadata(orgId: string, rows: V9OrgKmsDekMetadataRow[]) {
   const shreddedRows = rows.filter((r) => r.status === "shredded");
   const isShredded = rows.length > 0 && active === null && shreddedRows.length > 0;
   const latestShredded = shreddedRows[0] ?? null;
+  const fallbackKekId = env ? resolveConfiguredKekIdLabel(env) : KMS_KEK_ID_MASTER_V2;
 
   return {
     org_id: orgId,
@@ -2265,7 +2467,7 @@ function serializeKmsMetadata(orgId: string, rows: V9OrgKmsDekMetadataRow[]) {
     rotate_due_at: active ? active.rotate_due_at : null,
     shredded_at: latestShredded ? latestShredded.shredded_at : null,
     shred_receipt_sha256: latestShredded ? latestShredded.shred_receipt_sha256 : null,
-    kek_id: active?.kek_id ?? rows[0]?.kek_id ?? "kek_v1",
+    kek_id: active?.kek_id ?? rows[0]?.kek_id ?? fallbackKekId,
     versions: rows.map((r) => ({
       id: r.id,
       dek_version: r.dek_version,
@@ -2299,7 +2501,7 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
 
     const nowIso = new Date().toISOString();
     const [catalogMap, budgetsRes, ledgerRes, tripsRes, totalsRow, kmsRowsRes] = await Promise.all([
-      loadMergedModelPricingCatalog(readSession.db),
+      loadMergedModelPricingCatalog(readSession.db, auth.orgId),
       readSession.db
         .prepare(
           `SELECT b.*, d.name AS department_name
@@ -2400,7 +2602,7 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
       recent_ledger: ledgerRes.results ?? [],
       active_trips: serializedTrips,
       circuit_breakers: serializedTrips,
-      kms: serializeKmsMetadata(auth.orgId, kmsRowsRes.results ?? []),
+      kms: serializeKmsMetadata(auth.orgId, kmsRowsRes.results ?? [], c.env),
       totals: resolvedTotals,
     });
   });
@@ -2465,13 +2667,25 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
       return jsonErr(c, 400, "INVALID_INPUT", "Invalid model pricing catalog payload.");
     }
 
+    if (downgradeModelId !== null) {
+      const mergedCatalog = await loadMergedModelPricingCatalog(c.env.DB, auth.orgId);
+      if (wouldIntroduceDowngradeCycle(mergedCatalog, modelId, downgradeModelId)) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "downgrade_model_id would introduce a cyclic downgrade chain.",
+        );
+      }
+    }
+
     const nowIso = new Date().toISOString();
     const saved = await c.env.DB.prepare(
       `INSERT INTO v9_model_pricing_catalog (
-         model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m,
+         org_id, model_id, provider, tier, input_microcents_per_1m, output_microcents_per_1m,
          downgrade_model_id, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(model_id) DO UPDATE SET
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(org_id, model_id) DO UPDATE SET
          provider = excluded.provider,
          tier = excluded.tier,
          input_microcents_per_1m = excluded.input_microcents_per_1m,
@@ -2480,7 +2694,7 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
          updated_at = excluded.updated_at
        RETURNING *`,
     )
-      .bind(modelId, provider, tier, inputRate, outputRate, downgradeModelId, nowIso)
+      .bind(auth.orgId, modelId, provider, tier, inputRate, outputRate, downgradeModelId, nowIso)
       .first<V9ModelPricingCatalogRow>();
 
     await recordSensitiveAuditIfEnabled(c.env, {
@@ -2901,6 +3115,18 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
       resolvedDepartmentId = body.department_id;
     }
 
+    const effectiveAttestationKind: V9FinopsAttestationKind | undefined =
+      principal.actorType === "employee" ? "self_reported_byok" : attestationRaw;
+
+    const resolvedInputTokens = inputTokensRaw ?? 0;
+    const resolvedOutputTokens = outputTokensRaw ?? 0;
+    const isEmployeeZeroTokenCommit =
+      principal.actorType === "employee" &&
+      shouldCommit &&
+      resolvedInputTokens === 0 &&
+      resolvedOutputTokens === 0;
+    const effectiveShouldCommit = isEmployeeZeroTokenCommit ? false : shouldCommit;
+
     const routed = await routeAndMeterFinopsTurn(c.env, {
       orgId,
       roomId,
@@ -2910,10 +3136,15 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
       requestedModel,
       ...(inputTokensRaw !== undefined ? { inputTokens: inputTokensRaw } : {}),
       ...(outputTokensRaw !== undefined ? { outputTokens: outputTokensRaw } : {}),
-      ...(attestationRaw !== undefined ? { attestationKind: attestationRaw } : {}),
-      ...(consecutiveRaw !== undefined ? { consecutiveAgentTurns: consecutiveRaw } : {}),
+      ...(effectiveAttestationKind !== undefined
+        ? { attestationKind: effectiveAttestationKind }
+        : {}),
+      ...(!isEmployeeZeroTokenCommit && consecutiveRaw !== undefined
+        ? { consecutiveAgentTurns: consecutiveRaw }
+        : {}),
+      ...(isEmployeeZeroTokenCommit ? { skipPingPongOnZeroTokenNoOp: true } : {}),
       ...(ewmaLimitRaw !== undefined ? { ewmaSpikeLimitMicrocentsPerMin: ewmaLimitRaw } : {}),
-      commit: shouldCommit,
+      commit: effectiveShouldCommit,
       actorType: principal.actorType,
       actorId: principal.actorId,
     });
@@ -3167,7 +3398,7 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
 
     applyD1BookmarkHeader(c, readSession);
 
-    return c.json(serializeKmsMetadata(auth.orgId, rows.results ?? []));
+    return c.json(serializeKmsMetadata(auth.orgId, rows.results ?? [], c.env));
   });
 
   // --------------------------------------------------------------------------
@@ -3254,16 +3485,28 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
 
     let rewrappedToolConnectors = 0;
     let rewrappedWebhooks = 0;
+    let rewrappedMcpRouters = 0;
 
     if (rewrapConnectors) {
-      const [connectors, webhooks] = await Promise.all([
-        c.env.DB.prepare(`SELECT id, secret_enc FROM w5_tool_connectors WHERE org_id = ?`)
-          .bind(auth.orgId)
+      const [connectors, webhooks, mcpRouters] = await Promise.all([
+        c.env.DB.prepare(`SELECT id, secret_enc FROM w5_tool_connectors WHERE org_id = ? LIMIT ?`)
+          .bind(auth.orgId, KMS_REWRAP_LIMIT)
           .all<{ id: string; secret_enc: string }>(),
-        c.env.DB.prepare(`SELECT id, signing_secret FROM webhook_endpoints WHERE org_id = ?`)
-          .bind(auth.orgId)
+        c.env.DB.prepare(
+          `SELECT id, signing_secret FROM webhook_endpoints WHERE org_id = ? LIMIT ?`,
+        )
+          .bind(auth.orgId, KMS_REWRAP_LIMIT)
           .all<{ id: string; signing_secret: string }>(),
+        c.env.DB.prepare(
+          `SELECT id, secret_enc FROM v9_remote_mcp_routers WHERE org_id = ? AND secret_enc IS NOT NULL LIMIT ?`,
+        )
+          .bind(auth.orgId, KMS_REWRAP_LIMIT)
+          .all<{ id: string; secret_enc: string }>()
+          .catch(() => ({ results: [] as Array<{ id: string; secret_enc: string }> })),
       ]);
+
+      type RewrapTargetKind = "tool_connector" | "webhook" | "mcp_router";
+      const pendingUpdates: Array<{ kind: RewrapTargetKind; stmt: D1PreparedStatement }> = [];
 
       for (const conn of connectors.results ?? []) {
         if (
@@ -3271,13 +3514,20 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
           (conn.secret_enc.startsWith("enc:v1:") || conn.secret_enc.startsWith("enc:v2:"))
         ) {
           const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, conn.secret_enc);
-          const rewrapped = await encryptOrgEnvelopeV2(c.env, auth.orgId, plain);
-          await c.env.DB.prepare(
-            `UPDATE w5_tool_connectors SET secret_enc = ?, updated_at = ? WHERE id = ? AND org_id = ?`,
-          )
-            .bind(rewrapped, nowIso, conn.id, auth.orgId)
-            .run();
-          rewrappedToolConnectors += 1;
+          const rewrapped = await encryptPlaintextWithOrgDek(
+            auth.orgId,
+            nextVersion,
+            minted.dekKey,
+            plain,
+          );
+          pendingUpdates.push({
+            kind: "tool_connector",
+            stmt: c.env.DB.prepare(
+              `UPDATE w5_tool_connectors
+               SET secret_enc = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND secret_enc = ?`,
+            ).bind(rewrapped, nowIso, conn.id, auth.orgId, conn.secret_enc),
+          });
         }
       }
 
@@ -3287,13 +3537,60 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
           (wh.signing_secret.startsWith("enc:v1:") || wh.signing_secret.startsWith("enc:v2:"))
         ) {
           const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, wh.signing_secret);
-          const rewrapped = await encryptOrgEnvelopeV2(c.env, auth.orgId, plain);
-          await c.env.DB.prepare(
-            `UPDATE webhook_endpoints SET signing_secret = ?, updated_at = ? WHERE id = ? AND org_id = ?`,
-          )
-            .bind(rewrapped, nowIso, wh.id, auth.orgId)
-            .run();
-          rewrappedWebhooks += 1;
+          const rewrapped = await encryptPlaintextWithOrgDek(
+            auth.orgId,
+            nextVersion,
+            minted.dekKey,
+            plain,
+          );
+          pendingUpdates.push({
+            kind: "webhook",
+            stmt: c.env.DB.prepare(
+              `UPDATE webhook_endpoints
+               SET signing_secret = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND signing_secret = ?`,
+            ).bind(rewrapped, nowIso, wh.id, auth.orgId, wh.signing_secret),
+          });
+        }
+      }
+
+      for (const router of mcpRouters.results ?? []) {
+        if (
+          router.secret_enc &&
+          (router.secret_enc.startsWith("enc:v1:") || router.secret_enc.startsWith("enc:v2:"))
+        ) {
+          const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, router.secret_enc);
+          const rewrapped = await encryptPlaintextWithOrgDek(
+            auth.orgId,
+            nextVersion,
+            minted.dekKey,
+            plain,
+          );
+          pendingUpdates.push({
+            kind: "mcp_router",
+            stmt: c.env.DB.prepare(
+              `UPDATE v9_remote_mcp_routers
+               SET secret_enc = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND secret_enc = ?`,
+            ).bind(rewrapped, nowIso, router.id, auth.orgId, router.secret_enc),
+          });
+        }
+      }
+
+      for (let offset = 0; offset < pendingUpdates.length; offset += KMS_REWRAP_BATCH_CHUNK_SIZE) {
+        const chunk = pendingUpdates.slice(offset, offset + KMS_REWRAP_BATCH_CHUNK_SIZE);
+        const results = await c.env.DB.batch(chunk.map((item) => item.stmt));
+        for (let idx = 0; idx < chunk.length; idx += 1) {
+          if ((results[idx]?.meta.changes ?? 0) > 0) {
+            const item = chunk[idx]!;
+            if (item.kind === "tool_connector") {
+              rewrappedToolConnectors += 1;
+            } else if (item.kind === "webhook") {
+              rewrappedWebhooks += 1;
+            } else {
+              rewrappedMcpRouters += 1;
+            }
+          }
         }
       }
     }
@@ -3323,16 +3620,18 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         rewrap_connectors: rewrapConnectors,
         rewrapped_tool_connectors: rewrappedToolConnectors,
         rewrapped_webhooks: rewrappedWebhooks,
+        rewrapped_mcp_routers: rewrappedMcpRouters,
       },
     });
 
     return c.json({
       ok: true,
-      ...serializeKmsMetadata(auth.orgId, updatedRows.results ?? []),
+      ...serializeKmsMetadata(auth.orgId, updatedRows.results ?? [], c.env),
       previous_version: prevActive ? prevActive.dek_version : null,
       rewrapped: {
         tool_connectors: rewrappedToolConnectors,
         webhooks: rewrappedWebhooks,
+        mcp_routers: rewrappedMcpRouters,
       },
     });
   });
@@ -3403,13 +3702,22 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
     const shredReceiptSha256 = await sha256Hex(receiptCanonical);
 
     if (rows.length === 0) {
+      const tombstoneKekId = resolveConfiguredKekIdLabel(c.env);
       await c.env.DB.prepare(
         `INSERT INTO v9_org_kms_deks (
            id, org_id, dek_version, wrapped_dek_b64, wrap_iv_b64, kek_id,
            status, rotate_due_at, shredded_at, shred_receipt_sha256, created_at
-         ) VALUES (?, ?, 1, NULL, NULL, 'kek_v1', 'shredded', ?, ?, ?, ?)`,
+         ) VALUES (?, ?, 1, NULL, NULL, ?, 'shredded', ?, ?, ?, ?)`,
       )
-        .bind(makeV9Id("dek"), auth.orgId, shreddedAt, shreddedAt, shredReceiptSha256, shreddedAt)
+        .bind(
+          makeV9Id("dek"),
+          auth.orgId,
+          tombstoneKekId,
+          shreddedAt,
+          shreddedAt,
+          shredReceiptSha256,
+          shreddedAt,
+        )
         .run();
     } else {
       await c.env.DB.prepare(
@@ -3424,6 +3732,41 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         .bind(shreddedAt, shredReceiptSha256, auth.orgId)
         .run();
     }
+
+    await Promise.all([
+      c.env.DB.prepare(
+        `UPDATE w5_tool_connectors
+         SET secret_enc = ?, status = 'paused', updated_at = ?
+         WHERE org_id = ?`,
+      )
+        .bind(KMS_SHREDDED_TOMBSTONE, shreddedAt, auth.orgId)
+        .run()
+        .catch(() => undefined),
+      c.env.DB.prepare(
+        `UPDATE v9_remote_mcp_routers
+         SET secret_enc = NULL, status = 'paused', updated_at = ?
+         WHERE org_id = ?`,
+      )
+        .bind(shreddedAt, auth.orgId)
+        .run()
+        .catch(() => undefined),
+      c.env.DB.prepare(
+        `UPDATE webhook_endpoints
+         SET signing_secret = ?, status = 'paused', updated_at = ?
+         WHERE org_id = ?`,
+      )
+        .bind(KMS_SHREDDED_TOMBSTONE, shreddedAt, auth.orgId)
+        .run()
+        .catch(() => undefined),
+      c.env.DB.prepare(
+        `UPDATE inbound_webhook_hooks
+         SET signing_secret = ?, status = 'paused'
+         WHERE org_id = ?`,
+      )
+        .bind(KMS_SHREDDED_TOMBSTONE, auth.orgId)
+        .run()
+        .catch(() => undefined),
+    ]);
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.orgId,

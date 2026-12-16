@@ -1341,4 +1341,159 @@ describe("Wave N4-A: 4-Tier ABAC Policy Engine, Capability Sandboxes & 10,000-Ev
       "00000001-00000002-00000003-v9abacbm",
     );
   });
+
+  it("[MED-01] & [MED-09] rejects silent department/room -> org scope escalation on POST /policies and POST /policies/simulate, maps platform -> org, and enforces 6/min per-org simulation rate limit", async () => {
+    const ws = await seedAbacWorkspace("N4-A MED-01 & MED-09 Regression");
+    const onEnv = abacEnv();
+
+    onTestFinished(async () => {
+      await env.DB.prepare(`DELETE FROM platform_rate_window WHERE bucket = ?`)
+        .bind(`abac_sim:${ws.org.id}`)
+        .run()
+        .catch(() => undefined);
+    });
+
+    const secondRoom = await ws.store.createRoom(ws.org.id, {
+      name: "N4-A Isolated Room B",
+      departmentId: null,
+    });
+
+    // 1. [MED-01] POST /orgs/:orgId/policies rejects department without department_id and room without room_id (400 INVALID_INPUT)
+    for (const badBody of [
+      {
+        scope_tier: "department",
+        name: "Missing Dept ID via scope_tier",
+        effect: "FORBID",
+        actions: ["*"],
+      },
+      {
+        tier: "department",
+        name: "Missing Dept ID via tier",
+        effect: "FORBID",
+        actions: ["*"],
+      },
+      {
+        scope_tier: "room",
+        name: "Missing Room ID via scope_tier",
+        effect: "FORBID",
+        actions: ["*"],
+      },
+      {
+        tier: "room",
+        name: "Missing Room ID via tier",
+        effect: "FORBID",
+        actions: ["*"],
+      },
+    ]) {
+      const badRes = await apiJson<{ error: { code: string } }>(
+        onEnv,
+        "POST",
+        `/orgs/${ws.org.id}/policies`,
+        {
+          token: ws.ownerToken,
+          body: badBody,
+        },
+      );
+      expect(badRes.status).toBe(400);
+      expect(badRes.data.error.code).toBe("INVALID_INPUT");
+    }
+
+    // tier: 'platform' maps cleanly to scope_tier: 'org'
+    const platformMapped = await apiJson<{ policy: { id: string; scope_tier: string } }>(
+      onEnv,
+      "POST",
+      `/orgs/${ws.org.id}/policies`,
+      {
+        token: ws.ownerToken,
+        body: {
+          tier: "platform",
+          name: "Platform Baseline Permit",
+          effect: "PERMIT",
+          enforcement_mode: "SHADOW_ENFORCE",
+          actions: ["room.read"],
+        },
+      },
+    );
+    expect(platformMapped.status).toBe(201);
+    expect(platformMapped.data.policy.scope_tier).toBe("org");
+
+    // 2. [MED-01] POST /orgs/:orgId/policies/simulate (draft_rule) fails closed with 400 when room/department lacks ID
+    for (const badDraftRule of [
+      { tier: "room", effect: "FORBID", actions: ["*"] },
+      { scope_tier: "room", effect: "FORBID", actions: ["*"] },
+      { tier: "department", effect: "FORBID", actions: ["*"] },
+      { scope_tier: "department", effect: "FORBID", actions: ["*"] },
+    ]) {
+      const badSim = await apiJson<{ error: { code: string } }>(
+        onEnv,
+        "POST",
+        `/orgs/${ws.org.id}/policies/simulate`,
+        {
+          token: ws.ownerToken,
+          body: { draft_rule: badDraftRule },
+        },
+      );
+      expect(badSim.status).toBe(400);
+      expect(badSim.data.error.code).toBe("INVALID_INPUT");
+    }
+
+    // Seed 1 activity event in ws.room and 1 activity event in secondRoom
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject, created_at)
+         VALUES (?, ?, ?, 'room.message.send', 'msg_room_a', '2026-12-16T17:10:01.000Z')`,
+      ).bind(ws.org.id, ws.room.id, ws.agent.id),
+      env.DB.prepare(
+        `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject, created_at)
+         VALUES (?, ?, ?, 'room.message.send', 'msg_room_b', '2026-12-16T17:10:02.000Z')`,
+      ).bind(ws.org.id, secondRoom.id, ws.agent.id),
+    ]);
+
+    // draft_rule with tier: 'room' + room_id preserves room tier (only Room A transitions, NOT Room B!)
+    const scopedSim = await apiJson<{
+      allow_to_deny: number;
+      by_tier: { org: number; room: number };
+    }>(onEnv, "POST", `/orgs/${ws.org.id}/policies/simulate`, {
+      token: ws.ownerToken,
+      body: {
+        draft_rule: {
+          tier: "room",
+          room_id: ws.room.id,
+          name: "Room A Only Freeze",
+          effect: "FORBID",
+          actions: ["room.message.send"],
+        },
+      },
+    });
+    expect(scopedSim.status).toBe(200);
+    expect(scopedSim.data.allow_to_deny).toBe(1);
+    expect(scopedSim.data.by_tier.room).toBe(1);
+    expect(scopedSim.data.by_tier.org).toBe(0);
+
+    // 3. [MED-09] Per-org 6/min rate-limit cooldown on POST /orgs/:orgId/policies/simulate
+    // (1 valid call already consumed above; calls 2..6 succeed -> 200; call 7 -> 429 RATE_LIMITED)
+    for (let callIdx = 2; callIdx <= 6; callIdx += 1) {
+      const okSim = await apiJson(onEnv, "POST", `/orgs/${ws.org.id}/policies/simulate`, {
+        token: ws.ownerToken,
+        body: {
+          max_events: 10,
+          draft_rule: { tier: "platform", effect: "PERMIT", actions: ["room.read"] },
+        },
+      });
+      expect(okSim.status, `Simulation call #${callIdx} should succeed`).toBe(200);
+    }
+
+    const rateLimitedSim = await apiJson<{ error: { code: string } }>(
+      onEnv,
+      "POST",
+      `/orgs/${ws.org.id}/policies/simulate`,
+      {
+        token: ws.ownerToken,
+        body: { max_events: 10 },
+      },
+    );
+    expect(rateLimitedSim.status).toBe(429);
+    expect(rateLimitedSim.data.error.code).toBe("RATE_LIMITED");
+    expect(rateLimitedSim.raw.headers.get("retry-after")).toBe("60");
+  });
 });

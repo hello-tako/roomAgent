@@ -13,7 +13,12 @@ import {
   type V9ModelPricingCatalogEntry,
 } from "../src/v9-finops-kms-v2";
 import { verifyImmutableAuditChain } from "../src/w1-audit-log";
-import { protectSigningSecret } from "../src/webhooks-route";
+import {
+  dispatchOrgWebhooks,
+  protectSigningSecret,
+  revealSigningSecret,
+  verifyWebhookSignature,
+} from "../src/webhooks-route";
 import { agentStub, createStudio, hire, organizationStub, roomStub } from "./helpers";
 
 const ctx = {
@@ -160,6 +165,9 @@ async function seedFinopsWorkspace(label: string) {
       .bind(org.id)
       .run();
     await env.DB.prepare(`DELETE FROM v9_department_budgets WHERE org_id = ?`).bind(org.id).run();
+    await env.DB.prepare(`DELETE FROM v9_model_pricing_catalog WHERE org_id = ?`)
+      .bind(org.id)
+      .run();
     await env.DB.prepare(`DELETE FROM v9_org_kms_deks WHERE org_id = ?`).bind(org.id).run();
     await env.DB.prepare(`DELETE FROM w7_org_abuse_locks WHERE org_id = ?`)
       .bind(org.id)
@@ -1240,5 +1248,634 @@ describe("Wave N4-B: FinOps Microcent Ledger, Real-Time Model Router, Circuit-Br
       auditChainKey: "placeholder-v9-n4-audit-chain-hmac-key-32",
     });
     expect(auditVerify.valid).toBe(true);
+  });
+
+  it("[HIGH-01] isolates v9_model_pricing_catalog overrides strictly per org_id and rejects cyclic downgrade_model_id chains with 400", async () => {
+    const wsA = await seedFinopsWorkspace("N5 HIGH01 Tenant A");
+    const wsB = await seedFinopsWorkspace("N5 HIGH01 Tenant B");
+    const onEnv = n4FinopsKmsEnv();
+    const tenantACustomModel = `tenant-a-proprietary-${crypto.randomUUID().slice(0, 8)}`;
+
+    // Tenant A overrides built-in claude-sonnet-4-6 AND registers a proprietary custom model.
+    const overrideSonnetA = await apiJson<{ model: V9ModelPricingCatalogEntry }>(
+      onEnv,
+      "PUT",
+      `/orgs/${wsA.org.id}/finops/catalog/claude-sonnet-4-6`,
+      {
+        token: wsA.ownerToken,
+        body: {
+          provider: "anthropic",
+          tier: "balanced",
+          input_microcents_per_1m: 10_000_000, // $0.10 / 1M (enterprise negotiated rate for Tenant A)
+          output_microcents_per_1m: 20_000_000,
+          downgrade_model_id: "claude-haiku-4-5",
+        },
+      },
+    );
+    expect(overrideSonnetA.status).toBe(200);
+    expect(overrideSonnetA.data.model.is_override).toBe(true);
+
+    const addCustomA = await apiJson<{ model: V9ModelPricingCatalogEntry }>(
+      onEnv,
+      "PUT",
+      `/orgs/${wsA.org.id}/finops/catalog/${tenantACustomModel}`,
+      {
+        token: wsA.ownerToken,
+        body: {
+          provider: "openai",
+          tier: "flagship",
+          input_microcents_per_1m: 500_000_000,
+          output_microcents_per_1m: 1_000_000_000,
+          downgrade_model_id: "gpt-5.4-mini",
+        },
+      },
+    );
+    expect(addCustomA.status).toBe(200);
+
+    // Tenant B's summary MUST NOT leak Tenant A's custom model or pricing override!
+    const summaryB = await apiJson<{ catalog: V9ModelPricingCatalogEntry[] }>(
+      onEnv,
+      "GET",
+      `/orgs/${wsB.org.id}/finops/summary`,
+      { token: wsB.ownerToken },
+    );
+    expect(summaryB.status).toBe(200);
+    expect(summaryB.data.catalog.find((m) => m.model_id === tenantACustomModel)).toBeUndefined();
+    const sonnetInB = summaryB.data.catalog.find((m) => m.model_id === "claude-sonnet-4-6");
+    expect(sonnetInB).toBeDefined();
+    expect(sonnetInB?.is_override).toBe(false);
+    expect(sonnetInB?.input_microcents_per_1m).toBe(300_000_000);
+    expect(sonnetInB?.output_microcents_per_1m).toBe(1_500_000_000);
+
+    // Tenant B routing Tenant A's custom model fails closed with 400 UNKNOWN_MODEL_PRICING.
+    const routeCustomInB = await apiJson<{ error: { code: string } }>(
+      onEnv,
+      "POST",
+      `/orgs/${wsB.org.id}/finops/route`,
+      {
+        token: wsB.agentAToken,
+        employeeId: wsB.agentA.id,
+        body: {
+          room_id: wsB.room.id,
+          employee_id: wsB.agentA.id,
+          requested_model: tenantACustomModel,
+          input_tokens: 1_000,
+          output_tokens: 0,
+        },
+      },
+    );
+    expect(routeCustomInB.status).toBe(400);
+    expect(routeCustomInB.data.error.code).toBe("UNKNOWN_MODEL_PRICING");
+
+    // Tenant A pays its overridden rate (10,000 in * 10 = 100,000 microcents), while Tenant B pays canonical default (10,000 in * 300 = 3,000,000 microcents).
+    const routeSonnetA = await apiJson<{ cost_microcents: number }>(
+      onEnv,
+      "POST",
+      `/orgs/${wsA.org.id}/finops/route`,
+      {
+        token: wsA.agentAToken,
+        employeeId: wsA.agentA.id,
+        body: {
+          room_id: wsA.room.id,
+          employee_id: wsA.agentA.id,
+          requested_model: "claude-sonnet-4-6",
+          input_tokens: 10_000,
+          output_tokens: 0,
+          commit: false,
+        },
+      },
+    );
+    expect(routeSonnetA.status).toBe(200);
+    expect(routeSonnetA.data.cost_microcents).toBe(100_000);
+
+    const routeSonnetB = await apiJson<{ cost_microcents: number }>(
+      onEnv,
+      "POST",
+      `/orgs/${wsB.org.id}/finops/route`,
+      {
+        token: wsB.agentAToken,
+        employeeId: wsB.agentA.id,
+        body: {
+          room_id: wsB.room.id,
+          employee_id: wsB.agentA.id,
+          requested_model: "claude-sonnet-4-6",
+          input_tokens: 10_000,
+          output_tokens: 0,
+          commit: false,
+        },
+      },
+    );
+    expect(routeSonnetB.status).toBe(200);
+    expect(routeSonnetB.data.cost_microcents).toBe(3_000_000);
+
+    // Cyclic downgrade_model_id validation:
+    // 1) Multi-hop cycle against built-in defaults (claude-opus-4-6 -> claude-sonnet-4-6 -> claude-haiku-4-5 -> claude-opus-4-6)
+    const builtInCycle = await apiJson<{ error: { code: string } }>(
+      onEnv,
+      "PUT",
+      `/orgs/${wsA.org.id}/finops/catalog/claude-haiku-4-5`,
+      {
+        token: wsA.ownerToken,
+        body: {
+          provider: "anthropic",
+          tier: "economy",
+          input_microcents_per_1m: 80_000_000,
+          output_microcents_per_1m: 400_000_000,
+          downgrade_model_id: "claude-opus-4-6",
+        },
+      },
+    );
+    expect(builtInCycle.status).toBe(400);
+    expect(builtInCycle.data.error.code).toBe("INVALID_INPUT");
+
+    // 2) Two-node custom cycle (cycle-model-a -> cycle-model-b -> cycle-model-a)
+    const registerCycleA = await apiJson(
+      onEnv,
+      "PUT",
+      `/orgs/${wsA.org.id}/finops/catalog/cycle-model-a`,
+      {
+        token: wsA.ownerToken,
+        body: {
+          provider: "openai",
+          tier: "flagship",
+          input_microcents_per_1m: 100_000_000,
+          output_microcents_per_1m: 200_000_000,
+          downgrade_model_id: "cycle-model-b",
+        },
+      },
+    );
+    expect(registerCycleA.status).toBe(200);
+
+    const registerCycleB = await apiJson<{ error: { code: string } }>(
+      onEnv,
+      "PUT",
+      `/orgs/${wsA.org.id}/finops/catalog/cycle-model-b`,
+      {
+        token: wsA.ownerToken,
+        body: {
+          provider: "openai",
+          tier: "balanced",
+          input_microcents_per_1m: 50_000_000,
+          output_microcents_per_1m: 100_000_000,
+          downgrade_model_id: "cycle-model-a",
+        },
+      },
+    );
+    expect(registerCycleB.status).toBe(400);
+    expect(registerCycleB.data.error.code).toBe("INVALID_INPUT");
+  });
+
+  it("[HIGH-02] hardens revealSigningSecret, delivers enc:v2: outbound webhooks, rewraps v9_remote_mcp_routers in batch chunks, and blocks enc:v1: + tombstones after org shred", async () => {
+    const ws = await seedFinopsWorkspace("N5 HIGH02 KMS Rewrap Shred");
+    const onEnv = n4FinopsKmsEnv();
+    const nowIso = new Date().toISOString();
+
+    // 1. revealSigningSecret MUST throw UNSUPPORTED_ENVELOPE_VERSION on enc:v2: rather than leaking raw ciphertext as plaintext.
+    const sampleV2 = await encryptOrgEnvelopeV2(onEnv, ws.org.id, "v2-secret-value");
+    await expect(revealSigningSecret(onEnv, sampleV2)).rejects.toThrow(
+      "UNSUPPORTED_ENVELOPE_VERSION",
+    );
+    await expect(revealSigningSecret(onEnv, "shredded:v2")).rejects.toThrow(
+      "KMS_ORG_CRYPTO_SHREDDED",
+    );
+
+    // 2. Seed w5_tool_connectors (27 rows to exercise >25 DB.batch chunking), webhook_endpoints, and v9_remote_mcp_routers.
+    const connectorIds: string[] = [];
+    for (let i = 0; i < 27; i += 1) {
+      const cid = `tcn_${crypto.randomUUID().replaceAll("-", "")}`;
+      connectorIds.push(cid);
+      const encSecret =
+        i % 2 === 0
+          ? await protectSigningSecret(onEnv, `conn-secret-${i}`)
+          : await encryptOrgEnvelopeV2(onEnv, ws.org.id, `conn-secret-${i}`);
+      await env.DB.prepare(
+        `INSERT INTO w5_tool_connectors (
+           id, org_id, room_id, provider, mode, target_ref, secret_enc, secret_hint,
+           config_json, status, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, 'github', 'read_only', 'hello-tako/roomAgent', ?, '****', '{}', 'active', ?, ?, ?)`,
+      )
+        .bind(cid, ws.org.id, ws.room.id, encSecret, ws.owner.actorId, nowIso, nowIso)
+        .run();
+    }
+
+    const webhookPlainSecret = "whsec_n5_outbound_hmac_secret_9876543210";
+    const webhookLegacyEnc = await protectSigningSecret(onEnv, webhookPlainSecret);
+    const webhookId = `whk_${crypto.randomUUID().replaceAll("-", "")}`;
+    await env.DB.prepare(
+      `INSERT INTO webhook_endpoints (
+         id, org_id, url, description, signing_secret, events_json, status, created_by, created_at, updated_at
+       ) VALUES (?, ?, 'https://hooks.example.com/kumiro', 'N5 KMS v2 test', ?, '["*"]', 'active', ?, ?, ?)`,
+    )
+      .bind(webhookId, ws.org.id, webhookLegacyEnc, ws.owner.actorId, nowIso, nowIso)
+      .run();
+
+    const mcpRouterPlainSecret = "mcp_oauth_bearer_secret_router_v1";
+    const mcpRouterInitialEnc = await encryptOrgEnvelopeV2(onEnv, ws.org.id, mcpRouterPlainSecret);
+    const mcpRouterId = `mcp_${crypto.randomUUID().replaceAll("-", "")}`;
+    await env.DB.prepare(
+      `INSERT INTO v9_remote_mcp_routers (
+         id, org_id, room_id, name, endpoint_url, oauth_flow, secret_enc,
+         pinned_schema_sha256, tools_json, tool_count, status, created_by, created_at, updated_at
+       ) VALUES (?, ?, ?, 'Linear Remote MCP', 'https://mcp.linear.example/sse', 'OAuth 2.1 PKCE + DPoP', ?, ?, '[]', 0, 'active', ?, ?, ?)`,
+    )
+      .bind(
+        mcpRouterId,
+        ws.org.id,
+        ws.room.id,
+        mcpRouterInitialEnc,
+        "a".repeat(64),
+        ws.owner.actorId,
+        nowIso,
+        nowIso,
+      )
+      .run();
+
+    onTestFinished(async () => {
+      await env.DB.prepare(`DELETE FROM w5_tool_connectors WHERE org_id = ?`).bind(ws.org.id).run();
+      await env.DB.prepare(`DELETE FROM webhook_deliveries WHERE org_id = ?`).bind(ws.org.id).run();
+      await env.DB.prepare(`DELETE FROM webhook_endpoints WHERE org_id = ?`).bind(ws.org.id).run();
+      await env.DB.prepare(`DELETE FROM v9_remote_mcp_routers WHERE org_id = ?`)
+        .bind(ws.org.id)
+        .run();
+    });
+
+    // 3. Rotate DEK with rewrap_connectors: true -> upgrades all 27 connectors, webhook, and MCP router to enc:v2:<orgId>:2:!
+    const rotated = await apiJson<{
+      active_version: number;
+      rewrapped: { tool_connectors: number; webhooks: number; mcp_routers: number };
+    }>(onEnv, "POST", `/orgs/${ws.org.id}/security/kms/rotate`, {
+      token: ws.ownerToken,
+      body: { rewrap_connectors: true },
+    });
+    expect(rotated.status).toBe(200);
+    expect(rotated.data.active_version).toBe(2);
+    expect(rotated.data.rewrapped).toEqual({
+      tool_connectors: 27,
+      webhooks: 1,
+      mcp_routers: 1,
+    });
+
+    const webhookRowAfterRotate = await env.DB.prepare(
+      `SELECT signing_secret FROM webhook_endpoints WHERE id = ?`,
+    )
+      .bind(webhookId)
+      .first<{ signing_secret: string }>();
+    expect(webhookRowAfterRotate?.signing_secret.startsWith(`enc:v2:${ws.org.id}:2:`)).toBe(true);
+
+    const mcpRowAfterRotate = await env.DB.prepare(
+      `SELECT secret_enc FROM v9_remote_mcp_routers WHERE id = ?`,
+    )
+      .bind(mcpRouterId)
+      .first<{ secret_enc: string | null }>();
+    expect(mcpRowAfterRotate?.secret_enc?.startsWith(`enc:v2:${ws.org.id}:2:`)).toBe(true);
+    expect(await decryptOrgEnvelopeV2(onEnv, ws.org.id, mcpRowAfterRotate!.secret_enc!)).toBe(
+      mcpRouterPlainSecret,
+    );
+
+    // 4. Outbound webhook delivery in webhooks-route.ts decrypts enc:v2: signing_secret and produces valid HMAC signature!
+    let capturedSignature: string | undefined;
+    let capturedBody = "";
+    const mockWebhookFetch: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      capturedSignature = headers.get("x-kumiro-signature-256") ?? undefined;
+      capturedBody = typeof init?.body === "string" ? init.body : "";
+      return new Response("ok", { status: 200 });
+    };
+    const deliveryStats = await dispatchOrgWebhooks(
+      onEnv,
+      ws.org.id,
+      "task.completed",
+      `evt_${crypto.randomUUID().replaceAll("-", "")}`,
+      { status: "done" },
+      mockWebhookFetch,
+    );
+    expect(deliveryStats.delivered).toBe(1);
+    expect(capturedSignature).toBeDefined();
+    expect(await verifyWebhookSignature(webhookPlainSecret, capturedSignature, capturedBody)).toBe(
+      true,
+    );
+
+    // 5. Crypto-shred the org: legacy enc:v1: secrets MUST also fail closed with 410 KMS_ORG_CRYPTO_SHREDDED,
+    // and connectors, MCP routers, and webhooks are tombstoned and paused in D1!
+    const standaloneLegacyV1 = await protectSigningSecret(
+      onEnv,
+      "legacy-v1-secret-must-not-bypass-shred",
+    );
+    expect(await decryptOrgEnvelopeV2(onEnv, ws.org.id, standaloneLegacyV1)).toBe(
+      "legacy-v1-secret-must-not-bypass-shred",
+    );
+
+    const shredRes = await apiJson<{ shredded: boolean }>(
+      onEnv,
+      "POST",
+      `/orgs/${ws.org.id}/security/kms/shred`,
+      {
+        token: ws.ownerToken,
+        body: {
+          confirm_org_id: ws.org.id,
+          reason: "HIGH-02 regression verification of complete org secret shredding",
+        },
+      },
+    );
+    expect(shredRes.status).toBe(200);
+    expect(shredRes.data.shredded).toBe(true);
+
+    // Legacy enc:v1: AND "shredded:v2" tombstones BOTH fail closed with 410 KMS_ORG_CRYPTO_SHREDDED!
+    await expect(decryptOrgEnvelopeV2(onEnv, ws.org.id, standaloneLegacyV1)).rejects.toMatchObject({
+      code: "KMS_ORG_CRYPTO_SHREDDED",
+      httpStatus: 410,
+    });
+    await expect(decryptOrgEnvelopeV2(onEnv, ws.org.id, "shredded:v2")).rejects.toMatchObject({
+      code: "KMS_ORG_CRYPTO_SHREDDED",
+      httpStatus: 410,
+    });
+
+    const [shreddedConn, shreddedWebhook, shreddedRouter] = await Promise.all([
+      env.DB.prepare(`SELECT secret_enc, status FROM w5_tool_connectors WHERE id = ?`)
+        .bind(connectorIds[0]!)
+        .first<{ secret_enc: string; status: string }>(),
+      env.DB.prepare(`SELECT signing_secret, status FROM webhook_endpoints WHERE id = ?`)
+        .bind(webhookId)
+        .first<{ signing_secret: string; status: string }>(),
+      env.DB.prepare(`SELECT secret_enc, status FROM v9_remote_mcp_routers WHERE id = ?`)
+        .bind(mcpRouterId)
+        .first<{ secret_enc: string | null; status: string }>(),
+    ]);
+    expect(shreddedConn).toEqual({ secret_enc: "shredded:v2", status: "paused" });
+    expect(shreddedWebhook).toEqual({ signing_secret: "shredded:v2", status: "paused" });
+    expect(shreddedRouter).toEqual({ secret_enc: null, status: "paused" });
+  });
+
+  it("[MED-07] forces self_reported_byok for employee callers, prevents 0-token ping-pong loop DoS, and atomically enforces budget hard_stop_pct", async () => {
+    const ws = await seedFinopsWorkspace("N5 MED07 FinOps Hardening");
+    const onEnv = n4FinopsKmsEnv();
+
+    // 1. Employee attempting to spoof attestation_kind: "gateway_verified" is forced to "self_reported_byok".
+    const spoofAttempt = await apiJson<{
+      attestation_kind: string;
+      ledger_entry: V9FinopsMicrocentLedgerRow;
+    }>(onEnv, "POST", `/orgs/${ws.org.id}/finops/route`, {
+      token: ws.agentAToken,
+      employeeId: ws.agentA.id,
+      body: {
+        room_id: ws.room.id,
+        employee_id: ws.agentA.id,
+        requested_model: "gpt-5.4-mini",
+        input_tokens: 1_000,
+        output_tokens: 500,
+        attestation_kind: "gateway_verified",
+        commit: true,
+      },
+    });
+    expect(spoofAttempt.status).toBe(200);
+    expect(spoofAttempt.data.attestation_kind).toBe("self_reported_byok");
+    expect(spoofAttempt.data.ledger_entry.attestation_kind).toBe("self_reported_byok");
+
+    // 2. Zero-token no-op pings from employees (and 0-token ledger rows) MUST NOT trip the 6-turn loop circuit breaker.
+    for (let i = 0; i < 8; i += 1) {
+      const zeroPing = await apiJson<{ allowed: boolean }>(
+        onEnv,
+        "POST",
+        `/orgs/${ws.org.id}/finops/route`,
+        {
+          token: i % 2 === 0 ? ws.agentAToken : ws.agentBToken,
+          employeeId: i % 2 === 0 ? ws.agentA.id : ws.agentB.id,
+          body: {
+            room_id: ws.room.id,
+            employee_id: i % 2 === 0 ? ws.agentA.id : ws.agentB.id,
+            requested_model: "gpt-5.4-mini",
+            input_tokens: 0,
+            output_tokens: 0,
+            consecutive_agent_turns: 9,
+            commit: true,
+          },
+        },
+      );
+      expect(zeroPing.status).toBe(200);
+      expect(zeroPing.data.allowed).toBe(true);
+    }
+
+    // Even if 6 zero-token rows exist directly in v9_finops_microcent_ledger, detectA2APingPong6TurnLoop ignores them.
+    const nowIso = new Date().toISOString();
+    for (let i = 0; i < 6; i += 1) {
+      await env.DB.prepare(
+        `INSERT INTO v9_finops_microcent_ledger (
+           id, org_id, department_id, room_id, task_id, employee_id, provider,
+           requested_model, routed_model, attestation_kind, input_tokens, output_tokens,
+           cost_microcents, created_at
+         ) VALUES (?, ?, ?, ?, NULL, ?, 'openai', 'gpt-5.4-mini', 'gpt-5.4-mini', 'gateway_verified', 0, 0, 0, ?)`,
+      )
+        .bind(
+          `fmc_${crypto.randomUUID().replaceAll("-", "")}`,
+          ws.org.id,
+          ws.department.id,
+          ws.room.id,
+          ws.agentA.id,
+          nowIso,
+        )
+        .run();
+    }
+
+    const realTurnAfterZeroPings = await apiJson<{ allowed: boolean; cost_microcents: number }>(
+      onEnv,
+      "POST",
+      `/orgs/${ws.org.id}/finops/route`,
+      {
+        token: ws.agentBToken,
+        employeeId: ws.agentB.id,
+        body: {
+          room_id: ws.room.id,
+          employee_id: ws.agentB.id,
+          requested_model: "gpt-5.4-mini",
+          input_tokens: 100,
+          output_tokens: 50,
+          commit: true,
+        },
+      },
+    );
+    expect(realTurnAfterZeroPings.status).toBe(200);
+    expect(realTurnAfterZeroPings.data.allowed).toBe(true);
+
+    // 3. Atomic SQL budget cap enforcement across concurrent burst against monthly hard_stop_pct = 80%
+    // (with large daily_limit_microcents so 50%-of-daily EWMA breaker stays clear) AND daily hard_stop_pct = 80%.
+    const budgetCfg = await apiJson(
+      onEnv,
+      "PUT",
+      `/orgs/${ws.org.id}/finops/department-budgets/${ws.department.id}`,
+      {
+        token: ws.ownerToken,
+        body: {
+          monthly_limit_microcents: 1_000_000,
+          daily_limit_microcents: 500_000_000,
+          soft_downgrade_pct: 60,
+          hard_stop_pct: 80,
+        },
+      },
+    );
+    expect(budgetCfg.status).toBe(200);
+
+    // claude-haiku-4-5 input = 80 microcents/tok -> 5,000 input tokens = 400,000 microcents per turn.
+    // Fire 4 concurrent turns of 400,000 microcents each (total 1,600,000 > 800,000 monthly hard cap) -> at most 2 can commit!
+    const burst = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        apiJson<{ cost_microcents?: number; error?: { code: string } }>(
+          onEnv,
+          "POST",
+          `/orgs/${ws.org.id}/finops/route`,
+          {
+            token: ws.ownerToken,
+            body: {
+              room_id: ws.room.id,
+              employee_id: ws.agentA.id,
+              requested_model: "claude-haiku-4-5",
+              input_tokens: 5_000,
+              output_tokens: 0,
+              commit: true,
+            },
+          },
+        ),
+      ),
+    );
+    const succeeded = burst.filter((r) => r.status === 200);
+    const rejected402 = burst.filter((r) => r.status === 402);
+    expect(succeeded.length).toBe(2);
+    expect(rejected402.length).toBe(2);
+    for (const r of rejected402) {
+      expect(r.data.error?.code).toBe("DEPARTMENT_BUDGET_EXCEEDED");
+    }
+
+    const budgetRow = await env.DB.prepare(
+      `SELECT spent_month_microcents FROM v9_department_budgets WHERE org_id = ? AND department_id = ?`,
+    )
+      .bind(ws.org.id, ws.department.id)
+      .first<{ spent_month_microcents: number }>();
+    expect(budgetRow!.spent_month_microcents).toBe(800_000);
+
+    // Also verify daily hard_stop_pct = 80% enforcement on a second department & room (< 3 turns so EWMA doesn't intercept).
+    const dailyDept = await ws.store.createDepartment(ws.org.id, {
+      name: "MED07 Daily Cap Dept",
+      parentDepartmentId: null,
+    });
+    const dailyRoom = await ws.store.createRoom(ws.org.id, {
+      name: "MED07 Daily Cap Room",
+      departmentId: dailyDept.id,
+    });
+    const dailyBudgetCfg = await apiJson(
+      onEnv,
+      "PUT",
+      `/orgs/${ws.org.id}/finops/department-budgets/${dailyDept.id}`,
+      {
+        token: ws.ownerToken,
+        body: {
+          monthly_limit_microcents: 500_000_000,
+          daily_limit_microcents: 1_000_000,
+          soft_downgrade_pct: 60,
+          hard_stop_pct: 80,
+        },
+      },
+    );
+    expect(dailyBudgetCfg.status).toBe(200);
+
+    const dailyTurn1 = await apiJson(onEnv, "POST", `/orgs/${ws.org.id}/finops/route`, {
+      token: ws.ownerToken,
+      body: {
+        room_id: dailyRoom.id,
+        employee_id: ws.agentA.id,
+        requested_model: "claude-haiku-4-5",
+        input_tokens: 6_250, // 500,000 microcents (50% of daily limit <= 80% hard cap)
+        output_tokens: 0,
+        commit: true,
+      },
+    });
+    expect(dailyTurn1.status).toBe(200);
+
+    const dailyTurn2 = await apiJson<{ error: { code: string } }>(
+      onEnv,
+      "POST",
+      `/orgs/${ws.org.id}/finops/route`,
+      {
+        token: ws.ownerToken,
+        body: {
+          room_id: dailyRoom.id,
+          employee_id: ws.agentA.id,
+          requested_model: "claude-haiku-4-5",
+          input_tokens: 5_000, // +400,000 -> 900,000 (90% > 80% daily hard cap)
+          output_tokens: 0,
+          commit: true,
+        },
+      },
+    );
+    expect(dailyTurn2.status).toBe(402);
+    expect(dailyTurn2.data.error.code).toBe("DEPARTMENT_BUDGET_EXCEEDED");
+  });
+
+  it("[LOW-05] assigns distinct kek_id values (kek_webhook_v1 vs kek_master_v2) and seamlessly unwraps existing WEBHOOK_ENCRYPTION_KEY DEKs after KMS_MASTER_KEK is added", async () => {
+    const ws = await seedFinopsWorkspace("N5 LOW05 KEK Upgrade");
+    const webhookOnlyEnv = n4FinopsKmsEnv({
+      KMS_MASTER_KEK: undefined,
+      WEBHOOK_ENCRYPTION_KEY: TEST_WEBHOOK_KEY,
+    });
+    const upgradedEnv = n4FinopsKmsEnv({
+      KMS_MASTER_KEK: TEST_MASTER_KEK,
+      WEBHOOK_ENCRYPTION_KEY: TEST_WEBHOOK_KEY,
+    });
+
+    // 1. Provision DEK v1 when only WEBHOOK_ENCRYPTION_KEY is configured -> kek_id === "kek_webhook_v1".
+    const ctUnderWebhookKek = await encryptOrgEnvelopeV2(
+      webhookOnlyEnv,
+      ws.org.id,
+      "secret-before-kms-master-kek",
+    );
+    const kmsBeforeUpgrade = await apiJson<{
+      active_version: number;
+      kek_id: string;
+      versions: Array<{ dek_version: number; kek_id: string }>;
+    }>(webhookOnlyEnv, "GET", `/orgs/${ws.org.id}/security/kms`, {
+      token: ws.ownerToken,
+    });
+    expect(kmsBeforeUpgrade.status).toBe(200);
+    expect(kmsBeforeUpgrade.data.kek_id).toBe("kek_webhook_v1");
+    expect(kmsBeforeUpgrade.data.versions[0]?.kek_id).toBe("kek_webhook_v1");
+
+    // 2. Operator later configures KMS_MASTER_KEK -> existing kek_webhook_v1 DEK STILL unwraps cleanly!
+    expect(await decryptOrgEnvelopeV2(upgradedEnv, ws.org.id, ctUnderWebhookKek)).toBe(
+      "secret-before-kms-master-kek",
+    );
+
+    // 3. Even a pre-N5 legacy row labeled kek_id = 'kek_v1' (wrapped under WEBHOOK_ENCRYPTION_KEY) unwraps cleanly when KMS_MASTER_KEK is added!
+    await env.DB.prepare(
+      `UPDATE v9_org_kms_deks SET kek_id = 'kek_v1' WHERE org_id = ? AND dek_version = 1`,
+    )
+      .bind(ws.org.id)
+      .run();
+    expect(await decryptOrgEnvelopeV2(upgradedEnv, ws.org.id, ctUnderWebhookKek)).toBe(
+      "secret-before-kms-master-kek",
+    );
+
+    // 4. Rotating under upgradedEnv mints DEK v2 with kek_id === "kek_master_v2", while retiring v1 remains decryptable!
+    const rotated = await apiJson<{
+      active_version: number;
+      kek_id: string;
+      versions: Array<{ dek_version: number; kek_id: string; status: string }>;
+    }>(upgradedEnv, "POST", `/orgs/${ws.org.id}/security/kms/rotate`, {
+      token: ws.ownerToken,
+    });
+    expect(rotated.status).toBe(200);
+    expect(rotated.data.active_version).toBe(2);
+    expect(rotated.data.kek_id).toBe("kek_master_v2");
+    expect(rotated.data.versions.find((v) => v.dek_version === 2)?.kek_id).toBe("kek_master_v2");
+
+    const ctUnderMasterKek = await encryptOrgEnvelopeV2(
+      upgradedEnv,
+      ws.org.id,
+      "secret-after-kms-master-kek",
+    );
+    expect(ctUnderMasterKek.startsWith(`enc:v2:${ws.org.id}:2:`)).toBe(true);
+    expect(await decryptOrgEnvelopeV2(upgradedEnv, ws.org.id, ctUnderMasterKek)).toBe(
+      "secret-after-kms-master-kek",
+    );
+    expect(await decryptOrgEnvelopeV2(upgradedEnv, ws.org.id, ctUnderWebhookKek)).toBe(
+      "secret-before-kms-master-kek",
+    );
   });
 });
