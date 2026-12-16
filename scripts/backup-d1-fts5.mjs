@@ -915,8 +915,68 @@ function isFtsControlInsert(cleanStmt, ftsNameLower) {
   return cols.includes(ftsNameLower);
 }
 
+function unquoteSqlStringLiteral(expr) {
+  const trimmed = String(expr ?? "").trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replaceAll("''", "'");
+  }
+  return null;
+}
+
+function extractWritableSchemaVirtualTableSql(stmt) {
+  const cleanStmt = stripLeadingSqlComments(stmt).trim();
+  const match = cleanStmt.match(
+    /^INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?sqlite_(?:master|schema)['"`\]]?(?:\s*\(([^)]*)\))?\s*VALUES\s*\(([\s\S]+)\)\s*;?$/i,
+  );
+  if (!match) return null;
+  const values = splitTopLevelSqlCsv(match[2]);
+  let typeIdx = 0;
+  let sqlIdx = 4;
+  if (match[1]) {
+    const cols = match[1]
+      .split(",")
+      .map((c) =>
+        c
+          .trim()
+          .replace(/^['"`[]|['"`\]]$/g, "")
+          .toLowerCase(),
+      )
+      .filter(Boolean);
+    typeIdx = cols.indexOf("type");
+    sqlIdx = cols.indexOf("sql");
+  }
+  if (typeIdx < 0 || sqlIdx < 0 || values.length <= Math.max(typeIdx, sqlIdx)) {
+    return null;
+  }
+  const entryType = unquoteSqlStringLiteral(values[typeIdx]);
+  const rawCreateSql = unquoteSqlStringLiteral(values[sqlIdx]);
+  if (!entryType || entryType.toLowerCase() !== "table" || !rawCreateSql) {
+    return null;
+  }
+  if (!/^CREATE\s+VIRTUAL\s+TABLE\b/i.test(stripLeadingSqlComments(rawCreateSql))) {
+    return null;
+  }
+  return ensureSemicolon(rawCreateSql);
+}
+
 export function sanitizeD1SqlDump(rawSql) {
-  const statements = splitSqlStatements(rawSql);
+  const rawStatements = splitSqlStatements(rawSql);
+  let strippedCount = 0;
+  const statements = [];
+  for (const rawStmt of rawStatements) {
+    const cleanRaw = stripLeadingSqlComments(rawStmt).trim();
+    if (/^PRAGMA\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?writable_schema\s*=/i.test(cleanRaw)) {
+      strippedCount += 1;
+      continue;
+    }
+    const extractedVirtualDdl = extractWritableSchemaVirtualTableSql(rawStmt);
+    if (extractedVirtualDdl) {
+      strippedCount += 1;
+      statements.push(extractedVirtualDdl);
+      continue;
+    }
+    statements.push(rawStmt);
+  }
   const ftsMeta = new Map();
   for (const stmt of statements) {
     const parsed = parseFts5Definition(stmt);
@@ -949,7 +1009,6 @@ export function sanitizeD1SqlDump(rawSql) {
   const deferredTriggers = [];
   const createdFts = new Set();
   const pendingFtsInserts = new Map();
-  let strippedCount = 0;
 
   for (const stmt of statements) {
     const cleanStmt = stripLeadingSqlComments(stmt);
