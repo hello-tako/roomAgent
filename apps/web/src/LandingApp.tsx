@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "./App";
 import {
@@ -11,18 +11,60 @@ import {
   SecurityPage,
 } from "./landing";
 import { SupportPage } from "./landing/SupportPage";
-import { CONSOLE_BASE, CONSOLE_URL } from "./shared/constants";
+import {
+  BRAND_URLS,
+  CONSOLE_BASE,
+  CONSOLE_URL,
+  isW6PersonaLandingEnabled,
+} from "./shared/constants";
+
+const W6PersonaRoute = lazy(() => import("./landing/W6PersonaPages"));
 
 const page = (node: ReactNode) => <LandingLayout>{node}</LandingLayout>;
+
+export function resolveConsoleRedirectHref(
+  pathname: string,
+  search: string,
+  hash: string,
+  consoleUrl: string = CONSOLE_URL,
+  brandConsoleOrigin: string = BRAND_URLS.CONSOLE_URL,
+): string {
+  const base = consoleUrl.startsWith("/")
+    ? `${brandConsoleOrigin.replace(/\/$/, "")}${CONSOLE_BASE}`
+    : consoleUrl.replace(/\/$/, "");
+  const rest = pathname.startsWith(CONSOLE_BASE) ? pathname.slice(CONSOLE_BASE.length) : pathname;
+  return `${base}${rest}${search}${hash}`;
+}
 
 /** `/app/*` on the marketing host belongs to the console host. */
 function ToConsole() {
   const location = useLocation();
+  const targetHref = resolveConsoleRedirectHref(location.pathname, location.search, location.hash);
+
   useEffect(() => {
-    const rest = location.pathname.slice(CONSOLE_BASE.length);
-    window.location.replace(CONSOLE_URL + rest + location.search);
-  }, [location]);
-  return null;
+    if (typeof window !== "undefined" && targetHref !== window.location.href) {
+      let sameHref: boolean;
+      try {
+        sameHref = new URL(targetHref, window.location.origin).href === window.location.href;
+      } catch {
+        sameHref = false;
+      }
+      if (!sameHref) {
+        window.location.replace(targetHref);
+      }
+    }
+  }, [targetHref]);
+
+  return (
+    <div className="flex min-h-[50vh] items-center justify-center p-6 text-center">
+      <a
+        href={targetHref}
+        className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-accent)] hover:underline"
+      >
+        Continue to Kumiro Console
+      </a>
+    </div>
+  );
 }
 
 export default function LandingApp() {
@@ -32,6 +74,20 @@ export default function LandingApp() {
         <Route path="/" element={page(<HomePage />)} />
         <Route path="/support" element={page(<SupportPage />)} />
         <Route path="/pricing" element={page(<PricingPage />)} />
+        <Route
+          path="/for/:persona"
+          element={
+            isW6PersonaLandingEnabled() ? (
+              page(
+                <Suspense fallback={null}>
+                  <W6PersonaRoute />
+                </Suspense>,
+              )
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
+        />
         <Route path="/docs" element={page(<DocsPage />)} />
         <Route path="/security" element={page(<SecurityPage />)} />
         <Route path="/changelog" element={page(<ChangelogPage />)} />

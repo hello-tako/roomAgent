@@ -61,6 +61,8 @@ jobs:
           for app in landing web admin; do
             pnpm --filter @ai-company/$app build
           done
+          node scripts/check-bundle-budget.mjs
+          node scripts/check-mobile-landing-audit.mjs
           for app in api landing web admin; do
             pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config "../$app/wrangler.kumiro.jsonc" --outdir "$RUNNER_TEMP/kumiro-$app"
           done

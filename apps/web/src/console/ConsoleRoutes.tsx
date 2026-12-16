@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { PageTransition } from "../shared/motion/PageTransition";
-import { V7_UI } from "../shared/constants";
+import { isW6ConsoleV2Enabled, isW6PackOnboardingEnabled, V7_UI } from "../shared/constants";
 import { AuthCallbackPage, AuthPage } from "./AuthFlowPages";
 import { BillingPage, SettingsPage } from "./BillingAndSettingsPages";
 import { CheckoutPage } from "./CheckoutPage";
@@ -15,6 +15,9 @@ import { AgentsPage, TasksPage } from "./TasksAndAgentsPages";
 
 const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
 const W3CollabPage = lazy(() => import("./W3CollabPage"));
+const W6DesignSystemPage = lazy(() => import("./W6DesignSystemPage"));
+const W6WorkspaceHubPage = lazy(() => import("./W6WorkspaceHubPage"));
+const W6PackOnboardingPage = lazy(() => import("./W6PackOnboardingPage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -85,6 +88,58 @@ export default function ConsoleRoutes() {
               >
                 <W3CollabPage />
               </Suspense>
+            }
+          />
+          <Route
+            path="hub"
+            element={
+              isW6ConsoleV2Enabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">Loading hub…</div>
+                  }
+                >
+                  <W6WorkspaceHubPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="onboarding-v2"
+            element={
+              isW6PackOnboardingEnabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                      Loading onboarding…
+                    </div>
+                  }
+                >
+                  <W6PackOnboardingPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="design-system"
+            element={
+              isW6ConsoleV2Enabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                      Loading design system…
+                    </div>
+                  }
+                >
+                  <W6DesignSystemPage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
             }
           />
         </Route>

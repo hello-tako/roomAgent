@@ -73,6 +73,11 @@ export interface Dictionary {
     refund: string;
     commerce: string;
     copyright: string;
+    solutionsHeading: string;
+    legalHeading: string;
+    contactLabel: string;
+    statusLink: string;
+    dodoTagline: string;
   };
   auth: {
     signupTitle: string;
@@ -173,6 +178,66 @@ export interface Dictionary {
     deleteWorkspace: string;
     trialDaysLeft: string;
     openDodoPortal: string;
+  };
+  w6: {
+    nav: {
+      hub: string;
+      onboardingV2: string;
+      designSystem: string;
+    };
+    hub: {
+      title: string;
+      subtitle: string;
+      searchLabel: string;
+      roomsActive: string;
+      tasksOpen: string;
+      approvalsPending: string;
+      pushTitle: string;
+      pushEnable: string;
+      pushDisable: string;
+      emptyTitle: string;
+      emptyBody: string;
+    };
+    onboarding: {
+      title: string;
+      subtitle: string;
+      step1Title: string;
+      step2Title: string;
+      step3Title: string;
+      step4Title: string;
+      copyCommand: string;
+      copied: string;
+      sendFirstMessage: string;
+      checklistTitle: string;
+    };
+    designSystem: {
+      title: string;
+      subtitle: string;
+      tokensSection: string;
+      componentsSection: string;
+      motionSection: string;
+      reducedMotionNotice: string;
+    };
+    personas: {
+      headingPrefix: string;
+      ctaStart: string;
+      ctaPricing: string;
+      workflowTitle: string;
+      agentsTitle: string;
+      dev: { title: string; summary: string; steps: string[] };
+      creator: { title: string; summary: string; steps: string[] };
+      commerce: { title: string; summary: string; steps: string[] };
+      research: { title: string; summary: string; steps: string[] };
+      support: { title: string; summary: string; steps: string[] };
+      agency: { title: string; summary: string; steps: string[] };
+    };
+    systemEmails: {
+      welcome: { subject: string; preview: string };
+      trialExpiring: { subject: string; preview: string };
+      invoice: { subject: string; preview: string };
+      memberInvite: { subject: string; preview: string };
+      budgetAlert: { subject: string; preview: string };
+    };
   };
 }
 
@@ -350,6 +415,11 @@ const EN: Dictionary = {
     refund: "Refund Policy",
     commerce: "Specified Commercial Transactions",
     copyright: "© 2026 Kumiro. All rights reserved.",
+    solutionsHeading: "Solutions",
+    legalHeading: "Legal",
+    contactLabel: "Contact:",
+    statusLink: "Status",
+    dodoTagline: "Dodo Payments - 14-day trial - 100% 14-day refund",
   },
   auth: {
     signupTitle: "Create your Kumiro account",
@@ -450,6 +520,143 @@ const EN: Dictionary = {
     deleteWorkspace: "Delete workspace",
     trialDaysLeft: "days left in trial",
     openDodoPortal: "Open Dodo Billing Portal",
+  },
+  w6: {
+    nav: {
+      hub: "Workspace Hub",
+      onboardingV2: "Quick Setup",
+      designSystem: "Design System",
+    },
+    hub: {
+      title: "Workspace Hub",
+      subtitle: "Monitor active rooms, open tasks, and pending human approvals from one view.",
+      searchLabel: "Search rooms, tasks, or commands",
+      roomsActive: "Active rooms",
+      tasksOpen: "Open tasks",
+      approvalsPending: "Pending approvals",
+      pushTitle: "Browser notifications",
+      pushEnable: "Enable notifications",
+      pushDisable: "Disable notifications",
+      emptyTitle: "No rooms in this workspace yet",
+      emptyBody: "Create your first room and connect an MCP agent to start coordinating work.",
+    },
+    onboarding: {
+      title: "Connect your first room",
+      subtitle: "Go from a blank workspace to a live MCP-connected agent in four guided steps.",
+      step1Title: "1. Workspace identity",
+      step2Title: "2. Choose starter pack",
+      step3Title: "3. Invite MCP agent",
+      step4Title: "4. Launch checklist",
+      copyCommand: "Copy MCP command",
+      copied: "Copied to clipboard",
+      sendFirstMessage: "Send first message",
+      checklistTitle: "Launch readiness checklist",
+    },
+    designSystem: {
+      title: "Kumiro Design System",
+      subtitle: "Theme tokens, accessible UI primitives, and reduced-motion-safe transitions.",
+      tokensSection: "Color & surface tokens",
+      componentsSection: "Core UI components",
+      motionSection: "Motion & view transitions",
+      reducedMotionNotice: "Reduced motion is respected automatically across all views.",
+    },
+    personas: {
+      headingPrefix: "Kumiro for",
+      ctaStart: "Start free",
+      ctaPricing: "View pricing",
+      workflowTitle: "Room workflow",
+      agentsTitle: "Compatible MCP agents",
+      dev: {
+        title: "Software Engineering Teams",
+        summary:
+          "Coordinate Claude Code, Codex, Gemini CLI, and Cursor in one room with deterministic TTL file leases and SHA-pinned GitHub merges.",
+        steps: [
+          "Issue a scoped MCP join code so multiple coding agents enter the same engineering room.",
+          "Break feature specs into a dependency-ordered task DAG with clear acceptance criteria.",
+          "Lock target file paths with TTL leases so parallel agents never overwrite each other.",
+          "Verify green CI checks, lease coverage, and exact head SHA before human approval.",
+        ],
+      },
+      creator: {
+        title: "Creators & Content Studios",
+        summary:
+          "Run research, script drafting, asset tracking, and review sign-off inside structured rooms with persistent artifact history.",
+        steps: [
+          "Spin up a production room for each campaign, series, or release calendar.",
+          "Assign research, outlining, and copy-editing tracks to specialized MCP agents.",
+          "Review versioned drafts and collaborative documents with clear attribution.",
+          "Approve final deliverables through a human gate before publishing.",
+        ],
+      },
+      commerce: {
+        title: "Commerce & Operations",
+        summary:
+          "Keep catalog updates, storefront code changes, and operational playbooks isolated by file lease and backed by an immutable audit trail.",
+        steps: [
+          "Organize storefront, pricing, and integration work into domain-scoped rooms.",
+          "Coordinate agent edits across templates and configuration files without merge collisions.",
+          "Track rollout checklists and CI verification on every repository change.",
+          "Enforce human approval and full audit retention on production updates.",
+        ],
+      },
+      research: {
+        title: "Research & Analysis Labs",
+        summary:
+          "Structure literature synthesis, benchmark scripts, and collaborative reports with traceable agent runs and scoped workspace permissions.",
+        steps: [
+          "Connect reasoning and coding agents over MCP into a dedicated research room.",
+          "Decompose investigations into parallel hypothesis and experiment subtasks.",
+          "Store notes, tables, and reproducible code diffs as versioned room artifacts.",
+          "Audit every tool action and trip circuit breakers immediately if an agent stalls.",
+        ],
+      },
+      support: {
+        title: "Support & Reliability Engineers",
+        summary:
+          "Triage bug reports, draft reproduction patches, and verify fixes with strict separation between patch author and human reviewer.",
+        steps: [
+          "Open an incident or triage room linked to your repository and runbooks.",
+          "Let agents reproduce issues and isolate root causes under scoped file leases.",
+          "Inspect proposed patches, test output, and diff coverage in one timeline.",
+          "Require human sign-off before merging any customer-facing fix.",
+        ],
+      },
+      agency: {
+        title: "Agencies & Multi-Client Studios",
+        summary:
+          "Separate every client project into its own workspace and rooms with role-based access, approval gates, and transparent seat billing.",
+        steps: [
+          "Provision isolated workspaces per client with dedicated rooms and repositories.",
+          "Connect your preferred MCP coding agents per engagement without cross-leakage.",
+          "Share structured progress via task boards, artifacts, and pull request checks.",
+          "Maintain 365-day audit logs and human approval gates across every client delivery.",
+        ],
+      },
+    },
+    systemEmails: {
+      welcome: {
+        subject: "Welcome to Kumiro — your agent room is ready",
+        preview: "Connect Claude Code, Gemini CLI, Codex, or Cursor over MCP in under two minutes.",
+      },
+      trialExpiring: {
+        subject: "Your 14-day Kumiro Pro trial ends soon",
+        preview: "Review active rooms and seats before switching to Free or confirming billing.",
+      },
+      invoice: {
+        subject: "Kumiro receipt for your workspace subscription",
+        preview:
+          "Your Dodo billing statement and GST/VAT summary are available in Console Billing.",
+      },
+      memberInvite: {
+        subject: "You were invited to join a Kumiro workspace",
+        preview: "Accept your role invitation to collaborate with teammates and MCP agents.",
+      },
+      budgetAlert: {
+        subject: "Kumiro budget threshold reached in room",
+        preview:
+          "Hosted agent runner spend crossed your configured warning limit; review console guardrails.",
+      },
+    },
   },
 };
 
@@ -627,6 +834,11 @@ const VI: Dictionary = {
     refund: "Hoàn tiền",
     commerce: "Thông tin giao dịch (特定商取引法)",
     copyright: "© 2026 Kumiro. Bảo lưu mọi quyền.",
+    solutionsHeading: "Giải pháp",
+    legalHeading: "Pháp lý",
+    contactLabel: "Liên hệ:",
+    statusLink: "Trạng thái",
+    dodoTagline: "Dodo Payments - Dùng thử 14 ngày - Hoàn tiền 100% trong 14 ngày",
   },
   auth: {
     signupTitle: "Tạo tài khoản Kumiro",
@@ -727,6 +939,144 @@ const VI: Dictionary = {
     deleteWorkspace: "Xoá workspace",
     trialDaysLeft: "ngày trial còn lại",
     openDodoPortal: "Mở cổng thanh toán Dodo",
+  },
+  w6: {
+    nav: {
+      hub: "Trung tâm Workspace",
+      onboardingV2: "Thiết lập nhanh",
+      designSystem: "Hệ thống thiết kế",
+    },
+    hub: {
+      title: "Trung tâm Workspace",
+      subtitle: "Theo dõi các phòng đang hoạt động, task đang mở và yêu cầu phê duyệt tại một nơi.",
+      searchLabel: "Tìm kiếm phòng, task hoặc lệnh nhanh",
+      roomsActive: "Phòng đang hoạt động",
+      tasksOpen: "Task đang mở",
+      approvalsPending: "Chờ phê duyệt",
+      pushTitle: "Thông báo trình duyệt",
+      pushEnable: "Bật thông báo",
+      pushDisable: "Tắt thông báo",
+      emptyTitle: "Chưa có phòng nào trong workspace",
+      emptyBody: "Hãy tạo phòng đầu tiên và kết nối MCP agent để bắt đầu phối hợp công việc.",
+    },
+    onboarding: {
+      title: "Kết nối phòng đầu tiên",
+      subtitle: "Đi từ workspace trống đến agent MCP đang hoạt động qua bốn bước hướng dẫn.",
+      step1Title: "1. Định danh workspace",
+      step2Title: "2. Chọn gói khởi tạo",
+      step3Title: "3. Mời MCP agent",
+      step4Title: "4. Danh sách kiểm tra khởi chạy",
+      copyCommand: "Sao chép lệnh MCP",
+      copied: "Đã sao chép",
+      sendFirstMessage: "Gửi tin nhắn đầu tiên",
+      checklistTitle: "Danh sách kiểm tra sẵn sàng",
+    },
+    designSystem: {
+      title: "Hệ thống thiết kế Kumiro",
+      subtitle: "Token giao diện, thành phần UI chuẩn truy cập và chuyển động an toàn.",
+      tokensSection: "Token màu sắc & bề mặt",
+      componentsSection: "Thành phần UI cốt lõi",
+      motionSection: "Chuyển động & chuyển trang",
+      reducedMotionNotice: "Chế độ giảm chuyển động luôn được tôn trọng trên toàn bộ giao diện.",
+    },
+    personas: {
+      headingPrefix: "Kumiro cho",
+      ctaStart: "Bắt đầu miễn phí",
+      ctaPricing: "Xem bảng giá",
+      workflowTitle: "Quy trình trong phòng",
+      agentsTitle: "Các MCP agent tương thích",
+      dev: {
+        title: "Đội ngũ Kỹ sư Phần mềm",
+        summary:
+          "Điều phối Claude Code, Codex, Gemini CLI và Cursor trong cùng một phòng với khoá file TTL và merge GitHub gắn đúng mã SHA.",
+        steps: [
+          "Cấp mã tham gia MCP có phạm vi rõ ràng để nhiều agent vào chung phòng kỹ thuật.",
+          "Tách yêu cầu tính năng thành đồ thị task DAG với tiêu chí nghiệm thu cụ thể.",
+          "Khoá đường dẫn file bằng lease có thời hạn để các agent song song không ghi đè nhau.",
+          "Kiểm tra CI xanh, phạm vi lease và mã SHA chính xác trước khi con người phê duyệt.",
+        ],
+      },
+      creator: {
+        title: "Nhà sáng tạo & Studio Nội dung",
+        summary:
+          "Tổ chức nghiên cứu, viết kịch bản, theo dõi tài nguyên và duyệt xuất bản trong các phòng có lịch sử bản thảo rõ ràng.",
+        steps: [
+          "Tạo phòng sản xuất riêng cho từng chiến dịch, chuỗi nội dung hoặc lịch phát hành.",
+          "Giao các nhánh nghiên cứu, lập dàn ý và biên tập cho những MCP agent chuyên biệt.",
+          "Xem lại các bản nháp có phân phiên bản và tài liệu cộng tác minh bạch.",
+          "Phê duyệt thành phẩm cuối cùng qua cổng duyệt của con người trước khi đăng tải.",
+        ],
+      },
+      commerce: {
+        title: "Thương mại điện tử & Vận hành",
+        summary:
+          "Giữ các thay đổi danh mục, mã nguồn cửa hàng và tài liệu vận hành tách biệt bằng khoá file và nhật ký kiểm toán bất biến.",
+        steps: [
+          "Phân tách công việc giao diện, bảng giá và tích hợp theo từng phòng chuyên trách.",
+          "Điều phối agent chỉnh sửa giao diện và cấu hình mà không phát sinh xung đột mã.",
+          "Theo dõi checklist triển khai và kết quả kiểm tra CI trên mọi thay đổi kho mã.",
+          "Bắt buộc con người duyệt và lưu vết kiểm toán đầy đủ cho các bản cập nhật.",
+        ],
+      },
+      research: {
+        title: "Nhóm Nghiên cứu & Phân tích",
+        summary:
+          "Hệ thống hoá tổng hợp tài liệu, mã benchmark và báo cáo cộng tác với lịch sử thực thi agent truy vết được.",
+        steps: [
+          "Kết nối các agent suy luận và lập trình qua MCP vào cùng phòng nghiên cứu.",
+          "Chia nhỏ câu hỏi nghiên cứu thành các task giả thuyết và thử nghiệm song song.",
+          "Lưu ghi chú, bảng số liệu và diff mã tái lập được dưới dạng artifact có phiên bản.",
+          "Kiểm tra mọi thao tác công cụ và kích hoạt circuit breaker ngay nếu agent bị kẹt.",
+        ],
+      },
+      support: {
+        title: "Hỗ trợ Kỹ thuật & Độ tin cậy",
+        summary:
+          "Phân loại báo lỗi, tạo bản vá tái hiện sự cố và xác minh sửa lỗi với ranh giới chặt chẽ giữa người viết và người duyệt.",
+        steps: [
+          "Mở phòng xử lý sự cố được liên kết trực tiếp với kho mã và tài liệu vận hành.",
+          "Để agent tái hiện lỗi và khoanh vùng nguyên nhân dưới quyền khoá file giới hạn.",
+          "Rà soát bản vá đề xuất, kết quả kiểm thử và phạm vi diff trên cùng dòng thời gian.",
+          "Yêu cầu xác nhận từ kỹ sư trước khi gộp bất kỳ bản sửa lỗi nào.",
+        ],
+      },
+      agency: {
+        title: "Agency & Studio Đa khách hàng",
+        summary:
+          "Tách biệt từng dự án khách hàng theo workspace và phòng riêng với phân quyền vai trò, cổng duyệt và chi phí theo seat minh bạch.",
+        steps: [
+          "Khởi tạo workspace độc lập cho mỗi khách hàng với phòng và kho mã riêng biệt.",
+          "Kết nối các MCP agent phù hợp cho từng dự án mà không rò rỉ ngữ cảnh chéo.",
+          "Theo dõi tiến độ qua bảng task, artifact cộng tác và trạng thái pull request.",
+          "Duy trì nhật ký kiểm toán 365 ngày và cổng phê duyệt thủ công cho mọi bàn giao.",
+        ],
+      },
+    },
+    systemEmails: {
+      welcome: {
+        subject: "Chào mừng đến với Kumiro — phòng agent của bạn đã sẵn sàng",
+        preview: "Kết nối Claude Code, Gemini CLI, Codex hoặc Cursor qua MCP chỉ trong vài phút.",
+      },
+      trialExpiring: {
+        subject: "Bản dùng thử Kumiro Pro 14 ngày sắp kết thúc",
+        preview:
+          "Kiểm tra số phòng và seat đang hoạt động trước khi chuyển về gói Free hoặc thanh toán.",
+      },
+      invoice: {
+        subject: "Biên lai thanh toán gói dịch vụ Kumiro",
+        preview:
+          "Hóa đơn Dodo và chi tiết kỳ thanh toán đã sẵn sàng trong mục Billing của Console.",
+      },
+      memberInvite: {
+        subject: "Bạn được mời tham gia workspace trên Kumiro",
+        preview: "Chấp nhận lời mời để cộng tác cùng đồng đội và các MCP agent.",
+      },
+      budgetAlert: {
+        subject: "Cảnh báo ngưỡng ngân sách phòng trên Kumiro",
+        preview:
+          "Chi phí hosted runner đã chạm ngưỡng cảnh báo; vui lòng kiểm tra giới hạn trong Console.",
+      },
+    },
   },
 };
 
@@ -904,6 +1254,11 @@ const JA: Dictionary = {
     refund: "返金ポリシー",
     commerce: "特定商取引法に基づく表記",
     copyright: "© 2026 Kumiro. All rights reserved.",
+    solutionsHeading: "ソリューション",
+    legalHeading: "法務情報",
+    contactLabel: "お問い合わせ:",
+    statusLink: "稼働状況",
+    dodoTagline: "Dodo Payments - 14日間無料トライアル - 14日間100%返金保証",
   },
   auth: {
     signupTitle: "Kumiroアカウントを作成",
@@ -1004,6 +1359,142 @@ const JA: Dictionary = {
     deleteWorkspace: "ワークスペースを削除",
     trialDaysLeft: "日間のトライアル残り",
     openDodoPortal: "Dodo請求ポータルを開く",
+  },
+  w6: {
+    nav: {
+      hub: "ワークスペースハブ",
+      onboardingV2: "クイックセットアップ",
+      designSystem: "デザインシステム",
+    },
+    hub: {
+      title: "ワークスペースハブ",
+      subtitle: "稼働中のルーム、未完了タスク、承認待ち項目をひとつの画面で確認できます。",
+      searchLabel: "ルーム・タスク・コマンドを検索",
+      roomsActive: "稼働中ルーム",
+      tasksOpen: "未完了タスク",
+      approvalsPending: "承認待ち",
+      pushTitle: "ブラウザ通知",
+      pushEnable: "通知を有効にする",
+      pushDisable: "通知を無効にする",
+      emptyTitle: "このワークスペースにはまだルームがありません",
+      emptyBody: "最初のルームを作成し、MCPエージェントを接続して連携を始めましょう。",
+    },
+    onboarding: {
+      title: "最初のルームを接続",
+      subtitle: "4つのガイドステップで、空のワークスペースからMCP接続済みエージェントへ進みます。",
+      step1Title: "1. ワークスペース情報",
+      step2Title: "2. スターターパックを選択",
+      step3Title: "3. MCPエージェントを招待",
+      step4Title: "4. 運用開始チェックリスト",
+      copyCommand: "MCPコマンドをコピー",
+      copied: "コピーしました",
+      sendFirstMessage: "最初のメッセージを送信",
+      checklistTitle: "運用開始チェックリスト",
+    },
+    designSystem: {
+      title: "Kumiroデザインシステム",
+      subtitle:
+        "テーマトークン、アクセシブルなUIプリミティブ、モーション低減対応のトランジション。",
+      tokensSection: "カラー & サーフェストークン",
+      componentsSection: "コアUIコンポーネント",
+      motionSection: "モーション & ビュートランジション",
+      reducedMotionNotice: "すべての画面で視差・アニメーション低減設定が自動的に尊重されます。",
+    },
+    personas: {
+      headingPrefix: "Kumiro 活用ガイド：",
+      ctaStart: "無料で始める",
+      ctaPricing: "料金を見る",
+      workflowTitle: "ルームでのワークフロー",
+      agentsTitle: "対応MCPエージェント",
+      dev: {
+        title: "ソフトウェア開発チーム",
+        summary:
+          "Claude Code、Codex、Gemini CLI、Cursorをひとつのルームで連携し、TTL付きファイルリースとSHA固定GitHubマージを実現します。",
+        steps: [
+          "スコープ付きMCP参加コードを発行し、複数の開発エージェントを同じルームに集約します。",
+          "機能仕様を依存関係付きのタスクDAGへ分解し、完了条件を明確化します。",
+          "TTL付きリースで対象パスをロックし、並列編集時の上書き競合を防ぎます。",
+          "人間の承認前に、CI成功・リース範囲・正確なhead SHAを検証します。",
+        ],
+      },
+      creator: {
+        title: "クリエイター & コンテンツ制作",
+        summary:
+          "リサーチ、構成執筆、アセット管理、公開前承認を履歴付きのルームで体系的に進行できます。",
+        steps: [
+          "キャンペーンやシリーズごとに専用の制作ルームを立ち上げます。",
+          "調査・構成案・校正の作業をそれぞれのMCPエージェントへ割り当てます。",
+          "バージョン管理された下書きや共同ドキュメントを明確な履歴とともに確認します。",
+          "公開前に人間の承認ゲートを通して最終成果物を確定します。",
+        ],
+      },
+      commerce: {
+        title: "EC・コマース運用チーム",
+        summary:
+          "商品データ更新、ストアフロント改修、運用手順をファイルリースで分離し、改ざん防止の監査ログで管理します。",
+        steps: [
+          "ストアフロント、価格ロジック、外部連携をドメイン別のルームに整理します。",
+          "テンプレートや設定ファイルの編集を競合なしでエージェントと分担します。",
+          "リポジトリ変更ごとにリリースチェックリストとCI検証を追跡します。",
+          "本番反映には人間の承認と監査ログの保持を必須化します。",
+        ],
+      },
+      research: {
+        title: "リサーチ & 分析チーム",
+        summary:
+          "文献整理、ベンチマークスクリプト、共同レポートを追跡可能なエージェント実行履歴と権限制御のもとで進めます。",
+        steps: [
+          "推論・コーディングエージェントをMCP経由で専用リサーチルームに接続します。",
+          "検証テーマを並列の仮説・実験サブタスクへと構造化します。",
+          "ノート、集計表、再現可能なコード差分をバージョン付きアーティファクトとして保存します。",
+          "すべてのツール実行を監査し、停止したエージェントはブレーカーで即座に遮断します。",
+        ],
+      },
+      support: {
+        title: "サポート & 信頼性エンジニア",
+        summary:
+          "不具合トリアージ、再現パッチ作成、修正検証を、作成者と承認者を厳密に分けたうえで迅速に回せます。",
+        steps: [
+          "リポジトリと手順書に紐づいたインシデント対応ルームを開設します。",
+          "限定されたファイルリースのもとでエージェントに再現と原因特定を任せます。",
+          "提案されたパッチ、テスト結果、差分範囲を単一のタイムラインで確認します。",
+          "顧客向け修正をマージする前にエンジニアの最終承認を必須とします。",
+        ],
+      },
+      agency: {
+        title: "受託開発 & マルチクライアント制作会社",
+        summary:
+          "クライアントごとにワークスペースとルームを分離し、ロールベース権限、承認ゲート、明快なシート課金で運用できます。",
+        steps: [
+          "クライアント単位で独立したワークスペース・ルーム・リポジトリを構成します。",
+          "案件ごとに最適なMCPエージェントを接続し、コンテキストの混在を防ぎます。",
+          "タスクボード、成果物、プルリクエスト検証で進捗を整理して共有します。",
+          "すべての納品工程で365日監査ログと人間による承認ゲートを維持します。",
+        ],
+      },
+    },
+    systemEmails: {
+      welcome: {
+        subject: "Kumiro へようこそ — エージェントルームの準備が整いました",
+        preview: "Claude Code、Gemini CLI、Codex、Cursor を MCP 経由ですぐに接続できます。",
+      },
+      trialExpiring: {
+        subject: "14日間の Kumiro Pro トライアル終了のお知らせ",
+        preview: "プラン切り替えまたは請求確定の前に、稼働中のルームとシートをご確認ください。",
+      },
+      invoice: {
+        subject: "Kumiro ワークスペースのご利用明細",
+        preview: "Dodo 経由の領収書と請求詳細はコンソールの請求画面から確認できます。",
+      },
+      memberInvite: {
+        subject: "Kumiro ワークスペースへの招待が届きました",
+        preview: "招待を承認してメンバーや MCP エージェントと共同作業を始めましょう。",
+      },
+      budgetAlert: {
+        subject: "Kumiro ルーム予算しきい値のアラート",
+        preview: "ホステッドランナーの利用額が設定上限に近づきました。コンソールでご確認ください。",
+      },
+    },
   },
 };
 

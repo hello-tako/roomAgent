@@ -19,6 +19,9 @@ function consoleNoIndex(): Plugin {
     configResolved({ env }) {
       if (env.VITE_SURFACE === "landing") return;
       tags = '<meta name="robots" content="noindex, nofollow" />';
+      if (["1", "true"].includes(env.VITE_W6_PWA_PUSH_ENABLED ?? "0")) {
+        tags += '\n    <link rel="manifest" href="/manifest.webmanifest" />';
+      }
       studio = ["1", "true"].includes(env.VITE_V7_UI_ENABLED ?? "");
       if (studio) tags += '\n    <meta name="kumiro-ui" content="v7" />';
     },

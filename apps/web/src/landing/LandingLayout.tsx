@@ -1,21 +1,58 @@
 import { Menu, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { getSession, subscribeSession } from "../api/kumiro";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
-import { LanguageSwitcher, useI18n } from "../shared/i18n";
+import { CONSOLE_URL, isW6PersonaLandingEnabled, SUPPORT_EMAIL } from "../shared/constants";
+import { LanguageSwitcher, useI18n, type Locale } from "../shared/i18n";
 import { navigateWithTransition } from "../shared/ui";
 import { PageTransition } from "../shared/motion/PageTransition";
 import "./v8.css";
 import "./satellites.css";
 
+const FOOTER_LOCALE_FALLBACKS: Record<
+  Locale,
+  {
+    solutionsHeading: string;
+    legalHeading: string;
+    contactLabel: string;
+    dodoTagline: string;
+  }
+> = {
+  en: {
+    solutionsHeading: "Solutions",
+    legalHeading: "Legal",
+    contactLabel: "Contact:",
+    dodoTagline: "Dodo Payments · 14-day trial · 100% 14-day refund",
+  },
+  vi: {
+    solutionsHeading: "Giải pháp",
+    legalHeading: "Pháp lý",
+    contactLabel: "Liên hệ:",
+    dodoTagline: "Dodo Payments · Dùng thử 14 ngày · Hoàn tiền 100% trong 14 ngày",
+  },
+  ja: {
+    solutionsHeading: "ソリューション",
+    legalHeading: "法務情報",
+    contactLabel: "お問い合わせ:",
+    dodoTagline: "Dodo Payments · 14日間無料トライアル · 14日間100%返金保証",
+  },
+};
+
 export function LandingLayout({ children }: { children: ReactNode }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
   const [signedIn, setSignedIn] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const footerExtra = t.footer as unknown as Record<string, string | undefined>;
+  const footerFallback = FOOTER_LOCALE_FALLBACKS[locale] ?? FOOTER_LOCALE_FALLBACKS.en;
+  const solutionsHeading = footerExtra.solutionsHeading || footerFallback.solutionsHeading;
+  const legalHeading = footerExtra.legalHeading || footerFallback.legalHeading;
+  const rawContactLabel = (footerExtra.contactLabel || footerFallback.contactLabel).trim();
+  const contactLabel = /[:：]$/.test(rawContactLabel) ? rawContactLabel : `${rawContactLabel}:`;
+  const dodoTagline = footerExtra.dodoTagline || footerFallback.dodoTagline;
 
   useEffect(() => {
     let active = true;
@@ -46,6 +83,13 @@ export function LandingLayout({ children }: { children: ReactNode }) {
 
   const go = (to: string) => {
     navigateWithTransition(navigate, to);
+  };
+
+  const handleMobileConsoleClick = (e: MouseEvent<HTMLAnchorElement>, target: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    setMobileOpen(false);
+    go(target);
   };
 
   const goProduct = () => {
@@ -166,26 +210,29 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                 <LanguageSwitcher />
               </div>
               {signedIn ? (
-                <Link
-                  to={CONSOLE_URL}
+                <a
+                  href={CONSOLE_URL}
+                  onClick={(e) => handleMobileConsoleClick(e, CONSOLE_URL)}
                   className="rounded-xl bg-[var(--k-accent)] px-4 py-2.5 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
                 >
                   {t.nav.openConsole}
-                </Link>
+                </a>
               ) : (
                 <div className="grid grid-cols-2 gap-2">
-                  <Link
-                    to={`${CONSOLE_URL}/login`}
+                  <a
+                    href={`${CONSOLE_URL}/login`}
+                    onClick={(e) => handleMobileConsoleClick(e, `${CONSOLE_URL}/login`)}
                     className="rounded-xl border border-[var(--k-border-strong)] px-3 py-2.5 text-center text-[13.5px] font-medium text-[var(--k-text)]"
                   >
                     {t.nav.signIn}
-                  </Link>
-                  <Link
-                    to={`${CONSOLE_URL}/signup`}
+                  </a>
+                  <a
+                    href={`${CONSOLE_URL}/signup`}
+                    onClick={(e) => handleMobileConsoleClick(e, `${CONSOLE_URL}/signup`)}
                     className="rounded-xl bg-[var(--k-accent)] px-3 py-2.5 text-center text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
                   >
                     {t.nav.startFree}
-                  </Link>
+                  </a>
                 </div>
               )}
             </div>
@@ -200,20 +247,20 @@ export function LandingLayout({ children }: { children: ReactNode }) {
       <footer className="border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
         <div className="mx-auto max-w-[1200px] px-4 py-14 sm:px-6">
           <div className="grid grid-cols-1 gap-10 md:grid-cols-12">
-            <div className="md:col-span-5">
+            <div className="md:col-span-4">
               <KumiroWordmark size={26} />
               <p className="mt-3 max-w-xs text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
                 {t.footer.tagline}
               </p>
               <div className="mt-4 font-mono text-[12px] text-[var(--k-text-muted)]">
-                Contact:{" "}
+                {contactLabel}{" "}
                 <Link to="/support" className="text-[var(--k-text-secondary)]">
                   Support · {SUPPORT_EMAIL}
                 </Link>
               </div>
             </div>
 
-            <div className="md:col-span-3">
+            <div className="md:col-span-2">
               <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
                 {t.nav.product}
               </div>
@@ -241,23 +288,42 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               </ul>
             </div>
 
-            <div className="md:col-span-4">
+            {isW6PersonaLandingEnabled() && (
+              <div className="md:col-span-3">
+                <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
+                  {solutionsHeading}
+                </div>
+                <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
+                  {(["dev", "creator", "commerce", "research", "support", "agency"] as const).map(
+                    (id) => (
+                      <li key={id}>
+                        <Link to={`/for/${id}`} className="hover:text-[var(--k-text)]">
+                          {t.w6.personas[id].title}
+                        </Link>
+                      </li>
+                    ),
+                  )}
+                </ul>
+              </div>
+            )}
+
+            <div className="md:col-span-3">
               <div className="font-mono text-[11px] tracking-[0.12em] text-[var(--k-text-muted)] uppercase">
-                Legal
+                {legalHeading}
               </div>
               <ul className="mt-3 space-y-2 text-[13.5px] text-[var(--k-text-secondary)]">
                 <li>
-                  <Link to="/legal/privacy" className="hover:text-[var(--k-text)]">
+                  <Link to="/privacy" className="hover:text-[var(--k-text)]">
                     {t.footer.privacy}
                   </Link>
                 </li>
                 <li>
-                  <Link to="/legal/terms" className="hover:text-[var(--k-text)]">
+                  <Link to="/terms" className="hover:text-[var(--k-text)]">
                     {t.footer.terms}
                   </Link>
                 </li>
                 <li>
-                  <Link to="/legal/refund" className="hover:text-[var(--k-text)]">
+                  <Link to="/refund" className="hover:text-[var(--k-text)]">
                     {t.footer.refund}
                   </Link>
                 </li>
@@ -272,7 +338,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
 
           <div className="mt-12 flex flex-col items-start justify-between gap-4 border-t border-[var(--k-border)] pt-6 text-[12.5px] text-[var(--k-text-muted)] sm:flex-row sm:items-center">
             <span>{t.footer.copyright}</span>
-            <span>Dodo Payments · 14-day trial · 100% 14-day refund</span>
+            <span>{dodoTagline}</span>
           </div>
         </div>
       </footer>

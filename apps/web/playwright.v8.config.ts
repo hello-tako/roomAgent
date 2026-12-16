@@ -16,7 +16,12 @@ export default defineConfig({
   projects: [
     {
       name: "landing",
-      testMatch: ["v8-landing.spec.ts", "v8-motion.spec.ts", "v8-satellites.spec.ts"],
+      testMatch: [
+        "v8-landing.spec.ts",
+        "v8-motion.spec.ts",
+        "v8-satellites.spec.ts",
+        "w6-personas-landing.spec.ts",
+      ],
       use: {
         baseURL: LANDING_URL,
       },
@@ -29,6 +34,7 @@ export default defineConfig({
         "w1-governance-privacy.spec.ts",
         "w2-agent-runtime.spec.ts",
         "w3-collab-artifacts.spec.ts",
+        "w6-ux-console-pwa.spec.ts",
       ],
       use: {
         baseURL: CONSOLE_URL,
@@ -40,13 +46,22 @@ export default defineConfig({
       command: `pnpm exec vite --host ${HOST} --port 5188 --strictPort`,
       url: LANDING_URL,
       reuseExistingServer: !process.env.CI,
-      env: { VITE_SURFACE: "landing" },
+      env: {
+        VITE_SURFACE: "landing",
+        VITE_W6_PERSONA_LANDING_ENABLED: "1",
+      },
     },
     {
       command: `pnpm exec vite --host ${HOST} --port 5189 --strictPort`,
       url: CONSOLE_URL,
       reuseExistingServer: !process.env.CI,
-      env: { VITE_SURFACE: "console", VITE_V7_UI_ENABLED: "1" },
+      env: {
+        VITE_SURFACE: "console",
+        VITE_V7_UI_ENABLED: "1",
+        VITE_W6_CONSOLE_V2_ENABLED: "1",
+        VITE_W6_PACK_ONBOARDING_ENABLED: "1",
+        VITE_W6_PWA_PUSH_ENABLED: "1",
+      },
     },
   ],
 });

@@ -13,6 +13,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import type { AnimationItem } from "lottie-web";
 import { useMotionActivity } from "./index";
+import { useReducedMotion } from "./tokens";
 
 const icons = {
   idle: CircleDot,
@@ -31,14 +32,21 @@ export type ConsoleMotionState = "online" | "idle" | "working" | "done" | "error
 const assets = import.meta.glob("./assets/*.json", { import: "default" });
 let runtime: Promise<typeof import("lottie-web")> | undefined;
 
-function StateArt({ state }: { state: AgentMotionState }) {
-  const { ref, active } = useMotionActivity();
+function StateArt({
+  state,
+  reducedMotionOverride,
+}: {
+  state: AgentMotionState;
+  reducedMotionOverride?: boolean;
+}) {
+  const { ref, active, reduced } = useMotionActivity();
+  const effectiveReduced = Boolean(reducedMotionOverride) || reduced;
   const instance = useRef<AnimationItem | null>(null);
   const [ready, setReady] = useState(false);
   const played = useRef(new Set<string>());
   const Icon = icons[state];
   useEffect(() => {
-    if (!active || !ref.current) {
+    if (!active || effectiveReduced || !ref.current) {
       instance.current?.pause();
       return;
     }
@@ -71,9 +79,14 @@ function StateArt({ state }: { state: AgentMotionState }) {
       instance.current = null;
       setReady(false);
     };
-  }, [active, state, ref]);
+  }, [active, effectiveReduced, state, ref]);
   return (
-    <span aria-hidden="true" className="v8-state-art" style={{ position: "relative" }}>
+    <span
+      aria-hidden="true"
+      data-reduced-motion={effectiveReduced ? "true" : "false"}
+      className="v8-state-art"
+      style={{ position: "relative" }}
+    >
       <span className="v8-static-state" style={{ visibility: ready ? "hidden" : "visible" }}>
         <Icon size={20} />
       </span>
@@ -88,13 +101,28 @@ function StateArt({ state }: { state: AgentMotionState }) {
     </span>
   );
 }
-export function AgentState({ state, label }: { state: ConsoleMotionState; label: string }) {
+export function AgentState({
+  state,
+  label,
+  reducedMotion,
+}: {
+  state: ConsoleMotionState;
+  label: string;
+  reducedMotion?: boolean;
+}) {
+  const systemReduced = useReducedMotion();
+  const effectiveReduced = Boolean(reducedMotion) || systemReduced;
   return (
-    <span className="v8-state">
+    <span className="v8-state" data-reduced-motion={effectiveReduced ? "true" : "false"}>
       {state === "offline" ? (
-        <CircleDot aria-hidden="true" size={18} />
+        <span aria-hidden="true" className="v8-static-state" style={{ flex: "none" }}>
+          <CircleDot size={20} />
+        </span>
       ) : (
-        <StateArt state={state === "online" ? "idle" : state} />
+        <StateArt
+          state={state === "online" ? "idle" : state}
+          reducedMotionOverride={reducedMotion}
+        />
       )}
       <span>{label}</span>
     </span>
