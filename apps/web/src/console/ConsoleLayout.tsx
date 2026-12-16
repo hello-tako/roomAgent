@@ -16,11 +16,13 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Play,
   Plus,
   Rocket,
   Search,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Store,
   Sun,
   X,
@@ -86,6 +88,7 @@ import { registerKumiroServiceWorker } from "../shared/pwa";
 import "../shared/task-board.css";
 import { ThemeToggle, useSafeTheme } from "../shared/theme";
 import { Badge, KeyboardShortcutsModal, Modal, SkeletonRows, useToast } from "../shared/ui";
+import { toggleStoredRoomMode } from "./room-mode";
 
 export interface ConsoleContextValue {
   orgId: string;
@@ -439,6 +442,16 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         icon: MerkleAuditIcon,
       },
       {
+        label: {
+          en: "Zero-Trust & FinOps",
+          vi: "Bảo mật & FinOps",
+          ja: "ゼロトラスト & FinOps",
+        }[locale],
+        to: `${CONSOLE_URL}/v9-control`,
+        matchPrefix: `${CONSOLE_URL}/v9-control`,
+        icon: ShieldCheck,
+      },
+      {
         label: t.console.nav.billing,
         to: `${CONSOLE_URL}/billing`,
         matchPrefix: `${CONSOLE_URL}/billing`,
@@ -590,6 +603,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               `${CONSOLE_URL}/tasks`,
               `${CONSOLE_URL}/prs`,
               `${CONSOLE_URL}/audit`,
+              `${CONSOLE_URL}/v9-control`,
+              `${CONSOLE_URL}/replays`,
               `${CONSOLE_URL}/billing`,
               `${CONSOLE_URL}/commercial`,
               `${CONSOLE_URL}/settings`,
@@ -603,6 +618,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             to: `${CONSOLE_URL}/settings`,
             matchPrefixes: [
               `${CONSOLE_URL}/audit`,
+              `${CONSOLE_URL}/v9-control`,
+              `${CONSOLE_URL}/replays`,
               `${CONSOLE_URL}/billing`,
               `${CONSOLE_URL}/commercial`,
               `${CONSOLE_URL}/settings`,
@@ -678,11 +695,37 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       ...flatNavItems.map((n) => ({
         id: n.to,
         label: n.label,
-        keywords: n.matchPrefix,
+        keywords:
+          n.matchPrefix === `${CONSOLE_URL}/v9-control`
+            ? `${n.matchPrefix} passkey webauthn abac policy simulator finops kms otel trace flamegraph figma`
+            : n.matchPrefix,
         group: "Navigation",
         to: n.to,
         icon: n.icon,
       })),
+      {
+        id: "toggle-room-mode",
+        label: "Toggle Room Focus / Operator Mode",
+        keywords: "focus operator mode telemetry seq sha256 room alt shift o",
+        group: "Action",
+        to: "",
+        icon: SlidersHorizontal as NavIconComponent,
+        action: () => {
+          const next = toggleStoredRoomMode();
+          pushToast({
+            tone: "info",
+            title: next === "operator" ? "Operator Mode active" : "Focus Mode active",
+          });
+        },
+      },
+      {
+        id: "replay-preview",
+        label: "Room Replay · Architecture Preview",
+        keywords: "replay fork pack timeline dlp sha256 public",
+        group: "Navigation",
+        to: `${CONSOLE_URL}/replays/architecture-preview`,
+        icon: Play as NavIconComponent,
+      },
       {
         id: "new-room",
         label: "Create New Room",
@@ -726,6 +769,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   }, [
     flatNavItems,
     paletteQuery,
+    pushToast,
     rooms,
     t.console.themeDark,
     t.console.themeLight,

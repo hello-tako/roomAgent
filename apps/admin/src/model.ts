@@ -9,6 +9,7 @@ import {
   Inbox,
   LayoutDashboard,
   Radio,
+  ShieldAlert,
 } from "lucide-react";
 export function isW7AdminOpsEnabled(...args: [raw?: unknown]): boolean {
   const raw = args.length > 0 ? args[0] : import.meta.env.VITE_W7_ADMIN_OPS_ENABLED;
@@ -99,6 +100,14 @@ const allSections = [
     hint: "Inspect org plans, usage meters, refund notes, abuse locks, and funnel analytics.",
     group: "Platform",
     icon: CreditCard,
+  },
+  {
+    id: "control-plane",
+    label: "Control Plane v2",
+    title: "Control Plane v2",
+    hint: "Status & outbox, DLQ throttled replay, noisy-neighbor throttle, RFC 9162 Merkle verify, and Dual-Control Break-Glass.",
+    group: "Platform",
+    icon: ShieldAlert,
   },
 ] as const;
 export type Section = (typeof allSections)[number]["id"];

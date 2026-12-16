@@ -10,7 +10,7 @@ import {
   Sparkles,
   User,
 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { requestJson, type RoomEvent } from "../api/kumiro";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
@@ -140,13 +140,27 @@ interface RoomEventCardProps {
   }) => Promise<void> | void;
 }
 
+function shortShaDigest(event: RoomEvent): string | undefined {
+  const payload = event.payload ?? {};
+  for (const key of ["digest", "sha256", "entry_hash", "payload_digest"] as const) {
+    const raw = payload[key];
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      const clean = raw.trim().replace(/^sha256:/i, "");
+      return `sha256:${clean.slice(0, 8)}`;
+    }
+  }
+  return undefined;
+}
+
 function SeqStamp({
   seq,
   clock,
+  digest,
   operatorMode,
 }: {
   seq: number;
   clock: string;
+  digest?: string;
   operatorMode?: boolean;
 }) {
   if (seq <= 0) {
@@ -161,20 +175,31 @@ function SeqStamp({
   }
   if (operatorMode) {
     return (
-      <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-secondary)]">
-        <span className="rounded-md border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-semibold text-[var(--k-text)]">
-          #{seq}
+      <span
+        data-testid="operator-seq-stamp"
+        className="inline-flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-secondary)]"
+      >
+        <span
+          translate="no"
+          className="notranslate rounded-md border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-semibold text-[var(--k-text)]"
+        >
+          seq #{seq}
         </span>
+        {digest && (
+          <code
+            translate="no"
+            className="notranslate rounded-md border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--k-text-muted)]"
+          >
+            {digest}
+          </code>
+        )}
         {clock && <span className="text-[var(--k-text-muted)]">{clock}</span>}
       </span>
     );
   }
-  return (
-    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-      #{seq}
-      {clock ? ` · ${clock}` : ""}
-    </span>
-  );
+  return clock ? (
+    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)]">{clock}</span>
+  ) : null;
 }
 
 export function RoomEventCard({
@@ -188,7 +213,11 @@ export function RoomEventCard({
 }: RoomEventCardProps) {
   const payload = event.payload ?? {};
   const clock = formatClock(event.created_at);
+  const digest = shortShaDigest(event);
   const [traceOpen, setTraceOpen] = useState(operatorMode);
+  useEffect(() => {
+    setTraceOpen(operatorMode);
+  }, [operatorMode]);
   const [localAnswer, setLocalAnswer] = useState<ElicitationAnswerState | null>(null);
   const [submittingChoice, setSubmittingChoice] = useState<string | null>(null);
   const [freeTextReply, setFreeTextReply] = useState("");
@@ -391,7 +420,7 @@ export function RoomEventCard({
               )}
             </div>
           </div>
-          <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+          <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
         </div>
       </div>
     );
@@ -434,7 +463,7 @@ export function RoomEventCard({
               </code>
             )}
           </div>
-          <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+          <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
         </div>
       </div>
     );
@@ -470,7 +499,7 @@ export function RoomEventCard({
             </span>
           )}
         </div>
-        <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+        <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
       </div>
     );
   }
@@ -518,7 +547,13 @@ export function RoomEventCard({
                 <Badge tone={approved ? "success" : rejected ? "danger" : "warning"}>
                   {gateStatus}
                 </Badge>
-                {operatorMode && <Badge tone="neutral">{event.type}</Badge>}
+                {operatorMode && (
+                  <Badge tone="neutral">
+                    <span translate="no" className="notranslate">
+                      {event.type}
+                    </span>
+                  </Badge>
+                )}
               </div>
               <p className="mt-1 break-words text-[13px] leading-relaxed text-[var(--k-text-secondary)]">
                 {gateTitle}
@@ -544,7 +579,7 @@ export function RoomEventCard({
               )}
             </div>
           </div>
-          <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+          <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
         </div>
       </div>
     );
@@ -638,7 +673,7 @@ export function RoomEventCard({
                 )}
                 {traceOpen ? "Hide trace" : "Trace"}
               </button>
-              <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+              <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
             </div>
           </div>
           <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-[var(--k-text-secondary)] sm:pl-9">
@@ -685,7 +720,11 @@ export function RoomEventCard({
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--k-violet)]" />
-            <Badge tone={eventTone(event.type)}>{event.type}</Badge>
+            <Badge tone={eventTone(event.type)}>
+              <span translate="no" className="notranslate">
+                {event.type}
+              </span>
+            </Badge>
             <span className="min-w-0 break-words text-[13px] font-medium text-[var(--k-text)]">
               {taskTitle}
             </span>
@@ -701,7 +740,7 @@ export function RoomEventCard({
                 Inspect →
               </button>
             )}
-            <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+            <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
           </div>
         </div>
       </div>
@@ -726,17 +765,33 @@ export function RoomEventCard({
             />
             <Badge tone={released ? "neutral" : "accent"}>{released ? "RELEASED" : "LEASED"}</Badge>
             {patterns.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {patterns.map((pattern) => (
-                  <code
-                    key={pattern}
-                    translate="no"
-                    className="notranslate break-words rounded-md border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-2 py-0.5 font-mono text-[11.5px] font-medium text-[var(--k-accent)]"
-                  >
-                    {pattern}
-                  </code>
-                ))}
-              </div>
+              operatorMode ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {patterns.map((pattern) => (
+                    <code
+                      key={pattern}
+                      translate="no"
+                      className="notranslate break-words rounded-md border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-2 py-0.5 font-mono text-[11.5px] font-medium text-[var(--k-accent)]"
+                    >
+                      {pattern}
+                    </code>
+                  ))}
+                  {typeof payload.ttl_seconds === "number" && (
+                    <code
+                      translate="no"
+                      className="notranslate rounded-md border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text-muted)]"
+                    >
+                      ttl:{payload.ttl_seconds}s
+                    </code>
+                  )}
+                </div>
+              ) : (
+                <span className="min-w-0 break-words text-[12.5px] text-[var(--k-text-secondary)]">
+                  {patterns.length === 1
+                    ? `${displayName} locked 1 path`
+                    : `${displayName} locked ${patterns.length} paths`}
+                </span>
+              )
             ) : (
               <span className="min-w-0 break-all font-mono text-[12px] text-[var(--k-text)]">
                 {event.body ?? "File lease updated"}
@@ -753,7 +808,7 @@ export function RoomEventCard({
                 Leases →
               </button>
             )}
-            <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+            <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
           </div>
         </div>
       </div>
@@ -775,13 +830,17 @@ export function RoomEventCard({
             ) : (
               <GitPullRequest className="h-4 w-4 shrink-0 text-[var(--k-accent)]" />
             )}
-            <Badge tone={eventTone(event.type)}>{event.type}</Badge>
+            <Badge tone={eventTone(event.type)}>
+              <span translate="no" className="notranslate">
+                {event.type}
+              </span>
+            </Badge>
             <span className="min-w-0 break-words text-[13px] font-medium text-[var(--k-text)]">
               {event.body ??
                 (typeof payload.filename === "string" ? payload.filename : "Evidence recorded")}
             </span>
           </div>
-          <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+          <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
         </div>
         {diffText && (
           <div className="mt-2.5 overflow-hidden rounded-xl border border-[var(--k-border)] bg-[var(--k-surface-warm)] py-1.5">
@@ -822,22 +881,36 @@ export function RoomEventCard({
                 {displayName}
               </span>
               <Badge tone={isHuman ? "accent" : isAgent ? "violet" : "neutral"}>
-                {isHuman ? "Human" : isAgent ? "Agent" : event.type}
+                {isHuman ? (
+                  "Human"
+                ) : isAgent ? (
+                  "Agent"
+                ) : (
+                  <span translate="no" className="notranslate">
+                    {event.type}
+                  </span>
+                )}
               </Badge>
               {operatorMode && event.type !== "room.message" && (
-                <span className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                <span
+                  translate="no"
+                  className="notranslate font-mono text-[10.5px] text-[var(--k-text-muted)]"
+                >
                   {event.type}
                 </span>
               )}
             </div>
-            <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+            <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
           </div>
 
           <div className="mt-1.5 min-w-0 break-words">
             {event.body ? (
               <RoomMarkdown text={event.body} />
             ) : (
-              <div className="break-words font-mono text-[11.5px] text-[var(--k-text-muted)]">
+              <div
+                translate="no"
+                className="notranslate break-words font-mono text-[11.5px] text-[var(--k-text-muted)]"
+              >
                 {event.type}
               </div>
             )}

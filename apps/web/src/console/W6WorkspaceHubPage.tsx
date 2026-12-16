@@ -9,6 +9,7 @@ import {
   Plus,
   Rocket,
   Search,
+  ShieldCheck,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
@@ -190,6 +191,13 @@ export function W6WorkspaceHubPage() {
         description: "Docs, threads, artifacts & shares",
         to: `${CONSOLE_URL}/collab`,
         icon: CrdtLiveStageIcon,
+      },
+      {
+        id: "v9-control",
+        label: "Zero-Trust & FinOps",
+        description: "Passkeys, 4-Tier ABAC simulator, FinOps & OTel flamegraphs",
+        to: `${CONSOLE_URL}/v9-control`,
+        icon: ShieldCheck,
       },
       {
         id: "design-system",

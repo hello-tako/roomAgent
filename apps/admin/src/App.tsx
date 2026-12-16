@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api, ApiError, isRow, overviewData, rowList, type Row } from "./api";
+import { ControlPlaneV2 } from "./ControlPlaneV2";
 import { parseRoute, sections, type Route } from "./model";
 import {
   InternalLink,
@@ -193,6 +194,7 @@ type Resource =
   | { kind: "loading" }
   | { kind: "failed" }
   | { kind: "commercial" }
+  | { kind: "control-plane" }
   | { kind: "overview"; data: ReturnType<typeof overviewData> }
   | { kind: "list"; data: Row[] }
   | { kind: "detail"; data: Row };
@@ -491,6 +493,10 @@ function DataView({
       setRes({ kind: "commercial" });
       return;
     }
+    if (section === "control-plane") {
+      setRes({ kind: "control-plane" });
+      return;
+    }
     const c = new AbortController();
     setRes({ kind: "loading" });
     const endpoint =
@@ -586,11 +592,13 @@ function DataView({
         </div>
       ) : res.kind === "commercial" ? (
         <W7CommercialOpsPanel revoke={revoke} refreshKey={version} />
+      ) : res.kind === "control-plane" ? (
+        <ControlPlaneV2 revoke={revoke} refreshKey={version} />
       ) : res.kind === "overview" ? (
         <Overview data={res.data} navigate={navigate} />
       ) : res.kind === "detail" ? (
         <Organization row={res.data} actions={actions} />
-      ) : section !== "overview" && section !== "commercial" ? (
+      ) : section !== "overview" && section !== "commercial" && section !== "control-plane" ? (
         <Records kind={section} rows={res.data} actions={actions} />
       ) : null}
       {change && (

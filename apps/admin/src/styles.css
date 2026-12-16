@@ -918,3 +918,172 @@ progress::-moz-progress-bar {
   align-items: center;
   flex: none;
 }
+
+/* Platform Admin Control Plane v2 (Dual-Theme tokenized) */
+.v2Stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+.v2Stack > *,
+.v2SectionGrid > *,
+.v2Panel1Stack > * {
+  min-width: 0;
+}
+.v2Panel1Stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.v2Tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--k-bg-elevated);
+}
+.v2Tab {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--k-text-secondary);
+  padding: 7px 12px;
+  font-size: 12.5px;
+}
+.v2Tab:hover {
+  background: var(--k-hover);
+  border-color: transparent;
+  color: var(--k-text);
+}
+.v2Tab.active {
+  background: var(--surface);
+  border-color: var(--k-accent-border);
+  color: var(--accent);
+  box-shadow: var(--k-shadow-xs);
+}
+.noticeError {
+  border-color: var(--k-danger-border);
+  background: var(--k-danger-soft);
+  color: var(--k-danger);
+}
+.v2SectionGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.v2ChipGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+.v2MiniCard {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--k-bg-elevated);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.v2CompactTable table {
+  min-width: 460px;
+}
+.v2WideTable table {
+  min-width: 820px;
+}
+.v2Stack .tableWrap th,
+.v2Stack .tableWrap td code,
+.v2Stack .tableWrap .v2Num {
+  white-space: nowrap;
+}
+.v2Stack .tableWrap td {
+  max-width: none;
+}
+.v2MiniCard code {
+  font: 600 11.5px/1.4 var(--k-mono);
+  color: var(--accent);
+}
+.v2Pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  padding: 3px 9px;
+  font: 600 11px/1.35 var(--k-mono);
+  white-space: nowrap;
+}
+.v2Pill-ok {
+  color: var(--k-success);
+  border-color: var(--k-success-border);
+  background: var(--k-success-soft);
+}
+.v2Pill-warn {
+  color: var(--k-warning);
+  border-color: var(--k-warning-border);
+  background: var(--k-warning-soft);
+}
+.v2Pill-danger {
+  color: var(--k-danger);
+  border-color: var(--k-danger-border);
+  background: var(--k-danger-soft);
+}
+.v2Pill-neutral {
+  color: var(--k-text-secondary);
+  border-color: var(--line);
+  background: var(--k-bg-elevated);
+}
+.v2MerkleCard {
+  padding: 16px;
+  border: 1px solid var(--k-accent-border);
+  border-radius: 14px;
+  background: var(--k-surface-warm);
+}
+.v2GovernanceBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--k-warning-border);
+  background: var(--k-warning-soft);
+  color: var(--k-text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.v2GovernanceBanner svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--k-warning);
+}
+.v2TtlChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--k-accent-border);
+  background: var(--k-accent-soft);
+  color: var(--accent);
+  font: 600 12px var(--k-mono);
+}
+.filters select {
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--k-border-strong);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--surface);
+  color: var(--k-text);
+}
+@media (max-width: 900px) {
+  .v2SectionGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

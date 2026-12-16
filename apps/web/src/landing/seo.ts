@@ -34,6 +34,11 @@ const R: Record<string, [string, string, string]> = {
     "Specified commercial transactions disclosure.",
     "home",
   ],
+  "/replay": [
+    "Room Replay · Kumiro",
+    "DLP-scrubbed SHA-256 verified multi-agent room replay and 1-click pack fork.",
+    "home",
+  ],
 };
 export function useLandingSeo({
   pathname,
@@ -47,7 +52,7 @@ export function useLandingSeo({
     if (!h) return;
     const rawP = pathname === "/" ? "/" : pathname.replace(/\/+$/, "");
     if (rawP.startsWith("/for/") && isW6PersonaLandingEnabled()) return;
-    const p = rawP.startsWith("/docs/") ? "/docs" : rawP,
+    const p = rawP.startsWith("/docs/") ? "/docs" : rawP.startsWith("/replay/") ? "/replay" : rawP,
       [t, d, og] = R[p] ?? H;
     const o = (typeof window < "u" && window.location?.origin) || BRAND_URLS.SITE_URL,
       u = o + rawP,
