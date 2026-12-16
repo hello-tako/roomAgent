@@ -5,15 +5,44 @@ import { allItems, ApiError, listEmployees } from "../api/kumiro";
 import { getHuman, getStoredSession } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
 import { BRAND_URLS, CONSOLE_URL, V7_UI } from "../shared/constants";
-import { ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
+import { ConvergenceRoomIcon, ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge } from "../shared/ui";
 
 const API_URL = BRAND_URLS.API_URL;
 
+type TargetRoomInfo = {
+  id: string;
+  org_id: string;
+  name: string;
+};
+
 type ClientLookupState =
   | { status: "loading" }
-  | { status: "verified"; clientName: string }
+  | {
+      status: "verified";
+      clientName: string;
+      oneClickEnabled: boolean;
+      targetRoom: TargetRoomInfo | null;
+    }
   | { status: "invalid"; message: string };
+
+function readCsrfCookie(): string {
+  if (typeof document === "undefined" || !document.cookie) return "";
+  for (const rawPart of document.cookie.split(";")) {
+    const part = rawPart.trim();
+    if (part.startsWith("__Host-kumiro_csrf=") || part.startsWith("kumiro_csrf=")) {
+      const eq = part.indexOf("=");
+      if (eq > 0) {
+        try {
+          return decodeURIComponent(part.slice(eq + 1).trim());
+        } catch {
+          return "";
+        }
+      }
+    }
+  }
+  return "";
+}
 
 async function loadConsentEmployees(orgId: string, signal: AbortSignal) {
   const employees = await allItems((after) => listEmployees(orgId, after), signal);
@@ -30,6 +59,7 @@ export function McpOAuthConsentPage() {
   const codeChallenge = params.get("code_challenge") ?? "";
   const codeChallengeMethod = params.get("code_challenge_method") ?? "";
   const state = params.get("state") ?? "";
+  const roomId = params.get("room_id")?.trim() ?? "";
   const rawScope = params.get("scope") ?? "room.read room.message.send";
   const scopes = rawScope
     .split(/\s+/)
@@ -68,18 +98,55 @@ export function McpOAuthConsentPage() {
     }
     let active = true;
     setClientLookup({ status: "loading" });
-    fetch(
-      `${API_URL}/oauth/mcp/client-info?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
-    )
+    const infoQuery =
+      `client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      (roomId
+        ? `&room_id=${encodeURIComponent(roomId)}&org_id=${encodeURIComponent(session.orgId)}`
+        : "");
+    const infoRequest = roomId
+      ? fetch(`${API_URL}/oauth/mcp/client-info?${infoQuery}`, {
+          credentials: "include",
+          headers: session.token ? { authorization: `Bearer ${session.token}` } : undefined,
+        })
+      : fetch(`${API_URL}/oauth/mcp/client-info?${infoQuery}`);
+    infoRequest
       .then(async (r) => {
         if (!r.ok) return null;
-        return (await r.json()) as { client_name?: unknown } | null;
+        return (await r.json()) as {
+          client_name?: unknown;
+          oneclick_connect_enabled?: unknown;
+          target_room?: {
+            id?: unknown;
+            org_id?: unknown;
+            name?: unknown;
+          } | null;
+        } | null;
       })
       .then((data) => {
         if (!active) return;
         const verifiedName = typeof data?.client_name === "string" ? data.client_name.trim() : "";
         if (verifiedName) {
-          setClientLookup({ status: "verified", clientName: verifiedName });
+          const rawRoom = data?.target_room;
+          const targetRoom: TargetRoomInfo | null =
+            rawRoom &&
+            typeof rawRoom === "object" &&
+            typeof rawRoom.id === "string" &&
+            typeof rawRoom.org_id === "string" &&
+            typeof rawRoom.name === "string" &&
+            rawRoom.name.trim().length > 0
+              ? {
+                  id: rawRoom.id,
+                  org_id: rawRoom.org_id,
+                  name: rawRoom.name.trim(),
+                }
+              : null;
+          const oneClickEnabled = data?.oneclick_connect_enabled === true || targetRoom !== null;
+          setClientLookup({
+            status: "verified",
+            clientName: verifiedName,
+            oneClickEnabled,
+            targetRoom,
+          });
         } else {
           setClientLookup({
             status: "invalid",
@@ -97,7 +164,7 @@ export function McpOAuthConsentPage() {
     return () => {
       active = false;
     };
-  }, [session?.orgId, session?.token, clientId, redirectUri]);
+  }, [session?.orgId, session?.token, clientId, redirectUri, roomId]);
 
   useEffect(() => {
     if (!session) return;
@@ -126,6 +193,15 @@ export function McpOAuthConsentPage() {
       });
     return () => controller.abort();
   }, [session, navigate, returnTarget, attempt]);
+
+  const oneClickEnabled = clientLookup.status === "verified" && clientLookup.oneClickEnabled;
+  const targetRoom = clientLookup.status === "verified" ? clientLookup.targetRoom : null;
+
+  useEffect(() => {
+    if (oneClickEnabled && listStatus === "ready" && employees.length === 0 && !employeeId) {
+      setEmployeeId("auto");
+    }
+  }, [oneClickEnabled, listStatus, employees.length, employeeId]);
 
   if (!session) {
     return (
@@ -160,17 +236,22 @@ export function McpOAuthConsentPage() {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`${API_URL}/oauth/mcp/authorize`, {
+      const csrfToken = readCsrfCookie();
+      const res = await fetch(`${API_URL}/oauth/mcp/consent`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${session.token}`,
+          ...(session.token ? { authorization: `Bearer ${session.token}` } : {}),
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
         },
         body: JSON.stringify({
           decision,
           client_id: clientId,
           org_id: session.orgId,
           employee_id: employeeId,
+          auto_create_employee: employeeId === "auto",
+          ...(roomId ? { room_id: roomId } : {}),
           redirect_uri: redirectUri,
           code_challenge: codeChallenge,
           code_challenge_method: codeChallengeMethod || "S256",
@@ -189,10 +270,14 @@ export function McpOAuthConsentPage() {
       const json = (await res.json()) as {
         redirect_url?: string;
         error_description?: string;
-        error?: string;
+        error?: string | { message?: string; code?: string };
       };
       if (!res.ok || !json.redirect_url) {
-        setError(json.error_description || json.error || "Authorization request failed.");
+        const fallbackErr =
+          typeof json.error === "string"
+            ? json.error
+            : json.error?.message || json.error?.code || "Authorization request failed.";
+        setError(json.error_description || fallbackErr);
         return;
       }
       window.location.assign(json.redirect_url);
@@ -251,6 +336,27 @@ export function McpOAuthConsentPage() {
                 </p>
               </div>
             </div>
+
+            {targetRoom && (
+              <div
+                data-testid="oauth-target-room-callout"
+                className="mt-5 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-4 py-3 text-[12.5px]"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <ConvergenceRoomIcon size={17} className="text-[var(--k-accent)]" />
+                  <span className="truncate font-medium text-[var(--k-text)]">
+                    Auto-join room:{" "}
+                    <strong
+                      translate="no"
+                      className="notranslate font-semibold text-[var(--k-accent)]"
+                    >
+                      #{targetRoom.name}
+                    </strong>
+                  </span>
+                </div>
+                <Badge tone="accent">1-Click Entry</Badge>
+              </div>
+            )}
 
             {/* Structured Permissions & Redirect Details */}
             <div className="mt-5 space-y-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 text-[12.5px]">
@@ -319,7 +425,7 @@ export function McpOAuthConsentPage() {
                   </button>
                 </p>
               )}
-              {listStatus === "ready" && !employees.length && (
+              {listStatus === "ready" && !employees.length && !oneClickEnabled && (
                 <p
                   role="status"
                   className="rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3.5 py-3 text-[13px] text-[var(--k-warning)]"
@@ -327,7 +433,7 @@ export function McpOAuthConsentPage() {
                   No AI employees found. Add an agent before authorizing this client.
                 </p>
               )}
-              {employees.length > 0 && (
+              {(employees.length > 0 || (listStatus === "ready" && oneClickEnabled)) && (
                 <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
                   AI Employee
                   <select
@@ -346,6 +452,12 @@ export function McpOAuthConsentPage() {
                         {emp.id.length > 14 ? `${emp.id.slice(0, 12)}…` : emp.id})
                       </option>
                     ))}
+                    {oneClickEnabled && (
+                      <option value="auto">
+                        Auto-create dedicated AI Employee
+                        {clientLookup.status === "verified" ? ` (${clientLookup.clientName})` : ""}
+                      </option>
+                    )}
                   </select>
                 </label>
               )}

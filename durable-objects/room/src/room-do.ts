@@ -9,7 +9,13 @@ import {
   sha256Hex,
   type TaskCommandName,
 } from "@ai-company/domain";
-import { isValidMessageDeltaData } from "../../../packages/domain/src/agent-protocol";
+import {
+  isValidAgentActivityData,
+  isValidMessageDeltaData,
+  type AgentActivityKind,
+  type AgentActivityStatus,
+  type RoomAgentActivityData,
+} from "../../../packages/domain/src/agent-protocol";
 import type { OrganizationDO } from "@ai-company/organization";
 import { ArtifactError } from "./artifact-draft";
 import {
@@ -1016,6 +1022,8 @@ export class RoomDO extends DurableObject<RoomEnv> {
     roomId: string;
     type: string;
     data: RoomData;
+    wakeEmployeeIds?: string[];
+    wakeBody?: string;
   }): Promise<RoomMutation> {
     const bound = this.bound();
     if (!bound || input.orgId !== bound.orgId || input.roomId !== bound.roomId) {
@@ -1043,6 +1051,68 @@ export class RoomDO extends DurableObject<RoomEnv> {
           console.warn("task update delivery failed"),
         ),
       );
+    }
+    if (Array.isArray(input.wakeEmployeeIds) && input.wakeEmployeeIds.length > 0) {
+      this.resetTurnCap();
+      const uniqueTargets = [...new Set(input.wakeEmployeeIds.filter((id) => isId(id, "emp")))];
+      const activeTargets: string[] = [];
+      for (const empId of uniqueTargets) {
+        if (await this.activeMembership(input.orgId, input.roomId, empId)) {
+          activeTargets.push(empId);
+        }
+      }
+      if (activeTargets.length > 0) {
+        const nowMs = Date.now();
+        const wakeActorId =
+          typeof input.data.responded_by_user_id === "string"
+            ? input.data.responded_by_user_id
+            : typeof input.data.actor_id === "string"
+              ? input.data.actor_id
+              : "system";
+        const wakeActorType: EventActorType =
+          input.data.actor_type === "human" || typeof input.data.responded_by_user_id === "string"
+            ? "human"
+            : "system";
+        const wakeBody = typeof input.wakeBody === "string" ? input.wakeBody : "";
+        if (this.isV7Enabled()) {
+          await this.recordInitialDeliveries(
+            input.orgId,
+            input.roomId,
+            applied.envelope,
+            activeTargets,
+            nowMs,
+          );
+          await this.enqueueAgentWakes(
+            input.orgId,
+            input.roomId,
+            activeTargets,
+            applied.envelope.seq,
+            applied.envelope.event_id,
+            wakeActorType,
+            wakeActorId,
+            wakeBody,
+            { allowAgentWakes: true },
+          );
+        }
+        this.ctx.waitUntil(
+          Promise.allSettled(
+            activeTargets.map((employeeId) =>
+              this.env.AGENT.getByName(`agent:${input.orgId}:${employeeId}`).pushStreamEvent({
+                orgId: input.orgId,
+                employeeId,
+                type: "room.message",
+                data: {
+                  ...applied.envelope.data,
+                  room_id: input.roomId,
+                  room_seq: applied.envelope.seq,
+                  event_type: input.type,
+                  body: wakeBody,
+                },
+              }),
+            ),
+          ).then(() => undefined),
+        );
+      }
     }
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
   }
@@ -2468,12 +2538,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
   }
 
-  async webSocketClose(
-    ws: WebSocket,
-    _code?: number,
-    _reason?: string,
-    _wasClean?: boolean,
-  ): Promise<void> {
+  async webSocketClose(ws: WebSocket): Promise<void> {
     const attachment = readAttachment(ws);
     if (!attachment) {
       await this.refreshAuthAlarm(ws);
@@ -2505,7 +2570,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     } catch {
       // Socket may already be closed.
     }
-    await this.webSocketClose(ws, 1011, "error", false);
+    await this.webSocketClose(ws);
   }
 
   private async hello(
@@ -4212,6 +4277,99 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { ok: true };
   }
 
+  async streamAgentActivity(input: {
+    orgId: string;
+    roomId: string;
+    activityId: string;
+    employeeId: string;
+    kind: AgentActivityKind;
+    summary: string;
+    toolName?: string;
+    status: AgentActivityStatus;
+    durationMs?: number;
+    taskId?: string;
+  }): Promise<{ ok: boolean }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { ok: false };
+    }
+    if (!isId(input.employeeId, "emp")) {
+      return { ok: false };
+    }
+    if (
+      typeof input.summary !== "string" ||
+      input.summary.length < 1 ||
+      input.summary.length > 4_096
+    ) {
+      return { ok: false };
+    }
+    if (
+      input.toolName !== undefined &&
+      (typeof input.toolName !== "string" ||
+        input.toolName.length < 1 ||
+        input.toolName.length > 128)
+    ) {
+      return { ok: false };
+    }
+
+    const localMember = this.ctx.storage.sql
+      .exec<{ status: string }>(
+        `SELECT status FROM members WHERE employee_id = ? LIMIT 1`,
+        input.employeeId,
+      )
+      .toArray()[0];
+    if (localMember) {
+      if (localMember.status !== "active") {
+        return { ok: false };
+      }
+    } else {
+      const synced = this.ctx.storage.sql
+        .exec<{ hydrated: number }>(`SELECT hydrated FROM member_sync WHERE id = 1`)
+        .toArray()[0];
+      if (synced?.hydrated === 1) {
+        return { ok: false };
+      }
+      const d1Member = await this.env.DB.prepare(
+        `SELECT 1 AS ok
+         FROM room_memberships
+         WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'
+         LIMIT 1`,
+      )
+        .bind(input.orgId, input.roomId, input.employeeId)
+        .first<{ ok: number }>();
+      if (!d1Member?.ok) {
+        return { ok: false };
+      }
+    }
+
+    const cleanSummary = redactSecrets(input.summary);
+    const cleanToolName = input.toolName !== undefined ? redactSecrets(input.toolName) : undefined;
+
+    const data: RoomAgentActivityData = {
+      room_id: input.roomId,
+      activity_id: input.activityId,
+      actor_type: "employee",
+      actor_id: input.employeeId,
+      kind: input.kind,
+      summary: cleanSummary,
+      ...(cleanToolName !== undefined ? { tool_name: cleanToolName } : {}),
+      status: input.status,
+      ...(input.durationMs !== undefined ? { duration_ms: input.durationMs } : {}),
+      ...(input.taskId !== undefined ? { task_id: input.taskId } : {}),
+    };
+    if (!isValidAgentActivityData(data)) {
+      return { ok: false };
+    }
+
+    this.broadcastRaw({
+      v: 1,
+      type: input.kind === "thought" ? "agent.activity.thought" : "agent.activity.tool_call",
+      ts: new Date().toISOString(),
+      data,
+    });
+    return { ok: true };
+  }
+
   private send(ws: WebSocket, event: RoomEnvelope): void {
     if (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING) {
       return;
@@ -4733,6 +4891,8 @@ function parseData(body: string): RoomData {
       item === null
     ) {
       data[key] = item;
+    } else if (key === "options" && Array.isArray(item)) {
+      (data as Record<string, unknown>)[key] = item;
     }
   }
   return data;

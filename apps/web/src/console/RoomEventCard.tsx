@@ -1,16 +1,18 @@
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   GitPullRequest,
   PauseCircle,
   PlayCircle,
+  Send,
   Sparkles,
   User,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import type { RoomEvent } from "../api/kumiro";
+import { requestJson, type RoomEvent } from "../api/kumiro";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
 import {
@@ -80,11 +82,62 @@ function isHitlEvent(type: string, payload: Record<string, unknown>): boolean {
   return Boolean(payload.requires_approval || payload.approval_id || payload.hitl_gate);
 }
 
+export interface ElicitationChoiceOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface ElicitationAnswerState {
+  status: "pending" | "answered" | "expired";
+  selectedOptionId?: string | null;
+  selectedOptionLabel?: string | null;
+  responseText?: string | null;
+}
+
+function parseElicitationOptions(payload: Record<string, unknown>): ElicitationChoiceOption[] {
+  let raw: unknown = payload.options;
+  if (!Array.isArray(raw) && typeof payload.options_json === "string") {
+    try {
+      raw = JSON.parse(payload.options_json);
+    } catch {
+      raw = [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const out: ElicitationChoiceOption[] = [];
+  for (const item of raw) {
+    if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as ElicitationChoiceOption).id === "string" &&
+      typeof (item as ElicitationChoiceOption).label === "string"
+    ) {
+      const candidate = item as ElicitationChoiceOption;
+      out.push({
+        id: candidate.id,
+        label: candidate.label,
+        ...(typeof candidate.description === "string" && candidate.description.trim()
+          ? { description: candidate.description }
+          : {}),
+      });
+    }
+  }
+  return out;
+}
+
 interface RoomEventCardProps {
   event: RoomEvent;
+  orgId?: string;
   operatorMode?: boolean;
   onInspectTasks?: () => void;
   onInspectLeases?: () => void;
+  elicitationAnswer?: ElicitationAnswerState;
+  onRespondElicitation?: (input: {
+    elicitationId: string;
+    selectedOptionId?: string;
+    responseText?: string;
+  }) => Promise<void> | void;
 }
 
 function SeqStamp({
@@ -96,6 +149,16 @@ function SeqStamp({
   clock: string;
   operatorMode?: boolean;
 }) {
+  if (seq <= 0) {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-[var(--k-cyan-text)]">
+        <span className="rounded-md border border-[var(--k-cyan-border)] bg-[var(--k-cyan-soft)] px-1.5 py-0.5 font-semibold">
+          LIVE
+        </span>
+        {clock && <span className="text-[var(--k-text-muted)]">{clock}</span>}
+      </span>
+    );
+  }
   if (operatorMode) {
     return (
       <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-secondary)]">
@@ -116,17 +179,264 @@ function SeqStamp({
 
 export function RoomEventCard({
   event,
+  orgId,
   operatorMode = false,
   onInspectTasks,
   onInspectLeases,
+  elicitationAnswer,
+  onRespondElicitation,
 }: RoomEventCardProps) {
   const payload = event.payload ?? {};
   const clock = formatClock(event.created_at);
   const [traceOpen, setTraceOpen] = useState(operatorMode);
+  const [localAnswer, setLocalAnswer] = useState<ElicitationAnswerState | null>(null);
+  const [submittingChoice, setSubmittingChoice] = useState<string | null>(null);
+  const [freeTextReply, setFreeTextReply] = useState("");
+  const [elicitationError, setElicitationError] = useState<string | null>(null);
 
   const displayName = event.actor_name ?? (event.actor_id || event.actor_type);
   const brandId = resolveAgentBrandId(displayName);
   const diffText = extractDiffText(payload);
+
+  // Interactive 1-Tap Human Elicitation Choice Card
+  if (event.type === "agent.elicitation.requested") {
+    const elicitationId = typeof payload.elicitation_id === "string" ? payload.elicitation_id : "";
+    const question =
+      typeof payload.question === "string"
+        ? payload.question
+        : (event.body ?? "Agent requested human input");
+    const options = parseElicitationOptions(payload);
+    const allowFreeText = payload.allow_free_text !== false && payload.allow_free_text !== 0;
+    const expiresAt = typeof payload.expires_at === "string" ? payload.expires_at : null;
+    const isPastExpiry = expiresAt ? Date.parse(expiresAt) <= Date.now() : false;
+    const resolvedAnswer = localAnswer ?? elicitationAnswer;
+    const isAnswered = resolvedAnswer?.status === "answered";
+    const isExpired = !isAnswered && (resolvedAnswer?.status === "expired" || isPastExpiry);
+    const chosenOptionId = resolvedAnswer?.selectedOptionId ?? null;
+    const chosenOption = options.find((o) => o.id === chosenOptionId);
+    const chosenLabel =
+      resolvedAnswer?.selectedOptionLabel ??
+      chosenOption?.label ??
+      resolvedAnswer?.responseText ??
+      chosenOptionId ??
+      "Submitted";
+
+    const submitElicitationChoice = async (input: {
+      selectedOptionId?: string;
+      responseText?: string;
+    }) => {
+      if (!elicitationId || isAnswered || isExpired || submittingChoice !== null) return;
+      const busyKey = input.selectedOptionId ?? "__text__";
+      setSubmittingChoice(busyKey);
+      setElicitationError(null);
+      try {
+        if (onRespondElicitation) {
+          await onRespondElicitation({
+            elicitationId,
+            ...(input.selectedOptionId ? { selectedOptionId: input.selectedOptionId } : {}),
+            ...(input.responseText ? { responseText: input.responseText } : {}),
+          });
+        } else if (orgId && event.room_id) {
+          await requestJson(
+            `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(event.room_id)}/elicitations/${encodeURIComponent(elicitationId)}/respond`,
+            {
+              method: "POST",
+              body: {
+                ...(input.selectedOptionId ? { selected_option_id: input.selectedOptionId } : {}),
+                ...(input.responseText ? { response_text: input.responseText } : {}),
+              },
+            },
+          );
+        }
+        const matchedOpt = options.find((o) => o.id === input.selectedOptionId);
+        setLocalAnswer({
+          status: "answered",
+          selectedOptionId: input.selectedOptionId ?? null,
+          selectedOptionLabel: matchedOpt?.label ?? null,
+          responseText: input.responseText ?? null,
+        });
+        setFreeTextReply("");
+      } catch (err) {
+        setElicitationError(err instanceof Error ? err.message : "Could not submit choice.");
+      } finally {
+        setSubmittingChoice(null);
+      }
+    };
+
+    const handleFreeTextSubmit = (e: FormEvent) => {
+      e.preventDefault();
+      const trimmed = freeTextReply.trim();
+      if (!trimmed) return;
+      void submitElicitationChoice({ responseText: trimmed });
+    };
+
+    return (
+      <div
+        className={`group min-w-0 overflow-hidden rounded-2xl border px-4 py-3.5 shadow-[var(--k-shadow-card)] ${
+          isAnswered
+            ? "border-[var(--k-success-border)] bg-[var(--k-surface)]"
+            : isExpired
+              ? "border-[var(--k-border)] bg-[var(--k-surface)]"
+              : "border-[var(--k-accent-border)] bg-[var(--k-surface)]"
+        }`}
+      >
+        <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            <div className="mt-0.5 shrink-0">
+              <AgentBadgeAvatar brandId={brandId} size={30} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-semibold text-[var(--k-text)]">
+                  {displayName}
+                </span>
+                {isAnswered ? (
+                  <Badge tone="success">Answered: {chosenLabel}</Badge>
+                ) : isExpired ? (
+                  <Badge tone="neutral">EXPIRED</Badge>
+                ) : (
+                  <Badge tone="accent">1-Tap Input Requested</Badge>
+                )}
+                {operatorMode && elicitationId && (
+                  <code
+                    translate="no"
+                    className="notranslate rounded border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text-muted)]"
+                  >
+                    {elicitationId}
+                  </code>
+                )}
+              </div>
+
+              <p className="mt-1.5 break-words text-[13.5px] font-medium leading-relaxed text-[var(--k-text)]">
+                {question}
+              </p>
+
+              {options.length > 0 && (
+                <div
+                  role="group"
+                  aria-label="1-tap human choice chips"
+                  className="mt-2.5 flex flex-wrap items-center gap-2"
+                >
+                  {options.map((opt) => {
+                    const isSelected = isAnswered && chosenOptionId === opt.id;
+                    const isChipDisabled =
+                      isAnswered || isExpired || submittingChoice !== null || !elicitationId;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isChipDisabled}
+                        aria-pressed={isSelected}
+                        title={opt.description ?? opt.label}
+                        onClick={() => void submitElicitationChoice({ selectedOptionId: opt.id })}
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-left text-[12.5px] font-semibold shadow-[var(--k-shadow-xs)] transition-colors ${
+                          isSelected
+                            ? "border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]"
+                            : isAnswered || isExpired
+                              ? "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)] opacity-65"
+                              : "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] hover:bg-[var(--k-accent)] hover:text-[var(--k-accent-fg)]"
+                        } disabled:cursor-not-allowed`}
+                      >
+                        {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        <span>{opt.label}</span>
+                        {operatorMode && (
+                          <code
+                            translate="no"
+                            className="notranslate font-mono text-[10px] opacity-75"
+                          >
+                            ({opt.id})
+                          </code>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {allowFreeText && !isAnswered && !isExpired && elicitationId && (
+                <form onSubmit={handleFreeTextSubmit} className="mt-2.5 flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={freeTextReply}
+                    onChange={(e) => setFreeTextReply(e.target.value)}
+                    disabled={submittingChoice !== null}
+                    maxLength={2000}
+                    aria-label="Custom elicitation response"
+                    placeholder="Or type a custom response…"
+                    className="min-w-0 flex-1 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingChoice !== null || !freeTextReply.trim()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-45"
+                  >
+                    <Send className="h-3 w-3" />
+                    Reply
+                  </button>
+                </form>
+              )}
+
+              {isAnswered && resolvedAnswer?.responseText && (
+                <p className="mt-2 rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-3 py-1.5 text-[12px] text-[var(--k-text)]">
+                  Response: {resolvedAnswer.responseText}
+                </p>
+              )}
+
+              {elicitationError && (
+                <p role="alert" className="mt-2 text-[12px] font-medium text-[var(--k-danger)]">
+                  {elicitationError}
+                </p>
+              )}
+            </div>
+          </div>
+          <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+        </div>
+      </div>
+    );
+  }
+
+  // Durable Human Elicitation Response Confirmation Card
+  if (event.type === "agent.elicitation.responded") {
+    const selectedLabel =
+      typeof payload.selected_option_label === "string" && payload.selected_option_label
+        ? payload.selected_option_label
+        : typeof payload.selected_option_id === "string" && payload.selected_option_id
+          ? payload.selected_option_id
+          : null;
+    const responseText =
+      typeof payload.response_text === "string" && payload.response_text
+        ? payload.response_text
+        : null;
+    const elicitationId =
+      typeof payload.elicitation_id === "string" ? payload.elicitation_id : null;
+    return (
+      <div className="group min-w-0 overflow-hidden rounded-xl border border-[var(--k-success-border)] bg-[var(--k-surface)] px-3.5 py-2.5 shadow-[var(--k-shadow-xs)]">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--k-success)]" />
+            <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
+              Human answered elicitation
+            </span>
+            {selectedLabel && <Badge tone="success">{selectedLabel}</Badge>}
+            {responseText && (
+              <span className="min-w-0 break-words text-[12.5px] text-[var(--k-text-secondary)]">
+                · {responseText}
+              </span>
+            )}
+            {operatorMode && elicitationId && (
+              <code
+                translate="no"
+                className="notranslate font-mono text-[10.5px] text-[var(--k-text-muted)]"
+              >
+                {elicitationId}
+              </code>
+            )}
+          </div>
+          <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
+        </div>
+      </div>
+    );
+  }
 
   // Governance / Room Control Banner Card
   if (
@@ -240,12 +550,18 @@ export function RoomEventCard({
 
   // Collapsible Glass-Box Thought / Tool-Call Trace Card
   if (hasTracePayload(event.type, payload)) {
+    const isThought = event.type === "agent.activity.thought" || payload.kind === "thought";
     const toolName =
-      typeof payload.tool_name === "string"
+      typeof payload.tool_name === "string" && payload.tool_name
         ? payload.tool_name
-        : typeof payload.tool === "string"
+        : typeof payload.tool === "string" && payload.tool
           ? payload.tool
-          : event.type;
+          : isThought
+            ? "thought"
+            : event.type;
+    const activityId =
+      typeof payload.activity_id === "string" && payload.activity_id ? payload.activity_id : null;
+    const taskId = typeof payload.task_id === "string" && payload.task_id ? payload.task_id : null;
     const summaryText =
       typeof payload.summary === "string"
         ? payload.summary
@@ -253,7 +569,16 @@ export function RoomEventCard({
           ? payload.thought
           : (event.body ?? `Executed ${toolName}`);
     const durationMs = typeof payload.duration_ms === "number" ? `${payload.duration_ms}ms` : null;
-    const traceStatus = typeof payload.status === "string" ? payload.status.toUpperCase() : "TRACE";
+    const rawStatus = typeof payload.status === "string" ? payload.status.toLowerCase() : "trace";
+    const traceStatus = rawStatus.toUpperCase();
+    const statusTone: "cyan" | "success" | "danger" | "neutral" =
+      rawStatus === "completed"
+        ? "success"
+        : rawStatus === "failed"
+          ? "danger"
+          : rawStatus === "running"
+            ? "cyan"
+            : "neutral";
     const traceJson = JSON.stringify(payload, null, 2);
 
     return (
@@ -267,13 +592,33 @@ export function RoomEventCard({
                 <span className="truncate text-[12.5px] font-semibold text-[var(--k-text)]">
                   {displayName}
                 </span>
-                <Badge tone="cyan">{toolName}</Badge>
+                <Badge tone="cyan">
+                  <span translate="no" className="notranslate">
+                    {toolName}
+                  </span>
+                </Badge>
+                {rawStatus !== "trace" && <Badge tone={statusTone}>{traceStatus}</Badge>}
                 {durationMs && (
                   <span className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
                     {durationMs}
                   </span>
                 )}
-                {operatorMode && <Badge tone="neutral">{traceStatus}</Badge>}
+                {operatorMode && activityId && (
+                  <code
+                    translate="no"
+                    className="notranslate rounded border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text-muted)]"
+                  >
+                    {activityId}
+                  </code>
+                )}
+                {operatorMode && taskId && (
+                  <code
+                    translate="no"
+                    className="notranslate rounded border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text-muted)]"
+                  >
+                    {taskId}
+                  </code>
+                )}
               </div>
             </div>
 

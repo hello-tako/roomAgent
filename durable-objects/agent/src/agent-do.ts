@@ -1441,12 +1441,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
   }
 
-  async webSocketClose(
-    ws: WebSocket,
-    _code?: number,
-    _reason?: string,
-    _wasClean?: boolean,
-  ): Promise<void> {
+  async webSocketClose(ws: WebSocket): Promise<void> {
     const isStream = !!readStreamAttachment(ws);
     const isInbox = !!readAttachment(ws);
     await this.refreshAlarm(ws);
@@ -1470,7 +1465,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
     } catch {
       // Socket may already be closed.
     }
-    await this.webSocketClose(ws, 1011, "error", false);
+    await this.webSocketClose(ws);
   }
 
   private async hello(

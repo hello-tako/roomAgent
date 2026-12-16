@@ -44,6 +44,7 @@ import {
   storeFixtureReplay,
 } from "./product-fixture";
 import { dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
+import { registerV9GlassBoxRoutes } from "./v9-glassbox-route";
 import { provisionStarterAgentBinding, registerV9StarterAgentRoutes } from "./v9-starter-agent";
 
 const W7_REPO_LIMITS: Record<string, number | null> = {
@@ -245,6 +246,7 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/workflows", (c) => workflows(c));
   app.get("/orgs/:orgId/audit", (c) => audit(c));
   registerV9StarterAgentRoutes(app);
+  registerV9GlassBoxRoutes(app);
 }
 
 async function fixture(c: Ctx): Promise<Response> {

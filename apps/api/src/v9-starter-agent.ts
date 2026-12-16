@@ -724,7 +724,7 @@ export async function provisionStarterAgentBinding(
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 402 | 403 | 404 | 409,
+  status: 400 | 401 | 402 | 403 | 404 | 409 | 429,
   code: string,
   message: string,
   extra?: Record<string, unknown>,
@@ -744,7 +744,7 @@ function jsonErr(
 
 async function authorizeStarterRoomRequest(
   c: Ctx,
-  scope: "room.read" | "room.message.send",
+  scope: "room.read" | "room.message.send" | "agent.invite",
   requireHumanOperator: boolean,
 ): Promise<
   { orgId: string; roomId: string; actorType: "human" | "employee"; actorId: string } | Response
@@ -918,7 +918,7 @@ async function authorizeStarterOrgRequest(
 async function readOptionalStarterBody(
   c: Ctx,
 ): Promise<{ ok: true; prompt?: string } | { ok: false; response: Response }> {
-  let raw = "";
+  let raw: string;
   try {
     raw = await c.req.text();
   } catch {

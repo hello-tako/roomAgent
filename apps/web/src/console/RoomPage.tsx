@@ -49,6 +49,7 @@ import {
   listTasks,
   postRoomMessage,
   quickConnectBot,
+  requestJson,
   runRoomPlaybook,
   type BotTemplateItem,
   type EmployeeSummary,
@@ -74,12 +75,13 @@ import { CONSOLE_URL } from "../shared/constants";
 import {
   ConvergenceRoomIcon,
   DeterministicLeaseIcon,
+  GlassBoxThoughtIcon,
   OrchestratorNodeIcon,
 } from "../shared/kumiro-icons";
 import { AgentState } from "../shared/motion/AgentState";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
-import { RoomEventCard } from "./RoomEventCard";
+import { RoomEventCard, type ElicitationAnswerState } from "./RoomEventCard";
 import { useRoomSocket, type RoomSocketStatus } from "./useRoomSocket";
 
 function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: boolean } {
@@ -155,6 +157,13 @@ export function RoomPage() {
   const [botTemplates, setBotTemplates] = useState<BotTemplateItem[]>([]);
   const [playbooks, setPlaybooks] = useState<RoomPlaybookItem[]>([]);
   const [runningPlaybookId, setRunningPlaybookId] = useState<string | null>(null);
+
+  // Wave N2: Live Ephemeral Glass-Box Activity Stream + 1-Tap Elicitation Answers
+  const [liveActivities, setLiveActivities] = useState<RoomEvent[]>([]);
+  const [glassBoxExpanded, setGlassBoxExpanded] = useState(false);
+  const [elicitationAnswers, setElicitationAnswers] = useState<
+    Record<string, ElicitationAnswerState>
+  >({});
 
   // Invite / Connect Agent Modal
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -251,20 +260,47 @@ export function RoomPage() {
     if (!orgId || !activeRoomId) return;
     setLoading(true);
     try {
-      const [roomRes, evRes, taskRes, leaseRes, memRes, empRes] = await Promise.all([
+      const [roomRes, evRes, taskRes, leaseRes, memRes, empRes, elicRes] = await Promise.all([
         getRoom(orgId, activeRoomId),
         listRoomEvents(orgId, activeRoomId, 0),
         listTasks(orgId, { roomId: activeRoomId }),
         listLeases(orgId, activeRoomId),
         listRoomMemoryEntries(orgId, activeRoomId),
         listEmployees(orgId).catch(() => ({ items: [] as EmployeeSummary[], next_cursor: null })),
+        requestJson<{
+          elicitations?: Array<{
+            id: string;
+            status: "pending" | "answered" | "cancelled" | "expired";
+            selected_option_id: string | null;
+            response_text: string | null;
+            options?: Array<{ id: string; label: string }>;
+          }>;
+        }>(
+          `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(activeRoomId)}/elicitations`,
+        ).catch(() => ({ elicitations: [] })),
       ]);
       setDetail(roomRes);
       setEvents(evRes.events);
+      setLiveActivities([]);
       setTasks(taskRes.items);
       setLeases(leaseRes.leases);
       setMemory(memRes);
       setOrgEmployees(empRes.items.filter((e) => e.status === "active"));
+      const initialAnswers: Record<string, ElicitationAnswerState> = {};
+      for (const item of elicRes.elicitations ?? []) {
+        if (item.status === "answered") {
+          const matchedOpt = (item.options ?? []).find((o) => o.id === item.selected_option_id);
+          initialAnswers[item.id] = {
+            status: "answered",
+            selectedOptionId: item.selected_option_id,
+            selectedOptionLabel: matchedOpt?.label ?? null,
+            responseText: item.response_text,
+          };
+        } else if (item.status === "expired" || item.status === "cancelled") {
+          initialAnswers[item.id] = { status: "expired" };
+        }
+      }
+      setElicitationAnswers(initialAnswers);
       const root = taskRes.items[0];
       setGraph(
         root
@@ -294,10 +330,46 @@ export function RoomPage() {
     });
   }, []);
 
-  const lastSeq = events.length ? (events[events.length - 1]?.seq ?? 0) : 0;
+  const lastSeq = useMemo(
+    () => events.reduce((max, ev) => (ev.seq > max ? ev.seq : max), 0),
+    [events],
+  );
 
   const mergeIncomingEvents = useCallback((incoming: RoomEvent[]) => {
-    const timeline = incoming.filter((ev) => ev.type !== "delivery.updated");
+    const ephemeralActivities = incoming.filter(
+      (ev) => ev.type === "agent.activity.thought" || ev.type === "agent.activity.tool_call",
+    );
+    if (ephemeralActivities.length > 0) {
+      setLiveActivities((prev) => {
+        const next = [...prev];
+        for (const act of ephemeralActivities) {
+          const actId =
+            typeof act.payload?.activity_id === "string" && act.payload.activity_id.length > 0
+              ? act.payload.activity_id
+              : act.id;
+          const existingIdx = next.findIndex((item) => {
+            const existingActId =
+              typeof item.payload?.activity_id === "string" && item.payload.activity_id.length > 0
+                ? item.payload.activity_id
+                : item.id;
+            return existingActId === actId;
+          });
+          if (existingIdx >= 0) {
+            next[existingIdx] = act;
+          } else {
+            next.push(act);
+          }
+        }
+        return next.slice(-12);
+      });
+    }
+
+    const timeline = incoming.filter(
+      (ev) =>
+        ev.type !== "delivery.updated" &&
+        ev.type !== "agent.activity.thought" &&
+        ev.type !== "agent.activity.tool_call",
+    );
     if (timeline.length === 0) return;
     setEvents((prev) => {
       const seen = new Set(prev.map((e) => e.id));
@@ -528,12 +600,101 @@ export function RoomPage() {
     composerRef.current?.focus();
   };
 
+  const memberNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of detail?.members ?? []) {
+      map.set(m.employee_id, m.display_name);
+    }
+    for (const e of orgEmployees) {
+      if (!map.has(e.id)) {
+        map.set(e.id, e.display_name);
+      }
+    }
+    return map;
+  }, [detail?.members, orgEmployees]);
+
+  const effectiveElicitationAnswers = useMemo(() => {
+    const merged: Record<string, ElicitationAnswerState> = { ...elicitationAnswers };
+    for (const ev of events) {
+      if (ev.type === "agent.elicitation.responded") {
+        const elicId =
+          typeof ev.payload?.elicitation_id === "string" ? ev.payload.elicitation_id : null;
+        if (elicId) {
+          merged[elicId] = {
+            status: "answered",
+            selectedOptionId:
+              typeof ev.payload?.selected_option_id === "string"
+                ? ev.payload.selected_option_id
+                : null,
+            selectedOptionLabel:
+              typeof ev.payload?.selected_option_label === "string"
+                ? ev.payload.selected_option_label
+                : null,
+            responseText:
+              typeof ev.payload?.response_text === "string" ? ev.payload.response_text : null,
+          };
+        }
+      }
+    }
+    return merged;
+  }, [elicitationAnswers, events]);
+
+  const handleRespondElicitation = useCallback(
+    async (input: { elicitationId: string; selectedOptionId?: string; responseText?: string }) => {
+      if (!orgId || !activeRoomId) return;
+      const res = await requestJson<{
+        elicitation?: {
+          id: string;
+          status: "answered";
+          selected_option_id: string | null;
+          response_text: string | null;
+          options?: Array<{ id: string; label: string }>;
+        };
+      }>(
+        `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(activeRoomId)}/elicitations/${encodeURIComponent(input.elicitationId)}/respond`,
+        {
+          method: "POST",
+          body: {
+            ...(input.selectedOptionId ? { selected_option_id: input.selectedOptionId } : {}),
+            ...(input.responseText ? { response_text: input.responseText } : {}),
+          },
+        },
+      );
+      const answered = res.elicitation;
+      const chosenId = answered?.selected_option_id ?? input.selectedOptionId ?? null;
+      const matchedLabel = (answered?.options ?? []).find((o) => o.id === chosenId)?.label ?? null;
+      setElicitationAnswers((prev) => ({
+        ...prev,
+        [input.elicitationId]: {
+          status: "answered",
+          selectedOptionId: chosenId,
+          selectedOptionLabel: matchedLabel,
+          responseText: answered?.response_text ?? input.responseText ?? null,
+        },
+      }));
+      pushToast({ tone: "success", title: "Choice sent to agent" });
+    },
+    [activeRoomId, orgId, pushToast],
+  );
+
   const filteredEvents = useMemo(() => {
-    if (timelineFilter === "all") return events;
-    if (timelineFilter === "messages") return events.filter((e) => e.type === "room.message");
-    if (timelineFilter === "tasks") return events.filter((e) => e.type.startsWith("task."));
-    return events.filter((e) => e.type.startsWith("lease."));
-  }, [events, timelineFilter]);
+    const decorated = events.map((e) =>
+      !e.actor_name && e.actor_id && memberNameMap.has(e.actor_id)
+        ? { ...e, actor_name: memberNameMap.get(e.actor_id) }
+        : e,
+    );
+    if (timelineFilter === "all") return decorated;
+    if (timelineFilter === "messages") {
+      return decorated.filter(
+        (e) =>
+          e.type === "room.message" ||
+          e.type === "message.created" ||
+          e.type.startsWith("agent.elicitation."),
+      );
+    }
+    if (timelineFilter === "tasks") return decorated.filter((e) => e.type.startsWith("task."));
+    return decorated.filter((e) => e.type.startsWith("lease."));
+  }, [events, memberNameMap, timelineFilter]);
 
   const inviteSnippet = useMemo(() => {
     if (inviteAuthMode === "template") {
@@ -1190,23 +1351,136 @@ export function RoomPage() {
                   below.
                 </div>
               ) : (
-                filteredEvents.map((ev) => (
-                  <RoomEventCard
-                    key={ev.id}
-                    event={ev}
-                    operatorMode={operatorMode}
-                    onInspectTasks={() => {
-                      setRightTab("tasks");
-                      setStageOpen(true);
-                      setMobileStageOpen(true);
-                    }}
-                    onInspectLeases={() => {
-                      setRightTab("leases");
-                      setStageOpen(true);
-                      setMobileStageOpen(true);
-                    }}
-                  />
-                ))
+                filteredEvents.map((ev) => {
+                  const elicId =
+                    ev.type === "agent.elicitation.requested" &&
+                    typeof ev.payload?.elicitation_id === "string"
+                      ? ev.payload.elicitation_id
+                      : null;
+                  return (
+                    <RoomEventCard
+                      key={ev.id}
+                      event={ev}
+                      orgId={orgId}
+                      operatorMode={operatorMode}
+                      elicitationAnswer={elicId ? effectiveElicitationAnswers[elicId] : undefined}
+                      onRespondElicitation={handleRespondElicitation}
+                      onInspectTasks={() => {
+                        setRightTab("tasks");
+                        setStageOpen(true);
+                        setMobileStageOpen(true);
+                      }}
+                      onInspectLeases={() => {
+                        setRightTab("leases");
+                        setStageOpen(true);
+                        setMobileStageOpen(true);
+                      }}
+                    />
+                  );
+                })
+              )}
+
+              {/* Live Ephemeral Glass-Box Agent Activity Strip */}
+              {liveActivities.length > 0 && (
+                <div
+                  aria-label="Live Glass-Box agent activity"
+                  className="rounded-2xl border border-[var(--k-cyan-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-xs)]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <GlassBoxThoughtIcon
+                        size={16}
+                        className="shrink-0 text-[var(--k-cyan-text)]"
+                      />
+                      <span className="text-[12px] font-semibold text-[var(--k-text)]">
+                        Glass-Box Live Stream
+                      </span>
+                      <Badge tone="cyan">{liveActivities.length} ephemeral</Badge>
+                      {(() => {
+                        const latest = liveActivities[liveActivities.length - 1];
+                        const latestTool =
+                          typeof latest?.payload?.tool_name === "string"
+                            ? latest.payload.tool_name
+                            : null;
+                        return latestTool ? (
+                          <code
+                            translate="no"
+                            className="notranslate truncate rounded border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--k-cyan-text)]"
+                          >
+                            {latestTool}
+                          </code>
+                        ) : null;
+                      })()}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-expanded={glassBoxExpanded}
+                        onClick={() => setGlassBoxExpanded((v) => !v)}
+                        className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
+                      >
+                        {glassBoxExpanded ? "Compact" : `Inspect (${liveActivities.length})`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLiveActivities([])}
+                        className="rounded-lg px-2 py-1 font-mono text-[10.5px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  {glassBoxExpanded ? (
+                    <div className="mt-2.5 space-y-2">
+                      {liveActivities.map((act) => {
+                        const decoratedAct =
+                          !act.actor_name && act.actor_id && memberNameMap.has(act.actor_id)
+                            ? { ...act, actor_name: memberNameMap.get(act.actor_id) }
+                            : act;
+                        return (
+                          <RoomEventCard
+                            key={act.id}
+                            event={decoratedAct}
+                            orgId={orgId}
+                            operatorMode={operatorMode}
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    (() => {
+                      const latest = liveActivities[liveActivities.length - 1];
+                      if (!latest) return null;
+                      const actorLabel =
+                        latest.actor_name ??
+                        (latest.actor_id ? memberNameMap.get(latest.actor_id) : undefined) ??
+                        (latest.actor_id || "Agent");
+                      const summaryText =
+                        typeof latest.payload?.summary === "string"
+                          ? latest.payload.summary
+                          : (latest.body ?? latest.type);
+                      const actId =
+                        typeof latest.payload?.activity_id === "string"
+                          ? latest.payload.activity_id
+                          : null;
+                      return (
+                        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 text-[12px] text-[var(--k-text-secondary)]">
+                          <span className="font-semibold text-[var(--k-text)]">{actorLabel}:</span>
+                          <span className="min-w-0 flex-1 truncate">{summaryText}</span>
+                          {operatorMode && actId && (
+                            <code
+                              translate="no"
+                              className="notranslate font-mono text-[10px] text-[var(--k-text-muted)]"
+                            >
+                              {actId}
+                            </code>
+                          )}
+                        </div>
+                      );
+                    })()
+                  )}
+                </div>
               )}
               <div ref={timelineEndRef} />
             </div>

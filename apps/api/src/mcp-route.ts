@@ -41,6 +41,11 @@ import { isUltraFlagEnabled } from "./ultra-flags";
 import { tryHandleW2ModernMcpRpc } from "./w2-mcp-a2a";
 import { normalizeMemoryTag, searchRoomMemoryWithFilters } from "./w2-memory-search";
 import { recordServerUsageMeters } from "./w7-metering-billing";
+import {
+  createGlassBoxElicitation,
+  emitGlassBoxAgentActivity,
+  verifyMcpGlassBoxEmployeeRoom,
+} from "./v9-glassbox-route";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 type GitHubClientFactory = (env: Env) => GitHubClient;
@@ -98,8 +103,17 @@ export const W2_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement>
   room_memory_search: { kind: "all", permissions: ["room.read"] },
 };
 
+export const V9_GLASSBOX_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
+  room_emit_activity: { kind: "all", permissions: ["room.message.send"] },
+  room_request_input: { kind: "all", permissions: ["room.message.send"] },
+};
+
 function toolPermissionRequirement(toolName: string): ToolPermissionRequirement | undefined {
-  return MCP_TOOL_PERMISSION_REQUIREMENTS[toolName] ?? W2_MCP_TOOL_REQUIREMENTS[toolName];
+  return (
+    MCP_TOOL_PERMISSION_REQUIREMENTS[toolName] ??
+    W2_MCP_TOOL_REQUIREMENTS[toolName] ??
+    V9_GLASSBOX_MCP_TOOL_REQUIREMENTS[toolName]
+  );
 }
 
 function permissionRequirementDescription(toolName: string): string {
@@ -705,6 +719,9 @@ function formatEventForMcp(event: RoomEnvelope): Record<string, unknown> {
     } else if (key === "paths_json") {
       const paths = parseJsonArray<string>(value);
       if (paths) data.paths = paths;
+    } else if (key === "options_json") {
+      const options = parseJsonArray<Record<string, unknown>>(value);
+      if (options && data.options === undefined) data.options = options;
     } else {
       data[key] = value;
     }
@@ -729,7 +746,7 @@ function isRelevantEvent(
   if (type === "room.paused" || type === "room.resumed") {
     return true;
   }
-  if (type.startsWith("elicitation.")) {
+  if (type.startsWith("elicitation.") || type.startsWith("agent.elicitation.")) {
     const targetEmployee = event.data.employee_id;
     return targetEmployee === undefined || targetEmployee === employeeId;
   }
@@ -3385,6 +3402,145 @@ function buildMcpServer(
     );
   }
 
+  if (isUltraFlagEnabled(env, "V9_GLASSBOX_STREAM_ENABLED")) {
+    server.registerTool(
+      "room_emit_activity",
+      {
+        description: describeToolAccess(
+          "room_emit_activity",
+          "Stream an ephemeral Glass-Box agent thought or tool_call trace frame to live room WebSocket observers with zero database writes.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          activity_id: z.string().min(1).max(128).optional(),
+          kind: z.enum(["thought", "tool_call"]),
+          summary: z.string().min(1).max(4096),
+          tool_name: z.string().min(1).max(128).optional(),
+          status: z.enum(["running", "completed", "failed"]).optional().default("running"),
+          duration_ms: z.number().int().min(0).max(3_600_000).optional(),
+          task_id: z.string().optional(),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (!isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const roomCheck = await verifyMcpGlassBoxEmployeeRoom(
+          env,
+          employee.orgId,
+          args.room_id,
+          employee.employeeId,
+        );
+        if (!roomCheck.ok) {
+          return toolErr(roomCheck.code, roomCheck.message);
+        }
+        const emitted = await emitGlassBoxAgentActivity(
+          env,
+          {
+            orgId: employee.orgId,
+            roomId: args.room_id,
+            employeeId: employee.employeeId,
+          },
+          {
+            ...(args.activity_id !== undefined ? { activity_id: args.activity_id } : {}),
+            kind: args.kind,
+            summary: args.summary,
+            ...(args.tool_name !== undefined ? { tool_name: args.tool_name } : {}),
+            status: args.status,
+            ...(args.duration_ms !== undefined ? { duration_ms: args.duration_ms } : {}),
+            ...(args.task_id !== undefined ? { task_id: args.task_id } : {}),
+          },
+        );
+        if (!emitted.ok) {
+          return toolErr(emitted.status === 400 ? "VALIDATION" : "FORBIDDEN", emitted.message);
+        }
+        return toolOk(emitted.result);
+      },
+    );
+
+    server.registerTool(
+      "room_request_input",
+      {
+        description: describeToolAccess(
+          "room_request_input",
+          "Request structured human input in the room with 1 to 5 interactive 1-tap choice chips. Call room_wait afterwards to receive the agent.elicitation.responded event.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          question: z.string().min(1).max(1000),
+          options: z
+            .array(
+              z.object({
+                id: z.string().min(1).max(32),
+                label: z.string().min(1).max(120),
+                description: z.string().max(300).optional(),
+              }),
+            )
+            .min(1)
+            .max(5),
+          allow_free_text: z.boolean().optional().default(true),
+          task_id: z.string().optional(),
+          ttl_seconds: z.number().int().min(60).max(86_400).optional().default(3600),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (!isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.message.send");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const roomCheck = await verifyMcpGlassBoxEmployeeRoom(
+          env,
+          employee.orgId,
+          args.room_id,
+          employee.employeeId,
+        );
+        if (!roomCheck.ok) {
+          return toolErr(roomCheck.code, roomCheck.message);
+        }
+        const created = await createGlassBoxElicitation(
+          env,
+          {
+            orgId: employee.orgId,
+            roomId: args.room_id,
+            employeeId: employee.employeeId,
+          },
+          {
+            question: args.question,
+            options: args.options,
+            allow_free_text: args.allow_free_text,
+            ...(args.task_id !== undefined ? { task_id: args.task_id } : {}),
+            ttl_seconds: args.ttl_seconds,
+          },
+        );
+        if (!created.ok) {
+          return toolErr(created.status === 400 ? "VALIDATION" : "FORBIDDEN", created.message);
+        }
+        return toolOk({
+          elicitation_id: created.elicitation.id,
+          status: created.elicitation.status,
+          request_seq: created.elicitation.request_seq,
+          expires_at: created.elicitation.expires_at,
+          elicitation: created.elicitation,
+        });
+      },
+    );
+  }
+
   return server;
 }
 
@@ -3626,6 +3782,9 @@ export function registerMcpRoutes(
       const toolName = typeof params?.name === "string" ? params.name : null;
       const w2MemorySearchTool =
         toolName === "room_memory_search" && isUltraFlagEnabled(c.env, "W2_MEMORY_SEARCH_ENABLED");
+      const v9GlassBoxTool =
+        (toolName === "room_emit_activity" || toolName === "room_request_input") &&
+        isUltraFlagEnabled(c.env, "V9_GLASSBOX_STREAM_ENABLED");
       const allowed = permittedToolsFor(employee);
       const w2Allowed =
         w2MemorySearchTool &&
@@ -3633,6 +3792,13 @@ export function registerMcpRoutes(
         W2_MCP_TOOL_REQUIREMENTS.room_memory_search!.permissions.every((p) =>
           employee.permissions.has(p),
         );
+      const v9GlassBoxAllowed =
+        v9GlassBoxTool &&
+        employee !== null &&
+        (V9_GLASSBOX_MCP_TOOL_REQUIREMENTS[toolName!]?.permissions.every((p) =>
+          employee.permissions.has(p),
+        ) ??
+          false);
       if (
         employee?.authKind === "gateway_token" &&
         toolName &&
@@ -3640,7 +3806,8 @@ export function registerMcpRoutes(
           toolName !== "room_join" &&
           (!allowed.has(toolName) ||
             !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))) ||
-          (w2MemorySearchTool && !w2Allowed))
+          (w2MemorySearchTool && !w2Allowed) ||
+          (v9GlassBoxTool && !v9GlassBoxAllowed))
       ) {
         const response = jsonRpcError(rpcId, -32003, "insufficient_scope", 403, {
           code: "insufficient_scope",
@@ -3672,7 +3839,8 @@ export function registerMcpRoutes(
       }
       if (
         (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) ||
-        (w2MemorySearchTool && !w2Allowed)
+        (w2MemorySearchTool && !w2Allowed) ||
+        (v9GlassBoxTool && !v9GlassBoxAllowed)
       ) {
         const denial = employee
           ? forbiddenToolCallError(toolName!)
@@ -3682,7 +3850,11 @@ export function registerMcpRoutes(
           headers: { "content-type": "application/json" },
         });
       }
-      if (employee && toolName && (ALL_MCP_TOOLS.has(toolName) || w2MemorySearchTool)) {
+      if (
+        employee &&
+        toolName &&
+        (ALL_MCP_TOOLS.has(toolName) || w2MemorySearchTool || v9GlassBoxTool)
+      ) {
         if (["room_note", "room_context", "room_memory_search"].includes(toolName)) {
           const locked = await checkFeature(c.env, employee.orgId, "room_memory");
           if (locked) {
@@ -3705,6 +3877,7 @@ export function registerMcpRoutes(
             "room_wait",
             "room_ack",
             "room_heartbeat",
+            "room_emit_activity",
           ].includes(toolName)
         ) {
           const metered = await meterToolCall(c.env, employee.orgId);

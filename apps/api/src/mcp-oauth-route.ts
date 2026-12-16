@@ -1,7 +1,14 @@
-import { createId, isId, sha256Hex } from "@ai-company/domain";
+import { FoundationStore } from "@ai-company/db";
+import { DomainError, createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
-import { bumped, digest } from "./platform-control";
+import { checkResourceLimit, denialBody } from "./entitlements";
 import { generateGatewayToken, isGatewayRefreshToken, randomHex } from "./gateway-auth";
+import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
+import { bumped, digest } from "./platform-control";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -91,6 +98,16 @@ async function allowedScopes(
   );
 }
 
+function selectConsentScopes(rec: Record<string, unknown>, original?: string[]): string[] {
+  const request = rec.scope === undefined ? original : parseScope(rec.scope);
+  const consent =
+    rec.scopes === undefined ? (request ?? DEFAULT_SCOPE.split(" ")) : scopeList(rec.scopes);
+  if (request === null || !consent) return [];
+  return (original ?? request ?? consent).filter(
+    (s) => (!request || request.includes(s)) && consent.includes(s),
+  );
+}
+
 async function consentScopes(
   env: Env,
   orgId: string,
@@ -99,14 +116,36 @@ async function consentScopes(
   rec: Record<string, unknown>,
   original?: string[],
 ) {
-  const request = rec.scope === undefined ? original : parseScope(rec.scope);
-  const consent =
-    rec.scopes === undefined ? (request ?? DEFAULT_SCOPE.split(" ")) : scopeList(rec.scopes);
-  if (request === null || !consent) return [];
-  const selected = (original ?? request ?? consent).filter(
-    (s) => (!request || request.includes(s)) && consent.includes(s),
-  );
+  const selected = selectConsentScopes(rec, original);
+  if (!selected.length) return [];
   return allowedScopes(env, orgId, employeeId, creatorId, selected);
+}
+
+async function checkOrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7TeamEnterpriseGrowth as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
+
+function sanitizeVerifiedClientEmployeeName(verifiedClientName: string): string {
+  let cleaned = "";
+  for (const ch of verifiedClientName) {
+    const code = ch.charCodeAt(0);
+    cleaned += code <= 0x1f || code === 0x7f ? " " : ch;
+  }
+  const collapsed = cleaned.replace(/\s+/g, " ").trim().slice(0, 64).trim();
+  return collapsed.length > 0 ? collapsed : "MCP Agent";
 }
 
 async function tokenScopes(
@@ -286,6 +325,24 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
   // RFC 9728 — OAuth 2.0 Protected Resource Metadata
   app.get("/.well-known/oauth-protected-resource", (c) => {
     const base = originOf(c);
+    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    const rawRoomId = c.req.query("room_id");
+    if (oneClickEnabled && rawRoomId !== undefined) {
+      const trimmedRoomId = rawRoomId.trim();
+      if (!isId(trimmedRoomId, "room")) {
+        return c.json(
+          { error: "invalid_request", error_description: "Invalid room_id parameter." },
+          400,
+        );
+      }
+      return c.json({
+        resource: `${base}/mcp?room_id=${encodeURIComponent(trimmedRoomId)}`,
+        authorization_servers: [base],
+        bearer_methods_supported: ["header"],
+        scopes_supported: SUPPORTED_SCOPES,
+        room_id: trimmedRoomId,
+      });
+    }
     return c.json({
       resource: `${base}/mcp`,
       authorization_servers: [base],
@@ -297,9 +354,22 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
   // RFC 8414 — OAuth 2.0 Authorization Server Metadata
   app.get("/.well-known/oauth-authorization-server", (c) => {
     const base = originOf(c);
+    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    const rawRoomId = c.req.query("room_id");
+    let authorizationEndpoint = `${base}/oauth/mcp/authorize`;
+    if (oneClickEnabled && rawRoomId !== undefined) {
+      const trimmedRoomId = rawRoomId.trim();
+      if (!isId(trimmedRoomId, "room")) {
+        return c.json(
+          { error: "invalid_request", error_description: "Invalid room_id parameter." },
+          400,
+        );
+      }
+      authorizationEndpoint = `${base}/oauth/mcp/authorize?room_id=${encodeURIComponent(trimmedRoomId)}`;
+    }
     return c.json({
       issuer: base,
-      authorization_endpoint: `${base}/oauth/mcp/authorize`,
+      authorization_endpoint: authorizationEndpoint,
       token_endpoint: `${base}/oauth/mcp/token`,
       registration_endpoint: `${base}/oauth/mcp/register`,
       device_authorization_endpoint: `${base}/oauth/mcp/device`,
@@ -416,6 +486,25 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const codeChallengeMethod = c.req.query("code_challenge_method")?.trim() ?? "";
     const scope = c.req.query("scope");
     const state = c.req.query("state") ?? "";
+    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    const rawRoomIds = c.req.queries("room_id");
+    let roomId: string | null = null;
+    if (oneClickEnabled && rawRoomIds !== undefined) {
+      if (rawRoomIds.length !== 1) {
+        return c.json(
+          { error: "invalid_request", error_description: "Invalid room_id parameter." },
+          400,
+        );
+      }
+      const candidate = rawRoomIds[0]?.trim() ?? "";
+      if (!isId(candidate, "room")) {
+        return c.json(
+          { error: "invalid_request", error_description: "Invalid room_id parameter." },
+          400,
+        );
+      }
+      roomId = candidate;
+    }
 
     if (responseType !== "code") {
       return c.json(
@@ -492,6 +581,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     consentUrl.searchParams.set("code_challenge_method", "S256");
     consentUrl.searchParams.set("scope", requested.join(" "));
     if (state) consentUrl.searchParams.set("state", state);
+    if (roomId) consentUrl.searchParams.set("room_id", roomId);
     return c.redirect(consentUrl.toString(), 302);
   });
 
@@ -520,18 +610,103 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     if (!allowedUris.includes(redirectUri)) {
       return c.json({ error: "invalid_redirect_uri" }, 400);
     }
+
+    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    if (!oneClickEnabled) {
+      return c.json({
+        client_id: client.client_id,
+        client_name: client.client_name,
+        redirect_uri: redirectUri,
+      });
+    }
+
+    let targetRoom: { id: string; org_id: string; name: string } | null = null;
+    const rawRoomId = c.req.query("room_id")?.trim() ?? "";
+    const requestedOrgId =
+      (c.req.query("org_id")?.trim() || c.req.header("x-org-id")?.trim()) ?? "";
+
+    if (isId(rawRoomId, "room")) {
+      const roomRow = await c.env.DB.prepare(
+        `SELECT r.id, r.org_id, r.name, o.created_by_user_id AS owner
+         FROM rooms r
+         JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+         WHERE r.id = ? AND r.status = 'active'
+         LIMIT 1`,
+      )
+        .bind(rawRoomId)
+        .first<{ id: string; org_id: string; name: string; owner: string }>();
+
+      const orgMatches =
+        !requestedOrgId || (isId(requestedOrgId, "org") && requestedOrgId === roomRow?.org_id);
+
+      if (roomRow && orgMatches) {
+        const auth = await resolveHttpPrincipal(
+          c.env,
+          roomRow.org_id,
+          c.req.header("authorization"),
+          undefined,
+          "",
+          {
+            cookieHeader: c.req.header("cookie"),
+            method: "GET",
+            request: c.req.raw,
+          },
+        );
+        if (auth.decision === "ALLOW" && auth.actorType === "human" && auth.actorId) {
+          const membership = await c.env.DB.prepare(
+            `SELECT status, role FROM organization_human_memberships
+             WHERE org_id = ? AND user_id = ?
+             LIMIT 1`,
+          )
+            .bind(roomRow.org_id, auth.actorId)
+            .first<{ status: string; role: string }>();
+          const isActiveOrgMember = membership
+            ? membership.status === "active"
+            : auth.actorId === roomRow.owner;
+          if (isActiveOrgMember) {
+            const w7Read = await enforceW7RoomRbacIfEnabled(
+              c.env,
+              roomRow.org_id,
+              auth.actorId,
+              roomRow.id,
+              "room.read",
+            );
+            if (w7Read.allow) {
+              targetRoom = {
+                id: roomRow.id,
+                org_id: roomRow.org_id,
+                name: roomRow.name,
+              };
+            }
+          }
+        }
+      }
+    }
+
     return c.json({
       client_id: client.client_id,
       client_name: client.client_name,
       redirect_uri: redirectUri,
+      oneclick_connect_enabled: true,
+      target_room: targetRoom,
     });
   });
 
-  // OAuth 2.1 PKCE S256 Authorization Approval / Denial (authenticated by human session)
-  app.post("/oauth/mcp/authorize", async (c) => {
-    const auth = c.req.header("authorization") ?? "";
-    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+  // OAuth 2.1 PKCE S256 Authorization Approval / Denial (authenticated by human bearer or cookie+CSRF)
+  const handleMcpOAuthConsent = async (c: Ctx): Promise<Response> => {
+    const requestLogId = c.get("requestId");
+    const authHeader = c.req.header("authorization");
+    const cookieHeader = c.req.header("cookie");
+    const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const hasCookieSession = Boolean(extractCookieSessionToken(cookieHeader));
+    if (authHeader) {
+      if (!/^hum_[0-9a-f]{64}$/.test(bearerToken)) {
+        return c.json(
+          { error: "access_denied", error_description: "Human session is required." },
+          401,
+        );
+      }
+    } else if (!hasCookieSession) {
       return c.json(
         { error: "access_denied", error_description: "Human session is required." },
         401,
@@ -556,12 +731,46 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const method = rec.code_challenge_method === "S256" ? "S256" : null;
     const state = typeof rec.state === "string" ? rec.state : undefined;
     const decision = rec.decision === "deny" ? "deny" : "approve";
+    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+
+    if (rec.auto_create_employee !== undefined && typeof rec.auto_create_employee !== "boolean") {
+      return c.json(
+        {
+          error: "invalid_request",
+          error_description: "auto_create_employee must be a boolean.",
+        },
+        400,
+      );
+    }
+    const autoCreateRequested =
+      oneClickEnabled &&
+      (rec.auto_create_employee === true ||
+        (employeeId === "auto" && rec.auto_create_employee !== false));
+
+    let targetRoomId: string | null = null;
+    if (rec.room_id !== undefined && rec.room_id !== null && rec.room_id !== "") {
+      if (typeof rec.room_id !== "string") {
+        return c.json({ error: "invalid_request", error_description: "Invalid room_id." }, 400);
+      }
+      const candidateRoomId = rec.room_id.trim();
+      if (oneClickEnabled) {
+        if (!isId(candidateRoomId, "room")) {
+          return c.json({ error: "invalid_request", error_description: "Invalid room_id." }, 400);
+        }
+        targetRoomId = candidateRoomId;
+      }
+    }
 
     const client = await c.env.DB.prepare(
-      `SELECT client_id, redirect_uris_json, expires_at FROM mcp_oauth_clients WHERE client_id = ?`,
+      `SELECT client_id, client_name, redirect_uris_json, expires_at FROM mcp_oauth_clients WHERE client_id = ?`,
     )
       .bind(clientId)
-      .first<{ client_id: string; redirect_uris_json: string; expires_at: string | null }>();
+      .first<{
+        client_id: string;
+        client_name: string;
+        redirect_uris_json: string;
+        expires_at: string | null;
+      }>();
     const nowIso = new Date().toISOString();
     if (!client || (client.expires_at && client.expires_at <= nowIso)) {
       return c.json(
@@ -579,7 +788,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     if (
       !isId(orgId, "org") ||
-      (decision === "approve" && !isId(employeeId, "emp")) ||
+      (decision === "approve" && !autoCreateRequested && !isId(employeeId, "emp")) ||
       !clientId ||
       !method ||
       codeChallenge.length < 32
@@ -593,17 +802,30 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
-    const verified = await orgStub.verifyHumanSession({
-      orgId,
-      token,
+    const principal = await resolveHttpPrincipal(c.env, orgId, authHeader, undefined, "", {
+      cookieHeader,
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+      request: c.req.raw,
     });
-    if (verified.decision !== "ALLOW" || !verified.userId) {
+    if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+      if (principal.reason === "CSRF_INVALID") {
+        return c.json(
+          {
+            error: "csrf_invalid",
+            code: "CSRF_INVALID",
+            error_description: "CSRF verification failed.",
+          },
+          403,
+        );
+      }
       return c.json(
         { error: "access_denied", error_description: "Human session is invalid." },
         401,
       );
     }
+    const humanUserId = principal.actorId;
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
     const requestId = await pkceRequestId(clientId, codeChallenge);
     if (decision === "deny") {
       await c.env.DB.prepare(
@@ -621,14 +843,18 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const authz = await orgStub.authorize({
       orgId,
       actorType: "human",
-      actorId: verified.userId,
+      actorId: humanUserId,
       action: "runtime.bind",
       resourceType: "organization",
       resourceId: orgId,
     });
     if (authz.decision !== "ALLOW") {
       return c.json(
-        { error: "access_denied", error_description: "runtime.bind permission required." },
+        {
+          error: "access_denied",
+          code: "FORBIDDEN",
+          error_description: "runtime.bind permission required.",
+        },
         403,
       );
     }
@@ -648,9 +874,360 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     }
     const original = pending ? storedScopes(pending.scopes_json) : undefined;
     if (original === null) return c.json({ error: "invalid_grant" }, 400);
-    const scopes = await consentScopes(c.env, orgId, employeeId, verified.userId, rec, original);
-    if (!scopes) return c.json({ error: "access_denied" }, 403);
-    if (!scopes.length) return invalidScope(c);
+    const selectedScopes = selectConsentScopes(rec, original);
+    if (!selectedScopes.length) return invalidScope(c);
+
+    if (autoCreateRequested || targetRoomId) {
+      if (await checkOrgAbuseLocked(c.env.DB, orgId)) {
+        return c.json(
+          {
+            error: "ORG_ABUSE_LOCKED",
+            code: "ORG_ABUSE_LOCKED",
+            error_description: "Organization billing is locked for abuse.",
+          },
+          403,
+        );
+      }
+    }
+
+    if (targetRoomId) {
+      const roomRow = await c.env.DB.prepare(
+        `SELECT r.id,
+                o.created_by_user_id AS owner,
+                rr.role AS room_role,
+                EXISTS(
+                  SELECT 1 FROM organization_human_memberships h
+                  WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
+                ) AS hum_active,
+                (
+                  SELECT h.role FROM organization_human_memberships h
+                  WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
+                  LIMIT 1
+                ) AS org_role
+         FROM rooms r
+         JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+         LEFT JOIN room_roles rr
+           ON rr.org_id = r.org_id AND rr.room_id = r.id
+          AND rr.actor_type = 'human' AND rr.actor_id = ?
+         WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
+         LIMIT 1`,
+      )
+        .bind(humanUserId, humanUserId, humanUserId, orgId, targetRoomId)
+        .first<{
+          id: string;
+          owner: string;
+          room_role: string | null;
+          hum_active: number;
+          org_role: string | null;
+        }>();
+
+      if (!roomRow) {
+        return c.json(
+          {
+            error: "not_found",
+            code: "NOT_FOUND",
+            error_description: "Target room was not found.",
+          },
+          404,
+        );
+      }
+
+      const isOrgOwner = humanUserId === roomRow.owner || roomRow.org_role === "owner";
+      const hasActiveRoomRole = roomRow.hum_active === 1 && Boolean(roomRow.room_role);
+      if (!isOrgOwner && !hasActiveRoomRole) {
+        return c.json(
+          {
+            error: "access_denied",
+            code: "FORBIDDEN",
+            error_description: "You do not have active membership in the target room.",
+          },
+          403,
+        );
+      }
+
+      const w7RoomRbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        orgId,
+        humanUserId,
+        targetRoomId,
+        "agent.invite",
+      );
+      if (!w7RoomRbac.allow) {
+        return c.json(
+          {
+            error: "access_denied",
+            code: w7RoomRbac.reason,
+            error_description: "Role policy forbids inviting agents into this room.",
+          },
+          403,
+        );
+      }
+
+      const roomInviteAuthz = await orgStub.authorize({
+        orgId,
+        actorType: "human",
+        actorId: humanUserId,
+        action: "agent.invite",
+        resourceType: "room",
+        resourceId: targetRoomId,
+      });
+      if (roomInviteAuthz.decision !== "ALLOW") {
+        const denyStatus = roomInviteAuthz.reason === "TENANT_BOUNDARY" ? 404 : 403;
+        return c.json(
+          {
+            error: denyStatus === 404 ? "not_found" : "access_denied",
+            code: denyStatus === 404 ? "NOT_FOUND" : "FORBIDDEN",
+            error_description: "agent.invite permission is required for the target room.",
+          },
+          denyStatus,
+        );
+      }
+    }
+
+    let resolvedEmployeeId = employeeId;
+    let autoCreatedEmployeeId: string | null = null;
+    let newlyJoinedRoom = false;
+
+    const rollbackProvisionedState = async (stage: string) => {
+      if (!autoCreatedEmployeeId && !newlyJoinedRoom) return;
+      console.error(
+        JSON.stringify({
+          level: "error",
+          scope: "mcp_oauth_oneclick_rollback",
+          request_id: requestLogId,
+          org_id: orgId,
+          employee_id: resolvedEmployeeId,
+          room_id: targetRoomId,
+          stage,
+        }),
+      );
+      if (newlyJoinedRoom && targetRoomId) {
+        await c.env.ROOM.getByName(`room:${orgId}:${targetRoomId}`)
+          .leave({
+            orgId,
+            roomId: targetRoomId,
+            actorType: "human",
+            actorId: humanUserId,
+            employeeId: resolvedEmployeeId,
+          })
+          .catch(() => {});
+      }
+      if (autoCreatedEmployeeId) {
+        await orgStub
+          .removeOrphanEmployee({
+            orgId,
+            actorType: "human",
+            actorId: humanUserId,
+            employeeId: autoCreatedEmployeeId,
+          })
+          .catch(() => {});
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `DELETE FROM room_memberships WHERE org_id = ? AND employee_id = ?`,
+          ).bind(orgId, autoCreatedEmployeeId),
+          c.env.DB.prepare(`DELETE FROM employee_roles WHERE org_id = ? AND employee_id = ?`).bind(
+            orgId,
+            autoCreatedEmployeeId,
+          ),
+          c.env.DB.prepare(`DELETE FROM employees WHERE org_id = ? AND id = ?`).bind(
+            orgId,
+            autoCreatedEmployeeId,
+          ),
+        ]).catch(() => {});
+      }
+    };
+
+    if (autoCreateRequested) {
+      const w7OrgInvite = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        orgId,
+        humanUserId,
+        null,
+        "agent.invite",
+      );
+      if (!w7OrgInvite.allow) {
+        return c.json(
+          {
+            error: "access_denied",
+            code: w7OrgInvite.reason,
+            error_description: "Role is not permitted to create AI employees.",
+          },
+          403,
+        );
+      }
+
+      const [inviteAuthz, roleAssignAuthz] = await Promise.all([
+        orgStub.authorize({
+          orgId,
+          actorType: "human",
+          actorId: humanUserId,
+          action: "agent.invite",
+          resourceType: "organization",
+          resourceId: orgId,
+        }),
+        orgStub.authorize({
+          orgId,
+          actorType: "human",
+          actorId: humanUserId,
+          action: "agent.role.assign",
+          resourceType: "organization",
+          resourceId: orgId,
+        }),
+      ]);
+      if (inviteAuthz.decision !== "ALLOW" || roleAssignAuthz.decision !== "ALLOW") {
+        return c.json(
+          {
+            error: "access_denied",
+            code: "FORBIDDEN",
+            error_description: "agent.invite permission required to auto-create an AI employee.",
+          },
+          403,
+        );
+      }
+
+      if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+        const w7Eval = await evaluateW7ResourceCreation(c.env, orgId, "agents");
+        if (!w7Eval.allow) {
+          const status = w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+          return c.json(
+            {
+              error: w7Eval.code,
+              code: w7Eval.code,
+              error_description:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for agents. Upgrade required.",
+            },
+            status,
+          );
+        }
+      } else {
+        const agentLimit = await checkResourceLimit(c.env, orgId, "agents");
+        if (agentLimit) {
+          const denied = denialBody(requestLogId, agentLimit);
+          return c.json(
+            {
+              ...denied,
+              error: agentLimit.code,
+              code: agentLimit.code,
+              error_description: denied.error.message,
+            },
+            402,
+          );
+        }
+      }
+
+      const store = new FoundationStore(c.env.DB);
+      const verifiedDisplayName = sanitizeVerifiedClientEmployeeName(client.client_name);
+      let createdEmployee;
+      try {
+        createdEmployee = await store.createEmployee(orgId, {
+          displayName: verifiedDisplayName,
+        });
+      } catch (err) {
+        const code = err instanceof DomainError ? err.code : "INVALID_INPUT";
+        return c.json(
+          {
+            error: "invalid_request",
+            code,
+            error_description: "Could not provision AI employee.",
+          },
+          400,
+        );
+      }
+
+      autoCreatedEmployeeId = createdEmployee.id;
+      resolvedEmployeeId = createdEmployee.id;
+
+      const adopted = await orgStub.adoptEmployee({
+        orgId,
+        actorType: "human",
+        actorId: humanUserId,
+        employeeId: createdEmployee.id,
+      });
+      if (adopted.decision !== "ALLOW") {
+        await rollbackProvisionedState(`adopt:${adopted.reason}`);
+        return c.json(
+          {
+            error: "access_denied",
+            code: "FORBIDDEN",
+            error_description: "Employee adoption was denied.",
+          },
+          403,
+        );
+      }
+
+      const empRole = await store.getRoleByCode(orgId, "employee");
+      if (!empRole) {
+        await rollbackProvisionedState("missing_employee_role");
+        return c.json(
+          {
+            error: "server_error",
+            code: "INTERNAL",
+            error_description: "Default employee role was not found.",
+          },
+          500,
+        );
+      }
+
+      const roleAssigned = await orgStub.assignRole({
+        orgId,
+        actorType: "human",
+        actorId: humanUserId,
+        employeeId: createdEmployee.id,
+        roleId: empRole.id,
+      });
+      if (roleAssigned.decision !== "ALLOW") {
+        await rollbackProvisionedState(`assign_role:${roleAssigned.reason}`);
+        return c.json(
+          {
+            error: "access_denied",
+            code: "FORBIDDEN",
+            error_description: "Default employee role assignment was denied.",
+          },
+          403,
+        );
+      }
+    }
+
+    const scopes = await allowedScopes(
+      c.env,
+      orgId,
+      resolvedEmployeeId,
+      humanUserId,
+      selectedScopes,
+    );
+    if (!scopes) {
+      await rollbackProvisionedState("allowed_scopes_denied");
+      return c.json({ error: "access_denied" }, 403);
+    }
+    if (!scopes.length) {
+      await rollbackProvisionedState("allowed_scopes_empty");
+      return invalidScope(c);
+    }
+
+    if (targetRoomId) {
+      const joined = await c.env.ROOM.getByName(`room:${orgId}:${targetRoomId}`).join({
+        orgId,
+        roomId: targetRoomId,
+        actorType: "human",
+        actorId: humanUserId,
+        employeeId: resolvedEmployeeId,
+      });
+      if (joined.decision !== "ALLOW") {
+        await rollbackProvisionedState(`room_join:${joined.reason}`);
+        const status = joined.reason === "TENANT_BOUNDARY" ? 404 : 403;
+        return c.json(
+          {
+            error: status === 404 ? "not_found" : "access_denied",
+            code: status === 404 ? "NOT_FOUND" : "FORBIDDEN",
+            error_description: "Could not join AI employee into target room.",
+          },
+          status,
+        );
+      }
+      newlyJoinedRoom = !joined.duplicate;
+    }
 
     const rawCode = `kmr_code_${randomHex(24)}`;
     const codeHash = await sha256Hex(rawCode);
@@ -661,16 +1238,18 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const approval = pending
       ? await c.env.DB.prepare(
           `UPDATE mcp_oauth_grants SET org_id = ?, actor_type = 'employee', actor_id = ?,
-             code_hash = ?, scopes_json = ?, status = 'approved', expires_at = ?, created_by_user_id = ?
+             code_hash = ?, scopes_json = ?, status = 'approved', expires_at = ?,
+             created_by_user_id = ?, target_room_id = ?
            WHERE id = ? AND status = 'pending' AND expires_at > ?`,
         )
           .bind(
             orgId,
-            employeeId,
+            resolvedEmployeeId,
             codeHash,
             JSON.stringify(scopes),
             expiresAt,
-            verified.userId,
+            humanUserId,
+            targetRoomId,
             requestId,
             nowIso,
           )
@@ -678,25 +1257,30 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       : await c.env.DB.prepare(
           `INSERT INTO mcp_oauth_grants
              (id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash,
-              code_challenge, code_challenge_method, redirect_uri, scopes_json, status, expires_at, created_at, created_by_user_id)
-           VALUES (?, 'auth_code', ?, ?, 'employee', ?, ?, ?, 'S256', ?, ?, 'approved', ?, ?, ?)
+              code_challenge, code_challenge_method, redirect_uri, scopes_json, status,
+              expires_at, created_at, created_by_user_id, target_room_id)
+           VALUES (?, 'auth_code', ?, ?, 'employee', ?, ?, ?, 'S256', ?, ?, 'approved', ?, ?, ?, ?)
            ON CONFLICT(id) DO NOTHING`,
         )
           .bind(
             requestId,
             clientId,
             orgId,
-            employeeId,
+            resolvedEmployeeId,
             codeHash,
             codeChallenge,
             redirectUri,
             JSON.stringify(scopes),
             expiresAt,
             nowIso,
-            verified.userId,
+            humanUserId,
+            targetRoomId,
           )
           .run();
-    if (approval.meta.changes !== 1) return c.json({ error: "invalid_grant" }, 400);
+    if (approval.meta.changes !== 1) {
+      await rollbackProvisionedState("grant_commit_conflict");
+      return c.json({ error: "invalid_grant" }, 400);
+    }
 
     const callbackUrl = new URL(redirectUri);
     callbackUrl.searchParams.set("code", rawCode);
@@ -709,8 +1293,18 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       redirect_url: callbackUrl.toString(),
       ...(state !== undefined ? { state } : {}),
       expires_in: AUTH_CODE_TTL_SEC,
+      ...(oneClickEnabled
+        ? {
+            employee_id: resolvedEmployeeId,
+            ...(autoCreatedEmployeeId ? { auto_created_employee: true } : {}),
+            ...(targetRoomId ? { joined_room_id: targetRoomId } : {}),
+          }
+        : {}),
     });
-  });
+  };
+
+  app.post("/oauth/mcp/authorize", handleMcpOAuthConsent);
+  app.post("/oauth/mcp/consent", handleMcpOAuthConsent);
 
   // RFC 8628 — Device Authorization Request
   app.post("/oauth/mcp/device", async (c) => {
@@ -913,7 +1507,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const codeHash = await sha256Hex(code);
       const grant = await c.env.DB.prepare(
         `SELECT id, client_id, org_id, actor_type, actor_id, code_challenge, redirect_uri,
-                scopes_json, status, expires_at, created_by_user_id
+                scopes_json, status, expires_at, created_by_user_id, target_room_id
          FROM mcp_oauth_grants
          WHERE grant_kind = 'auth_code' AND code_hash = ?`,
       )
@@ -930,6 +1524,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           status: string;
           expires_at: string;
           created_by_user_id: string | null;
+          target_room_id: string | null;
         }>();
       if (
         !grant ||
@@ -977,7 +1572,10 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         createdByUserId: grant.created_by_user_id,
       });
       c.header("cache-control", "no-store");
-      return c.json(pair);
+      return c.json({
+        ...pair,
+        ...(grant.target_room_id ? { room_id: grant.target_room_id } : {}),
+      });
     }
 
     if (grantType === "urn:ietf:params:oauth:grant-type:device_code") {

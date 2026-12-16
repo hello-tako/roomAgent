@@ -854,7 +854,7 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
     const snapId = makeCollabId("snap");
     const safePlainText = redactSecrets(synced.plainText);
     let prepared: PreparedYjsStorage | null = null;
-    let docUpdatedInPlace = false;
+    let docUpdatedInPlace: boolean;
     try {
       prepared = await prepareYjsSnapshotStorage(c.env, {
         orgId: actor.orgId,
@@ -1209,7 +1209,7 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
     const snapId = makeCollabId("snap");
     const safePlainText = redactSecrets(synced.plainText);
     let prepared: PreparedYjsStorage | null = null;
-    let docUpdatedInPlace = false;
+    let docUpdatedInPlace: boolean;
     try {
       prepared = await prepareYjsSnapshotStorage(c.env, {
         orgId: actor.orgId,

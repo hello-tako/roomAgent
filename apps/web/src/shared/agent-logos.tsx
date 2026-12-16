@@ -20,6 +20,11 @@ const joinStep = (code: string) => `# Then ask the agent: "Call room_join with j
 export type AgentBrandId =
   "claude" | "codex" | "gemini" | "cursor" | "copilot" | "windsurf" | "mcp";
 
+export interface ConnectCliCommandOptions {
+  roomId?: string;
+  joinCode?: string;
+}
+
 export interface AgentBrandMeta {
   id: AgentBrandId;
   name: string;
@@ -27,21 +32,77 @@ export interface AgentBrandMeta {
   accent: string;
   accentSoft: string;
   mcpSnippet: (joinCode: string, roomName?: string) => string;
+  connectCliCommand: (options?: ConnectCliCommandOptions) => string;
   oneClickDeepLink?: (roomId?: string) => string;
 }
 
-function buildCursorDeepLink(roomId?: string): string {
-  const url = roomId ? `${MCP_URL}?room_id=${encodeURIComponent(roomId)}` : MCP_URL;
+const SAFE_ROOM_PARAM_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SAFE_JOIN_CODE_RE = /^[A-Za-z0-9_-]{4,128}$/;
+
+function sanitizeRoomIdParam(roomId?: string): string | undefined {
+  const trimmed = roomId?.trim();
+  return trimmed && SAFE_ROOM_PARAM_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeJoinCodeParam(joinCode?: string): string | undefined {
+  const trimmed = joinCode?.trim();
+  return trimmed && SAFE_JOIN_CODE_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function buildRoomScopedMcpUrl(roomId?: string): string {
+  const cleanRoomId = sanitizeRoomIdParam(roomId);
+  if (!cleanRoomId) return MCP_URL;
+  try {
+    const parsed = new URL(MCP_URL);
+    parsed.searchParams.set("room_id", cleanRoomId);
+    return parsed.toString();
+  } catch {
+    const joiner = MCP_URL.includes("?") ? "&" : "?";
+    return `${MCP_URL}${joiner}room_id=${encodeURIComponent(cleanRoomId)}`;
+  }
+}
+
+function encodeBase64Utf8(payload: string): string {
+  if (typeof btoa === "function") {
+    const bytes = new TextEncoder().encode(payload);
+    let binary = "";
+    for (const byte of bytes) {
+      binary += String.fromCharCode(byte);
+    }
+    return btoa(binary);
+  }
+  return Buffer.from(payload, "utf8").toString("base64");
+}
+
+export function buildCursorDeepLink(roomId?: string): string {
+  const url = buildRoomScopedMcpUrl(roomId);
   const payload = JSON.stringify({ url });
-  const encoded =
-    typeof btoa === "function" ? btoa(payload) : Buffer.from(payload, "utf8").toString("base64");
+  const encoded = encodeBase64Utf8(payload);
   return `cursor://anysphere.cursor-deeplink/mcp/install?name=kumiro&config=${encodeURIComponent(encoded)}`;
 }
 
-function buildVscodeDeepLink(roomId?: string): string {
-  const url = roomId ? `${MCP_URL}?room_id=${encodeURIComponent(roomId)}` : MCP_URL;
+export function buildVscodeDeepLink(roomId?: string): string {
+  const url = buildRoomScopedMcpUrl(roomId);
   const payload = JSON.stringify({ name: "kumiro", type: "http", url });
   return `vscode:mcp/install?${encodeURIComponent(payload)}`;
+}
+
+export function buildOneClickConnectCommand(
+  brandId: AgentBrandId,
+  options?: ConnectCliCommandOptions,
+): string {
+  const clientFlag =
+    brandId === "copilot" ? "--client vscode" : brandId === "mcp" ? "--all" : `--client ${brandId}`;
+  const parts = ["npx @kumiro/connect", clientFlag];
+  const cleanRoomId = sanitizeRoomIdParam(options?.roomId);
+  if (cleanRoomId) {
+    parts.push("--room", cleanRoomId);
+  }
+  const cleanJoinCode = sanitizeJoinCodeParam(options?.joinCode);
+  if (cleanJoinCode) {
+    parts.push("--join-code", cleanJoinCode);
+  }
+  return parts.join(" ");
 }
 
 export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
@@ -52,6 +113,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accent: agentPalette.claude.accent,
     accentSoft: agentPalette.claude.soft,
     mcpSnippet: (code) => `claude mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("claude", options),
   },
   codex: {
     id: "codex",
@@ -61,6 +123,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: agentPalette.codex.soft,
     mcpSnippet: (code) =>
       `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("codex", options),
   },
   gemini: {
     id: "gemini",
@@ -69,6 +132,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accent: agentPalette.gemini.accent,
     accentSoft: agentPalette.gemini.soft,
     mcpSnippet: (code) => `gemini mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("gemini", options),
   },
   cursor: {
     id: "cursor",
@@ -78,6 +142,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: agentPalette.cursor.soft,
     mcpSnippet: (code) =>
       `// .cursor/mcp.json\n{ "mcpServers": { "kumiro": { "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("cursor", options),
     oneClickDeepLink: buildCursorDeepLink,
   },
   copilot: {
@@ -88,6 +153,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: agentPalette.grok.soft,
     mcpSnippet: (code) =>
       `// .vscode/mcp.json\n{ "servers": { "kumiro": { "type": "http", "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("copilot", options),
     oneClickDeepLink: buildVscodeDeepLink,
   },
   windsurf: {
@@ -98,6 +164,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: agentPalette.kimi.soft,
     mcpSnippet: (code) =>
       `// ~/.codeium/windsurf/mcp_config.json\n{ "mcpServers": { "kumiro": { "serverUrl": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("windsurf", options),
   },
   mcp: {
     id: "mcp",
@@ -106,6 +173,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accent: agentPalette.custom.accent,
     accentSoft: agentPalette.custom.soft,
     mcpSnippet: (code) => `# Any MCP client (Streamable HTTP)\nURL: ${MCP_URL}\n${joinStep(code)}`,
+    connectCliCommand: (options) => buildOneClickConnectCommand("mcp", options),
   },
 };
 

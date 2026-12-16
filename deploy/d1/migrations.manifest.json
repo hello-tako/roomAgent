@@ -468,6 +468,10 @@
     {
       "name": "0117_v9_n1_yjs_r2_and_starter.sql",
       "sha256": "05d7d9dbba7cca57b23849d49d08211ad77921ff439211f5db998235fe7f2505"
+    },
+    {
+      "name": "0118_v9_n2_oauth_room_and_elicitations.sql",
+      "sha256": "ee054799535b535ccf468bbd6b195bd99a005c4e85b573e2bb2c5a55c12f7eed"
     }
   ]
 }

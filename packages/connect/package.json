@@ -1,0 +1,28 @@
+{
+  "name": "@kumiro/connect",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Universal 1-command MCP installer for Kumiro across Claude Code, Cursor, VS Code, Windsurf, Codex, and Gemini CLI.",
+  "bin": {
+    "kumiro-connect": "./bin/kumiro-connect.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "esbuild": "0.28.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11"
+  }
+}

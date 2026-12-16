@@ -77,6 +77,30 @@ export interface RoomMessageDeltaData {
   done: boolean;
 }
 
+export type AgentActivityKind = "thought" | "tool_call";
+export type AgentActivityStatus = "running" | "completed" | "failed";
+
+/** Ephemeral Glass-Box agent thought / tool-call frame broadcast over RoomDO WebSocket. */
+export interface RoomAgentActivityData {
+  room_id: string;
+  activity_id: string;
+  actor_type: "employee";
+  actor_id: string;
+  kind: AgentActivityKind;
+  summary: string;
+  tool_name?: string;
+  status: AgentActivityStatus;
+  duration_ms?: number;
+  task_id?: string;
+}
+
+/** Structured 1-tap human elicitation choice option (1..5 options per request). */
+export interface ElicitationOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 /** Per-recipient status entry inside a batched room delivery creation frame. */
 export interface DeliveriesBatchRecipient {
   employee_id: string;
@@ -95,6 +119,8 @@ export interface DeliveriesBatchCreatedData {
 
 const KEY = /^[A-Za-z0-9_-]{8,80}$/;
 const STREAM_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
+const ACTIVITY_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
+const ELICITATION_OPTION_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 export function isValidMessageDeltaData(value: unknown): value is RoomMessageDeltaData {
   if (!record(value)) return false;
@@ -116,6 +142,84 @@ export function isValidMessageDeltaData(value: unknown): value is RoomMessageDel
     value.chunk_index >= 0 &&
     typeof value.done === "boolean"
   );
+}
+
+export function isValidAgentActivityData(value: unknown): value is RoomAgentActivityData {
+  if (!record(value)) return false;
+  if (
+    typeof value.room_id !== "string" ||
+    !isId(value.room_id, "room") ||
+    typeof value.activity_id !== "string" ||
+    !ACTIVITY_ID_RE.test(value.activity_id) ||
+    value.actor_type !== "employee" ||
+    typeof value.actor_id !== "string" ||
+    !isId(value.actor_id, "emp") ||
+    (value.kind !== "thought" && value.kind !== "tool_call") ||
+    typeof value.summary !== "string" ||
+    value.summary.length < 1 ||
+    value.summary.length > 4_096 ||
+    (value.status !== "running" && value.status !== "completed" && value.status !== "failed")
+  ) {
+    return false;
+  }
+  if (
+    value.tool_name !== undefined &&
+    (typeof value.tool_name !== "string" ||
+      value.tool_name.length < 1 ||
+      value.tool_name.length > 128)
+  ) {
+    return false;
+  }
+  if (
+    value.duration_ms !== undefined &&
+    (typeof value.duration_ms !== "number" ||
+      !Number.isSafeInteger(value.duration_ms) ||
+      value.duration_ms < 0 ||
+      value.duration_ms > 3_600_000)
+  ) {
+    return false;
+  }
+  if (
+    value.task_id !== undefined &&
+    (typeof value.task_id !== "string" || !isId(value.task_id, "task"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidElicitationOption(value: unknown): value is ElicitationOption {
+  if (!record(value)) return false;
+  if (
+    typeof value.id !== "string" ||
+    !ELICITATION_OPTION_ID_RE.test(value.id) ||
+    typeof value.label !== "string" ||
+    value.label.trim().length < 1 ||
+    value.label.length > 120
+  ) {
+    return false;
+  }
+  if (
+    value.description !== undefined &&
+    (typeof value.description !== "string" || value.description.length > 300)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidElicitationOptions(value: unknown): value is ElicitationOption[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 5) {
+    return false;
+  }
+  const seenIds = new Set<string>();
+  for (const item of value) {
+    if (!isValidElicitationOption(item) || seenIds.has(item.id)) {
+      return false;
+    }
+    seenIds.add(item.id);
+  }
+  return true;
 }
 const CAPABILITY = /^[a-z][a-z0-9._-]{1,63}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;

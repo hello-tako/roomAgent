@@ -4,21 +4,60 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { createOAuthWorkspace } from "../api/kumiro";
 import { apiHref } from "../api/origin";
 import { getStoredSession } from "../api/session";
+import { AGENT_BRANDS, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
 import { MCP_URL } from "../shared/constants";
 import { type Detail, roomPath, rooms, useAction, useRead, useText } from "./common";
 import { connectSeat, firstRoom, readSeats, type Seat } from "./onboarding";
 import plane from "./plane.svg";
 
-const apps = ["Claude", "ChatGPT", "Claude Code", "Codex CLI", "Telegram", "OpenAPI"];
+const apps = [
+  "Claude",
+  "ChatGPT",
+  "Cursor",
+  "VS Code",
+  "Claude Code",
+  "Codex CLI",
+  "Gemini CLI",
+  "Windsurf",
+  "Telegram",
+  "OpenAPI",
+];
+
+function resolvePickerBrandId(app: string): AgentBrandId | undefined {
+  if (app === "Cursor") return "cursor";
+  if (app === "VS Code") return "copilot";
+  if (app === "Claude Code") return "claude";
+  if (app === "Codex CLI") return "codex";
+  if (app === "Gemini CLI") return "gemini";
+  if (app === "Windsurf") return "windsurf";
+  return undefined;
+}
+
 function Logo({ app }: { app: string }) {
-  const icon = app.startsWith("Claude") ? "claude" : "openai-black";
+  if (app === "OpenAPI") {
+    return (
+      <span className="app-badge" aria-hidden="true">
+        <i>{"{ }"}</i>
+      </span>
+    );
+  }
+  if (app === "VS Code" || app === "Windsurf") {
+    return (
+      <span className="app-badge" aria-hidden="true">
+        <AgentLogo id={app === "VS Code" ? "copilot" : "windsurf"} size={24} />
+      </span>
+    );
+  }
+  const icon = app.startsWith("Claude")
+    ? "claude"
+    : app === "Cursor"
+      ? "cursor-black"
+      : app === "Gemini CLI"
+        ? "gemini"
+        : "openai-black";
   return (
     <span className="app-badge" aria-hidden="true">
-      {app === "OpenAPI" ? (
-        <i>{"{ }"}</i>
-      ) : (
-        <img src={app === "Telegram" ? plane : `/brand/agents/${icon}.svg`} alt="" />
-      )}
+      <img src={app === "Telegram" ? plane : `/brand/agents/${icon}.svg`} alt="" />
     </span>
   );
 }
@@ -55,18 +94,27 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
   const [joined, setJoined] = useState(!!initial?.agent);
   const [next] = useState(!initial && !!detail?.members.length);
   const [copied, copy] = useState(false);
+  const [copiedConnect, copyConnect] = useState(false);
   const [bot, setBot] = useState("");
   const username = bot.trim().replace(/^@/, "");
   const botUrl = /^[a-z][a-z0-9_]{1,28}bot$/i.test(username) && `https://t.me/${username}`;
   const url = room && roomPath(room);
   const api = app === "OpenAPI",
     telegram = app === "Telegram";
+  const brandId = resolvePickerBrandId(app);
+  const brand = brandId ? AGENT_BRANDS[brandId] : undefined;
+  const deepLink = brand?.oneClickDeepLink?.(room);
+  const connectCommand = brand?.connectCliCommand({ roomId: room });
+  const mcpEndpoint =
+    room && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(room)
+      ? `${MCP_URL}?room_id=${encodeURIComponent(room)}`
+      : MCP_URL;
   const command =
     app === "Claude Code"
-      ? `claude mcp add --transport http kumiro ${MCP_URL}`
+      ? `claude mcp add --transport http kumiro ${mcpEndpoint}`
       : app === "Codex CLI"
-        ? `codex mcp add kumiro --url ${MCP_URL}`
-        : MCP_URL;
+        ? `codex mcp add kumiro --url ${mcpEndpoint}`
+        : (connectCommand ?? MCP_URL);
   const live =
     !stale &&
     detail?.presence.some(
@@ -111,6 +159,7 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
     }
     pick(label);
     copy(false);
+    copyConnect(false);
     if (!detail)
       void navigate(`${roomPath(id)}/connect`, {
         replace: true,
@@ -255,21 +304,33 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
         ) : (
           <>
             <p>
-              {app === "Claude"
+              {deepLink
                 ? t(
-                    "Trong Claude, mở Settings → Connectors → Add custom connector. Đặt tên Kumiro, dán URL MCP rồi chọn Add → Connect.",
-                    "In Claude, open Settings → Connectors → Add custom connector. Name it Kumiro, paste the MCP URL and choose Add → Connect.",
+                    "Mở trực tiếp trong IDE bằng một cú nhấp, hoặc chạy lệnh cài đặt nhanh bên dưới.",
+                    "Launch directly in your IDE in one click, or run the 1-line installer below.",
                   )
-                : app === "ChatGPT"
+                : app === "Claude"
                   ? t(
-                      "Trên ChatGPT web, bật Developer mode trong Settings → Apps → Advanced settings nếu được phép. Chọn Apps → Create app, đặt tên Kumiro, dán URL MCP và chọn OAuth.",
-                      "On ChatGPT web, enable Developer mode in Settings → Apps → Advanced settings if available. Choose Apps → Create app, name it Kumiro, paste the MCP URL and choose OAuth.",
+                      "Trong Claude, mở Settings → Connectors → Add custom connector. Đặt tên Kumiro, dán URL MCP rồi chọn Add → Connect.",
+                      "In Claude, open Settings → Connectors → Add custom connector. Name it Kumiro, paste the MCP URL and choose Add → Connect.",
                     )
-                  : t(
-                      "Chạy lệnh trong thư mục dự án, rồi đăng nhập MCP.",
-                      "Run this in your project folder, then sign in to MCP.",
-                    )}
+                  : app === "ChatGPT"
+                    ? t(
+                        "Trên ChatGPT web, bật Developer mode trong Settings → Apps → Advanced settings nếu được phép. Chọn Apps → Create app, đặt tên Kumiro, dán URL MCP và chọn OAuth.",
+                        "On ChatGPT web, enable Developer mode in Settings → Apps → Advanced settings if available. Choose Apps → Create app, name it Kumiro, paste the MCP URL and choose OAuth.",
+                      )
+                    : t(
+                        "Chạy lệnh trong thư mục dự án, rồi đăng nhập MCP.",
+                        "Run this in your project folder, then sign in to MCP.",
+                      )}
             </p>
+            {deepLink && (
+              <a href={deepLink} className="button">
+                {brand?.id === "cursor"
+                  ? t("Mở trong Cursor", "Open in Cursor")
+                  : t("Mở trong VS Code", "Open in VS Code")}
+              </a>
+            )}
             <code translate="no">{command}</code>
             <button
               className="button light copy"
@@ -288,6 +349,23 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
                   ? t("Sao chép URL MCP", "Copy MCP URL")
                   : t("Sao chép lệnh", "Copy command")}
             </button>
+            {connectCommand && connectCommand !== command && (
+              <button
+                className="button light copy"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    copyConnect(false);
+                    await navigator.clipboard.writeText(connectCommand);
+                    copyConnect(true);
+                  })
+                }
+              >
+                {copiedConnect
+                  ? t("Đã sao chép", "Copied")
+                  : t("Sao chép npx @kumiro/connect", "Copy npx @kumiro/connect")}
+              </button>
+            )}
             {notice}
             <p>
               {t("Khi cấp quyền OAuth, chọn", "When authorizing via OAuth, select")}{" "}

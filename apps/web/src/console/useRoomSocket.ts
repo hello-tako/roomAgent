@@ -92,6 +92,32 @@ export function parseRoomSocketFrame(
     };
     return { kind: "event", event: normalizeRoomEvent(rawEvent, roomId) };
   }
+  if (env.type === "agent.activity.thought" || env.type === "agent.activity.tool_call") {
+    const data =
+      env.data && typeof env.data === "object" && !Array.isArray(env.data) ? env.data : {};
+    const activityId =
+      typeof data.activity_id === "string" && data.activity_id.length > 0
+        ? data.activity_id
+        : "activity";
+    const status =
+      typeof data.status === "string" && data.status.length > 0 ? data.status : "running";
+    const eventId =
+      typeof env.event_id === "string" && env.event_id.length > 0
+        ? env.event_id
+        : `evt_activity_${activityId}_${status}`;
+    const rawEvent: Parameters<typeof normalizeRoomEvent>[0] = {
+      event_id: eventId,
+      seq: 0,
+      type: env.type,
+      data: {
+        ...data,
+        ...(typeof env.ts === "string" && typeof data.created_at !== "string"
+          ? { created_at: env.ts }
+          : {}),
+      } as Record<string, string | number | boolean | null>,
+    };
+    return { kind: "event", event: normalizeRoomEvent(rawEvent, roomId) };
+  }
   if (typeof env.seq === "number" && env.seq > 0) {
     const eventId = typeof env.event_id === "string" ? env.event_id : `evt_${env.seq}`;
     const rawEvent: Parameters<typeof normalizeRoomEvent>[0] = {
