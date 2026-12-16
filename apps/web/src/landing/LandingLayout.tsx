@@ -293,7 +293,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                 {isW8PublicStatusEnabled() && (
                   <li>
                     <Link to="/status" className="hover:text-[var(--k-text)]">
-                      Status
+                      {t.footer.statusLink}
                     </Link>
                   </li>
                 )}

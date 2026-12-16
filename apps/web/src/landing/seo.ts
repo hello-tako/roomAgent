@@ -1,5 +1,10 @@
 import { useEffect } from "react";
-import { BRAND_URLS } from "../shared/constants";
+import { BRAND_URLS, isW6PersonaLandingEnabled } from "../shared/constants";
+const OG_LOCALE: Record<"en" | "vi" | "ja", string> = {
+  en: "en_US",
+  vi: "vi_VN",
+  ja: "ja_JP",
+};
 const H: [string, string, string] = [
   "Kumiro",
   "MCP workspace for AI agents with file leases.",
@@ -41,7 +46,7 @@ export function useLandingSeo({
     const h = typeof document < "u" ? document.head : null;
     if (!h) return;
     const rawP = pathname === "/" ? "/" : pathname.replace(/\/+$/, "");
-    if (rawP.startsWith("/for/")) return;
+    if (rawP.startsWith("/for/") && isW6PersonaLandingEnabled()) return;
     const p = rawP.startsWith("/docs/") ? "/docs" : rawP,
       [t, d, og] = R[p] ?? H;
     const o = (typeof window < "u" && window.location?.origin) || BRAND_URLS.SITE_URL,
@@ -72,7 +77,7 @@ export function useLandingSeo({
     for (const [k, v] of [
       ["type", "website"],
       ["site_name", "Kumiro"],
-      ["locale", lang],
+      ["locale", OG_LOCALE[lang] ?? "en_US"],
       ["url", u],
     ] as const)
       m("property", `og:${k}`, v);
@@ -113,7 +118,7 @@ export function useLandingSeo({
     put(
       'script[type="application/ld+json"]',
       "script",
-      { type: "application/ld+json" },
+      { type: "application/ld+json", "data-kumiro-seo": "1" },
       JSON.stringify({ "@context": "https://schema.org", "@graph": g }).replace(/</g, "\\u003c"),
     );
   }, [pathname, lang]);

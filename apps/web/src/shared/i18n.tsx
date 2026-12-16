@@ -1043,7 +1043,7 @@ const VI: Dictionary = {
     solutionsHeading: "Giải pháp",
     legalHeading: "Pháp lý",
     contactLabel: "Liên hệ:",
-    statusLink: "Trạng thái",
+    statusLink: "Trạng thái hệ thống",
     dodoTagline: "Dodo Payments - Dùng thử 14 ngày - Hoàn tiền 100% trong 14 ngày",
   },
   auth: {
@@ -1920,9 +1920,38 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
-/** Saved choice first, then the browser's languages, so a vi/ja phone never needs page translation. */
+/** Extract `?lang=en|vi|ja` from a URL query string or full href. */
+export function localeFromSearch(searchOrHref: string | undefined): Locale | null {
+  if (!searchOrHref) return null;
+  const hasQuery = searchOrHref.includes("?");
+  const looksLikeBareQuery =
+    !hasQuery && (searchOrHref.includes("lang=") || searchOrHref.startsWith("&"));
+  if (!hasQuery && !looksLikeBareQuery) return null;
+  const qIdx = searchOrHref.indexOf("?");
+  const rawQuery = qIdx >= 0 ? searchOrHref.slice(qIdx + 1) : searchOrHref;
+  const hashIdx = rawQuery.indexOf("#");
+  const cleanQuery = hashIdx >= 0 ? rawQuery.slice(0, hashIdx) : rawQuery;
+  try {
+    const raw = new URLSearchParams(cleanQuery).get("lang")?.trim().toLowerCase();
+    if (raw === "en" || raw === "vi" || raw === "ja") return raw;
+  } catch {
+    // Ignore malformed query strings.
+  }
+  return null;
+}
+
+function readWindowUrlLocale(): Locale | null {
+  if (typeof window === "undefined") return null;
+  const loc = window.location as { search?: string; href?: string } | undefined;
+  if (!loc) return null;
+  return localeFromSearch(loc.search) ?? localeFromSearch(loc.href);
+}
+
+/** URL `?lang=` first, then saved choice, then the browser's languages, so a vi/ja phone never needs page translation. */
 export function initialLocale(): Locale {
   if (typeof window === "undefined") return "en";
+  const urlLocale = readWindowUrlLocale();
+  if (urlLocale) return urlLocale;
   try {
     const saved = window.localStorage.getItem("kumiro_locale");
     if (saved === "en" || saved === "vi" || saved === "ja") return saved;
@@ -1954,13 +1983,31 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       } catch {
         // Memory-only when storage is unavailable.
       }
-      document.documentElement.lang = next;
+      if (document.documentElement) {
+        document.documentElement.lang = next;
+      }
     }
   };
 
   useEffect(() => {
-    document.documentElement.lang = locale;
+    if (document.documentElement) {
+      document.documentElement.lang = locale;
+    }
   }, [locale]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+      return;
+    }
+    const syncFromUrl = () => {
+      const urlLocale = readWindowUrlLocale();
+      if (urlLocale) {
+        setLocaleState(urlLocale);
+      }
+    };
+    window.addEventListener("popstate", syncFromUrl);
+    return () => window.removeEventListener("popstate", syncFromUrl);
+  }, []);
 
   const value = useMemo<I18nContextValue>(
     () => ({ locale, setLocale, t: DICTIONARIES[locale] }),

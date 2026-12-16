@@ -96,6 +96,12 @@ export const SHOW_MOCK_HINTS: boolean = import.meta.env.VITE_MOCK_HINTS === "tru
 /** Email one-time-code sign-in. Off until the backend ships it (EMAIL_AUTH_ENABLED). */
 export const EMAIL_AUTH_ENABLED: boolean = import.meta.env.VITE_EMAIL_AUTH === "true";
 
+/** Public self-serve signup toggle (defaults to true unless explicitly set to "0" or "false"). */
+export function isSignupEnabled(): boolean {
+  const raw = (import.meta.env.VITE_ENABLE_SIGNUP ?? "").trim().toLowerCase();
+  return raw !== "0" && raw !== "false";
+}
+
 export const PRICING_NUMBERS = {
   proMonthlyUsd: 8,
   proYearlyUsd: 80,

@@ -10,19 +10,19 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 
 ## Flag hiện có (V6–V8)
 
-| Flag                         | Phạm vi              | Mặc định Prod                | Mô tả                                                                                                                                     |
-| ---------------------------- | -------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `V7_GATEWAY_ENABLED`         | API Worker & RoomDO  | `"0"`                        | Bật Universal Gateway (Bot PAT, delivery receipts, presence, SSE, push targets, hosted runner BYOK, chat bridges, ops/specialist routes). |
-| `V7_DAILY_SUMMARIES_ENABLED` | API Worker / Cron    | `"0"`                        | Bật sinh tóm tắt phòng tự động hằng ngày.                                                                                                 |
-| `OAUTH_ENABLED`              | API Worker           | `"1"` (sau triển khai OAuth) | Cho phép đăng nhập GitHub/Google OAuth và cấp pending login workspace.                                                                    |
-| `EMAIL_OTP_ENABLED`          | API Worker           | `"0"`                        | Cho phép gửi mã xác thực OTP qua email (tắt khi chưa cấu hình nhà cung cấp email gửi đi).                                                 |
-| `BILLING_ENABLED`            | API Worker           | `"1"`                        | Bật luồng thanh toán và webhook Dodo Merchant of Record.                                                                                  |
-| `PRICING_PUBLIC`             | API Worker           | `"1"`                        | Công khai bảng giá Free / Pro `$8/$80` / Team `$20/$200`.                                                                                 |
-| `BILLING_OVERAGE_ENABLED`    | API Worker           | `"0"`                        | Cho phép tính phí vượt hạn mức (chỉ mở sau khi owner duyệt Phần D-3).                                                                     |
-| `LOCAL_FIXTURE_ENABLED`      | API Worker           | `"0"`                        | Bật endpoint bootstrap fixture cục bộ (`/local/product-fixture`); luôn TẮT trên staging và prod.                                          |
-| `VITE_V7_UI_ENABLED`         | Console (`apps/web`) | `"0"`                        | Bật giao diện Studio V7 (`Connect`, `Room`, `Artifacts`) tại `/app/rooms/*`.                                                              |
-| `VITE_ENABLE_SIGNUP`         | Landing / Web build  | `"false"`                    | Cho phép mở CTA đăng ký công khai trên trang landing.                                                                                     |
-| `VITE_EMAIL_AUTH`            | Console (`apps/web`) | `"false"`                    | Hiện form đăng nhập Email OTP trên Console UI.                                                                                            |
+| Flag                         | Phạm vi              | Mặc định Prod                | Mô tả                                                                                                                                              |
+| ---------------------------- | -------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `V7_GATEWAY_ENABLED`         | API Worker & RoomDO  | `"0"`                        | Bật Universal Gateway (Bot PAT, delivery receipts, presence, SSE, push targets, hosted runner BYOK, chat bridges, ops/specialist routes).          |
+| `V7_DAILY_SUMMARIES_ENABLED` | API Worker / Cron    | `"0"`                        | Bật sinh tóm tắt phòng tự động hằng ngày.                                                                                                          |
+| `OAUTH_ENABLED`              | API Worker           | `"1"` (sau triển khai OAuth) | Cho phép đăng nhập GitHub/Google OAuth và cấp pending login workspace.                                                                             |
+| `EMAIL_OTP_ENABLED`          | API Worker           | `"0"`                        | Cho phép gửi mã xác thực OTP qua email (tắt khi chưa cấu hình nhà cung cấp email gửi đi).                                                          |
+| `BILLING_ENABLED`            | API Worker           | `"1"`                        | Bật luồng thanh toán và webhook Dodo Merchant of Record.                                                                                           |
+| `PRICING_PUBLIC`             | API Worker           | `"1"`                        | Công khai bảng giá Free / Pro `$8/$80` / Team `$20/$200`.                                                                                          |
+| `BILLING_OVERAGE_ENABLED`    | API Worker           | `"0"`                        | Cho phép tính phí vượt hạn mức (chỉ mở sau khi owner duyệt Phần D-3).                                                                              |
+| `LOCAL_FIXTURE_ENABLED`      | API Worker           | `"0"`                        | Bật endpoint bootstrap fixture cục bộ (`/local/product-fixture`); luôn TẮT trên staging và prod.                                                   |
+| `VITE_V7_UI_ENABLED`         | Console (`apps/web`) | `"0"`                        | Bật giao diện Studio V7 (`Connect`, `Room`, `Artifacts`) tại `/app/rooms/*`.                                                                       |
+| `VITE_ENABLE_SIGNUP`         | Landing / Web build  | `"false"`                    | Biến build Vite của V6/CI cho bản build landing stamped (`ci.yml`); CTA console vẫn điều hướng qua `CONSOLE_URL` khi workspace mở đăng nhập OAuth. |
+| `VITE_EMAIL_AUTH`            | Console (`apps/web`) | `"false"`                    | Hiện form đăng nhập Email OTP trên Console UI.                                                                                                     |
 
 ## Flag mới (Đợt W0)
 
@@ -54,8 +54,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W6_PACK_ONBOARDING_ENABLED`        | W6  | Web Console          | `"0"`         | Bật luồng onboarding 4 bước theo Industry Pack (`/app/onboarding-v2`) với 1-line CLI copy (FE: `VITE_W6_PACK_ONBOARDING_ENABLED`).                       |
 | `W6_PWA_PUSH_ENABLED`               | W6  | API & Web PWA        | `"0"`         | Bật Web Push (`/orgs/:orgId/pwa/*`, `/orgs/:orgId/rooms/:roomId/push/*`) và PWA manifest/SW (FE: `VITE_W6_PWA_PUSH_ENABLED`).                            |
 | `W6_PERSONA_LANDING_ENABLED`        | W6  | Web Landing          | `"0"`         | Bật 6 trang landing theo ngành (`/for/dev`..`/for/agency`) và sitemap tương ứng (FE: `VITE_W6_PERSONA_LANDING_ENABLED`).                                 |
-| `W4_PACKS_ENGINE_ENABLED`           | W4  | API & Web Console    | `"0"`         | Bật động cơ cài đặt Industry Pack từ `packs/<id>/pack.json` và chạy bước agent mẫu (`/orgs/:orgId/packs/*`).                                             |
+| `W4_PACKS_ENGINE_ENABLED`           | W4  | API & Web Console    | `"0"`         | Bật động cơ cài đặt Industry Pack từ `packs/<id>/pack.json` và chạy bước agent mẫu (`/orgs/:orgId/packs/*`, FE: `VITE_W4_PACKS_ENGINE_ENABLED`).         |
+| `VITE_W4_PACKS_ENGINE_ENABLED`      | W4  | Web Console          | `"0"`         | Bật màn hình quản lý và cài đặt Industry Pack (`/app/packs`) trong Console khi bật động cơ Pack W4.                                                      |
 | `W4_GALLERY_ENABLED`                | W4  | API & Web Console    | `"0"`         | Bật Thư viện mẫu Template Gallery trong Console (`/app/packs`, FE: `VITE_W4_GALLERY_ENABLED`).                                                           |
+| `VITE_W4_GALLERY_ENABLED`           | W4  | Web Console          | `"0"`         | Bật tab Thư viện mẫu Template Gallery trong Console `/app/packs`.                                                                                        |
 | `W4_CUSTOM_PACKS_ENABLED`           | W4  | API Worker           | `"0"`         | Bật nạp Pack tùy biến theo định dạng mở không cần sửa mã lõi (`/orgs/:orgId/packs/custom`).                                                              |
 | `W4_COMMERCE_APPROVAL_GATE_ENABLED` | W4  | API Worker           | `"0"`         | Bật cổng phê duyệt bắt buộc trước khi xuất bản sản phẩm Commerce (`publish_status` -> `published`).                                                      |
 | `W4_RESEARCH_CITATIONS_ENABLED`     | W4  | API Worker           | `"0"`         | Bật kiểm tra URL trích dẫn bắt buộc và bước kiểm chứng cho Research Pack.                                                                                |

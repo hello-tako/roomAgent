@@ -23,8 +23,8 @@
       "filename": "w8-status-375.png",
       "viewport": 375,
       "route": "/status",
-      "size_bytes": 52666,
-      "sha256": "139a14a4593225ac43fb7171c0c90dcf52f69fc0c5899c2ac901ce2d91296701"
+      "size_bytes": 53160,
+      "sha256": "791b03d75a919377269e1b5cd7c8d9ed453bbec022ac92e5229789a3f2375e29"
     },
     {
       "filename": "w8-changelog-390.png",
@@ -38,14 +38,14 @@
       "viewport": 390,
       "route": "/docs",
       "size_bytes": 65804,
-      "sha256": "c9b0baa1dcfd3f37956ab8f12d8b4370921e643a60571d94807418de28af4363"
+      "sha256": "c368d921906b38ead5f99da5c3d3b89ef2c1fcfd4bad4f2b603555039c9e6047"
     },
     {
       "filename": "w8-status-390.png",
       "viewport": 390,
       "route": "/status",
-      "size_bytes": 52772,
-      "sha256": "a5defb0e2a2ba2b37243e0ee0ab2438091a32b04131cb456c208e79b09a2842b"
+      "size_bytes": 53262,
+      "sha256": "90c2c408cd4f4322a69a1e8ea9454528e74ff3d5135bffc7b3ea302c98f23c53"
     },
     {
       "filename": "w8-changelog-430.png",
@@ -65,8 +65,8 @@
       "filename": "w8-status-430.png",
       "viewport": 430,
       "route": "/status",
-      "size_bytes": 53253,
-      "sha256": "11b5bef4d93f466155c4d06ffd99ec04e606a3c7b727b4bc9867822911b719ad"
+      "size_bytes": 55391,
+      "sha256": "f4ce9d2d89996875815a7f168e8ecc7a4242fc045a3ec0afc85862d19b743198"
     },
     {
       "filename": "w8-changelog-768.png",
@@ -86,8 +86,8 @@
       "filename": "w8-status-768.png",
       "viewport": 768,
       "route": "/status",
-      "size_bytes": 74492,
-      "sha256": "3505c683ef763fcc254d4508ae51ba2e29befb0ad24498b261c33c48cf065152"
+      "size_bytes": 76539,
+      "sha256": "beb2f7a26f7bb2c7a35c4b49f75d3dcb7e1582c9c6807abf96ce147f29caa91a"
     },
     {
       "filename": "w8-changelog-1280.png",
@@ -107,8 +107,8 @@
       "filename": "w8-status-1280.png",
       "viewport": 1280,
       "route": "/status",
-      "size_bytes": 77940,
-      "sha256": "bcff332a23cc2b3f5ff425d97826e45c16af7ec114e679c2c9afa22a2948802f"
+      "size_bytes": 73980,
+      "sha256": "3f7204642a2bcb5ab791dc291db76863cdb441988c5f076664a954eb84922903"
     }
   ]
 }

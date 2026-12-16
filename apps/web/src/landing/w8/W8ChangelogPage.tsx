@@ -39,6 +39,16 @@ export function W8ChangelogPage() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const staticBulletsByKey = new Map<string, string[]>();
+    for (const staticEntry of copy.entries) {
+      if (staticEntry.bullets.length > 0) {
+        staticBulletsByKey.set(staticEntry.id, staticEntry.bullets);
+        if (staticEntry.slug) {
+          staticBulletsByKey.set(staticEntry.slug, staticEntry.bullets);
+        }
+      }
+    }
+
     const load = async () => {
       try {
         const res = await fetch(`${BRAND_URLS.API_URL}/v1/changelog/public`, {
@@ -77,8 +87,19 @@ export function W8ChangelogPage() {
               : typeof item.date === "string"
                 ? item.date
                 : "2026-12-15";
+          const entryId = typeof item.id === "string" ? item.id : `entry-${idx}`;
+          const entrySlug = typeof item.slug === "string" ? item.slug : entryId;
+          const rawBullets = Array.isArray(item.bullets)
+            ? item.bullets.filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+            : [];
+          const bullets =
+            rawBullets.length > 0
+              ? rawBullets
+              : (staticBulletsByKey.get(entryId) ?? staticBulletsByKey.get(entrySlug) ?? []);
+
           return {
-            id: typeof item.id === "string" ? item.id : `entry-${idx}`,
+            id: entryId,
+            slug: entrySlug,
             version:
               typeof item.version_tag === "string"
                 ? item.version_tag
@@ -89,9 +110,7 @@ export function W8ChangelogPage() {
             category: normalizeCategory(item.category),
             title: localizedTitle,
             summary: localizedSummary,
-            bullets: Array.isArray(item.bullets)
-              ? item.bullets.filter((b): b is string => typeof b === "string")
-              : [],
+            bullets,
           };
         });
         setLiveEntries(normalized);
@@ -101,7 +120,7 @@ export function W8ChangelogPage() {
     };
     void load();
     return () => controller.abort();
-  }, [locale]);
+  }, [copy.entries, locale]);
 
   const entries = liveEntries ?? copy.entries;
   const isLive = liveEntries !== null;

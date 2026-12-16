@@ -43,7 +43,7 @@ Every precondition below MUST be satisfied before touching production D1, R2, or
 5. **Out-of-Band Production Secrets Provisioned:**
    - Confirm required Worker secrets are already set on `kumiro-api` via `wrangler secret put --config apps/api/wrangler.kumiro.jsonc` (never stored in `.jsonc` or git):
      - `WEBHOOK_ENCRYPTION_KEY` (>= 16 chars; required fail-closed for push targets, TOTP, connectors, public API webhooks)
-     - `DODO_PAYMENTS_API_KEY` and `DODO_WEBHOOK_SECRET` (plus `DODO_PRODUCT_*` vars when active)
+     - `DODO_PAYMENTS_API_KEY` and `DODO_PAYMENTS_WEBHOOK_KEY` (plus `DODO_PRODUCT_*` vars when active)
      - `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ADMIN_ACCESS_AUD`
      - `TURNSTILE_SECRET_KEY`, `WAITLIST_RATE_SALT`
 
@@ -66,9 +66,9 @@ node --test scripts/test-backup-d1-fts5.mjs
 
 Expected results:
 
-- `d1_preflight.py manifest`: `{"manifest": "deploy/d1/migrations.manifest.json", "result": "PASS"}` (SHA-256 verified for all 113 files `0001..0113`).
+- `d1_preflight.py manifest`: `{"manifest": "deploy/d1/migrations.manifest.json", "result": "PASS"}` (SHA-256 verified for all 114 files `0001..0114`).
 - `d1_preflight.py config`: `"result": "PASS"` (`DO_CLASSES_VALIDATED_LOCALLY`, `DO_BINDINGS_VALIDATED_LOCALLY`, `STAGING_CONFIG_ISOLATED`).
-- `d1_preflight.py plan`: `"result": "PASS"` (contiguous `0001..0113` sequence, zero duplicates or order mismatches).
+- `d1_preflight.py plan`: `"result": "PASS"` (contiguous `0001..0114` sequence, zero duplicates or order mismatches).
 
 ### 2.2. Capture D1 Time Travel Bookmark
 
@@ -142,11 +142,11 @@ Before applying W3–W8 artifact/media schema or enabling artifact routes:
 
 ---
 
-## 3. Sequential D1 Migrations (`0030..0113`)
+## 3. Sequential D1 Migrations (`0030..0114`)
 
-### 3.1. Exact Migration Range Breakdown (84 Migrations)
+### 3.1. Exact Migration Range Breakdown (85 Migrations)
 
-Base schema `0001..0029` remains untouched. Migrations `0030..0113` apply sequentially in ledger order:
+Base schema `0001..0029` remains untouched. Migrations `0030..0114` apply sequentially in ledger order:
 
 | Range        | Phase / Wave                     | Key Scope & Operational Notes                                                                                                                                                                               |
 | :----------- | :------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -158,11 +158,11 @@ Base schema `0001..0029` remains untouched. Migrations `0030..0113` apply sequen
 | `0080..0089` | Wave W4 — Industry Packs         | `0080_w4_pack_installations.sql`..`0089_w4_reserved_slot.sql` (pack installs/step runs, Creator, Commerce, Research, Support, Agency + `hub_room_id`, Education, custom manifests, indexes)                 |
 | `0090..0099` | Wave W5 — Connectors & Market    | `0090_w5_chat_connectors.sql`..`0099_w5_reserved_slot.sql` (chat connectors/events, tool connectors/sync deliveries, public API webhooks, marketplace listings/reviews/installs, indexes)                   |
 | `0100..0109` | Wave W7 — Commercial & Ent.      | `0100_w7_usage_metering.sql`..`0109_w7_reserved_slot.sql` (usage meters/overage ledger, Dodo billing v2/invoices/webhooks, 5-role RBAC/transfers, SSO/SCIM/leads, residency, admin ops, funnel, referrals)  |
-| `0110..0113` | Wave W8 — Status, Log & Emails   | `0110_w8_public_status_components.sql`, `0111_w8_changelog_entries.sql`, `0112_w8_system_email_outbox.sql`, `0113_w8_indexes.sql`                                                                           |
+| `0110..0114` | Wave W8 — Status, Log & Indexes  | `0110_w8_public_status_components.sql`, `0111_w8_changelog_entries.sql`, `0112_w8_system_email_outbox.sql`, `0113_w8_indexes.sql`, `0114_w8_cross_wave_indexes.sql`                                         |
 
 ### 3.2. Dry-Run & Pending Migration Check
 
-1. Test applying `0030..0113` on the sanitized local SQLite copy `/tmp/kumiro-prod-backup/verify-prod.sqlite` (or via `wrangler d1 migrations apply --local`) before running against remote production.
+1. Test applying `0030..0114` on the sanitized local SQLite copy `/tmp/kumiro-prod-backup/verify-prod.sqlite` (or via `wrangler d1 migrations apply --local`) before running against remote production.
 2. Inspect pending remote migrations (read-only):
 
    ```bash
@@ -205,7 +205,7 @@ Base schema `0001..0029` remains untouched. Migrations `0030..0113` apply sequen
 
    Required pass criteria:
    - `PRAGMA foreign_key_check` returns **0 rows**.
-   - `d1_migrations_total` equals **`113`**.
+   - `d1_migrations_total` equals **`114`**.
    - Core table counts (`orgs`, `rooms`, `tasks`) match pre-migration snapshot counts.
    - `room_notes_fts` `'integrity-check'` succeeds without error.
 
@@ -227,7 +227,7 @@ node scripts/check-mobile-landing-audit.mjs
 
 ### 4.1. Progressive Rollout Order (Minimum 15–30 Min Canary Window per Stage)
 
-1. **Stage 0 — Dark Launch (Baseline after Migration `0030..0113`):**
+1. **Stage 0 — Dark Launch (Baseline after Migration `0030..0114`):**
    - Keep `OAUTH_ENABLED="1"`, `BILLING_ENABLED="1"`, `PRICING_PUBLIC="1"`, `LOCAL_FIXTURE_ENABLED="0"`.
    - All `W1..W8` flags remain `"0"` (`false` on FE). Verify existing V6/V7 OAuth, billing, and room flows remain green.
 2. **Stage 1 — V7 Gateway & W1 Governance/Security Foundation:**
@@ -249,15 +249,15 @@ node scripts/check-mobile-landing-audit.mjs
 
 Do **NOT** enable any flag below during standard W8 rollout unless its corresponding decision in [`docs/decisions-pending.md`](../decisions-pending.md) has explicit owner sign-off and prerequisites verified:
 
-| Part D | Flag(s) / Setting                                                                                                         | Required Default   | Prerequisite Before Enabling                                                                      |
-| :----- | :------------------------------------------------------------------------------------------------------------------------ | :----------------- | :------------------------------------------------------------------------------------------------ |
-| **D1** | `BILLING_EXTENDED_PLANS_ENABLED`, `W7_ENTERPRISE_ENABLED`, `VITE_W7_ENTERPRISE_ENABLED`                                   | `"0"`              | Owner approval of Business/Enterprise pricing & Dodo product IDs; D6 repo-private transition      |
-| **D2** | `MARKETPLACE_REVSHARE_ENABLED` (`MARKETPLACE_DEFAULT_REVSHARE_BPS`)                                                       | `"0"` (`0` bps)    | Owner approval of creator split (`0%` vs `80/20` vs `85/15`) & Dodo MoR payout/tax compliance     |
-| **D3** | `BILLING_OVERAGE_ENABLED`                                                                                                 | `"0"`              | Owner decision on hard-cap vs opt-in overage + 60-day billing stability                           |
-| **D4** | Unapproved `W4_PACK_<NAME>_ENABLED` (`DEV`/`CREATOR`/`COMMERCE`/`RESEARCH`/`SUPPORT`/`AGENCY`/`EDUCATION`/`LOCALIZATION`) | `"0"`              | Pack QA sign-off & owner wave sequencing (`Dev -> Creator -> Commerce -> Support` first)          |
-| **D5** | `DATA_RESIDENCY_ENABLED`                                                                                                  | `"0"`              | Owner choice of DO `locationHint` + R2 jurisdiction vs D1 regional shards                         |
-| **D6** | Repository visibility (`hello-tako/roomAgent`)                                                                            | Private before B2B | Owner transition of repo to private prior to Enterprise sales activation                          |
-| **D7** | `W8_SYSTEM_EMAILS_ENABLED`, `EMAIL_OTP_ENABLED`, `VITE_EMAIL_AUTH`                                                        | `"0"` / `"false"`  | Provider choice (`EMAIL_PROVIDER` / `SYSTEM_EMAIL_PROVIDER`), sender subdomain DNS SPF/DKIM/DMARC |
+| Part D | Flag(s) / Setting                                                                                                         | Required Default   | Prerequisite Before Enabling                                                                                                                                                                                                                            |
+| :----- | :------------------------------------------------------------------------------------------------------------------------ | :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **D1** | `BILLING_EXTENDED_PLANS_ENABLED`, `W7_ENTERPRISE_ENABLED`, `VITE_W7_ENTERPRISE_ENABLED`                                   | `"0"`              | Owner approval of Business/Enterprise pricing & Dodo product IDs; D6 repo-private transition                                                                                                                                                            |
+| **D2** | `MARKETPLACE_REVSHARE_ENABLED` (`MARKETPLACE_DEFAULT_REVSHARE_BPS`)                                                       | `"0"` (`0` bps)    | Owner approval of creator split (`0%` vs `80/20` vs `85/15`) & Dodo MoR payout/tax compliance                                                                                                                                                           |
+| **D3** | `BILLING_OVERAGE_ENABLED`                                                                                                 | `"0"`              | Owner decision on hard-cap vs opt-in overage + 60-day billing stability                                                                                                                                                                                 |
+| **D4** | Unapproved `W4_PACK_<NAME>_ENABLED` (`DEV`/`CREATOR`/`COMMERCE`/`RESEARCH`/`SUPPORT`/`AGENCY`/`EDUCATION`/`LOCALIZATION`) | `"0"`              | Pack QA sign-off & owner wave sequencing (`Dev -> Creator -> Commerce -> Support` first)                                                                                                                                                                |
+| **D5** | `DATA_RESIDENCY_ENABLED`                                                                                                  | `"0"`              | Owner choice of DO `locationHint` + R2 jurisdiction vs D1 regional shards                                                                                                                                                                               |
+| **D6** | Repository visibility (`hello-tako/roomAgent`)                                                                            | Private before B2B | Owner transition of repo to private prior to Enterprise sales activation                                                                                                                                                                                |
+| **D7** | `W8_SYSTEM_EMAILS_ENABLED`, `EMAIL_OTP_ENABLED`, `VITE_EMAIL_AUTH`                                                        | `"0"` / `"false"`  | Webhook bridge secrets (`SYSTEM_EMAIL_DELIVERY_MODE="webhook"`, `SYSTEM_EMAIL_WEBHOOK_URL`, `SYSTEM_EMAIL_WEBHOOK_TOKEN`, `SYSTEM_EMAIL_FROM_DOMAIN`, `EMAIL_OTP_HMAC_SECRET`, `EMAIL_OTP_WEBHOOK_URL`, `EMAIL_OTP_WEBHOOK_TOKEN`) & DNS SPF/DKIM/DMARC |
 
 Always keep `LOCAL_FIXTURE_ENABLED="0"` and `VITE_MOCK_HINTS="false"` in staging and production.
 
@@ -299,7 +299,7 @@ Execute rollback in strict least-destructive order (`Tier 1 -> Tier 2 -> Tier 3`
      wrangler rollback --config apps/api/wrangler.kumiro.jsonc
    ```
 2. Roll back `apps/landing`, `apps/web`, and `apps/admin` deployments to the prior verified release artifacts.
-3. Because `0034_v7_v6_compat_and_hardening.sql` preserves V6 compatibility and `0050..0113` add isolated Wave tables/indexes, rolling back Worker code while leaving `0050..0113` applied is safe as long as Wave flags remain `"0"`.
+3. Because `0034_v7_v6_compat_and_hardening.sql` preserves V6 compatibility and `0050..0114` add isolated Wave tables/indexes, rolling back Worker code while leaving `0050..0114` applied is safe as long as Wave flags remain `"0"`.
 
 ### Tier 3 — D1 Time Travel Restore & `-- Rollback:` SQL Caveats
 
@@ -315,8 +315,8 @@ Execute rollback in strict least-destructive order (`Tier 1 -> Tier 2 -> Tier 3`
 
    Then execute the post-restore aggregate count + `room_notes_fts` `'integrity-check'` steps in [`docs/runbooks/d1-backup-restore.md`](d1-backup-restore.md).
 
-2. **`-- Rollback:` SQL Header Caveats (`0050..0113`):**
-   Every migration in `0050..0113` includes a `-- Rollback:` SQL header (`DROP TABLE IF EXISTS ...`, `DROP TRIGGER IF EXISTS ...`, `DROP INDEX IF EXISTS ...`). Observe these mandatory caveats before ever invoking manual SQL rollback:
+2. **`-- Rollback:` SQL Header Caveats (`0050..0114`):**
+   Every migration in `0050..0114` includes a `-- Rollback:` SQL header (`DROP TABLE IF EXISTS ...`, `DROP TRIGGER IF EXISTS ...`, `DROP INDEX IF EXISTS ...`). Observe these mandatory caveats before ever invoking manual SQL rollback:
    - **Data loss:** `-- Rollback:` `DROP TABLE` statements permanently destroy rows created in those tables after migration; always capture a fresh D1 export and Time Travel bookmark first.
    - **Ledger drift:** Manual `DROP` statements do **not** remove entries from `d1_migrations`; subsequent `wrangler d1 migrations apply` runs will see the migration as already applied unless the ledger is reconciled or Time Travel restore is used.
    - **Trigger ordering (`0052`):** `0052_w1_immutable_audit_log.sql` defines `immutable_audit_no_delete` and `immutable_audit_no_update` triggers, which MUST be dropped before `org_immutable_audit_logs` (already ordered in `0052`'s header).

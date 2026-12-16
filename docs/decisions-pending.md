@@ -67,7 +67,9 @@
   - Backend flags: `EMAIL_OTP_ENABLED="0"` (V7 OTP đăng nhập) và `W8_SYSTEM_EMAILS_ENABLED="0"` (W8-5 động cơ email hệ thống 3 ngôn ngữ `en` / `vi` / `ja` cho 5 mẫu `welcome`, `trial_expiring`, `invoice`, `member_invite`, `budget_alert`).
   - Frontend flag: `VITE_EMAIL_AUTH="false"`.
   - Lược đồ D1 (`migrations/0112_w8_system_email_outbox.sql`): bảng `w8_system_email_outbox` lưu `template_code`, `locale`, `recipient_hash` (không lưu email thô khi không cần thiết), `provider_name`, `from_domain`, `idempotency_key`, và `delivery_mode` mặc định **`'dry_run'`** (`'dry_run' | 'webhook_dispatched' | 'disabled_off' | 'failed'`).
-  - Cấu hình env hỗ trợ chuyển đổi nhà cung cấp không cần sửa logic nghiệp vụ: `EMAIL_PROVIDER` / `SYSTEM_EMAIL_PROVIDER` (`resend` | `postmark` | `cf_email` | `ses`) và `EMAIL_FROM_DOMAIN` / `SYSTEM_EMAIL_FROM_DOMAIN` (dùng tên miền giả lập `notify.kumiro.example` khi cờ tắt).
+  - Cấu hình env thực tế trong runtime (`apps/api/src/w8-status-emails.ts` & `apps/api/src/email-otp-route.ts`):
+    - Email hệ thống W8 (`W8_SYSTEM_EMAILS_ENABLED`): `SYSTEM_EMAIL_DELIVERY_MODE` (`"dry_run"` mặc định | `"webhook"`), `SYSTEM_EMAIL_WEBHOOK_URL`, `SYSTEM_EMAIL_WEBHOOK_TOKEN`, `SYSTEM_EMAIL_FROM_DOMAIN` (mặc định `mail.kumiro.example` khi thử nghiệm).
+    - Email OTP đăng nhập (`EMAIL_OTP_ENABLED`): `EMAIL_OTP_HMAC_SECRET`, `EMAIL_OTP_WEBHOOK_URL`, `EMAIL_OTP_WEBHOOK_TOKEN`.
 
 - **So sánh kỹ thuật, chi phí & vận hành các phương án:**
 
@@ -83,4 +85,4 @@
   3. **Kiểm soát an toàn & chống trùng lặp:** giữ `delivery_mode = 'dry_run'` cho tới khi secret API key của nhà cung cấp (`WRANGLER` secret ngoài git) và webhook bounce được kiểm tra thành công trên staging (`placeholder_*` / `@kumiro.example` trong test).
 
 - **Khuyến nghị cho Owner:**
-  - **Chọn Phương án 1 (Resend trên subdomain `mail.kumiro.dev`)** làm nhà cung cấp mặc định qua `SYSTEM_EMAIL_PROVIDER="resend"` / `EMAIL_PROVIDER="resend"` và `SYSTEM_EMAIL_FROM_DOMAIN="mail.kumiro.dev"` / `EMAIL_FROM_DOMAIN="mail.kumiro.dev"` để triển khai nhanh trên Cloudflare Workers với chi phí khởi điểm tối thiểu và bounce handling sẵn có. Chỉ chuyển sang **Cloudflare Email Sending** hoặc **AWS SES** khi sản lượng giao dịch vượt ngưỡng gói cơ bản.
+  - **Chọn Phương án 1 (Resend HTTP/Webhook Bridge trên subdomain `mail.kumiro.dev`)** làm đích gửi mặc định thông qua `SYSTEM_EMAIL_DELIVERY_MODE="webhook"`, `SYSTEM_EMAIL_WEBHOOK_URL`, `SYSTEM_EMAIL_WEBHOOK_TOKEN`, `SYSTEM_EMAIL_FROM_DOMAIN="mail.kumiro.dev"` (và `EMAIL_OTP_HMAC_SECRET`, `EMAIL_OTP_WEBHOOK_URL`, `EMAIL_OTP_WEBHOOK_TOKEN` cho OTP) để triển khai nhanh trên Cloudflare Workers với chi phí khởi điểm tối thiểu và bounce handling sẵn có. Chỉ chuyển bridge sang **Cloudflare Email Sending** hoặc **AWS SES** khi sản lượng giao dịch vượt ngưỡng gói cơ bản.

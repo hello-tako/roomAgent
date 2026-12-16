@@ -2,9 +2,11 @@ import { sha256Hex } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import changelogEntriesJson from "../../../docs/changelog/entries.json";
 import { applyCors, originDecision } from "../src/http-guard";
 import { registerPlatformAdmin } from "../src/platform-admin";
 import {
+  BASELINE_CHANGELOG_ENTRIES,
   SYSTEM_EMAIL_LOCALES,
   SYSTEM_EMAIL_TEMPLATES,
   escapeHtml,
@@ -1156,5 +1158,477 @@ describe("Wave 8: Public Status, Admin Incidents, Changelog & System Emails", ()
       "IDEMPOTENCY_CONFLICT",
     );
     expect(fetchCalls.length).toBe(1);
+  });
+
+  it("folds active incident severities and !dbOk onto components[] and supports PATCH /admin/w8/status/components/:slug", async () => {
+    const composedApp = new Hono<AppEnv>();
+    composedApp.use("*", async (c, next) => {
+      c.set("requestId", `req_${crypto.randomUUID().replaceAll("-", "")}`);
+      await next();
+    });
+    registerW8StatusEmailRoutes(composedApp as unknown as ApiApp);
+    registerPlatformAdmin(composedApp as unknown as Hono<AppEnv>);
+
+    const offEnv = w8Env({ W8_PUBLIC_STATUS_ENABLED: "0" });
+    const onEnv = w8Env({ W8_PUBLIC_STATUS_ENABLED: "1" });
+
+    // 1. Admin auth MUST run before feature flag on PATCH /admin/w8/status/components/:slug
+    for (const [label, jwt] of [
+      ["no jwt", undefined],
+      ["console aud jwt", consoleJwtToken],
+      ["non-admin email jwt", nonAdminJwtToken],
+    ] as const) {
+      const deniedRes = await composedApp.fetch(
+        new Request("https://placeholder-api.test/admin/w8/status/components/api-gateway", {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            ...(jwt ? { "cf-access-jwt-assertion": jwt } : {}),
+          },
+          body: JSON.stringify({ status: "maintenance" }),
+        }),
+        offEnv,
+        ctx,
+      );
+      expect(deniedRes.status, `PATCH component (${label})`).toBe(403);
+      expect((await deniedRes.json()) as { error?: string }).toEqual({ error: "Access denied" });
+    }
+
+    // If verifyPlatformAdmin throws (broken DB during admin lookup), returns 503 Operations unavailable
+    const throwingDbEnv = {
+      ...offEnv,
+      DB: {
+        prepare() {
+          throw new Error("D1 unavailable");
+        },
+      },
+    } as unknown as Env;
+    const unavailableRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/components/api-gateway", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({ status: "maintenance" }),
+      }),
+      throwingDbEnv,
+      ctx,
+    );
+    expect(unavailableRes.status).toBe(503);
+    expect((await unavailableRes.json()) as { error?: string }).toEqual({
+      error: "Operations unavailable",
+    });
+
+    // Valid platform admin with flag OFF gets 404 FEATURE_DISABLED
+    const flagOffRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/components/api-gateway", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({ status: "maintenance" }),
+      }),
+      offEnv,
+      ctx,
+    );
+    expect(flagOffRes.status).toBe(404);
+    expect(((await flagOffRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "FEATURE_DISABLED",
+    );
+
+    // 2. Validation & 404 handling on PATCH /admin/w8/status/components/:slug
+    const badSlugRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/components/INVALID_SLUG!", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({ status: "degraded" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(badSlugRes.status).toBe(400);
+
+    const badStatusRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/components/api-gateway", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({ status: "invalid_state" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(badStatusRes.status).toBe(400);
+
+    const unknownSlugRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/components/nonexistent-service", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({ status: "degraded" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(unknownSlugRes.status).toBe(404);
+
+    // Seeds default components and updates target component with sanitized display_name
+    const patchCompRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/components/agent-runtime", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({
+          status: "maintenance",
+          display_name: "Agent Runtime (ops@kumiro.example)",
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(patchCompRes.status).toBe(200);
+    const patchCompJson = (await patchCompRes.json()) as {
+      ok: boolean;
+      component: { slug: string; status: string; display_name: string; name_en: string };
+    };
+    expect(patchCompJson.ok).toBe(true);
+    expect(patchCompJson.component.slug).toBe("agent-runtime");
+    expect(patchCompJson.component.status).toBe("maintenance");
+    expect(patchCompJson.component.display_name).not.toContain("ops@kumiro.example");
+    expect(patchCompJson.component.name_en).toBe(patchCompJson.component.display_name);
+
+    // 3. Active incidents fold onto matching components[] via mapIncidentSeverityToState + worseStatus
+    const minorIncRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/incidents", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({
+          title: "Minor runtime and webhook degradation",
+          severity: "minor",
+          status: "investigating",
+          affected_components: ["agent-runtime", "webhooks-connectors"],
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(minorIncRes.status).toBe(201);
+    const minorInc = (await minorIncRes.json()) as { incident: { id: string } };
+
+    const critIncRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/admin/w8/status/incidents", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": adminJwtToken,
+        },
+        body: JSON.stringify({
+          title: "Critical webhook delivery outage",
+          severity: "critical",
+          status: "identified",
+          affected_components: ["webhooks-connectors"],
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(critIncRes.status).toBe(201);
+    const critInc = (await critIncRes.json()) as { incident: { id: string } };
+
+    const foldedRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/v1/status/public"),
+      onEnv,
+      ctx,
+    );
+    expect(foldedRes.status).toBe(200);
+    const foldedBody = (await foldedRes.json()) as {
+      overall_status: string;
+      components: Array<{ slug: string; status: string }>;
+    };
+    const bySlug = new Map(foldedBody.components.map((c) => [c.slug, c.status]));
+    // maintenance < degraded, so agent-runtime folds to degraded
+    expect(bySlug.get("agent-runtime")).toBe("degraded");
+    // minor (degraded) + critical (major_outage) folds to major_outage
+    expect(bySlug.get("webhooks-connectors")).toBe("major_outage");
+    expect(bySlug.get("api-gateway")).toBe("operational");
+    expect(foldedBody.overall_status).toBe("major_outage");
+
+    // Resolving active incidents restores underlying component states
+    for (const incId of [minorInc.incident.id, critInc.incident.id]) {
+      const resolveRes = await composedApp.fetch(
+        new Request(`https://placeholder-api.test/admin/w8/status/incidents/${incId}`, {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            "cf-access-jwt-assertion": adminJwtToken,
+          },
+          body: JSON.stringify({ status: "resolved" }),
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(resolveRes.status).toBe(200);
+    }
+
+    const restoredRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/v1/status/public"),
+      onEnv,
+      ctx,
+    );
+    expect(restoredRes.status).toBe(200);
+    const restoredBody = (await restoredRes.json()) as {
+      overall_status: string;
+      components: Array<{ slug: string; status: string }>;
+    };
+    const restoredBySlug = new Map(restoredBody.components.map((c) => [c.slug, c.status]));
+    expect(restoredBySlug.get("agent-runtime")).toBe("maintenance");
+    expect(restoredBySlug.get("webhooks-connectors")).toBe("operational");
+    expect(restoredBody.overall_status).toBe("maintenance");
+
+    // 4. When !dbOk, folds major_outage onto database-storage component and overall_status
+    const brokenStatusEnv = {
+      ...onEnv,
+      DB: {
+        prepare(sql: string) {
+          if (sql.includes("SELECT 1 AS ok")) {
+            return {
+              first: async () => ({ ok: 0 }),
+            };
+          }
+          return env.DB.prepare(sql);
+        },
+      },
+    } as unknown as Env;
+
+    const dbDownRes = await composedApp.fetch(
+      new Request("https://placeholder-api.test/v1/status/public"),
+      brokenStatusEnv,
+      ctx,
+    );
+    expect(dbDownRes.status).toBe(200);
+    const dbDownBody = (await dbDownRes.json()) as {
+      overall_status: string;
+      telemetry: { db_ok: boolean };
+      components: Array<{ slug: string; status: string }>;
+    };
+    expect(dbDownBody.telemetry.db_ok).toBe(false);
+    expect(dbDownBody.overall_status).toBe("major_outage");
+    const dbStorageComp = dbDownBody.components.find((c) => c.slug === "database-storage");
+    expect(dbStorageComp?.status).toBe("major_outage");
+  });
+
+  it("retries failed email outbox rows idempotently on healthy webhook without cross-org metadata leaks", async () => {
+    let shouldFailUpstream = true;
+    const webhookDispatches: string[] = [];
+    const mockFetcher: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+        const parsed = new URL(url);
+        if (parsed.searchParams.get("type") === "A") {
+          return Response.json({ Answer: [{ type: 1, data: "93.184.216.34" }] });
+        }
+        return Response.json({ Answer: [] });
+      }
+      webhookDispatches.push(typeof init?.body === "string" ? init.body : "");
+      if (shouldFailUpstream) {
+        return new Response("upstream failure", { status: 503 });
+      }
+      return Response.json({ accepted: true }, { status: 202 });
+    };
+
+    const app = createW8TestApp(mockFetcher);
+    const { org } = await createStudio("W8 Retry Org");
+    const { org: otherOrg } = await createStudio("W8 Retry Other Org");
+    const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+    const otherOwnerToken = await issueHumanToken(otherOrg.id, otherOrg.createdByUserId);
+
+    const webhookEnv = w8Env({
+      SYSTEM_EMAIL_DELIVERY_MODE: "webhook",
+      SYSTEM_EMAIL_WEBHOOK_URL: "https://mail-relay.kumiro.example/send",
+      SYSTEM_EMAIL_WEBHOOK_TOKEN: "placeholder_webhook_token_retry",
+    });
+
+    const retryIdempotencyValue = "placeholder_idem_w8_webhook_fail";
+
+    // 1. Initial attempt fails with 502 and records delivery_mode = 'failed'
+    const firstAttempt = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: "placeholder-retry@kumiro.example",
+          template_code: "trial_expiring",
+          locale: "en",
+          idempotency_key: retryIdempotencyValue,
+        }),
+      }),
+      webhookEnv,
+      ctx,
+    );
+    expect(firstAttempt.status).toBe(502);
+    expect(webhookDispatches.length).toBe(1);
+
+    const failedBeforeRetry = await env.DB.prepare(
+      `SELECT id, delivery_mode, error_code FROM w8_system_email_outbox WHERE idempotency_key = ?`,
+    )
+      .bind(retryIdempotencyValue)
+      .first<{ id: string; delivery_mode: string; error_code: string | null }>();
+    expect(failedBeforeRetry?.delivery_mode).toBe("failed");
+    expect(failedBeforeRetry?.error_code).toBe("WEBHOOK_HTTP_503");
+
+    // 2. Cross-org collision on a failed key returns generic 409 without leaking org_id/subject/hash
+    shouldFailUpstream = false;
+    const crossOrgAttempt = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${otherOrg.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${otherOwnerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: "placeholder-retry@kumiro.example",
+          template_code: "trial_expiring",
+          locale: "en",
+          idempotency_key: retryIdempotencyValue,
+        }),
+      }),
+      webhookEnv,
+      ctx,
+    );
+    expect(crossOrgAttempt.status).toBe(409);
+    const crossOrgText = await crossOrgAttempt.text();
+    expect(crossOrgText).not.toContain(org.id);
+    expect(crossOrgText).not.toContain(failedBeforeRetry?.id ?? "");
+    expect(webhookDispatches.length).toBe(1);
+
+    // 3. Mismatched payload on same org also returns 409 without re-dispatching
+    const mismatchAttempt = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: "placeholder-retry@kumiro.example",
+          template_code: "invoice",
+          locale: "en",
+          idempotency_key: retryIdempotencyValue,
+        }),
+      }),
+      webhookEnv,
+      ctx,
+    );
+    expect(mismatchAttempt.status).toBe(409);
+    expect(webhookDispatches.length).toBe(1);
+
+    // 4. Same org + matching payload retries the 'failed' row and transitions to 'webhook_dispatched'
+    const retryRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: "placeholder-retry@kumiro.example",
+          template_code: "trial_expiring",
+          locale: "en",
+          idempotency_key: retryIdempotencyValue,
+        }),
+      }),
+      webhookEnv,
+      ctx,
+    );
+    expect(retryRes.status).toBe(200);
+    const retryJson = (await retryRes.json()) as {
+      deduplicated: boolean;
+      email: {
+        id: string;
+        delivery_mode: string;
+        provider_name: string;
+        error_code: string | null;
+      };
+    };
+    expect(retryJson.deduplicated).toBe(false);
+    expect(retryJson.email.id).toBe(failedBeforeRetry?.id);
+    expect(retryJson.email.delivery_mode).toBe("webhook_dispatched");
+    expect(retryJson.email.provider_name).toBe("webhook_bridge");
+    expect(retryJson.email.error_code).toBeNull();
+    expect(webhookDispatches.length).toBe(2);
+
+    const rowAfterRetry = await env.DB.prepare(
+      `SELECT delivery_mode, error_code FROM w8_system_email_outbox WHERE idempotency_key = ?`,
+    )
+      .bind(retryIdempotencyValue)
+      .first<{ delivery_mode: string; error_code: string | null }>();
+    expect(rowAfterRetry?.delivery_mode).toBe("webhook_dispatched");
+    expect(rowAfterRetry?.error_code).toBeNull();
+
+    // 5. Subsequent replay after recovery is deduplicated without calling webhook again
+    const postRecoveryReplay = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/emails/v2/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          to_email: "placeholder-retry@kumiro.example",
+          template_code: "trial_expiring",
+          locale: "en",
+          idempotency_key: retryIdempotencyValue,
+        }),
+      }),
+      webhookEnv,
+      ctx,
+    );
+    expect(postRecoveryReplay.status).toBe(200);
+    const replayJson = (await postRecoveryReplay.json()) as {
+      deduplicated: boolean;
+      email: { id: string; delivery_mode: string };
+    };
+    expect(replayJson.deduplicated).toBe(true);
+    expect(replayJson.email.id).toBe(failedBeforeRetry?.id);
+    expect(replayJson.email.delivery_mode).toBe("webhook_dispatched");
+    expect(webhookDispatches.length).toBe(2);
+  });
+
+  it("derives BASELINE_CHANGELOG_ENTRIES 1:1 from docs/changelog/entries.json", () => {
+    expect(BASELINE_CHANGELOG_ENTRIES.length).toBe(changelogEntriesJson.entries.length);
+    for (const [idx, expected] of changelogEntriesJson.entries.entries()) {
+      expect(BASELINE_CHANGELOG_ENTRIES[idx]).toEqual({
+        id: expected.id,
+        slug: expected.slug,
+        version_tag: expected.version_tag,
+        category: expected.category,
+        title_en: expected.title_en,
+        title_vi: expected.title_vi,
+        title_ja: expected.title_ja,
+        summary_en: expected.summary_en,
+        summary_vi: expected.summary_vi,
+        summary_ja: expected.summary_ja,
+        pr_number: expected.pr_number,
+        published_at: expected.published_at,
+      });
+    }
   });
 });

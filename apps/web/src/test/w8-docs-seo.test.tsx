@@ -4,10 +4,19 @@ import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useLandingSeo } from "../landing/seo";
+import { syncPersonaSeoHead } from "../landing/W6PersonaPages";
+import { getW8Copy } from "../landing/w8/w8-copy";
 import { W8ChangelogPage } from "../landing/w8/W8ChangelogPage";
 import { W8DocsHubPage } from "../landing/w8/W8DocsHubPage";
 import { W8StatusPage } from "../landing/w8/W8StatusPage";
-import { I18nProvider, type Locale } from "../shared/i18n";
+import { isSignupEnabled } from "../shared/constants";
+import {
+  I18nProvider,
+  initialLocale,
+  localeFromSearch,
+  useI18n,
+  type Locale,
+} from "../shared/i18n";
 import { Host, mountHost } from "./react-host";
 
 // React DOM checks for input event support once, before mountHost installs the test DOM.
@@ -413,5 +422,278 @@ describe("W8 Docs Hub, Status, Changelog & SEO", () => {
       expect(svg).toContain("<svg");
       expect(svg).toContain("Kumiro");
     }
+  });
+
+  it("aligns fallback components with 5 backend slugs, preserves 5 component states, renders overall_status, and separates active vs resolved incidents", async () => {
+    const expectedSlugs = [
+      "api-gateway",
+      "agent-runtime",
+      "database-storage",
+      "webhooks-connectors",
+      "billing-auth",
+    ];
+    for (const loc of ["en", "vi", "ja"] as const) {
+      const copy = getW8Copy(loc).status;
+      expect(copy.fallbackComponents.map((c) => c.id)).toEqual(expectedSlugs);
+      const distinctStateLabels = new Set([
+        copy.statusLabels.operational,
+        copy.statusLabels.degraded,
+        copy.statusLabels.partial_outage,
+        copy.statusLabels.major_outage,
+        copy.statusLabels.maintenance,
+      ]);
+      expect(distinctStateLabels.size).toBe(5);
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              overall_status: "partial_outage",
+              last_health_check_at: "2026-12-16T01:30:00Z",
+              components: [
+                { slug: "api-gateway", name_en: "API Gateway", status: "operational" },
+                { slug: "agent-runtime", name_en: "Agent Runtime & Rooms", status: "degraded" },
+                {
+                  slug: "database-storage",
+                  name_en: "Database & Storage",
+                  status: "partial_outage",
+                },
+                {
+                  slug: "webhooks-connectors",
+                  name_en: "Webhooks & Connectors",
+                  status: "major_outage",
+                },
+                {
+                  slug: "billing-auth",
+                  name_en: "Authentication & Billing",
+                  status: "maintenance",
+                },
+              ],
+              active_incidents: [
+                {
+                  id: "inc-active-1",
+                  title: "Outbound webhook delivery delay",
+                  status: "identified",
+                  updates: [{ message: "Queue workers scaling in region." }],
+                },
+              ],
+              recent_incidents: [
+                {
+                  id: "inc-resolved-1",
+                  title: "Scheduled D1 index maintenance",
+                  status: "resolved",
+                  updates: [{ message: "Completed with zero data loss." }],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+
+    storageMap.set("kumiro_locale", "en");
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <MemoryRouter initialEntries={["/status"]}>
+            <W8StatusPage />
+          </MemoryRouter>
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const overallBanner = host.container
+      .all()
+      .find((n) => n.attributes["data-testid"] === "w8-overall-status");
+    expect(overallBanner).toBeDefined();
+    expect(overallBanner?.text()).toContain("Partial System Outage");
+    expect(overallBanner?.text()).toContain("Partial Outage");
+
+    const fullText = host.container.text();
+    expect(fullText).toContain("Operational");
+    expect(fullText).toContain("Degraded");
+    expect(fullText).toContain("Partial Outage");
+    expect(fullText).toContain("Major Outage");
+    expect(fullText).toContain("Maintenance");
+
+    const activeSection = host.container
+      .all()
+      .find((n) => n.attributes["data-testid"] === "w8-active-incidents");
+    const resolvedSection = host.container
+      .all()
+      .find((n) => n.attributes["data-testid"] === "w8-resolved-incidents");
+    expect(activeSection?.text()).toContain("Outbound webhook delivery delay");
+    expect(activeSection?.text()).toContain("Identified");
+    expect(activeSection?.text()).not.toContain("Scheduled D1 index maintenance");
+
+    expect(resolvedSection?.text()).toContain("Scheduled D1 index maintenance");
+    expect(resolvedSection?.text()).toContain("Resolved");
+    const resolvedCard = host.container
+      .all()
+      .find((n) => n.attributes["data-testid"] === "status-incident-inc-resolved-1");
+    expect(resolvedCard?.attributes.class).toContain("border-[var(--k-border)]");
+    expect(resolvedCard?.attributes.class).not.toContain("#fbbf2444");
+  });
+
+  it("exposes accurate MCP OAuth, room-scoped A2A card URLs, and t=/v1= webhook signature verification across en, vi, ja", () => {
+    for (const loc of ["en", "vi", "ja"] as const) {
+      const docs = getW8Copy(loc).docs;
+      const quickstarts = docs.sections.find((s) => s.id === "quickstarts");
+      const customCard = quickstarts?.items.find((i) => i.id === "qs-custom");
+      expect(customCard?.code?.code).toContain("/oauth/mcp/authorize");
+      expect(customCard?.code?.code).not.toMatch(/\/oauth\/authorize\b/);
+      expect(customCard?.code?.code).toContain(
+        "/orgs/<org_id>/rooms/<room_id>/.well-known/agent.json",
+      );
+
+      const apiSection = docs.sections.find((s) => s.id === "api-sdks");
+      const webhookCard = apiSection?.items.find((i) => i.id === "api-webhooks");
+      expect(webhookCard?.summary).toContain("X-Kumiro-Signature: t=<unix_sec>,v1=<hex>");
+      expect(webhookCard?.summary).toContain("verifyKumiroWebhookSignature");
+      expect(webhookCard?.code?.code).toContain("X-Kumiro-Signature: t=<unix_sec>,v1=<hex>");
+      expect(webhookCard?.code?.code).toContain("verifyKumiroWebhookSignature");
+    }
+  });
+
+  it("includes all 8 changelog entries across en, vi, ja and merges static localized bullets into live /v1/changelog/public entries", async () => {
+    const entriesJsonPath = resolve(__dirname, "../../../../docs/changelog/entries.json");
+    const entriesJson = JSON.parse(readFileSync(entriesJsonPath, "utf8")) as {
+      entries: Array<{ id: string; slug: string; version_tag: string }>;
+    };
+    expect(entriesJson.entries.length).toBe(8);
+    const expectedIds = entriesJson.entries.map((e) => e.id);
+
+    for (const loc of ["en", "vi", "ja"] as const) {
+      const entries = getW8Copy(loc).changelog.entries;
+      expect(entries.map((e) => e.id)).toEqual(expectedIds);
+      for (const entry of entries) {
+        expect(entry.bullets.length).toBeGreaterThan(0);
+      }
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              source: "d1",
+              entries: [
+                {
+                  id: "chg_780809f24c59a816",
+                  slug: "w4-industry-packs-gallery",
+                  version_tag: "v0.4.0",
+                  category: "feature",
+                  title_en: "Industry Packs Engine and Template Gallery",
+                  title_ja: "業種別Packエンジンとテンプレートギャラリー",
+                  summary_en: "Launched open Industry Packs.",
+                  summary_ja: "オープンIndustry Packを提供開始しました。",
+                  published_at: "2026-12-03T14:00:00.000Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+
+    storageMap.set("kumiro_locale", "ja");
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <MemoryRouter initialEntries={["/changelog"]}>
+            <W8ChangelogPage />
+          </MemoryRouter>
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const jaStaticEntry = getW8Copy("ja").changelog.entries.find(
+      (e) => e.id === "chg_780809f24c59a816",
+    );
+    expect(jaStaticEntry).toBeDefined();
+    expect(host.container.text()).toContain(jaStaticEntry!.bullets[0]);
+  });
+
+  it("maps og:locale to en_US/vi_VN/ja_JP, skips /for/:persona clobbering when enabled, detects ?lang= query param, and localizes footer.statusLink", async () => {
+    for (const [lang, expectedOgLocale] of [
+      ["en", "en_US"],
+      ["vi", "vi_VN"],
+      ["ja", "ja_JP"],
+    ] as const) {
+      await act(async () => {
+        host.root.render(<SeoHarness pathname="/docs" lang={lang} />);
+      });
+      const head = document.head as unknown as PatchedHost;
+      expect(head.querySelector('meta[property="og:locale"]')?.attributes.content).toBe(
+        expectedOgLocale,
+      );
+      expect(head.querySelector("script[data-kumiro-seo]")?.attributes["data-kumiro-seo"]).toBe(
+        "1",
+      );
+    }
+
+    // Verify /for/:persona ownership when W6_PERSONA_LANDING_ENABLED is active
+    const globalFlags = globalThis as {
+      __KUMIRO_ULTRA_FLAGS__?: Record<string, boolean>;
+    };
+    globalFlags.__KUMIRO_ULTRA_FLAGS__ = { W6_PERSONA_LANDING_ENABLED: true };
+    try {
+      syncPersonaSeoHead({
+        persona: "dev",
+        fullTitle: "Kumiro for Software Engineering Teams · Kumiro",
+        summary: "Persona summary",
+        locale: "ja",
+      });
+      await act(async () => {
+        host.root.render(<SeoHarness pathname="/for/dev" lang="en" />);
+      });
+      const head = document.head as unknown as PatchedHost;
+      expect(document.title).toBe("Kumiro for Software Engineering Teams · Kumiro");
+      expect(head.querySelector('meta[property="og:locale"]')?.attributes.content).toBe("ja_JP");
+      expect(head.querySelectorAll("script[data-kumiro-seo]").length).toBe(0);
+    } finally {
+      delete globalFlags.__KUMIRO_ULTRA_FLAGS__;
+    }
+
+    // Verify ?lang= query param detection overrides saved locale
+    expect(localeFromSearch("?lang=vi")).toBe("vi");
+    expect(localeFromSearch("https://kumiro.dev/docs?lang=ja#quickstarts")).toBe("ja");
+    expect(localeFromSearch("?lang=invalid")).toBeNull();
+
+    await remount();
+    storageMap.set("kumiro_locale", "en");
+    Object.assign(window.location, {
+      search: "?lang=vi",
+      href: "https://kumiro.dev/docs?lang=vi",
+    });
+    expect(initialLocale()).toBe("vi");
+
+    function FooterStatusProbe() {
+      const { locale, t } = useI18n();
+      return (
+        <div>
+          {locale}:{t.footer.statusLink}
+        </div>
+      );
+    }
+
+    await act(async () => {
+      host.root.render(
+        <I18nProvider>
+          <FooterStatusProbe />
+        </I18nProvider>,
+      );
+    });
+    expect(host.container.text()).toBe("vi:Trạng thái hệ thống");
+
+    const layoutSrc = readFileSync(resolve(__dirname, "../landing/LandingLayout.tsx"), "utf8");
+    expect(layoutSrc).toContain("{t.footer.statusLink}");
+    expect(isSignupEnabled()).toBe(true);
   });
 });

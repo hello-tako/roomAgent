@@ -46,7 +46,10 @@ export interface DocsHubCopy {
   sections: DocsSectionCopy[];
 }
 
-export type StatusComponentState = "operational" | "degraded" | "outage" | "unknown";
+export type StatusComponentState =
+  "operational" | "degraded" | "partial_outage" | "major_outage" | "maintenance" | "unknown";
+
+export type StatusIncidentState = "investigating" | "identified" | "monitoring" | "resolved";
 
 export interface StatusComponentFallback {
   id: string;
@@ -66,10 +69,13 @@ export interface StatusPageCopy {
   disclaimer: string;
   componentsTitle: string;
   incidentsTitle: string;
+  resolvedIncidentsTitle: string;
   noIncidentsTitle: string;
   noIncidentsBody: string;
   lastCheckedLabel: string;
+  overallStatusLabels: Record<StatusComponentState, string>;
   statusLabels: Record<StatusComponentState, string>;
+  incidentStatusLabels: Record<StatusIncidentState, string>;
   fallbackComponents: StatusComponentFallback[];
 }
 
@@ -77,6 +83,7 @@ export type ChangelogCategory = "all" | "feature" | "improvement" | "reliability
 
 export interface ChangelogEntryItem {
   id: string;
+  slug: string;
   version: string;
   date: string;
   category: Exclude<ChangelogCategory, "all">;
@@ -133,7 +140,7 @@ const QUICKSTART_SAMPLES: Record<string, DocsCodeSample> = {
     id: "custom",
     label: "REST / OAuth / A2A",
     langTag: "bash",
-    code: `# REST v1 (Bot PAT)\ncurl -H "Authorization: Bearer <bot_pat>" ${API_BASE}/v1/rooms\n# MCP OAuth: ${API_BASE}/oauth/authorize\n# A2A Card:  ${API_BASE}/.well-known/agent.json`,
+    code: `# REST v1 (Bot PAT)\ncurl -H "Authorization: Bearer <bot_pat>" ${API_BASE}/v1/rooms\n# MCP OAuth: ${API_BASE}/oauth/mcp/authorize\n# A2A Card:  ${API_BASE}/orgs/<org_id>/rooms/<room_id>/.well-known/agent.json`,
   },
 };
 
@@ -160,7 +167,7 @@ const API_SAMPLES: Record<string, DocsCodeSample> = {
     id: "webhook",
     label: "HMAC-SHA256",
     langTag: "typescript",
-    code: `// Header: X-Kumiro-Signature: sha256=<hex>\nconst payload = \`\${timestamp}.\${rawBody}\`;\n// Verify HMAC-SHA256(secret, payload) with constant-time compare`,
+    code: `import { verifyKumiroWebhookSignature } from "@kumiro/sdk";\n\n// Header: X-Kumiro-Signature: t=<unix_sec>,v1=<hex>\nconst ok = await verifyKumiroWebhookSignature(\n  process.env.KUMIRO_WEBHOOK_SECRET ?? "placeholder-webhook-secret",\n  req.headers.get("x-kumiro-signature") ?? "",\n  rawBody,\n);`,
   },
 };
 
@@ -248,7 +255,7 @@ const EN_COPY: W8CopyBundle = {
             title: "Custom Agent (REST / MCP OAuth / A2A)",
             badge: "HTTP",
             summary:
-              "Use REST /v1/* endpoints with a Bot PAT, OAuth PKCE for MCP, or A2A agent cards.",
+              "Use REST /v1/* endpoints with a Bot PAT, OAuth PKCE via /oauth/mcp/authorize, or room-scoped A2A agent cards.",
             code: QUICKSTART_SAMPLES.custom,
           },
         ],
@@ -338,7 +345,7 @@ const EN_COPY: W8CopyBundle = {
             title: "Webhooks (HMAC-SHA256)",
             badge: "SIGNED",
             summary:
-              "Every outbound webhook includes an HMAC-SHA256 signature header, replay-window timestamp, and SSRF protection blocking private IP ranges.",
+              "Outbound /v1/webhooks requests carry X-Kumiro-Signature: t=<unix_sec>,v1=<hex> over ${timestamp}.${rawBody}; verify with verifyKumiroWebhookSignature (300s replay window and SSRF protection).",
             code: API_SAMPLES.webhook,
           },
         ],
@@ -496,39 +503,65 @@ const EN_COPY: W8CopyBundle = {
     disclaimer:
       "Status reflects live automated component checks and operator-published incident records. No synthetic or extrapolated SLA percentages are displayed.",
     componentsTitle: "Core Components",
-    incidentsTitle: "Active & Recent Incidents",
+    incidentsTitle: "Active Incidents",
+    resolvedIncidentsTitle: "Recent Resolved Incidents",
     noIncidentsTitle: "No active incidents reported",
     noIncidentsBody: "No unresolved service incidents are currently listed in the public feed.",
     lastCheckedLabel: "Last checked",
+    overallStatusLabels: {
+      operational: "All Systems Operational",
+      degraded: "Degraded System Performance",
+      partial_outage: "Partial System Outage",
+      major_outage: "Major Service Outage",
+      maintenance: "Scheduled Maintenance in Progress",
+      unknown: "Live Status Unverified",
+    },
     statusLabels: {
       operational: "Operational",
       degraded: "Degraded",
-      outage: "Outage",
+      partial_outage: "Partial Outage",
+      major_outage: "Major Outage",
+      maintenance: "Maintenance",
       unknown: "Unverified",
+    },
+    incidentStatusLabels: {
+      investigating: "Investigating",
+      identified: "Identified",
+      monitoring: "Monitoring",
+      resolved: "Resolved",
     },
     fallbackComponents: [
       {
         id: "api-gateway",
         name: "API Gateway",
-        description: "REST /v1/* endpoints, authentication, and OAuth token exchange.",
+        description: "REST /v1/* endpoints, MCP & WebSocket Mesh, SSE streams, and edge routing.",
         status: "unknown",
       },
       {
-        id: "mcp-ws-mesh",
-        name: "MCP & WebSocket Mesh",
-        description: "Streamable HTTP MCP server, SSE streams, and real-time room sockets.",
+        id: "agent-runtime",
+        name: "Agent Runtime & Rooms",
+        description:
+          "Room / Task / Artifact Durable Objects, deterministic file leases, and task DAG state.",
         status: "unknown",
       },
       {
-        id: "room-durable-objects",
-        name: "Room / Task / Artifact Durable Objects",
-        description: "Deterministic file leases, task DAG state, and CRDT artifact storage.",
+        id: "database-storage",
+        name: "Database & Storage",
+        description: "Relational D1 state, CRDT artifact storage, and hash-chain audit records.",
         status: "unknown",
       },
       {
-        id: "push-queue-bridges",
-        name: "Push Queue & Bridges",
-        description: "Signed webhook dispatch, local bridge relays, and hosted runner queues.",
+        id: "webhooks-connectors",
+        name: "Webhooks & Connectors",
+        description:
+          "Push Queue & Bridges, signed webhook dispatch, and chat or tool integrations.",
+        status: "unknown",
+      },
+      {
+        id: "billing-auth",
+        name: "Authentication & Billing",
+        description:
+          "Session authentication, 2FA/TOTP, Bot PATs, OAuth token exchange, and Dodo billing.",
         status: "unknown",
       },
     ],
@@ -551,6 +584,7 @@ const EN_COPY: W8CopyBundle = {
     entries: [
       {
         id: "chg_7c5be90f6781a1a2",
+        slug: "w8-docs-v2-status-changelog",
         version: "v0.8.0",
         date: "2026-12-15",
         category: "docs",
@@ -565,6 +599,7 @@ const EN_COPY: W8CopyBundle = {
       },
       {
         id: "chg_5465f7c095b8aaf1",
+        slug: "w7-commercial-billing-team-rbac",
         version: "v0.7.0",
         date: "2026-12-12",
         category: "feature",
@@ -578,6 +613,7 @@ const EN_COPY: W8CopyBundle = {
       },
       {
         id: "chg_b68084d148bfd489",
+        slug: "w6-console-v2-pwa-personas",
         version: "v0.6.0",
         date: "2026-12-09",
         category: "improvement",
@@ -591,6 +627,7 @@ const EN_COPY: W8CopyBundle = {
       },
       {
         id: "chg_f49926d5563dd8ee",
+        slug: "w5-connectors-public-api-marketplace",
         version: "v0.5.0",
         date: "2026-12-06",
         category: "feature",
@@ -599,11 +636,40 @@ const EN_COPY: W8CopyBundle = {
           "Connected Slack, Discord, Telegram, GitHub, Linear, Jira, and Notion workflows alongside typed TypeScript and Python SDKs and community Packs.",
         bullets: [
           "Shipped @kumiro/sdk, kumiro_sdk, OpenAPI 3.1 schema discovery, and HMAC-SHA256 signed webhooks.",
-          "Added SSRF protection and replay-window timestamp verification on outbound webhooks.",
+          "Added private-network egress filtering and replay-window timestamp verification on outbound webhooks.",
+        ],
+      },
+      {
+        id: "chg_780809f24c59a816",
+        slug: "w4-industry-packs-gallery",
+        version: "v0.4.0",
+        date: "2026-12-03",
+        category: "feature",
+        title: "Industry Packs Engine and Template Gallery",
+        summary:
+          "Launched open Industry Packs across Dev, Creator, Commerce, Research, Support, Agency, Education, and Localization with one-click workspace setup.",
+        bullets: [
+          "Added declarative pack installation with role presets, artifact schemas, and mandatory approval gates.",
+          "Published custom JSON pack manifest import alongside the curated template gallery.",
+        ],
+      },
+      {
+        id: "chg_1c7fffeb4a48df88",
+        slug: "w3-crdt-rich-artifacts-threads",
+        version: "v0.3.0",
+        date: "2026-11-30",
+        category: "feature",
+        title: "Real-Time CRDT Collaboration, Rich Artifacts, and Threaded Discussions",
+        summary:
+          "Enabled shared live editing for docs, boards, code, canvas, media, and sheets with structured review approvals and password-protected share links.",
+        bullets: [
+          "Introduced conflict-free CRDT co-editing and versioned revision snapshots across six artifact types.",
+          "Added threaded room discussions and scoped external share links with expiration controls.",
         ],
       },
       {
         id: "chg_492b46e4bafea8df",
+        slug: "w2-dag-planner-cost-guard-schedules",
         version: "v0.2.0",
         date: "2026-11-26",
         category: "reliability",
@@ -613,6 +679,20 @@ const EN_COPY: W8CopyBundle = {
         bullets: [
           "Added deterministic TTL file leases and dependency-gated DAG tasks.",
           "Enforced zero self-approval on SHA-pinned GitHub squash merges.",
+        ],
+      },
+      {
+        id: "chg_594da6445bd5aa6b",
+        slug: "w1-observability-rate-limits-audit",
+        version: "v0.1.0",
+        date: "2026-11-22",
+        category: "reliability",
+        title: "Observability Telemetry, Rate Limiting, and Hash-Chained Audit Log",
+        summary:
+          "Established minute-level health metrics, configurable per-scope rate limits, immutable audit chains, and workspace privacy lifecycle controls.",
+        bullets: [
+          "Recorded minute-bucket request telemetry and latency distributions for health diagnostics.",
+          "Added SHA-256 hash-chained audit records plus self-serve workspace export and erasure.",
         ],
       },
     ],
@@ -701,7 +781,8 @@ const VI_COPY: W8CopyBundle = {
             id: "qs-custom",
             title: "Tác nhân tùy chỉnh (REST / MCP OAuth / A2A)",
             badge: "HTTP",
-            summary: "Dùng REST /v1/* với Bot PAT, OAuth PKCE cho MCP hoặc thẻ tác nhân A2A.",
+            summary:
+              "Dùng REST /v1/* với Bot PAT, OAuth PKCE qua /oauth/mcp/authorize hoặc thẻ tác nhân A2A theo từng phòng.",
             code: QUICKSTART_SAMPLES.custom,
           },
         ],
@@ -792,7 +873,7 @@ const VI_COPY: W8CopyBundle = {
             title: "Webhooks (HMAC-SHA256)",
             badge: "CHỮ KÝ SỐ",
             summary:
-              "Webhook gửi đi kèm chữ ký HMAC-SHA256, kiểm tra cửa sổ thời gian chống phát lại và chặn dải IP nội bộ (SSRF).",
+              "Webhook /v1/webhooks gửi kèm X-Kumiro-Signature: t=<unix_sec>,v1=<hex> ký trên ${timestamp}.${rawBody}; xác minh bằng verifyKumiroWebhookSignature (chống phát lại 300 giây và chặn SSRF).",
             code: API_SAMPLES.webhook,
           },
         ],
@@ -943,39 +1024,63 @@ const VI_COPY: W8CopyBundle = {
     disclaimer:
       "Trạng thái phản ánh kết quả kiểm tra thành phần trực tiếp và bản ghi sự cố do vận hành công bố, không hiển thị số liệu SLA giả lập.",
     componentsTitle: "Thành phần cốt lõi",
-    incidentsTitle: "Sự cố đang mở & gần đây",
+    incidentsTitle: "Sự cố đang mở",
+    resolvedIncidentsTitle: "Sự cố đã khắc phục gần đây",
     noIncidentsTitle: "Chưa ghi nhận sự cố đang mở",
     noIncidentsBody: "Hiện không có sự cố dịch vụ chưa xử lý nào trong nguồn công khai.",
     lastCheckedLabel: "Kiểm tra lúc",
+    overallStatusLabels: {
+      operational: "Tất cả hệ thống hoạt động bình thường",
+      degraded: "Hiệu năng hệ thống suy giảm",
+      partial_outage: "Gián đoạn hệ thống một phần",
+      major_outage: "Gián đoạn dịch vụ diện rộng",
+      maintenance: "Hệ thống đang bảo trì định kỳ",
+      unknown: "Chưa xác minh trạng thái trực tiếp",
+    },
     statusLabels: {
       operational: "Hoạt động bình thường",
       degraded: "Giảm hiệu năng",
-      outage: "Gián đoạn",
+      partial_outage: "Gián đoạn một phần",
+      major_outage: "Gián đoạn diện rộng",
+      maintenance: "Đang bảo trì",
       unknown: "Chưa xác minh",
+    },
+    incidentStatusLabels: {
+      investigating: "Đang điều tra",
+      identified: "Đã xác định nguyên nhân",
+      monitoring: "Đang theo dõi",
+      resolved: "Đã khắc phục",
     },
     fallbackComponents: [
       {
         id: "api-gateway",
-        name: "API Gateway",
-        description: "Các endpoint REST /v1/*, xác thực và trao đổi OAuth.",
+        name: "Cổng API",
+        description:
+          "Các endpoint REST /v1/*, máy chủ MCP Streamable HTTP, luồng SSE và định tuyến.",
         status: "unknown",
       },
       {
-        id: "mcp-ws-mesh",
-        name: "MCP & WebSocket Mesh",
-        description: "Máy chủ MCP Streamable HTTP, luồng SSE và WebSocket phòng.",
+        id: "agent-runtime",
+        name: "Môi trường Agent & Phòng",
+        description: "Durable Objects phòng, khóa tệp xác định và điều phối trạng thái Task DAG.",
         status: "unknown",
       },
       {
-        id: "room-durable-objects",
-        name: "Room / Task / Artifact Durable Objects",
-        description: "Khóa tệp xác định, trạng thái Task DAG và tạo phẩm CRDT.",
+        id: "database-storage",
+        name: "Cơ sở dữ liệu & Lưu trữ",
+        description: "Lưu trữ D1, tạo phẩm cộng tác CRDT và chuỗi băm nhật ký kiểm toán.",
         status: "unknown",
       },
       {
-        id: "push-queue-bridges",
-        name: "Push Queue & Bridges",
-        description: "Hàng đợi webhook có chữ ký, local bridge và hosted runner.",
+        id: "webhooks-connectors",
+        name: "Webhook & Kết nối",
+        description: "Hàng đợi webhook có chữ ký, local bridge, hosted runner và kênh tích hợp.",
+        status: "unknown",
+      },
+      {
+        id: "billing-auth",
+        name: "Xác thực & Thanh toán",
+        description: "Đăng nhập phiên, 2FA/TOTP, Bot PAT, trao đổi OAuth và thanh toán Dodo.",
         status: "unknown",
       },
     ],
@@ -997,6 +1102,7 @@ const VI_COPY: W8CopyBundle = {
     entries: [
       {
         id: "chg_7c5be90f6781a1a2",
+        slug: "w8-docs-v2-status-changelog",
         version: "v0.8.0",
         date: "2026-12-15",
         category: "docs",
@@ -1011,6 +1117,7 @@ const VI_COPY: W8CopyBundle = {
       },
       {
         id: "chg_5465f7c095b8aaf1",
+        slug: "w7-commercial-billing-team-rbac",
         version: "v0.7.0",
         date: "2026-12-12",
         category: "feature",
@@ -1024,6 +1131,7 @@ const VI_COPY: W8CopyBundle = {
       },
       {
         id: "chg_b68084d148bfd489",
+        slug: "w6-console-v2-pwa-personas",
         version: "v0.6.0",
         date: "2026-12-09",
         category: "improvement",
@@ -1037,6 +1145,7 @@ const VI_COPY: W8CopyBundle = {
       },
       {
         id: "chg_f49926d5563dd8ee",
+        slug: "w5-connectors-public-api-marketplace",
         version: "v0.5.0",
         date: "2026-12-06",
         category: "feature",
@@ -1045,11 +1154,40 @@ const VI_COPY: W8CopyBundle = {
           "Kết nối hai chiều Slack, Discord, Telegram, GitHub, Linear, Jira và Notion cùng SDK TypeScript/Python chuẩn kiểu và danh mục Pack cộng đồng.",
         bullets: [
           "Phát hành @kumiro/sdk, kumiro_sdk, đặc tả OpenAPI 3.1 và chữ ký HMAC-SHA256 cho webhook.",
-          "Bảo vệ SSRF và kiểm tra cửa sổ thời gian chống phát lại trên webhook.",
+          "Chặn dải mạng nội bộ và kiểm tra cửa sổ thời gian chống phát lại trên webhook gửi đi.",
+        ],
+      },
+      {
+        id: "chg_780809f24c59a816",
+        slug: "w4-industry-packs-gallery",
+        version: "v0.4.0",
+        date: "2026-12-03",
+        category: "feature",
+        title: "Động cơ Industry Packs & Thư viện mẫu triển khai",
+        summary:
+          "Ra mắt hệ sinh thái Industry Pack mở cho Dev, Creator, Commerce, Research, Support, Agency, Education và Localization cài đặt một chạm.",
+        bullets: [
+          "Hỗ trợ cài đặt Pack khai báo sẵn vai trò, cấu trúc tạo phẩm và cổng phê duyệt bắt buộc.",
+          "Cho phép nhập manifest JSON tùy chỉnh song song với thư viện mẫu dựng sẵn.",
+        ],
+      },
+      {
+        id: "chg_1c7fffeb4a48df88",
+        slug: "w3-crdt-rich-artifacts-threads",
+        version: "v0.3.0",
+        date: "2026-11-30",
+        category: "feature",
+        title: "Cộng tác thời gian thực CRDT, Artifact đa định dạng & Thảo luận theo luồng",
+        summary:
+          "Hỗ trợ đồng chỉnh sửa tài liệu, bảng việc, mã nguồn, canvas, media và bảng tính kèm quy trình duyệt phiên bản và liên kết chia sẻ.",
+        bullets: [
+          "Đồng bộ cộng tác CRDT không xung đột và lưu lịch sử phiên bản cho 6 loại tạo phẩm.",
+          "Bổ sung thảo luận theo luồng trong phòng và liên kết chia sẻ có mật khẩu, thời hạn.",
         ],
       },
       {
         id: "chg_492b46e4bafea8df",
+        slug: "w2-dag-planner-cost-guard-schedules",
         version: "v0.2.0",
         date: "2026-11-26",
         category: "reliability",
@@ -1059,6 +1197,20 @@ const VI_COPY: W8CopyBundle = {
         bullets: [
           "Gia cố khóa tệp TTL xác định và phụ thuộc Task DAG.",
           "Áp dụng quy tắc cấm tự phê duyệt khi gộp PR gắn commit SHA.",
+        ],
+      },
+      {
+        id: "chg_594da6445bd5aa6b",
+        slug: "w1-observability-rate-limits-audit",
+        version: "v0.1.0",
+        date: "2026-11-22",
+        category: "reliability",
+        title: "Giám sát Telemetry, Giới hạn tốc độ & Nhật ký kiểm toán chuỗi băm",
+        summary:
+          "Thiết lập số liệu sức khỏe hệ thống theo phút, giới hạn tốc độ theo phạm vi, nhật ký kiểm toán bất biến và quản lý vòng đời dữ liệu.",
+        bullets: [
+          "Ghi nhận số liệu yêu cầu và phân phối độ trễ theo phút phục vụ chẩn đoán vận hành.",
+          "Bổ sung chuỗi băm kiểm toán SHA-256 cùng quy trình tự xuất và xóa dữ liệu.",
         ],
       },
     ],
@@ -1144,7 +1296,8 @@ const JA_COPY: W8CopyBundle = {
             id: "qs-custom",
             title: "カスタムエージェント (REST / MCP OAuth / A2A)",
             badge: "HTTP",
-            summary: "Bot PAT を使った REST /v1/*、MCP OAuth PKCE、または A2A カードに対応します。",
+            summary:
+              "Bot PAT を使った REST /v1/*、/oauth/mcp/authorize の MCP OAuth PKCE、またはルーム単位の A2A カードに対応します。",
             code: QUICKSTART_SAMPLES.custom,
           },
         ],
@@ -1234,7 +1387,7 @@ const JA_COPY: W8CopyBundle = {
             title: "Webhooks (HMAC-SHA256)",
             badge: "署名検証",
             summary:
-              "HMAC-SHA256 署名ヘッダー、リプレイ防止タイムスタンプ検証、プライベート IP を遮断する SSRF 対策を備えています。",
+              "/v1/webhooks 配信には ${timestamp}.${rawBody} を署名した X-Kumiro-Signature: t=<unix_sec>,v1=<hex> が付与され、verifyKumiroWebhookSignature で検証できます（300秒リプレイ防止・SSRF対策）。",
             code: API_SAMPLES.webhook,
           },
         ],
@@ -1384,39 +1537,62 @@ const JA_COPY: W8CopyBundle = {
     disclaimer:
       "本ページはライブコンポーネントチェックと運用公開インシデントのみを表示します。架空の稼働率 SLA 数値は表示しません。",
     componentsTitle: "主要コンポーネント",
-    incidentsTitle: "発生中・最近のインシデント",
+    incidentsTitle: "発生中のインシデント",
+    resolvedIncidentsTitle: "最近解決したインシデント",
     noIncidentsTitle: "発生中のインシデントはありません",
     noIncidentsBody: "現在、公開フィードに未解決のサービスインシデントは報告されていません。",
     lastCheckedLabel: "最終確認",
+    overallStatusLabels: {
+      operational: "すべてのシステムは正常に稼働しています",
+      degraded: "一部システムでパフォーマンスが低下しています",
+      partial_outage: "一部システムで障害が発生しています",
+      major_outage: "大規模なサービス障害が発生しています",
+      maintenance: "定期メンテナンスを実施中です",
+      unknown: "ライブ稼働状況は未確認です",
+    },
     statusLabels: {
       operational: "正常稼働",
-      degraded: "一部低下",
-      outage: "障害発生",
+      degraded: "パフォーマンス低下",
+      partial_outage: "一部障害",
+      major_outage: "大規模障害",
+      maintenance: "メンテナンス中",
       unknown: "未確認",
+    },
+    incidentStatusLabels: {
+      investigating: "調査中",
+      identified: "原因特定済み",
+      monitoring: "監視中",
+      resolved: "解決済み",
     },
     fallbackComponents: [
       {
         id: "api-gateway",
-        name: "API Gateway",
-        description: "REST /v1/* エンドポイント、認証、OAuth トークン交換。",
+        name: "API ゲートウェイ",
+        description: "REST /v1/* エンドポイント、Streamable HTTP MCP、SSE、エッジルーティング。",
         status: "unknown",
       },
       {
-        id: "mcp-ws-mesh",
-        name: "MCP & WebSocket Mesh",
-        description: "Streamable HTTP MCP サーバー、SSE、リアルタイムソケット。",
+        id: "agent-runtime",
+        name: "エージェント実行環境",
+        description: "ルーム Durable Objects、決定論的ファイルリース、Task DAG 実行制御。",
         status: "unknown",
       },
       {
-        id: "room-durable-objects",
-        name: "Room / Task / Artifact Durable Objects",
-        description: "決定論的ファイルリース、Task DAG、CRDT 成果物ストレージ。",
+        id: "database-storage",
+        name: "データベースとストレージ",
+        description: "D1 永続ストレージ、CRDT 成果物スナップショット、ハッシュチェーン監査記録。",
         status: "unknown",
       },
       {
-        id: "push-queue-bridges",
-        name: "Push Queue & Bridges",
-        description: "署名付き Webhook 配信、ローカルブリッジ、ホステッドランナー。",
+        id: "webhooks-connectors",
+        name: "Webhook・コネクタ",
+        description: "署名付き Webhook 配信キュー、ローカルブリッジ、チャット・ツール連携。",
+        status: "unknown",
+      },
+      {
+        id: "billing-auth",
+        name: "認証・課金",
+        description: "セッション認証、2FA/TOTP、Bot PAT、OAuth 交換、Dodo 課金連携。",
         status: "unknown",
       },
     ],
@@ -1438,6 +1614,7 @@ const JA_COPY: W8CopyBundle = {
     entries: [
       {
         id: "chg_7c5be90f6781a1a2",
+        slug: "w8-docs-v2-status-changelog",
         version: "v0.8.0",
         date: "2026-12-15",
         category: "docs",
@@ -1452,6 +1629,7 @@ const JA_COPY: W8CopyBundle = {
       },
       {
         id: "chg_5465f7c095b8aaf1",
+        slug: "w7-commercial-billing-team-rbac",
         version: "v0.7.0",
         date: "2026-12-12",
         category: "feature",
@@ -1465,6 +1643,7 @@ const JA_COPY: W8CopyBundle = {
       },
       {
         id: "chg_b68084d148bfd489",
+        slug: "w6-console-v2-pwa-personas",
         version: "v0.6.0",
         date: "2026-12-09",
         category: "improvement",
@@ -1478,6 +1657,7 @@ const JA_COPY: W8CopyBundle = {
       },
       {
         id: "chg_f49926d5563dd8ee",
+        slug: "w5-connectors-public-api-marketplace",
         version: "v0.5.0",
         date: "2026-12-06",
         category: "feature",
@@ -1486,11 +1666,40 @@ const JA_COPY: W8CopyBundle = {
           "Slack・Discord・Telegram・GitHub・Linear・Jira・Notion連携と、型付きTypeScript/Python SDKおよびコミュニティPackを公開しました。",
         bullets: [
           "@kumiro/sdk、kumiro_sdk、OpenAPI 3.1 スキーマ、HMAC-SHA256 Webhook 検証をリリース。",
-          "送信 Webhook に SSRF 保護とリプレイ防止タイムスタンプ検証を追加。",
+          "送信 Webhook にプライベートネットワーク遮断とリプレイ防止タイムスタンプ検証を追加。",
+        ],
+      },
+      {
+        id: "chg_780809f24c59a816",
+        slug: "w4-industry-packs-gallery",
+        version: "v0.4.0",
+        date: "2026-12-03",
+        category: "feature",
+        title: "業種別Packエンジンとテンプレートギャラリー",
+        summary:
+          "開発・クリエイター・コマース・リサーチ・サポート・代理店・教育・ローカライズ向けのオープンIndustry Packを提供開始しました。",
+        bullets: [
+          "推奨ロール、成果物スキーマ、必須承認ゲートを備えた宣言型 Pack 導入を追加。",
+          "キュレーション済みテンプレートギャラリーとカスタム JSON Pack インポートを公開。",
+        ],
+      },
+      {
+        id: "chg_1c7fffeb4a48df88",
+        slug: "w3-crdt-rich-artifacts-threads",
+        version: "v0.3.0",
+        date: "2026-11-30",
+        category: "feature",
+        title: "リアルタイムCRDT共同編集・リッチアーティファクト・スレッド議論",
+        summary:
+          "ドキュメント・ボード・コード・キャンバス・メディア・シートの共同編集とレビュー承認、共有リンク機能を追加しました。",
+        bullets: [
+          "6種類の成果物に対する競合なしの CRDT 共同編集と世代スナップショットを実装。",
+          "スレッド形式のルーム議論および有効期限・パスワード付き共有リンクを追加。",
         ],
       },
       {
         id: "chg_492b46e4bafea8df",
+        slug: "w2-dag-planner-cost-guard-schedules",
         version: "v0.2.0",
         date: "2026-11-26",
         category: "reliability",
@@ -1500,6 +1709,20 @@ const JA_COPY: W8CopyBundle = {
         bullets: [
           "決定論的ファイルリースと依存関係ゲート付き Task DAG を導入。",
           "SHA 固定 GitHub スカッシュマージでの自己承認禁止を強制。",
+        ],
+      },
+      {
+        id: "chg_594da6445bd5aa6b",
+        slug: "w1-observability-rate-limits-audit",
+        version: "v0.1.0",
+        date: "2026-11-22",
+        category: "reliability",
+        title: "可観測性テレメトリ・レート制限・ハッシュチェーン監査ログ",
+        summary:
+          "分単位のヘルスメトリクス、スコープ別レート制限、改ざん検知可能な監査ログ、プライバシーライフサイクル管理を整備しました。",
+        bullets: [
+          "分単位のリクエスト統計およびレイテンシ分布テレメトリを記録。",
+          "SHA-256 ハッシュチェーン監査ログとワークスペースのエクスポート・消去機能を追加。",
         ],
       },
     ],

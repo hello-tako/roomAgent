@@ -1,9 +1,17 @@
-import { Activity, AlertCircle, CheckCircle2, HelpCircle, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  HelpCircle,
+  RefreshCw,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { BRAND_URLS } from "../../shared/constants";
 import { useI18n } from "../../shared/i18n";
 import { Badge } from "../../shared/ui";
-import { getW8Copy, type StatusComponentState } from "./w8-copy";
+import { getW8Copy, type StatusComponentState, type StatusIncidentState } from "./w8-copy";
 
 export interface PublicStatusComponent {
   id: string;
@@ -15,57 +23,125 @@ export interface PublicStatusComponent {
 export interface PublicStatusIncident {
   id: string;
   title: string;
-  status: string;
+  status: StatusIncidentState;
   summary: string;
   updatedAt?: string;
 }
 
-function normalizeState(raw: unknown): StatusComponentState {
+const STATE_SEVERITY_RANK: Record<StatusComponentState, number> = {
+  unknown: -1,
+  operational: 0,
+  maintenance: 1,
+  degraded: 2,
+  partial_outage: 3,
+  major_outage: 4,
+};
+
+export function normalizeState(raw: unknown): StatusComponentState {
   const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (val === "operational" || val === "ok" || val === "healthy" || val === "up") {
     return "operational";
   }
-  if (
-    val === "degraded" ||
-    val === "partial_outage" ||
-    val === "maintenance" ||
-    val === "warning"
-  ) {
+  if (val === "maintenance" || val === "scheduled_maintenance") {
+    return "maintenance";
+  }
+  if (val === "degraded" || val === "warning") {
     return "degraded";
   }
-  if (val === "outage" || val === "major_outage" || val === "down" || val === "critical") {
-    return "outage";
+  if (val === "partial_outage") {
+    return "partial_outage";
+  }
+  if (val === "major_outage" || val === "outage" || val === "down" || val === "critical") {
+    return "major_outage";
   }
   return "unknown";
 }
 
-function toneForState(state: StatusComponentState): "success" | "warning" | "danger" | "neutral" {
+export function normalizeIncidentState(
+  raw: unknown,
+  fallback: StatusIncidentState = "investigating",
+): StatusIncidentState {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "resolved" || val === "completed" || val === "fixed") {
+    return "resolved";
+  }
+  if (val === "monitoring") {
+    return "monitoring";
+  }
+  if (val === "identified") {
+    return "identified";
+  }
+  if (val === "investigating") {
+    return "investigating";
+  }
+  return fallback;
+}
+
+export function toneForState(
+  state: StatusComponentState,
+): "success" | "violet" | "warning" | "danger" | "neutral" {
   switch (state) {
     case "operational":
       return "success";
+    case "maintenance":
+      return "violet";
     case "degraded":
+    case "partial_outage":
       return "warning";
-    case "outage":
+    case "major_outage":
       return "danger";
     default:
       return "neutral";
   }
 }
 
+function deriveOverallStatus(
+  rawOverall: unknown,
+  components: PublicStatusComponent[],
+  incidents: PublicStatusIncident[],
+): StatusComponentState {
+  const explicit = normalizeState(rawOverall);
+  if (explicit !== "unknown") {
+    return explicit;
+  }
+  let worst: StatusComponentState = "operational";
+  for (const comp of components) {
+    if (STATE_SEVERITY_RANK[comp.status] > STATE_SEVERITY_RANK[worst]) {
+      worst = comp.status;
+    }
+  }
+  if (worst === "operational" && incidents.some((inc) => inc.status !== "resolved")) {
+    return "degraded";
+  }
+  return worst;
+}
+
 function StateIcon({ state }: { state: StatusComponentState }) {
   if (state === "operational") {
-    return <CheckCircle2 className="h-4 w-4 text-[var(--k-success)]" aria-hidden="true" />;
+    return <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--k-success)]" aria-hidden="true" />;
   }
-  if (state === "degraded" || state === "outage") {
-    return <AlertCircle className="h-4 w-4 text-[var(--k-warning)]" aria-hidden="true" />;
+  if (state === "maintenance") {
+    return <Activity className="h-4 w-4 shrink-0 text-[var(--k-violet)]" aria-hidden="true" />;
   }
-  return <HelpCircle className="h-4 w-4 text-[var(--k-text-muted)]" aria-hidden="true" />;
+  if (state === "degraded") {
+    return <AlertCircle className="h-4 w-4 shrink-0 text-[var(--k-warning)]" aria-hidden="true" />;
+  }
+  if (state === "partial_outage") {
+    return (
+      <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--k-warning)]" aria-hidden="true" />
+    );
+  }
+  if (state === "major_outage") {
+    return <XCircle className="h-4 w-4 shrink-0 text-[var(--k-danger)]" aria-hidden="true" />;
+  }
+  return <HelpCircle className="h-4 w-4 shrink-0 text-[var(--k-text-muted)]" aria-hidden="true" />;
 }
 
 export function W8StatusPage() {
   const { locale } = useI18n();
   const copy = getW8Copy(locale).status;
 
+  const [overallStatus, setOverallStatus] = useState<StatusComponentState>("unknown");
   const [components, setComponents] = useState<PublicStatusComponent[]>(copy.fallbackComponents);
   const [incidents, setIncidents] = useState<PublicStatusIncident[]>([]);
   const [isLive, setIsLive] = useState(false);
@@ -75,6 +151,7 @@ export function W8StatusPage() {
   useEffect(() => {
     if (!isLive) {
       setComponents(copy.fallbackComponents);
+      setOverallStatus("unknown");
     }
   }, [copy.fallbackComponents, isLive]);
 
@@ -89,11 +166,13 @@ export function W8StatusPage() {
         });
         if (!res.ok) {
           setIsLive(false);
+          setOverallStatus("unknown");
           setComponents(copy.fallbackComponents);
           setIncidents([]);
           return;
         }
         const raw = (await res.json()) as {
+          overall_status?: string;
           components?: Array<{
             id?: string;
             slug?: string;
@@ -150,16 +229,8 @@ export function W8StatusPage() {
               }))
             : copy.fallbackComponents.map((c) => ({ ...c, status: "operational" }));
 
-        const combinedIncidents = [
-          ...(Array.isArray(raw.incidents) ? raw.incidents : []),
-          ...(Array.isArray(raw.active_incidents) ? raw.active_incidents : []),
-          ...(Array.isArray(raw.recent_incidents) ? raw.recent_incidents : []),
-        ];
-
-        const seenInc = new Set<string>();
-        const nextIncidents: PublicStatusIncident[] = [];
-        for (let idx = 0; idx < combinedIncidents.length; idx += 1) {
-          const inc = combinedIncidents[idx] as {
+        type RawIncidentEntry = {
+          rawInc: {
             id?: string;
             title?: string;
             status?: string;
@@ -168,30 +239,62 @@ export function W8StatusPage() {
             updated_at?: string;
             updates?: Array<{ message?: string }>;
           };
-          const id = inc.id ?? `inc-${idx}`;
+          fallbackStatus: StatusIncidentState;
+        };
+
+        const combinedIncidents: RawIncidentEntry[] = [
+          ...(Array.isArray(raw.incidents)
+            ? raw.incidents.map((rawInc) => ({
+                rawInc,
+                fallbackStatus: "investigating" as const,
+              }))
+            : []),
+          ...(Array.isArray(raw.active_incidents)
+            ? raw.active_incidents.map((rawInc) => ({
+                rawInc,
+                fallbackStatus: "investigating" as const,
+              }))
+            : []),
+          ...(Array.isArray(raw.recent_incidents)
+            ? raw.recent_incidents.map((rawInc) => ({
+                rawInc,
+                fallbackStatus: "resolved" as const,
+              }))
+            : []),
+        ];
+
+        const seenInc = new Set<string>();
+        const nextIncidents: PublicStatusIncident[] = [];
+        for (let idx = 0; idx < combinedIncidents.length; idx += 1) {
+          const entry = combinedIncidents[idx];
+          if (!entry) continue;
+          const { rawInc, fallbackStatus } = entry;
+          const id = rawInc.id ?? `inc-${idx}`;
           if (seenInc.has(id)) continue;
           seenInc.add(id);
           const latestUpdate =
-            Array.isArray(inc.updates) && inc.updates.length > 0
-              ? inc.updates[inc.updates.length - 1]?.message
+            Array.isArray(rawInc.updates) && rawInc.updates.length > 0
+              ? rawInc.updates[rawInc.updates.length - 1]?.message
               : undefined;
           nextIncidents.push({
             id,
-            title: inc.title ?? "Service Incident",
-            status: inc.status ?? "investigating",
-            summary: inc.summary ?? inc.message ?? latestUpdate ?? "",
-            updatedAt: inc.updated_at,
+            title: rawInc.title ?? "Service Incident",
+            status: normalizeIncidentState(rawInc.status, fallbackStatus),
+            summary: rawInc.summary ?? rawInc.message ?? latestUpdate ?? "",
+            updatedAt: rawInc.updated_at,
           });
         }
 
         setComponents(nextComponents);
         setIncidents(nextIncidents);
+        setOverallStatus(deriveOverallStatus(raw.overall_status, nextComponents, nextIncidents));
         setIsLive(true);
         setLastChecked(
           raw.last_health_check_at ?? raw.updated_at ?? raw.checked_at ?? new Date().toISOString(),
         );
       } catch {
         setIsLive(false);
+        setOverallStatus("unknown");
         setComponents(copy.fallbackComponents);
         setIncidents([]);
       } finally {
@@ -206,6 +309,15 @@ export function W8StatusPage() {
     void loadStatus(controller.signal);
     return () => controller.abort();
   }, [loadStatus]);
+
+  const activeIncidents = useMemo(
+    () => incidents.filter((inc) => inc.status !== "resolved"),
+    [incidents],
+  );
+  const resolvedIncidents = useMemo(
+    () => incidents.filter((inc) => inc.status === "resolved"),
+    [incidents],
+  );
 
   return (
     <div className="overflow-x-clip">
@@ -239,6 +351,19 @@ export function W8StatusPage() {
           <p className="max-w-2xl text-[15px] leading-relaxed text-[var(--k-text-secondary)]">
             {copy.subtitle}
           </p>
+
+          <div
+            data-testid="w8-overall-status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-5 py-4"
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <StateIcon state={overallStatus} />
+              <span className="min-w-0 text-[15.5px] font-semibold text-[var(--k-text)]">
+                {copy.overallStatusLabels[overallStatus]}
+              </span>
+            </div>
+            <Badge tone={toneForState(overallStatus)}>{copy.statusLabels[overallStatus]}</Badge>
+          </div>
 
           <div
             data-testid="w8-status-source"
@@ -290,14 +415,18 @@ export function W8StatusPage() {
           </div>
         </section>
 
-        <section aria-labelledby="w8-status-incidents" className="mt-10 space-y-4">
+        <section
+          aria-labelledby="w8-status-incidents"
+          data-testid="w8-active-incidents"
+          className="mt-10 space-y-4"
+        >
           <h2
             id="w8-status-incidents"
             className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
           >
             {copy.incidentsTitle}
           </h2>
-          {incidents.length === 0 ? (
+          {activeIncidents.length === 0 ? (
             <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5">
               <div className="text-[14.5px] font-semibold text-[var(--k-text)]">
                 {copy.noIncidentsTitle}
@@ -308,16 +437,17 @@ export function W8StatusPage() {
             </div>
           ) : (
             <div className="space-y-3">
-              {incidents.map((inc) => (
+              {activeIncidents.map((inc) => (
                 <article
                   key={inc.id}
+                  data-testid={`status-incident-${inc.id}`}
                   className="rounded-2xl border border-[#fbbf2444] bg-[var(--k-surface)] p-5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-[15.5px] font-semibold text-[var(--k-text)]">
                       {inc.title}
                     </h3>
-                    <Badge tone="warning">{inc.status}</Badge>
+                    <Badge tone="warning">{copy.incidentStatusLabels[inc.status]}</Badge>
                   </div>
                   {inc.summary && (
                     <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
@@ -334,6 +464,47 @@ export function W8StatusPage() {
             </div>
           )}
         </section>
+
+        {resolvedIncidents.length > 0 && (
+          <section
+            aria-labelledby="w8-status-resolved-incidents"
+            data-testid="w8-resolved-incidents"
+            className="mt-10 space-y-4"
+          >
+            <h2
+              id="w8-status-resolved-incidents"
+              className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+            >
+              {copy.resolvedIncidentsTitle}
+            </h2>
+            <div className="space-y-3">
+              {resolvedIncidents.map((inc) => (
+                <article
+                  key={inc.id}
+                  data-testid={`status-incident-${inc.id}`}
+                  className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[15.5px] font-semibold text-[var(--k-text)]">
+                      {inc.title}
+                    </h3>
+                    <Badge tone="success">{copy.incidentStatusLabels.resolved}</Badge>
+                  </div>
+                  {inc.summary && (
+                    <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                      {inc.summary}
+                    </p>
+                  )}
+                  {inc.updatedAt && (
+                    <div className="mt-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                      {inc.updatedAt}
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
 
         <p className="mt-10 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
           {copy.disclaimer}

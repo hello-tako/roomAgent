@@ -777,8 +777,8 @@ class W8PopulatedDatabaseMigrationTests(unittest.TestCase):
     def test_w8_migrations_preserve_prior_data_and_enforce_constraints(self):
         with database() as db:
             pre_w8 = [m for m in MIGRATIONS if int(m.name[:4]) <= 109]
-            w8 = [m for m in MIGRATIONS if 110 <= int(m.name[:4]) <= 113]
-            self.assertEqual(len(w8), 4)
+            w8 = [m for m in MIGRATIONS if 110 <= int(m.name[:4]) <= 114]
+            self.assertEqual(len(w8), 5)
             historical = [m for m in pre_w8 if int(m.name[:4]) <= 10]
             upgrades = [m for m in pre_w8 if int(m.name[:4]) > 10]
             apply(db, historical)

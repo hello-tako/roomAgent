@@ -1,5 +1,6 @@
 import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import changelogEntriesJson from "../../../docs/changelog/entries.json";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
@@ -199,144 +200,23 @@ const DEFAULT_CORE_COMPONENTS: ReadonlyArray<{
   },
 ];
 
-const BASELINE_CHANGELOG_ENTRIES: ReadonlyArray<ChangelogRow> = [
-  {
-    id: "chg_7c5be90f6781a1a2",
-    slug: "w8-docs-v2-status-changelog",
-    version_tag: "v0.8.0",
-    category: "docs",
-    pr_number: 803,
-    published_at: "2026-12-15T18:00:00.000Z",
-    title_en: "Trilingual Docs Hub, Public Status Page, and Changelog Pipeline",
-    title_vi: "Trung tâm Tài liệu 3 ngôn ngữ, Trang Trạng thái công khai & Changelog",
-    title_ja: "3言語ドキュメントハブ・公開ステータスページ・変更履歴パイプライン",
-    summary_en:
-      "Added EN/VI/JA quickstart guides for CLI and MCP agents, an aggregated public service status endpoint, and deterministic changelog generation.",
-    summary_vi:
-      "Bổ sung hướng dẫn bắt đầu nhanh EN/VI/JA cho agent CLI/MCP, API trạng thái dịch vụ công khai tổng hợp và trình tạo changelog nhất quán.",
-    summary_ja:
-      "CLI・MCPエージェント向けの3言語クイックスタート、集約型の公開ステータスAPI、決定論的な変更履歴生成を追加しました。",
-  },
-  {
-    id: "chg_5465f7c095b8aaf1",
-    slug: "w7-commercial-billing-team-rbac",
-    version_tag: "v0.7.0",
-    category: "feature",
-    pr_number: 712,
-    published_at: "2026-12-12T12:00:00.000Z",
-    title_en: "Workspace Metering, Dodo Billing Lifecycle, and 5-Role Team RBAC",
-    title_vi: "Đo lường sử dụng, Vòng đời thanh toán Dodo & Phân quyền nhóm 5 vai trò",
-    title_ja: "利用量メータリング・Dodo課金ライフサイクル・5ロールチームRBAC",
-    summary_en:
-      "Introduced Free, Pro ($8/mo or $80/yr), and Team ($20/seat/mo or $200/seat/yr) plans with 14-day trial and refund workflows plus owner/admin/member/guest/billing roles.",
-    summary_vi:
-      "Ra mắt gói Free, Pro ($8/tháng hoặc $80/năm) và Team ($20/ghế/tháng hoặc $200/ghế/năm) kèm dùng thử và hoàn tiền 14 ngày cùng 5 vai trò nhóm.",
-    summary_ja:
-      "Free、Pro（月額$8/年額$80）、Team（1席月額$20/年額$200）のプラン、14日間トライアル・返金フロー、5ロール権限管理を導入しました。",
-  },
-  {
-    id: "chg_b68084d148bfd489",
-    slug: "w6-console-v2-pwa-personas",
-    version_tag: "v0.6.0",
-    category: "improvement",
-    pr_number: 618,
-    published_at: "2026-12-09T15:30:00.000Z",
-    title_en: "Console V2 Design System, Pack Onboarding, and Industry Personas",
-    title_vi: "Hệ thống thiết kế Console V2, Onboarding theo Pack & Trang giải pháp theo ngành",
-    title_ja: "Console V2デザインシステム・Packオンボーディング・業種別ランディング",
-    summary_en:
-      "Shipped the Workspace Hub with Cmd+K quick navigation, 4-step Pack onboarding, Web Push notifications, and six industry solution pages.",
-    summary_vi:
-      "Phát hành Workspace Hub với điều hướng nhanh Cmd+K, luồng khởi tạo 4 bước theo Pack, thông báo Web Push và 6 trang giải pháp theo ngành.",
-    summary_ja:
-      "Cmd+Kクイックナビゲーション付きWorkspace Hub、4ステップPack導入、Webプッシュ通知、6業種向けページを公開しました。",
-  },
-  {
-    id: "chg_f49926d5563dd8ee",
-    slug: "w5-connectors-public-api-marketplace",
-    version_tag: "v0.5.0",
-    category: "feature",
-    pr_number: 524,
-    published_at: "2026-12-06T10:00:00.000Z",
-    title_en: "Chat & Tool Connectors, Public REST API v1, SDKs, and Marketplace",
-    title_vi: "Kết nối Chat & Công cụ, Public API v1, SDK & Chợ ứng dụng",
-    title_ja: "チャット・ツール連携、Public REST API v1、公式SDK、マーケットプレイス",
-    summary_en:
-      "Connected Slack, Discord, Telegram, GitHub, Linear, Jira, and Notion workflows alongside typed TypeScript and Python SDKs and community Packs.",
-    summary_vi:
-      "Kết nối hai chiều Slack, Discord, Telegram, GitHub, Linear, Jira và Notion cùng SDK TypeScript/Python chuẩn kiểu và danh mục Pack cộng đồng.",
-    summary_ja:
-      "Slack・Discord・Telegram・GitHub・Linear・Jira・Notion連携と、型付きTypeScript/Python SDKおよびコミュニティPackを公開しました。",
-  },
-  {
-    id: "chg_780809f24c59a816",
-    slug: "w4-industry-packs-gallery",
-    version_tag: "v0.4.0",
-    category: "feature",
-    pr_number: 419,
-    published_at: "2026-12-03T14:00:00.000Z",
-    title_en: "Industry Packs Engine and Template Gallery",
-    title_vi: "Động cơ Industry Packs & Thư viện mẫu triển khai",
-    title_ja: "業種別Packエンジンとテンプレートギャラリー",
-    summary_en:
-      "Launched open Industry Packs across Dev, Creator, Commerce, Research, Support, Agency, Education, and Localization with one-click workspace setup.",
-    summary_vi:
-      "Ra mắt hệ sinh thái Industry Pack mở cho Dev, Creator, Commerce, Research, Support, Agency, Education và Localization cài đặt một chạm.",
-    summary_ja:
-      "開発・クリエイター・コマース・リサーチ・サポート・代理店・教育・ローカライズ向けのオープンIndustry Packを提供開始しました。",
-  },
-  {
-    id: "chg_1c7fffeb4a48df88",
-    slug: "w3-crdt-rich-artifacts-threads",
-    version_tag: "v0.3.0",
-    category: "feature",
-    pr_number: 315,
-    published_at: "2026-11-30T11:20:00.000Z",
-    title_en: "Real-Time CRDT Collaboration, Rich Artifacts, and Threaded Discussions",
-    title_vi: "Cộng tác thời gian thực CRDT, Artifact đa định dạng & Thảo luận theo luồng",
-    title_ja: "リアルタイムCRDT共同編集・リッチアーティファクト・スレッド議論",
-    summary_en:
-      "Enabled shared live editing for docs, boards, code, canvas, media, and sheets with structured review approvals and password-protected share links.",
-    summary_vi:
-      "Hỗ trợ đồng chỉnh sửa tài liệu, bảng việc, mã nguồn, canvas, media và bảng tính kèm quy trình duyệt phiên bản và liên kết chia sẻ.",
-    summary_ja:
-      "ドキュメント・ボード・コード・キャンバス・メディア・シートの共同編集とレビュー承認、共有リンク機能を追加しました。",
-  },
-  {
-    id: "chg_492b46e4bafea8df",
-    slug: "w2-dag-planner-cost-guard-schedules",
-    version_tag: "v0.2.0",
-    category: "reliability",
-    pr_number: 211,
-    published_at: "2026-11-26T09:45:00.000Z",
-    title_en: "DAG Task Planner, Cost Guardrails, Approval Gates, and Cron Schedules",
-    title_vi: "Lập kế hoạch DAG, Giới hạn chi phí, Duyệt thao tác rủi ro & Lịch chạy định kỳ",
-    title_ja: "DAGタスク計画・コストガード・承認ゲート・定期スケジュール",
-    summary_en:
-      "Added multi-step DAG planning, per-room spend caps, human approval gates for external actions, and MCP/A2A v1 interoperability.",
-    summary_vi:
-      "Bổ sung lập kế hoạch DAG nhiều bước, trần chi phí theo phòng, cổng duyệt thao tác bên ngoài và tương thích MCP/A2A v1.",
-    summary_ja:
-      "複数ステップのDAG計画、ルーム単位のコスト上限、外部操作の承認ゲート、MCP/A2A v1相互運用性を追加しました。",
-  },
-  {
-    id: "chg_594da6445bd5aa6b",
-    slug: "w1-observability-rate-limits-audit",
-    version_tag: "v0.1.0",
-    category: "reliability",
-    pr_number: 108,
-    published_at: "2026-11-22T08:00:00.000Z",
-    title_en: "Observability Telemetry, Rate Limiting, and Hash-Chained Audit Log",
-    title_vi: "Giám sát Telemetry, Giới hạn tốc độ & Nhật ký kiểm toán chuỗi băm",
-    title_ja: "可観測性テレメトリ・レート制限・ハッシュチェーン監査ログ",
-    summary_en:
-      "Established minute-level health metrics, configurable per-scope rate limits, immutable audit chains, and workspace privacy lifecycle controls.",
-    summary_vi:
-      "Thiết lập số liệu sức khỏe hệ thống theo phút, giới hạn tốc độ theo phạm vi, nhật ký kiểm toán bất biến và quản lý vòng đời dữ liệu.",
-    summary_ja:
-      "分単位のヘルスメトリクス、スコープ別レート制限、改ざん検知可能な監査ログ、プライバシーライフサイクル管理を整備しました。",
-  },
-];
+export const BASELINE_CHANGELOG_ENTRIES: ReadonlyArray<ChangelogRow> =
+  changelogEntriesJson.entries.map((entry) => ({
+    id: entry.id,
+    slug: entry.slug,
+    version_tag: entry.version_tag,
+    category: CHANGELOG_CATEGORY_SET.has(entry.category)
+      ? (entry.category as ChangelogCategory)
+      : "docs",
+    title_en: entry.title_en,
+    title_vi: entry.title_vi,
+    title_ja: entry.title_ja,
+    summary_en: entry.summary_en,
+    summary_vi: entry.summary_vi,
+    summary_ja: entry.summary_ja,
+    pr_number: entry.pr_number,
+    published_at: entry.published_at,
+  }));
 
 function w8Err(
   c: Ctx,
@@ -364,6 +244,30 @@ function adminDenied(): Response {
       headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
     },
   );
+}
+
+function adminUnavailable(): Response {
+  return Response.json(
+    { error: "Operations unavailable" },
+    {
+      status: 503,
+      headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+    },
+  );
+}
+
+async function requireW8PlatformAdmin(
+  c: Ctx,
+): Promise<{ ok: true; email: string } | { ok: false; response: Response }> {
+  try {
+    const admin = await verifyPlatformAdmin(c);
+    if (!admin) {
+      return { ok: false, response: adminDenied() };
+    }
+    return { ok: true, email: admin.email };
+  } catch {
+    return { ok: false, response: adminUnavailable() };
+  }
 }
 
 function extractClientIp(c: Ctx): string {
@@ -854,23 +758,30 @@ export function registerW8StatusEmailRoutes(
 
   app.get("/v1/status/public", async (c) => {
     const clientIp = extractClientIp(c);
-    const rl = await consumeRateLimit(c.env.DB, {
-      scopeType: "ip",
-      scopeId: await sha256Hex(`w8_status:${clientIp}`),
-      defaultRpm: 120,
-    });
-    if (!rl.allowed) {
-      c.header("retry-after", String(rl.retryAfterSeconds));
-      return w8Err(c, 429, "RATE_LIMITED", "Too many status requests. Try again later.");
+    let rateLimitDbFailed = false;
+    try {
+      const rl = await consumeRateLimit(c.env.DB, {
+        scopeType: "ip",
+        scopeId: await sha256Hex(`w8_status:${clientIp}`),
+        defaultRpm: 120,
+      });
+      if (!rl.allowed) {
+        c.header("retry-after", String(rl.retryAfterSeconds));
+        return w8Err(c, 429, "RATE_LIMITED", "Too many status requests. Try again later.");
+      }
+    } catch {
+      rateLimitDbFailed = true;
     }
 
     const nowIso = new Date().toISOString();
     let dbOk = false;
-    try {
-      const ping = await c.env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
-      dbOk = ping?.ok === 1;
-    } catch {
-      dbOk = false;
+    if (!rateLimitDbFailed) {
+      try {
+        const ping = await c.env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
+        dbOk = ping?.ok === 1;
+      } catch {
+        dbOk = false;
+      }
     }
 
     const sinceMinute = new Date(Date.now() - 60 * 60_000).toISOString().slice(0, 16);
@@ -930,13 +841,18 @@ export function registerW8StatusEmailRoutes(
     const avgLatencyMs =
       totalRequests > 0 ? Math.round((totalLatencyMs / totalRequests) * 100) / 100 : 0;
 
-    const compRows = await c.env.DB.prepare(
-      `SELECT id, slug, name_en, name_vi, name_ja, status, display_order, updated_at
-       FROM w8_status_components
-       ORDER BY display_order ASC, id ASC`,
-    ).all<StatusComponentRow>();
+    let seededComponents: StatusComponentRow[] = [];
+    try {
+      const compRows = await c.env.DB.prepare(
+        `SELECT id, slug, name_en, name_vi, name_ja, status, display_order, updated_at
+         FROM w8_status_components
+         ORDER BY display_order ASC, id ASC`,
+      ).all<StatusComponentRow>();
+      seededComponents = compRows.results ?? [];
+    } catch {
+      dbOk = false;
+    }
 
-    const seededComponents = compRows.results ?? [];
     const components: StatusComponentRow[] =
       seededComponents.length > 0
         ? seededComponents.map((row) => ({
@@ -951,50 +867,77 @@ export function registerW8StatusEmailRoutes(
           }))
         : DEFAULT_CORE_COMPONENTS.map((comp) => ({
             ...comp,
-            status:
-              !dbOk && comp.slug === "database-storage"
-                ? ("major_outage" as const)
-                : ("operational" as const),
+            status: "operational" as StatusComponentState,
             updated_at: lastHealthCheckAt,
           }));
 
-    const [activeRes, recentRes] = await Promise.all([
-      c.env.DB.prepare(
-        `SELECT id, title, severity, status, affected_components_json, started_at, resolved_at, updated_at
-         FROM w8_status_incidents
-         WHERE status != 'resolved'
-         ORDER BY started_at DESC, id ASC
-         LIMIT 20`,
-      ).all<StatusIncidentRow>(),
-      c.env.DB.prepare(
-        `SELECT id, title, severity, status, affected_components_json, started_at, resolved_at, updated_at
-         FROM w8_status_incidents
-         WHERE status = 'resolved'
-         ORDER BY COALESCE(resolved_at, updated_at) DESC, id ASC
-         LIMIT 10`,
-      ).all<StatusIncidentRow>(),
-    ]);
-
-    const activeRows = activeRes.results ?? [];
-    const recentRows = recentRes.results ?? [];
-    const incidentIds = [...activeRows, ...recentRows].map((r) => r.id);
-
+    let activeRows: StatusIncidentRow[] = [];
+    let recentRows: StatusIncidentRow[] = [];
     const updatesByIncident = new Map<string, StatusIncidentUpdateRow[]>();
-    if (incidentIds.length > 0) {
-      const placeholders = incidentIds.map(() => "?").join(", ");
-      const updatesRes = await c.env.DB.prepare(
-        `SELECT id, incident_id, status, message, created_at
-         FROM w8_status_incident_updates
-         WHERE incident_id IN (${placeholders})
-         ORDER BY created_at ASC, id ASC`,
-      )
-        .bind(...incidentIds)
-        .all<StatusIncidentUpdateRow>();
 
-      for (const upd of updatesRes.results ?? []) {
-        const list = updatesByIncident.get(upd.incident_id) ?? [];
-        list.push(upd);
-        updatesByIncident.set(upd.incident_id, list);
+    try {
+      const [activeRes, recentRes] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT id, title, severity, status, affected_components_json, started_at, resolved_at, updated_at
+           FROM w8_status_incidents
+           WHERE status != 'resolved'
+           ORDER BY started_at DESC, id ASC
+           LIMIT 20`,
+        ).all<StatusIncidentRow>(),
+        c.env.DB.prepare(
+          `SELECT id, title, severity, status, affected_components_json, started_at, resolved_at, updated_at
+           FROM w8_status_incidents
+           WHERE status = 'resolved'
+           ORDER BY COALESCE(resolved_at, updated_at) DESC, id ASC
+           LIMIT 10`,
+        ).all<StatusIncidentRow>(),
+      ]);
+
+      activeRows = activeRes.results ?? [];
+      recentRows = recentRes.results ?? [];
+      const incidentIds = [...activeRows, ...recentRows].map((r) => r.id);
+
+      if (incidentIds.length > 0) {
+        const placeholders = incidentIds.map(() => "?").join(", ");
+        const updatesRes = await c.env.DB.prepare(
+          `SELECT id, incident_id, status, message, created_at
+           FROM w8_status_incident_updates
+           WHERE incident_id IN (${placeholders})
+           ORDER BY created_at ASC, id ASC`,
+        )
+          .bind(...incidentIds)
+          .all<StatusIncidentUpdateRow>();
+
+        for (const upd of updatesRes.results ?? []) {
+          const list = updatesByIncident.get(upd.incident_id) ?? [];
+          list.push(upd);
+          updatesByIncident.set(upd.incident_id, list);
+        }
+      }
+    } catch {
+      dbOk = false;
+    }
+
+    const componentBySlug = new Map<string, StatusComponentRow>();
+    for (const comp of components) {
+      componentBySlug.set(comp.slug, comp);
+    }
+
+    for (const inc of activeRows) {
+      if (inc.status === "resolved") continue;
+      const incState = mapIncidentSeverityToState(inc.severity);
+      for (const affectedSlug of safeParseStringArray(inc.affected_components_json)) {
+        const target = componentBySlug.get(affectedSlug);
+        if (target) {
+          target.status = worseStatus(target.status, incState);
+        }
+      }
+    }
+
+    if (!dbOk) {
+      const dbComponent = componentBySlug.get("database-storage");
+      if (dbComponent) {
+        dbComponent.status = worseStatus(dbComponent.status, "major_outage");
       }
     }
 
@@ -1011,6 +954,7 @@ export function registerW8StatusEmailRoutes(
       overallStatus = worseStatus(overallStatus, comp.status);
     }
     for (const inc of activeRows) {
+      if (inc.status === "resolved") continue;
       overallStatus = worseStatus(overallStatus, mapIncidentSeverityToState(inc.severity));
     }
 
@@ -1037,10 +981,103 @@ export function registerW8StatusEmailRoutes(
     });
   });
 
+  // Admin component status update — ALWAYS verifies platform admin BEFORE checking feature flag.
+  app.patch("/admin/w8/status/components/:slug", async (c) => {
+    const adminAuth = await requireW8PlatformAdmin(c);
+    if (!adminAuth.ok) return adminAuth.response;
+    if (!isUltraFlagEnabled(c.env, "W8_PUBLIC_STATUS_ENABLED")) {
+      return w8Err(c, 404, "FEATURE_DISABLED", "Feature is disabled.");
+    }
+
+    const slug = c.req.param("slug").trim();
+    if (!COMPONENT_SLUG_RE.test(slug)) {
+      return w8Err(c, 400, "INVALID_INPUT", "Invalid component slug.");
+    }
+
+    const body = await readJsonObj(c);
+    if (!body) {
+      return w8Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+
+    const statusRaw = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
+    if (!COMPONENT_STATE_SET.has(statusRaw)) {
+      return w8Err(c, 400, "INVALID_INPUT", "Invalid component status.");
+    }
+    const nextStatus = statusRaw as StatusComponentState;
+
+    let nextDisplayName: string | null = null;
+    if (body.display_name !== undefined) {
+      if (typeof body.display_name !== "string") {
+        return w8Err(c, 400, "INVALID_INPUT", "display_name must be a string.");
+      }
+      const sanitizedName = sanitizePublicText(sanitizeHeaderInput(body.display_name, "", 120));
+      if (sanitizedName.length < 2) {
+        return w8Err(c, 400, "INVALID_INPUT", "Valid display_name (2-120 chars) is required.");
+      }
+      nextDisplayName = sanitizedName;
+    }
+
+    const nowIso = new Date().toISOString();
+    await c.env.DB.batch(
+      DEFAULT_CORE_COMPONENTS.map((comp) =>
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO w8_status_components (
+             id, slug, name_en, name_vi, name_ja, status, display_order, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'operational', ?, ?)`,
+        ).bind(
+          comp.id,
+          comp.slug,
+          comp.name_en,
+          comp.name_vi,
+          comp.name_ja,
+          comp.display_order,
+          nowIso,
+        ),
+      ),
+    );
+
+    const existing = await c.env.DB.prepare(
+      `SELECT id, slug, name_en, name_vi, name_ja, status, display_order, updated_at
+       FROM w8_status_components
+       WHERE slug = ?
+       LIMIT 1`,
+    )
+      .bind(slug)
+      .first<StatusComponentRow>();
+    if (!existing) {
+      return w8Err(c, 404, "NOT_FOUND", "Status component was not found.");
+    }
+
+    const resolvedNameEn = nextDisplayName ?? sanitizePublicText(existing.name_en);
+    await c.env.DB.prepare(
+      `UPDATE w8_status_components
+       SET status = ?, name_en = ?, updated_at = ?
+       WHERE slug = ?`,
+    )
+      .bind(nextStatus, resolvedNameEn, nowIso, slug)
+      .run();
+
+    c.header("cache-control", "no-store");
+    return c.json({
+      ok: true,
+      component: {
+        id: existing.id,
+        slug: existing.slug,
+        display_name: resolvedNameEn,
+        name_en: resolvedNameEn,
+        name_vi: sanitizePublicText(existing.name_vi),
+        name_ja: sanitizePublicText(existing.name_ja),
+        status: nextStatus,
+        display_order: existing.display_order,
+        updated_at: nowIso,
+      },
+    });
+  });
+
   // Admin incident creation — ALWAYS verifies platform admin BEFORE checking feature flag.
   app.post("/admin/w8/status/incidents", async (c) => {
-    const admin = await verifyPlatformAdmin(c);
-    if (!admin) return adminDenied();
+    const adminAuth = await requireW8PlatformAdmin(c);
+    if (!adminAuth.ok) return adminAuth.response;
     if (!isUltraFlagEnabled(c.env, "W8_PUBLIC_STATUS_ENABLED")) {
       return w8Err(c, 404, "FEATURE_DISABLED", "Feature is disabled.");
     }
@@ -1105,7 +1142,7 @@ export function registerW8StatusEmailRoutes(
         JSON.stringify(affectedComponents),
         nowIso,
         resolvedAt,
-        admin.email,
+        adminAuth.email,
         nowIso,
       ),
       c.env.DB.prepare(
@@ -1146,8 +1183,8 @@ export function registerW8StatusEmailRoutes(
 
   // Admin incident update/resolve — ALWAYS verifies platform admin BEFORE checking feature flag.
   app.patch("/admin/w8/status/incidents/:incidentId", async (c) => {
-    const admin = await verifyPlatformAdmin(c);
-    if (!admin) return adminDenied();
+    const adminAuth = await requireW8PlatformAdmin(c);
+    if (!adminAuth.ok) return adminAuth.response;
     if (!isUltraFlagEnabled(c.env, "W8_PUBLIC_STATUS_ENABLED")) {
       return w8Err(c, 404, "FEATURE_DISABLED", "Feature is disabled.");
     }
@@ -1498,7 +1535,82 @@ export function registerW8StatusEmailRoutes(
       org_name: auth.orgName,
     });
 
-    const respondExistingOutbox = (existingRow: OutboxRow): Response => {
+    const dispatchEmailWebhook = async (
+      targetEmailId: string,
+    ): Promise<{
+      storedDeliveryMode: OutboxRow["delivery_mode"];
+      errorCode: string | null;
+    }> => {
+      if (!safeWebhookUrl) {
+        return { storedDeliveryMode: "failed", errorCode: "EMAIL_PROVIDER_UNCONFIGURED" };
+      }
+      const rawWebhookAuth = c.env.SYSTEM_EMAIL_WEBHOOK_TOKEN;
+      const bearerValue = typeof rawWebhookAuth === "string" ? rawWebhookAuth.trim() : "";
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "x-idempotency-key": idempotencyKey,
+      };
+      if (bearerValue) {
+        headers.authorization = `Bearer ${bearerValue}`;
+      }
+      let nextMode: OutboxRow["delivery_mode"];
+      let nextErr: string | null = null;
+      try {
+        const res = await fetchWithTimeout(
+          fetcher,
+          safeWebhookUrl.toString(),
+          {
+            method: "POST",
+            redirect: "manual",
+            headers,
+            body: JSON.stringify({
+              id: targetEmailId,
+              org_id: auth.orgId,
+              template_code: typedTemplate,
+              locale: typedLocale,
+              to_email: rawToEmail,
+              recipient_hash: recipientHash,
+              from_domain: fromDomain,
+              subject: rendered.subject,
+              text: rendered.text,
+              html: rendered.html,
+              idempotency_key: idempotencyKey,
+            }),
+          },
+          5_000,
+        );
+        if (res.ok) {
+          nextMode = "webhook_dispatched";
+        } else {
+          nextMode = "failed";
+          nextErr = `WEBHOOK_HTTP_${res.status}`;
+        }
+      } catch {
+        nextMode = "failed";
+        nextErr = "WEBHOOK_REQUEST_FAILED";
+      }
+
+      await c.env.DB.prepare(
+        `UPDATE w8_system_email_outbox
+         SET delivery_mode = ?, provider_name = 'webhook_bridge', from_domain = ?, subject = ?, body_text = ?, body_html = ?, error_code = ?
+         WHERE id = ? AND org_id = ?`,
+      )
+        .bind(
+          nextMode,
+          fromDomain,
+          rendered.subject,
+          rendered.text,
+          rendered.html,
+          nextErr,
+          targetEmailId,
+          auth.orgId,
+        )
+        .run();
+
+      return { storedDeliveryMode: nextMode, errorCode: nextErr };
+    };
+
+    const respondExistingOutbox = async (existingRow: OutboxRow): Promise<Response> => {
       if (
         existingRow.org_id !== auth.orgId ||
         existingRow.recipient_hash !== recipientHash ||
@@ -1512,10 +1624,99 @@ export function registerW8StatusEmailRoutes(
           "Idempotency key belongs to another request or payload.",
         );
       }
+
+      if (existingRow.delivery_mode !== "failed") {
+        c.header("cache-control", "no-store");
+        return c.json({
+          deduplicated: true,
+          email: sanitizeOutboxRow(existingRow),
+        });
+      }
+
+      const nextClaimProvider = deliveryModeSetting === "webhook" ? "webhook_bridge" : "dry_run";
+      const reclaimRes = await c.env.DB.prepare(
+        `UPDATE w8_system_email_outbox
+         SET delivery_mode = 'dry_run', provider_name = ?, error_code = NULL
+         WHERE id = ? AND org_id = ? AND delivery_mode = 'failed'`,
+      )
+        .bind(nextClaimProvider, existingRow.id, auth.orgId)
+        .run();
+
+      if ((reclaimRes.meta.changes ?? 0) === 0) {
+        const current = await c.env.DB.prepare(
+          `SELECT id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+                  from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at
+           FROM w8_system_email_outbox
+           WHERE id = ? AND org_id = ?
+           LIMIT 1`,
+        )
+          .bind(existingRow.id, auth.orgId)
+          .first<OutboxRow>();
+        if (current && current.delivery_mode !== "failed") {
+          c.header("cache-control", "no-store");
+          return c.json({
+            deduplicated: true,
+            email: sanitizeOutboxRow(current),
+          });
+        }
+        return w8Err(
+          c,
+          409,
+          "IDEMPOTENCY_CONFLICT",
+          "Email delivery retry is already in progress.",
+        );
+      }
+
+      let retryDeliveryMode: OutboxRow["delivery_mode"] = "dry_run";
+      let retryProviderName = "dry_run";
+      let retryErrorCode: string | null = null;
+
+      if (deliveryModeSetting === "webhook" && safeWebhookUrl) {
+        retryProviderName = "webhook_bridge";
+        const dispatched = await dispatchEmailWebhook(existingRow.id);
+        retryDeliveryMode = dispatched.storedDeliveryMode;
+        retryErrorCode = dispatched.errorCode;
+      }
+
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: auth.orgId,
+        actorType: "human",
+        actorId: auth.userId,
+        category: auditCategoryForTemplate(typedTemplate),
+        action: "w8.system_email.send",
+        targetType: "w8_system_email_outbox",
+        targetId: existingRow.id,
+        metadata: {
+          template_code: typedTemplate,
+          locale: typedLocale,
+          recipient_hash: recipientHash,
+          delivery_mode: retryDeliveryMode,
+          retried: true,
+        },
+      });
+
+      if (retryDeliveryMode === "failed") {
+        return w8Err(
+          c,
+          502,
+          "EMAIL_DELIVERY_FAILED",
+          `Email delivery webhook failed (${retryErrorCode ?? "UNKNOWN"}).`,
+        );
+      }
+
       c.header("cache-control", "no-store");
       return c.json({
-        deduplicated: true,
-        email: sanitizeOutboxRow(existingRow),
+        deduplicated: false,
+        email: sanitizeOutboxRow({
+          ...existingRow,
+          delivery_mode: retryDeliveryMode,
+          provider_name: retryProviderName,
+          from_domain: fromDomain,
+          subject: rendered.subject,
+          body_text: rendered.text,
+          body_html: rendered.html,
+          error_code: retryErrorCode,
+        }),
       });
     };
 
@@ -1581,57 +1782,9 @@ export function registerW8StatusEmailRoutes(
 
     if (deliveryModeSetting === "webhook" && safeWebhookUrl) {
       providerName = "webhook_bridge";
-      const rawWebhookAuth = c.env.SYSTEM_EMAIL_WEBHOOK_TOKEN;
-      const bearerValue = typeof rawWebhookAuth === "string" ? rawWebhookAuth.trim() : "";
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-        "x-idempotency-key": idempotencyKey,
-      };
-      if (bearerValue) {
-        headers.authorization = `Bearer ${bearerValue}`;
-      }
-      try {
-        const res = await fetchWithTimeout(
-          fetcher,
-          safeWebhookUrl.toString(),
-          {
-            method: "POST",
-            redirect: "manual",
-            headers,
-            body: JSON.stringify({
-              id: emailId,
-              org_id: auth.orgId,
-              template_code: typedTemplate,
-              locale: typedLocale,
-              to_email: rawToEmail,
-              recipient_hash: recipientHash,
-              from_domain: fromDomain,
-              subject: rendered.subject,
-              text: rendered.text,
-              html: rendered.html,
-              idempotency_key: idempotencyKey,
-            }),
-          },
-          5_000,
-        );
-        if (res.ok) {
-          storedDeliveryMode = "webhook_dispatched";
-        } else {
-          storedDeliveryMode = "failed";
-          errorCode = `WEBHOOK_HTTP_${res.status}`;
-        }
-      } catch {
-        storedDeliveryMode = "failed";
-        errorCode = "WEBHOOK_REQUEST_FAILED";
-      }
-
-      await c.env.DB.prepare(
-        `UPDATE w8_system_email_outbox
-         SET delivery_mode = ?, provider_name = 'webhook_bridge', error_code = ?
-         WHERE id = ?`,
-      )
-        .bind(storedDeliveryMode, errorCode, emailId)
-        .run();
+      const dispatched = await dispatchEmailWebhook(emailId);
+      storedDeliveryMode = dispatched.storedDeliveryMode;
+      errorCode = dispatched.errorCode;
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {
