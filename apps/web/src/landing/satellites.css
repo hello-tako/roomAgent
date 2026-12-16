@@ -9,12 +9,13 @@
   margin-top: 20px;
 }
 .v8-support h1 {
+  color: var(--k-text);
   font-size: clamp(36px, 5vw, 52px);
   margin: 16px 0;
   letter-spacing: -0.04em;
 }
 .v8-support p {
-  color: #c2c7d8;
+  color: var(--k-text-secondary);
   line-height: 1.8;
   margin: 20px 0;
 }
@@ -22,9 +23,11 @@
   display: inline-flex;
   overflow-wrap: anywhere;
   padding: 16px 20px;
-  border: 1px solid #afa8ff66;
+  border: 1px solid var(--k-accent-border);
   border-radius: 14px;
-  color: #afa8ff;
+  background: var(--k-surface);
+  color: var(--k-accent);
+  font-weight: 500;
 }
 .v8-support nav {
   display: flex;
@@ -34,6 +37,7 @@
 }
 .v8-support nav a {
   padding: 12px 0;
+  color: var(--k-text);
   text-decoration: underline;
   text-underline-offset: 5px;
 }
@@ -47,7 +51,8 @@
   min-height: 44px;
 }
 .v8-page > .min-h-screen {
-  background: radial-gradient(ellipse at 75% 10%, #afa8ff18, transparent 55%), var(--k-bg);
+  background:
+    radial-gradient(ellipse at 75% 10%, var(--k-mesh-primary), transparent 55%), var(--k-bg);
 }
 .v8-page article {
   text-wrap: pretty;

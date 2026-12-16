@@ -1,6 +1,7 @@
 import { isId, redactSecrets, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import changelogEntriesJson from "../../../docs/changelog/entries.json";
+import { themes, tokens } from "../../../packages/brand/src/tokens";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
@@ -366,6 +367,10 @@ export function escapeHtml(value: unknown): string {
     .replaceAll("'", "&#39;");
 }
 
+function renderEmailLink(href: string, label: string): string {
+  return `<a href="${escapeHtml(href)}" style="color:${themes.light.accent};font-weight:600;">${escapeHtml(label)}</a>`;
+}
+
 function wrapHtmlEmail(
   locale: SystemEmailLocale,
   title: string,
@@ -377,15 +382,18 @@ function wrapHtmlEmail(
     `<html lang="${escapeHtml(locale)}">`,
     "<head>",
     '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<meta name="color-scheme" content="light">',
+    '<meta name="supported-color-schemes" content="light">',
     `<title>${escapeHtml(title)}</title>`,
     "</head>",
-    '<body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:24px;">',
-    '<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:24px;">',
-    '<p style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#64748b;margin:0 0 12px;">Kumiro</p>',
-    `<h1 style="font-size:20px;margin:0 0 16px;color:#0f172a;">${escapeHtml(title)}</h1>`,
+    `<body style='margin:0;background:${themes.light.bg};color:${themes.light.text};font-family:${tokens.body};padding:24px;'>`,
+    `<div style="max-width:600px;margin:0 auto;background:${themes.light.surface};border:1px solid ${themes.light.border};border-radius:${tokens.radius};padding:24px;">`,
+    `<p style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:${themes.light.accent};font-weight:700;margin:0 0 12px;">Kumiro</p>`,
+    `<h1 style='font-family:${tokens.display};font-size:20px;margin:0 0 16px;color:${themes.light.text};'>${escapeHtml(title)}</h1>`,
     bodyHtml,
-    `<hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0 16px;">`,
-    `<p style="font-size:12px;color:#64748b;margin:0;">${escapeHtml(footer)}</p>`,
+    `<hr style="border:none;border-top:1px solid ${themes.light.border};margin:24px 0 16px;">`,
+    `<p style="font-size:12px;color:${themes.light.textMuted};margin:0;">${escapeHtml(footer)}</p>`,
     "</div>",
     "</body>",
     "</html>",
@@ -465,9 +473,9 @@ export function renderSystemEmailTemplate(
         ].join("\n\n"),
       }[locale];
       const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Your workspace <strong>${escapeHtml(orgName)}</strong> is ready on Kumiro.</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">Open workspace</a></p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Không gian làm việc <strong>${escapeHtml(orgName)}</strong> của bạn đã sẵn sàng trên Kumiro.</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">Mở không gian làm việc</a></p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p>ワークスペース <strong>${escapeHtml(orgName)}</strong> の準備が完了しました。</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">ワークスペースを開く</a></p>`,
+        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Your workspace <strong>${escapeHtml(orgName)}</strong> is ready on Kumiro.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Open workspace")}</p>`,
+        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Không gian làm việc <strong>${escapeHtml(orgName)}</strong> của bạn đã sẵn sàng trên Kumiro.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Mở không gian làm việc")}</p>`,
+        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p>ワークスペース <strong>${escapeHtml(orgName)}</strong> の準備が完了しました。</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "ワークスペースを開く")}</p>`,
       }[locale];
       return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
     }
@@ -501,9 +509,9 @@ export function renderSystemEmailTemplate(
         ].join("\n\n"),
       }[locale];
       const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Your 14-day free trial for <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}) ends in <strong>${escapeHtml(daysLeft)}</strong> day(s).</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">Manage billing</a></p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Thời gian dùng thử 14 ngày của <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}) còn <strong>${escapeHtml(daysLeft)}</strong> ngày.</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">Quản lý thanh toán</a></p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong>（${escapeHtml(planName)}）の14日間無料トライアルは残り <strong>${escapeHtml(daysLeft)}</strong> 日で終了します。</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">請求設定を確認する</a></p>`,
+        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Your 14-day free trial for <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}) ends in <strong>${escapeHtml(daysLeft)}</strong> day(s).</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Manage billing")}</p>`,
+        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Thời gian dùng thử 14 ngày của <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}) còn <strong>${escapeHtml(daysLeft)}</strong> ngày.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Quản lý thanh toán")}</p>`,
+        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong>（${escapeHtml(planName)}）の14日間無料トライアルは残り <strong>${escapeHtml(daysLeft)}</strong> 日で終了します。</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "請求設定を確認する")}</p>`,
       }[locale];
       return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
     }
@@ -537,9 +545,9 @@ export function renderSystemEmailTemplate(
         ].join("\n\n"),
       }[locale];
       const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Invoice <code>${escapeHtml(invoiceId)}</code> for <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}, ${escapeHtml(billingPeriod)}) totaling <strong>${escapeHtml(amountDisplay)}</strong> is available.</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">View invoice</a></p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Hóa đơn <code>${escapeHtml(invoiceId)}</code> cho <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}, ${escapeHtml(billingPeriod)}) với số tiền <strong>${escapeHtml(amountDisplay)}</strong> đã sẵn sàng.</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">Xem hóa đơn</a></p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong>（${escapeHtml(planName)}・${escapeHtml(billingPeriod)}）の請求書 <code>${escapeHtml(invoiceId)}</code>（合計 <strong>${escapeHtml(amountDisplay)}</strong>）をご案内いたします。</p><p>${escapeHtml(pricingSummary)}</p><p><a href="${escapeHtml(actionUrl)}">請求書を表示</a></p>`,
+        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Invoice <code>${escapeHtml(invoiceId)}</code> for <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}, ${escapeHtml(billingPeriod)}) totaling <strong>${escapeHtml(amountDisplay)}</strong> is available.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "View invoice")}</p>`,
+        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Hóa đơn <code>${escapeHtml(invoiceId)}</code> cho <strong>${escapeHtml(orgName)}</strong> (${escapeHtml(planName)}, ${escapeHtml(billingPeriod)}) với số tiền <strong>${escapeHtml(amountDisplay)}</strong> đã sẵn sàng.</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "Xem hóa đơn")}</p>`,
+        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong>（${escapeHtml(planName)}・${escapeHtml(billingPeriod)}）の請求書 <code>${escapeHtml(invoiceId)}</code>（合計 <strong>${escapeHtml(amountDisplay)}</strong>）をご案内いたします。</p><p>${escapeHtml(pricingSummary)}</p><p>${renderEmailLink(actionUrl, "請求書を表示")}</p>`,
       }[locale];
       return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
     }
@@ -570,9 +578,9 @@ export function renderSystemEmailTemplate(
         ].join("\n\n"),
       }[locale];
       const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p><strong>${escapeHtml(inviterName)}</strong> invited you to join <strong>${escapeHtml(orgName)}</strong> with role <code>${escapeHtml(roleName)}</code>.</p><p><a href="${escapeHtml(actionUrl)}">Accept invitation</a></p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p><strong>${escapeHtml(inviterName)}</strong> đã mời bạn tham gia <strong>${escapeHtml(orgName)}</strong> với vai trò <code>${escapeHtml(roleName)}</code>.</p><p><a href="${escapeHtml(actionUrl)}">Chấp nhận lời mời</a></p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(inviterName)}</strong> さんが <strong>${escapeHtml(orgName)}</strong>（ロール: <code>${escapeHtml(roleName)}</code>）へ招待しました。</p><p><a href="${escapeHtml(actionUrl)}">招待を承認する</a></p>`,
+        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p><strong>${escapeHtml(inviterName)}</strong> invited you to join <strong>${escapeHtml(orgName)}</strong> with role <code>${escapeHtml(roleName)}</code>.</p><p>${renderEmailLink(actionUrl, "Accept invitation")}</p>`,
+        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p><strong>${escapeHtml(inviterName)}</strong> đã mời bạn tham gia <strong>${escapeHtml(orgName)}</strong> với vai trò <code>${escapeHtml(roleName)}</code>.</p><p>${renderEmailLink(actionUrl, "Chấp nhận lời mời")}</p>`,
+        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(inviterName)}</strong> さんが <strong>${escapeHtml(orgName)}</strong>（ロール: <code>${escapeHtml(roleName)}</code>）へ招待しました。</p><p>${renderEmailLink(actionUrl, "招待を承認する")}</p>`,
       }[locale];
       return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
     }
@@ -603,9 +611,9 @@ export function renderSystemEmailTemplate(
         ].join("\n\n"),
       }[locale];
       const htmlBody = {
-        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Room <strong>${escapeHtml(roomName)}</strong> in <strong>${escapeHtml(orgName)}</strong> reached <strong>${escapeHtml(thresholdPct)}</strong> of its budget (${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}).</p><p><a href="${escapeHtml(actionUrl)}">Review cost guardrails</a></p>`,
-        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Phòng <strong>${escapeHtml(roomName)}</strong> thuộc <strong>${escapeHtml(orgName)}</strong> đã đạt <strong>${escapeHtml(thresholdPct)}</strong> ngân sách (${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}).</p><p><a href="${escapeHtml(actionUrl)}">Kiểm tra giới hạn chi phí</a></p>`,
-        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong> のルーム <strong>${escapeHtml(roomName)}</strong> が予算の <strong>${escapeHtml(thresholdPct)}</strong>（${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}）に到達しました。</p><p><a href="${escapeHtml(actionUrl)}">コスト上限を確認する</a></p>`,
+        en: `<p>Hello <strong>${escapeHtml(userName)}</strong>,</p><p>Room <strong>${escapeHtml(roomName)}</strong> in <strong>${escapeHtml(orgName)}</strong> reached <strong>${escapeHtml(thresholdPct)}</strong> of its budget (${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}).</p><p>${renderEmailLink(actionUrl, "Review cost guardrails")}</p>`,
+        vi: `<p>Xin chào <strong>${escapeHtml(userName)}</strong>,</p><p>Phòng <strong>${escapeHtml(roomName)}</strong> thuộc <strong>${escapeHtml(orgName)}</strong> đã đạt <strong>${escapeHtml(thresholdPct)}</strong> ngân sách (${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}).</p><p>${renderEmailLink(actionUrl, "Kiểm tra giới hạn chi phí")}</p>`,
+        ja: `<p><strong>${escapeHtml(userName)}</strong> 様</p><p><strong>${escapeHtml(orgName)}</strong> のルーム <strong>${escapeHtml(roomName)}</strong> が予算の <strong>${escapeHtml(thresholdPct)}</strong>（${escapeHtml(currentSpend)} / ${escapeHtml(budgetLimit)}）に到達しました。</p><p>${renderEmailLink(actionUrl, "コスト上限を確認する")}</p>`,
       }[locale];
       return { subject, text, html: wrapHtmlEmail(locale, subject, htmlBody, footer) };
     }

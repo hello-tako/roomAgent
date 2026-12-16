@@ -291,8 +291,8 @@ export function PullRequestsPage() {
               </div>
 
               {/* Diff Viewer */}
-              <div className="overflow-hidden rounded-2xl border border-[var(--k-border-strong)] bg-[#05060a]">
-                <div className="flex items-center justify-between border-b border-[var(--k-border)] px-4 py-2.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+              <div className="overflow-hidden rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)]">
+                <div className="flex items-center justify-between border-b border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-2.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
                   <span>{activeRow.artifact.filename ?? "diff.patch"}</span>
                   <span>v{activeRow.artifact.canonical_version}</span>
                 </div>
@@ -311,15 +311,15 @@ export function PullRequestsPage() {
                           key={i}
                           className={`flex px-3 whitespace-pre ${
                             isAdd
-                              ? "bg-[#34d39916] text-[#5eead4]"
+                              ? "bg-[var(--k-success-soft)] text-[var(--k-success)]"
                               : isDel
-                                ? "bg-[#f8717118] text-[#fca5a5]"
+                                ? "bg-[var(--k-danger-soft)] text-[var(--k-danger)]"
                                 : isHunk
-                                  ? "bg-[#8b7bff18] text-[#a78bfa]"
-                                  : "text-[#9ca3af]"
+                                  ? "bg-[var(--k-violet-soft)] text-[var(--k-violet)]"
+                                  : "text-[var(--k-text-secondary)]"
                           }`}
                         >
-                          <span className="mr-4 inline-block w-7 shrink-0 select-none text-right text-[#4b5563]">
+                          <span className="mr-4 inline-block w-7 shrink-0 select-none text-right text-[var(--k-text-muted)]">
                             {i + 1}
                           </span>
                           <span>{line}</span>

@@ -176,14 +176,14 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
 
       <div className="mx-auto my-8 w-full max-w-[440px]">
         {reason === "expired" && (
-          <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] p-3.5 text-[13px] text-[var(--k-warning)]">
+          <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-3.5 text-[13px] text-[var(--k-warning)]">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{t.auth.sessionExpiredBanner}</span>
           </div>
         )}
 
         {oauthError && (
-          <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-[#f8717144] bg-[var(--k-danger-soft)] p-3.5 text-[13px] text-[var(--k-danger)]">
+          <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-3.5 text-[13px] text-[var(--k-danger)]">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{oauthErrorText(oauthError, t.auth.oauthCancelledBanner)}</span>
           </div>
@@ -290,7 +290,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                     )}
 
                     {errorMsg && (
-                      <div className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]">
+                      <div className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]">
                         {errorMsg}
                       </div>
                     )}
@@ -371,7 +371,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                 </div>
 
                 {errorMsg && (
-                  <div className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]">
+                  <div className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]">
                     {errorMsg}
                   </div>
                 )}
@@ -569,7 +569,7 @@ export function AuthCallbackPage() {
           </div>
         ) : errorMsg ? (
           <div className="space-y-4" data-testid="oauth-callback-error">
-            <div className="flex items-start gap-2.5 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] p-3.5 text-[13px] text-[var(--k-danger)]">
+            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-3.5 text-[13px] text-[var(--k-danger)]">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{errorMsg}</span>
             </div>

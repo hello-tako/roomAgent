@@ -108,6 +108,10 @@ async function main() {
           document.querySelector('meta[name="description"]')?.getAttribute("content") || "";
         const canonical =
           document.querySelector('link[rel="canonical"]')?.getAttribute("href") || "";
+        const themeColor =
+          document.querySelector('meta[name="theme-color"]')?.getAttribute("content") || "";
+        const colorScheme =
+          document.querySelector('meta[name="color-scheme"]')?.getAttribute("content") || "";
         const overflow = document.documentElement.scrollWidth > window.innerWidth;
         const imgsWithoutAlt = Array.from(document.querySelectorAll("img")).filter(
           (img) => !img.hasAttribute("alt"),
@@ -120,6 +124,8 @@ async function main() {
           title,
           descLen: desc.length,
           canonical,
+          themeColor,
+          colorScheme,
           overflow,
           imgsWithoutAlt,
         };
@@ -135,6 +141,8 @@ async function main() {
         metrics.title.length > 0 &&
         metrics.descLen > 10 &&
         metrics.canonical.length > 0 &&
+        metrics.colorScheme.toLowerCase() === "light" &&
+        /^#[fF][0-9a-fA-F]{5}$/.test(metrics.themeColor) &&
         metrics.fcpMs < 2500 &&
         consoleErrors.length === 0 &&
         pageErrors.length === 0;

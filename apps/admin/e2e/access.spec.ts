@@ -104,8 +104,6 @@ test("375px viewport supports keyboard navigation and light/dark without overflo
   );
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Task states" })).toBeVisible();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await page.getByRole("button", { name: "Switch to light theme" }).press("Enter");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
   await page.getByRole("button", { name: "Toggle navigation" }).press("Enter");

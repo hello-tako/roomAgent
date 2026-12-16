@@ -15,7 +15,6 @@ import {
   LayoutList,
   LogOut,
   Menu,
-  Moon,
   Package,
   Palette,
   PanelLeftClose,
@@ -28,7 +27,6 @@ import {
   Settings,
   ShieldCheck,
   Store,
-  Sun,
   X,
 } from "lucide-react";
 import {
@@ -78,7 +76,6 @@ import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import { PageTransition } from "../shared/motion/PageTransition";
 import { registerKumiroServiceWorker } from "../shared/pwa";
 import "../shared/task-board.css";
-import { useTheme } from "../shared/theme";
 import { Badge, KeyboardShortcutsModal, Modal, SkeletonRows, useToast } from "../shared/ui";
 
 export interface ConsoleContextValue {
@@ -116,7 +113,6 @@ function deriveUserInitials(displayName?: string | null): string {
 export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const { t, locale } = useI18n();
   const w6 = readW6Text(t);
-  const { theme, toggleTheme } = useTheme();
   const { pushToast } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
@@ -642,7 +638,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         {mobileMenuOpen && (
           <div className="fixed inset-0 z-[70] flex lg:hidden">
             <div
-              className="fixed inset-0 bg-black/70"
+              className="fixed inset-0 bg-[var(--k-backdrop)]"
               onClick={() => setMobileMenuOpen(false)}
               aria-hidden="true"
             />
@@ -828,19 +824,6 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                       <span className="text-[12px] text-[var(--k-text-muted)]">Language</span>
                       <LanguageSwitcher compact />
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={toggleTheme}
-                      className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-[13px] text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-                    >
-                      {theme === "dark" ? (
-                        <Sun className="h-4 w-4 text-[var(--k-warning)]" />
-                      ) : (
-                        <Moon className="h-4 w-4 text-[var(--k-violet)]" />
-                      )}
-                      {theme === "dark" ? t.console.themeLight : t.console.themeDark}
-                    </button>
 
                     <button
                       type="button"

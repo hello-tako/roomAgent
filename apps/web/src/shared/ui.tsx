@@ -51,9 +51,9 @@ export function Badge({
     neutral: "border-[var(--k-border)] bg-[var(--k-hover)] text-[var(--k-text-secondary)]",
     accent: "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]",
     violet: "border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] text-[var(--k-violet)]",
-    success: "border-[#34d39944] bg-[var(--k-success-soft)] text-[var(--k-success)]",
-    warning: "border-[#fbbf2444] bg-[var(--k-warning-soft)] text-[var(--k-warning)]",
-    danger: "border-[#f8717144] bg-[var(--k-danger-soft)] text-[var(--k-danger)]",
+    success: "border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]",
+    warning: "border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] text-[var(--k-warning)]",
+    danger: "border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] text-[var(--k-danger)]",
   };
   return (
     <span
@@ -223,7 +223,7 @@ export function Modal({
       className="fixed inset-0 z-[80] flex items-center justify-center p-4"
     >
       <div
-        className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+        className="fixed inset-0 bg-[var(--k-backdrop)] backdrop-blur-xs"
         onClick={onClose}
         aria-hidden="true"
       />

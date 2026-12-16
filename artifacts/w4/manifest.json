@@ -9,36 +9,36 @@
       "filename": "w4-packs-gallery-375.png",
       "viewport": 375,
       "route": "/app/packs",
-      "size_bytes": 69420,
-      "sha256": "f978f43ce613167e14d0417a3f2dcb1127a7646fd675b9c5784cc07b3b39f3da"
+      "size_bytes": 68942,
+      "sha256": "f9f83a7d7c79df3b11fd23a411fe19637f8bf3f35048d02b0873480bd08c1b68"
     },
     {
       "filename": "w4-packs-gallery-390.png",
       "viewport": 390,
       "route": "/app/packs",
-      "size_bytes": 70698,
-      "sha256": "fb7752c7051014ad470f18498d2a897c32b3ddec9a5971443f94b24f59c4e41e"
+      "size_bytes": 70094,
+      "sha256": "31537ded16901925f3ffef9c8f1835f7efa2540ebe6da19876a5fb6945ac4e03"
     },
     {
       "filename": "w4-packs-gallery-430.png",
       "viewport": 430,
       "route": "/app/packs",
-      "size_bytes": 72933,
-      "sha256": "e55b16880cbc1935715bed29d2194633d3b3a82ce2c119567b505aa8b6c1f2bc"
+      "size_bytes": 72701,
+      "sha256": "a883f2b6645b9fde544b65120ddf3b77c15e0b6f0f23d4042863225980e0047f"
     },
     {
       "filename": "w4-packs-gallery-768.png",
       "viewport": 768,
       "route": "/app/packs",
-      "size_bytes": 120398,
-      "sha256": "6602ceb67041299fad5a5d9a15506742cd8596ef456837e4476267e8526a0c03"
+      "size_bytes": 121129,
+      "sha256": "ef327e15ceeca8aa7d54165ced3d0d734b3fa49525f40d58d4444190ecefc9b9"
     },
     {
       "filename": "w4-packs-gallery-1280.png",
       "viewport": 1280,
       "route": "/app/packs",
-      "size_bytes": 174206,
-      "sha256": "2c5e82a207c3233d738d94221a41f693b3d34554effa70cdd29e15c0189c2bef"
+      "size_bytes": 174969,
+      "sha256": "886bfeeda5317d29c9dc1a04d8429b9116d8339e0b9af9ced5575897bdb5ece1"
     }
   ]
 }

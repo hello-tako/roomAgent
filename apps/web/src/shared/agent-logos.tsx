@@ -11,6 +11,7 @@ import {
   siWindsurf,
   type SimpleIcon,
 } from "simple-icons";
+import { agentPalette, themes } from "../../../../packages/brand/src/tokens";
 import { MCP_URL } from "./constants";
 
 /** Second step for every client: redeem the one-time code with the `room_join` tool. */
@@ -33,16 +34,16 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "claude",
     name: "Claude Code",
     vendor: "Anthropic",
-    accent: "#d97757",
-    accentSoft: "rgba(217, 119, 87, 0.14)",
+    accent: agentPalette.claude.accent,
+    accentSoft: agentPalette.claude.soft,
     mcpSnippet: (code) => `claude mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
   },
   codex: {
     id: "codex",
     name: "Codex",
     vendor: "OpenAI",
-    accent: "#2de2c4",
-    accentSoft: "rgba(45, 226, 196, 0.14)",
+    accent: agentPalette.codex.accent,
+    accentSoft: agentPalette.codex.soft,
     mcpSnippet: (code) =>
       `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n${joinStep(code)}`,
   },
@@ -50,16 +51,16 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "gemini",
     name: "Gemini CLI",
     vendor: "Google",
-    accent: "#60a5fa",
-    accentSoft: "rgba(96, 165, 250, 0.14)",
+    accent: agentPalette.gemini.accent,
+    accentSoft: agentPalette.gemini.soft,
     mcpSnippet: (code) => `gemini mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
   },
   cursor: {
     id: "cursor",
     name: "Cursor",
     vendor: "Cursor",
-    accent: "#a78bfa",
-    accentSoft: "rgba(167, 139, 250, 0.14)",
+    accent: agentPalette.cursor.accent,
+    accentSoft: agentPalette.cursor.soft,
     mcpSnippet: (code) =>
       `// .cursor/mcp.json\n{ "mcpServers": { "kumiro": { "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
   },
@@ -67,8 +68,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "copilot",
     name: "GitHub Copilot",
     vendor: "GitHub",
-    accent: "#94a3b8",
-    accentSoft: "rgba(148, 163, 184, 0.14)",
+    accent: agentPalette.grok.accent,
+    accentSoft: agentPalette.grok.soft,
     mcpSnippet: (code) =>
       `// .vscode/mcp.json\n{ "servers": { "kumiro": { "type": "http", "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
   },
@@ -76,8 +77,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "windsurf",
     name: "Windsurf",
     vendor: "Codeium",
-    accent: "#2dd4bf",
-    accentSoft: "rgba(45, 212, 191, 0.14)",
+    accent: agentPalette.kimi.accent,
+    accentSoft: agentPalette.kimi.soft,
     mcpSnippet: (code) =>
       `// ~/.codeium/windsurf/mcp_config.json\n{ "mcpServers": { "kumiro": { "serverUrl": "${MCP_URL}" } } }\n${joinStep(code)}`,
   },
@@ -85,8 +86,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "mcp",
     name: "Custom MCP",
     vendor: "MCP Standard",
-    accent: "#8b7bff",
-    accentSoft: "rgba(139, 123, 255, 0.14)",
+    accent: agentPalette.custom.accent,
+    accentSoft: agentPalette.custom.soft,
     mcpSnippet: (code) => `# Any MCP client (Streamable HTTP)\nURL: ${MCP_URL}\n${joinStep(code)}`,
   },
 };
@@ -203,12 +204,12 @@ export function AgentBadgeAvatar({
   const meta = AGENT_BRANDS[brandId];
   const dotColor =
     status === "online"
-      ? "#34d399"
+      ? themes.light.success
       : status === "working"
-        ? "#2de2c4"
+        ? themes.light.accent
         : status === "tripped"
-          ? "#f87171"
-          : "#64748b";
+          ? themes.light.danger
+          : themes.light.textMuted;
 
   return (
     <span
@@ -216,7 +217,7 @@ export function AgentBadgeAvatar({
         width: size,
         height: size,
         backgroundColor: meta.accentSoft,
-        borderColor: `${meta.accent}44`,
+        borderColor: `color-mix(in srgb, ${meta.accent} 32%, ${themes.light.border})`,
         color: meta.accent,
       }}
       className="relative inline-flex shrink-0 items-center justify-center rounded-[10px] border"

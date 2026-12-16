@@ -1922,7 +1922,7 @@ export function W4PacksPage() {
                   {/* 2. Commerce Catalog & Mandatory Approval Gate */}
                   {domainTab === "commerce" && (
                     <div className="space-y-4">
-                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-warning)]">
+                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-warning)]">
                         <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
                         <span>
                           {t.w4.mandatoryGateBadge}: Catalog items cannot publish until
@@ -2057,7 +2057,7 @@ export function W4PacksPage() {
                                   <button
                                     type="button"
                                     onClick={() => void handleProductTransition(prod.id, "publish")}
-                                    className="min-h-[44px] rounded-xl bg-[var(--k-success)] px-3 py-1.5 text-[12px] font-semibold text-black"
+                                    className="min-h-[44px] rounded-xl bg-[var(--k-success)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
                                   >
                                     Publish
                                   </button>
@@ -2636,7 +2636,7 @@ export function W4PacksPage() {
           {customError && (
             <div
               role="alert"
-              className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] text-[var(--k-danger)]"
+              className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] text-[var(--k-danger)]"
             >
               {customError}
             </div>

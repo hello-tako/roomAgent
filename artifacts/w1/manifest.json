@@ -9,71 +9,71 @@
       "filename": "w1-audit-375.png",
       "viewport": 375,
       "route": "/app/audit",
-      "size_bytes": 34133,
-      "sha256": "4119193b53a81f10c88cdbac09963be6351e31a6670db84ab5eef91fd0d4770e"
+      "size_bytes": 34209,
+      "sha256": "b0176f0578e5549d67d9be832a0a2f81be56f3c21e3e930401814442611a5333"
     },
     {
       "filename": "w1-settings-375.png",
       "viewport": 375,
       "route": "/app/settings",
-      "size_bytes": 135417,
-      "sha256": "4aa61287e9a32864cf7dc8605fd9ef248ed3da59090918ae664c58a419a4a762"
+      "size_bytes": 136853,
+      "sha256": "ae6e7daa9fcf1373822c837b1501dfb3ed2d4f11c08344cd0de3904e21d722c0"
     },
     {
       "filename": "w1-audit-390.png",
       "viewport": 390,
       "route": "/app/audit",
-      "size_bytes": 34233,
-      "sha256": "67d520140fc6d5f65b2a694f2fd7d78af7734a497ca7ecb6f0114e0e09586288"
+      "size_bytes": 33939,
+      "sha256": "5f014651edfed4d2677306c90b9bbb60d1f6dc46995d1b6aae25fa251f3bc01b"
     },
     {
       "filename": "w1-settings-390.png",
       "viewport": 390,
       "route": "/app/settings",
-      "size_bytes": 134982,
-      "sha256": "65c490d06b78925f7f8ed16325929f2a26e900388aaeebfded080ec53bf7313a"
+      "size_bytes": 136182,
+      "sha256": "0692aa586677163cd73b339194964c751b70193b9b5e8b021f9d66f65c7b97dc"
     },
     {
       "filename": "w1-audit-430.png",
       "viewport": 430,
       "route": "/app/audit",
-      "size_bytes": 34355,
-      "sha256": "2cda31bb7c68a3d5c3312c7aa36831fadf2723d3364b6d4f78f5c8ec1c00627d"
+      "size_bytes": 34416,
+      "sha256": "6024b768d51b26d23c0d0ccfd3bbb4a993a25c003ab488ce1f1c1d485f614e00"
     },
     {
       "filename": "w1-settings-430.png",
       "viewport": 430,
       "route": "/app/settings",
-      "size_bytes": 134223,
-      "sha256": "da7b069939678396e831b933179adbccdaf4876645b52e99c46f9d67c815bfc5"
+      "size_bytes": 135374,
+      "sha256": "43718d87afe201cd87a77cba166e7b58626ca35aa9712018ccd307a7669764b2"
     },
     {
       "filename": "w1-audit-768.png",
       "viewport": 768,
       "route": "/app/audit",
-      "size_bytes": 45483,
-      "sha256": "b6c4154d1c98143babc0bbec983a16de92e1531d3f2636ee4e8b026a53d30f1b"
+      "size_bytes": 45673,
+      "sha256": "8bb3cf92af38dbbe93a5e19f783ed5e381284aa1d633f9f462098203583c8c8e"
     },
     {
       "filename": "w1-settings-768.png",
       "viewport": 768,
       "route": "/app/settings",
-      "size_bytes": 138724,
-      "sha256": "12ca745db87ad414eeec172992c0c96f660a333fedc77756e882d2e89178d596"
+      "size_bytes": 140573,
+      "sha256": "4797e38b95cd54f017b6fb3286edd5127b4c22c3c4cc63a3dacad46decb65ff2"
     },
     {
       "filename": "w1-audit-1280.png",
       "viewport": 1280,
       "route": "/app/audit",
-      "size_bytes": 85579,
-      "sha256": "ae40790eb9a371f23c937380d5774214bf59fd871afb1b2fe3798816de5f8e69"
+      "size_bytes": 85915,
+      "sha256": "8bce1437a974e8c4ba0492aa948a9a00009fb08a9d17c06f7fb5a2ab4e90a59a"
     },
     {
       "filename": "w1-settings-1280.png",
       "viewport": 1280,
       "route": "/app/settings",
-      "size_bytes": 179555,
-      "sha256": "38c1cbe2e8c14de52f8843826ff2ea580c36e7e300a60e387ca554276b6d753c"
+      "size_bytes": 180726,
+      "sha256": "17d833503b1a09f143ff4c9a2a1d2c40e16890559637fc9fd5842fd4a5f38c1b"
     }
   ]
 }

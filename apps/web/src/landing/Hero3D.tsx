@@ -4,6 +4,7 @@ import { Bloom, ChromaticAberration, EffectComposer } from "@react-three/postpro
 import { BlendFunction } from "postprocessing";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
 
 interface AgentOrbitConfig {
   name: string;
@@ -18,7 +19,7 @@ interface AgentOrbitConfig {
 const AGENT_ORBITS: AgentOrbitConfig[] = [
   {
     name: "Claude Code",
-    color: "#d97757",
+    color: agentPalette.claude.accent,
     radius: 2.55,
     speed: 0.42,
     tiltX: 0.35,
@@ -27,7 +28,7 @@ const AGENT_ORBITS: AgentOrbitConfig[] = [
   },
   {
     name: "Codex",
-    color: "#2de2c4",
+    color: agentPalette.codex.accent,
     radius: 2.95,
     speed: 0.34,
     tiltX: -0.4,
@@ -36,7 +37,7 @@ const AGENT_ORBITS: AgentOrbitConfig[] = [
   },
   {
     name: "Gemini CLI",
-    color: "#60a5fa",
+    color: agentPalette.gemini.accent,
     radius: 3.35,
     speed: 0.28,
     tiltX: 0.22,
@@ -45,7 +46,7 @@ const AGENT_ORBITS: AgentOrbitConfig[] = [
   },
   {
     name: "Cursor",
-    color: "#a78bfa",
+    color: agentPalette.cursor.accent,
     radius: 2.2,
     speed: 0.5,
     tiltX: -0.25,
@@ -80,7 +81,7 @@ function OrbitRing({ cfg }: { cfg: AgentOrbitConfig }) {
     return pts;
   }, [cfg.radius, cfg.tiltX, cfg.tiltZ]);
 
-  return <Line points={points} color={cfg.color} lineWidth={1} transparent opacity={0.22} />;
+  return <Line points={points} color={cfg.color} lineWidth={1.1} transparent opacity={0.28} />;
 }
 
 function AgentOrbNode({ cfg }: { cfg: AgentOrbitConfig }) {
@@ -98,7 +99,7 @@ function AgentOrbNode({ cfg }: { cfg: AgentOrbitConfig }) {
     const mat = new THREE.LineBasicMaterial({
       color: cfg.color,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.36,
     });
     return new THREE.Line(beamGeometry, mat);
   }, [beamGeometry, cfg.color]);
@@ -141,14 +142,14 @@ function AgentOrbNode({ cfg }: { cfg: AgentOrbitConfig }) {
           <meshStandardMaterial
             color={cfg.color}
             emissive={cfg.color}
-            emissiveIntensity={1.5}
-            roughness={0.2}
-            metalness={0.6}
+            emissiveIntensity={0.35}
+            roughness={0.24}
+            metalness={0.18}
           />
         </mesh>
         <mesh>
           <sphereGeometry args={[0.26, 20, 20]} />
-          <meshBasicMaterial color={cfg.color} transparent opacity={0.16} />
+          <meshBasicMaterial color={cfg.color} transparent opacity={0.14} />
         </mesh>
       </group>
     </>
@@ -205,16 +206,17 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
     state.camera.lookAt(0, 0, 0);
   });
 
-  const aberrationOffset = useMemo(() => new THREE.Vector2(0.00055, 0.00055), []);
+  const aberrationOffset = useMemo(() => new THREE.Vector2(0.00035, 0.00035), []);
 
   return (
     <>
-      <color attach="background" args={["#07080c"]} />
-      <fog attach="fog" args={["#07080c", 8, 18]} />
-      <ambientLight intensity={0.45} />
-      <pointLight position={[5, 5, 5]} intensity={2.2} color="#2de2c4" />
-      <pointLight position={[-5, -3, 4]} intensity={1.8} color="#8b7bff" />
-      <pointLight position={[0, 4, -5]} intensity={1.2} color="#60a5fa" />
+      <color attach="background" args={[themes.light.bgElevated]} />
+      <fog attach="fog" args={[themes.light.bgElevated, 9, 19]} />
+      <ambientLight intensity={1.35} color={themes.light.surface} />
+      <directionalLight position={[4, 6, 5]} intensity={1.4} color={themes.light.bgWarm} />
+      <pointLight position={[5, 5, 5]} intensity={1.6} color={tokens.indigo} />
+      <pointLight position={[-5, -3, 4]} intensity={1.4} color={tokens.coral} />
+      <pointLight position={[0, 4, -5]} intensity={1.0} color={agentPalette.gemini.accent} />
 
       <group ref={rigRef}>
         <Float speed={1.4} rotationIntensity={0.25} floatIntensity={0.35}>
@@ -222,34 +224,34 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
           <mesh ref={coreOuterRef}>
             <icosahedronGeometry args={[1.08, 1]} />
             <meshPhysicalMaterial
-              color="#121c2c"
-              roughness={0.12}
-              metalness={0.25}
-              transmission={0.62}
-              thickness={1.4}
-              ior={1.38}
+              color={tokens["indigo-100"]}
+              roughness={0.14}
+              metalness={0.08}
+              transmission={0.58}
+              thickness={1.2}
+              ior={1.36}
               clearcoat={1}
               clearcoatRoughness={0.12}
-              emissive="#1a4e56"
-              emissiveIntensity={0.45}
+              emissive={tokens.indigo}
+              emissiveIntensity={0.12}
             />
           </mesh>
 
           {/* Wireframe Lattice Cage */}
           <mesh scale={1.14}>
             <icosahedronGeometry args={[1.08, 1]} />
-            <meshBasicMaterial color="#2de2c4" wireframe transparent opacity={0.26} />
+            <meshBasicMaterial color={tokens.indigo} wireframe transparent opacity={0.32} />
           </mesh>
 
           {/* Luminous Inner Core */}
           <mesh ref={coreInnerRef}>
             <octahedronGeometry args={[0.52, 0]} />
             <meshStandardMaterial
-              color="#2de2c4"
-              emissive="#2de2c4"
-              emissiveIntensity={2.1}
-              roughness={0.15}
-              metalness={0.4}
+              color={tokens.coral}
+              emissive={tokens.coral}
+              emissiveIntensity={0.55}
+              roughness={0.2}
+              metalness={0.25}
             />
           </mesh>
         </Float>
@@ -260,24 +262,24 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
       </group>
 
       <Sparkles
-        count={95}
+        count={85}
         scale={[11, 7, 10]}
-        size={1.6}
-        speed={0.28}
-        opacity={0.45}
-        color="#2de2c4"
+        size={1.5}
+        speed={0.24}
+        opacity={0.36}
+        color={tokens.indigo}
       />
       <Sparkles
-        count={55}
+        count={50}
         scale={[10, 6, 8]}
         size={1.3}
-        speed={0.2}
-        opacity={0.35}
-        color="#8b7bff"
+        speed={0.18}
+        opacity={0.32}
+        color={tokens.coral}
       />
 
       <EffectComposer multisampling={0}>
-        <Bloom intensity={0.75} luminanceThreshold={0.45} mipmapBlur />
+        <Bloom intensity={0.18} luminanceThreshold={0.98} mipmapBlur />
         <ChromaticAberration
           blendFunction={BlendFunction.NORMAL}
           offset={aberrationOffset}
@@ -293,22 +295,22 @@ function StaticHeroPoster() {
   return (
     <div
       aria-hidden="true"
-      className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#07080c]"
+      className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[var(--k-bg-elevated)]"
     >
       <div
         className="pointer-events-none absolute inset-0"
         style={{
           background:
-            "radial-gradient(circle at 50% 45%, rgba(45,226,196,0.22), transparent 52%), radial-gradient(circle at 65% 35%, rgba(139,123,255,0.18), transparent 48%)",
+            "radial-gradient(circle at 50% 45%, var(--k-mesh-primary), transparent 54%), radial-gradient(circle at 65% 35%, var(--k-mesh-secondary), transparent 48%)",
         }}
       />
-      <svg viewBox="0 0 600 420" className="h-auto w-[min(92%,640px)] opacity-90" fill="none">
+      <svg viewBox="0 0 600 420" className="h-auto w-[min(92%,640px)] opacity-95" fill="none">
         <ellipse
           cx="300"
           cy="210"
           rx="220"
           ry="86"
-          stroke="#2de2c4"
+          stroke={tokens.indigo}
           strokeOpacity="0.28"
           strokeWidth="1.2"
           transform="rotate(-14 300 210)"
@@ -318,8 +320,8 @@ function StaticHeroPoster() {
           cy="210"
           rx="185"
           ry="74"
-          stroke="#8b7bff"
-          strokeOpacity="0.28"
+          stroke={tokens.coral}
+          strokeOpacity="0.3"
           strokeWidth="1.2"
           transform="rotate(18 300 210)"
         />
@@ -328,28 +330,28 @@ function StaticHeroPoster() {
           cy="210"
           rx="250"
           ry="96"
-          stroke="#60a5fa"
-          strokeOpacity="0.2"
+          stroke={agentPalette.gemini.accent}
+          strokeOpacity="0.24"
           strokeWidth="1.2"
           transform="rotate(6 300 210)"
         />
         <polygon
           points="300,126 368,166 368,254 300,294 232,254 232,166"
-          fill="#0f1522"
-          stroke="#2de2c4"
+          fill={themes.light.bgWarm}
+          stroke={tokens.indigo}
           strokeWidth="1.8"
         />
         <polygon
           points="300,162 338,210 300,258 262,210"
-          fill="#2de2c4"
+          fill={tokens.coral}
           fillOpacity="0.22"
-          stroke="#8b7bff"
+          stroke={tokens.coral}
           strokeWidth="1.5"
         />
-        <circle cx="115" cy="186" r="10" fill="#d97757" />
-        <circle cx="485" cy="176" r="10" fill="#2de2c4" />
-        <circle cx="442" cy="285" r="10" fill="#60a5fa" />
-        <circle cx="164" cy="272" r="9" fill="#a78bfa" />
+        <circle cx="115" cy="186" r="10" fill={agentPalette.claude.accent} />
+        <circle cx="485" cy="176" r="10" fill={agentPalette.codex.accent} />
+        <circle cx="442" cy="285" r="10" fill={agentPalette.gemini.accent} />
+        <circle cx="164" cy="272" r="9" fill={agentPalette.cursor.accent} />
       </svg>
     </div>
   );
@@ -412,7 +414,7 @@ export default function Hero3D() {
 
   if (!webglReady || reducedMotion) {
     return (
-      <div ref={containerRef} className="h-full w-full">
+      <div ref={containerRef} className="h-full w-full bg-[var(--k-bg-elevated)]">
         <StaticHeroPoster />
       </div>
     );
@@ -421,7 +423,7 @@ export default function Hero3D() {
   const active = inView && tabVisible;
 
   return (
-    <div ref={containerRef} className="h-full w-full" aria-hidden="true">
+    <div ref={containerRef} className="h-full w-full bg-[var(--k-bg-elevated)]" aria-hidden="true">
       <Canvas
         dpr={[1, 1.5]}
         frameloop={active ? "always" : "never"}

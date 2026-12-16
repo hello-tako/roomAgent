@@ -784,7 +784,7 @@ export function RoomPage() {
                       type="button"
                       onClick={() => openInviteModal(member.employee_id)}
                       title={`Issue token for ${member.display_name}`}
-                      className="rounded-lg p-1 text-[var(--k-text-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-accent)]"
+                      className="rounded-lg p-1 text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-accent)]"
                     >
                       <KeyRound className="h-3.5 w-3.5" />
                     </button>
@@ -875,7 +875,7 @@ export function RoomPage() {
                       setMessage(item.cmd);
                       composerRef.current?.focus();
                     }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-surface-hover)]"
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
                   >
                     <span className="font-mono font-semibold text-[var(--k-accent)]">
                       {item.cmd.trim()}
@@ -893,7 +893,7 @@ export function RoomPage() {
                     key={m.employee_id}
                     type="button"
                     onClick={() => insertMention(m.display_name)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-surface-hover)]"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
                   >
                     <Bot className="h-3.5 w-3.5 text-[var(--k-violet)]" />
                     <span className="font-medium text-[var(--k-text)]">{m.display_name}</span>
@@ -925,7 +925,7 @@ export function RoomPage() {
                   <button
                     type="button"
                     onClick={() => setMessage((m) => (m.startsWith("/task ") ? m : `/task ${m}`))}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                   >
                     <Terminal className="h-3 w-3" />
                     /task
@@ -933,7 +933,7 @@ export function RoomPage() {
                   <button
                     type="button"
                     onClick={insertCodeSnippet}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                   >
                     <Code2 className="h-3 w-3" />
                     Code
@@ -1384,7 +1384,7 @@ export function RoomPage() {
             )}
           </div>
 
-          <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[#06080f] p-3 font-mono text-[11.5px] leading-5 text-[#e2e8f0]">
+          <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[11.5px] leading-5 text-[var(--k-text)]">
             {inviteSnippet}
           </pre>
         </div>

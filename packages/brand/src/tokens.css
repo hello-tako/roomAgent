@@ -5,11 +5,85 @@
   font-display: swap;
   src: url("../fonts/space-grotesk-bold.woff2") format("woff2");
 }
+
+@font-face {
+  font-family: "Geist Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-vietnamese-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301,
+    U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+
+@font-face {
+  font-family: "Geist Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Geist Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Geist Mono Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-mono-vietnamese-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301,
+    U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB;
+}
+
+@font-face {
+  font-family: "Geist Mono Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-mono-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Geist Mono Variable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-mono-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
+  color-scheme: light;
+
+  /* Canonical Brand Core */
   --k-indigo: #3b2be0;
   --k-coral: #ff6b4a;
   --k-cream: #fff4e6;
   --k-ink: #12112a;
+
+  /* Indigo Scale */
   --k-indigo-50: #f3f2fd;
   --k-indigo-100: #e6e3fb;
   --k-indigo-200: #c8c4f6;
@@ -21,6 +95,8 @@
   --k-indigo-800: #1f1777;
   --k-indigo-900: #150f51;
   --k-indigo-950: #0c092f;
+
+  /* Coral Scale */
   --k-coral-50: #fff6f4;
   --k-coral-100: #ffece7;
   --k-coral-200: #ffd6cc;
@@ -32,33 +108,151 @@
   --k-coral-800: #873927;
   --k-coral-900: #5c271b;
   --k-coral-950: #361610;
-  --k-radius: 12px;
-  --k-shadow: 0 4px 18px #12112a1a;
-  --k-space: 8px;
-  --k-motion: 160ms;
-  --k-display: "Space Grotesk", system-ui, sans-serif;
-  --k-body: Inter, system-ui, sans-serif;
-  --k-mono: "JetBrains Mono", monospace;
-  --k-bg: #fff4e6;
+
+  /* Light Surfaces & Elevation */
+  --k-bg: #faf8f4;
+  --k-bg-warm: #fff4e6;
+  --k-bg-rail: #f4f1eb;
+  --k-bg-tonal: #f1ede5;
+  --k-bg-elevated: #fffaf3;
+  --k-surface: #ffffff;
+  --k-surface-warm: #fffdfa;
+  --k-surface-glass: rgba(255, 255, 255, 0.88);
+  --k-header-bg: rgba(250, 248, 244, 0.94);
+  --k-hover: rgba(18, 17, 42, 0.045);
+  --k-active: rgba(59, 43, 224, 0.09);
+  --k-backdrop: rgba(18, 17, 42, 0.46);
+  --k-dot-grid: #dac6b2;
+
+  /* Borders & Focus Ring (WCAG 1.4.11 >= 3:1 for control borders & focus) */
+  --k-border: #dfd9ce;
+  --k-border-strong: #8a859e;
+  --k-focus-ring: #3b2be0;
+
+  /* 3-Tier Typography Ink (WCAG AA/AAA >= 6.1:1 on all light surfaces) */
   --k-text: #12112a;
+  --k-text-secondary: #373552;
+  --k-text-muted: #5c5975;
+
+  /* Primary & Secondary Accents */
+  --k-accent: #3b2be0;
+  --k-accent-hover: #291e9d;
+  --k-accent-fg: #ffffff;
+  --k-accent-soft: #eeedff;
+  --k-accent-border: #7468e9;
+
+  --k-violet: #291e9d;
+  --k-violet-soft: #f3f2fd;
+  --k-violet-border: #7468e9;
+
+  --k-coral-text: #873927;
+  --k-coral-soft: #ffece7;
+  --k-coral-border: #e05e41;
+
+  /* Semantic Statuses (all >= 5.8:1 on soft & white surfaces) */
   --k-success: #09633d;
+  --k-success-soft: #e6f6ef;
+  --k-success-border: #52b788;
+
   --k-warning: #774600;
+  --k-warning-soft: #fff3db;
+  --k-warning-border: #d99b26;
+
   --k-danger: #af2540;
+  --k-danger-soft: #fdecef;
+  --k-danger-border: #df6b80;
+
   --k-info: #283eb3;
+  --k-info-soft: #edf0ff;
+  --k-info-border: #788be6;
+
+  /* Light-Safe Agent Identity Tokens */
+  --k-agent-claude: #9e4222;
+  --k-agent-claude-soft: #ffece5;
+  --k-agent-codex: #09633d;
+  --k-agent-codex-soft: #e6f6ef;
+  --k-agent-gemini: #283eb3;
+  --k-agent-gemini-soft: #edf0ff;
+  --k-agent-cursor: #3b2be0;
+  --k-agent-cursor-soft: #eeedff;
+  --k-agent-grok: #373552;
+  --k-agent-grok-soft: #efedf4;
+  --k-agent-kimi: #0d6861;
+  --k-agent-kimi-soft: #e5f6f4;
+  --k-agent-custom: #5326a8;
+  --k-agent-custom-soft: #f2ecfd;
+
+  /* Ambient Mesh & Grid Helpers */
+  --k-mesh-primary: rgba(59, 43, 224, 0.08);
+  --k-mesh-secondary: rgba(255, 107, 74, 0.1);
+  --k-mesh-tertiary: rgba(59, 43, 224, 0.05);
+  --k-grid-line: rgba(18, 17, 42, 0.055);
+
+  /* Radii */
+  --k-radius-sm: 8px;
+  --k-radius: 12px;
+  --k-radius-md: 14px;
+  --k-radius-lg: 18px;
+  --k-radius-xl: 20px;
+  --k-radius-2xl: 28px;
+  --k-radius-pill: 9999px;
+
+  /* Light Shadows */
+  --k-shadow-xs: 0 2px 4px rgba(18, 17, 42, 0.04);
+  --k-shadow: 0 4px 18px rgba(18, 17, 42, 0.08);
+  --k-shadow-card: 0 10px 28px rgba(18, 17, 42, 0.06);
+  --k-shadow-modal: 0 24px 60px rgba(18, 17, 42, 0.16);
+
+  /* Spacing Scale */
+  --k-space-xs: 4px;
+  --k-space: 8px;
+  --k-space-sm: 8px;
+  --k-space-md: 16px;
+  --k-space-lg: 24px;
+  --k-space-xl: 32px;
+  --k-space-2xl: 48px;
+
+  /* Motion */
+  --k-motion: 160ms;
+
+  /* Unified Typography */
+  --k-font-display:
+    "Space Grotesk", "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --k-font-sans:
+    "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN",
+    "Noto Sans JP", sans-serif;
+  --k-font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Backward-compatible font aliases */
+  --k-display: var(--k-font-display);
+  --k-body: var(--k-font-sans);
+  --k-mono: var(--k-font-mono);
 }
-[data-theme="dark"] {
+
+/* Unactivated dark token reserve for future roadmap; never enabled by runtime or prefers-color-scheme. */
+:root[data-future-theme="dark"] {
   --k-bg: #12112a;
+  --k-surface: #1b1938;
+  --k-bg-elevated: #232046;
   --k-text: #fff4e6;
+  --k-text-secondary: #d7d3eb;
+  --k-text-muted: #a6a1c2;
+  --k-border: #343059;
+  --k-border-strong: #7670a3;
+  --k-accent: #a59df1;
+  --k-accent-fg: #12112a;
   --k-success: #73dca8;
   --k-warning: #ffd786;
   --k-danger: #ff93a6;
   --k-info: #a7beff;
 }
+
 h1,
 h2,
 h3 {
-  font-family: var(--k-display);
+  font-family: var(--k-font-display);
 }
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --k-motion: 0ms;

@@ -441,7 +441,7 @@ export function W8StatusPage() {
                 <article
                   key={inc.id}
                   data-testid={`status-incident-${inc.id}`}
-                  className="rounded-2xl border border-[#fbbf2444] bg-[var(--k-surface)] p-5"
+                  className="rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-surface)] p-5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-[15.5px] font-semibold text-[var(--k-text)]">

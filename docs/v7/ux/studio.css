@@ -1,16 +1,12 @@
-@font-face {
-  font-family: Space;
-  src: url("../../../packages/brand/fonts/space-grotesk-bold.woff2") format("woff2");
-  font-weight: 700;
-}
+@import "../../../packages/brand/src/tokens.css";
 :root {
-  --blue: #3b2be0;
-  --ink: #12112a;
-  --muted: #636176;
-  --rule: #e6e3df;
-  --paper: #fffdfa;
-  --lilac: #eeedff;
-  --coral: #ff6b4a;
+  --blue: var(--k-accent);
+  --ink: var(--k-text);
+  --muted: var(--k-text-muted);
+  --rule: var(--k-border);
+  --paper: var(--k-surface-warm);
+  --lilac: var(--k-accent-soft);
+  --coral: var(--k-coral);
 }
 * {
   box-sizing: border-box;
@@ -18,14 +14,9 @@
 }
 body {
   margin: 0;
-  background: #faf8f4;
+  background: var(--k-bg);
   color: var(--ink);
-  font:
-    15px/1.5 Inter,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
+  font: 15px/1.5 var(--k-font-sans);
   overflow-wrap: anywhere;
 }
 header,
@@ -57,16 +48,14 @@ a {
   font-weight: 600;
 }
 :focus-visible {
-  outline: 3px solid #594be9;
+  outline: 3px solid var(--k-focus-ring);
   outline-offset: 4px;
 }
 .brand {
   display: flex;
   align-items: center;
   gap: 10px;
-  font:
-    700 24px Space,
-    sans-serif;
+  font: 700 24px var(--k-font-display);
   letter-spacing: -1px;
 }
 small,
@@ -85,10 +74,7 @@ strong {
 }
 h1,
 h2 {
-  font-family:
-    Space,
-    -apple-system,
-    sans-serif;
+  font-family: var(--k-font-display);
   margin: 6px 0 0;
   letter-spacing: -0.045em;
   line-height: 1.14;
@@ -101,7 +87,7 @@ h2 {
   font-size: 21px;
 }
 p {
-  color: #555467;
+  color: var(--k-text-secondary);
   margin: 12px 0 22px;
 }
 .button,
@@ -118,7 +104,7 @@ p {
 .button {
   background: var(--blue);
   border: 1px solid transparent;
-  color: white;
+  color: var(--k-accent-fg);
   padding: 12px;
   margin: 10px 0;
 }
@@ -127,13 +113,13 @@ p {
 }
 .light,
 .picker a {
-  background: white;
+  background: var(--k-surface);
   color: var(--ink);
-  border: 1px solid #dbd9e2;
-  box-shadow: 0 2px 1px #22195606;
+  border: 1px solid var(--k-border-strong);
+  box-shadow: var(--k-shadow-xs);
 }
 .button:hover {
-  background: #281ab2;
+  background: var(--k-accent-hover);
 }
 .light:hover,
 .picker a:hover,
@@ -199,8 +185,8 @@ main:not(:has(:target)) #login,
   border-radius: 24px;
   display: grid;
   place-items: center;
-  background-color: #fff4e6;
-  background-image: radial-gradient(#dac6b2 0.75px, transparent 1px);
+  background-color: var(--k-bg-warm);
+  background-image: radial-gradient(var(--k-dot-grid) 0.75px, transparent 1px);
   background-size: 16px 16px;
 }
 .print svg {
@@ -217,7 +203,7 @@ main:not(:has(:target)) #login,
   letter-spacing: -0.055em;
 }
 .welcome h1 span {
-  color: var(--coral);
+  color: var(--k-coral-700);
 }
 .welcome small {
   text-align: center;
@@ -250,7 +236,7 @@ i {
   color: var(--blue);
   background: var(--lilac);
   border-radius: 9px;
-  font: bold 15px monospace;
+  font: bold 15px var(--k-font-mono);
 }
 .methods {
   text-align: center;
@@ -273,13 +259,12 @@ i {
 code {
   display: block;
   text-align: left;
-  background: var(--ink);
-  color: white;
+  background: var(--k-bg-elevated);
+  color: var(--k-text);
+  border: 1px solid var(--k-border);
   padding: 20px;
   border-radius: 13px;
-  font:
-    14px/1.65 ui-monospace,
-    monospace;
+  font: 14px/1.65 var(--k-font-mono);
   user-select: all;
   margin-bottom: 18px;
 }
@@ -303,8 +288,8 @@ code {
 #more .arrival {
   align-items: flex-start;
   margin: 18px 0 28px;
-  border-color: #cde8dc;
-  background: #f0faf5;
+  border-color: var(--k-success-border);
+  background: var(--k-success-soft);
 }
 #more p {
   margin: 8px 0 16px;
@@ -316,28 +301,26 @@ code {
   display: grid;
   place-items: center;
   border-radius: 50% 50% 50% 12px;
-  font:
-    700 17px Space,
-    sans-serif;
+  font: 700 17px var(--k-font-display);
   background: var(--lilac);
   color: var(--blue);
 }
 .wave {
-  background: #ffe1d4;
-  color: #913600;
+  background: var(--k-coral-soft);
+  color: var(--k-coral-text);
 }
 .me {
   background: var(--ink);
-  color: white;
+  color: var(--k-accent-fg);
   border-radius: 50%;
 }
 .busy,
 .live {
   font-weight: 600;
-  color: #127251;
+  color: var(--k-success);
 }
 .busy {
-  color: #a33b16;
+  color: var(--k-coral-text);
 }
 .busy::before,
 .live::before {
@@ -347,7 +330,7 @@ code {
   height: 7px;
   border-radius: 50%;
   margin-right: 5px;
-  background: #17a375;
+  background: var(--k-success);
 }
 .busy::before {
   background: var(--coral);
@@ -391,7 +374,7 @@ code {
 .studio article {
   padding: 18px 15px;
   border: 1px solid var(--rule);
-  background: white;
+  background: var(--k-surface);
   border-radius: 19px;
 }
 .studio h2 {
@@ -413,13 +396,13 @@ time {
   margin-left: 6px;
 }
 .message p {
-  color: #37364c;
+  color: var(--k-text-secondary);
   margin: 3px 0 6px;
 }
 .inline {
   display: inline-block;
   border-radius: 9px;
-  background: #f3f2ff;
+  background: var(--k-violet-soft);
   color: var(--blue);
   font-size: 13px;
   padding: 10px 12px;
@@ -467,7 +450,7 @@ summary::marker {
   margin-bottom: 16px;
   padding: 6%;
   border-radius: 10px;
-  background: #fff1d9;
+  background: var(--k-bg-warm);
   container-type: inline-size;
 }
 .cover svg {
@@ -516,14 +499,14 @@ header small {
 }
 .language [aria-pressed="true"] {
   background: var(--blue);
-  color: white;
+  color: var(--k-accent-fg);
 }
 .copy,
 textarea {
   width: 100%;
 }
 .error {
-  color: #a52819;
+  color: var(--k-danger);
   font-weight: 600;
 }
 .connection,
@@ -531,7 +514,7 @@ textarea {
   margin-block: 14px;
   padding: 14px;
   border-radius: 14px;
-  background: #faf8f4;
+  background: var(--k-bg);
 }
 .connection small,
 .review small {
@@ -552,9 +535,10 @@ textarea {
 textarea {
   display: block;
   margin-top: 6px;
-  border: 1px solid #bdbbcc;
+  border: 1px solid var(--k-border-strong);
   border-radius: 10px;
   padding: 10px;
+  background: var(--k-surface);
   font: inherit;
   font-size: 16px;
   resize: vertical;
@@ -579,9 +563,9 @@ textarea {
   }
   #login,
   .sheet {
-    background: white;
+    background: var(--k-surface);
     border-radius: 28px;
-    box-shadow: 0 16px 50px #231c4110;
+    box-shadow: var(--k-shadow-card);
     border: 1px solid var(--rule);
     padding: 36px;
   }
@@ -645,7 +629,7 @@ textarea {
     font-size: 15px;
   }
   .studio article:target {
-    border-color: #aba4f6;
+    border-color: var(--k-accent-border);
   }
   .cover {
     aspect-ratio: 2.65;

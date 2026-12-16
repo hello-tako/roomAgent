@@ -44,7 +44,7 @@ function taskTone(state: string): "success" | "warning" | "accent" | "danger" | 
   if (state === "COMPLETED") return "success";
   if (state === "AWAITING_APPROVAL") return "warning";
   if (state === "IN_PROGRESS") return "accent";
-  if (state === "PAUSED" || state === "CANCELLED") return "danger";
+  if (state === "PAUSED" || state === "CANCELLED" || state === "BLOCKED") return "danger";
   return "neutral";
 }
 
@@ -369,7 +369,7 @@ export function TasksPage() {
       {selectedTask && (
         <div className="fixed inset-0 z-[75] flex justify-end">
           <div
-            className="fixed inset-0 bg-black/60"
+            className="fixed inset-0 bg-[var(--k-backdrop)]"
             onClick={() => setSelectedTask(null)}
             aria-hidden="true"
           />
@@ -686,7 +686,7 @@ export function AgentsPage() {
                               <button
                                 type="button"
                                 onClick={() => void handleSuspend(emp)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#f8717144] bg-[var(--k-danger-soft)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--k-danger)]"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--k-danger)]"
                               >
                                 <ShieldAlert className="h-3.5 w-3.5" />
                                 {t.console.suspend}
@@ -715,7 +715,7 @@ export function AgentsPage() {
         subtitle="Expires in 10 minutes. Run inside your MCP-enabled coding agent."
       >
         {joinModalEmp && issuedCode && (
-          <div className="rounded-xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
+          <div className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4 text-[var(--k-text)]">
             <div className="mb-2 flex items-start justify-between gap-2">
               <span className="flex min-w-0 flex-1 items-start gap-1.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
                 <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
@@ -729,7 +729,7 @@ export function AgentsPage() {
                   setCopiedCode(true);
                   window.setTimeout(() => setCopiedCode(false), 1500);
                 }}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
               >
                 {copiedCode ? (
                   <Check className="h-3 w-3 text-[var(--k-success)]" />
@@ -739,7 +739,7 @@ export function AgentsPage() {
                 {copiedCode ? "Copied" : "Copy"}
               </button>
             </div>
-            <pre className="m-0 overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-accent)]">
+            <pre className="m-0 overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-text)]">
               <code>
                 {AGENT_BRANDS[resolveAgentBrandId(joinModalEmp.display_name)].mcpSnippet(
                   issuedCode,
@@ -754,7 +754,7 @@ export function AgentsPage() {
       {drawerEmp && (
         <div className="fixed inset-0 z-[75] flex justify-end">
           <div
-            className="fixed inset-0 bg-black/60"
+            className="fixed inset-0 bg-[var(--k-backdrop)]"
             onClick={() => setDrawerEmp(null)}
             aria-hidden="true"
           />

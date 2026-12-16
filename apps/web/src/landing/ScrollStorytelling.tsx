@@ -5,6 +5,12 @@ import { useMotionActivity } from "../shared/motion";
 import { DemoAgentState, type AgentMotionState } from "../shared/motion/AgentState";
 import { duration } from "../shared/motion/tokens";
 
+const DEMO_AGENT_CLASS = {
+  claude: "text-[var(--k-agent-claude)]",
+  codex: "text-[var(--k-agent-codex)]",
+  gemini: "text-[var(--k-agent-gemini)]",
+} as const;
+
 const steps = [
   {
     agent: "claude",
@@ -100,7 +106,7 @@ export function ScrollStorytelling() {
           const latest = messages.filter((m) => m.agent === agent).at(-1);
           return (
             <div key={agent}>
-              <AgentLogo id={agent} size={24} />
+              <AgentLogo id={agent} size={24} className={DEMO_AGENT_CLASS[agent]} />
               <strong>
                 {agent === "claude" ? "Claude Code" : agent === "codex" ? "Codex" : "Gemini CLI"}
               </strong>
@@ -121,7 +127,7 @@ export function ScrollStorytelling() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: reduced ? duration.fast : duration.base }}
             >
-              <AgentLogo id={message.agent} size={22} />
+              <AgentLogo id={message.agent} size={22} className={DEMO_AGENT_CLASS[message.agent]} />
               <div>
                 <b>
                   {message.agent === "claude"

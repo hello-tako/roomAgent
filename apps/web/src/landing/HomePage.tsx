@@ -2,13 +2,23 @@ import { m } from "motion/react";
 import { ArrowRight, Check, ChevronDown, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { AGENT_BRAND_LIST, AgentLogo } from "../shared/agent-logos";
+import { AGENT_BRAND_LIST, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
 import { CONSOLE_URL, PRICING_NUMBERS } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { Badge, navigateWithTransition } from "../shared/ui";
 import { ScrollStorytelling } from "./ScrollStorytelling";
 import { HeroScene } from "./HeroScene";
 import { useReducedMotion } from "../shared/motion/tokens";
+
+const LIGHT_AGENT_TONE: Record<AgentBrandId, string> = {
+  claude: "var(--k-agent-claude)",
+  codex: "var(--k-agent-codex)",
+  gemini: "var(--k-agent-gemini)",
+  cursor: "var(--k-agent-cursor)",
+  copilot: "var(--k-agent-grok)",
+  windsurf: "var(--k-agent-kimi)",
+  mcp: "var(--k-agent-custom)",
+};
 
 export function HomePage() {
   const { t } = useI18n();
@@ -47,9 +57,9 @@ export function HomePage() {
   return (
     <div className="overflow-x-clip">
       {/* V7 split hero: content first, the room visualization second. */}
-      <section className="relative isolate overflow-hidden border-b border-[var(--k-border)] bg-[#07080c]">
+      <section className="relative isolate overflow-hidden border-b border-[var(--k-border)] bg-[var(--k-bg-warm)]">
         <div
-          className="k-mesh-bg pointer-events-none absolute inset-0 opacity-70"
+          className="k-mesh-bg pointer-events-none absolute inset-0 opacity-80"
           aria-hidden="true"
         />
         <div className="relative mx-auto grid max-w-[1280px] items-center gap-8 px-5 py-16 sm:px-8 lg:min-h-[640px] lg:grid-cols-[1fr_1fr] lg:gap-12 lg:py-20">
@@ -59,14 +69,14 @@ export function HomePage() {
               {t.hero.badge}
             </Badge>
 
-            <h1 className="mt-6 text-[40px] leading-[1.06] font-semibold tracking-[-0.045em] text-white sm:text-[56px] xl:text-[68px]">
+            <h1 className="mt-6 text-[40px] leading-[1.06] font-semibold tracking-[-0.045em] text-[var(--k-text)] sm:text-[56px] xl:text-[68px]">
               <span className="block">{t.hero.headlineLine1}</span>
-              <span className="block bg-gradient-to-r from-[#2de2c4] via-[#7cefe0] to-[#8b7bff] bg-clip-text text-transparent">
+              <span className="block bg-gradient-to-r from-[var(--k-indigo)] to-[var(--k-indigo-700)] bg-clip-text text-transparent">
                 {t.hero.headlineLine2}
               </span>
             </h1>
 
-            <p className="mt-6 max-w-xl text-[15.5px] leading-relaxed text-[#d7deea] sm:text-[18px]">
+            <p className="mt-6 max-w-xl text-[15.5px] leading-relaxed text-[var(--k-text-secondary)] sm:text-[18px]">
               {t.hero.subtitle}
             </p>
 
@@ -74,7 +84,7 @@ export function HomePage() {
               <button
                 type="button"
                 onClick={() => go(`${CONSOLE_URL}/signup`)}
-                className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#2de2c4] px-6 py-3.5 text-[14.5px] font-semibold text-[#051613] transition-colors hover:bg-[#7cefe0]"
+                className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[var(--k-accent)] px-6 py-3.5 text-[14.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
               >
                 {t.hero.ctaPrimary}
                 <ArrowRight className="h-4 w-4" />
@@ -82,19 +92,21 @@ export function HomePage() {
               <span className="v8-refund-promise">100% refund within 14 days</span>
             </div>
 
-            <p className="mt-5 text-[12px] leading-relaxed text-[#9aa4b6]">{t.hero.footnote}</p>
+            <p className="mt-5 text-[12px] leading-relaxed text-[var(--k-text-muted)]">
+              {t.hero.footnote}
+            </p>
           </div>
 
-          <div className="relative min-h-[300px] overflow-hidden rounded-[24px] border border-white/10 bg-[#0d1018] sm:min-h-[400px] lg:min-h-[480px]">
+          <div className="relative min-h-[300px] overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] shadow-[var(--k-shadow-card)] sm:min-h-[400px] lg:min-h-[480px]">
             <HeroScene />
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#07080c] to-transparent px-4 pt-16 pb-4">
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[var(--k-bg-elevated)] to-transparent px-4 pt-16 pb-4">
               <div className="flex flex-wrap justify-center gap-2">
                 {AGENT_BRAND_LIST.map((brand) => (
                   <div
                     key={brand.id}
-                    className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#121622]/90 px-3 py-2 text-[12px] text-[#f3f5f8]"
+                    className="flex items-center gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface-glass)] px-3 py-2 text-[12px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)]"
                   >
-                    <span style={{ color: brand.accent }}>
+                    <span style={{ color: LIGHT_AGENT_TONE[brand.id] }}>
                       <AgentLogo id={brand.id} size={16} />
                     </span>
                     {brand.name}
@@ -120,7 +132,7 @@ export function HomePage() {
                 key={`${brand.id}-${idx}`}
                 className="flex shrink-0 items-center gap-2.5 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-5 py-3"
               >
-                <span style={{ color: brand.accent }}>
+                <span style={{ color: LIGHT_AGENT_TONE[brand.id] }}>
                   <AgentLogo id={brand.id} size={20} />
                 </span>
                 <span className="text-[13.5px] font-medium whitespace-nowrap text-[var(--k-text)]">
@@ -211,7 +223,13 @@ export function HomePage() {
               }`}
             >
               {t.pricing.yearly}
-              <span className="rounded-full bg-black/20 px-2 py-0.5 font-mono text-[10.5px]">
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] ${
+                  yearly
+                    ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]"
+                    : "bg-[var(--k-active)] text-[var(--k-accent)]"
+                }`}
+              >
                 {t.pricing.saveBadge}
               </span>
             </button>
@@ -262,7 +280,7 @@ export function HomePage() {
           </div>
 
           {/* Pro */}
-          <div className="relative flex flex-col rounded-[22px] border border-[var(--k-accent-border)] bg-[var(--k-surface)] p-7 shadow-[0_0_50px_rgba(45,226,196,0.1)]">
+          <div className="relative flex flex-col rounded-[22px] border border-[var(--k-accent-border)] bg-[var(--k-surface)] p-7 shadow-[var(--k-shadow-card)]">
             <div className="flex items-center justify-between">
               <span className="text-[18px] font-semibold text-[var(--k-text)]">
                 {t.pricing.plans.pro.name}
@@ -330,7 +348,7 @@ export function HomePage() {
             <button
               type="button"
               onClick={() => go(`${CONSOLE_URL}/signup?plan=${teamPlanCode}`)}
-              className="mt-8 w-full rounded-xl border border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] py-3 text-[13.5px] font-semibold text-[var(--k-violet)] hover:bg-[var(--k-violet)] hover:text-white"
+              className="mt-8 w-full rounded-xl border border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] py-3 text-[13.5px] font-semibold text-[var(--k-violet)] hover:bg-[var(--k-violet)] hover:text-[var(--k-accent-fg)]"
             >
               {t.pricing.startTrial}
             </button>

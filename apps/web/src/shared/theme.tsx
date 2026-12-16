@@ -1,4 +1,12 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 
 export type ThemeMode = "dark" | "light";
 
@@ -10,27 +18,36 @@ interface ThemeContextValue {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
+function applyLightDocumentTheme(): void {
+  if (typeof document === "undefined") return;
+  document.documentElement?.setAttribute?.("data-theme", "light");
+  document.documentElement?.classList?.remove?.("dark");
+}
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<ThemeMode>(() => {
-    if (typeof window === "undefined") return "dark";
-    const saved = window.localStorage.getItem("kumiro_theme");
-    return saved === "light" ? "light" : "dark";
-  });
+  const [theme, setThemeState] = useState<ThemeMode>("light");
 
-  const setTheme = (next: ThemeMode) => {
-    setThemeState(next);
+  const setTheme = useCallback<ThemeContextValue["setTheme"]>(() => {
+    setThemeState("light");
+    applyLightDocumentTheme();
     if (typeof window !== "undefined") {
-      window.localStorage.setItem("kumiro_theme", next);
+      try {
+        window.localStorage?.setItem?.("kumiro_theme", "light");
+      } catch {
+        // Storage may be unavailable in restricted contexts.
+      }
     }
-  };
+  }, []);
 
-  const toggleTheme = () => setTheme(theme === "dark" ? "light" : "dark");
+  const toggleTheme = useCallback(() => {
+    setTheme("light");
+  }, [setTheme]);
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    applyLightDocumentTheme();
   }, [theme]);
 
-  const value = useMemo(() => ({ theme, setTheme, toggleTheme }), [theme]);
+  const value = useMemo(() => ({ theme, setTheme, toggleTheme }), [theme, setTheme, toggleTheme]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 

@@ -1,6 +1,6 @@
 /* global self, caches, fetch, URL */
-const CACHE_NAME = "kumiro-static-v1";
-const PRECACHE_URLS = ["/manifest.webmanifest", "/favicon.svg"];
+const CACHE_NAME = "kumiro-static-v2";
+const PRECACHE_URLS = ["/manifest.webmanifest", "/favicon.svg", "/offline.html"];
 const SENSITIVE_PREFIXES = [
   "/orgs/",
   "/v1/",
@@ -19,7 +19,8 @@ function isCacheableStaticPath(pathname) {
     pathname === "/manifest.webmanifest" ||
     pathname === "/favicon.svg" ||
     pathname === "/apple-touch-icon.svg" ||
-    pathname === "/og-image.svg"
+    pathname === "/og-image.svg" ||
+    pathname === "/offline.html"
   );
 }
 
@@ -63,6 +64,20 @@ self.addEventListener("fetch", (event) => {
   ) {
     return;
   }
+
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request).catch(async (err) => {
+        const offlineFallback = await caches.match("/offline.html");
+        if (offlineFallback) {
+          return offlineFallback;
+        }
+        throw err;
+      }),
+    );
+    return;
+  }
+
   if (!isCacheableStaticPath(url.pathname)) {
     return;
   }
@@ -87,7 +102,7 @@ self.addEventListener("fetch", (event) => {
           !cacheControl.includes("no-store") &&
           !cacheControl.includes("private") &&
           !isHtmlAssetFallback &&
-          !contentType.includes("text/html")
+          (!contentType.includes("text/html") || url.pathname === "/offline.html")
         ) {
           void cache.put(request, response.clone());
         }

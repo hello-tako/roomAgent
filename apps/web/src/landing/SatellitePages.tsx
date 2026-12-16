@@ -73,10 +73,10 @@ export function PricingPage() {
           <button
             type="button"
             onClick={() => setYearly(false)}
-            className={`rounded-xl px-4 py-2 text-[13px] font-medium ${
+            className={`rounded-xl px-4 py-2 text-[13px] font-medium transition-colors ${
               !yearly
                 ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
-                : "text-[var(--k-text-secondary)]"
+                : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
             }`}
           >
             {t.pricing.monthly}
@@ -84,14 +84,20 @@ export function PricingPage() {
           <button
             type="button"
             onClick={() => setYearly(true)}
-            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[13px] font-medium ${
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[13px] font-medium transition-colors ${
               yearly
                 ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
-                : "text-[var(--k-text-secondary)]"
+                : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
             }`}
           >
             {t.pricing.yearly}
-            <span className="rounded-full bg-black/20 px-2 py-0.5 font-mono text-[10.5px]">
+            <span
+              className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] ${
+                yearly
+                  ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]"
+                  : "bg-[var(--k-active)] text-[var(--k-accent)]"
+              }`}
+            >
               {t.pricing.saveBadge}
             </span>
           </button>
@@ -138,7 +144,7 @@ export function PricingPage() {
             key={card.key}
             className={`flex flex-col rounded-[22px] border p-7 ${
               card.featured
-                ? "border-[var(--k-accent-border)] bg-[var(--k-surface)] shadow-[0_0_45px_rgba(45,226,196,0.1)]"
+                ? "border-[var(--k-accent-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]"
                 : "border-[var(--k-border)] bg-[var(--k-surface)]"
             }`}
           >
@@ -324,7 +330,7 @@ export function DocsPage() {
                     className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition-colors ${
                       active
                         ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                        : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                        : "border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
                     }`}
                   >
                     <AgentLogo id={agent.id} size={15} />
@@ -334,7 +340,7 @@ export function DocsPage() {
               })}
             </div>
 
-            <div className="mt-4 rounded-2xl border border-[var(--k-border-strong)] bg-[#05060a] p-5">
+            <div className="mt-4 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-5 text-[var(--k-text)]">
               <div className="mb-3 flex items-center justify-between">
                 <span className="flex items-center gap-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">
                   <Terminal className="h-4 w-4 text-[var(--k-accent)]" />
@@ -343,7 +349,7 @@ export function DocsPage() {
                 <button
                   type="button"
                   onClick={copySnippet}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--k-border)] px-3 py-1 font-mono text-[11.5px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1 font-mono text-[11.5px] text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
                 >
                   {copied ? (
                     <Check className="h-3.5 w-3.5 text-[var(--k-success)]" />
@@ -353,7 +359,7 @@ export function DocsPage() {
                   {copied ? "Copied" : "Copy snippet"}
                 </button>
               </div>
-              <pre className="m-0 overflow-x-auto font-mono text-[12.5px] leading-relaxed text-[var(--k-accent)]">
+              <pre className="m-0 overflow-x-auto font-mono text-[12.5px] leading-relaxed text-[var(--k-text)]">
                 <code>{snippet}</code>
               </pre>
             </div>
