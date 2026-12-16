@@ -1,6 +1,7 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { PageTransition } from "../shared/motion/PageTransition";
+import { ThemeToggle } from "../shared/theme";
 import {
   isW4GalleryEnabled,
   isW4PacksEnabled,
@@ -41,6 +42,17 @@ const studio = Studio && (
   </Suspense>
 );
 
+function StandaloneThemeShell({ children }: { children: ReactNode }) {
+  return (
+    <div className="relative min-h-screen">
+      <div className="fixed top-4 right-4 z-30">
+        <ThemeToggle compact />
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export default function ConsoleRoutes() {
   return (
     <PageTransition focus={false}>
@@ -53,8 +65,22 @@ export default function ConsoleRoutes() {
         {studio && <Route path="rooms/:roomId?" element={studio} />}
         {studio && <Route path="rooms/:roomId/connect" element={studio} />}
         <Route path="checkout" element={<CheckoutPage />} />
-        <Route path="oauth/mcp/consent" element={<McpOAuthConsentPage />} />
-        <Route path="device" element={<McpDeviceApprovePage />} />
+        <Route
+          path="oauth/mcp/consent"
+          element={
+            <StandaloneThemeShell>
+              <McpOAuthConsentPage />
+            </StandaloneThemeShell>
+          }
+        />
+        <Route
+          path="device"
+          element={
+            <StandaloneThemeShell>
+              <McpDeviceApprovePage />
+            </StandaloneThemeShell>
+          }
+        />
 
         <Route element={<ConsoleLayout />}>
           {!studio && <Route index element={<Navigate to="overview" replace />} />}

@@ -2023,6 +2023,10 @@ export function useI18n(): I18nContextValue {
   return ctx;
 }
 
+export function useOptionalLocale(): Locale {
+  return useContext(I18nContext)?.locale ?? "en";
+}
+
 export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
   const { locale, setLocale } = useI18n();
   const options: Array<{ code: Locale; label: string }> = [

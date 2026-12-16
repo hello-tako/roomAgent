@@ -5,8 +5,10 @@ import {
   ChevronRight,
   LockKeyhole,
   Menu,
+  Moon,
   RefreshCw,
   ShieldCheck,
+  Sun,
   X,
 } from "lucide-react";
 import { api, ApiError, isRow, overviewData, rowList, type Row } from "./api";
@@ -21,16 +23,73 @@ import {
   type Mutation,
 } from "./views";
 import { BrandMark } from "@ai-company/ui/BrandMark";
+import {
+  applyDocumentTheme,
+  readStoredTheme,
+  subscribeThemeShortcut,
+  subscribeThemeStorage,
+  writeStoredTheme,
+  type ThemeMode,
+} from "@ai-company/ui/theme";
 
 type Gate = "checking" | "denied" | "unavailable" | "allowed";
-function enforceLightTheme() {
-  if (typeof document === "undefined") return;
-  if (document.documentElement?.dataset) {
-    document.documentElement.dataset.theme = "light";
-  } else {
-    document.documentElement?.setAttribute?.("data-theme", "light");
-  }
-  document.documentElement?.classList?.remove?.("dark");
+
+function useAdminTheme() {
+  const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === "dark" ? "light" : "dark";
+      writeStoredTheme(next);
+      applyDocumentTheme(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    applyDocumentTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    return subscribeThemeStorage((next) => {
+      setTheme(next);
+      applyDocumentTheme(next);
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeThemeShortcut(toggleTheme);
+  }, [toggleTheme]);
+
+  return { theme, toggleTheme };
+}
+
+function AdminThemeToggle({ theme, onToggle }: { theme: ThemeMode; onToggle: () => void }) {
+  const isDark = theme === "dark";
+  const label = isDark ? "Switch to light mode" : "Switch to dark mode";
+  return (
+    <button
+      type="button"
+      translate="no"
+      className="themeToggle notranslate"
+      aria-pressed={isDark}
+      aria-label={label}
+      title={`${label} (Alt+Shift+T)`}
+      data-testid="theme-toggle"
+      data-theme-mode={theme}
+      onClick={onToggle}
+    >
+      <span className="themeTrack" aria-hidden="true">
+        <span className={"themeThumb" + (isDark ? " dark" : "")} />
+        <span className={"themeSlot" + (!isDark ? " active" : "")}>
+          <Sun size={13} />
+        </span>
+        <span className={"themeSlot" + (isDark ? " active" : "")}>
+          <Moon size={13} />
+        </span>
+      </span>
+    </button>
+  );
 }
 function Identity() {
   return (
@@ -43,10 +102,23 @@ function Identity() {
     </span>
   );
 }
-export function AccessGate({ gate, retry }: { gate: Exclude<Gate, "allowed">; retry: () => void }) {
+export function AccessGate({
+  gate,
+  retry,
+  theme = "light",
+  onToggleTheme,
+}: {
+  gate: Exclude<Gate, "allowed">;
+  retry: () => void;
+  theme?: ThemeMode;
+  onToggleTheme?: () => void;
+}) {
   return (
     <main className="gate">
-      <Identity />
+      <div className="gateHead">
+        <Identity />
+        {onToggleTheme && <AdminThemeToggle theme={theme} onToggle={onToggleTheme} />}
+      </div>
       <section className="panel">
         <span className="gateIcon">
           <LockKeyhole size={22} />
@@ -78,9 +150,7 @@ export function AccessGate({ gate, retry }: { gate: Exclude<Gate, "allowed">; re
 export function App() {
   const [gate, setGate] = useState<Gate>("checking"),
     [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    enforceLightTheme();
-  }, []);
+  const { theme, toggleTheme } = useAdminTheme();
   const revoke = useCallback(() => setGate("denied"), []);
   const verify = useCallback(() => {
     setGate("checking");
@@ -114,9 +184,9 @@ export function App() {
     };
   }, [verify]);
   return gate === "allowed" ? (
-    <Workspace revoke={revoke} />
+    <Workspace revoke={revoke} theme={theme} onToggleTheme={toggleTheme} />
   ) : (
-    <AccessGate gate={gate} retry={verify} />
+    <AccessGate gate={gate} retry={verify} theme={theme} onToggleTheme={toggleTheme} />
   );
 }
 type Resource =
@@ -126,7 +196,15 @@ type Resource =
   | { kind: "overview"; data: ReturnType<typeof overviewData> }
   | { kind: "list"; data: Row[] }
   | { kind: "detail"; data: Row };
-function Workspace({ revoke }: { revoke: () => void }) {
+function Workspace({
+  revoke,
+  theme,
+  onToggleTheme,
+}: {
+  revoke: () => void;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
+}) {
   const [path, setPath] = useState(location.pathname),
     [open, setOpen] = useState(false),
     [version, refresh] = useState(0);
@@ -272,9 +350,13 @@ function Workspace({ revoke }: { revoke: () => void }) {
             <Menu size={19} />
           </button>
           <span className="breadcrumbs">
-            Operations <ChevronRight size={13} /> <b>{section?.label ?? "Page"}</b>
+            <span className="crumbRoot">
+              Operations <ChevronRight size={13} />
+            </span>{" "}
+            <b>{section?.label ?? "Page"}</b>
           </span>
           <span className="topTools">
+            <AdminThemeToggle theme={theme} onToggle={onToggleTheme} />
             <span className="securePill">
               <span />
               Access verified

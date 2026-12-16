@@ -13,6 +13,7 @@ import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { ZeroTrustHitlIcon } from "../shared/kumiro-icons";
+import { ThemeToggle } from "../shared/theme";
 import { Badge, useToast } from "../shared/ui";
 
 export function CheckoutPage() {
@@ -76,13 +77,16 @@ export function CheckoutPage() {
 
       <header className="relative z-10 mx-auto flex w-full max-w-[920px] items-center justify-between gap-3">
         <KumiroWordmark size={26} />
-        <Link
-          to={CONSOLE_URL}
-          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface-glass)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text-secondary)] backdrop-blur-sm transition-colors hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Console
-        </Link>
+        <div className="flex items-center gap-2">
+          <ThemeToggle compact />
+          <Link
+            to={CONSOLE_URL}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface-glass)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text-secondary)] backdrop-blur-sm transition-colors hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Console
+          </Link>
+        </div>
       </header>
 
       <main className="relative z-10 mx-auto my-8 w-full max-w-[540px]">

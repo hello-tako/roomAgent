@@ -4,7 +4,13 @@ import { Bloom, ChromaticAberration, EffectComposer } from "@react-three/postpro
 import { BlendFunction } from "postprocessing";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
+import {
+  agentPalette,
+  agentPaletteDark,
+  themes,
+  tokens,
+} from "../../../../packages/brand/src/tokens";
+import { useSafeTheme, type ThemeMode } from "../shared/theme";
 
 interface AgentOrbitConfig {
   name: string;
@@ -16,44 +22,47 @@ interface AgentOrbitConfig {
   phase: number;
 }
 
-const AGENT_ORBITS: AgentOrbitConfig[] = [
-  {
-    name: "Claude Code",
-    color: agentPalette.claude.accent,
-    radius: 2.55,
-    speed: 0.42,
-    tiltX: 0.35,
-    tiltZ: 0.18,
-    phase: 0,
-  },
-  {
-    name: "Codex",
-    color: agentPalette.codex.accent,
-    radius: 2.95,
-    speed: 0.34,
-    tiltX: -0.4,
-    tiltZ: 0.25,
-    phase: 1.7,
-  },
-  {
-    name: "Gemini CLI",
-    color: agentPalette.gemini.accent,
-    radius: 3.35,
-    speed: 0.28,
-    tiltX: 0.22,
-    tiltZ: -0.45,
-    phase: 3.2,
-  },
-  {
-    name: "Cursor",
-    color: agentPalette.cursor.accent,
-    radius: 2.2,
-    speed: 0.5,
-    tiltX: -0.25,
-    tiltZ: -0.28,
-    phase: 4.9,
-  },
-];
+function getAgentOrbits(mode: ThemeMode): AgentOrbitConfig[] {
+  const pal = mode === "dark" ? agentPaletteDark : agentPalette;
+  return [
+    {
+      name: "Claude Code",
+      color: pal.claude.accent,
+      radius: 2.55,
+      speed: 0.42,
+      tiltX: 0.35,
+      tiltZ: 0.18,
+      phase: 0,
+    },
+    {
+      name: "Codex",
+      color: pal.codex.accent,
+      radius: 2.95,
+      speed: 0.34,
+      tiltX: -0.4,
+      tiltZ: 0.25,
+      phase: 1.7,
+    },
+    {
+      name: "Gemini CLI",
+      color: pal.gemini.accent,
+      radius: 3.35,
+      speed: 0.28,
+      tiltX: 0.22,
+      tiltZ: -0.45,
+      phase: 3.2,
+    },
+    {
+      name: "Cursor",
+      color: pal.cursor.accent,
+      radius: 2.2,
+      speed: 0.5,
+      tiltX: -0.25,
+      tiltZ: -0.28,
+      phase: 4.9,
+    },
+  ];
+}
 
 function computeOrbPosition(
   cfg: AgentOrbitConfig,
@@ -156,7 +165,16 @@ function AgentOrbNode({ cfg }: { cfg: AgentOrbitConfig }) {
   );
 }
 
-function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<number> }) {
+function RoomCoreScene({
+  scrollRatio,
+  mode,
+}: {
+  scrollRatio: React.MutableRefObject<number>;
+  mode: ThemeMode;
+}) {
+  const activeTheme = mode === "dark" ? themes.dark : themes.light;
+  const activePalette = mode === "dark" ? agentPaletteDark : agentPalette;
+  const orbits = useMemo(() => getAgentOrbits(mode), [mode]);
   const rigRef = useRef<THREE.Group>(null);
   const coreOuterRef = useRef<THREE.Mesh>(null);
   const coreInnerRef = useRef<THREE.Mesh>(null);
@@ -210,13 +228,13 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
 
   return (
     <>
-      <color attach="background" args={[themes.light.bgElevated]} />
-      <fog attach="fog" args={[themes.light.bgElevated, 9, 19]} />
-      <ambientLight intensity={1.35} color={themes.light.surface} />
-      <directionalLight position={[4, 6, 5]} intensity={1.4} color={themes.light.bgWarm} />
-      <pointLight position={[5, 5, 5]} intensity={1.6} color={tokens.cobalt} />
+      <color attach="background" args={[activeTheme.bgElevated]} />
+      <fog attach="fog" args={[activeTheme.bgElevated, 9, 19]} />
+      <ambientLight intensity={mode === "dark" ? 0.9 : 1.35} color={activeTheme.surface} />
+      <directionalLight position={[4, 6, 5]} intensity={1.4} color={activeTheme.bgWarm} />
+      <pointLight position={[5, 5, 5]} intensity={1.6} color={activeTheme.accent} />
       <pointLight position={[-5, -3, 4]} intensity={1.4} color={tokens.cyanPrism} />
-      <pointLight position={[0, 4, -5]} intensity={1.0} color={agentPalette.gemini.accent} />
+      <pointLight position={[0, 4, -5]} intensity={1.0} color={activePalette.gemini.accent} />
 
       <group ref={rigRef}>
         <Float speed={1.4} rotationIntensity={0.25} floatIntensity={0.35}>
@@ -224,7 +242,7 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
           <mesh ref={coreOuterRef}>
             <icosahedronGeometry args={[1.08, 1]} />
             <meshPhysicalMaterial
-              color={tokens["indigo-100"]}
+              color={mode === "dark" ? activeTheme.accentSoft : tokens["indigo-100"]}
               roughness={0.14}
               metalness={0.08}
               transmission={0.58}
@@ -232,15 +250,15 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
               ior={1.36}
               clearcoat={1}
               clearcoatRoughness={0.12}
-              emissive={tokens.cobalt}
-              emissiveIntensity={0.12}
+              emissive={activeTheme.accent}
+              emissiveIntensity={mode === "dark" ? 0.24 : 0.12}
             />
           </mesh>
 
           {/* Wireframe Lattice Cage */}
           <mesh scale={1.14}>
             <icosahedronGeometry args={[1.08, 1]} />
-            <meshBasicMaterial color={tokens.cobalt} wireframe transparent opacity={0.32} />
+            <meshBasicMaterial color={activeTheme.accent} wireframe transparent opacity={0.32} />
           </mesh>
 
           {/* Luminous Inner Core */}
@@ -256,7 +274,7 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
           </mesh>
         </Float>
 
-        {AGENT_ORBITS.map((cfg) => (
+        {orbits.map((cfg) => (
           <AgentOrbNode key={cfg.name} cfg={cfg} />
         ))}
       </group>
@@ -267,7 +285,7 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
         size={1.5}
         speed={0.24}
         opacity={0.36}
-        color={tokens.cobalt}
+        color={activeTheme.accent}
       />
       <Sparkles
         count={50}
@@ -310,7 +328,7 @@ function StaticHeroPoster() {
           cy="210"
           rx="220"
           ry="86"
-          stroke={tokens.cobalt}
+          stroke="var(--k-accent)"
           strokeOpacity="0.28"
           strokeWidth="1.2"
           transform="rotate(-14 300 210)"
@@ -320,7 +338,7 @@ function StaticHeroPoster() {
           cy="210"
           rx="185"
           ry="74"
-          stroke={tokens.cyanPrism}
+          stroke="var(--k-cyan-prism)"
           strokeOpacity="0.3"
           strokeWidth="1.2"
           transform="rotate(18 300 210)"
@@ -330,28 +348,28 @@ function StaticHeroPoster() {
           cy="210"
           rx="250"
           ry="96"
-          stroke={agentPalette.gemini.accent}
+          stroke="var(--k-agent-gemini)"
           strokeOpacity="0.24"
           strokeWidth="1.2"
           transform="rotate(6 300 210)"
         />
         <polygon
           points="300,126 368,166 368,254 300,294 232,254 232,166"
-          fill={themes.light.surface}
-          stroke={tokens.cobalt}
+          fill="var(--k-surface)"
+          stroke="var(--k-accent)"
           strokeWidth="1.8"
         />
         <polygon
           points="300,162 338,210 300,258 262,210"
-          fill={tokens.cyanPrism}
+          fill="var(--k-cyan-prism)"
           fillOpacity="0.22"
-          stroke={tokens.cyanPrism}
+          stroke="var(--k-cyan-prism)"
           strokeWidth="1.5"
         />
-        <circle cx="115" cy="186" r="10" fill={agentPalette.claude.accent} />
-        <circle cx="485" cy="176" r="10" fill={agentPalette.codex.accent} />
-        <circle cx="442" cy="285" r="10" fill={agentPalette.gemini.accent} />
-        <circle cx="164" cy="272" r="9" fill={agentPalette.cursor.accent} />
+        <circle cx="115" cy="186" r="10" fill="var(--k-agent-claude)" />
+        <circle cx="485" cy="176" r="10" fill="var(--k-agent-codex)" />
+        <circle cx="442" cy="285" r="10" fill="var(--k-agent-gemini)" />
+        <circle cx="164" cy="272" r="9" fill="var(--k-agent-cursor)" />
       </svg>
     </div>
   );
@@ -368,6 +386,7 @@ function detectWebGLSupport(): boolean {
 }
 
 export default function Hero3D() {
+  const { theme } = useSafeTheme();
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRatioRef = useRef(0);
   const [inView, setInView] = useState(true);
@@ -430,7 +449,7 @@ export default function Hero3D() {
         camera={{ position: [0, 0.55, 7.4], fov: 44 }}
         gl={{ antialias: true, powerPreference: "high-performance" }}
       >
-        <RoomCoreScene scrollRatio={scrollRatioRef} />
+        <RoomCoreScene scrollRatio={scrollRatioRef} mode={theme} />
       </Canvas>
     </div>
   );

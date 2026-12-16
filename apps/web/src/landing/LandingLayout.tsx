@@ -12,6 +12,7 @@ import {
 import { LanguageSwitcher, useI18n, type Locale } from "../shared/i18n";
 import { ConvergenceRoomIcon } from "../shared/kumiro-icons";
 import { PageTransition } from "../shared/motion/PageTransition";
+import { ThemeToggle } from "../shared/theme";
 import { navigateWithTransition } from "../shared/ui";
 import "./v8.css";
 import "./satellites.css";
@@ -159,8 +160,9 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             })}
           </nav>
 
-          <div className="hidden items-center gap-2.5 lg:flex">
+          <div className="hidden items-center gap-2 lg:flex">
             <LanguageSwitcher compact />
+            <ThemeToggle compact />
             <span className="h-5 w-px bg-[var(--k-border)]" aria-hidden="true" />
             {signedIn ? (
               <button
@@ -191,19 +193,22 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             )}
           </div>
 
-          <button
-            type="button"
-            aria-label="Toggle navigation menu"
-            aria-expanded={mobileOpen}
-            onClick={() => setMobileOpen((v) => !v)}
-            className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] lg:hidden"
-          >
-            {mobileOpen ? (
-              <X className="h-5 w-5" aria-hidden="true" />
-            ) : (
-              <Menu className="h-5 w-5" aria-hidden="true" />
-            )}
-          </button>
+          <div className="flex items-center gap-2 lg:hidden">
+            <ThemeToggle compact />
+            <button
+              type="button"
+              aria-label="Toggle navigation menu"
+              aria-expanded={mobileOpen}
+              onClick={() => setMobileOpen((v) => !v)}
+              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)]"
+            >
+              {mobileOpen ? (
+                <X className="h-5 w-5" aria-hidden="true" />
+              ) : (
+                <Menu className="h-5 w-5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
         </div>
 
         {mobileOpen && (
@@ -225,8 +230,9 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                   </Link>
                 ),
               )}
-              <div className="my-2 flex items-center justify-between border-t border-[var(--k-border)] pt-3">
+              <div className="my-2 flex items-center justify-between gap-2 border-t border-[var(--k-border)] pt-3">
                 <LanguageSwitcher />
+                <ThemeToggle />
               </div>
               {signedIn ? (
                 <a

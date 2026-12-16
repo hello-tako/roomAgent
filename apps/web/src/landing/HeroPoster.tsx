@@ -1,10 +1,8 @@
-import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
-
 const ORBIT_STROKES = [
-  agentPalette.claude.accent,
-  agentPalette.codex.accent,
-  agentPalette.gemini.accent,
-  agentPalette.cursor.accent,
+  "var(--k-agent-claude)",
+  "var(--k-agent-codex)",
+  "var(--k-agent-gemini)",
+  "var(--k-agent-cursor)",
 ] as const;
 
 export function HeroPoster() {
@@ -32,26 +30,26 @@ export function HeroPoster() {
       ))}
       <polygon
         points="300,126 368,166 368,254 300,294 232,254 232,166"
-        fill={themes.light.surface}
-        stroke={tokens.cobalt}
+        fill="var(--k-surface)"
+        stroke="var(--k-accent)"
         strokeWidth="2"
       />
       <path
         d="M300 126v168m-68-128 136 88m0-88-136 88M232 166l68 44 68-44m-136 88 68-44 68 44"
-        stroke={tokens.cobalt}
+        stroke="var(--k-accent)"
         strokeOpacity="0.32"
       />
       <polygon
         points="300,162 338,210 300,258 262,210"
-        fill={tokens.cyanPrism}
+        fill="var(--k-cyan-prism)"
         fillOpacity="0.2"
-        stroke={tokens.cyanPrism}
+        stroke="var(--k-cyan-prism)"
         strokeWidth="1.5"
       />
-      <circle cx="115" cy="186" r="10" fill={agentPalette.claude.accent} />
-      <circle cx="485" cy="176" r="10" fill={agentPalette.codex.accent} />
-      <circle cx="442" cy="285" r="10" fill={agentPalette.gemini.accent} />
-      <circle cx="164" cy="272" r="9" fill={agentPalette.cursor.accent} />
+      <circle cx="115" cy="186" r="10" fill="var(--k-agent-claude)" />
+      <circle cx="485" cy="176" r="10" fill="var(--k-agent-codex)" />
+      <circle cx="442" cy="285" r="10" fill="var(--k-agent-gemini)" />
+      <circle cx="164" cy="272" r="9" fill="var(--k-agent-cursor)" />
     </svg>
   );
 }

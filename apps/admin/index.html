@@ -6,6 +6,17 @@
     <meta name="robots" content="noindex,nofollow,noarchive" />
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#f6f8fc" />
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem("kumiro:theme") === "dark") {
+            document.documentElement.setAttribute("data-theme", "dark");
+            var cs = document.querySelector('meta[name="color-scheme"]');
+            if (cs) cs.setAttribute("content", "dark");
+          }
+        } catch (e) {}
+      })();
+    </script>
     <title>Kumiro · Internal operations</title>
     <link rel="icon" type="image/svg+xml" href="../../packages/brand/assets/icon.svg" />
   </head>

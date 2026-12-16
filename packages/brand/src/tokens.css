@@ -209,6 +209,9 @@
   --k-agent-custom-soft: #f3effe;
 
   /* Optical Mesh, Specular Highlights & Coordinate Grid */
+  --k-headline-from: #2e44e6;
+  --k-headline-via: #3b52ff;
+  --k-headline-to: #0369a1;
   --k-mesh-primary: rgba(46, 68, 230, 0.085);
   --k-mesh-secondary: rgba(6, 182, 212, 0.095);
   --k-mesh-tertiary: rgba(91, 33, 182, 0.06);
@@ -262,22 +265,114 @@
   --k-mono: var(--k-font-mono);
 }
 
-/* Unactivated dark token reserve for future roadmap; never enabled by runtime or prefers-color-scheme. */
-:root[data-future-theme="dark"] {
-  --k-bg: #090d1a;
-  --k-surface: #111827;
-  --k-bg-elevated: #1e293b;
+/* Kumiro V9 Optical Obsidian & Luminous Cobalt Dark Theme (activated explicitly via data-theme="dark") */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Optical Obsidian Surfaces & Elevation */
+  --k-bg: #070b14;
+  --k-bg-warm: #0a0f1d;
+  --k-bg-rail: #050810;
+  --k-bg-tonal: #10182b;
+  --k-bg-elevated: #151f35;
+  --k-surface: #0d1322;
+  --k-surface-warm: #101729;
+  --k-surface-glass: rgba(13, 19, 34, 0.84);
+  --k-header-bg: rgba(7, 11, 20, 0.86);
+  --k-hover: rgba(248, 250, 252, 0.06);
+  --k-active: rgba(129, 140, 248, 0.16);
+  --k-backdrop: rgba(3, 6, 14, 0.72);
+  --k-dot-grid: #26344f;
+
+  /* Borders & Focus Ring (WCAG 1.4.11 >= 3.45:1 across all dark surfaces) */
+  --k-border: #1e293b;
+  --k-border-subtle: #162032;
+  --k-border-strong: #64748b;
+  --k-focus-ring: #818cf8;
+
+  /* 3-Tier Luminous Ink (WCAG AA/AAA >= 6.40:1 across all dark surfaces) */
   --k-text: #f8fafc;
   --k-text-secondary: #cbd5e1;
   --k-text-muted: #94a3b8;
-  --k-border: #263248;
-  --k-border-strong: #64748b;
+
+  /* Primary Luminous Electric Cobalt-Indigo & Optical Prism Accents */
   --k-accent: #818cf8;
-  --k-accent-fg: #090d1a;
+  --k-accent-hover: #a5b4fc;
+  --k-accent-fg: #050810;
+  --k-accent-soft: #17204a;
+  --k-accent-border: #6374f5;
+
+  --k-violet: #c4b5fd;
+  --k-violet-soft: #221545;
+  --k-violet-border: #8b5cf6;
+
+  --k-cyan: #38bdf8;
+  --k-cyan-text: #38bdf8;
+  --k-cyan-soft: #08283d;
+  --k-cyan-border: #0284c7;
+
+  --k-coral-text: #38bdf8;
+  --k-coral-soft: #08283d;
+  --k-coral-border: #0284c7;
+
+  /* Semantic Statuses (all mathematically >= 6.11:1 on dark & soft surfaces) */
   --k-success: #34d399;
+  --k-success-soft: #06281e;
+  --k-success-border: #10b981;
+
   --k-warning: #fbbf24;
+  --k-warning-soft: #2a1c05;
+  --k-warning-border: #f59e0b;
+
   --k-danger: #fb7185;
+  --k-danger-soft: #2d0a16;
+  --k-danger-border: #f43f5e;
+
   --k-info: #60a5fa;
+  --k-info-soft: #0f2347;
+  --k-info-border: #3b82f6;
+
+  /* Dark-Safe Vendor Agent Identity Tokens (>= 5.25:1 on matching soft wells) */
+  --k-agent-claude: #fbbf24;
+  --k-agent-claude-soft: #2a1c05;
+  --k-agent-codex: #34d399;
+  --k-agent-codex-soft: #06281e;
+  --k-agent-gemini: #60a5fa;
+  --k-agent-gemini-soft: #0f2347;
+  --k-agent-cursor: #818cf8;
+  --k-agent-cursor-soft: #17204a;
+  --k-agent-grok: #e2e8f0;
+  --k-agent-grok-soft: #1e293b;
+  --k-agent-kimi: #2dd4bf;
+  --k-agent-kimi-soft: #062a29;
+  --k-agent-custom: #c4b5fd;
+  --k-agent-custom-soft: #221545;
+
+  /* Optical Obsidian Mesh, Micro-Specular Top Edge & Coordinate Grid */
+  --k-headline-from: #a5b4fc;
+  --k-headline-via: #818cf8;
+  --k-headline-to: #38bdf8;
+  --k-mesh-primary: rgba(129, 140, 248, 0.14);
+  --k-mesh-secondary: rgba(56, 189, 248, 0.11);
+  --k-mesh-tertiary: rgba(196, 181, 253, 0.08);
+  --k-grid-line: rgba(148, 163, 184, 0.075);
+  --k-specular-top: rgba(255, 255, 255, 0.07);
+  --k-accent-glow: rgba(129, 140, 248, 0.24);
+
+  /* Calibrated Obsidian Depth & Top-Rim Specular Shadows */
+  --k-shadow-xs: 0 1px 2px rgba(2, 6, 23, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --k-shadow:
+    0 2px 8px rgba(2, 6, 23, 0.55), 0 8px 24px -4px rgba(129, 140, 248, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --k-shadow-card:
+    0 2px 6px rgba(2, 6, 23, 0.5), 0 14px 32px -10px rgba(2, 6, 23, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --k-shadow-float:
+    0 6px 18px rgba(2, 6, 23, 0.6), 0 22px 48px -12px rgba(2, 6, 23, 0.82),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --k-shadow-modal:
+    0 24px 64px -12px rgba(2, 6, 23, 0.88), 0 0 0 1px rgba(148, 163, 184, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 h1,

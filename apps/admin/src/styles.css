@@ -1,6 +1,5 @@
 @import "../../../packages/brand/src/tokens.css";
 :root {
-  color-scheme: light;
   --canvas: var(--k-bg);
   --surface: var(--k-surface);
   --rail: var(--k-bg-rail);
@@ -26,6 +25,9 @@ body {
   color: var(--k-text);
   font: 14.5px/1.55 var(--k-body);
   -webkit-font-smoothing: antialiased;
+  transition:
+    background-color var(--k-motion) var(--k-ease-out),
+    color var(--k-motion) var(--k-ease-out);
 }
 a {
   color: inherit;
@@ -243,10 +245,23 @@ small,
 .breadcrumbs {
   font-size: 12.5px;
   color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.crumbRoot {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 .breadcrumbs b {
   color: var(--k-text);
   font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topTools {
+  flex: none;
 }
 .securePill,
 .softpill {
@@ -282,6 +297,59 @@ small,
   padding: 7px;
   min-width: 36px;
   min-height: 36px;
+}
+.themeToggle {
+  padding: 2px;
+  border-radius: 9999px;
+  border: 1px solid var(--line);
+  background: var(--k-bg-elevated);
+  min-height: 34px;
+  box-shadow: var(--k-shadow-xs);
+}
+.themeToggle:hover {
+  border-color: var(--k-accent-border);
+  background: var(--k-bg-elevated);
+}
+.themeTrack {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.themeThumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--k-accent-border) 50%, transparent);
+  background: var(--surface);
+  box-shadow: var(--k-shadow-xs);
+  transition: transform var(--k-motion) var(--k-ease-out);
+}
+.themeThumb.dark {
+  transform: translateX(100%);
+}
+.themeSlot {
+  position: relative;
+  z-index: 1;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  transition: color var(--k-motion) var(--k-ease-out);
+}
+.themeSlot.active {
+  color: var(--accent);
+}
+.gateHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
 }
 .closeMenu,
 .menuToggle {
@@ -456,7 +524,7 @@ progress::-moz-progress-bar {
   border-radius: 999px;
 }
 .stateList li:nth-child(2n) {
-  --bar: var(--k-cyan-600);
+  --bar: var(--k-cyan);
 }
 .stateList li:nth-child(3n) {
   --bar: var(--k-violet);
@@ -664,8 +732,11 @@ progress::-moz-progress-bar {
 .gate h1 {
   font-size: 32px;
 }
-.gate button {
+.gate section button {
   margin-top: 22px;
+}
+.gateHead .themeToggle {
+  margin-top: 0;
 }
 .confirm {
   color: var(--k-text);
@@ -772,8 +843,36 @@ progress::-moz-progress-bar {
   }
 }
 @media (max-width: 600px) {
+  .top {
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .breadcrumbs {
+    gap: 5px;
+    font-size: 12px;
+  }
+  .crumbRoot {
+    display: none;
+  }
+  .topTools {
+    gap: 6px;
+  }
+  .securePill {
+    padding: 3px 8px;
+    font-size: 10px;
+    gap: 5px;
+  }
+  .themeToggle {
+    min-height: 30px;
+  }
+  .themeThumb,
+  .themeSlot {
+    width: 24px;
+    height: 24px;
+  }
   .overviewGrid {
     grid-template-columns: 1fr;
+    gap: 14px;
   }
   .main {
     padding: 20px 14px 48px;
@@ -800,19 +899,6 @@ progress::-moz-progress-bar {
   .metrics {
     margin-bottom: 14px;
   }
-  .overviewGrid {
-    gap: 14px;
-  }
-  .top {
-    padding: 0 14px;
-    gap: 7px;
-  }
-  .topTools {
-    gap: 6px;
-  }
-  .securePill {
-    font-size: 10px;
-  }
   .quick {
     min-height: 48px;
   }
@@ -821,9 +907,6 @@ progress::-moz-progress-bar {
   }
   .rail.open nav a {
     font-size: 14.5px;
-  }
-  .breadcrumbs {
-    gap: 4px;
   }
   .identityTag {
     font-size: 9.5px;

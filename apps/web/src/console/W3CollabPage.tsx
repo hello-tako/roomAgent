@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { agentPalette, themes } from "../../../../packages/brand/src/tokens";
+import { agentPalette, agentPaletteDark, themes } from "../../../../packages/brand/src/tokens";
 import { errorText } from "../api/kumiro";
 import { apiHref } from "../api/origin";
 import {
@@ -78,23 +78,44 @@ import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
 const COLLAB_CURSOR_PALETTE = [
-  themes.light.accent,
-  agentPalette.claude.accent,
-  agentPalette.codex.accent,
-  agentPalette.gemini.accent,
-  agentPalette.kimi.accent,
-  agentPalette.custom.accent,
-  themes.light.coralText,
+  "var(--k-accent)",
+  "var(--k-agent-claude)",
+  "var(--k-agent-codex)",
+  "var(--k-agent-gemini)",
+  "var(--k-agent-kimi)",
+  "var(--k-agent-custom)",
+  "var(--k-cyan-text)",
 ] as const;
 
-const LIGHT_SAFE_CURSOR_COLORS = new Set<string>([
-  ...COLLAB_CURSOR_PALETTE,
-  themes.light.violet,
-  themes.light.success,
-  themes.light.warning,
-  themes.light.danger,
-  themes.light.info,
-  agentPalette.grok.accent,
+const CURSOR_HEX_TO_TOKEN = new Map<string, string>([
+  [themes.light.accent.toUpperCase(), "var(--k-accent)"],
+  [themes.dark.accent.toUpperCase(), "var(--k-accent)"],
+  [themes.light.coralText.toUpperCase(), "var(--k-cyan-text)"],
+  [themes.dark.coralText.toUpperCase(), "var(--k-cyan-text)"],
+  [themes.light.violet.toUpperCase(), "var(--k-violet)"],
+  [themes.dark.violet.toUpperCase(), "var(--k-violet)"],
+  [themes.light.success.toUpperCase(), "var(--k-success)"],
+  [themes.dark.success.toUpperCase(), "var(--k-success)"],
+  [themes.light.warning.toUpperCase(), "var(--k-warning)"],
+  [themes.dark.warning.toUpperCase(), "var(--k-warning)"],
+  [themes.light.danger.toUpperCase(), "var(--k-danger)"],
+  [themes.dark.danger.toUpperCase(), "var(--k-danger)"],
+  [themes.light.info.toUpperCase(), "var(--k-info)"],
+  [themes.dark.info.toUpperCase(), "var(--k-info)"],
+  [agentPalette.claude.accent.toUpperCase(), "var(--k-agent-claude)"],
+  [agentPaletteDark.claude.accent.toUpperCase(), "var(--k-agent-claude)"],
+  [agentPalette.codex.accent.toUpperCase(), "var(--k-agent-codex)"],
+  [agentPaletteDark.codex.accent.toUpperCase(), "var(--k-agent-codex)"],
+  [agentPalette.gemini.accent.toUpperCase(), "var(--k-agent-gemini)"],
+  [agentPaletteDark.gemini.accent.toUpperCase(), "var(--k-agent-gemini)"],
+  [agentPalette.cursor.accent.toUpperCase(), "var(--k-agent-cursor)"],
+  [agentPaletteDark.cursor.accent.toUpperCase(), "var(--k-agent-cursor)"],
+  [agentPalette.grok.accent.toUpperCase(), "var(--k-agent-grok)"],
+  [agentPaletteDark.grok.accent.toUpperCase(), "var(--k-agent-grok)"],
+  [agentPalette.kimi.accent.toUpperCase(), "var(--k-agent-kimi)"],
+  [agentPaletteDark.kimi.accent.toUpperCase(), "var(--k-agent-kimi)"],
+  [agentPalette.custom.accent.toUpperCase(), "var(--k-agent-custom)"],
+  [agentPaletteDark.custom.accent.toUpperCase(), "var(--k-agent-custom)"],
 ]);
 
 function resolveCollabCursorColor(
@@ -102,17 +123,18 @@ function resolveCollabCursorColor(
   index: number,
 ): string {
   const normalized = cursor.color.trim().toUpperCase();
-  if (LIGHT_SAFE_CURSOR_COLORS.has(normalized)) {
-    return cursor.color;
+  const mappedToken = CURSOR_HEX_TO_TOKEN.get(normalized);
+  if (mappedToken) {
+    return mappedToken;
   }
   const haystack = `${cursor.display_name} ${cursor.actor_id}`.toLowerCase();
-  if (haystack.includes("claude")) return agentPalette.claude.accent;
-  if (haystack.includes("codex") || haystack.includes("openai")) return agentPalette.codex.accent;
-  if (haystack.includes("gemini")) return agentPalette.gemini.accent;
-  if (haystack.includes("cursor")) return agentPalette.cursor.accent;
-  if (haystack.includes("grok")) return agentPalette.grok.accent;
-  if (haystack.includes("kimi")) return agentPalette.kimi.accent;
-  return COLLAB_CURSOR_PALETTE[index % COLLAB_CURSOR_PALETTE.length] ?? themes.light.accent;
+  if (haystack.includes("claude")) return "var(--k-agent-claude)";
+  if (haystack.includes("codex") || haystack.includes("openai")) return "var(--k-agent-codex)";
+  if (haystack.includes("gemini")) return "var(--k-agent-gemini)";
+  if (haystack.includes("cursor")) return "var(--k-agent-cursor)";
+  if (haystack.includes("grok")) return "var(--k-agent-grok)";
+  if (haystack.includes("kimi")) return "var(--k-agent-kimi)";
+  return COLLAB_CURSOR_PALETTE[index % COLLAB_CURSOR_PALETTE.length] ?? "var(--k-accent)";
 }
 
 export type W3TabId = "doc" | "artifacts" | "threads" | "share";

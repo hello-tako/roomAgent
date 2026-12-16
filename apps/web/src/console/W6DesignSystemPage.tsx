@@ -20,18 +20,64 @@ import {
 } from "../shared/kumiro-icons";
 import { AgentState, type ConsoleMotionState } from "../shared/motion/AgentState";
 import { duration, useReducedMotion } from "../shared/motion/tokens";
+import { ThemeToggle, useSafeTheme } from "../shared/theme";
 import { Badge, EmptyState } from "../shared/ui";
 
 const COLOR_TOKENS = [
-  { name: "--k-bg", label: "Optical Alabaster", role: "Base viewport canvas" },
-  { name: "--k-bg-rail", label: "Precision Cool Slate", role: "Left navigation rail & wells" },
-  { name: "--k-surface", label: "Specular White", role: "Cards, panels & Contextual Stage" },
-  { name: "--k-accent", label: "Electric Cobalt", role: "Interactive CTAs & live indicators" },
-  { name: "--k-cyan", label: "Optical Prism Cyan", role: "Telemetry accents & trace pulses" },
-  { name: "--k-violet", label: "Prism Violet", role: "Agent orchestration & MCP highlights" },
-  { name: "--k-success", label: "Success", role: "Verified checks & approvals" },
-  { name: "--k-warning", label: "Warning", role: "Attention & pending HITL gates" },
-  { name: "--k-danger", label: "Danger", role: "Blocked actions & circuit breakers" },
+  {
+    name: "--k-bg",
+    labelLight: "Optical Alabaster",
+    labelDark: "Optical Obsidian",
+    role: "Base viewport canvas",
+  },
+  {
+    name: "--k-bg-rail",
+    labelLight: "Precision Cool Slate",
+    labelDark: "Recessed Obsidian",
+    role: "Left navigation rail & wells",
+  },
+  {
+    name: "--k-surface",
+    labelLight: "Specular White",
+    labelDark: "Obsidian Surface",
+    role: "Cards, panels & Contextual Stage",
+  },
+  {
+    name: "--k-accent",
+    labelLight: "Electric Cobalt",
+    labelDark: "Luminous Cobalt",
+    role: "Interactive CTAs & live indicators",
+  },
+  {
+    name: "--k-cyan",
+    labelLight: "Optical Prism Cyan",
+    labelDark: "Luminous Prism Cyan",
+    role: "Telemetry accents & trace pulses",
+  },
+  {
+    name: "--k-violet",
+    labelLight: "Prism Violet",
+    labelDark: "Luminous Violet",
+    role: "Agent orchestration & MCP highlights",
+  },
+  {
+    name: "--k-success",
+    labelLight: "Success",
+    labelDark: "Success",
+    role: "Verified checks & approvals",
+  },
+  {
+    name: "--k-warning",
+    labelLight: "Warning",
+    labelDark: "Warning",
+    role: "Attention & pending HITL gates",
+  },
+  {
+    name: "--k-danger",
+    labelLight: "Danger",
+    labelDark: "Danger",
+    role: "Blocked actions & circuit breakers",
+  },
 ] as const;
 
 const CORE_VECTOR_ICONS = [
@@ -88,6 +134,7 @@ const RADIUS_SCALE = [
 
 export function W6DesignSystemPage() {
   const { t } = useI18n();
+  const { theme } = useSafeTheme();
   const w6 = readW6Text(t);
   const systemReducedMotion = useReducedMotion();
 
@@ -129,7 +176,10 @@ export function W6DesignSystemPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="accent">Unified Light Theme</Badge>
+          <ThemeToggle compact />
+          <Badge tone="accent">
+            {theme === "dark" ? "Optical Obsidian Dark" : "Optical Alabaster Light"}
+          </Badge>
           <Badge tone="success">WCAG 2.1 AA</Badge>
         </div>
       </header>
@@ -192,9 +242,9 @@ export function W6DesignSystemPage() {
         </div>
       </section>
 
-      {/* Canonical Light Theme Tokens Surface */}
+      {/* Canonical Dual-Theme Tokens Surface */}
       <section
-        data-theme="light"
+        data-theme={theme}
         aria-label={w6.designSystem.tokensSection}
         className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-bg)] p-4 text-[var(--k-text)] sm:p-6"
       >
@@ -202,7 +252,7 @@ export function W6DesignSystemPage() {
           <h2 className="text-[16px] font-semibold tracking-tight text-[var(--k-text)]">
             {w6.designSystem.tokensSection}
           </h2>
-          <Badge tone="accent">data-theme=&quot;light&quot;</Badge>
+          <Badge tone="accent">data-theme=&quot;{theme}&quot;</Badge>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -221,7 +271,7 @@ export function W6DesignSystemPage() {
                   {token.name}
                 </div>
                 <div className="truncate text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                  {token.label}
+                  {theme === "dark" ? token.labelDark : token.labelLight}
                 </div>
                 <div className="truncate text-[12px] text-[var(--k-text-muted)]">{token.role}</div>
               </div>
@@ -246,8 +296,9 @@ export function W6DesignSystemPage() {
                 Section Title · Geist Variable
               </div>
               <p className="text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
-                Body copy stays crisp across Optical Alabaster light surfaces with AAA contrast and
-                predictable spacing.
+                Body copy stays crisp across{" "}
+                {theme === "dark" ? "Optical Obsidian dark" : "Optical Alabaster light"} surfaces
+                with AAA contrast and predictable spacing.
               </p>
               <div className="font-mono text-[11.5px] font-medium text-[var(--k-text-muted)]">
                 Code &amp; Telemetry · Geist Mono Variable

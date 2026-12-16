@@ -1,8 +1,8 @@
 # Kumiro V9 Design System — "Precision Optical Tech-SaaS"
 
-**Version:** `9.0`  
+**Version:** `9.5` (Dual-Theme: Optical Alabaster Light & Optical Obsidian Dark)  
 **Canonical Token Sources:** `packages/brand/src/tokens.css`, `packages/brand/src/tokens.ts`  
-**Contract Compliance:** Strictly `color-scheme: light`, zero hardcoded color literals outside `packages/brand/src/tokens.{css,ts}`, WCAG 2.1 AA (`>= 4.5:1` text, `>= 3.0:1` UI borders/focus), `relativeLuminance > 0.88` on light backdrops.
+**Contract Compliance:** Default `color-scheme: light` (`:root`) with explicit opt-in `:root[data-theme="dark"]` (`color-scheme: dark`), zero hardcoded color literals outside `packages/brand/src/tokens.{css,ts}`, zero `prefers-color-scheme: dark` media overrides, WCAG 2.1 AA (`>= 4.5:1` text, `>= 3.0:1` UI borders/focus) on both Light and Dark surfaces, `relativeLuminance > 0.88` on Light canvas and `< 0.05` on Dark canvas.
 
 ---
 
@@ -120,3 +120,68 @@ Every color token below is mathematically verified for WCAG 2.1 AA contrast and 
    - **Resizable Right Contextual Stage:** Drag handle (`role="separator"`), tabbed inspector (`Tasks`, `DAG`, `Leases`, `Memory`, `Agents`), plus clean `+ New` Drawer/Modal creation across W3/W4/W5/W7/Tasks/PRs pages.
 3. **Mobile-First PWA (`375px–430px`):**
    - Single `48px` compact header, `56px` thumb-zone bottom navigation bar across the 5 Core Hubs, swipeable/toggleable Bottom Sheet for Contextual Stage, and `0px` horizontal overflow everywhere.
+
+---
+
+## 5. Dual-Theme Architecture: Optical Obsidian & Luminous Cobalt Dark Mode (`V9-UI-5`)
+
+Kumiro V9 ships parallel **Optical Alabaster (Light)** and **Optical Obsidian (Dark)** themes with instant, zero-FOUC switching synchronized across Landing, Satellite Docs/Pricing/Status/Security pages, Console, Auth/Onboarding/Checkout, V7 Studio, Offline fallback, and Platform Admin.
+
+### 5.1. Activation, Persistence & Zero-FOUC Hydration
+
+- **Explicit Attribute Contract:** Light remains the static HTML default (`<meta name="color-scheme" content="light">`, `<meta name="theme-color" content="#f6f8fc">`, `:root { color-scheme: light; }`). Dark Mode activates strictly via `:root[data-theme="dark"] { color-scheme: dark; ... }` — never via `prefers-color-scheme: dark` or `class="dark"`.
+- **Zero-FOUC Inline Bootstrap:** `apps/web/index.html`, `apps/admin/index.html`, and `apps/web/public/offline.html` embed a zero-hex inline `<head>` script reading `localStorage.getItem("kumiro:theme")`; when `"dark"`, it sets `data-theme="dark"` and updates `meta[name="color-scheme"]` before first paint.
+- **Shared Runtime Engine (`packages/ui/src/theme.ts` + `apps/web/src/shared/theme.tsx`):**
+  - Persists `"light" | "dark"` under `kumiro:theme` in `localStorage`.
+  - Synchronizes across open browser tabs via the `storage` event.
+  - Updates `data-theme`, `meta[name="color-scheme"]`, and `meta[name="theme-color"]` (sourced exclusively from `themes.light.bg` / `themes.dark.bg` in `@ai-company/brand`).
+  - Supports global `Alt+Shift+T` shortcut (ignoring form inputs) and `"Toggle Dark / Light Theme"` inside the Console `Cmd+K` Command Palette.
+  - `<ThemeToggle />` renders a 180ms optical Sun/Moon capsule with `aria-pressed`, localized EN/VI/JA `aria-label` + shortcut tooltip, and `translate="no"` protection across Landing headers (desktop + mobile), Console topbar + rail footer + user menu, Auth/Login/Callback/Onboarding/Checkout headers, V7 Studio header, Design System page, and Platform Admin header + access gate.
+
+### 5.2. Optical Obsidian Dark Surface & Elevation Hierarchy
+
+| Token               | Hex / Value                 | Luminance / Role                                                                                          |
+| :------------------ | :-------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `--k-bg`            | `#070B14`                   | `L = 0.00335` (`< 0.05`) — Deep Optical Obsidian base canvas                                              |
+| `--k-bg-rail`       | `#050810`                   | Recessed Obsidian left navigation rail & secondary chrome                                                 |
+| `--k-bg-warm`       | `#0A0F1D`                   | Subtle atmospheric optical band canvas                                                                    |
+| `--k-bg-tonal`      | `#10182B`                   | Quiet progress tracks & tonal pill fills                                                                  |
+| `--k-surface`       | `#0D1322`                   | Primary card, panel, modal, and Contextual Stage surface                                                  |
+| `--k-surface-warm`  | `#101729`                   | Soft warm-obsidian alternate card / row tint                                                              |
+| `--k-bg-elevated`   | `#151F35`                   | Inputs, code blocks, table headers, popovers, inset wells                                                 |
+| `--k-surface-glass` | `rgba(13, 19, 34, 0.84)`    | Frosted floating chips & navigation pills                                                                 |
+| `--k-header-bg`     | `rgba(7, 11, 20, 0.86)`     | Translucent sticky top navigation bar (`backdrop-filter: blur(16px)`)                                     |
+| `--k-specular-top`  | `rgba(255, 255, 255, 0.07)` | Micro-specular top-edge rim highlight on elevated obsidian cards                                          |
+| `--k-border`        | `#1E293B`                   | Structural 1px obsidian hairline                                                                          |
+| `--k-border-subtle` | `#162032`                   | Quiet internal divider                                                                                    |
+| `--k-border-strong` | `#64748B`                   | Control borders (`4.14:1` on bg, `3.89:1` on surface, `3.45:1` on elevated — passes WCAG 1.4.11 `>= 3:1`) |
+
+### 5.3. Dark Ink, Luminous Accents & Semantic Status (WCAG 2.1 AA Verified)
+
+| Token                | Hex       | Contrast Verified                                                           | Purpose                                                       |
+| :------------------- | :-------- | :-------------------------------------------------------------------------- | :------------------------------------------------------------ |
+| `--k-text`           | `#F8FAFC` | `18.81:1` on bg / `17.71:1` on surface / `15.69:1` on elevated              | Primary luminous ink & `KumiroWordmark` glyph stroke          |
+| `--k-text-secondary` | `#CBD5E1` | `13.26:1` on bg / `12.48:1` on surface / `11.06:1` on elevated              | Secondary body copy & navigation labels                       |
+| `--k-text-muted`     | `#94A3B8` | `7.68:1` on bg / `7.23:1` on surface / `6.40:1` on elevated                 | Metadata, timestamps, telemetry eyebrows                      |
+| `--k-accent`         | `#818CF8` | `6.60:1` on bg / `6.21:1` on surface / `5.25:1` on `#17204A` (`6.71:1` fg)  | Luminous Electric Cobalt-Indigo CTAs, focus rings, active tab |
+| `--k-accent-hover`   | `#A5B4FC` | `10.05:1` with `--k-accent-fg` (`#050810`)                                  | Primary CTA hover state & hero gradient highlight             |
+| `--k-cyan-text`      | `#38BDF8` | `8.65:1` on surface / `7.10:1` on `#08283D`                                 | Optical Prism Cyan telemetry & lease indicators               |
+| `--k-violet`         | `#C4B5FD` | `10.04:1` on surface / `9.02:1` on `#221545`                                | Orchestration & MCP highlights                                |
+| `--k-success`        | `#34D399` | `9.64:1` on surface / `8.21:1` on `#06281E`                                 | Operational health, CI green, approved gates                  |
+| `--k-warning`        | `#FBBF24` | `11.10:1` on surface / `9.93:1` on `#2A1C05`                                | Pending HITL approvals & budget warnings                      |
+| `--k-danger`         | `#FB7185` | `6.88:1` on surface / `6.69:1` on `#2D0A16` / `7.44:1` with `--k-accent-fg` | Circuit breaker tripped, errors, destructive actions          |
+| `--k-info`           | `#60A5FA` | `7.29:1` on surface / `6.11:1` on `#0F2347`                                 | Informational badges & system telemetry                       |
+
+### 5.4. Dark-Safe Vendor Agent Identity Palette
+
+All `<AgentBadgeAvatar />` badges reference CSS variables (`var(--k-agent-*)` / `var(--k-agent-*-soft)`), ensuring seamless transition between Light and Dark Mode with `>= 5.25:1` badge contrast:
+
+| Agent                 | `--k-agent-*` (Dark) | `--k-agent-*-soft` (Dark) | Contrast  |
+| :-------------------- | :------------------- | :------------------------ | :-------: |
+| Claude / Anthropic    | `#FBBF24`            | `#2A1C05`                 | `9.93:1`  |
+| Codex / OpenAI        | `#34D399`            | `#06281E`                 | `8.21:1`  |
+| Gemini / Google       | `#60A5FA`            | `#0F2347`                 | `6.11:1`  |
+| Cursor                | `#818CF8`            | `#17204A`                 | `5.25:1`  |
+| GitHub Copilot / Grok | `#E2E8F0`            | `#1E293B`                 | `11.87:1` |
+| Windsurf / Kimi       | `#2DD4BF`            | `#062A29`                 | `8.23:1`  |
+| Custom MCP / A2A      | `#C4B5FD`            | `#221545`                 | `9.02:1`  |

@@ -4,7 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "exports": {
-    "./BrandMark": "./src/BrandMark.tsx"
+    "./BrandMark": "./src/BrandMark.tsx",
+    "./theme": "./src/theme.ts"
   },
   "dependencies": {
     "react": "^19.2.0"
