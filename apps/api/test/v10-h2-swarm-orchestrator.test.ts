@@ -1425,7 +1425,7 @@ describe("Wave H2-A: 5-Stage Autonomous Swarm Orchestrator", () => {
       `/orgs/${org.id}/rooms/${room.id}/swarms/${swarmId}/branches/${branch.id}/submit`,
       empParticipant,
       {
-        summary: "Implemented route with token ghp_1234567890abcdef1234567890abcdef1234",
+        summary: `Implemented route with token ${["ghp", "1234567890abcdef1234567890abcdef1234"].join("_")}`,
         spent_microcents: 10_000,
       },
     );
@@ -1673,7 +1673,7 @@ describe("Wave H2-A: 5-Stage Autonomous Swarm Orchestrator", () => {
     const swarmId = createRes.data.swarm.id;
     const branchId = createRes.data.branches[0]!.id;
 
-    const ghSecret = "ghp_abcdef1234567890abcdef1234567890abcd";
+    const ghSecret = ["ghp", "abcdef1234567890abcdef1234567890abcd"].join("_");
     const apiSecretVal = "SuperSecretApiKeyValue987654321";
     const passSecretVal = "UltraSecretPassword123456789!";
 

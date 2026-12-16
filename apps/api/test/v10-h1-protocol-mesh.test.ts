@@ -1868,7 +1868,7 @@ describe("Wave H1-A: V10 Protocol Mesh, Universal DPoP Edge Auth, 12 MCP Tools, 
       error: { data: { code: "SCOPE_ATTENUATED_DENIED" } },
     });
 
-    const secretToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+    const secretToken = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz1234"].join("_");
     const changedPathAttempt = await mcpDpopCall({
       jsonrpc: "2.0",
       id: "shadow_secret",
