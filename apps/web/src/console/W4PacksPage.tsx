@@ -92,6 +92,7 @@ import {
   type SupportTicketRecord,
 } from "../api/w4";
 import { useI18n } from "../shared/i18n";
+import { ConvergenceRoomIcon, PackIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
@@ -1132,18 +1133,23 @@ export function W4PacksPage() {
       className="notranslate min-w-0 max-w-full space-y-5 overflow-x-hidden p-4 sm:p-6"
     >
       {/* Header */}
-      <header className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:flex-row sm:items-center sm:p-6">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--k-accent)]">
-            <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono uppercase tracking-wider">Wave W4 Packs</span>
+      <header className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:flex-row sm:items-center sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <ConvergenceRoomIcon size={20} />
           </div>
-          <h1 className="mt-1 text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)] break-words">
-            {t.w4.title}
-          </h1>
-          <p className="mt-1 text-[13.5px] text-[var(--k-text-muted)] break-words">
-            {t.w4.subtitle}
-          </p>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-[11.5px] font-semibold text-[var(--k-accent)]">
+              <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate font-mono uppercase tracking-wider">Industry Packs</span>
+            </div>
+            <h1 className="mt-0.5 text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)] break-words">
+              {t.w4.title}
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)] break-words">
+              {t.w4.subtitle}
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1153,7 +1159,7 @@ export function W4PacksPage() {
               setCustomError(null);
               setCustomDrawerOpen(true);
             }}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)]"
           >
             <Upload className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
             <span>{t.w4.customPackTitle}</span>
@@ -1162,7 +1168,7 @@ export function W4PacksPage() {
             type="button"
             onClick={() => void loadCatalog()}
             aria-label="Refresh packs"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -1170,11 +1176,11 @@ export function W4PacksPage() {
       </header>
 
       {/* Primary View Switcher */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--k-border)] pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
           aria-label="W4 Packs sections"
-          className="flex flex-wrap items-center gap-2"
+          className="inline-flex flex-wrap items-center gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
         >
           <button
             ref={(el) => {
@@ -1188,10 +1194,10 @@ export function W4PacksPage() {
             tabIndex={activeTab === "gallery" ? 0 : -1}
             onClick={() => setActiveTab("gallery")}
             onKeyDown={(e) => handlePrimaryTabKeyDown(e, "gallery")}
-            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-[10px] border px-4 py-1.5 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
               activeTab === "gallery"
-                ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                : "border-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
             }`}
           >
             <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1210,10 +1216,10 @@ export function W4PacksPage() {
             tabIndex={activeTab === "workspace" ? 0 : -1}
             onClick={() => setActiveTab("workspace")}
             onKeyDown={(e) => handlePrimaryTabKeyDown(e, "workspace")}
-            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-[10px] border px-4 py-1.5 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
               activeTab === "workspace"
-                ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                : "border-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
             }`}
           >
             <PackageCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1221,10 +1227,10 @@ export function W4PacksPage() {
           </button>
         </div>
 
-        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <label
             htmlFor="w4-room-select"
-            className="text-[12px] font-medium text-[var(--k-text-muted)]"
+            className="font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
           >
             {t.w4.selectRoom}
           </label>
@@ -1233,7 +1239,7 @@ export function W4PacksPage() {
             aria-label={t.w4.selectRoom}
             value={effectiveSelectedRoomId}
             onChange={(e) => setSelectedRoomId(e.target.value)}
-            className="min-h-[44px] max-w-[190px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="min-h-[44px] max-w-[190px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] outline-none focus:border-[var(--k-accent)]"
           >
             <option value={NEW_ROOM_OPTION}>New room on install</option>
             {availableRooms.map((r) => (
@@ -1325,16 +1331,21 @@ export function W4PacksPage() {
                   <article
                     key={pack.id}
                     data-testid={`pack-card-${pack.id}`}
-                    className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
+                    className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] transition-all duration-[var(--k-motion)] hover:-translate-y-0.5 hover:border-[var(--k-accent-border)] hover:shadow-[var(--k-shadow)]"
                   >
                     <div className="min-w-0 space-y-3">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)] break-words">
-                            {title}
-                          </h2>
-                          <div className="mt-0.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                            {pack.id} · v{pack.version} · {cat}
+                      <div className="flex flex-wrap items-start justify-between gap-2.5">
+                        <div className="flex min-w-0 items-start gap-3">
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                            <PackIcon id={cat} size={20} />
+                          </div>
+                          <div className="min-w-0">
+                            <h2 className="m-0 text-[16px] font-bold tracking-[-0.015em] text-[var(--k-text)] break-words">
+                              {title}
+                            </h2>
+                            <div className="mt-0.5 font-mono text-[11px] text-[var(--k-text-muted)]">
+                              {pack.id} · v{pack.version} · {cat}
+                            </div>
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -1351,9 +1362,9 @@ export function W4PacksPage() {
                         </p>
                       )}
 
-                      <div className="space-y-2 text-[12px]">
+                      <div className="space-y-2.5 rounded-[12px] border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] p-3 text-[12px]">
                         <div>
-                          <span className="font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                          <span className="font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
                             {t.w4.rolesLabel}:
                           </span>
                           <div className="mt-1 flex flex-wrap gap-1.5">
@@ -1366,7 +1377,7 @@ export function W4PacksPage() {
                         </div>
 
                         <div>
-                          <span className="font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                          <span className="font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
                             {t.w4.toolsLabel}:
                           </span>
                           <div className="mt-1 flex flex-wrap gap-1.5">
@@ -1379,7 +1390,7 @@ export function W4PacksPage() {
                         </div>
 
                         <div>
-                          <span className="font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                          <span className="font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
                             {t.w4.approvalGatesLabel}:
                           </span>
                           <div className="mt-1 flex flex-wrap gap-1.5">
@@ -1388,7 +1399,7 @@ export function W4PacksPage() {
                             ) : (
                               (pack.approval_gates ?? []).map((g, idx) => (
                                 <Badge key={`${pack.id}-gate-${idx}`} tone="warning">
-                                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                                  <ZeroTrustHitlIcon size={12} />
                                   {gateDisplay(g)}
                                 </Badge>
                               ))
@@ -1398,13 +1409,13 @@ export function W4PacksPage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 border-t border-[var(--k-border)] pt-3">
+                    <div className="flex flex-wrap items-center gap-2 border-t border-[var(--k-border-subtle)] pt-3.5">
                       <button
                         type="button"
                         data-testid={`install-pack-${pack.id}`}
                         disabled={!pack.enabled || isInstalling}
                         onClick={() => void handleInstallPack(pack)}
-                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                       >
                         <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
                         <span>{isInstalling ? t.w4.installingPack : t.w4.installPack}</span>
@@ -1414,7 +1425,7 @@ export function W4PacksPage() {
                         type="button"
                         data-testid={`inspect-pack-${pack.id}`}
                         onClick={() => void handleInspectPack(pack.id)}
-                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)]"
                       >
                         <FileJson className="h-4 w-4" aria-hidden="true" />
                         <span>Manifest</span>
@@ -1508,15 +1519,15 @@ export function W4PacksPage() {
           ) : (
             <>
               {/* Installed Packs & Workflow Steps */}
-              <div className="space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
+              <div className="space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
+                  <h2 className="m-0 text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                     {t.w4.workflowStepsLabel}
                   </h2>
                   <button
                     type="button"
                     onClick={() => void loadRoomWorkspace(activeRoomId)}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Refresh</span>
@@ -1548,15 +1559,20 @@ export function W4PacksPage() {
                         <div
                           key={inst.id}
                           data-testid={`installation-${inst.pack_id}`}
-                          className="space-y-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4"
+                          className="space-y-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-[15px] font-semibold text-[var(--k-text)]">
-                                {manifest ? packDisplayTitle(manifest) : inst.pack_id}
+                            <div className="flex min-w-0 items-center gap-3">
+                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+                                <PackIcon id={manifest?.category ?? inst.pack_id} size={18} />
                               </div>
-                              <div className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                                {inst.pack_id} · v{inst.pack_version} · {inst.pack_source}
+                              <div className="min-w-0">
+                                <div className="text-[15px] font-bold text-[var(--k-text)]">
+                                  {manifest ? packDisplayTitle(manifest) : inst.pack_id}
+                                </div>
+                                <div className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                                  {inst.pack_id} · v{inst.pack_version} · {inst.pack_source}
+                                </div>
                               </div>
                             </div>
                             <Badge tone="success">{inst.status}</Badge>
@@ -1642,9 +1658,9 @@ export function W4PacksPage() {
               </div>
 
               {/* Domain Pack Operations Switcher */}
-              <div className="space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
+              <div className="space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
+                  <h2 className="m-0 text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                     {t.w4.packOpsTitle}
                   </h2>
                 </div>
@@ -1652,7 +1668,7 @@ export function W4PacksPage() {
                 <div
                   role="tablist"
                   aria-label="Specialized pack tools"
-                  className="flex flex-wrap items-center gap-2"
+                  className="flex flex-wrap items-center gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
                 >
                   {DOMAIN_OPS_TABS.map((tab) => {
                     const selected = domainTab === tab.id;
@@ -1670,13 +1686,14 @@ export function W4PacksPage() {
                         tabIndex={selected ? 0 : -1}
                         onClick={() => setDomainTab(tab.id)}
                         onKeyDown={(e) => handleDomainTabKeyDown(e, tab.id)}
-                        className={`min-h-[44px] rounded-xl border px-3 py-1.5 text-[12.5px] font-medium transition-colors sm:min-h-[38px] ${
+                        className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] border px-3 py-1.5 text-[12.5px] font-semibold transition-all duration-[var(--k-motion-fast)] sm:min-h-[36px] ${
                           selected
-                            ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                            : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                            ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                            : "border-transparent bg-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                         }`}
                       >
-                        {tab.label}
+                        <PackIcon id={tab.id} size={14} />
+                        <span>{tab.label}</span>
                       </button>
                     );
                   })}
@@ -2335,7 +2352,7 @@ export function W4PacksPage() {
                                         [tk.id]: e.target.value,
                                       }))
                                     }
-                                    className="min-h-[44px] min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)]"
+                                    className="min-h-[44px] min-w-0 flex-1 basis-[200px] rounded-[12px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)]"
                                   />
                                   <button
                                     type="button"
@@ -2442,7 +2459,7 @@ export function W4PacksPage() {
                           placeholder="Rubric title (e.g. Week 4 Essay)"
                           value={rubricTitle}
                           onChange={(e) => setRubricTitle(e.target.value)}
-                          className="min-h-[44px] min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+                          className="min-h-[44px] min-w-0 flex-1 basis-[200px] rounded-[12px] border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
                         />
                         <input
                           type="number"

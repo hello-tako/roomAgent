@@ -23,6 +23,7 @@ import {
   type ModerationStatus,
 } from "../api/w5";
 import { useI18n } from "../shared/i18n";
+import { ConvergenceRoomIcon, OrchestratorNodeIcon, PackIcon } from "../shared/kumiro-icons";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
@@ -387,19 +388,26 @@ export function W5MarketplacePage() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-6">
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--k-accent)]">
-            <Store className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono uppercase tracking-wider">Wave W5 Marketplace</span>
+    <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-5 p-4 sm:p-6">
+      <header className="flex flex-wrap items-start justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <ConvergenceRoomIcon size={20} />
           </div>
-          <h1 className="mt-1 text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)] break-words">
-            {t.w5.marketplaceTitle}
-          </h1>
-          <p className="mt-1 text-[13.5px] text-[var(--k-text-muted)] break-words">
-            {t.w5.marketplaceSubtitle}
-          </p>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-[11.5px] font-semibold text-[var(--k-accent)]">
+              <Store className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate font-mono uppercase tracking-wider">
+                Community Marketplace
+              </span>
+            </div>
+            <h1 className="mt-0.5 text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)] break-words">
+              {t.w5.marketplaceTitle}
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)] break-words">
+              {t.w5.marketplaceSubtitle}
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -410,7 +418,7 @@ export function W5MarketplacePage() {
               setSubmitError(null);
               setSubmitOpen(true);
             }}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>{t.w5.submitListingBtn}</span>
@@ -419,7 +427,7 @@ export function W5MarketplacePage() {
             type="button"
             onClick={() => void loadListings()}
             aria-label="Refresh marketplace"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -427,8 +435,12 @@ export function W5MarketplacePage() {
       </header>
 
       {/* Filter & Target Room Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--k-border)] pb-3">
-        <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by kind">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-xs)]">
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Filter by kind"
+        >
           {(["all", "agent", "pack"] as const).map((k) => {
             const active = kindFilter === k;
             return (
@@ -437,10 +449,10 @@ export function W5MarketplacePage() {
                 type="button"
                 aria-pressed={active}
                 onClick={() => setKindFilter(k)}
-                className={`min-h-[44px] rounded-full border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors sm:min-h-[36px] ${
+                className={`min-h-[44px] rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold transition-colors sm:min-h-[36px] ${
                   active
                     ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                    : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)]"
+                    : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
                 }`}
               >
                 {k === "all" ? "All" : k}
@@ -452,7 +464,7 @@ export function W5MarketplacePage() {
         <div className="flex flex-wrap items-center gap-2">
           <label
             htmlFor="w5-mkt-status-filter"
-            className="text-[12px] font-medium text-[var(--k-text-muted)]"
+            className="font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
           >
             Status
           </label>
@@ -461,7 +473,7 @@ export function W5MarketplacePage() {
             aria-label="Moderation status filter"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
-            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:min-h-[38px]"
           >
             <option value="all">all</option>
             <option value="approved">approved</option>
@@ -471,7 +483,7 @@ export function W5MarketplacePage() {
 
           <label
             htmlFor="w5-mkt-room-select"
-            className="text-[12px] font-medium text-[var(--k-text-muted)]"
+            className="font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
           >
             {t.w5.selectRoom}
           </label>
@@ -480,7 +492,7 @@ export function W5MarketplacePage() {
             aria-label={t.w5.selectRoom}
             value={selectedRoomId}
             onChange={(e) => setSelectedRoomId(e.target.value)}
-            className="min-h-[44px] max-w-[180px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="min-h-[44px] max-w-[180px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:min-h-[38px]"
           >
             <option value="">Workspace default</option>
             {rooms.map((r) => (
@@ -526,16 +538,25 @@ export function W5MarketplacePage() {
               <article
                 key={listing.id}
                 data-testid={`marketplace-card-${listing.id}`}
-                className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
+                className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] transition-all duration-[var(--k-motion)] hover:-translate-y-0.5 hover:border-[var(--k-accent-border)] hover:shadow-[var(--k-shadow)]"
               >
                 <div className="min-w-0 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)] break-words">
-                        {listing.name}
-                      </h2>
-                      <div className="mt-0.5 font-mono text-[11.5px] text-[var(--k-text-muted)] break-all">
-                        {listing.slug} v{listing.version}
+                  <div className="flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                        {listing.kind === "pack" ? (
+                          <PackIcon id={listing.slug} size={20} />
+                        ) : (
+                          <OrchestratorNodeIcon size={20} />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="m-0 text-[16px] font-bold tracking-[-0.015em] text-[var(--k-text)] break-words">
+                          {listing.name}
+                        </h2>
+                        <div className="mt-0.5 font-mono text-[11px] text-[var(--k-text-muted)] break-all">
+                          {listing.slug} v{listing.version}
+                        </div>
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -551,8 +572,8 @@ export function W5MarketplacePage() {
                     {listing.summary}
                   </p>
 
-                  <div className="flex flex-wrap items-center gap-3 font-mono text-[12px] text-[var(--k-text-muted)]">
-                    <span className="inline-flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-3 rounded-[12px] border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--k-text-muted)]">
+                    <span className="inline-flex items-center gap-1 text-[var(--k-text)]">
                       <Star className="h-3.5 w-3.5 text-[var(--k-warning)]" aria-hidden="true" />
                       <span>
                         {`${Number(listing.rating_avg || 0).toFixed(1)} (${listing.rating_count})`}
@@ -565,7 +586,7 @@ export function W5MarketplacePage() {
                   </div>
                 </div>
 
-                <div className="min-w-0 space-y-3">
+                <div className="min-w-0 space-y-3 border-t border-[var(--k-border-subtle)] pt-3.5">
                   <div className="flex flex-wrap items-center gap-2">
                     {listing.moderation_status === "approved" && (
                       <button
@@ -573,7 +594,7 @@ export function W5MarketplacePage() {
                         disabled={isInstalling || isInstalled}
                         data-testid={`install-listing-${listing.id}`}
                         onClick={() => void handleInstall(listing)}
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-60"
+                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
                       >
                         {isInstalled ? (
                           <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -591,7 +612,7 @@ export function W5MarketplacePage() {
                           disabled={isModerating}
                           data-testid={`approve-listing-${listing.id}`}
                           onClick={() => void handleModerate(listing.id, "approved")}
-                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                         >
                           <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>{t.w5.approveBtn}</span>
@@ -601,7 +622,7 @@ export function W5MarketplacePage() {
                           disabled={isModerating}
                           data-testid={`reject-listing-${listing.id}`}
                           onClick={() => void handleModerate(listing.id, "rejected")}
-                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-danger)] disabled:opacity-50"
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
                         >
                           <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>{t.w5.rejectBtn}</span>
@@ -614,7 +635,7 @@ export function W5MarketplacePage() {
                         type="button"
                         data-testid={`open-review-${listing.id}`}
                         onClick={() => setReviewListingId(reviewOpen ? null : listing.id)}
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)]"
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
                       >
                         <Star className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{t.w5.reviewBtn}</span>

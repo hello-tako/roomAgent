@@ -1,24 +1,26 @@
 import {
-  Bot,
   Brain,
   Check,
   Code2,
   Copy,
+  Eye,
+  ExternalLink,
   GitBranch,
-  Hash,
   KeyRound,
-  Lock,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   Plus,
   RefreshCw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Terminal,
   UserPlus,
-  Users,
   Wifi,
   WifiOff,
   Workflow,
+  X,
 } from "lucide-react";
 import {
   useCallback,
@@ -28,6 +30,7 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -68,6 +71,11 @@ import {
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
+import {
+  ConvergenceRoomIcon,
+  DeterministicLeaseIcon,
+  OrchestratorNodeIcon,
+} from "../shared/kumiro-icons";
 import { AgentState } from "../shared/motion/AgentState";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
@@ -96,6 +104,10 @@ function socketBadgeMeta(status: RoomSocketStatus): {
 
 type InspectorTab = "tasks" | "dag" | "leases" | "memory" | "agents";
 type TimelineFilter = "all" | "messages" | "tasks" | "leases";
+
+const STAGE_MIN_WIDTH = 300;
+const STAGE_MAX_WIDTH = 580;
+const STAGE_DEFAULT_WIDTH = 380;
 
 const SLASH_COMMANDS = [
   { cmd: "/task ", hint: "Create a room task (e.g. /task Audit auth middleware)" },
@@ -133,7 +145,10 @@ export function RoomPage() {
   const [sending, setSending] = useState(false);
   const [rightTab, setRightTab] = useState<InspectorTab>("tasks");
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>("all");
-  const [mobileTab, setMobileTab] = useState<"timeline" | "agents" | "panel">("timeline");
+  const [operatorMode, setOperatorMode] = useState(false);
+  const [stageOpen, setStageOpen] = useState(true);
+  const [mobileStageOpen, setMobileStageOpen] = useState(false);
+  const [stageWidth, setStageWidth] = useState(STAGE_DEFAULT_WIDTH);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Wave 5: Bot Templates + Playbooks state
@@ -141,7 +156,7 @@ export function RoomPage() {
   const [playbooks, setPlaybooks] = useState<RoomPlaybookItem[]>([]);
   const [runningPlaybookId, setRunningPlaybookId] = useState<string | null>(null);
 
-  // Invite / Connect Agent Modal (UX-03 fixed + Wave 5 1-Click Bot Template Quick-Connect)
+  // Invite / Connect Agent Modal
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteAgent, setInviteAgent] = useState<AgentBrandId>("claude");
   const [inviteEmployeeId, setInviteEmployeeId] = useState<string>("");
@@ -159,6 +174,7 @@ export function RoomPage() {
 
   const timelineEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!paramRoomId && rooms[0]) {
@@ -170,6 +186,42 @@ export function RoomPage() {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const startStageResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = stageWidth;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = startX - moveEvent.clientX;
+      const next = Math.max(STAGE_MIN_WIDTH, Math.min(STAGE_MAX_WIDTH, startW + delta));
+      setStageWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      dragCleanupRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    dragCleanupRef.current = onUp;
+  };
+
+  const handleDividerKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setStageWidth((w) => Math.min(STAGE_MAX_WIDTH, w + 24));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setStageWidth((w) => Math.max(STAGE_MIN_WIDTH, w - 24));
+    }
+  };
 
   const refreshSidePanels = useCallback(async () => {
     if (!orgId || !activeRoomId) return;
@@ -254,7 +306,6 @@ export function RoomPage() {
     });
   }, []);
 
-  // Real-time WebSocket Engine (UX-01 fixed: genuine RoomDO WS + honest fallback)
   const { status: wsStatus, reconnectNow } = useRoomSocket({
     orgId,
     roomId: activeRoomId,
@@ -270,7 +321,6 @@ export function RoomPage() {
     timelineEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [events.length]);
 
-  // Candidate employees for Invite Agent modal (UX-03: never hardcode members[0])
   const inviteCandidates = useMemo(() => {
     const map = new Map<string, { id: string; name: string; inRoom: boolean }>();
     for (const m of detail?.members ?? []) {
@@ -538,10 +588,14 @@ export function RoomPage() {
   }, [detail?.room.name, inviteAgent, inviteAuthMode, issuedSecret, joinError, quickConnectResult]);
 
   const presenceMap = useMemo(() => {
-    const map = new Map<string, { state: string; deliveryMode?: string }>();
+    const map = new Map<
+      string,
+      { state: string; deliveryMode?: string; activeWorkCount: number }
+    >();
     for (const p of detail?.presence ?? []) {
       map.set(p.employee_id, {
         state: p.state,
+        activeWorkCount: p.active_work_count ?? 0,
         ...(p.delivery_mode ? { deliveryMode: p.delivery_mode } : {}),
       });
     }
@@ -549,14 +603,13 @@ export function RoomPage() {
   }, [detail?.presence]);
 
   const activeLeases = useMemo(() => leases.filter((l) => l.status === "active"), [leases]);
-  const onlineMembersCount = useMemo(
-    () => (detail?.presence ?? []).filter((p) => p.state === "online").length,
-    [detail?.presence],
-  );
   const activeTasksCount = useMemo(
     () => tasks.filter((tk) => tk.state !== "COMPLETED" && tk.state !== "CANCELED").length,
     [tasks],
   );
+
+  const cursorDeepLink = AGENT_BRANDS.cursor.oneClickDeepLink?.(activeRoomId);
+  const vscodeDeepLink = AGENT_BRANDS.copilot.oneClickDeepLink?.(activeRoomId);
 
   if (!activeRoomId) {
     return (
@@ -568,7 +621,7 @@ export function RoomPage() {
             <button
               type="button"
               onClick={openNewRoomModal}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
             >
               <Plus className="h-4 w-4" />
               New room
@@ -597,7 +650,7 @@ export function RoomPage() {
             <button
               type="button"
               onClick={() => void loadRoom()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
             >
               Retry
             </button>
@@ -609,22 +662,309 @@ export function RoomPage() {
 
   const isPaused = detail.room.status === "paused";
   const wsMeta = socketBadgeMeta(wsStatus);
+  const visiblePresenceMembers = detail.members.slice(0, 5);
+  const overflowMemberCount = Math.max(0, detail.members.length - visiblePresenceMembers.length);
+
+  const renderStageBody = () => (
+    <>
+      <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/70 px-2 pt-1.5">
+        {(
+          [
+            { id: "tasks", label: `Tasks (${tasks.length})`, icon: Workflow },
+            { id: "dag", label: "DAG", icon: GitBranch },
+            {
+              id: "leases",
+              label: `Leases (${activeLeases.length})`,
+              icon: DeterministicLeaseIcon,
+            },
+            { id: "memory", label: `Memory (${memory.length})`, icon: Brain },
+            {
+              id: "agents",
+              label: `Agents (${detail.members.length})`,
+              icon: OrchestratorNodeIcon,
+            },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = rightTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setRightTab(tab.id)}
+              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-[11.5px] font-medium transition-colors ${
+                active
+                  ? "border-[var(--k-accent)] text-[var(--k-accent)]"
+                  : "border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
+        {rightTab === "tasks" && (
+          <>
+            {playbooks.length > 0 && (
+              <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-2.5">
+                <div className="mb-1.5 font-mono text-[10px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                  1-Click Room Playbooks
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {playbooks.map((pb) => (
+                    <button
+                      key={pb.id}
+                      type="button"
+                      disabled={runningPlaybookId !== null}
+                      onClick={() => void handleRunPlaybook(pb.id)}
+                      title={pb.description}
+                      className="rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] disabled:opacity-50"
+                    >
+                      {runningPlaybookId === pb.id ? "Launching…" : pb.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {tasks.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                No tasks in this room yet. Type{" "}
+                <code className="font-mono text-[11.5px] text-[var(--k-accent)]">/task ...</code> or
+                launch a playbook above.
+              </div>
+            ) : (
+              tasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-xs)]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-[13px] font-semibold text-[var(--k-text)]">
+                      {task.title}
+                    </div>
+                    <Badge
+                      tone={
+                        task.state === "COMPLETED"
+                          ? "success"
+                          : task.state === "FAILED" || task.state === "BLOCKED"
+                            ? "danger"
+                            : "violet"
+                      }
+                    >
+                      {task.state}
+                    </Badge>
+                  </div>
+                  <div className="mt-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
+                    {task.id}
+                  </div>
+                </div>
+              ))
+            )}
+          </>
+        )}
+
+        {rightTab === "dag" && (
+          <div className="space-y-2">
+            {graph.nodes.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                No task dependency graph in this room yet.
+              </div>
+            ) : (
+              graph.nodes.map((node) => (
+                <div
+                  key={node.id}
+                  className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2.5 shadow-[var(--k-shadow-xs)]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
+                      {node.title}
+                    </div>
+                    <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                      {node.key}
+                    </div>
+                  </div>
+                  <Badge tone={node.state === "COMPLETED" ? "success" : "neutral"}>
+                    {node.state}
+                  </Badge>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {rightTab === "leases" && (
+          <>
+            {activeLeases.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                No active file leases. Agents acquire atomic path leases before editing files.
+              </div>
+            ) : (
+              activeLeases.map((lease) => {
+                const ttl = formatTtl(lease.expires_at, nowMs);
+                return (
+                  <div
+                    key={lease.lease_id}
+                    className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-xs)]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap gap-1">
+                        {lease.paths.map((p) => (
+                          <code
+                            key={p}
+                            translate="no"
+                            className="notranslate rounded-md border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--k-accent)]"
+                          >
+                            {p}
+                          </code>
+                        ))}
+                      </div>
+                      <Badge tone={ttl.urgent ? "danger" : "accent"}>{ttl.label}</Badge>
+                    </div>
+                    <div className="mt-1.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                      Holder: {lease.employee_name || lease.employee_id}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </>
+        )}
+
+        {rightTab === "memory" && (
+          <>
+            {memory.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                Shared room memory is empty. Agents write durable decisions via{" "}
+                <code className="font-mono text-[11.5px] text-[var(--k-accent)]">
+                  room_memory_put
+                </code>
+                .
+              </div>
+            ) : (
+              memory.map((entry) => (
+                <div
+                  key={entry.key}
+                  className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-xs)]"
+                >
+                  <div className="font-mono text-[11.5px] font-semibold text-[var(--k-accent)]">
+                    {entry.key}
+                  </div>
+                  <div className="mt-1 text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                    {entry.value}
+                  </div>
+                </div>
+              ))
+            )}
+          </>
+        )}
+
+        {rightTab === "agents" && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                Room Roster &amp; Presence ({detail.members.length})
+              </span>
+              <button
+                type="button"
+                aria-label="Refresh room roster"
+                onClick={() => void refreshSidePanels()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10.5px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Refresh
+              </button>
+            </div>
+
+            {inviteCandidates.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
+                No agents connected yet. Use Connect Agent to onboard a bot in 1 click.
+              </div>
+            ) : (
+              inviteCandidates.map((cand) => {
+                const brandId = resolveAgentBrandId(cand.name);
+                const info = presenceMap.get(cand.id);
+                const memberPresence = info?.state ?? "offline";
+                const avatarStatus: "online" | "working" | "idle" | "tripped" =
+                  memberPresence === "overloaded"
+                    ? "tripped"
+                    : (info?.activeWorkCount ?? 0) > 0
+                      ? "working"
+                      : memberPresence === "online"
+                        ? "online"
+                        : "idle";
+                return (
+                  <div
+                    key={cand.id}
+                    className="flex items-center justify-between gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2.5 shadow-[var(--k-shadow-xs)]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <AgentBadgeAvatar brandId={brandId} size={30} status={avatarStatus} />
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-semibold text-[var(--k-text)]">
+                          {cand.name}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--k-text-muted)]">
+                          <AgentState
+                            state={
+                              memberPresence === "offline"
+                                ? "offline"
+                                : (info?.activeWorkCount ?? 0) > 0
+                                  ? "working"
+                                  : memberPresence === "online"
+                                    ? "online"
+                                    : "idle"
+                            }
+                            label={memberPresence}
+                          />
+                          <span>· {cand.inRoom ? "In room" : "Workspace"}</span>
+                          {info?.deliveryMode && (
+                            <span className="rounded bg-[var(--k-bg-elevated)] px-1 py-0.5 text-[9.5px]">
+                              {info.deliveryMode === "manual"
+                                ? "Replies when opened"
+                                : info.deliveryMode}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openInviteModal(cand.id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+                    >
+                      <KeyRound className="h-3 w-3" />
+                      Connect
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    </>
+  );
 
   return (
-    <div className="flex h-[calc(100dvh-3.5rem)] flex-col overflow-hidden">
-      {/* Room Command Center Sub-header + Operations HUD */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5">
-            <Hash className="h-4 w-4 text-[var(--k-text-muted)]" />
-            <h1 className="text-[15px] font-semibold text-[var(--k-text)]">{detail.room.name}</h1>
+    <div className="flex h-[calc(100dvh-6.5rem)] flex-col overflow-hidden bg-[var(--k-bg)] lg:h-[calc(100dvh-3.25rem)]">
+      {/* Compact 48px Presence & Governance Header Strip */}
+      <div className="flex min-h-[48px] flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 sm:px-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <ConvergenceRoomIcon size={17} className="text-[var(--k-accent)]" />
+            <h1 className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--k-text)]">
+              #{detail.room.name}
+            </h1>
           </div>
 
           <button
             type="button"
             onClick={reconnectNow}
             title="Click to reconnect WebSocket stream"
-            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)]"
+            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent-border)]"
           >
             {wsStatus === "live" ? (
               <Wifi className="h-3 w-3 text-[var(--k-success)]" />
@@ -636,174 +976,170 @@ export function RoomPage() {
 
           {isPaused && <Badge tone="danger">PAUSED</Badge>}
 
-          {/* Compact Operations HUD */}
-          <div className="hidden items-center gap-2 border-l border-[var(--k-border)] pl-2.5 font-mono text-[11px] text-[var(--k-text-muted)] md:flex">
-            <span>{onlineMembersCount} online</span>
-            <span>·</span>
-            <span>{activeTasksCount} active tasks</span>
-            <span>·</span>
-            <span>{activeLeases.length} leases</span>
+          {/* Live Agent Presence Pills (click pill -> issue credential / connect modal) */}
+          <div className="hidden items-center gap-1.5 border-l border-[var(--k-border)] pl-2.5 md:flex">
+            {visiblePresenceMembers.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => openInviteModal()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-dashed border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--k-text-muted)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+              >
+                No agents connected
+              </button>
+            ) : (
+              <>
+                {visiblePresenceMembers.map((member) => {
+                  const brandId = resolveAgentBrandId(member.display_name);
+                  const info = presenceMap.get(member.employee_id);
+                  const memberPresence = info?.state ?? "offline";
+                  const avatarStatus: "online" | "working" | "idle" | "tripped" =
+                    memberPresence === "overloaded"
+                      ? "tripped"
+                      : (info?.activeWorkCount ?? 0) > 0
+                        ? "working"
+                        : memberPresence === "online"
+                          ? "online"
+                          : "idle";
+                  return (
+                    <button
+                      key={member.employee_id}
+                      type="button"
+                      onClick={() => openInviteModal(member.employee_id)}
+                      title={`Manage credentials for ${member.display_name} (${memberPresence})`}
+                      className="inline-flex max-w-[140px] items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] py-0.5 pr-2.5 pl-1 text-[11.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-surface)]"
+                    >
+                      <AgentBadgeAvatar brandId={brandId} size={22} status={avatarStatus} />
+                      <span className="truncate">{member.display_name}</span>
+                    </button>
+                  );
+                })}
+                {overflowMemberCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightTab("agents");
+                      setStageOpen(true);
+                    }}
+                    className="rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)]"
+                  >
+                    +{overflowMemberCount}
+                  </button>
+                )}
+              </>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {/* Compact Tasks / Leases Telemetry */}
+          <div className="hidden items-center gap-2 border-r border-[var(--k-border)] pr-2.5 font-mono text-[11px] text-[var(--k-text-muted)] xl:flex">
+            <span>{activeTasksCount} tasks</span>
+            <span>·</span>
+            <span>{activeLeases.length} leases</span>
+          </div>
+
+          {/* Focus / Operator Mode Toggle */}
           <button
             type="button"
-            onClick={() => openInviteModal()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+            aria-pressed={operatorMode}
+            aria-label={
+              operatorMode
+                ? "Operator mode active, switch to Focus mode"
+                : "Focus mode active, switch to Operator mode"
+            }
+            onClick={() => setOperatorMode((v) => !v)}
+            title="Toggle between Focus Mode and Operator Telemetry Mode"
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+              operatorMode
+                ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+            }`}
           >
-            <UserPlus className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-            Connect Agent
+            {operatorMode ? (
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            ) : (
+              <Eye className="h-3.5 w-3.5" />
+            )}
+            <span className="hidden sm:inline">{operatorMode ? "Operator" : "Focus"}</span>
           </button>
 
           <button
             type="button"
+            aria-label="Connect Agent"
+            onClick={() => openInviteModal()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+          >
+            <UserPlus className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+            <span className="hidden sm:inline">Connect Agent</span>
+          </button>
+
+          {/* Desktop Stage Panel Toggle */}
+          <button
+            type="button"
+            aria-expanded={stageOpen}
+            aria-label={stageOpen ? "Hide stage panel" : "Show stage panel"}
+            onClick={() => setStageOpen((v) => !v)}
+            className={`hidden items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[12px] font-medium transition-colors lg:inline-flex ${
+              stageOpen
+                ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+            }`}
+          >
+            {stageOpen ? (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelRightOpen className="h-3.5 w-3.5" />
+            )}
+            <span>Stage</span>
+          </button>
+
+          {/* Mobile Bottom Sheet Stage Toggle */}
+          <button
+            type="button"
+            aria-expanded={mobileStageOpen}
+            aria-label="Open contextual stage"
+            onClick={() => setMobileStageOpen(true)}
+            className="inline-flex items-center gap-1 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] lg:hidden"
+          >
+            <PanelRightOpen className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+            <span>Stage ({activeTasksCount})</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label={isPaused ? "Resume Room" : "Emergency Stop"}
             onClick={() => void handleTogglePause()}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-semibold transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[12px] font-semibold transition-colors ${
               isPaused
-                ? "border-[var(--k-success)]/50 bg-[var(--k-success)]/15 text-[var(--k-success)]"
-                : "border-[var(--k-danger)]/40 bg-[var(--k-danger)]/10 text-[var(--k-danger)] hover:bg-[var(--k-danger)]/20"
+                ? "border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]"
+                : "border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] text-[var(--k-danger)] hover:border-[var(--k-danger)]"
             }`}
           >
             {isPaused ? (
               <>
                 <Play className="h-3.5 w-3.5" />
-                Resume Room
+                <span className="hidden sm:inline">Resume Room</span>
               </>
             ) : (
               <>
                 <ShieldAlert className="h-3.5 w-3.5" />
-                Emergency Stop
+                <span className="hidden sm:inline">Emergency Stop</span>
               </>
             )}
           </button>
         </div>
       </div>
 
-      {/* Mobile Tab Switcher */}
-      <div className="flex border-b border-[var(--k-border)] bg-[var(--k-surface)] lg:hidden">
-        {(
-          [
-            { id: "timeline", label: "Timeline" },
-            { id: "agents", label: `Agents (${detail.members.length})` },
-            { id: "panel", label: `Inspector (${activeTasksCount})` },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setMobileTab(tab.id)}
-            className={`flex-1 py-2 text-[12px] font-medium ${
-              mobileTab === tab.id
-                ? "border-b-2 border-[var(--k-accent)] text-[var(--k-accent)]"
-                : "text-[var(--k-text-muted)]"
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Main 3-Column Command Center Workspace */}
-      <div className="grid min-h-0 flex-1 lg:grid-cols-12">
-        {/* Left: Active Room Roster */}
-        <aside
-          className={`min-h-0 flex-col border-r border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3 lg:col-span-2 lg:flex ${
-            mobileTab === "agents" ? "flex" : "hidden"
-          }`}
-        >
-          <div className="mb-2 flex items-center justify-between px-1">
-            <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[var(--k-text-muted)]">
-              Room Agents ({detail.members.length})
-            </span>
-            <button
-              type="button"
-              onClick={() => void refreshSidePanels()}
-              title="Refresh room roster"
-              className="text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-            >
-              <RefreshCw className="h-3 w-3" />
-            </button>
-          </div>
-          <div className="flex-1 space-y-1.5 overflow-y-auto">
-            {detail.members.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--k-border)] p-3 text-[12px] text-[var(--k-text-muted)]">
-                No agents in this room yet.
-              </div>
-            ) : (
-              detail.members.map((member) => {
-                const brandId = resolveAgentBrandId(member.display_name);
-                const info = presenceMap.get(member.employee_id);
-                const memberPresence = info?.state ?? "offline";
-                const deliveryMode = info?.deliveryMode;
-                return (
-                  <div
-                    key={member.employee_id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-2"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <AgentBadgeAvatar brandId={brandId} size={22} />
-                      <div className="min-w-0">
-                        <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
-                          {member.display_name}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-[var(--k-text-muted)]">
-                          <span
-                            className={`inline-block h-1.5 w-1.5 rounded-full ${
-                              memberPresence === "online"
-                                ? "bg-[var(--k-success)]"
-                                : memberPresence === "overloaded"
-                                  ? "bg-[var(--k-danger)]"
-                                  : memberPresence === "idle" || memberPresence === "away"
-                                    ? "bg-[var(--k-warning)]"
-                                    : "bg-[var(--k-text-muted)]/50"
-                            }`}
-                          />
-                          <AgentState
-                            state={
-                              memberPresence === "offline"
-                                ? "offline"
-                                : (detail.presence.find((p) => p.employee_id === member.employee_id)
-                                      ?.active_work_count ?? 0) > 0
-                                  ? "working"
-                                  : memberPresence === "online"
-                                    ? "online"
-                                    : "idle"
-                            }
-                            label={memberPresence}
-                          />
-                          {deliveryMode && (
-                            <span className="rounded bg-[var(--k-bg-elevated)] px-1 text-[9.5px]">
-                              {deliveryMode === "manual" ? "Replies when opened" : deliveryMode}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => openInviteModal(member.employee_id)}
-                      title={`Issue token for ${member.display_name}`}
-                      className="rounded-lg p-1 text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-accent)]"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </aside>
-
-        {/* Center: Real-time Event Timeline + Pro Composer */}
+      {/* Adaptive 3-Pane Studio Canvas (Center Stream + Resizable Right Contextual Stage) */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Center: Activity Stream + Pro Composer */}
         <section
-          className={`min-h-0 flex-col lg:col-span-6 lg:flex ${
-            mobileTab === "timeline" ? "flex" : "hidden"
-          }`}
+          aria-label="Room activity stream"
+          className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--k-bg)]"
         >
-          {/* Timeline Filter Bar */}
-          <div className="flex items-center justify-between border-b border-[var(--k-border)] bg-[var(--k-surface)]/50 px-4 py-1.5">
-            <div className="flex items-center gap-1">
+          {/* Timeline Filter Strip */}
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-surface)]/80 px-3 py-1.5 sm:px-4">
+            <div className="flex items-center gap-1 overflow-x-auto">
               {(
                 [
                   { id: "all", label: `All (${events.length})` },
@@ -816,361 +1152,267 @@ export function RoomPage() {
                   key={f.id}
                   type="button"
                   onClick={() => setTimelineFilter(f.id)}
-                  className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                  className={`shrink-0 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                     timelineFilter === f.id
                       ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                      : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                      : "text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                   }`}
                 >
                   {f.label}
                 </button>
               ))}
             </div>
-            <span className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
-              seq #{lastSeq}
-            </span>
+            <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+              {operatorMode && (
+                <span className="rounded bg-[var(--k-accent-soft)] px-1.5 py-0.5 font-semibold text-[var(--k-accent)]">
+                  OPERATOR
+                </span>
+              )}
+              <span>seq #{lastSeq}</span>
+            </div>
           </div>
 
           {/* Scrollable Event Stream */}
-          <div className="flex-1 space-y-2.5 overflow-y-auto px-4 py-4">
-            {filteredEvents.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-[var(--k-border)] p-8 text-center text-[13px] text-[var(--k-text-muted)]">
-                No events match this filter yet. Start the thread or run{" "}
-                <code className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[12px]">
-                  /task
-                </code>{" "}
-                below.
-              </div>
-            ) : (
-              filteredEvents.map((ev) => (
-                <RoomEventCard
-                  key={ev.id}
-                  event={ev}
-                  onInspectTasks={() => {
-                    setRightTab("tasks");
-                    setMobileTab("panel");
-                  }}
-                  onInspectLeases={() => {
-                    setRightTab("leases");
-                    setMobileTab("panel");
-                  }}
-                />
-              ))
-            )}
-            <div ref={timelineEndRef} />
+          <div className="flex-1 overflow-y-auto px-3 py-4 sm:px-5">
+            <div
+              className={`space-y-2.5 ${operatorMode ? "mx-auto max-w-5xl" : "mx-auto max-w-3xl"}`}
+            >
+              {filteredEvents.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[var(--k-border)] bg-[var(--k-surface)] p-8 text-center text-[13px] text-[var(--k-text-muted)]">
+                  No events match this filter yet. Start the thread or run{" "}
+                  <code className="rounded border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--k-accent)]">
+                    /task
+                  </code>{" "}
+                  below.
+                </div>
+              ) : (
+                filteredEvents.map((ev) => (
+                  <RoomEventCard
+                    key={ev.id}
+                    event={ev}
+                    operatorMode={operatorMode}
+                    onInspectTasks={() => {
+                      setRightTab("tasks");
+                      setStageOpen(true);
+                      setMobileStageOpen(true);
+                    }}
+                    onInspectLeases={() => {
+                      setRightTab("leases");
+                      setStageOpen(true);
+                      setMobileStageOpen(true);
+                    }}
+                  />
+                ))
+              )}
+              <div ref={timelineEndRef} />
+            </div>
           </div>
 
           {/* Pro Composer with @mention & /slash autocomplete */}
           <form
             onSubmit={(e) => void handleSend(e)}
-            className="relative border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
+            className="relative border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)]/90 px-3 py-2.5 sm:px-4"
           >
-            {slashMatches.length > 0 && (
-              <div className="mb-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1.5 shadow-lg">
-                {slashMatches.map((item) => (
-                  <button
-                    key={item.cmd}
-                    type="button"
-                    onClick={() => {
-                      setMessage(item.cmd);
-                      composerRef.current?.focus();
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
-                  >
-                    <span className="font-mono font-semibold text-[var(--k-accent)]">
-                      {item.cmd.trim()}
-                    </span>
-                    <span className="text-[var(--k-text-muted)]">{item.hint}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className={operatorMode ? "mx-auto max-w-5xl" : "mx-auto max-w-3xl"}>
+              {slashMatches.length > 0 && (
+                <div className="mb-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-1.5 shadow-[var(--k-shadow-float)]">
+                  {slashMatches.map((item) => (
+                    <button
+                      key={item.cmd}
+                      type="button"
+                      onClick={() => {
+                        setMessage(item.cmd);
+                        composerRef.current?.focus();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
+                    >
+                      <span className="font-mono font-semibold text-[var(--k-accent)]">
+                        {item.cmd.trim()}
+                      </span>
+                      <span className="truncate text-[var(--k-text-muted)]">{item.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
 
-            {mentionMatches.length > 0 && (
-              <div className="mb-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1.5 shadow-lg">
-                {mentionMatches.map((m) => (
-                  <button
-                    key={m.employee_id}
-                    type="button"
-                    onClick={() => insertMention(m.display_name)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
-                  >
-                    <Bot className="h-3.5 w-3.5 text-[var(--k-violet)]" />
-                    <span className="font-medium text-[var(--k-text)]">{m.display_name}</span>
-                    <span className="ml-auto font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                      {presenceMap.get(m.employee_id)?.state ?? "offline"}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+              {mentionMatches.length > 0 && (
+                <div className="mb-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-1.5 shadow-[var(--k-shadow-float)]">
+                  {mentionMatches.map((m) => (
+                    <button
+                      key={m.employee_id}
+                      type="button"
+                      onClick={() => insertMention(m.display_name)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--k-hover)]"
+                    >
+                      <AgentBadgeAvatar brandId={resolveAgentBrandId(m.display_name)} size={20} />
+                      <span className="font-medium text-[var(--k-text)]">{m.display_name}</span>
+                      <span className="ml-auto font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                        {presenceMap.get(m.employee_id)?.state ?? "offline"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
 
-            <div className="flex flex-col gap-2 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 focus-within:border-[var(--k-accent)]">
-              <textarea
-                ref={composerRef}
-                rows={2}
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                disabled={isPaused || sending}
-                placeholder={
-                  isPaused
-                    ? "Room is paused. Resume room to send messages."
-                    : "Message room… (Enter to send · Shift+Enter newline · /task · @agent)"
-                }
-                className="max-h-36 min-h-[2.75rem] w-full resize-none bg-transparent text-[13.5px] text-[var(--k-text)] outline-none placeholder:text-[var(--k-text-muted)] disabled:opacity-50"
-              />
-              <div className="flex items-center justify-between border-t border-[var(--k-border)]/70 pt-2">
-                <div className="flex items-center gap-1">
+              <div className="flex flex-col gap-2 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-2.5 shadow-[var(--k-shadow-xs)] transition-colors focus-within:border-[var(--k-accent)]">
+                <textarea
+                  ref={composerRef}
+                  rows={2}
+                  aria-label="Room message composer"
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  onKeyDown={handleComposerKeyDown}
+                  disabled={isPaused || sending}
+                  placeholder={
+                    isPaused
+                      ? "Room is paused. Resume room to send messages."
+                      : "Message room… (Enter to send · Shift+Enter newline · /task · @agent)"
+                  }
+                  className="max-h-36 min-h-[2.5rem] w-full resize-none bg-transparent text-[13.5px] text-[var(--k-text)] outline-none placeholder:text-[var(--k-text-muted)] disabled:opacity-50"
+                />
+                <div className="flex items-center justify-between border-t border-[var(--k-border-subtle)] pt-2">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setMessage((m) => (m.startsWith("/task ") ? m : `/task ${m}`))}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                    >
+                      <Terminal className="h-3 w-3" />
+                      /task
+                    </button>
+                    <button
+                      type="button"
+                      onClick={insertCodeSnippet}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                    >
+                      <Code2 className="h-3 w-3" />
+                      Code
+                    </button>
+                  </div>
+
                   <button
-                    type="button"
-                    onClick={() => setMessage((m) => (m.startsWith("/task ") ? m : `/task ${m}`))}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                    type="submit"
+                    disabled={isPaused || sending || !message.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-45"
                   >
-                    <Terminal className="h-3 w-3" />
-                    /task
-                  </button>
-                  <button
-                    type="button"
-                    onClick={insertCodeSnippet}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-                  >
-                    <Code2 className="h-3 w-3" />
-                    Code
+                    <Send className="h-3.5 w-3.5" />
+                    Send
                   </button>
                 </div>
-
-                <button
-                  type="submit"
-                  disabled={isPaused || sending || !message.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-45"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  Send
-                </button>
               </div>
             </div>
           </form>
         </section>
 
-        {/* Right: 5-Tab Command Center Inspector */}
-        <aside
-          className={`min-h-0 flex-col border-l border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 lg:col-span-4 lg:flex ${
-            mobileTab === "panel" ? "flex" : "hidden"
-          }`}
-        >
-          <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[var(--k-border)] px-2 pt-2">
-            {(
-              [
-                { id: "tasks", label: `Tasks (${tasks.length})`, icon: Workflow },
-                { id: "dag", label: "DAG", icon: GitBranch },
-                { id: "leases", label: `Leases (${activeLeases.length})`, icon: Lock },
-                { id: "memory", label: `Memory (${memory.length})`, icon: Brain },
-                { id: "agents", label: "Roster", icon: Users },
-              ] as const
-            ).map((tab) => {
-              const Icon = tab.icon;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setRightTab(tab.id)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-[11.5px] font-medium transition-colors ${
-                    rightTab === tab.id
-                      ? "border-[var(--k-accent)] text-[var(--k-accent)]"
-                      : "border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
+        {/* Interactive Drag Divider + Resizable Right Contextual Stage (Desktop) */}
+        {stageOpen && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize stage panel"
+              aria-valuenow={stageWidth}
+              aria-valuemin={STAGE_MIN_WIDTH}
+              aria-valuemax={STAGE_MAX_WIDTH}
+              tabIndex={0}
+              onPointerDown={startStageResize}
+              onKeyDown={handleDividerKeyDown}
+              className="hidden w-2 shrink-0 cursor-col-resize items-center justify-center border-l border-[var(--k-border)] bg-[var(--k-bg-elevated)] transition-colors hover:bg-[var(--k-accent-soft)] focus-visible:bg-[var(--k-accent-soft)] lg:flex"
+            >
+              <span
+                aria-hidden="true"
+                className="h-9 w-1 rounded-full bg-[var(--k-border-strong)]/40"
+              />
+            </div>
 
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
-            {rightTab === "tasks" && (
-              <>
-                {playbooks.length > 0 && (
-                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5">
-                    <div className="mb-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[var(--k-text-muted)]">
-                      1-Click Room Playbooks
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {playbooks.map((pb) => (
-                        <button
-                          key={pb.id}
-                          type="button"
-                          disabled={runningPlaybookId !== null}
-                          onClick={() => void handleRunPlaybook(pb.id)}
-                          title={pb.description}
-                          className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
-                        >
-                          {runningPlaybookId === pb.id ? "Launching…" : pb.name}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {tasks.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
-                    No tasks in this room yet. Type{" "}
-                    <code className="font-mono text-[11.5px]">/task ...</code> or launch a playbook
-                    above.
-                  </div>
-                ) : (
-                  tasks.map((task) => (
-                    <div
-                      key={task.id}
-                      className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="text-[13px] font-semibold text-[var(--k-text)]">
-                          {task.title}
-                        </div>
-                        <Badge
-                          tone={
-                            task.state === "COMPLETED"
-                              ? "success"
-                              : task.state === "FAILED" || task.state === "BLOCKED"
-                                ? "danger"
-                                : "violet"
-                          }
-                        >
-                          {task.state}
-                        </Badge>
-                      </div>
-                      <div className="mt-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                        {task.id}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </>
-            )}
-
-            {rightTab === "dag" && (
-              <div className="space-y-2">
-                {graph.nodes.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
-                    No task dependency graph in this room yet.
-                  </div>
-                ) : (
-                  graph.nodes.map((node) => (
-                    <div
-                      key={node.id}
-                      className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
-                          {node.title}
-                        </div>
-                        <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                          {node.key}
-                        </div>
-                      </div>
-                      <Badge tone={node.state === "COMPLETED" ? "success" : "neutral"}>
-                        {node.state}
-                      </Badge>
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-
-            {rightTab === "leases" && (
-              <>
-                {activeLeases.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
-                    No active file leases. Agents acquire leases before editing code paths.
-                  </div>
-                ) : (
-                  activeLeases.map((lease) => {
-                    const ttl = formatTtl(lease.expires_at, nowMs);
-                    return (
-                      <div
-                        key={lease.lease_id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[12px] font-medium text-[var(--k-text)]">
-                            {lease.paths.join(", ")}
-                          </span>
-                          <Badge tone={ttl.urgent ? "danger" : "accent"}>{ttl.label}</Badge>
-                        </div>
-                        <div className="mt-1 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                          Holder: {lease.employee_name || lease.employee_id}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </>
-            )}
-
-            {rightTab === "memory" && (
-              <>
-                {memory.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--k-border)] p-4 text-[12.5px] text-[var(--k-text-muted)]">
-                    Shared room memory is empty. Agents write durable decisions via{" "}
-                    <code className="font-mono text-[11.5px]">room_memory_put</code>.
-                  </div>
-                ) : (
-                  memory.map((entry) => (
-                    <div
-                      key={entry.key}
-                      className="rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3"
-                    >
-                      <div className="font-mono text-[11.5px] font-semibold text-[var(--k-accent)]">
-                        {entry.key}
-                      </div>
-                      <div className="mt-1 text-[12.5px] text-[var(--k-text-secondary)]">
-                        {entry.value}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </>
-            )}
-
-            {rightTab === "agents" && (
-              <div className="space-y-2">
-                {inviteCandidates.map((cand) => (
-                  <div
-                    key={cand.id}
-                    className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2"
-                  >
-                    <div>
-                      <div className="text-[12.5px] font-medium text-[var(--k-text)]">
-                        {cand.name}
-                      </div>
-                      <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                        {cand.inRoom ? "In room" : "Workspace employee"} · {cand.id}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => openInviteModal(cand.id)}
-                      className="rounded-lg border border-[var(--k-border-strong)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-                    >
-                      Connect
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </aside>
+            <aside
+              aria-label="Contextual stage"
+              style={{ width: stageWidth }}
+              className="hidden min-h-0 shrink-0 flex-col border-l border-[var(--k-border)] bg-[var(--k-surface)] lg:flex"
+            >
+              {renderStageBody()}
+            </aside>
+          </>
+        )}
       </div>
 
-      {/* Connect Agent Modal (Wave 5: 1-Click Bot Templates + Existing Employee PAT / Join Code) */}
+      {/* Mobile Bottom Sheet for Contextual Stage (< lg) */}
+      {mobileStageOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Contextual stage drawer"
+          className="fixed inset-0 z-[70] flex flex-col justify-end lg:hidden"
+        >
+          <div
+            aria-hidden="true"
+            onClick={() => setMobileStageOpen(false)}
+            className="fixed inset-0 bg-[var(--k-backdrop)] backdrop-blur-xs"
+          />
+          <div className="relative z-10 flex max-h-[80dvh] flex-col overflow-hidden rounded-t-[22px] border-t border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]">
+            <div className="flex items-center justify-between border-b border-[var(--k-border-subtle)] px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-8 rounded-full bg-[var(--k-border-strong)]/40"
+                />
+                <span className="text-[13px] font-semibold text-[var(--k-text)]">
+                  Contextual Stage
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close stage drawer"
+                onClick={() => setMobileStageOpen(false)}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {renderStageBody()}
+          </div>
+        </div>
+      )}
+
+      {/* Connect Agent Modal (1-Click IDE Deep-Links + Bot Templates + Existing PAT / Join Code) */}
       <Modal
         open={inviteOpen}
         onClose={() => setInviteOpen(false)}
         title="Connect an Agent or Daily-Work Bot"
-        subtitle="Onboard a new bot in 1 click or issue a zero-trust credential for an existing AI employee."
+        subtitle="Install Kumiro MCP in 1 click for Cursor or VS Code, onboard a template bot, or issue a scoped credential."
       >
         <div className="space-y-4">
+          {/* 1-Click IDE Deep-Links */}
+          {(cursorDeepLink || vscodeDeepLink) && (
+            <div className="rounded-xl border border-[var(--k-accent-border)]/45 bg-[var(--k-accent-soft)]/60 p-3">
+              <div className="mb-2 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-accent)] uppercase">
+                1-Click IDE Deep-Link Install
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {cursorDeepLink && (
+                  <a
+                    href={cursorDeepLink}
+                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)]"
+                  >
+                    <AgentLogo id="cursor" size={15} />
+                    <span>Install in Cursor</span>
+                    <ExternalLink className="h-3 w-3 text-[var(--k-text-muted)]" />
+                  </a>
+                )}
+                {vscodeDeepLink && (
+                  <a
+                    href={vscodeDeepLink}
+                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)]"
+                  >
+                    <AgentLogo id="copilot" size={15} />
+                    <span>Install in VS Code</span>
+                    <ExternalLink className="h-3 w-3 text-[var(--k-text-muted)]" />
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Mode Switcher */}
           <div className="grid grid-cols-3 gap-2">
             <button
@@ -1181,7 +1423,7 @@ export function RoomPage() {
                 setQuickConnectResult(null);
                 setJoinError(null);
               }}
-              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] transition-colors ${
                 inviteAuthMode === "template"
                   ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
                   : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
@@ -1199,7 +1441,7 @@ export function RoomPage() {
                 setIssuedSecret("");
                 setQuickConnectResult(null);
               }}
-              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] transition-colors ${
                 inviteAuthMode === "pat"
                   ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
                   : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
@@ -1207,7 +1449,7 @@ export function RoomPage() {
             >
               <div className="font-semibold">Existing Bot PAT</div>
               <div className="mt-0.5 text-[10.5px] text-[var(--k-text-muted)]">
-                MCP, ACP, REST v1 & A2A
+                MCP, ACP, REST v1 &amp; A2A
               </div>
             </button>
             <button
@@ -1217,7 +1459,7 @@ export function RoomPage() {
                 setIssuedSecret("");
                 setQuickConnectResult(null);
               }}
-              className={`rounded-xl border px-3 py-2 text-left text-[12px] ${
+              className={`rounded-xl border px-3 py-2 text-left text-[12px] transition-colors ${
                 inviteAuthMode === "joincode"
                   ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
                   : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
@@ -1242,7 +1484,7 @@ export function RoomPage() {
                       setSelectedProtocol(tpl.defaultProtocol);
                       setQuickConnectResult(null);
                     }}
-                    className={`rounded-xl border px-3 py-2 text-left ${
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors ${
                       selectedTemplateId === tpl.id
                         ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)]"
                         : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
@@ -1252,7 +1494,7 @@ export function RoomPage() {
                       <span className="text-[12.5px] font-semibold text-[var(--k-text)]">
                         {tpl.name}
                       </span>
-                      <span className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[var(--k-text-muted)]">
+                      <span className="rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--k-text-muted)] uppercase">
                         {tpl.category === "daily_work" ? "daily" : tpl.category}
                       </span>
                     </div>
@@ -1266,10 +1508,14 @@ export function RoomPage() {
               {activeTemplate && (
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]">
+                    <label
+                      htmlFor="room-bot-display-name"
+                      className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]"
+                    >
                       Bot Display Name
                     </label>
                     <input
+                      id="room-bot-display-name"
                       type="text"
                       value={templateBotName}
                       onChange={(e) => setTemplateBotName(e.target.value)}
@@ -1278,10 +1524,14 @@ export function RoomPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]">
+                    <label
+                      htmlFor="room-bot-protocol"
+                      className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]"
+                    >
                       Gateway Protocol
                     </label>
                     <select
+                      id="room-bot-protocol"
                       value={selectedProtocol}
                       onChange={(e) => setSelectedProtocol(e.target.value as GatewayProtocol)}
                       className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
@@ -1298,12 +1548,15 @@ export function RoomPage() {
             </div>
           ) : (
             <>
-              {/* Employee Picker (UX-03 fix) */}
               <div>
-                <label className="block text-[12px] font-medium text-[var(--k-text-secondary)]">
+                <label
+                  htmlFor="room-target-employee"
+                  className="block text-[12px] font-medium text-[var(--k-text-secondary)]"
+                >
                   Target AI Employee
                 </label>
                 <select
+                  id="room-target-employee"
                   value={inviteEmployeeId}
                   onChange={(e) => {
                     setInviteEmployeeId(e.target.value);
@@ -1324,14 +1577,13 @@ export function RoomPage() {
                 </select>
               </div>
 
-              {/* Agent Client Picker */}
               <div className="flex flex-wrap gap-1.5">
                 {AGENT_BRAND_LIST.map((brand) => (
                   <button
                     key={brand.id}
                     type="button"
                     onClick={() => setInviteAgent(brand.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] ${
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] transition-colors ${
                       inviteAgent === brand.id
                         ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
                         : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
@@ -1353,7 +1605,7 @@ export function RoomPage() {
                 (inviteAuthMode === "template" ? !activeTemplate : !inviteEmployeeId)
               }
               onClick={() => void handleIssueCredential()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
             >
               <KeyRound className="h-3.5 w-3.5" />
               {issuingSecret
@@ -1372,7 +1624,7 @@ export function RoomPage() {
                   setCopiedInvite(true);
                   window.setTimeout(() => setCopiedInvite(false), 1800);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] px-3 py-2 text-[12px] text-[var(--k-text)]"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[12px] font-medium text-[var(--k-text)]"
               >
                 {copiedInvite ? (
                   <Check className="h-3.5 w-3.5 text-[var(--k-success)]" />
@@ -1384,8 +1636,13 @@ export function RoomPage() {
             )}
           </div>
 
-          <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[11.5px] leading-5 text-[var(--k-text)]">
-            {inviteSnippet}
+          <pre
+            translate="no"
+            className="notranslate max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[11.5px] leading-5 text-[var(--k-text)]"
+          >
+            <code translate="no" className="notranslate">
+              {inviteSnippet}
+            </code>
           </pre>
         </div>
       </Modal>

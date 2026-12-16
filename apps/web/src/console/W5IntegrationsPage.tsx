@@ -46,6 +46,11 @@ import {
   type ToolSyncDeliveryRecord,
 } from "../api/w5";
 import { useI18n } from "../shared/i18n";
+import {
+  ProtocolLocalBridgeIcon,
+  ProtocolMcpIcon,
+  ProtocolWebhookIcon,
+} from "../shared/kumiro-icons";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
@@ -563,27 +568,32 @@ export function W5IntegrationsPage() {
   const isFigma = toolProvider === "figma";
 
   return (
-    <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-6">
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--k-accent)]">
-            <Plug className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono uppercase tracking-wider">
-              Wave W5 Integrations
-            </span>
+    <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-5 p-4 sm:p-6">
+      <header className="flex flex-wrap items-start justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <ProtocolWebhookIcon size={20} />
           </div>
-          <h1 className="mt-1 text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)] break-words">
-            {t.w5.integrationsTitle}
-          </h1>
-          <p className="mt-1 text-[13.5px] text-[var(--k-text-muted)] break-words">
-            {t.w5.integrationsSubtitle}
-          </p>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-[11.5px] font-semibold text-[var(--k-accent)]">
+              <Plug className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate font-mono uppercase tracking-wider">
+                Connectors & Public API
+              </span>
+            </div>
+            <h1 className="mt-0.5 text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)] break-words">
+              {t.w5.integrationsTitle}
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)] break-words">
+              {t.w5.integrationsSubtitle}
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <label
             htmlFor="w5-room-select"
-            className="text-[12px] font-medium text-[var(--k-text-muted)]"
+            className="font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
           >
             {t.w5.selectRoom}
           </label>
@@ -592,7 +602,7 @@ export function W5IntegrationsPage() {
             aria-label={t.w5.selectRoom}
             value={selectedRoomId}
             onChange={(e) => setSelectedRoomId(e.target.value)}
-            className="min-h-[44px] max-w-[190px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="min-h-[44px] max-w-[190px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
           >
             {rooms.length === 0 ? (
               <option value="">No rooms</option>
@@ -608,7 +618,7 @@ export function W5IntegrationsPage() {
             type="button"
             onClick={handleRefresh}
             aria-label="Refresh integrations"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -619,7 +629,7 @@ export function W5IntegrationsPage() {
       <div
         role="tablist"
         aria-label="Integrations sections"
-        className="flex flex-wrap items-center gap-2 border-b border-[var(--k-border)] pb-3"
+        className="flex flex-wrap items-center gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
       >
         <button
           type="button"
@@ -627,14 +637,15 @@ export function W5IntegrationsPage() {
           data-testid="w5-tab-chat"
           aria-selected={activeTab === "chat"}
           onClick={() => setActiveTab("chat")}
-          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+          className={`inline-flex min-h-[40px] items-center gap-2 rounded-[10px] border px-4 py-1.5 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
             activeTab === "chat"
-              ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-              : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+              ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+              : "border-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
           }`}
         >
           <MessageSquare className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{t.w5.chatTab}</span>
+          <Badge tone={activeTab === "chat" ? "accent" : "neutral"}>{chatConnectors.length}</Badge>
         </button>
 
         <button
@@ -643,14 +654,15 @@ export function W5IntegrationsPage() {
           data-testid="w5-tab-tools"
           aria-selected={activeTab === "tools"}
           onClick={() => setActiveTab("tools")}
-          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+          className={`inline-flex min-h-[40px] items-center gap-2 rounded-[10px] border px-4 py-1.5 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
             activeTab === "tools"
-              ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-              : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+              ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+              : "border-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
           }`}
         >
           <Wrench className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{t.w5.toolsTab}</span>
+          <Badge tone={activeTab === "tools" ? "accent" : "neutral"}>{toolConnectors.length}</Badge>
         </button>
 
         <button
@@ -659,14 +671,15 @@ export function W5IntegrationsPage() {
           data-testid="w5-tab-api"
           aria-selected={activeTab === "api"}
           onClick={() => setActiveTab("api")}
-          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-medium transition-colors ${
+          className={`inline-flex min-h-[40px] items-center gap-2 rounded-[10px] border px-4 py-1.5 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
             activeTab === "api"
-              ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-              : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+              ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+              : "border-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
           }`}
         >
           <Webhook className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{t.w5.apiTab}</span>
+          <Badge tone={activeTab === "api" ? "accent" : "neutral"}>{webhooks.length}</Badge>
         </button>
       </div>
 
@@ -689,25 +702,143 @@ export function W5IntegrationsPage() {
         </div>
       )}
 
-      {/* TAB 1: CHAT CONNECTORS */}
+      {/* TAB 1: CHAT CONNECTORS — Data-First 2-Column Grid (Cards FIRST in xl:col-span-8, Form Rail in xl:col-span-4) */}
       {activeTab === "chat" && (
-        <section className="min-w-0 space-y-5">
+        <section className="min-w-0">
           {!selectedRoomId ? (
             <EmptyState title={t.w5.chatTab} description={t.w5.noRoomSelected} />
           ) : (
-            <>
+            <div className="grid min-w-0 grid-cols-1 items-start gap-5 xl:grid-cols-12">
+              {/* Primary Data Canvas FIRST */}
+              <div className="min-w-0 space-y-3 xl:col-span-8">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                    <ProtocolLocalBridgeIcon size={15} className="text-[var(--k-accent)]" />
+                    <span>Active Chat Connectors ({chatConnectors.length})</span>
+                  </div>
+                </div>
+
+                {loadingChat ? (
+                  <SkeletonRows rows={3} />
+                ) : chatConnectors.length === 0 ? (
+                  <EmptyState title={t.w5.chatTab} description={t.w5.emptyConnectors} />
+                ) : (
+                  <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
+                    {chatConnectors.map((conn) => {
+                      const allowlist = parseAllowlist(
+                        conn.sender_allowlist,
+                        conn.sender_allowlist_json,
+                      );
+                      return (
+                        <article
+                          key={conn.id}
+                          data-testid={`chat-connector-card-${conn.id}`}
+                          className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] transition-all hover:border-[var(--k-accent-border)]"
+                        >
+                          <div className="min-w-0 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                <Badge tone="accent">{conn.channel}</Badge>
+                                <span className="font-mono text-[13px] font-semibold text-[var(--k-text)] break-all">
+                                  {conn.external_target_id}
+                                </span>
+                              </div>
+                              <Badge tone={conn.status === "active" ? "success" : "neutral"}>
+                                {conn.status}
+                              </Badge>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                              <Badge tone="violet">{`wake: ${conn.wake_policy}`}</Badge>
+                              <Badge tone="neutral">{`agent: ${conn.employee_id}`}</Badge>
+                              {conn.secret_hint && (
+                                <Badge tone="neutral">
+                                  <KeyRound className="h-3 w-3" aria-hidden="true" />
+                                  {conn.secret_hint}
+                                </Badge>
+                              )}
+                            </div>
+
+                            {allowlist.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 text-[11.5px]">
+                                {allowlist.map((sender) => (
+                                  <Badge key={`${conn.id}-${sender}`} tone="neutral">
+                                    {sender}
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
+
+                            {conn.inbound_url && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[11.5px]">
+                                <code
+                                  data-testid={`chat-connector-inbound-url-${conn.id}`}
+                                  className="min-w-0 flex-1 break-all font-mono text-[var(--k-text-secondary)]"
+                                >
+                                  {conn.inbound_url}
+                                </code>
+                                <button
+                                  type="button"
+                                  data-testid={`copy-chat-inbound-url-${conn.id}`}
+                                  aria-label={`Copy inbound URL for ${conn.external_target_id}`}
+                                  onClick={() =>
+                                    void handleCopy(`chat-inbound-${conn.id}`, conn.inbound_url!)
+                                  }
+                                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--k-text)]"
+                                >
+                                  {copiedKey === `chat-inbound-${conn.id}` ? (
+                                    <Check
+                                      className="h-3 w-3 text-[var(--k-success)]"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Copy className="h-3 w-3" aria-hidden="true" />
+                                  )}
+                                  <span>
+                                    {copiedKey === `chat-inbound-${conn.id}`
+                                      ? t.w5.copiedBtn
+                                      : t.w5.copyBtn}
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex justify-end border-t border-[var(--k-border-subtle)] pt-3">
+                            <button
+                              type="button"
+                              disabled={deletingChatId === conn.id}
+                              data-testid={`delete-chat-connector-${conn.id}`}
+                              onClick={() => void handleDeleteChatConnector(conn.id)}
+                              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{t.w5.deleteBtn}</span>
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Sticky Right Rail: Add Chat Connector */}
               <form
                 onSubmit={handleCreateChatConnector}
-                className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
+                className="min-w-0 space-y-3.5 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-4"
               >
-                <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
-                  {t.w5.addChatConnector}
-                </h2>
-                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="flex items-center gap-2">
+                  <Plus className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
+                  <h2 className="m-0 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                    {t.w5.addChatConnector}
+                  </h2>
+                </div>
+                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-1">
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-channel"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.channelLabel}
                     </label>
@@ -728,7 +859,7 @@ export function W5IntegrationsPage() {
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-target"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.targetLabel}
                     </label>
@@ -739,14 +870,14 @@ export function W5IntegrationsPage() {
                       value={chatTarget}
                       onChange={(e) => setChatTarget(e.target.value)}
                       placeholder="#room-alerts or C012345"
-                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
 
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-agent"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.agentLabel}
                     </label>
@@ -779,7 +910,7 @@ export function W5IntegrationsPage() {
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-wake"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.wakePolicyLabel}
                     </label>
@@ -800,7 +931,7 @@ export function W5IntegrationsPage() {
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-allowlist"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.allowlistLabel}
                     </label>
@@ -810,14 +941,14 @@ export function W5IntegrationsPage() {
                       value={chatAllowlist}
                       onChange={(e) => setChatAllowlist(e.target.value)}
                       placeholder="u_101, u_102"
-                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
 
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-secret"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.secretLabel}
                     </label>
@@ -829,14 +960,14 @@ export function W5IntegrationsPage() {
                       value={chatSecret}
                       onChange={(e) => setChatSecret(e.target.value)}
                       placeholder="Enter channel signing secret (>= 8 chars)"
-                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
 
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-outbound-token"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       Outbound Bot Token (optional)
                     </label>
@@ -847,151 +978,173 @@ export function W5IntegrationsPage() {
                       value={chatOutboundCredential}
                       onChange={(e) => setChatOutboundCredential(e.target.value)}
                       placeholder="placeholder-outbound-bot-token"
-                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
                 </div>
 
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={creatingChat}
-                    data-testid="submit-chat-connector"
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-                  >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
-                    <span>{t.w5.addChatConnector}</span>
-                  </button>
-                </div>
+                <button
+                  type="submit"
+                  disabled={creatingChat}
+                  data-testid="submit-chat-connector"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>{t.w5.addChatConnector}</span>
+                </button>
               </form>
-
-              {loadingChat ? (
-                <SkeletonRows rows={3} />
-              ) : chatConnectors.length === 0 ? (
-                <EmptyState title={t.w5.chatTab} description={t.w5.emptyConnectors} />
-              ) : (
-                <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                  {chatConnectors.map((conn) => {
-                    const allowlist = parseAllowlist(
-                      conn.sender_allowlist,
-                      conn.sender_allowlist_json,
-                    );
-                    return (
-                      <article
-                        key={conn.id}
-                        data-testid={`chat-connector-card-${conn.id}`}
-                        className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
-                      >
-                        <div className="min-w-0 space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <Badge tone="accent">{conn.channel}</Badge>
-                              <span className="font-mono text-[13px] font-semibold text-[var(--k-text)] break-all">
-                                {conn.external_target_id}
-                              </span>
-                            </div>
-                            <Badge tone={conn.status === "active" ? "success" : "neutral"}>
-                              {conn.status}
-                            </Badge>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                            <Badge tone="violet">{`wake: ${conn.wake_policy}`}</Badge>
-                            <Badge tone="neutral">{`agent: ${conn.employee_id}`}</Badge>
-                            {conn.secret_hint && (
-                              <Badge tone="neutral">
-                                <KeyRound className="h-3 w-3" aria-hidden="true" />
-                                {conn.secret_hint}
-                              </Badge>
-                            )}
-                          </div>
-
-                          {allowlist.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 text-[11.5px]">
-                              {allowlist.map((sender) => (
-                                <Badge key={`${conn.id}-${sender}`} tone="neutral">
-                                  {sender}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-
-                          {conn.inbound_url && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[11.5px]">
-                              <code
-                                data-testid={`chat-connector-inbound-url-${conn.id}`}
-                                className="min-w-0 flex-1 break-all font-mono text-[var(--k-text-secondary)]"
-                              >
-                                {conn.inbound_url}
-                              </code>
-                              <button
-                                type="button"
-                                data-testid={`copy-chat-inbound-url-${conn.id}`}
-                                aria-label={`Copy inbound URL for ${conn.external_target_id}`}
-                                onClick={() =>
-                                  void handleCopy(`chat-inbound-${conn.id}`, conn.inbound_url!)
-                                }
-                                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
-                              >
-                                {copiedKey === `chat-inbound-${conn.id}` ? (
-                                  <Check
-                                    className="h-3 w-3 text-[var(--k-success)]"
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <Copy className="h-3 w-3" aria-hidden="true" />
-                                )}
-                                <span>
-                                  {copiedKey === `chat-inbound-${conn.id}`
-                                    ? t.w5.copiedBtn
-                                    : t.w5.copyBtn}
-                                </span>
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            disabled={deletingChatId === conn.id}
-                            data-testid={`delete-chat-connector-${conn.id}`}
-                            onClick={() => void handleDeleteChatConnector(conn.id)}
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)] disabled:opacity-50"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{t.w5.deleteBtn}</span>
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </>
+            </div>
           )}
         </section>
       )}
 
-      {/* TAB 2: TOOL CONNECTORS */}
+      {/* TAB 2: TOOL CONNECTORS — Data-First 2-Column Grid (Cards FIRST in xl:col-span-8, Form Rail in xl:col-span-4) */}
       {activeTab === "tools" && (
-        <section className="min-w-0 space-y-5">
+        <section className="min-w-0">
           {!selectedRoomId ? (
             <EmptyState title={t.w5.toolsTab} description={t.w5.noRoomSelected} />
           ) : (
-            <>
+            <div className="grid min-w-0 grid-cols-1 items-start gap-5 xl:grid-cols-12">
+              {/* Primary Data Canvas FIRST */}
+              <div className="min-w-0 space-y-3 xl:col-span-8">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                    <ProtocolMcpIcon size={15} className="text-[var(--k-accent)]" />
+                    <span>Active Tool Connectors ({toolConnectors.length})</span>
+                  </div>
+                </div>
+
+                {loadingTools ? (
+                  <SkeletonRows rows={3} />
+                ) : toolConnectors.length === 0 ? (
+                  <EmptyState title={t.w5.toolsTab} description={t.w5.emptyConnectors} />
+                ) : (
+                  <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
+                    {toolConnectors.map((conn) => {
+                      const lastSync = lastSyncByTool[conn.id];
+                      return (
+                        <article
+                          key={conn.id}
+                          data-testid={`tool-connector-card-${conn.id}`}
+                          className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] transition-all hover:border-[var(--k-accent-border)]"
+                        >
+                          <div className="min-w-0 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                <Badge tone="accent">{conn.provider}</Badge>
+                                <Badge tone={conn.mode === "read_only" ? "warning" : "violet"}>
+                                  {conn.mode}
+                                </Badge>
+                              </div>
+                              <Badge tone={conn.status === "active" ? "success" : "neutral"}>
+                                {conn.status}
+                              </Badge>
+                            </div>
+
+                            <div className="font-mono text-[13px] font-semibold text-[var(--k-text)] break-all">
+                              {conn.target_ref}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                              {conn.secret_hint && (
+                                <Badge tone="neutral">
+                                  <KeyRound className="h-3 w-3" aria-hidden="true" />
+                                  {conn.secret_hint}
+                                </Badge>
+                              )}
+                              {lastSync && (
+                                <Badge
+                                  tone={
+                                    lastSync.status === "synced" || lastSync.status === "delivered"
+                                      ? "success"
+                                      : "warning"
+                                  }
+                                >
+                                  {lastSync.status}
+                                </Badge>
+                              )}
+                            </div>
+
+                            {conn.inbound_url && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[11.5px]">
+                                <code
+                                  data-testid={`tool-connector-inbound-url-${conn.id}`}
+                                  className="min-w-0 flex-1 break-all font-mono text-[var(--k-text-secondary)]"
+                                >
+                                  {conn.inbound_url}
+                                </code>
+                                <button
+                                  type="button"
+                                  data-testid={`copy-tool-inbound-url-${conn.id}`}
+                                  aria-label={`Copy inbound URL for ${conn.target_ref}`}
+                                  onClick={() =>
+                                    void handleCopy(`tool-inbound-${conn.id}`, conn.inbound_url!)
+                                  }
+                                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--k-text)]"
+                                >
+                                  {copiedKey === `tool-inbound-${conn.id}` ? (
+                                    <Check
+                                      className="h-3 w-3 text-[var(--k-success)]"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Copy className="h-3 w-3" aria-hidden="true" />
+                                  )}
+                                  <span>
+                                    {copiedKey === `tool-inbound-${conn.id}`
+                                      ? t.w5.copiedBtn
+                                      : t.w5.copyBtn}
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--k-border-subtle)] pt-3">
+                            <button
+                              type="button"
+                              disabled={syncingToolId === conn.id}
+                              data-testid={`sync-tool-connector-${conn.id}`}
+                              onClick={() => void handleSyncToolConnector(conn.id)}
+                              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)] disabled:opacity-50"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{t.w5.syncBtn}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingToolId === conn.id}
+                              data-testid={`delete-tool-connector-${conn.id}`}
+                              onClick={() => void handleDeleteToolConnector(conn.id)}
+                              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{t.w5.deleteBtn}</span>
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Sticky Right Rail: Add Tool Connector */}
               <form
                 onSubmit={handleCreateToolConnector}
-                className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
+                className="min-w-0 space-y-3.5 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-4"
               >
-                <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
-                  {t.w5.addToolConnector}
-                </h2>
-                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="flex items-center gap-2">
+                  <Plus className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
+                  <h2 className="m-0 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                    {t.w5.addToolConnector}
+                  </h2>
+                </div>
+                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-1">
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-tool-provider"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.providerLabel}
                     </label>
@@ -1012,7 +1165,7 @@ export function W5IntegrationsPage() {
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-tool-mode"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.modeLabel}
                     </label>
@@ -1034,7 +1187,7 @@ export function W5IntegrationsPage() {
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-tool-target"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.targetRefLabel}
                     </label>
@@ -1045,14 +1198,14 @@ export function W5IntegrationsPage() {
                       value={toolTargetRef}
                       onChange={(e) => setToolTargetRef(e.target.value)}
                       placeholder="org/repo or file_key"
-                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
 
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-tool-secret"
-                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       {t.w5.secretLabel}
                     </label>
@@ -1063,7 +1216,7 @@ export function W5IntegrationsPage() {
                       value={toolSecret}
                       onChange={(e) => setToolSecret(e.target.value)}
                       placeholder="placeholder-tool-secret"
-                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
                 </div>
@@ -1082,145 +1235,29 @@ export function W5IntegrationsPage() {
                   </div>
                 )}
 
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={creatingTool}
-                    data-testid="submit-tool-connector"
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-                  >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
-                    <span>{t.w5.addToolConnector}</span>
-                  </button>
-                </div>
+                <button
+                  type="submit"
+                  disabled={creatingTool}
+                  data-testid="submit-tool-connector"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>{t.w5.addToolConnector}</span>
+                </button>
               </form>
-
-              {loadingTools ? (
-                <SkeletonRows rows={3} />
-              ) : toolConnectors.length === 0 ? (
-                <EmptyState title={t.w5.toolsTab} description={t.w5.emptyConnectors} />
-              ) : (
-                <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                  {toolConnectors.map((conn) => {
-                    const lastSync = lastSyncByTool[conn.id];
-                    return (
-                      <article
-                        key={conn.id}
-                        data-testid={`tool-connector-card-${conn.id}`}
-                        className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
-                      >
-                        <div className="min-w-0 space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <Badge tone="accent">{conn.provider}</Badge>
-                              <Badge tone={conn.mode === "read_only" ? "warning" : "violet"}>
-                                {conn.mode}
-                              </Badge>
-                            </div>
-                            <Badge tone={conn.status === "active" ? "success" : "neutral"}>
-                              {conn.status}
-                            </Badge>
-                          </div>
-
-                          <div className="font-mono text-[13px] font-medium text-[var(--k-text)] break-all">
-                            {conn.target_ref}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                            {conn.secret_hint && (
-                              <Badge tone="neutral">
-                                <KeyRound className="h-3 w-3" aria-hidden="true" />
-                                {conn.secret_hint}
-                              </Badge>
-                            )}
-                            {lastSync && (
-                              <Badge
-                                tone={
-                                  lastSync.status === "synced" || lastSync.status === "delivered"
-                                    ? "success"
-                                    : "warning"
-                                }
-                              >
-                                {lastSync.status}
-                              </Badge>
-                            )}
-                          </div>
-
-                          {conn.inbound_url && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[11.5px]">
-                              <code
-                                data-testid={`tool-connector-inbound-url-${conn.id}`}
-                                className="min-w-0 flex-1 break-all font-mono text-[var(--k-text-secondary)]"
-                              >
-                                {conn.inbound_url}
-                              </code>
-                              <button
-                                type="button"
-                                data-testid={`copy-tool-inbound-url-${conn.id}`}
-                                aria-label={`Copy inbound URL for ${conn.target_ref}`}
-                                onClick={() =>
-                                  void handleCopy(`tool-inbound-${conn.id}`, conn.inbound_url!)
-                                }
-                                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
-                              >
-                                {copiedKey === `tool-inbound-${conn.id}` ? (
-                                  <Check
-                                    className="h-3 w-3 text-[var(--k-success)]"
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <Copy className="h-3 w-3" aria-hidden="true" />
-                                )}
-                                <span>
-                                  {copiedKey === `tool-inbound-${conn.id}`
-                                    ? t.w5.copiedBtn
-                                    : t.w5.copyBtn}
-                                </span>
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            disabled={syncingToolId === conn.id}
-                            data-testid={`sync-tool-connector-${conn.id}`}
-                            onClick={() => void handleSyncToolConnector(conn.id)}
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-50"
-                          >
-                            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{t.w5.syncBtn}</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingToolId === conn.id}
-                            data-testid={`delete-tool-connector-${conn.id}`}
-                            onClick={() => void handleDeleteToolConnector(conn.id)}
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)] disabled:opacity-50"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{t.w5.deleteBtn}</span>
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </>
+            </div>
           )}
         </section>
       )}
 
-      {/* TAB 3: PUBLIC API & SDKS */}
+      {/* TAB 3: PUBLIC API & SDKS — Data-First 2-Column Grid (Webhooks FIRST in xl:col-span-8, Form Rail in xl:col-span-4) */}
       {activeTab === "api" && (
         <section className="min-w-0 space-y-5">
           {/* OpenAPI Spec Card */}
-          <div className="min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
+          <div className="min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
-                <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
+                <h2 className="m-0 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                   {t.w5.openApiLabel}
                 </h2>
                 <p
@@ -1234,7 +1271,7 @@ export function W5IntegrationsPage() {
                 <button
                   type="button"
                   onClick={() => void handleCopy("openapi", openApiUrl)}
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
                 >
                   {copiedKey === "openapi" ? (
                     <Check className="h-3.5 w-3.5 text-[var(--k-success)]" aria-hidden="true" />
@@ -1247,7 +1284,7 @@ export function W5IntegrationsPage() {
                   href={openApiUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
                 >
                   <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>/v1/openapi.json</span>
@@ -1256,200 +1293,213 @@ export function W5IntegrationsPage() {
             </div>
           </div>
 
-          {/* Webhooks Form + List */}
-          <form
-            onSubmit={handleCreateWebhook}
-            className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
-          >
-            <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
-              {t.w5.webhooksTitle}
-            </h2>
-            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="min-w-0">
-                <label
-                  htmlFor="w5-wh-name"
-                  className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
-                >
-                  {t.w5.webhookNameLabel}
-                </label>
-                <input
-                  id="w5-wh-name"
-                  type="text"
-                  required
-                  value={webhookName}
-                  onChange={(e) => setWebhookName(e.target.value)}
-                  placeholder="Room Event Hook"
-                  className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                />
+          {/* 2-Column Data-First Webhooks Grid */}
+          <div className="grid min-w-0 grid-cols-1 items-start gap-5 xl:grid-cols-12">
+            {/* Active Webhooks FIRST */}
+            <div className="min-w-0 space-y-3 xl:col-span-8">
+              <div className="flex items-center gap-2 font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                <ProtocolWebhookIcon size={15} className="text-[var(--k-accent)]" />
+                <span>Active Public Webhooks ({webhooks.length})</span>
               </div>
 
-              <div className="min-w-0">
-                <label
-                  htmlFor="w5-wh-url"
-                  className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
-                >
-                  {t.w5.webhookUrlLabel}
-                </label>
-                <input
-                  id="w5-wh-url"
-                  type="url"
-                  required
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                  placeholder="https://hooks.kumiro.example/v1"
-                  className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                />
-              </div>
+              {loadingWebhooks ? (
+                <SkeletonRows rows={2} />
+              ) : webhooks.length === 0 ? (
+                <EmptyState title={t.w5.webhooksTitle} description={t.w5.emptyWebhooks} />
+              ) : (
+                <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
+                  {webhooks.map((wh) => {
+                    const events = parseEvents(wh.events, wh.events_json);
+                    const lastTest = lastTestByWebhook[wh.id];
+                    return (
+                      <article
+                        key={wh.id}
+                        data-testid={`public-webhook-card-${wh.id}`}
+                        className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] transition-all hover:border-[var(--k-accent-border)]"
+                      >
+                        <div className="min-w-0 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[14.5px] font-semibold text-[var(--k-text)] break-words">
+                              {wh.name}
+                            </span>
+                            <Badge tone={wh.status === "active" ? "success" : "neutral"}>
+                              {wh.status}
+                            </Badge>
+                          </div>
+                          <div className="font-mono text-[12px] text-[var(--k-text-secondary)] break-all">
+                            {wh.target_url}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {events.map((ev) => (
+                              <Badge key={`${wh.id}-${ev}`} tone="accent">
+                                {ev}
+                              </Badge>
+                            ))}
+                            {wh.secret_hint && <Badge tone="neutral">{wh.secret_hint}</Badge>}
+                            {lastTest && (
+                              <Badge
+                                tone={
+                                  lastTest.ok !== false && lastTest.delivered !== false
+                                    ? "success"
+                                    : "warning"
+                                }
+                              >
+                                {lastTest.ok !== false && lastTest.delivered !== false
+                                  ? "delivered"
+                                  : "test_failed"}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
 
-              <div className="min-w-0">
-                <label
-                  htmlFor="w5-wh-events"
-                  className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
-                >
-                  {t.w5.webhookEventsLabel}
-                </label>
-                <input
-                  id="w5-wh-events"
-                  type="text"
-                  value={webhookEvents}
-                  onChange={(e) => setWebhookEvents(e.target.value)}
-                  placeholder="room.message,task.updated"
-                  className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                />
-              </div>
-
-              <div className="min-w-0">
-                <label
-                  htmlFor="w5-wh-secret"
-                  className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
-                >
-                  {t.w5.secretLabel}
-                </label>
-                <input
-                  id="w5-wh-secret"
-                  type="password"
-                  minLength={webhookSecret.trim().length > 0 ? 16 : undefined}
-                  value={webhookSecret}
-                  onChange={(e) => setWebhookSecret(e.target.value)}
-                  placeholder="placeholder-webhook-secret"
-                  className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                />
-              </div>
+                        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--k-border-subtle)] pt-3">
+                          <button
+                            type="button"
+                            disabled={testingWebhookId === wh.id}
+                            data-testid={`test-public-webhook-${wh.id}`}
+                            onClick={() => void handleTestWebhook(wh.id)}
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-accent)] disabled:opacity-50"
+                          >
+                            <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Test</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingWebhookId === wh.id}
+                            data-testid={`delete-public-webhook-${wh.id}`}
+                            onClick={() => void handleDeleteWebhook(wh.id)}
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t.w5.deleteBtn}</span>
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            <div className="flex justify-end">
+            {/* Sticky Right Rail: Add Public Webhook */}
+            <form
+              onSubmit={handleCreateWebhook}
+              className="min-w-0 space-y-3.5 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-4"
+            >
+              <div className="flex items-center gap-2">
+                <Plus className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
+                <h2 className="m-0 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                  {t.w5.webhooksTitle}
+                </h2>
+              </div>
+              <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-1">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="w5-wh-name"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                  >
+                    {t.w5.webhookNameLabel}
+                  </label>
+                  <input
+                    id="w5-wh-name"
+                    type="text"
+                    required
+                    value={webhookName}
+                    onChange={(e) => setWebhookName(e.target.value)}
+                    placeholder="Room Event Hook"
+                    className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                  />
+                </div>
+
+                <div className="min-w-0">
+                  <label
+                    htmlFor="w5-wh-url"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                  >
+                    {t.w5.webhookUrlLabel}
+                  </label>
+                  <input
+                    id="w5-wh-url"
+                    type="url"
+                    required
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    placeholder="https://hooks.kumiro.example/v1"
+                    className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                  />
+                </div>
+
+                <div className="min-w-0">
+                  <label
+                    htmlFor="w5-wh-events"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                  >
+                    {t.w5.webhookEventsLabel}
+                  </label>
+                  <input
+                    id="w5-wh-events"
+                    type="text"
+                    value={webhookEvents}
+                    onChange={(e) => setWebhookEvents(e.target.value)}
+                    placeholder="room.message,task.updated"
+                    className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                  />
+                </div>
+
+                <div className="min-w-0">
+                  <label
+                    htmlFor="w5-wh-secret"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                  >
+                    {t.w5.secretLabel}
+                  </label>
+                  <input
+                    id="w5-wh-secret"
+                    type="password"
+                    minLength={webhookSecret.trim().length > 0 ? 16 : undefined}
+                    value={webhookSecret}
+                    onChange={(e) => setWebhookSecret(e.target.value)}
+                    placeholder="placeholder-webhook-secret"
+                    className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                  />
+                </div>
+              </div>
+
               <button
                 type="submit"
                 disabled={creatingWebhook}
                 data-testid="submit-public-webhook"
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
                 <span>{t.w5.addWebhook}</span>
               </button>
-            </div>
-            {createdWebhookSecret && (
-              <div
-                data-testid="w5-webhook-created-secret"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-3 text-[12px] text-[var(--k-text)]"
-              >
-                <code className="break-all font-mono">{createdWebhookSecret}</code>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy("whsec", createdWebhookSecret)}
-                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium"
+
+              {createdWebhookSecret && (
+                <div
+                  data-testid="w5-webhook-created-secret"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-3 text-[12px] text-[var(--k-text)]"
                 >
-                  {copiedKey === "whsec" ? t.w5.copiedBtn : t.w5.copyBtn}
-                </button>
-              </div>
-            )}
-          </form>
-
-          {loadingWebhooks ? (
-            <SkeletonRows rows={2} />
-          ) : webhooks.length === 0 ? (
-            <EmptyState title={t.w5.webhooksTitle} description={t.w5.emptyWebhooks} />
-          ) : (
-            <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-              {webhooks.map((wh) => {
-                const events = parseEvents(wh.events, wh.events_json);
-                const lastTest = lastTestByWebhook[wh.id];
-                return (
-                  <article
-                    key={wh.id}
-                    data-testid={`public-webhook-card-${wh.id}`}
-                    className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
+                  <code className="break-all font-mono">{createdWebhookSecret}</code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy("whsec", createdWebhookSecret)}
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-semibold"
                   >
-                    <div className="min-w-0 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[14px] font-semibold text-[var(--k-text)] break-words">
-                          {wh.name}
-                        </span>
-                        <Badge tone={wh.status === "active" ? "success" : "neutral"}>
-                          {wh.status}
-                        </Badge>
-                      </div>
-                      <div className="font-mono text-[12px] text-[var(--k-text-secondary)] break-all">
-                        {wh.target_url}
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {events.map((ev) => (
-                          <Badge key={`${wh.id}-${ev}`} tone="accent">
-                            {ev}
-                          </Badge>
-                        ))}
-                        {wh.secret_hint && <Badge tone="neutral">{wh.secret_hint}</Badge>}
-                        {lastTest && (
-                          <Badge
-                            tone={
-                              lastTest.ok !== false && lastTest.delivered !== false
-                                ? "success"
-                                : "warning"
-                            }
-                          >
-                            {lastTest.ok !== false && lastTest.delivered !== false
-                              ? "delivered"
-                              : "test_failed"}
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        disabled={testingWebhookId === wh.id}
-                        data-testid={`test-public-webhook-${wh.id}`}
-                        onClick={() => void handleTestWebhook(wh.id)}
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-50"
-                      >
-                        <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Test</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingWebhookId === wh.id}
-                        data-testid={`delete-public-webhook-${wh.id}`}
-                        onClick={() => void handleDeleteWebhook(wh.id)}
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)] disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{t.w5.deleteBtn}</span>
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
+                    {copiedKey === "whsec" ? t.w5.copiedBtn : t.w5.copyBtn}
+                  </button>
+                </div>
+              )}
+            </form>
+          </div>
 
           {/* Quick TS / Python SDK Snippets */}
-          <div className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
-            <h2 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
+          <div className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+            <h2 className="m-0 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
               {t.w5.sdkSnippetsTitle}
             </h2>
             <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
-              <div className="min-w-0 space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
+              <div className="min-w-0 space-y-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-[12px] font-semibold text-[var(--k-text)]">
                     TypeScript
@@ -1457,7 +1507,7 @@ export function W5IntegrationsPage() {
                   <button
                     type="button"
                     onClick={() => void handleCopy("ts", TS_SDK_SNIPPET)}
-                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] text-[var(--k-text)]"
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)]"
                   >
                     {copiedKey === "ts" ? (
                       <Check className="h-3.5 w-3.5 text-[var(--k-success)]" aria-hidden="true" />
@@ -1472,7 +1522,7 @@ export function W5IntegrationsPage() {
                 </pre>
               </div>
 
-              <div className="min-w-0 space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
+              <div className="min-w-0 space-y-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-[12px] font-semibold text-[var(--k-text)]">
                     Python
@@ -1480,7 +1530,7 @@ export function W5IntegrationsPage() {
                   <button
                     type="button"
                     onClick={() => void handleCopy("py", PY_SDK_SNIPPET)}
-                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] text-[var(--k-text)]"
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--k-text)]"
                   >
                     {copiedKey === "py" ? (
                       <Check className="h-3.5 w-3.5 text-[var(--k-success)]" aria-hidden="true" />

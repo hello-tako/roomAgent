@@ -47,6 +47,12 @@ import {
 } from "../api/kumiro";
 import { AgentLogo } from "../shared/agent-logos";
 import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
+import {
+  CloudWorktreeIcon,
+  FinOpsBreakerIcon,
+  MerkleAuditIcon,
+  ZeroTrustHitlIcon,
+} from "../shared/kumiro-icons";
 import { useI18n, type Dictionary } from "../shared/i18n";
 import { Badge, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
@@ -208,13 +214,21 @@ export function BillingPage() {
 
   return (
     <div className="mx-auto max-w-[1040px] space-y-6 p-4 sm:p-6">
-      <div>
-        <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-          {t.console.nav.billing}
-        </h1>
-        <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-          Manage your Kumiro subscription, team seats, invoices, and Dodo Payments billing portal.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <FinOpsBreakerIcon size={20} />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+              {t.console.nav.billing}
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+              Manage your Kumiro subscription, team seats, invoices, and Dodo Payments billing
+              portal.
+            </p>
+          </div>
+        </div>
       </div>
 
       {loadError && (
@@ -227,9 +241,9 @@ export function BillingPage() {
       )}
 
       {activating && (
-        <div className="flex items-center gap-3 rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4">
-          <Loader2 className="h-5 w-5 animate-spin text-[var(--k-accent)]" />
-          <div>
+        <div className="flex items-center gap-3 rounded-[18px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4 shadow-[var(--k-shadow-xs)]">
+          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[var(--k-accent)]" />
+          <div className="min-w-0">
             <div className="text-[14px] font-semibold text-[var(--k-text)]">
               {t.checkout.activating}
             </div>
@@ -241,9 +255,9 @@ export function BillingPage() {
       )}
 
       {celebrating && (
-        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--k-success-border)] bg-[var(--k-success-soft)] p-4 shadow-[var(--k-shadow-xs)]">
           <div className="flex items-center gap-3">
-            <Sparkles className="h-5 w-5 text-[var(--k-success)]" />
+            <Sparkles className="h-5 w-5 shrink-0 text-[var(--k-success)]" />
             <div>
               <div className="text-[14px] font-semibold text-[var(--k-success)]">
                 {t.checkout.activatedTitle}
@@ -256,7 +270,7 @@ export function BillingPage() {
           <button
             type="button"
             onClick={() => setCelebrating(false)}
-            className="text-[12px] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+            className="text-[12px] font-medium text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
           >
             Dismiss
           </button>
@@ -268,22 +282,22 @@ export function BillingPage() {
       ) : (
         <>
           {/* Current Plan Card */}
-          <div className="rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6">
+          <div className="k-mesh-bg rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-card)]">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[11px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
                     Current subscription
                   </span>
                   <Badge tone={billing.status === "trialing" ? "accent" : "success"}>
                     {billing.status.toUpperCase()}
                   </Badge>
                 </div>
-                <div className="mt-2 text-[24px] font-semibold text-[var(--k-text)]">
+                <div className="mt-2 font-[var(--k-font-display)] text-[26px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
                   {formatLocalizedPlan(billing.plan_code, t)}
                 </div>
                 {billing.status === "trialing" && trialDaysLeft > 0 && (
-                  <p className="mt-1 text-[13px] text-[var(--k-accent)]">
+                  <p className="mt-1 text-[13px] font-medium text-[var(--k-accent)]">
                     {trialDaysLeft} {t.console.trialDaysLeft} · 100% 14-day refund guarantee
                   </p>
                 )}
@@ -292,7 +306,7 @@ export function BillingPage() {
               <button
                 type="button"
                 onClick={() => void handleOpenPortal()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
               >
                 {t.console.openDodoPortal}
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -300,9 +314,9 @@ export function BillingPage() {
             </div>
 
             {billing.tier === "team" && (
-              <div className="mt-5 flex items-center justify-between border-t border-[var(--k-border)] pt-4">
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--k-border)] pt-4">
                 <div>
-                  <div className="text-[13.5px] font-medium text-[var(--k-text)]">Team seats</div>
+                  <div className="text-[13.5px] font-semibold text-[var(--k-text)]">Team seats</div>
                   <div className="text-[12px] text-[var(--k-text-muted)]">
                     Adjust seat count immediately with prorated Dodo billing.
                   </div>
@@ -311,7 +325,7 @@ export function BillingPage() {
                   <button
                     type="button"
                     onClick={() => void handleSeatChange(-1)}
-                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] font-mono"
+                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
                   >
                     -
                   </button>
@@ -321,7 +335,7 @@ export function BillingPage() {
                   <button
                     type="button"
                     onClick={() => void handleSeatChange(1)}
-                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] font-mono"
+                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
                   >
                     +
                   </button>
@@ -333,15 +347,17 @@ export function BillingPage() {
           {/* Switch Plan */}
           <div>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[16px] font-semibold text-[var(--k-text)]">Available plans</h2>
-              <div className="inline-flex rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-0.5">
+              <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                Available plans
+              </h2>
+              <div className="inline-flex rounded-[12px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1">
                 <button
                   type="button"
                   onClick={() => setYearly(false)}
-                  className={`rounded-lg px-3 py-1 text-[12px] font-medium ${
+                  className={`rounded-[9px] px-3 py-1 text-[12px] font-semibold transition-all ${
                     !yearly
-                      ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
-                      : "text-[var(--k-text-muted)]"
+                      ? "bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                      : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
                   }`}
                 >
                   {t.pricing.monthly}
@@ -349,10 +365,10 @@ export function BillingPage() {
                 <button
                   type="button"
                   onClick={() => setYearly(true)}
-                  className={`rounded-lg px-3 py-1 text-[12px] font-medium ${
+                  className={`rounded-[9px] px-3 py-1 text-[12px] font-semibold transition-all ${
                     yearly
-                      ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
-                      : "text-[var(--k-text-muted)]"
+                      ? "bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                      : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
                   }`}
                 >
                   {t.pricing.yearly} ({t.pricing.saveBadge})
@@ -367,25 +383,27 @@ export function BillingPage() {
                 return (
                   <div
                     key={plan.code}
-                    className={`flex flex-col rounded-2xl border p-5 ${
+                    className={`flex flex-col justify-between rounded-[18px] border bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] transition-all duration-[var(--k-motion)] ${
                       isCurrent
-                        ? "border-[var(--k-accent)] bg-[var(--k-surface)]"
-                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
+                        ? "border-[var(--k-accent)] ring-1 ring-[var(--k-accent-border)]"
+                        : "border-[var(--k-border)] hover:border-[var(--k-accent-border)] hover:shadow-[var(--k-shadow)]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[15px] font-semibold text-[var(--k-text)]">
-                        {displayName}
-                      </span>
-                      {isCurrent && <Badge tone="accent">Current</Badge>}
-                    </div>
-                    <div className="mt-3 font-mono text-[22px] font-semibold text-[var(--k-text)]">
-                      {plan.price_label}
-                    </div>
-                    <div className="mt-1 text-[12px] text-[var(--k-text-muted)]">
-                      {plan.trial_days > 0
-                        ? `${plan.trial_days}-day trial · 100% 14-day refund`
-                        : "Always free"}
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[15px] font-semibold text-[var(--k-text)]">
+                          {displayName}
+                        </span>
+                        {isCurrent && <Badge tone="accent">Current</Badge>}
+                      </div>
+                      <div className="mt-3 font-mono text-[24px] font-bold tracking-tight text-[var(--k-text)]">
+                        {plan.price_label}
+                      </div>
+                      <div className="mt-1 text-[12px] text-[var(--k-text-muted)]">
+                        {plan.trial_days > 0
+                          ? `${plan.trial_days}-day trial · 100% 14-day refund`
+                          : "Always free"}
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -395,10 +413,10 @@ export function BillingPage() {
                           `${CONSOLE_URL}/checkout?plan=${encodeURIComponent(plan.code)}`,
                         )
                       }
-                      className={`mt-5 w-full rounded-xl py-2 text-[12.5px] font-semibold ${
+                      className={`mt-5 w-full rounded-xl py-2.5 text-[12.5px] font-semibold transition-colors ${
                         isCurrent
                           ? "cursor-not-allowed border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)] opacity-70"
-                          : "bg-[var(--k-accent)] text-[var(--k-accent-fg)] hover:opacity-90"
+                          : "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
                       }`}
                     >
                       {isCurrent ? "Current" : `Switch to ${displayName}`}
@@ -410,7 +428,7 @@ export function BillingPage() {
           </div>
 
           {/* Invoices live in the Dodo customer portal */}
-          <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-5 py-4">
+          <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] px-5 py-4 shadow-[var(--k-shadow-card)]">
             <div className="text-[14px] font-semibold text-[var(--k-text)]">Invoice history</div>
             <p className="mt-1 text-[13px] text-[var(--k-text-muted)]">
               {invoices.length === 0
@@ -913,14 +931,21 @@ export function SettingsPage() {
   }
 
   return (
-    <div className="mx-auto max-w-[920px] space-y-6 p-4 sm:p-6">
-      <div>
-        <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-          {t.console.nav.settings}
-        </h1>
-        <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-          Workspace profile, members and connected GitHub repositories.
-        </p>
+    <div className="mx-auto max-w-[960px] space-y-6 p-4 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <ZeroTrustHitlIcon size={20} />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+              {t.console.nav.settings}
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+              Workspace profile, members, GitHub repositories, privacy lifecycle, and 2FA security.
+            </p>
+          </div>
+        </div>
       </div>
 
       {loadError && (
@@ -932,56 +957,74 @@ export function SettingsPage() {
         </div>
       )}
 
-      <form
-        onSubmit={(e) => void handleSaveProfile(e)}
-        className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
-      >
-        <h2 className="text-[15.5px] font-semibold text-[var(--k-text)]">Workspace profile</h2>
-        <label className="mt-4 block text-[12px] font-medium text-[var(--k-text-secondary)]">
-          Workspace name
-          <input
-            type="text"
-            value={wsName}
-            maxLength={80}
-            onChange={(e) => setWsName(e.target.value)}
-            className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-          />
-        </label>
-        <div className="mt-4 flex justify-end">
-          <button
-            type="submit"
-            disabled={busy}
-            className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-60"
-          >
-            Save changes
-          </button>
-        </div>
-      </form>
-
-      <section className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5">
-        <h2 className="text-[15.5px] font-semibold text-[var(--k-text)]">Members</h2>
-        <div className="mt-3 space-y-2">
-          {members.map((m) => (
-            <div
-              key={m.id}
-              className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5"
+      <div className="grid gap-5 md:grid-cols-2">
+        <form
+          onSubmit={(e) => void handleSaveProfile(e)}
+          className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
+        >
+          <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+            Workspace profile
+          </h2>
+          <label className="mt-4 block text-[12px] font-medium text-[var(--k-text-secondary)]">
+            Workspace name
+            <input
+              type="text"
+              value={wsName}
+              maxLength={80}
+              onChange={(e) => setWsName(e.target.value)}
+              className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            />
+          </label>
+          <div className="mt-4 flex justify-end">
+            <button
+              type="submit"
+              disabled={busy}
+              className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
             >
-              <span className="text-[13.5px] font-medium text-[var(--k-text)]">{m.name}</span>
-              <Badge tone="accent">{m.role}</Badge>
-            </div>
-          ))}
-        </div>
-        <p className="mt-3 text-[12.5px] text-[var(--k-text-muted)]">
-          Inviting teammates is coming soon.
-        </p>
-      </section>
+              Save changes
+            </button>
+          </div>
+        </form>
 
-      <section className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5">
-        <div className="flex items-center gap-2">
-          <AgentLogo id="github" size={18} />
-          <h2 className="text-[15.5px] font-semibold text-[var(--k-text)]">Connect GitHub</h2>
+        <section className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+              Members
+            </h2>
+            <Badge tone="neutral">{members.length}</Badge>
+          </div>
+          <div className="mt-3 space-y-2">
+            {members.map((m) => (
+              <div
+                key={m.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5"
+              >
+                <span className="truncate text-[13.5px] font-medium text-[var(--k-text)]">
+                  {m.name}
+                </span>
+                <Badge tone="accent">{m.role}</Badge>
+              </div>
+            ))}
+          </div>
+          <p className="mt-3 text-[12.5px] text-[var(--k-text-muted)]">
+            Inviting teammates is coming soon.
+          </p>
+        </section>
+      </div>
+
+      <section className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text)]">
+            <AgentLogo id="github" size={16} />
+          </div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+              Connect GitHub
+            </h2>
+            <CloudWorktreeIcon size={16} className="text-[var(--k-accent)]" />
+          </div>
         </div>
-        <p className="mt-1 text-[13px] text-[var(--k-text-muted)]">
+        <p className="mt-1.5 text-[13px] text-[var(--k-text-muted)]">
           Install the Kumiro GitHub App on a repository, then link it with its numeric installation
           ID (never a token or password). Kumiro then verifies CI checks, lease paths and SHA-pinned
           merges.
@@ -993,7 +1036,7 @@ export function SettingsPage() {
             onChange={(e) => setNewRepoName(e.target.value)}
             placeholder="your-org/your-repo"
             aria-label="Repository"
-            className="min-w-[200px] flex-1 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="min-w-0 flex-1 basis-[200px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
           />
           <input
             type="text"
@@ -1002,7 +1045,7 @@ export function SettingsPage() {
             onChange={(e) => setInstallationId(e.target.value.replace(/\D/g, ""))}
             placeholder="Installation ID"
             aria-label="Installation ID"
-            className="w-[160px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)] sm:w-[160px]"
           />
           <button
             type="submit"
@@ -1024,9 +1067,9 @@ export function SettingsPage() {
             repos.map((r) => (
               <div
                 key={r.repo_full_name}
-                className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5"
               >
-                <span className="font-mono text-[13px] text-[var(--k-text)]">
+                <span className="break-all font-mono text-[13px] text-[var(--k-text)]">
                   {r.repo_full_name}
                 </span>
                 <Badge tone={r.installation_revoked ? "danger" : "success"}>
@@ -1040,19 +1083,24 @@ export function SettingsPage() {
 
       <section
         aria-labelledby="w1-privacy-heading"
-        className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+        className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2
-              id="w1-privacy-heading"
-              className="text-[15.5px] font-semibold text-[var(--k-text)]"
-            >
-              Privacy, Retention &amp; Data Lifecycle
-            </h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
-              APPI/GDPR data retention, workspace export, and 7-day grace deletion controls.
-            </p>
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+              <MerkleAuditIcon size={16} />
+            </div>
+            <div>
+              <h2
+                id="w1-privacy-heading"
+                className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]"
+              >
+                Privacy, Retention &amp; Data Lifecycle
+              </h2>
+              <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+                APPI/GDPR data retention, workspace export, and 7-day grace deletion controls.
+              </p>
+            </div>
           </div>
           {privacyFeature === "disabled" ? (
             <Badge tone="neutral">Not enabled on this workspace</Badge>
@@ -1295,12 +1343,17 @@ export function SettingsPage() {
 
       <section
         aria-labelledby="w1-totp-heading"
-        className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+        className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-[var(--k-accent)]" />
-            <h2 id="w1-totp-heading" className="text-[15.5px] font-semibold text-[var(--k-text)]">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+              <ShieldCheck className="h-4 w-4" />
+            </div>
+            <h2
+              id="w1-totp-heading"
+              className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]"
+            >
               Two-Factor Authentication (2FA)
             </h2>
           </div>
@@ -1494,8 +1547,10 @@ export function SettingsPage() {
         )}
       </section>
 
-      <section className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5">
-        <h2 className="text-[15.5px] font-semibold text-[var(--k-text)]">{t.console.dangerZone}</h2>
+      <section className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+        <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+          {t.console.dangerZone}
+        </h2>
         <p className="mt-1 text-[13px] text-[var(--k-text-secondary)]">
           To delete this workspace and its data, email {SUPPORT_EMAIL} from the account that owns
           it.

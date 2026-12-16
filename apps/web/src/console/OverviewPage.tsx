@@ -1,4 +1,4 @@
-import { Activity, ArrowUpRight, Bot, CheckSquare, Hash, Plus, RefreshCw } from "lucide-react";
+import { ArrowUpRight, Plus, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
@@ -10,8 +10,16 @@ import {
   type RoomSummary,
   type TaskListItem,
 } from "../api/kumiro";
+import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
+import {
+  ConvergenceRoomIcon,
+  DeterministicLeaseIcon,
+  OrchestratorNodeIcon,
+  ZeroTrustHitlIcon,
+} from "../shared/kumiro-icons";
+import { Badge } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
 const COPY = {
@@ -125,20 +133,23 @@ export function OverviewPage() {
     {
       label: copy.online,
       value: data?.agents.filter((agent) => agent.online).length,
-      icon: Bot,
+      icon: OrchestratorNodeIcon,
       href: "agents",
+      tone: "accent" as const,
     },
     {
       label: copy.running,
       value: data?.tasks.filter((task) => task.state === "IN_PROGRESS").length,
-      icon: Activity,
+      icon: ConvergenceRoomIcon,
       href: "tasks",
+      tone: "violet" as const,
     },
     {
       label: copy.approval,
       value: data?.tasks.filter((task) => task.state === "AWAITING_APPROVAL").length,
-      icon: CheckSquare,
+      icon: ZeroTrustHitlIcon,
       href: "approvals",
+      tone: "warning" as const,
     },
   ];
   const recent = [...(data?.tasks ?? [])]
@@ -146,19 +157,27 @@ export function OverviewPage() {
     .slice(0, 6);
 
   const panel =
-    "min-w-0 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5";
-  const linkStyle = "inline-flex items-center gap-1 text-[12px] font-medium text-[var(--k-accent)]";
+    "min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5";
+  const linkStyle =
+    "inline-flex items-center gap-1 text-[12px] font-medium text-[var(--k-accent)] hover:underline";
   const rowStyle =
-    "flex min-w-0 items-center gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3";
+    "flex min-w-0 items-center gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]/75 p-3 transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-surface)]";
 
   return (
     <main className="mx-auto w-full max-w-[1440px] space-y-5 p-4 sm:p-6">
-      <section className="k-mesh-bg rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-5 sm:p-8">
+      <section className="k-mesh-bg relative overflow-hidden rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] sm:p-7">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
-            <p className="text-xs font-medium text-[var(--k-accent)]">{activeWorkspace.name}</p>
-            <h1 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">{copy.title}</h1>
-            <p className="mt-2 text-sm text-[var(--k-text-secondary)]">{copy.subtitle}</p>
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-wider text-[var(--k-accent)] uppercase">
+              <ConvergenceRoomIcon size={13} />
+              <span className="truncate">{activeWorkspace.name}</span>
+            </div>
+            <h1 className="mt-2.5 text-3xl font-semibold tracking-[-0.03em] text-[var(--k-text)] sm:text-4xl">
+              {copy.title}
+            </h1>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--k-text-secondary)]">
+              {copy.subtitle}
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -168,7 +187,7 @@ export function OverviewPage() {
                 setSnapshot(null);
                 setRevision((value) => value + 1);
               }}
-              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[var(--k-border-strong)] px-3 text-sm"
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 text-sm font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)]"
             >
               <RefreshCw className="h-4 w-4" />
               {copy.refresh}
@@ -176,7 +195,7 @@ export function OverviewPage() {
             <button
               type="button"
               onClick={openNewRoomModal}
-              className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 text-sm font-semibold text-[var(--k-accent-fg)]"
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 text-sm font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
             >
               <Plus className="h-4 w-4" />
               {copy.create}
@@ -186,7 +205,10 @@ export function OverviewPage() {
       </section>
 
       {error ? (
-        <p role="alert" className="rounded-xl bg-[var(--k-danger-soft)] p-4 text-sm">
+        <p
+          role="alert"
+          className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-4 text-sm font-medium text-[var(--k-danger)]"
+        >
           {error}
         </p>
       ) : !data ? (
@@ -195,14 +217,25 @@ export function OverviewPage() {
         </p>
       ) : null}
 
-      <section className="grid gap-3 sm:grid-cols-3">
-        {metrics.map(({ label, value, icon: Icon, href }) => (
-          <Link key={href} to={`${CONSOLE_URL}/${href}`} className={panel}>
+      <section className="grid gap-3.5 sm:grid-cols-3">
+        {metrics.map(({ label, value, icon: Icon, href, tone }) => (
+          <Link
+            key={href}
+            to={`${CONSOLE_URL}/${href}`}
+            className={`${panel} group transition-all hover:border-[var(--k-accent-border)]`}
+          >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-sm text-[var(--k-text-secondary)]">{label}</span>
-              <Icon className="h-5 w-5 shrink-0 text-[var(--k-accent)]" />
+              <span className="text-sm font-medium text-[var(--k-text-secondary)]">{label}</span>
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-accent)] transition-colors group-hover:border-[var(--k-accent-border)] group-hover:bg-[var(--k-accent-soft)]">
+                <Icon size={18} />
+              </span>
             </div>
-            <p className="mt-3 text-3xl font-semibold tabular-nums">{value ?? "—"}</p>
+            <div className="mt-3.5 flex items-baseline justify-between gap-2">
+              <p className="font-mono text-3xl font-semibold tracking-tight text-[var(--k-text)] tabular-nums">
+                {value ?? "—"}
+              </p>
+              <Badge tone={tone}>Live</Badge>
+            </div>
           </Link>
         ))}
       </section>
@@ -211,7 +244,10 @@ export function OverviewPage() {
       <section className="grid gap-4 xl:grid-cols-[1fr_1fr_1.2fr]">
         <div className={panel}>
           <div className="mb-4 flex items-center justify-between gap-2">
-            <h2 className="font-semibold">{copy.rooms}</h2>
+            <div className="flex items-center gap-2">
+              <ConvergenceRoomIcon size={18} className="text-[var(--k-accent)]" />
+              <h2 className="font-semibold text-[var(--k-text)]">{copy.rooms}</h2>
+            </div>
             <Link to={`${CONSOLE_URL}/rooms`} className={linkStyle}>
               {copy.all} <ArrowUpRight className="h-3.5 w-3.5" />
             </Link>
@@ -219,9 +255,13 @@ export function OverviewPage() {
           <div className="space-y-2">
             {data?.rooms.slice(0, 6).map((room) => (
               <Link key={room.id} to={`${CONSOLE_URL}/rooms/${room.id}`} className={rowStyle}>
-                <Hash className="h-5 w-5 shrink-0 text-[var(--k-accent)]" />
-                <span className="min-w-0 flex-1 truncate text-sm font-medium">{room.name}</span>
-                <span className="text-xs text-[var(--k-text-muted)]">{room.status}</span>
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+                  <ConvergenceRoomIcon size={16} />
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-[13px] font-semibold text-[var(--k-text)]">
+                  #{room.name}
+                </span>
+                <Badge tone={room.status === "active" ? "success" : "warning"}>{room.status}</Badge>
               </Link>
             ))}
             {data?.rooms.length === 0 && (
@@ -229,9 +269,13 @@ export function OverviewPage() {
             )}
           </div>
         </div>
+
         <div className={panel}>
           <div className="mb-4 flex items-center justify-between gap-2">
-            <h2 className="font-semibold">{copy.agents}</h2>
+            <div className="flex items-center gap-2">
+              <OrchestratorNodeIcon size={18} className="text-[var(--k-violet)]" />
+              <h2 className="font-semibold text-[var(--k-text)]">{copy.agents}</h2>
+            </div>
             <Link to={`${CONSOLE_URL}/agents`} className={linkStyle}>
               {copy.all} <ArrowUpRight className="h-3.5 w-3.5" />
             </Link>
@@ -239,9 +283,15 @@ export function OverviewPage() {
           <div className="space-y-2">
             {data?.agents.slice(0, 6).map((agent) => (
               <div key={agent.id} className={rowStyle}>
-                <Bot className="h-5 w-5 shrink-0 text-[var(--k-violet)]" />
-                <span className="min-w-0 flex-1 truncate text-sm">{agent.display_name}</span>
-                <span className="flex shrink-0 items-center gap-1.5 text-xs">
+                <AgentBadgeAvatar
+                  brandId={resolveAgentBrandId(agent.display_name)}
+                  size={30}
+                  status={agent.online ? "online" : "idle"}
+                />
+                <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--k-text)]">
+                  {agent.display_name}
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-secondary)]">
                   <span
                     aria-hidden="true"
                     className={`h-2 w-2 rounded-full ${agent.online ? "bg-[var(--k-success)]" : "bg-[var(--k-text-muted)]"}`}
@@ -255,9 +305,13 @@ export function OverviewPage() {
             )}
           </div>
         </div>
+
         <div className={panel}>
           <div className="mb-4 flex items-center justify-between gap-2">
-            <h2 className="font-semibold">{copy.tasks}</h2>
+            <div className="flex items-center gap-2">
+              <DeterministicLeaseIcon size={18} className="text-[var(--k-cyan-text)]" />
+              <h2 className="font-semibold text-[var(--k-text)]">{copy.tasks}</h2>
+            </div>
             <Link to={`${CONSOLE_URL}/tasks`} className={linkStyle}>
               {copy.all} <ArrowUpRight className="h-3.5 w-3.5" />
             </Link>
@@ -265,10 +319,10 @@ export function OverviewPage() {
           <div className="space-y-2">
             {recent.map((task) => (
               <div key={task.id} className={rowStyle}>
-                <CheckSquare className="h-4 w-4 shrink-0 text-[var(--k-text-muted)]" />
+                <DeterministicLeaseIcon size={16} className="shrink-0 text-[var(--k-text-muted)]" />
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium">{task.title}</p>
-                  <p className="mt-1 text-xs text-[var(--k-text-muted)]">
+                  <p className="truncate text-sm font-medium text-[var(--k-text)]">{task.title}</p>
+                  <p className="mt-0.5 font-mono text-[11px] text-[var(--k-text-muted)]">
                     {task.state.replaceAll("_", " ")}
                   </p>
                 </div>

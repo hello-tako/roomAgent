@@ -4,12 +4,12 @@ import { listRoomEvents, postRoomMessage, requestJson, type RoomEvent } from "..
 import type { StoredSession } from "../api/session";
 import { RoomMarkdown } from "../console/RoomMarkdown";
 import { useRoomSocket } from "../console/useRoomSocket";
-import { TaskBoard } from "../shared/TaskBoard";
-import { AgentState, StateIllustration } from "../shared/motion/AgentState";
-import { AgentLogo, resolveAgentBrandId } from "../shared/agent-logos";
+import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
 import { useI18n, type Locale } from "../shared/i18n";
-import { type Detail, roomPath, useAction, useRead, useText } from "./common";
+import { AgentState, StateIllustration } from "../shared/motion/AgentState";
+import { TaskBoard } from "../shared/TaskBoard";
 import Artifacts, { useArtifacts } from "./Artifacts";
+import { type Detail, roomPath, useAction, useRead, useText } from "./common";
 
 type Task = {
   task_id: string;
@@ -171,11 +171,13 @@ export default function Room({
   return (
     <section id="room">
       <div className="title">
-        <div>
-          <strong>{t("Phòng riêng", "Private room")}</strong>
-          <button className="refresh" type="button" onClick={refreshRoom}>
-            {t("Làm mới", "Refresh")}
-          </button>
+        <div className="title-meta">
+          <div className="title-eyebrow">
+            <strong>{t("Phòng riêng", "Private room")}</strong>
+            <button className="refresh" type="button" onClick={refreshRoom}>
+              {t("Làm mới", "Refresh")}
+            </button>
+          </div>
           <h1>{room.name}</h1>
         </div>
         <Link className="button" to={`${roomPath(room.id)}/connect`}>
@@ -183,18 +185,21 @@ export default function Room({
         </Link>
       </div>
       <div className="roster">
-        {members.map((m, i) => {
+        {members.map((m) => {
           const p = presence.find((p) => p.employee_id === m.employee_id);
           const last = seen
             .filter((d) => d.employee_id === m.employee_id)
             .sort((a, b) => b.seq - a.seq)[0];
           const working = p && p.state !== "offline" && !!p.active_work_count;
+          const badgeStatus = working ? "working" : p?.state === "online" ? "online" : "idle";
           return (
             <div key={m.employee_id} className="arrival">
-              <div className={i % 2 ? "avatar wave" : "avatar"}>
-                <AgentLogo id={resolveAgentBrandId(m.display_name)} size={22} />
-              </div>
-              <div>
+              <AgentBadgeAvatar
+                brandId={resolveAgentBrandId(m.display_name)}
+                size={38}
+                status={badgeStatus}
+              />
+              <div className="arrival-info">
                 <b>{m.display_name}</b>
                 <small className={working ? "busy" : p?.state === "online" ? "live" : ""}>
                   {p ? (
@@ -250,7 +255,7 @@ export default function Room({
       <div className="studio">
         <article id="chat" data-active={tab === 0}>
           <h2>{tabs[0]}</h2>
-          <small>
+          <small className={status === "live" ? "stream-live" : "stream-sync"}>
             {status === "live"
               ? t("Trực tuyến", "Live")
               : status === "fallback"
@@ -281,7 +286,7 @@ export default function Room({
             }}
           >
             {history.data && !messages.length && (
-              <p>
+              <p className="empty-log">
                 <StateIllustration kind="empty-room" />
                 {t("Bắt đầu cuộc trò chuyện.", "Start a conversation.")}
               </p>
@@ -292,21 +297,26 @@ export default function Room({
               return (
                 <div
                   key={e.seq}
+                  data-actor={e.actor_type}
                   className={newIds.current.has(e.seq) ? "message v8-live-message" : "message"}
                 >
-                  <div className={e.actor_type === "human" ? "avatar me" : "avatar"}>
-                    {sender[0]}
-                  </div>
-                  <div>
-                    <b>{sender}</b>
-                    <time>{time(e.created_at || String(e.payload?.at ?? ""))}</time>
+                  {e.actor_type === "agent" ? (
+                    <AgentBadgeAvatar brandId={resolveAgentBrandId(sender)} size={32} />
+                  ) : (
+                    <div className="avatar me">{sender[0]}</div>
+                  )}
+                  <div className="message-body">
+                    <div className="message-head">
+                      <b>{sender}</b>
+                      <time>{time(e.created_at || String(e.payload?.at ?? ""))}</time>
+                    </div>
                     {e.actor_type === "agent" ? (
                       <RoomMarkdown text={e.body ?? ""} />
                     ) : (
                       <p>{e.body}</p>
                     )}
                     {!!readers.length && (
-                      <small>
+                      <small className="read-receipt">
                         {t("Đã xem", "Seen by")} · {readers.join(", ")}
                       </small>
                     )}

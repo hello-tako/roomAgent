@@ -1,4 +1,5 @@
 import {
+  ArrowUpRight,
   Check,
   Copy,
   Kanban,
@@ -33,7 +34,19 @@ import {
   type TaskDetailResponse,
   type TaskListItem,
 } from "../api/kumiro";
-import { AGENT_BRANDS, AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
+import {
+  AGENT_BRANDS,
+  AgentBadgeAvatar,
+  AgentLogo,
+  resolveAgentBrandId,
+} from "../shared/agent-logos";
+import {
+  DeterministicLeaseIcon,
+  FinOpsBreakerIcon,
+  OrchestratorNodeIcon,
+  ProtocolMcpIcon,
+  SequenceStreamIcon,
+} from "../shared/kumiro-icons";
 import { useI18n } from "../shared/i18n";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
@@ -128,27 +141,43 @@ export function TasksPage() {
     setSelectedTask(updated);
   };
 
+  const stateCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of tasks) {
+      counts.set(item.state, (counts.get(item.state) ?? 0) + 1);
+    }
+    return counts;
+  }, [tasks]);
+
   return (
-    <div className="p-4 sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-            {t.console.nav.tasks}
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-            Track room work items, handoffs, and review states across all connected agents.
-          </p>
+    <div className="space-y-5 p-4 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <SequenceStreamIcon size={20} />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+                {t.console.nav.tasks}
+              </h1>
+              <Badge tone="accent">{tasks.length} total</Badge>
+            </div>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+              Track room work items, handoffs, and review states across all connected agents.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-0.5">
+          <div className="inline-flex rounded-[12px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1">
             <button
               type="button"
               onClick={() => setViewMode("board")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium ${
+              className={`inline-flex items-center gap-1.5 rounded-[9px] px-3 py-1.5 text-[12px] font-medium transition-all duration-[var(--k-motion-fast)] ${
                 viewMode === "board"
-                  ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                  : "text-[var(--k-text-muted)]"
+                  ? "border border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                  : "border border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
               }`}
             >
               <Kanban className="h-3.5 w-3.5" />
@@ -157,10 +186,10 @@ export function TasksPage() {
             <button
               type="button"
               onClick={() => setViewMode("list")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium ${
+              className={`inline-flex items-center gap-1.5 rounded-[9px] px-3 py-1.5 text-[12px] font-medium transition-all duration-[var(--k-motion-fast)] ${
                 viewMode === "list"
-                  ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                  : "text-[var(--k-text-muted)]"
+                  ? "border border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                  : "border border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
               }`}
             >
               <List className="h-3.5 w-3.5" />
@@ -171,7 +200,7 @@ export function TasksPage() {
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
           >
             <Plus className="h-4 w-4" />
             {t.console.newTask}
@@ -180,24 +209,30 @@ export function TasksPage() {
       </div>
 
       {/* State Filter Pills */}
-      <div className="mt-4 flex flex-wrap gap-1.5">
-        {["ALL", ...TASK_STATES].map((st) => (
-          <button
-            key={st}
-            type="button"
-            onClick={() => setStateFilter(st)}
-            className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
-              stateFilter === st
-                ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-            }`}
-          >
-            {st}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-surface)] p-2 shadow-[var(--k-shadow-xs)]">
+        {["ALL", ...TASK_STATES].map((st) => {
+          const count = st === "ALL" ? tasks.length : (stateCounts.get(st) ?? 0);
+          return (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setStateFilter(st)}
+              className={`inline-flex items-center gap-1.5 rounded-[9px] border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                stateFilter === st
+                  ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                  : "border-transparent bg-transparent text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+              }`}
+            >
+              <span>{st}</span>
+              <span className="rounded-full bg-[var(--k-bg-elevated)] px-1.5 py-0.25 text-[10px] text-[var(--k-text-secondary)]">
+                {count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
-      <div className="mt-5">
+      <div>
         {loading ? (
           <SkeletonRows rows={5} />
         ) : filteredTasks.length === 0 ? (
@@ -220,7 +255,7 @@ export function TasksPage() {
             }}
           />
         ) : (
-          <div className="overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)]">
+          <div className="overflow-hidden rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]">
             <div className="overflow-x-auto">
               <table className="w-full min-w-[680px] border-collapse text-left text-[13px]">
                 <thead>
@@ -241,7 +276,7 @@ export function TasksPage() {
                       <tr
                         key={item.id}
                         onClick={() => void openTaskDetail(item.id)}
-                        className="cursor-pointer border-b border-[var(--k-border)] hover:bg-[var(--k-hover)] last:border-b-0"
+                        className="cursor-pointer border-b border-[var(--k-border)] transition-colors hover:bg-[var(--k-hover)] last:border-b-0"
                       >
                         <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-accent)]">
                           {item.id}
@@ -441,7 +476,8 @@ export function TasksPage() {
 
             {/* Artifacts */}
             <div className="mt-6">
-              <div className="font-mono text-[11px] tracking-wider text-[var(--k-text-muted)] uppercase">
+              <div className="flex items-center gap-1.5 font-mono text-[11px] tracking-wider text-[var(--k-text-muted)] uppercase">
+                <DeterministicLeaseIcon size={14} className="text-[var(--k-accent)]" />
                 Artifacts ({selectedTask.artifacts.length})
               </div>
               <div className="mt-2 space-y-2">
@@ -455,7 +491,7 @@ export function TasksPage() {
                       key={art.id}
                       className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5"
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-mono text-[12px] font-semibold text-[var(--k-text)]">
                           {art.github_repo_full_name}#{art.github_pr_number}
                         </span>
@@ -576,28 +612,81 @@ export function AgentsPage() {
     }
   };
 
+  const onlineCount = employees.filter((e) => e.online).length;
+  const trippedCount = employees.filter((e) => e.status === "tripped").length;
+  const cursorDeepLink = AGENT_BRANDS.cursor.oneClickDeepLink?.();
+  const vscodeDeepLink = AGENT_BRANDS.copilot.oneClickDeepLink?.();
+
   return (
-    <div className="p-4 sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-            {t.console.nav.agents}
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-            Manage connected MCP coding agents, active sessions, join codes, and circuit breakers.
-          </p>
+    <div className="space-y-5 p-4 sm:p-6">
+      {/* V9 Precision Optical Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <OrchestratorNodeIcon size={20} />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+                {t.console.nav.agents}
+              </h1>
+              <Badge tone="success">{onlineCount} online</Badge>
+              {trippedCount > 0 && <Badge tone="danger">{trippedCount} tripped</Badge>}
+            </div>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+              Manage connected MCP coding agents, active sessions, join codes, and circuit breakers.
+            </p>
+          </div>
         </div>
         <button
           type="button"
           disabled={adding}
           onClick={() => void handleAddAgent()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-60"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
         >
+          <Plus className="h-4 w-4" />
           {adding ? "Adding…" : "Add agent"}
         </button>
       </div>
 
-      <div className="mt-5">
+      {/* 1-Click IDE MCP Deep-Link Pills */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <ProtocolMcpIcon size={18} className="shrink-0 text-[var(--k-accent)]" />
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-[var(--k-text)]">
+              1-Click IDE MCP Install
+            </div>
+            <div className="text-[11.5px] text-[var(--k-text-muted)]">
+              Install the Kumiro Streamable HTTP server directly into Cursor or VS Code.
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {cursorDeepLink && (
+            <a
+              href={cursorDeepLink}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-accent-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent)] shadow-[var(--k-shadow-xs)] transition-all hover:bg-[var(--k-accent-soft)]"
+            >
+              <AgentLogo id="cursor" size={14} />
+              <span>Install in Cursor</span>
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </a>
+          )}
+          {vscodeDeepLink && (
+            <a
+              href={vscodeDeepLink}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+            >
+              <AgentLogo id="copilot" size={14} />
+              <span>Install in VS Code</span>
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </a>
+          )}
+        </div>
+      </div>
+
+      <div>
         {loading ? (
           <SkeletonRows rows={4} />
         ) : employees.length === 0 ? (
@@ -606,100 +695,107 @@ export function AgentsPage() {
             description="Add an agent, then paste its one-time join code into your MCP client."
           />
         ) : (
-          <div className="overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)]">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] border-collapse text-left text-[13px]">
-                <thead>
-                  <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
-                    <th className="px-4 py-3">Agent</th>
-                    <th className="px-4 py-3">Status</th>
-                    <th className="px-4 py-3">Sessions</th>
-                    <th className="px-4 py-3 text-right">Controls</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {employees.map((emp) => {
-                    const brandId = resolveAgentBrandId(emp.display_name);
-                    const empSessions = sessions.filter((s) => s.employee_id === emp.id);
-                    const isTripped = emp.status === "tripped";
-                    const avatarStatus = isTripped ? "tripped" : emp.online ? "online" : "idle";
-                    return (
-                      <tr
-                        key={emp.id}
-                        className="border-b border-[var(--k-border)] last:border-b-0"
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {employees.map((emp) => {
+              const brandId = resolveAgentBrandId(emp.display_name);
+              const brandMeta = AGENT_BRANDS[brandId];
+              const empSessions = sessions.filter((s) => s.employee_id === emp.id);
+              const isTripped = emp.status === "tripped";
+              const avatarStatus = isTripped ? "tripped" : emp.online ? "online" : "idle";
+              const deepLink = brandMeta.oneClickDeepLink?.();
+              return (
+                <div
+                  key={emp.id}
+                  className={`flex flex-col justify-between rounded-[18px] border bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] transition-all duration-[var(--k-motion)] hover:shadow-[var(--k-shadow)] ${
+                    isTripped
+                      ? "border-[var(--k-danger-border)]"
+                      : "border-[var(--k-border)] hover:border-[var(--k-accent-border)]"
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenDetail(emp.id)}
+                        className="flex min-w-0 items-center gap-3 text-left transition-colors hover:text-[var(--k-accent)]"
                       >
-                        <td className="px-4 py-3.5">
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenDetail(emp.id)}
-                            className="flex items-center gap-3 text-left hover:text-[var(--k-accent)]"
-                          >
-                            <AgentBadgeAvatar brandId={brandId} size={34} status={avatarStatus} />
-                            <div>
-                              <div className="font-semibold text-[var(--k-text)]">
-                                {emp.display_name}
-                              </div>
-                              <div className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                                {emp.id}
-                              </div>
-                            </div>
-                          </button>
-                        </td>
-                        <td className="px-4 py-3.5">
-                          <Badge
-                            tone={
-                              isTripped
-                                ? "danger"
-                                : emp.status === "suspended"
-                                  ? "warning"
-                                  : emp.online
-                                    ? "success"
-                                    : "neutral"
-                            }
-                          >
-                            {isTripped ? "BREAKER TRIPPED" : emp.status.toUpperCase()}
-                          </Badge>
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-[12px] text-[var(--k-text-secondary)]">
-                          {empSessions.length} active
-                        </td>
-                        <td className="px-4 py-3.5">
-                          <div className="flex items-center justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handleIssueCode(emp)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-                            >
-                              <KeyRound className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                              {t.console.issueJoinCode}
-                            </button>
-                            {isTripped ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleResetBreaker(emp)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)]"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" />
-                                {t.console.resetBreaker}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => void handleSuspend(emp)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--k-danger)]"
-                              >
-                                <ShieldAlert className="h-3.5 w-3.5" />
-                                {t.console.suspend}
-                              </button>
-                            )}
+                        <AgentBadgeAvatar brandId={brandId} size={38} status={avatarStatus} />
+                        <div className="min-w-0">
+                          <div className="truncate text-[14.5px] font-semibold text-[var(--k-text)]">
+                            {emp.display_name}
                           </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          <div className="truncate font-mono text-[11px] text-[var(--k-text-muted)]">
+                            {brandMeta.vendor} · {emp.id}
+                          </div>
+                        </div>
+                      </button>
+
+                      <Badge
+                        tone={
+                          isTripped
+                            ? "danger"
+                            : emp.status === "suspended"
+                              ? "warning"
+                              : emp.online
+                                ? "success"
+                                : "neutral"
+                        }
+                      >
+                        {isTripped && <FinOpsBreakerIcon size={12} />}
+                        {isTripped ? "BREAKER TRIPPED" : emp.status.toUpperCase()}
+                      </Badge>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[11.5px]">
+                      <span className="text-[var(--k-text-muted)]">MCP Sessions</span>
+                      <span className="font-semibold text-[var(--k-text)]">
+                        {empSessions.length} active
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--k-border-subtle)] pt-3.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleIssueCode(emp)}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+                      {t.console.issueJoinCode}
+                    </button>
+                    {isTripped ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleResetBreaker(emp)}
+                        className="inline-flex items-center gap-1 rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {t.console.resetBreaker}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleSuspend(emp)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-danger)]"
+                      >
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        {t.console.suspend}
+                      </button>
+                    )}
+                    {deepLink && (
+                      <a
+                        href={deepLink}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--k-accent)] transition-opacity hover:opacity-90"
+                      >
+                        <AgentLogo id={brandId} size={13} />
+                        1-Click Connect ({brandMeta.name})
+                        <ArrowUpRight className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

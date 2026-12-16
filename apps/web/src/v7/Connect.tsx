@@ -12,10 +12,14 @@ import plane from "./plane.svg";
 const apps = ["Claude", "ChatGPT", "Claude Code", "Codex CLI", "Telegram", "OpenAPI"];
 function Logo({ app }: { app: string }) {
   const icon = app.startsWith("Claude") ? "claude" : "openai-black";
-  return app === "OpenAPI" ? (
-    <i>{"{ }"}</i>
-  ) : (
-    <img src={app === "Telegram" ? plane : `/brand/agents/${icon}.svg`} alt="" />
+  return (
+    <span className="app-badge" aria-hidden="true">
+      {app === "OpenAPI" ? (
+        <i>{"{ }"}</i>
+      ) : (
+        <img src={app === "Telegram" ? plane : `/brand/agents/${icon}.svg`} alt="" />
+      )}
+    </span>
   );
 }
 
@@ -211,7 +215,7 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
               />
             </label>
             {botUrl ? (
-              <a href={botUrl} target="_blank" rel="noreferrer" className="inline">
+              <a href={botUrl} target="_blank" rel="noreferrer" className="inline qr-link">
                 <QRCodeSVG
                   value={botUrl}
                   marginSize={4}

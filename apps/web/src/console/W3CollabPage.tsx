@@ -73,7 +73,8 @@ import {
   type RichArtifactKind,
   type RichArtifactRecord,
 } from "../api/w3";
-import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
+import { CrdtLiveStageIcon, GlassBoxThoughtIcon } from "../shared/kumiro-icons";
+import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
 const COLLAB_CURSOR_PALETTE = [
@@ -1075,6 +1076,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   const [newDocTitle, setNewDocTitle] = useState("");
   const [newDocInitial, setNewDocInitial] = useState("");
   const [creatingDoc, setCreatingDoc] = useState(false);
+  const [createDocOpen, setCreateDocOpen] = useState(false);
   const [syncingDoc, setSyncingDoc] = useState(false);
   const [restoringVer, setRestoringVer] = useState<number | null>(null);
 
@@ -1096,6 +1098,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   const [newArtPrUrl, setNewArtPrUrl] = useState("");
   const [newArtMime, setNewArtMime] = useState("image/png");
   const [creatingArt, setCreatingArt] = useState(false);
+  const [createArtOpen, setCreateArtOpen] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
 
   const [reviewNote, setReviewNote] = useState("");
@@ -1115,6 +1118,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   const [newThreadTaskId, setNewThreadTaskId] = useState("");
   const [newThreadMsg, setNewThreadMsg] = useState("");
   const [creatingThread, setCreatingThread] = useState(false);
+  const [createThreadOpen, setCreateThreadOpen] = useState(false);
   const [replyBody, setReplyBody] = useState("");
   const [replyTaskId, setReplyTaskId] = useState("");
   const [replying, setReplying] = useState(false);
@@ -1418,6 +1422,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       setEditorText(created.plain_text);
       setNewDocTitle("");
       setNewDocInitial("");
+      setCreateDocOpen(false);
       const vers = await listDocVersions(orgId, selectedRoomId, created.id);
       setVersions(vers.items);
       pushToast({ tone: "success", title: "Created CRDT live document" });
@@ -1565,6 +1570,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       setNewArtBody("");
       setNewArtPath("");
       setNewArtPrUrl("");
+      setCreateArtOpen(false);
       pushToast({ tone: "success", title: `Created ${created.kind} artifact` });
     } catch (err) {
       if (isFeatureDisabledError(err)) {
@@ -1740,6 +1746,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       setNewThreadTitle("");
       setNewThreadTaskId("");
       setNewThreadMsg("");
+      setCreateThreadOpen(false);
       pushToast({ tone: "success", title: "Thread created" });
     } catch (err) {
       if (isFeatureDisabledError(err)) {
@@ -1909,23 +1916,28 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
   ];
 
   return (
-    <div translate="no" className="notranslate min-w-0 max-w-full p-4 sm:p-6">
+    <div translate="no" className="notranslate min-w-0 max-w-full space-y-5 p-4 sm:p-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-            Collaboration & Rich Artifacts
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-            Co-edit CRDT documents with live human/agent cursors, review 6 rich artifact formats,
-            summarize room threads, and issue expiring external shares.
-          </p>
+      <div className="flex flex-wrap items-start justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <CrdtLiveStageIcon size={20} />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+              Collaboration & Rich Artifacts
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+              Co-edit CRDT documents with live human/agent cursors, review 6 rich artifact formats,
+              summarize room threads, and issue expiring external shares.
+            </p>
+          </div>
         </div>
 
         <div className="w-full sm:w-auto sm:min-w-[220px]">
           <label
             htmlFor="w3-room-select"
-            className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+            className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
           >
             Target Room
           </label>
@@ -1934,7 +1946,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
             value={selectedRoomId}
             onChange={(e) => handleSelectRoom(e.target.value)}
             disabled={rooms.length === 0}
-            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
           >
             {rooms.length === 0 ? (
               <option value="">No active rooms</option>
@@ -1953,7 +1965,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       <div
         role="tablist"
         aria-label="W3 collaboration modules"
-        className="mt-5 flex flex-wrap gap-2 border-b border-[var(--k-border)] pb-3"
+        className="flex flex-wrap gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
       >
         {TAB_OPTIONS.map((tab) => {
           const selected = activeTab === tab.id;
@@ -1966,13 +1978,13 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               aria-selected={selected}
               aria-controls={`w3-panel-${tab.id}`}
               onClick={() => selectTab(tab.id)}
-              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-[10px] border px-3.5 py-2 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
                 selected
-                  ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                  : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                  ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                  : "border-transparent bg-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
               }`}
             >
-              {tab.id === "doc" && <FileText className="h-4 w-4" aria-hidden="true" />}
+              {tab.id === "doc" && <CrdtLiveStageIcon size={16} />}
               {tab.id === "artifacts" && <Layers className="h-4 w-4" aria-hidden="true" />}
               {tab.id === "threads" && <MessageSquare className="h-4 w-4" aria-hidden="true" />}
               {tab.id === "share" && <Share2 className="h-4 w-4" aria-hidden="true" />}
@@ -1982,70 +1994,34 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
         })}
       </div>
 
-      {/* Panel 1: Live Doc (CRDT) */}
+      {/* Panel 1: Live Doc (CRDT) — Data-First Stage with + New Doc Modal */}
       {activeTab === "doc" && (
         <section
           id="w3-panel-doc"
           role="tabpanel"
           aria-labelledby="w3-tab-doc"
-          className="mt-5 space-y-5"
+          className="space-y-4"
         >
           {docsDisabled ? (
             <FeatureDisabledBanner moduleLabel="Real-Time CRDT Collaboration" />
           ) : (
             <>
-              <form
-                onSubmit={(e) => void handleCreateDoc(e)}
-                className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
-              >
-                <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
-                  New Collaborative Document
-                </h2>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div>
-                    <label
-                      htmlFor="w3-doc-title"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Document Title
-                    </label>
-                    <input
-                      id="w3-doc-title"
-                      type="text"
-                      value={newDocTitle}
-                      onChange={(e) => setNewDocTitle(e.target.value)}
-                      placeholder="Architecture RFC"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="w3-doc-initial"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Initial Content
-                    </label>
-                    <input
-                      id="w3-doc-initial"
-                      type="text"
-                      value={newDocInitial}
-                      onChange={(e) => setNewDocInitial(e.target.value)}
-                      placeholder="Shared specification outline..."
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                    Live CRDT Documents ({docs.length})
+                  </span>
                 </div>
-                <div className="mt-3 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={!selectedRoomId || !newDocTitle.trim() || creatingDoc}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
-                    {creatingDoc ? "Creating…" : "Create Live Doc"}
-                  </button>
-                </div>
-              </form>
+                <button
+                  type="button"
+                  disabled={!selectedRoomId}
+                  onClick={() => setCreateDocOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  New Doc
+                </button>
+              </div>
 
               {docsError && (
                 <div
@@ -2062,16 +2038,27 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               ) : !activeDoc ? (
                 <EmptyState
                   title="No collaborative docs yet"
-                  description="Create a Yjs CRDT document above to co-edit in real time with room agents."
+                  description="Create a Yjs CRDT document to co-edit in real time with room agents."
+                  action={
+                    <button
+                      type="button"
+                      disabled={!selectedRoomId}
+                      onClick={() => setCreateDocOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                    >
+                      <Plus className="h-4 w-4" aria-hidden="true" />
+                      New Doc
+                    </button>
+                  }
                 />
               ) : (
                 <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-                  <div className="min-w-0 space-y-4 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5 lg:col-span-8">
+                  <div className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 lg:col-span-8">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <label
                           htmlFor="w3-doc-select"
-                          className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                          className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                         >
                           Active Document
                         </label>
@@ -2079,7 +2066,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           id="w3-doc-select"
                           value={activeDoc.id}
                           onChange={(e) => void loadDocDetail(e.target.value)}
-                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] font-semibold text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] font-semibold text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                         >
                           {docs.map((doc) => (
                             <option key={doc.id} value={doc.id}>
@@ -2097,13 +2084,13 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                     {/* Live Human/Agent Awareness Cursors */}
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-[var(--k-text-muted)] uppercase">
+                        <span className="font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase">
                           Live Awareness Cursors ({activeDoc.cursors.length})
                         </span>
                         <button
                           type="button"
                           onClick={() => void handleBroadcastCursor()}
-                          className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                          className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
                         >
                           Broadcast Cursor
                         </button>
@@ -2117,7 +2104,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           activeDoc.cursors.map((cursor, idx) => (
                             <div
                               key={`${cursor.actor_type}-${cursor.actor_id}`}
-                              className="inline-flex items-center gap-2 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1 text-[12px]"
+                              className="inline-flex items-center gap-2 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1 text-[12px] shadow-[var(--k-shadow-xs)]"
                             >
                               <span
                                 className="h-2.5 w-2.5 shrink-0 rounded-full"
@@ -2153,16 +2140,16 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                     <div>
                       <label
                         htmlFor="w3-doc-editor"
-                        className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                       >
                         CRDT Document Content
                       </label>
                       <textarea
                         id="w3-doc-editor"
-                        rows={8}
+                        rows={10}
                         value={editorText}
                         onChange={(e) => setEditorText(e.target.value)}
-                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[13px] leading-relaxed text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3.5 font-mono text-[13px] leading-relaxed text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                       />
                     </div>
 
@@ -2174,7 +2161,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                         type="button"
                         disabled={syncingDoc}
                         onClick={() => void handleSyncDoc()}
-                        className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                        className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                         {syncingDoc ? "Syncing…" : "Save / Sync Update"}
@@ -2183,8 +2170,8 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                   </div>
 
                   {/* Version History */}
-                  <div className="min-w-0 space-y-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5 lg:col-span-4">
-                    <h3 className="font-mono text-[11.5px] tracking-wider text-[var(--k-text-muted)] uppercase">
+                  <div className="min-w-0 space-y-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 lg:col-span-4">
+                    <h3 className="font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
                       Version History ({versions.length})
                     </h3>
                     {versions.length === 0 ? (
@@ -2196,10 +2183,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                         {versions.map((snap) => (
                           <div
                             key={snap.id}
-                            className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3"
+                            className="rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] p-3"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge tone="accent">{`v${snap.version}`}</Badge>
                                 <Badge tone="neutral">{snap.actor_type}</Badge>
                                 {snap.restored_from_version !== null && (
@@ -2212,7 +2199,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                                 type="button"
                                 disabled={restoringVer !== null}
                                 onClick={() => void handleRestoreVersion(snap.version)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-50"
                               >
                                 <RotateCcw className="h-3 w-3" aria-hidden="true" />
                                 Restore
@@ -2221,7 +2208,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                             <p className="mt-1.5 mb-0 line-clamp-2 font-mono text-[11.5px] text-[var(--k-text-secondary)]">
                               {snap.plain_text || "(empty)"}
                             </p>
-                            <div className="mt-1 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                            <div className="mt-1 break-all font-mono text-[10.5px] text-[var(--k-text-muted)]">
                               {snap.actor_id} · {snap.created_at}
                             </div>
                           </div>
@@ -2236,162 +2223,28 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
         </section>
       )}
 
-      {/* Panel 2: Rich Artifacts & Review */}
+      {/* Panel 2: Rich Artifacts & Review — Data-First Workspace with + New Artifact Modal */}
       {activeTab === "artifacts" && (
         <section
           id="w3-panel-artifacts"
           role="tabpanel"
           aria-labelledby="w3-tab-artifacts"
-          className="mt-5 space-y-5"
+          className="space-y-4"
         >
           {artDisabled ? (
             <FeatureDisabledBanner moduleLabel="Rich Artifacts & Review Workflow" />
           ) : (
             <>
-              <form
-                onSubmit={(e) => void handleCreateArtifact(e)}
-                className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
-              >
-                <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
-                  Create Rich Artifact
-                </h2>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <div>
-                    <label
-                      htmlFor="w3-art-kind"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Artifact Type
-                    </label>
-                    <select
-                      id="w3-art-kind"
-                      value={newArtKind}
-                      onChange={(e) => setNewArtKind(e.target.value as RichArtifactKind)}
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    >
-                      {ARTIFACT_KINDS.map((k) => (
-                        <option key={k.id} value={k.id}>
-                          {k.id} ({k.label})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="md:col-span-2">
-                    <label
-                      htmlFor="w3-art-title"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Artifact Title
-                    </label>
-                    <input
-                      id="w3-art-title"
-                      type="text"
-                      value={newArtTitle}
-                      onChange={(e) => setNewArtTitle(e.target.value)}
-                      placeholder="Release Readiness Checklist"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-
-                  {(newArtKind === "code" || newArtKind === "media") && (
-                    <div>
-                      <label
-                        htmlFor="w3-art-filepath"
-                        className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                      >
-                        {newArtKind === "code" ? "File Path" : "Filename"}
-                      </label>
-                      <input
-                        id="w3-art-filepath"
-                        type="text"
-                        value={newArtPath}
-                        onChange={(e) => setNewArtPath(e.target.value)}
-                        placeholder={
-                          newArtKind === "code" ? "src/worker.ts" : "topology-diagram.png"
-                        }
-                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                      />
-                    </div>
-                  )}
-
-                  {newArtKind === "code" && (
-                    <div className="md:col-span-2">
-                      <label
-                        htmlFor="w3-art-pr-url"
-                        className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                      >
-                        Linked PR URL
-                      </label>
-                      <input
-                        id="w3-art-pr-url"
-                        type="url"
-                        value={newArtPrUrl}
-                        onChange={(e) => setNewArtPrUrl(e.target.value)}
-                        placeholder="https://github.com/kumiro-example/repo/pull/42"
-                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                      />
-                    </div>
-                  )}
-
-                  {newArtKind === "media" && (
-                    <div className="md:col-span-2">
-                      <label
-                        htmlFor="w3-art-mime"
-                        className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                      >
-                        MIME Type
-                      </label>
-                      <input
-                        id="w3-art-mime"
-                        type="text"
-                        value={newArtMime}
-                        onChange={(e) => setNewArtMime(e.target.value)}
-                        placeholder="image/png"
-                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                      />
-                    </div>
-                  )}
-
-                  <div className="md:col-span-3">
-                    <label
-                      htmlFor="w3-art-body"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Artifact Content / Diff / JSON Payload
-                    </label>
-                    <textarea
-                      id="w3-art-body"
-                      rows={2}
-                      value={newArtBody}
-                      onChange={(e) => setNewArtBody(e.target.value)}
-                      placeholder="Optional markdown, unified diff, or structured JSON..."
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-                </div>
-                <div className="mt-3 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={!selectedRoomId || !newArtTitle.trim() || creatingArt}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
-                    {creatingArt ? "Creating…" : "Create Artifact"}
-                  </button>
-                </div>
-              </form>
-
-              {/* Kind Filter Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Kind Filter Bar + Primary + New Artifact CTA */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 shadow-[var(--k-shadow-xs)]">
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
                     onClick={() => setKindFilter("all")}
-                    className={`rounded-lg border px-3 py-1.5 font-mono text-[11.5px] ${
+                    className={`rounded-[9px] border px-3 py-1.5 font-mono text-[11.5px] font-medium transition-colors ${
                       kindFilter === "all"
                         ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                        : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)]"
+                        : "border-transparent bg-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                     }`}
                   >
                     All ({artifacts.length})
@@ -2401,16 +2254,25 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                       key={k.id}
                       type="button"
                       onClick={() => setKindFilter(k.id)}
-                      className={`rounded-lg border px-3 py-1.5 font-mono text-[11.5px] ${
+                      className={`rounded-[9px] border px-3 py-1.5 font-mono text-[11.5px] font-medium transition-colors ${
                         kindFilter === k.id
                           ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                          : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)]"
+                          : "border-transparent bg-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                       }`}
                     >
                       {k.label}
                     </button>
                   ))}
                 </div>
+                <button
+                  type="button"
+                  disabled={!selectedRoomId}
+                  onClick={() => setCreateArtOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  New Artifact
+                </button>
               </div>
 
               {artError && (
@@ -2428,7 +2290,18 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               ) : filteredArtifacts.length === 0 ? (
                 <EmptyState
                   title="No rich artifacts found"
-                  description="Create a doc, board, code diff, canvas, media, or sheet artifact above."
+                  description="Create a doc, board, code diff, canvas, media, or sheet artifact."
+                  action={
+                    <button
+                      type="button"
+                      disabled={!selectedRoomId}
+                      onClick={() => setCreateArtOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                    >
+                      <Plus className="h-4 w-4" aria-hidden="true" />
+                      New Artifact
+                    </button>
+                  }
                 />
               ) : (
                 <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -2447,10 +2320,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                             setShareArtifactRoomId(selectedRoomId);
                             void loadArtifactDetail(art.id);
                           }}
-                          className={`flex w-full flex-col gap-1.5 rounded-2xl border p-3.5 text-left transition-colors ${
+                          className={`flex w-full flex-col gap-1.5 rounded-[16px] border p-3.5 text-left transition-all duration-[var(--k-motion-fast)] ${
                             isSelected
-                              ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]"
-                              : "border-[var(--k-border)] bg-[var(--k-surface)] hover:border-[var(--k-border-strong)]"
+                              ? "border-[var(--k-accent)] bg-[var(--k-surface)] shadow-[var(--k-shadow)] ring-1 ring-[var(--k-accent-border)]"
+                              : "border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-border-strong)]"
                           }`}
                         >
                           <div className="flex w-full items-center justify-between gap-2">
@@ -2478,7 +2351,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
 
                   {/* Active Artifact Detail, Review Workflow, and Comments */}
                   {activeArtifact && (
-                    <div className="min-w-0 space-y-4 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5 lg:col-span-8">
+                    <div className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 lg:col-span-8">
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
@@ -2759,86 +2632,35 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
         </section>
       )}
 
-      {/* Panel 3: Threads */}
+      {/* Panel 3: Threads — Data-First Threads Stage with + New Thread Modal */}
       {activeTab === "threads" && (
         <section
           id="w3-panel-threads"
           role="tabpanel"
           aria-labelledby="w3-tab-threads"
-          className="mt-5 space-y-5"
+          className="space-y-4"
         >
           {threadsDisabled ? (
             <FeatureDisabledBanner moduleLabel="Message Threads & Summarization" />
           ) : (
             <>
-              <form
-                onSubmit={(e) => void handleCreateThread(e)}
-                className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
-              >
-                <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
-                  Start Discussion Thread
-                </h2>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div>
-                    <label
-                      htmlFor="w3-thread-title"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Thread Title
-                    </label>
-                    <input
-                      id="w3-thread-title"
-                      type="text"
-                      value={newThreadTitle}
-                      onChange={(e) => setNewThreadTitle(e.target.value)}
-                      placeholder="Rollout checklist & CRDT edge cases"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="w3-thread-task-id"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Linked Task ID (optional)
-                    </label>
-                    <input
-                      id="w3-thread-task-id"
-                      type="text"
-                      value={newThreadTaskId}
-                      onChange={(e) => setNewThreadTaskId(e.target.value)}
-                      placeholder="task_00000000000000000000000000000001"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-                  <div className="md:col-span-2">
-                    <label
-                      htmlFor="w3-thread-initial-msg"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Opening Message (optional)
-                    </label>
-                    <input
-                      id="w3-thread-initial-msg"
-                      type="text"
-                      value={newThreadMsg}
-                      onChange={(e) => setNewThreadMsg(e.target.value)}
-                      placeholder="Kick off review on PR #42 and linked migration tasks."
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <GlassBoxThoughtIcon size={16} className="text-[var(--k-accent)]" />
+                  <span className="font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                    Room Threads ({threads.length})
+                  </span>
                 </div>
-                <div className="mt-3 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={!selectedRoomId || !newThreadTitle.trim() || creatingThread}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Plus className="h-4 w-4" aria-hidden="true" />
-                    {creatingThread ? "Creating…" : "Create Thread"}
-                  </button>
-                </div>
-              </form>
+                <button
+                  type="button"
+                  disabled={!selectedRoomId}
+                  onClick={() => setCreateThreadOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  New Thread
+                </button>
+              </div>
 
               {threadsError && (
                 <div
@@ -2855,7 +2677,18 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               ) : threads.length === 0 ? (
                 <EmptyState
                   title="No threads in this room"
-                  description="Start a threaded discussion above to coordinate tasks and summarize decisions."
+                  description="Start a threaded discussion to coordinate tasks and summarize decisions."
+                  action={
+                    <button
+                      type="button"
+                      disabled={!selectedRoomId}
+                      onClick={() => setCreateThreadOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                    >
+                      <Plus className="h-4 w-4" aria-hidden="true" />
+                      New Thread
+                    </button>
+                  }
                 />
               ) : (
                 <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -2867,10 +2700,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                           key={thr.id}
                           type="button"
                           onClick={() => void loadThreadDetail(thr.id)}
-                          className={`flex w-full flex-col gap-1.5 rounded-2xl border p-3.5 text-left transition-colors ${
+                          className={`flex w-full flex-col gap-1.5 rounded-[16px] border p-3.5 text-left transition-all duration-[var(--k-motion-fast)] ${
                             selected
-                              ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]"
-                              : "border-[var(--k-border)] bg-[var(--k-surface)] hover:border-[var(--k-border-strong)]"
+                              ? "border-[var(--k-accent)] bg-[var(--k-surface)] shadow-[var(--k-shadow)] ring-1 ring-[var(--k-accent-border)]"
+                              : "border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-border-strong)]"
                           }`}
                         >
                           <div className="flex w-full items-center justify-between gap-2">
@@ -2891,7 +2724,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                   </div>
 
                   {activeThread && (
-                    <div className="min-w-0 space-y-4 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5 lg:col-span-8">
+                    <div className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 lg:col-span-8">
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="min-w-0">
                           <h3 className="m-0 text-[16px] font-semibold text-[var(--k-text)]">
@@ -3028,7 +2861,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
           id="w3-panel-share"
           role="tabpanel"
           aria-labelledby="w3-tab-share"
-          className="mt-5 space-y-5"
+          className="space-y-5"
         >
           {shareDisabled ? (
             <FeatureDisabledBanner moduleLabel="External Shares & Exports" />
@@ -3040,12 +2873,12 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
           ) : (
             <>
               {/* Export & Target Selector Card */}
-              <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
+              <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
                 <div className="flex flex-wrap items-end justify-between gap-4">
                   <div className="min-w-0 flex-1 sm:max-w-sm">
                     <label
                       htmlFor="w3-share-artifact-select"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                      className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                     >
                       Target Artifact
                     </label>
@@ -3056,7 +2889,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                         setShareArtifactId(e.target.value);
                         setShareArtifactRoomId(selectedRoomId);
                       }}
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     >
                       {artifacts.map((art) => (
                         <option key={art.id} value={art.id}>
@@ -3072,7 +2905,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                         key={btn.format}
                         type="button"
                         onClick={() => void handleExportArtifact(btn.format)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
                       >
                         <Download
                           className="h-3.5 w-3.5 text-[var(--k-accent)]"
@@ -3085,84 +2918,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                 </div>
               </div>
 
-              {/* Create Share Form */}
-              <form
-                onSubmit={(e) => void handleCreateShare(e)}
-                className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
-              >
-                <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
-                  Create Expiring External Share
-                </h2>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <div>
-                    <label
-                      htmlFor="w3-share-ttl"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Expiration (TTL)
-                    </label>
-                    <select
-                      id="w3-share-ttl"
-                      value={shareTtl}
-                      onChange={(e) => setShareTtl(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    >
-                      <option value="3600">1 hour (3600s)</option>
-                      <option value="86400">24 hours (86400s)</option>
-                      <option value="604800">7 days (604800s)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="w3-share-password"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Password (optional)
-                    </label>
-                    <input
-                      id="w3-share-password"
-                      type="password"
-                      value={sharePassword}
-                      onChange={(e) => setSharePassword(e.target.value)}
-                      placeholder="Optional access passphrase"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-
-                  <div className="flex items-end pb-1.5">
-                    <label
-                      htmlFor="w3-share-allow-export"
-                      className="inline-flex cursor-pointer items-center gap-2 text-[13px] text-[var(--k-text)]"
-                    >
-                      <input
-                        id="w3-share-allow-export"
-                        type="checkbox"
-                        checked={shareAllowExport}
-                        onChange={(e) => setShareAllowExport(e.target.checked)}
-                        className="h-4 w-4 accent-[var(--k-accent)]"
-                      />
-                      <span>Allow public PDF/MD/ZIP export</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="mt-3 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={creatingShare}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Share2 className="h-4 w-4" aria-hidden="true" />
-                    {creatingShare ? "Generating…" : "Create Share Link"}
-                  </button>
-                </div>
-              </form>
-
               {latestCreatedShare?.share_path && (
                 <div
                   role="status"
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-4 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-4 py-3 shadow-[var(--k-shadow-xs)]"
                 >
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-[var(--k-text)]">
@@ -3175,7 +2934,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                   <button
                     type="button"
                     onClick={() => void copySharePath(latestCreatedShare.share_path!)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)]"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-surface)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--k-text)]"
                   >
                     <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                     Copy Share Path
@@ -3193,82 +2952,445 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                 </div>
               )}
 
-              {shareLoading ? (
-                <SkeletonRows rows={2} />
-              ) : shares.length === 0 ? (
-                <EmptyState
-                  title="No external shares yet"
-                  description="Create an expiring share link above to grant read-only access outside the workspace."
-                />
-              ) : (
-                <div className="space-y-3">
-                  {shares.map((shr) => {
-                    const expired = isShareExpired(shr);
-                    return (
-                      <div
-                        key={shr.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono text-[12.5px] font-semibold text-[var(--k-text)]">
-                              {shr.id}
-                            </span>
-                            <Badge
-                              tone={shr.revoked_at ? "danger" : expired ? "warning" : "success"}
-                            >
-                              {shr.revoked_at ? "Revoked" : expired ? "Expired" : "Active"}
-                            </Badge>
-                            {shr.has_password && (
-                              <Badge tone="violet">
-                                <Lock className="h-3 w-3" aria-hidden="true" />
-                                Protected
-                              </Badge>
-                            )}
-                            <Badge tone="neutral">
-                              {shr.allow_export ? "Exportable" : "View only"}
-                            </Badge>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                            <span>expires: {shr.expires_at}</span>
-                            <span>views: {shr.view_count}</span>
-                            {shr.share_path && (
-                              <span className="break-all">{resolveShareUrl(shr.share_path)}</span>
-                            )}
-                          </div>
-                        </div>
+              <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+                {/* Active External Shares FIRST */}
+                <div className="min-w-0 space-y-3 xl:col-span-7">
+                  <div className="font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                    Active External Shares ({shares.length})
+                  </div>
+                  {shareLoading ? (
+                    <SkeletonRows rows={2} />
+                  ) : shares.length === 0 ? (
+                    <EmptyState
+                      title="No external shares yet"
+                      description="Create an expiring share link in the side panel to grant read-only access outside the workspace."
+                    />
+                  ) : (
+                    <div className="space-y-3">
+                      {shares.map((shr) => {
+                        const expired = isShareExpired(shr);
+                        return (
+                          <div
+                            key={shr.id}
+                            className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)]"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-[12.5px] font-semibold text-[var(--k-text)]">
+                                  {shr.id}
+                                </span>
+                                <Badge
+                                  tone={shr.revoked_at ? "danger" : expired ? "warning" : "success"}
+                                >
+                                  {shr.revoked_at ? "Revoked" : expired ? "Expired" : "Active"}
+                                </Badge>
+                                {shr.has_password && (
+                                  <Badge tone="violet">
+                                    <Lock className="h-3 w-3" aria-hidden="true" />
+                                    Protected
+                                  </Badge>
+                                )}
+                                <Badge tone="neutral">
+                                  {shr.allow_export ? "Exportable" : "View only"}
+                                </Badge>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                                <span>expires: {shr.expires_at}</span>
+                                <span>views: {shr.view_count}</span>
+                                {shr.share_path && (
+                                  <span className="break-all">
+                                    {resolveShareUrl(shr.share_path)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          {shr.share_path && (
-                            <button
-                              type="button"
-                              onClick={() => void copySharePath(shr.share_path!)}
-                              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-                            >
-                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                              Copy
-                            </button>
-                          )}
-                          {!shr.revoked_at && !expired && (
-                            <button
-                              type="button"
-                              onClick={() => void handleRevokeShare(shr.id)}
-                              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)] hover:opacity-90"
-                            >
-                              <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
-                              Revoke
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                            <div className="flex flex-wrap items-center gap-2">
+                              {shr.share_path && (
+                                <button
+                                  type="button"
+                                  onClick={() => void copySharePath(shr.share_path!)}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                                >
+                                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Copy
+                                </button>
+                              )}
+                              {!shr.revoked_at && !expired && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRevokeShare(shr.id)}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-danger)] hover:opacity-90"
+                                >
+                                  <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Revoke
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
+
+                {/* Right Sticky Create Share Form */}
+                <form
+                  onSubmit={(e) => void handleCreateShare(e)}
+                  className="min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-5"
+                >
+                  <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                    Create Expiring External Share
+                  </h2>
+                  <div className="mt-3.5 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="w3-share-ttl"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Expiration (TTL)
+                      </label>
+                      <select
+                        id="w3-share-ttl"
+                        value={shareTtl}
+                        onChange={(e) => setShareTtl(e.target.value)}
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      >
+                        <option value="3600">1 hour (3600s)</option>
+                        <option value="86400">24 hours (86400s)</option>
+                        <option value="604800">7 days (604800s)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="w3-share-password"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Password (optional)
+                      </label>
+                      <input
+                        id="w3-share-password"
+                        type="password"
+                        value={sharePassword}
+                        onChange={(e) => setSharePassword(e.target.value)}
+                        placeholder="Optional access passphrase"
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <label
+                      htmlFor="w3-share-allow-export"
+                      className="inline-flex cursor-pointer items-center gap-2 pt-1 text-[13px] text-[var(--k-text)]"
+                    >
+                      <input
+                        id="w3-share-allow-export"
+                        type="checkbox"
+                        checked={shareAllowExport}
+                        onChange={(e) => setShareAllowExport(e.target.checked)}
+                        className="h-4 w-4 accent-[var(--k-accent)]"
+                      />
+                      <span>Allow public PDF/MD/ZIP export</span>
+                    </label>
+                  </div>
+
+                  <div className="mt-4 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={creatingShare}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2.5 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50 sm:w-auto"
+                    >
+                      <Share2 className="h-4 w-4" aria-hidden="true" />
+                      {creatingShare ? "Generating…" : "Create Share Link"}
+                    </button>
+                  </div>
+                </form>
+              </div>
             </>
           )}
         </section>
       )}
+
+      {/* Modal 1: Create Live CRDT Doc */}
+      <Modal
+        open={createDocOpen}
+        onClose={() => setCreateDocOpen(false)}
+        title="New Collaborative Document"
+        subtitle="Create a Yjs CRDT document with live human and agent awareness cursors."
+      >
+        <form onSubmit={(e) => void handleCreateDoc(e)} className="space-y-4">
+          <div>
+            <label
+              htmlFor="w3-doc-title"
+              className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+            >
+              Document Title
+            </label>
+            <input
+              id="w3-doc-title"
+              type="text"
+              required
+              value={newDocTitle}
+              onChange={(e) => setNewDocTitle(e.target.value)}
+              placeholder="Architecture RFC"
+              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="w3-doc-initial"
+              className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+            >
+              Initial Content
+            </label>
+            <textarea
+              id="w3-doc-initial"
+              rows={4}
+              value={newDocInitial}
+              onChange={(e) => setNewDocInitial(e.target.value)}
+              placeholder="Shared specification outline..."
+              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCreateDocOpen(false)}
+              className="rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!selectedRoomId || !newDocTitle.trim() || creatingDoc}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              {creatingDoc ? "Creating…" : "Create Live Doc"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Modal 2: Create Rich Artifact */}
+      <Modal
+        open={createArtOpen}
+        onClose={() => setCreateArtOpen(false)}
+        title="Create Rich Artifact"
+        subtitle="Add a doc, board, code diff, canvas, media, or spreadsheet artifact to this room."
+        maxWidth="max-w-xl"
+      >
+        <form onSubmit={(e) => void handleCreateArtifact(e)} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label
+                htmlFor="w3-art-kind"
+                className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+              >
+                Artifact Type
+              </label>
+              <select
+                id="w3-art-kind"
+                value={newArtKind}
+                onChange={(e) => setNewArtKind(e.target.value as RichArtifactKind)}
+                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+              >
+                {ARTIFACT_KINDS.map((k) => (
+                  <option key={k.id} value={k.id}>
+                    {k.id} ({k.label})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label
+                htmlFor="w3-art-title"
+                className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+              >
+                Artifact Title
+              </label>
+              <input
+                id="w3-art-title"
+                type="text"
+                required
+                value={newArtTitle}
+                onChange={(e) => setNewArtTitle(e.target.value)}
+                placeholder="Release Readiness Checklist"
+                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+              />
+            </div>
+
+            {(newArtKind === "code" || newArtKind === "media") && (
+              <div>
+                <label
+                  htmlFor="w3-art-filepath"
+                  className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                >
+                  {newArtKind === "code" ? "File Path" : "Filename"}
+                </label>
+                <input
+                  id="w3-art-filepath"
+                  type="text"
+                  value={newArtPath}
+                  onChange={(e) => setNewArtPath(e.target.value)}
+                  placeholder={newArtKind === "code" ? "src/worker.ts" : "topology-diagram.png"}
+                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                />
+              </div>
+            )}
+
+            {newArtKind === "code" && (
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="w3-art-pr-url"
+                  className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                >
+                  Linked PR URL
+                </label>
+                <input
+                  id="w3-art-pr-url"
+                  type="url"
+                  value={newArtPrUrl}
+                  onChange={(e) => setNewArtPrUrl(e.target.value)}
+                  placeholder="https://github.com/kumiro-example/repo/pull/42"
+                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                />
+              </div>
+            )}
+
+            {newArtKind === "media" && (
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="w3-art-mime"
+                  className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                >
+                  MIME Type
+                </label>
+                <input
+                  id="w3-art-mime"
+                  type="text"
+                  value={newArtMime}
+                  onChange={(e) => setNewArtMime(e.target.value)}
+                  placeholder="image/png"
+                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                />
+              </div>
+            )}
+
+            <div className="sm:col-span-3">
+              <label
+                htmlFor="w3-art-body"
+                className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+              >
+                Artifact Content / Diff / JSON Payload
+              </label>
+              <textarea
+                id="w3-art-body"
+                rows={4}
+                value={newArtBody}
+                onChange={(e) => setNewArtBody(e.target.value)}
+                placeholder="Optional markdown, unified diff, or structured JSON..."
+                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCreateArtOpen(false)}
+              className="rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!selectedRoomId || !newArtTitle.trim() || creatingArt}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              {creatingArt ? "Creating…" : "Create Artifact"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Modal 3: Start Discussion Thread */}
+      <Modal
+        open={createThreadOpen}
+        onClose={() => setCreateThreadOpen(false)}
+        title="Start Discussion Thread"
+        subtitle="Open a task-linked thread for humans and room agents."
+      >
+        <form onSubmit={(e) => void handleCreateThread(e)} className="space-y-4">
+          <div>
+            <label
+              htmlFor="w3-thread-title"
+              className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+            >
+              Thread Title
+            </label>
+            <input
+              id="w3-thread-title"
+              type="text"
+              required
+              value={newThreadTitle}
+              onChange={(e) => setNewThreadTitle(e.target.value)}
+              placeholder="Rollout checklist & CRDT edge cases"
+              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="w3-thread-task-id"
+              className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+            >
+              Linked Task ID (optional)
+            </label>
+            <input
+              id="w3-thread-task-id"
+              type="text"
+              value={newThreadTaskId}
+              onChange={(e) => setNewThreadTaskId(e.target.value)}
+              placeholder="task_00000000000000000000000000000001"
+              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="w3-thread-initial-msg"
+              className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+            >
+              Opening Message (optional)
+            </label>
+            <textarea
+              id="w3-thread-initial-msg"
+              rows={3}
+              value={newThreadMsg}
+              onChange={(e) => setNewThreadMsg(e.target.value)}
+              placeholder="Kick off review on PR #42 and linked migration tasks."
+              className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCreateThreadOpen(false)}
+              className="rounded-xl px-4 py-2 text-[13px] text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!selectedRoomId || !newThreadTitle.trim() || creatingThread}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              {creatingThread ? "Creating…" : "Create Thread"}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

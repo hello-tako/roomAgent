@@ -54,14 +54,20 @@ function Entry({ base, user, item, first }: Props & { item: Item; first: boolean
   const [open, toggle] = useState(first);
   const t = useText();
   return (
-    <details open={open} onToggle={(e) => toggle(e.currentTarget.open)}>
+    <details className="artifact-entry" open={open} onToggle={(e) => toggle(e.currentTarget.open)}>
       <summary>
-        {item.title} ·{" "}
-        {item.canonical_version
-          ? `${t("Bản", "Version")} ${item.canonical_version}`
-          : t("Bản nháp", "Draft")}
+        <span className="artifact-title">{item.title}</span>
+        <span className="artifact-ver">
+          {item.canonical_version
+            ? `${t("Bản", "Version")} ${item.canonical_version}`
+            : t("Bản nháp", "Draft")}
+        </span>
       </summary>
-      {open && <Document item={item} base={base} user={user} />}
+      {open && (
+        <div className="artifact-body">
+          <Document item={item} base={base} user={user} />
+        </div>
+      )}
     </details>
   );
 }
@@ -85,15 +91,17 @@ function Document({ base, user, item }: Props & { item: Item }) {
   const version = a.versions.find((v) => v.version === n);
   return (
     <>
-      <small>{t("Bản đang sửa", "Working draft")}</small>
+      <small className="artifact-label">{t("Bản đang sửa", "Working draft")}</small>
       {a.regions.map((r) => (
         <p key={r.id}>{r.text}</p>
       ))}
       {a.proposals
         .filter((p) => p.status === "pending")
         .map((p) => (
-          <div key={p.id} className="review">
-            <del>{p.before}</del> <ins>{p.after}</ins>
+          <div key={p.id} className="review proposal-card">
+            <div className="diff-well">
+              <del>{p.before}</del> <ins>{p.after}</ins>
+            </div>
             <div className="decisions">
               {["accept", "reject"].map((decision) => (
                 <button

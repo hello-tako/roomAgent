@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   GitBranch,
   Hash,
   Loader2,
@@ -12,11 +13,12 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
 import {
   addRoomMember,
+  ApiError,
   createOAuthWorkspace,
   createRoom,
-  ApiError,
   errorText,
   getSession,
   issueAgentJoinCode,
@@ -31,23 +33,40 @@ import {
 import {
   AGENT_BRAND_LIST,
   AGENT_BRANDS,
+  AgentBadgeAvatar,
   AgentLogo,
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
-import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
+import {
+  CloudWorktreeIcon,
+  ConvergenceRoomIcon,
+  OrchestratorNodeIcon,
+  PackIcon,
+  ProtocolMcpIcon,
+  ZeroTrustHitlIcon,
+} from "../shared/kumiro-icons";
 import { Badge, useToast } from "../shared/ui";
 
 const CONFETTI_COLORS = [
-  tokens.indigo,
-  tokens.coral,
+  tokens.cobalt,
+  tokens.cyanPrism,
   themes.light.success,
-  themes.light.warning,
+  themes.light.violet,
   agentPalette.gemini.accent,
   agentPalette.claude.accent,
 ];
+
+const ROOM_PRESETS = [
+  { slug: "backend-core", pack: "dev" },
+  { slug: "checkout-web", pack: "commerce" },
+  { slug: "release-ops", pack: "ops" },
+  { slug: "infra-edge", pack: "agency" },
+] as const;
+
+const STEP_LABELS = ["Workspace", "First Room", "Connect Agent", "GitHub App"] as const;
 
 function ConfettiBurst() {
   return (
@@ -55,7 +74,7 @@ function ConfettiBurst() {
       {Array.from({ length: 28 }).map((_, i) => (
         <span
           key={i}
-          className="k-confetti-piece"
+          className="k-confetti-piece absolute top-0 h-2.5 w-2 rounded-xs"
           style={{
             left: `${(i * 3.7) % 100}%`,
             backgroundColor: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
@@ -309,9 +328,17 @@ export function OnboardingPage() {
     }
   };
 
+  const selectedBrand = AGENT_BRANDS[selectedAgent];
   const snippet = joinCode
-    ? AGENT_BRANDS[selectedAgent].mcpSnippet(joinCode, roomName)
+    ? selectedBrand.mcpSnippet(joinCode, roomName)
     : "Issuing a one-time join code…";
+  const oneClickDeepLink = selectedBrand.oneClickDeepLink?.(roomId ?? undefined);
+  const deepLinkLabel =
+    selectedAgent === "cursor"
+      ? "Open in Cursor"
+      : selectedAgent === "copilot"
+        ? "Install in VS Code"
+        : `Open in ${selectedBrand.name}`;
 
   const copyCommand = () => {
     void navigator.clipboard?.writeText(snippet);
@@ -320,230 +347,328 @@ export function OnboardingPage() {
   };
 
   return (
-    <div className="k-mesh-bg flex min-h-screen flex-col justify-between px-4 py-6 sm:px-6">
+    <div className="k-mesh-bg relative flex min-h-screen flex-col justify-between overflow-x-clip bg-[var(--k-bg)] px-4 py-6 sm:px-6">
+      <div
+        aria-hidden="true"
+        className="k-grid-bg pointer-events-none absolute inset-0 opacity-65"
+      />
       {showConfetti && <ConfettiBurst />}
 
-      <div className="mx-auto flex w-full max-w-[960px] items-center justify-between">
+      <header className="relative z-10 mx-auto flex w-full max-w-[960px] items-center justify-between gap-3">
         <KumiroWordmark size={26} />
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
           <Badge tone="accent">
             {t.onboarding.stepOf} {step} / 4
           </Badge>
           <LanguageSwitcher compact />
         </div>
-      </div>
+      </header>
 
-      <div className="mx-auto my-8 w-full max-w-[660px]">
-        {/* Progress bar */}
-        <div className="mb-6 grid grid-cols-4 gap-2">
-          {[1, 2, 3, 4].map((n) => (
+      <main className="relative z-10 mx-auto my-8 w-full max-w-[680px]">
+        {/* Optical Step Progress Rail */}
+        <div className="mb-6 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface-glass)] p-3 shadow-[var(--k-shadow-xs)] backdrop-blur-md">
+          <div className="mb-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--k-bg-tonal)]">
             <div
-              key={n}
-              className={`h-1.5 rounded-full transition-colors ${
-                n <= step ? "bg-[var(--k-accent)]" : "bg-[var(--k-border)]"
-              }`}
+              className="h-full rounded-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism))] transition-all duration-300"
+              style={{ width: `${(step / 4) * 100}%` }}
             />
-          ))}
+          </div>
+          <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {STEP_LABELS.map((label, idx) => {
+              const num = (idx + 1) as 1 | 2 | 3 | 4;
+              const active = num === step;
+              const done = num < step;
+              return (
+                <li
+                  key={label}
+                  className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+                    active
+                      ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                      : done
+                        ? "text-[var(--k-text)]"
+                        : "text-[var(--k-text-muted)]"
+                  }`}
+                >
+                  <span
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[10.5px] font-semibold ${
+                      active
+                        ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
+                        : done
+                          ? "bg-[var(--k-success-soft)] text-[var(--k-success)]"
+                          : "border border-[var(--k-border-strong)] text-[var(--k-text-muted)]"
+                    }`}
+                  >
+                    {done ? <Check className="h-3 w-3" /> : num}
+                  </span>
+                  <span className="truncate">{label}</span>
+                </li>
+              );
+            })}
+          </ol>
         </div>
 
         {error && (
           <div
             role="alert"
-            className="mb-4 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+            className="mb-4 rounded-2xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-3 text-[12.5px] text-[var(--k-danger)] shadow-[var(--k-shadow-xs)]"
           >
             {error}
           </div>
         )}
 
-        <div className="rounded-[24px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-modal)] sm:p-8">
-          {/* Step 1: Workspace */}
-          {step === 1 && (
-            <div>
-              <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                {t.onboarding.step1Title}
-              </h1>
-              <p className="mt-1.5 text-[14px] text-[var(--k-text-muted)]">
-                {t.onboarding.step1Sub}
-              </p>
+        <div className="overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]">
+          <div
+            aria-hidden="true"
+            className="h-1 w-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism),var(--k-violet))]"
+          />
 
-              <div className="mt-6 space-y-4">
-                <div>
-                  <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                    {t.onboarding.workspaceName}
-                  </label>
-                  <input
-                    type="text"
-                    value={workspaceName}
-                    placeholder="Acme Engineering"
-                    maxLength={80}
-                    onChange={(e) => handleWorkspaceNameChange(e.target.value)}
-                    className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                  />
+          <div className="p-6 sm:p-8">
+            {/* Step 1: Workspace */}
+            {step === 1 && (
+              <div>
+                <div className="mb-4 inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                  <ConvergenceRoomIcon size={22} />
                 </div>
-              </div>
+                <h1 className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+                  {t.onboarding.step1Title}
+                </h1>
+                <p className="mt-1.5 text-[14px] leading-relaxed text-[var(--k-text-muted)]">
+                  {t.onboarding.step1Sub}
+                </p>
 
-              <div className="mt-8 flex justify-end">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleStep1Next()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
-                >
-                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-                  {t.onboarding.continue}
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Step 2: First Room */}
-          {step === 2 && (
-            <div>
-              <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                {t.onboarding.step2Title}
-              </h1>
-              <p className="mt-1.5 text-[14px] text-[var(--k-text-muted)]">
-                {t.onboarding.step2Sub}
-              </p>
-
-              <div className="mt-6">
-                <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                  {t.onboarding.roomName}
-                </label>
-                <div className="relative mt-1.5">
-                  <Hash className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
-                  <input
-                    type="text"
-                    value={roomName}
-                    onChange={(e) => setRoomName(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 pr-3.5 pl-10 font-mono text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                  />
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {["backend-core", "checkout-web", "release-ops", "infra-edge"].map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setRoomName(preset)}
-                      className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent)] hover:text-[var(--k-text)]"
+                <div className="mt-6 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="onb-workspace-name"
+                      className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
                     >
-                      #{preset}
-                    </button>
-                  ))}
+                      {t.onboarding.workspaceName}
+                    </label>
+                    <input
+                      id="onb-workspace-name"
+                      type="text"
+                      value={workspaceName}
+                      placeholder="Acme Engineering"
+                      maxLength={80}
+                      onChange={(e) => handleWorkspaceNameChange(e.target.value)}
+                      className="mt-1.5 min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                    />
+                  </div>
                 </div>
-              </div>
 
-              <div className="mt-8 flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => setStep(1)}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
-                >
-                  <ArrowLeft className="h-4 w-4" />
-                  {t.onboarding.back}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleStep2Next()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
-                >
-                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-                  {t.onboarding.continue}
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Step 3: Connect Agent + Radar + Confetti */}
-          {step === 3 && (
-            <div>
-              <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                {t.onboarding.step3Title}
-              </h1>
-              <p className="mt-1.5 text-[14px] text-[var(--k-text-muted)]">
-                {t.onboarding.step3Sub}
-              </p>
-
-              <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {AGENT_BRAND_LIST.slice(0, 4).map((agent) => {
-                  const active = selectedAgent === agent.id;
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedAgent(agent.id);
-                        setAgentConnected(false);
-                      }}
-                      className={`flex flex-col items-center gap-2 rounded-2xl border p-3.5 text-center transition-colors ${
-                        active
-                          ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
-                          : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)]"
-                      }`}
-                    >
-                      <span style={{ color: agent.accent }}>
-                        <AgentLogo id={agent.id} size={22} />
-                      </span>
-                      <span className="text-[12.5px] font-medium">{agent.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="mt-4 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4">
-                <div className="mb-2 flex items-start justify-between gap-2">
-                  <span className="flex min-w-0 flex-1 items-start gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                    <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
-                    <span className="min-w-0 break-all">
-                      Join code: <strong className="text-[var(--k-accent)]">{joinCode}</strong>
-                    </span>
-                  </span>
+                <div className="mt-8 flex justify-end">
                   <button
                     type="button"
-                    onClick={copyCommand}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                    disabled={busy}
+                    onClick={() => void handleStep1Next()}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
                   >
-                    {copied ? (
-                      <Check className="h-3 w-3 text-[var(--k-success)]" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {copied ? t.onboarding.copied : t.onboarding.copySnippet}
+                    {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {t.onboarding.continue}
+                    <ArrowRight className="h-4 w-4" />
                   </button>
                 </div>
-                <pre className="m-0 overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-accent)]">
-                  <code>{snippet}</code>
-                </pre>
               </div>
+            )}
 
-              {/* Radar / Connected State */}
-              <div className="mt-5 flex items-center justify-between rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-4">
-                {agentConnected ? (
-                  <div className="flex items-center gap-3">
-                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--k-success-soft)] text-[var(--k-success)]">
-                      <CheckCircle2 className="h-5 w-5" />
+            {/* Step 2: First Room */}
+            {step === 2 && (
+              <div>
+                <div className="mb-4 inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                  <OrchestratorNodeIcon size={22} />
+                </div>
+                <h1 className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+                  {t.onboarding.step2Title}
+                </h1>
+                <p className="mt-1.5 text-[14px] leading-relaxed text-[var(--k-text-muted)]">
+                  {t.onboarding.step2Sub}
+                </p>
+
+                <div className="mt-6">
+                  <label
+                    htmlFor="onb-room-name"
+                    className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
+                  >
+                    {t.onboarding.roomName}
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Hash className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
+                    <input
+                      id="onb-room-name"
+                      type="text"
+                      value={roomName}
+                      onChange={(e) => setRoomName(e.target.value)}
+                      className="min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 pr-3.5 pl-10 font-mono text-[14px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                    />
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {ROOM_PRESETS.map((preset) => {
+                      const active = roomName === preset.slug;
+                      return (
+                        <button
+                          key={preset.slug}
+                          type="button"
+                          onClick={() => setRoomName(preset.slug)}
+                          className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-[11.5px] transition-colors ${
+                            active
+                              ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] font-semibold text-[var(--k-accent)]"
+                              : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-accent)] hover:text-[var(--k-text)]"
+                          }`}
+                        >
+                          <PackIcon id={preset.pack} size={14} />#{preset.slug}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="mt-8 flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setStep(1)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                    {t.onboarding.back}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStep2Next()}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
+                  >
+                    {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {t.onboarding.continue}
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Step 3: Connect Agent + Radar + Confetti */}
+            {step === 3 && (
+              <div>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                    <ProtocolMcpIcon size={22} />
+                  </div>
+                  <Badge tone="violet">Streamable HTTP MCP</Badge>
+                </div>
+                <h1 className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+                  {t.onboarding.step3Title}
+                </h1>
+                <p className="mt-1.5 text-[14px] leading-relaxed text-[var(--k-text-muted)]">
+                  {t.onboarding.step3Sub}
+                </p>
+
+                <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {AGENT_BRAND_LIST.slice(0, 6).map((agent) => {
+                    const active = selectedAgent === agent.id;
+                    return (
+                      <button
+                        key={agent.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedAgent(agent.id);
+                          setAgentConnected(false);
+                        }}
+                        className={`flex min-h-[64px] items-center gap-3 rounded-2xl border p-3 text-left transition-all ${
+                          active
+                            ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)]"
+                            : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:bg-[var(--k-surface)]"
+                        }`}
+                      >
+                        <AgentBadgeAvatar
+                          brandId={agent.id}
+                          size={34}
+                          status={active && agentConnected ? "online" : undefined}
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate text-[13px] font-semibold text-[var(--k-text)]">
+                            {agent.name}
+                          </div>
+                          <div className="truncate text-[11px] text-[var(--k-text-muted)]">
+                            {agent.vendor}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-2.5">
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                      <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
+                      <span className="min-w-0 break-all">
+                        Join code:{" "}
+                        <strong className="text-[var(--k-accent)]">{joinCode || "issuing…"}</strong>
+                      </span>
                     </span>
-                    <div>
-                      <div className="text-[14px] font-semibold text-[var(--k-success)]">
-                        {t.onboarding.agentConnected}
-                      </div>
-                      <div className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                        {AGENT_BRANDS[selectedAgent].name} · # {roomName}
-                      </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {oneClickDeepLink && (
+                        <a
+                          href={oneClickDeepLink}
+                          className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--k-accent)] transition-colors hover:bg-[var(--k-accent)] hover:text-[var(--k-accent-fg)]"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          {deepLinkLabel}
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={copyCommand}
+                        className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-text)]"
+                      >
+                        {copied ? (
+                          <Check className="h-3 w-3 text-[var(--k-success)]" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copied ? t.onboarding.copied : t.onboarding.copySnippet}
+                      </button>
                     </div>
                   </div>
-                ) : (
-                  <>
+                  <pre
+                    translate="no"
+                    className="notranslate m-0 overflow-x-auto p-4 font-mono text-[12px] leading-relaxed text-[var(--k-accent)]"
+                  >
+                    <code translate="no" className="notranslate">
+                      {snippet}
+                    </code>
+                  </pre>
+                </div>
+
+                {/* Radar / Connected State */}
+                <div
+                  className={`mt-4 flex items-center justify-between rounded-2xl border px-4 py-4 transition-colors ${
+                    agentConnected
+                      ? "border-[var(--k-success-border)] bg-[var(--k-success-soft)]"
+                      : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]"
+                  }`}
+                >
+                  {agentConnected ? (
+                    <div className="flex items-center gap-3">
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--k-surface)] text-[var(--k-success)] shadow-[var(--k-shadow-xs)]">
+                        <CheckCircle2 className="h-5 w-5" />
+                      </span>
+                      <div>
+                        <div className="text-[14px] font-semibold text-[var(--k-success)]">
+                          {t.onboarding.agentConnected}
+                        </div>
+                        <div className="font-mono text-[11.5px] text-[var(--k-text-secondary)]">
+                          {selectedBrand.name} · #{roomName}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
                     <div className="flex items-center gap-3.5">
-                      <div className="relative flex h-10 w-10 items-center justify-center">
+                      <div className="relative flex h-10 w-10 shrink-0 items-center justify-center">
                         <span className="k-radar-ring absolute inset-0 rounded-full border border-[var(--k-accent)]" />
                         <span className="relative flex h-3 w-3 rounded-full bg-[var(--k-accent)]" />
                       </div>
                       <div>
-                        <div className="text-[13.5px] font-medium text-[var(--k-text)]">
+                        <div className="text-[13.5px] font-semibold text-[var(--k-text)]">
                           {t.onboarding.waitingRadar}
                         </div>
                         <div className="font-mono text-[11px] text-[var(--k-text-muted)]">
@@ -551,133 +676,142 @@ export function OnboardingPage() {
                         </div>
                       </div>
                     </div>
-                  </>
-                )}
-              </div>
+                  )}
+                </div>
 
-              <div className="mt-8 flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => setStep(2)}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium text-[var(--k-text-secondary)]"
-                >
-                  <ArrowLeft className="h-4 w-4" />
-                  {t.onboarding.back}
-                </button>
-                <div className="flex items-center gap-2">
-                  {!agentConnected && (
+                <div className="mt-8 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStep(2)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                    {t.onboarding.back}
+                  </button>
+                  <div className="flex items-center gap-2">
+                    {!agentConnected && (
+                      <button
+                        type="button"
+                        onClick={() => setStep(4)}
+                        className="min-h-[44px] rounded-xl px-3.5 py-2 text-[13px] font-medium text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                      >
+                        {t.onboarding.skip}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setStep(4)}
-                      className="rounded-xl px-3.5 py-2 text-[13px] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
                     >
-                      {t.onboarding.skip}
+                      {t.onboarding.continue}
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Step 4: Connect GitHub (optional) */}
+            {step === 4 && (
+              <div>
+                <div className="mb-4 inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                  <CloudWorktreeIcon size={22} />
+                </div>
+                <h1 className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+                  {t.onboarding.step4Title}
+                </h1>
+                <p className="mt-1.5 text-[14px] leading-relaxed text-[var(--k-text-muted)]">
+                  {t.onboarding.step4Sub}
+                </p>
+
+                <div className="mt-6 space-y-3.5">
+                  <div className="flex items-start gap-2.5 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                    <ZeroTrustHitlIcon
+                      size={18}
+                      className="mt-0.5 shrink-0 text-[var(--k-accent)]"
+                    />
+                    <span>
+                      Install the Kumiro GitHub App on the repository, then enter the repository and
+                      its numeric installation ID (never a token or password).
+                    </span>
+                  </div>
+                  <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                    Repository (owner/name)
+                    <span className="mt-1.5 flex min-h-[46px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 focus-within:border-[var(--k-focus-ring)] focus-within:bg-[var(--k-surface)] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--k-focus-ring)]">
+                      <GitBranch className="h-4 w-4 shrink-0 text-[var(--k-accent)]" />
+                      <input
+                        type="text"
+                        value={selectedRepo}
+                        placeholder="your-org/your-repo"
+                        onChange={(e) => setSelectedRepo(e.target.value)}
+                        className="min-w-0 flex-1 bg-transparent font-mono text-[13px] text-[var(--k-text)] outline-none"
+                      />
+                    </span>
+                  </label>
+                  <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                    Installation ID
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={installationId}
+                      placeholder="12345678"
+                      onChange={(e) => setInstallationId(e.target.value.replace(/\D/g, ""))}
+                      className="mt-1.5 min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 font-mono text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-5">
+                  {githubConnected ? (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-4 py-3 text-[13.5px] font-medium text-[var(--k-success)]">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      {t.onboarding.githubConnected}:{" "}
+                      <span className="font-mono">{selectedRepo}</span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        busy ||
+                        !REPO_NAME.test(selectedRepo.trim()) ||
+                        !INSTALLATION_ID.test(installationId.trim())
+                      }
+                      onClick={() => void handleConnectGithub()}
+                      className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 text-[13.5px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] disabled:opacity-55"
+                    >
+                      <AgentLogo id="github" size={16} />
+                      {t.onboarding.connectGithub}
                     </button>
                   )}
+                </div>
+
+                <div className="mt-8 flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => setStep(4)}
-                    className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
+                    onClick={() => setStep(3)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
                   >
-                    {t.onboarding.continue}
-                    <ArrowRight className="h-4 w-4" />
+                    <ArrowLeft className="h-4 w-4" />
+                    {t.onboarding.back}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleFinish}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-6 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                  >
+                    <Sparkles className="h-4 w-4" />
+                    {plan ? "Continue to Checkout" : t.onboarding.finish}
                   </button>
                 </div>
               </div>
-            </div>
-          )}
-
-          {/* Step 4: Connect GitHub (optional) */}
-          {step === 4 && (
-            <div>
-              <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                {t.onboarding.step4Title}
-              </h1>
-              <p className="mt-1.5 text-[14px] text-[var(--k-text-muted)]">
-                {t.onboarding.step4Sub}
-              </p>
-
-              <div className="mt-6 space-y-3">
-                <p className="text-[12.5px] leading-relaxed text-[var(--k-text-muted)]">
-                  Install the Kumiro GitHub App on the repository, then enter the repository and its
-                  numeric installation ID (never a token or password).
-                </p>
-                <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                  Repository (owner/name)
-                  <span className="mt-1.5 flex items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 focus-within:border-[var(--k-focus-ring)] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--k-focus-ring)]">
-                    <GitBranch className="h-4 w-4 text-[var(--k-accent)]" />
-                    <input
-                      type="text"
-                      value={selectedRepo}
-                      placeholder="your-org/your-repo"
-                      onChange={(e) => setSelectedRepo(e.target.value)}
-                      className="min-w-0 flex-1 bg-transparent font-mono text-[13px] text-[var(--k-text)] outline-none"
-                    />
-                  </span>
-                </label>
-                <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
-                  Installation ID
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={installationId}
-                    placeholder="12345678"
-                    onChange={(e) => setInstallationId(e.target.value.replace(/\D/g, ""))}
-                    className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                  />
-                </label>
-              </div>
-
-              <div className="mt-5">
-                {githubConnected ? (
-                  <div className="flex items-center gap-2.5 rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-4 py-3 text-[13.5px] text-[var(--k-success)]">
-                    <CheckCircle2 className="h-4 w-4" />
-                    {t.onboarding.githubConnected}:{" "}
-                    <span className="font-mono">{selectedRepo}</span>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={
-                      busy ||
-                      !REPO_NAME.test(selectedRepo.trim()) ||
-                      !INSTALLATION_ID.test(installationId.trim())
-                    }
-                    onClick={() => void handleConnectGithub()}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 text-[13.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-                  >
-                    <AgentLogo id="github" size={16} />
-                    {t.onboarding.connectGithub}
-                  </button>
-                )}
-              </div>
-
-              <div className="mt-8 flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => setStep(3)}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium text-[var(--k-text-secondary)]"
-                >
-                  <ArrowLeft className="h-4 w-4" />
-                  {t.onboarding.back}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleFinish}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-6 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
-                >
-                  <Sparkles className="h-4 w-4" />
-                  {plan ? "Continue to Checkout" : t.onboarding.finish}
-                </button>
-              </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
-      </div>
+      </main>
 
-      <div className="text-center font-mono text-[11.5px] text-[var(--k-text-muted)]">
+      <footer className="relative z-10 text-center font-mono text-[11.5px] text-[var(--k-text-muted)]">
         Kumiro Onboarding · 4-Step Setup
-      </div>
+      </footer>
     </div>
   );
 }

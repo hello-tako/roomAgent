@@ -100,6 +100,15 @@ export function isSafeHttpUrl(url: string): boolean {
   }
 }
 
+export function isUnifiedDiff(language: string, content: string): boolean {
+  const normalized = language.toLowerCase();
+  if (normalized === "diff" || normalized === "patch") return true;
+  const lines = content.split("\n");
+  const hasHunk = lines.some((l) => /^@@\s+-\d+/.test(l) || /^(?:\+\+\+|---)\s+/.test(l));
+  const hasDelta = lines.some((l) => /^[+-][^+-]/.test(l));
+  return hasHunk && hasDelta;
+}
+
 const INLINE_TOKEN_RE =
   /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\)|@[A-Za-z0-9._-]{2,32})/g;
 
@@ -120,7 +129,7 @@ function renderInline(text: string): ReactNode[] {
       nodes.push(
         <code
           key={key}
-          className="rounded bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--k-accent)]"
+          className="rounded-md border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--k-accent)]"
         >
           {token.slice(1, -1)}
         </code>,
@@ -158,7 +167,7 @@ function renderInline(text: string): ReactNode[] {
       nodes.push(
         <span
           key={key}
-          className="inline-flex items-center rounded-md bg-[var(--k-accent-soft)] px-1.5 py-0.5 font-mono text-[12px] font-medium text-[var(--k-accent)]"
+          className="inline-flex items-center rounded-md border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-1.5 py-0.5 font-mono text-[12px] font-medium text-[var(--k-accent)]"
         >
           {token}
         </span>,
@@ -176,8 +185,37 @@ function renderInline(text: string): ReactNode[] {
   return nodes;
 }
 
+export function DiffCodeView({ content }: { content: string }) {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  return (
+    <div className="overflow-x-auto font-mono text-[12px] leading-5">
+      {lines.map((line, idx) => {
+        const isHunk = line.startsWith("@@");
+        const isMeta = line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ");
+        const isAdded = !isMeta && line.startsWith("+");
+        const isRemoved = !isMeta && line.startsWith("-");
+        const rowClass = isHunk
+          ? "bg-[var(--k-cyan-soft)] text-[var(--k-cyan-text)] font-semibold"
+          : isAdded
+            ? "bg-[var(--k-success-soft)] text-[var(--k-success)]"
+            : isRemoved
+              ? "bg-[var(--k-danger-soft)] text-[var(--k-danger)]"
+              : isMeta
+                ? "bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)] font-medium"
+                : "text-[var(--k-text)]";
+        return (
+          <div key={idx} className={`whitespace-pre px-3 py-0.5 ${rowClass}`}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function CodeBlock({ language, content }: { language: string; content: string }) {
   const [copied, setCopied] = useState(false);
+  const diffMode = isUnifiedDiff(language, content);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(content);
@@ -186,13 +224,15 @@ function CodeBlock({ language, content }: { language: string; content: string })
   };
 
   return (
-    <div className="my-2 overflow-hidden rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
-      <div className="flex items-center justify-between border-b border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-        <span>{language || "code"}</span>
+    <div className="my-2 overflow-hidden rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)]">
+      <div className="flex items-center justify-between border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+        <span className="font-semibold uppercase tracking-wider">
+          {diffMode ? language || "diff" : language || "code"}
+        </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--k-text-secondary)] transition-colors hover:bg-[var(--k-surface)] hover:text-[var(--k-text)]"
         >
           {copied ? (
             <Check className="h-3 w-3 text-[var(--k-success)]" />
@@ -202,9 +242,15 @@ function CodeBlock({ language, content }: { language: string; content: string })
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-5 text-[var(--k-text)]">
-        <code>{content}</code>
-      </pre>
+      {diffMode ? (
+        <div className="py-1.5">
+          <DiffCodeView content={content} />
+        </div>
+      ) : (
+        <pre className="overflow-x-auto bg-[var(--k-surface-warm)] p-3 font-mono text-[12px] leading-5 text-[var(--k-text)]">
+          <code>{content}</code>
+        </pre>
+      )}
     </div>
   );
 }
@@ -223,7 +269,7 @@ export function RoomMarkdown({ text }: { text: string }) {
           return (
             <blockquote
               key={idx}
-              className="border-l-2 border-[var(--k-accent)]/60 pl-3 text-[13px] italic text-[var(--k-text-muted)]"
+              className="rounded-r-lg border-l-2 border-[var(--k-accent)]/60 bg-[var(--k-bg-elevated)]/60 py-1.5 pr-3 pl-3 text-[13px] italic text-[var(--k-text-muted)]"
             >
               {block.lines.map((line, li) => (
                 <div key={li}>{renderInline(line)}</div>

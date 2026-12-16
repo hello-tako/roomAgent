@@ -1,84 +1,166 @@
 .v8-board {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(180px, 1fr);
+  grid-auto-columns: minmax(210px, 1fr);
   gap: 12px;
   overflow-x: auto;
   padding-bottom: 14px;
 }
+
 .v8-board-column {
   min-width: 0;
   border: 1px solid var(--k-border);
-  border-radius: 14px;
+  border-radius: var(--k-radius-md);
   padding: 12px;
-  background: var(--k-bg-elevated);
+  background: var(--k-bg-rail);
+  transition:
+    background-color var(--k-motion-fast) var(--k-ease-out),
+    border-color var(--k-motion-fast) var(--k-ease-out);
 }
+
 .v8-board-column h3 {
   font: 600 11px/1.5 var(--k-font-mono);
-  margin: 0 0 14px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--k-text-secondary);
+  margin: 0 0 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--k-border);
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+
+.v8-board-column h3 span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 1px 7px;
+  border-radius: var(--k-radius-pill);
+  border: 1px solid var(--k-border);
+  background: var(--k-surface);
+  color: var(--k-text);
+  font-size: 11px;
+  box-shadow: var(--k-shadow-xs);
+}
+
 .v8-board-card {
   padding: 14px;
   border: 1px solid var(--k-border);
-  border-radius: 12px;
+  border-radius: var(--k-radius);
   background: var(--k-surface);
+  box-shadow: var(--k-shadow-xs);
   margin-top: 10px;
   font-size: 14px;
+  color: var(--k-text);
+  transition:
+    border-color var(--k-motion-fast) var(--k-ease-out),
+    box-shadow var(--k-motion-fast) var(--k-ease-out);
 }
+
+.v8-board-card:hover {
+  border-color: var(--k-accent-border);
+  box-shadow: var(--k-shadow-card);
+}
+
+.v8-board-card[data-blocked="true"] {
+  border-color: var(--k-danger-border);
+  background: var(--k-surface);
+}
+
 .v8-board-card b {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--k-text);
   overflow-wrap: anywhere;
 }
+
 .v8-board-card small {
   display: block;
-  font-size: 12px;
+  font-family: var(--k-font-mono);
+  font-size: 11.5px;
+  color: var(--k-text-muted);
   margin-top: 8px;
 }
+
+.v8-board-card .v8-board-blocked {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--k-radius-pill);
+  border: 1px solid var(--k-danger-border);
+  background: var(--k-danger-soft);
+  color: var(--k-danger);
+  font-weight: 600;
+}
+
 .v8-board-card select {
   max-width: 100%;
   min-height: 44px;
   width: 100%;
   margin-top: 12px;
-  background: var(--k-surface);
+  background: var(--k-bg-elevated);
   color: var(--k-text);
   border: 1px solid var(--k-border-strong);
-  border-radius: 8px;
-  padding: 6px;
+  border-radius: var(--k-radius-sm);
+  padding: 6px 10px;
+  font-family: var(--k-font-mono);
   font-size: 12px;
+  transition: border-color var(--k-motion-fast) var(--k-ease-out);
 }
+
+.v8-board-card select:focus {
+  border-color: var(--k-accent);
+}
+
 .v8-board-error {
   color: var(--k-danger);
   background: var(--k-danger-soft);
-  padding: 12px;
+  padding: 12px 14px;
   border: 1px solid var(--k-danger-border);
-  border-radius: 10px;
+  border-radius: var(--k-radius);
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 12px;
 }
+
 .v8-board-column[data-drop-enabled="true"] {
   outline: 2px dashed var(--k-accent);
   outline-offset: -4px;
+  background: var(--k-accent-soft);
 }
+
 .v7 #tasks .v8-board-column {
   padding: 10px;
   background: var(--k-bg);
   border-radius: 12px;
 }
+
 .v7 #tasks .v8-board-card {
   background: var(--k-surface);
 }
+
 .v7 .roster {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
+
 .v7 .v8-state {
   font-size: 12px;
 }
+
 .v7 .v8-state svg {
   flex: none;
 }
+
 .v7 [role="log"] {
   overflow-anchor: none;
 }
+
 .v7 .v8-new-messages {
   min-height: 44px;
   background: var(--k-accent-soft);
@@ -87,6 +169,7 @@
   padding: 10px 14px;
   margin: 8px 0;
 }
+
 @media (max-width: 899px) {
   .v7 .roster {
     grid-template-columns: 1fr;
@@ -97,6 +180,7 @@
     grid-auto-columns: auto;
   }
 }
+
 @media (prefers-reduced-motion: no-preference) {
   .v8-console :is(aside, [role="dialog"]),
   .v7 .arrival {

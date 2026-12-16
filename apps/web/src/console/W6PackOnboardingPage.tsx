@@ -4,9 +4,9 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Hash,
   KeyRound,
-  Rocket,
   Send,
   ShieldCheck,
   Terminal,
@@ -20,8 +20,8 @@ import {
 } from "react";
 import { Link } from "react-router-dom";
 import {
-  ApiError,
   addRoomMember,
+  ApiError,
   createRoom,
   issueAgentJoinCode,
   listEmployees,
@@ -30,9 +30,15 @@ import {
   prepareOnboardingAgent,
   readW6Text,
 } from "../api/w6";
-import { AGENT_BRANDS, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
+import { AGENT_BRANDS, AgentBadgeAvatar, type AgentBrandId } from "../shared/agent-logos";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
+import {
+  ConvergenceRoomIcon,
+  PackIcon,
+  ProtocolMcpIcon,
+  ZeroTrustHitlIcon,
+} from "../shared/kumiro-icons";
 import { Badge, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
@@ -219,6 +225,9 @@ export function W6PackOnboardingPage() {
   };
 
   const setupCommand = selectedAgent.buildCommand(joinCode || PLACEHOLDER_JOIN_CODE);
+  const deepLinkRoomId =
+    selectedRoomId && selectedRoomId !== "__new__" ? selectedRoomId : rooms[0]?.id;
+  const oneClickDeepLink = AGENT_BRANDS[selectedAgent.id].oneClickDeepLink?.(deepLinkRoomId);
   const copyTimerRef = useRef<number | null>(null);
   const packRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const agentRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -411,474 +420,542 @@ export function W6PackOnboardingPage() {
       translate="no"
       className="notranslate mx-auto min-w-0 max-w-4xl space-y-6 overflow-x-hidden p-4 sm:p-6"
     >
-      {/* Header */}
+      {/* Optical Header */}
       <header className="min-w-0 space-y-2">
-        <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--k-accent)]">
-          <Rocket className="h-4 w-4 shrink-0" />
+        <div className="inline-flex items-center gap-2 rounded-full border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1 text-[11.5px] font-medium text-[var(--k-accent)]">
+          <ConvergenceRoomIcon size={14} />
           <span className="font-mono uppercase tracking-wider">Onboarding v2</span>
         </div>
-        <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)] break-words">
+        <h1 className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)] break-words">
           {w6.onboarding.title}
         </h1>
-        <p className="text-[13.5px] text-[var(--k-text-muted)] break-words">
+        <p className="text-[13.5px] leading-relaxed text-[var(--k-text-muted)] break-words">
           {w6.onboarding.subtitle}
         </p>
       </header>
 
-      {/* Step Progress */}
-      <nav aria-label="Onboarding steps" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {steps.map((s) => {
-          const active = step === s.num;
-          const done = step > s.num || (s.num === 4 && Boolean(completedRoomId));
-          return (
-            <button
-              key={s.num}
-              type="button"
-              aria-current={active ? "step" : undefined}
-              onClick={() => setStep(s.num)}
-              className={`flex min-h-[44px] min-w-0 items-center gap-2 rounded-xl border px-3 py-2 text-left text-[12.5px] font-medium transition-colors ${
-                active
-                  ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                  : done
-                    ? "border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)]"
-                    : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)]"
-              }`}
-            >
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-current font-mono text-[11px]">
-                {done ? <Check className="h-3 w-3" /> : s.num}
-              </span>
-              <span className="truncate">{s.title}</span>
-            </button>
-          );
-        })}
-      </nav>
+      {/* Optical Step Progress */}
+      <div className="space-y-2.5 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 shadow-[var(--k-shadow-xs)]">
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--k-bg-tonal)]">
+          <div
+            className="h-full rounded-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism))] transition-all duration-300"
+            style={{ width: `${(step / 4) * 100}%` }}
+          />
+        </div>
+        <nav aria-label="Onboarding steps" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {steps.map((s) => {
+            const active = step === s.num;
+            const done = step > s.num || (s.num === 4 && Boolean(completedRoomId));
+            return (
+              <button
+                key={s.num}
+                type="button"
+                aria-current={active ? "step" : undefined}
+                onClick={() => setStep(s.num)}
+                className={`flex min-h-[44px] min-w-0 items-center gap-2 rounded-xl border px-3 py-2 text-left text-[12.5px] font-medium transition-all ${
+                  active
+                    ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                    : done
+                      ? "border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                      : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                }`}
+              >
+                <span
+                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-semibold ${
+                    active
+                      ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
+                      : done
+                        ? "bg-[var(--k-success-soft)] text-[var(--k-success)]"
+                        : "border border-current"
+                  }`}
+                >
+                  {done ? <Check className="h-3 w-3" /> : s.num}
+                </span>
+                <span className="truncate">{s.title}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
 
       {/* Step Body */}
-      <section className="min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-6">
-        {step === 1 && (
-          <div className="space-y-5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                {formatStepHeading(1, w6.onboarding.step1Title)}
-              </h2>
-              <Badge tone="success">Verified</Badge>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="min-w-0 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4">
-                <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
-                  Workspace
-                </div>
-                <div className="mt-1 truncate text-[15px] font-semibold text-[var(--k-text)]">
-                  {activeWorkspace.name}
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[12px] text-[var(--k-text-muted)]">
-                  <span className="truncate">{activeWorkspace.slug}</span>
-                  <Badge tone="accent">{activeWorkspace.role}</Badge>
-                </div>
-              </div>
-
-              <div className="min-w-0 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4">
-                <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
-                  Signed-in Operator
-                </div>
-                <div className="mt-1 truncate text-[15px] font-semibold text-[var(--k-text)]">
-                  {user.display_name}
-                </div>
-                <div className="mt-1 truncate font-mono text-[12px] text-[var(--k-text-muted)]">
-                  {user.email}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => {
-                  setChecklist((prev) => ({ ...prev, identity: true }));
-                  setStep(2);
-                }}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
-              >
-                <span>Continue to Starter Pack</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === 2 && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                {formatStepHeading(2, w6.onboarding.step2Title)}
-              </h2>
-              <Badge tone="violet">{selectedPack.name}</Badge>
-            </div>
-
-            <div
-              role="radiogroup"
-              aria-label={w6.onboarding.step2Title}
-              className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
-            >
-              {STARTER_PACKS.map((pack, index) => {
-                const selected = pack.id === packId;
-                return (
-                  <button
-                    key={pack.id}
-                    ref={(el) => {
-                      packRadioRefs.current[index] = el;
-                    }}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    tabIndex={selected ? 0 : -1}
-                    onClick={() => handleSelectPack(pack)}
-                    onKeyDown={(e) => handlePackRadioKeyDown(e, index)}
-                    className={`flex min-h-[116px] min-w-0 flex-col justify-between gap-2 rounded-[14px] border p-4 text-left transition-colors ${
-                      selected
-                        ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]"
-                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] hover:border-[var(--k-border-strong)]"
-                    }`}
-                  >
-                    <div className="flex w-full items-center justify-between gap-2">
-                      <span className="text-[15px] font-semibold text-[var(--k-text)]">
-                        {pack.name}
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--k-accent)]">
-                        #{pack.defaultRoom}
-                      </span>
-                    </div>
-                    <p className="text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
-                      {pack.tagline}
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {pack.roles.map((role) => (
-                        <Badge key={role} tone={selected ? "accent" : "neutral"}>
-                          {role}
-                        </Badge>
-                      ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setStep(1)}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)]"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                <span>Back</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setChecklist((prev) => ({ ...prev, pack: true }));
-                  setStep(3);
-                }}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
-              >
-                <span>Continue to Invite Agent</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === 3 && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                {formatStepHeading(3, w6.onboarding.step3Title)}
-              </h2>
-              <Badge tone="accent">{selectedAgent.label}</Badge>
-            </div>
-
-            <div
-              role="radiogroup"
-              aria-label="Choose MCP agent client"
-              className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4"
-            >
-              {AGENT_OPTIONS.map((agent, index) => {
-                const selected = agent.id === agentId;
-                return (
-                  <button
-                    key={agent.id}
-                    ref={(el) => {
-                      agentRadioRefs.current[index] = el;
-                    }}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    tabIndex={selected ? 0 : -1}
-                    onClick={() => setAgentId(agent.id)}
-                    onKeyDown={(e) => handleAgentRadioKeyDown(e, index)}
-                    className={`flex min-h-[56px] min-w-0 items-center gap-3 rounded-[14px] border p-3 text-left transition-colors ${
-                      selected
-                        ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
-                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)]"
-                    }`}
-                  >
-                    <AgentLogo id={agent.id} size={22} className="shrink-0" />
-                    <div className="min-w-0">
-                      <div className="truncate text-[13.5px] font-semibold text-[var(--k-text)]">
-                        {agent.label}
-                      </div>
-                      <div className="truncate text-[11.5px] text-[var(--k-text-muted)]">
-                        {agent.vendor}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="space-y-3 rounded-[14px] border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4">
+      <section className="min-w-0 overflow-hidden rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]">
+        <div
+          aria-hidden="true"
+          className="h-1 w-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism),var(--k-violet))]"
+        />
+        <div className="p-4 sm:p-6">
+          {step === 1 && (
+            <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                  <Terminal className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                  1-line MCP setup command
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  {employees.length > 0 && (
-                    <select
-                      aria-label="Agent seat for join code"
-                      value={selectedEmployeeId}
-                      onChange={(e) => setSelectedEmployeeId(e.target.value)}
-                      className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    >
-                      {employees.map((emp) => (
-                        <option key={emp.id} value={emp.id}>
-                          {emp.display_name}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <button
-                    type="button"
-                    disabled={issuingJoinCode}
-                    onClick={() => void handleIssueJoinCode()}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] disabled:opacity-50"
-                  >
-                    <KeyRound className="h-3.5 w-3.5 text-[var(--k-violet)]" />
-                    <span>{issuingJoinCode ? "Issuing…" : "Issue live join code"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyCommand()}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)]"
-                  >
-                    {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    <span>{copied ? w6.onboarding.copied : w6.onboarding.copyCommand}</span>
-                  </button>
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+                    <ZeroTrustHitlIcon size={18} />
+                  </span>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+                    {formatStepHeading(1, w6.onboarding.step1Title)}
+                  </h2>
+                </div>
+                <Badge tone="success">Verified</Badge>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="min-w-0 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4">
+                  <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
+                    Workspace
+                  </div>
+                  <div className="mt-1.5 truncate text-[15px] font-semibold text-[var(--k-text)]">
+                    {activeWorkspace.name}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[12px] text-[var(--k-text-muted)]">
+                    <span className="truncate">{activeWorkspace.slug}</span>
+                    <Badge tone="accent">{activeWorkspace.role}</Badge>
+                  </div>
+                </div>
+
+                <div className="min-w-0 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4">
+                  <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
+                    Signed-in Operator
+                  </div>
+                  <div className="mt-1.5 truncate text-[15px] font-semibold text-[var(--k-text)]">
+                    {user.display_name}
+                  </div>
+                  <div className="mt-1.5 truncate font-mono text-[12px] text-[var(--k-text-muted)]">
+                    {user.email}
+                  </div>
                 </div>
               </div>
 
-              <pre
-                translate="no"
-                data-testid="onboarding-setup-command"
-                className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] p-3 font-mono text-[12px] text-[var(--k-accent)]"
-              >
-                <code translate="no" className="notranslate">
-                  {setupCommand}
-                </code>
-              </pre>
-
-              {joinNote && <p className="text-[12px] text-[var(--k-text-secondary)]">{joinNote}</p>}
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChecklist((prev) => ({ ...prev, identity: true }));
+                    setStep(2);
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                >
+                  <span>Continue to Starter Pack</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
             </div>
+          )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setStep(2)}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)]"
+          {step === 2 && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+                    <PackIcon id={selectedPack.id} size={18} />
+                  </span>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+                    {formatStepHeading(2, w6.onboarding.step2Title)}
+                  </h2>
+                </div>
+                <Badge tone="violet">{selectedPack.name}</Badge>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label={w6.onboarding.step2Title}
+                className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
               >
-                <ArrowLeft className="h-4 w-4" />
-                <span>Back</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setStep(4)}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)]"
+                {STARTER_PACKS.map((pack, index) => {
+                  const selected = pack.id === packId;
+                  return (
+                    <button
+                      key={pack.id}
+                      ref={(el) => {
+                        packRadioRefs.current[index] = el;
+                      }}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      tabIndex={selected ? 0 : -1}
+                      onClick={() => handleSelectPack(pack)}
+                      onKeyDown={(e) => handlePackRadioKeyDown(e, index)}
+                      className={`flex min-h-[132px] min-w-0 flex-col justify-between gap-2.5 rounded-[16px] border p-4 text-left transition-all ${
+                        selected
+                          ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] shadow-[var(--k-shadow-xs)]"
+                          : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] hover:border-[var(--k-border-strong)] hover:bg-[var(--k-surface)]"
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="inline-flex min-w-0 items-center gap-2.5">
+                          <span
+                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                              selected
+                                ? "border-[var(--k-accent)] bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
+                                : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)]"
+                            }`}
+                          >
+                            <PackIcon id={pack.id} size={16} />
+                          </span>
+                          <span className="truncate text-[15px] font-semibold text-[var(--k-text)]">
+                            {pack.name}
+                          </span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] text-[var(--k-accent)]">
+                          #{pack.defaultRoom}
+                        </span>
+                      </div>
+                      <p className="text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                        {pack.tagline}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {pack.roles.map((role) => (
+                          <Badge key={role} tone={selected ? "accent" : "neutral"}>
+                            {role}
+                          </Badge>
+                        ))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStep(1)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)]"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  <span>Back</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChecklist((prev) => ({ ...prev, pack: true }));
+                    setStep(3);
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                >
+                  <span>Continue to Invite Agent</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+                    <ProtocolMcpIcon size={18} />
+                  </span>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+                    {formatStepHeading(3, w6.onboarding.step3Title)}
+                  </h2>
+                </div>
+                <Badge tone="accent">{selectedAgent.label}</Badge>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label="Choose MCP agent client"
+                className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4"
               >
-                <span>Continue to First Message</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
+                {AGENT_OPTIONS.map((agent, index) => {
+                  const selected = agent.id === agentId;
+                  return (
+                    <button
+                      key={agent.id}
+                      ref={(el) => {
+                        agentRadioRefs.current[index] = el;
+                      }}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      tabIndex={selected ? 0 : -1}
+                      onClick={() => setAgentId(agent.id)}
+                      onKeyDown={(e) => handleAgentRadioKeyDown(e, index)}
+                      className={`flex min-h-[64px] min-w-0 items-center gap-3 rounded-[16px] border p-3 text-left transition-all ${
+                        selected
+                          ? "border-[var(--k-accent)] bg-[var(--k-accent-soft)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)]"
+                          : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:bg-[var(--k-surface)]"
+                      }`}
+                    >
+                      <AgentBadgeAvatar brandId={agent.id} size={34} />
+                      <div className="min-w-0">
+                        <div className="truncate text-[13.5px] font-semibold text-[var(--k-text)]">
+                          {agent.label}
+                        </div>
+                        <div className="truncate text-[11.5px] text-[var(--k-text-muted)]">
+                          {agent.vendor}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
 
-        {step === 4 && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                {formatStepHeading(4, w6.onboarding.step4Title)}
-              </h2>
-              {completedRoomId && <Badge tone="success">Room Ready</Badge>}
-            </div>
-
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
-              <div className="min-w-0 space-y-4 lg:col-span-3">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="onboarding-room-select"
-                    className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
-                  >
-                    Target Room
-                  </label>
-                  <select
-                    id="onboarding-room-select"
-                    value={selectedRoomId}
-                    onChange={(e) => setSelectedRoomId(e.target.value)}
-                    className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                  >
-                    {rooms.map((room) => (
-                      <option key={room.id} value={room.id}>
-                        #{room.name}
-                      </option>
-                    ))}
-                    <option value="__new__">+ Create new #{selectedPack.defaultRoom} room</option>
-                  </select>
+              <div className="space-y-3 overflow-hidden rounded-[16px] border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                    <Terminal className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+                    1-line MCP setup command
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {employees.length > 0 && (
+                      <select
+                        aria-label="Agent seat for join code"
+                        value={selectedEmployeeId}
+                        onChange={(e) => setSelectedEmployeeId(e.target.value)}
+                        className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      >
+                        {employees.map((emp) => (
+                          <option key={emp.id} value={emp.id}>
+                            {emp.display_name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      disabled={issuingJoinCode}
+                      onClick={() => void handleIssueJoinCode()}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] disabled:opacity-50"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-[var(--k-violet)]" />
+                      <span>{issuingJoinCode ? "Issuing…" : "Issue live join code"}</span>
+                    </button>
+                    {oneClickDeepLink && (
+                      <a
+                        href={oneClickDeepLink}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent)] transition-colors hover:bg-[var(--k-accent)] hover:text-[var(--k-accent-fg)]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>1-click {selectedAgent.label}</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCommand()}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                    >
+                      {copied ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{copied ? w6.onboarding.copied : w6.onboarding.copyCommand}</span>
+                    </button>
+                  </div>
                 </div>
 
-                {selectedRoomId === "__new__" && (
+                <pre
+                  translate="no"
+                  data-testid="onboarding-setup-command"
+                  className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] p-3.5 font-mono text-[12px] leading-relaxed text-[var(--k-accent)]"
+                >
+                  <code translate="no" className="notranslate">
+                    {setupCommand}
+                  </code>
+                </pre>
+
+                {joinNote && (
+                  <p className="text-[12px] text-[var(--k-text-secondary)]">{joinNote}</p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStep(2)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)]"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  <span>Back</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStep(4)}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                >
+                  <span>Continue to First Message</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {step === 4 && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
+                    <PackIcon id={selectedPack.id} size={18} />
+                  </span>
+                  <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+                    {formatStepHeading(4, w6.onboarding.step4Title)}
+                  </h2>
+                </div>
+                {completedRoomId && <Badge tone="success">Room Ready</Badge>}
+              </div>
+
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+                <div className="min-w-0 space-y-4 lg:col-span-3">
                   <div className="space-y-1.5">
                     <label
-                      htmlFor="onboarding-new-room-name"
+                      htmlFor="onboarding-room-select"
                       className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
                     >
-                      New Room Slug
+                      Target Room
                     </label>
-                    <div className="relative">
-                      <Hash className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
-                      <input
-                        id="onboarding-new-room-name"
-                        type="text"
-                        value={newRoomName}
-                        onChange={(e) => setNewRoomName(e.target.value)}
-                        className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3 pl-9 font-mono text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                      />
-                    </div>
+                    <select
+                      id="onboarding-room-select"
+                      value={selectedRoomId}
+                      onChange={(e) => setSelectedRoomId(e.target.value)}
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                    >
+                      {rooms.map((room) => (
+                        <option key={room.id} value={room.id}>
+                          #{room.name}
+                        </option>
+                      ))}
+                      <option value="__new__">+ Create new #{selectedPack.defaultRoom} room</option>
+                    </select>
                   </div>
-                )}
 
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="onboarding-starter-prompt"
-                    className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
-                  >
-                    Starter Prompt ({selectedPack.name} Pack)
-                  </label>
-                  <textarea
-                    id="onboarding-starter-prompt"
-                    rows={4}
-                    value={starterPrompt}
-                    onChange={(e) => setStarterPrompt(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                  />
-                </div>
-
-                {sendError && (
-                  <div
-                    role="alert"
-                    className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] text-[var(--k-danger)]"
-                  >
-                    {sendError}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setStep(3)}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)]"
-                  >
-                    <ArrowLeft className="h-4 w-4" />
-                    <span>Back</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sending || !starterPrompt.trim()}
-                    onClick={() => void handleSendFirstMessage()}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-                  >
-                    <Send className="h-4 w-4" />
-                    <span>{sending ? "Sending…" : w6.onboarding.sendFirstMessage}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Interactive Launch Checklist */}
-              <div className="min-w-0 space-y-3 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 lg:col-span-2">
-                <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--k-text)]">
-                  <ShieldCheck className="h-4 w-4 text-[var(--k-accent)]" />
-                  <span>{w6.onboarding.checklistTitle}</span>
-                </div>
-
-                <div className="space-y-2">
-                  {checklistItems.map((item) => {
-                    const checked = Boolean(checklist[item.id]);
-                    return (
+                  {selectedRoomId === "__new__" && (
+                    <div className="space-y-1.5">
                       <label
-                        key={item.id}
-                        className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12.5px] text-[var(--k-text-secondary)]"
+                        htmlFor="onboarding-new-room-name"
+                        className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) =>
-                            setChecklist((prev) => ({ ...prev, [item.id]: e.target.checked }))
-                          }
-                          className="h-4 w-4 accent-[var(--k-accent)]"
-                        />
-                        <span className={checked ? "text-[var(--k-text)] line-through" : ""}>
-                          {item.label}
-                        </span>
+                        New Room Slug
                       </label>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
+                      <div className="relative">
+                        <Hash className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
+                        <input
+                          id="onboarding-new-room-name"
+                          type="text"
+                          value={newRoomName}
+                          onChange={(e) => setNewRoomName(e.target.value)}
+                          className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3 pl-9 font-mono text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                        />
+                      </div>
+                    </div>
+                  )}
 
-            {completedRoomId && (
-              <div
-                data-testid="onboarding-completion-summary"
-                className="flex flex-col justify-between gap-3 rounded-[14px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4 sm:flex-row sm:items-center"
-              >
-                <div className="flex items-start gap-2.5">
-                  <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[var(--k-accent)]" />
-                  <div>
-                    <div className="text-[14px] font-semibold text-[var(--k-text)]">
-                      {selectedPack.name} Pack launched with {selectedAgent.label}
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="onboarding-starter-prompt"
+                      className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]"
+                    >
+                      Starter Prompt ({selectedPack.name} Pack)
+                    </label>
+                    <textarea
+                      id="onboarding-starter-prompt"
+                      rows={4}
+                      value={starterPrompt}
+                      onChange={(e) => setStarterPrompt(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                    />
+                  </div>
+
+                  {sendError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-2 text-[12.5px] text-[var(--k-danger)]"
+                    >
+                      {sendError}
                     </div>
-                    <div className="text-[12.5px] text-[var(--k-text-secondary)]">
-                      Your first prompt was posted to the room timeline.
-                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStep(3)}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)]"
+                    >
+                      <ArrowLeft className="h-4 w-4" />
+                      <span>Back</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sending || !starterPrompt.trim()}
+                      onClick={() => void handleSendFirstMessage()}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                    >
+                      <Send className="h-4 w-4" />
+                      <span>{sending ? "Sending…" : w6.onboarding.sendFirstMessage}</span>
+                    </button>
                   </div>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <Link
-                    to={`${CONSOLE_URL}/rooms/${completedRoomId}`}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
-                  >
-                    <span>Open Room</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </Link>
-                  <Link
-                    to={`${CONSOLE_URL}/hub`}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)]"
-                  >
-                    <span>{w6.nav.hub}</span>
-                  </Link>
+
+                {/* Interactive Launch Checklist */}
+                <div className="min-w-0 space-y-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 lg:col-span-2">
+                  <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--k-text)]">
+                    <ShieldCheck className="h-4 w-4 text-[var(--k-accent)]" />
+                    <span>{w6.onboarding.checklistTitle}</span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {checklistItems.map((item) => {
+                      const checked = Boolean(checklist[item.id]);
+                      return (
+                        <label
+                          key={item.id}
+                          className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setChecklist((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                            }
+                            className="h-4 w-4 accent-[var(--k-accent)]"
+                          />
+                          <span className={checked ? "text-[var(--k-text)] line-through" : ""}>
+                            {item.label}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
-            )}
-          </div>
-        )}
+
+              {completedRoomId && (
+                <div
+                  data-testid="onboarding-completion-summary"
+                  className="flex flex-col justify-between gap-3 rounded-[16px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4 shadow-[var(--k-shadow-xs)] sm:flex-row sm:items-center"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[var(--k-accent)]" />
+                    <div>
+                      <div className="text-[14px] font-semibold text-[var(--k-text)]">
+                        {selectedPack.name} Pack launched with {selectedAgent.label}
+                      </div>
+                      <div className="text-[12.5px] text-[var(--k-text-secondary)]">
+                        Your first prompt was posted to the room timeline.
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Link
+                      to={`${CONSOLE_URL}/rooms/${completedRoomId}`}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                    >
+                      <span>Open Room</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </Link>
+                    <Link
+                      to={`${CONSOLE_URL}/hub`}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)]"
+                    >
+                      <span>{w6.nav.hub}</span>
+                    </Link>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </section>
     </div>
   );

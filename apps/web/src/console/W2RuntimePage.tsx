@@ -1,14 +1,11 @@
 import {
   AlertCircle,
-  Bot,
   CalendarClock,
   CheckCircle2,
-  Coins,
   GitFork,
   Info,
   Plus,
   Search,
-  ShieldAlert,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -41,8 +38,29 @@ import {
   type ScheduleActionKind,
 } from "../api/w2";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
+import {
+  FinOpsBreakerIcon,
+  OrchestratorNodeIcon,
+  ProtocolA2aIcon,
+  ProtocolCloudRunnerIcon,
+  ProtocolLocalBridgeIcon,
+  ProtocolMcpIcon,
+  ProtocolWebhookIcon,
+  SequenceStreamIcon,
+  ZeroTrustHitlIcon,
+} from "../shared/kumiro-icons";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+
+function TransportProtocolIcon({ mode }: { mode: string }) {
+  if (mode === "a2a") return <ProtocolA2aIcon size={13} className="text-[var(--k-violet)]" />;
+  if (mode === "webhook") return <ProtocolWebhookIcon size={13} className="text-[var(--k-cyan)]" />;
+  if (mode === "hosted_runner")
+    return <ProtocolCloudRunnerIcon size={13} className="text-[var(--k-accent)]" />;
+  if (mode === "cli_bridge")
+    return <ProtocolLocalBridgeIcon size={13} className="text-[var(--k-success)]" />;
+  return <ProtocolMcpIcon size={13} className="text-[var(--k-accent)]" />;
+}
 
 export type W2TabId = "directory" | "dag" | "cost" | "schedules";
 
@@ -103,10 +121,10 @@ function BudgetMeter({
         : "bg-[var(--k-accent)]";
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2 text-[12.5px]">
-        <span className="font-medium text-[var(--k-text-secondary)]">{label}</span>
-        <span className="font-mono text-[12px] text-[var(--k-text)]">
+    <div className="space-y-1.5 rounded-[12px] border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+        <span className="font-semibold text-[var(--k-text-secondary)]">{label}</span>
+        <span className="font-mono text-[12px] font-semibold text-[var(--k-text)]">
           {formatCents(spentCents)} / {formatCents(limitCents)} ({pct}%)
         </span>
       </div>
@@ -116,10 +134,10 @@ function BudgetMeter({
         aria-valuemin={0}
         aria-valuemax={limitCents}
         aria-valuenow={spentCents}
-        className="h-2.5 w-full overflow-hidden rounded-full bg-[var(--k-hover)]"
+        className="h-2.5 w-full overflow-hidden rounded-full border border-[var(--k-border)] bg-[var(--k-bg-tonal)]"
       >
         <div
-          className={`h-full rounded-full transition-all ${toneClass}`}
+          className={`h-full rounded-full transition-all duration-[var(--k-motion)] ${toneClass}`}
           style={{ width: `${pct}%` }}
         />
       </div>
@@ -636,23 +654,28 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
     costSummary.budgets.find((b) => b.employee_id === "*") ?? costSummary.budgets[0] ?? null;
 
   return (
-    <div translate="no" className="notranslate min-w-0 max-w-full p-4 sm:p-6">
+    <div translate="no" className="notranslate min-w-0 max-w-full space-y-5 p-4 sm:p-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-            Agent Runtime & Interoperability
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-            Browse multi-provider agent profiles, orchestrate DAG plans, enforce cost caps, approve
-            risky actions, and manage room schedules.
-          </p>
+      <div className="flex flex-wrap items-start justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+            <OrchestratorNodeIcon size={20} />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+              Agent Runtime & Interoperability
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
+              Browse multi-provider agent profiles, orchestrate DAG plans, enforce cost caps,
+              approve risky actions, and manage room schedules.
+            </p>
+          </div>
         </div>
 
         <div className="w-full sm:w-auto sm:min-w-[220px]">
           <label
             htmlFor="w2-room-select"
-            className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+            className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
           >
             Target Room
           </label>
@@ -661,7 +684,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
             value={selectedRoomId}
             onChange={(e) => setSelectedRoomId(e.target.value)}
             disabled={rooms.length === 0}
-            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
           >
             {rooms.length === 0 ? (
               <option value="">No active rooms</option>
@@ -680,7 +703,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
       <div
         role="tablist"
         aria-label="W2 runtime modules"
-        className="mt-5 flex flex-wrap gap-2 border-b border-[var(--k-border)] pb-3"
+        className="flex flex-wrap gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
       >
         {TAB_OPTIONS.map((tab) => {
           const selected = activeTab === tab.id;
@@ -693,15 +716,15 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               aria-selected={selected}
               aria-controls={`w2-panel-${tab.id}`}
               onClick={() => selectTab(tab.id)}
-              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-[10px] border px-3.5 py-2 text-[13px] font-semibold transition-all duration-[var(--k-motion-fast)] ${
                 selected
-                  ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                  : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                  ? "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
+                  : "border-transparent bg-transparent text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
               }`}
             >
-              {tab.id === "directory" && <Bot className="h-4 w-4" aria-hidden="true" />}
-              {tab.id === "dag" && <GitFork className="h-4 w-4" aria-hidden="true" />}
-              {tab.id === "cost" && <Coins className="h-4 w-4" aria-hidden="true" />}
+              {tab.id === "directory" && <OrchestratorNodeIcon size={16} />}
+              {tab.id === "dag" && <SequenceStreamIcon size={16} />}
+              {tab.id === "cost" && <FinOpsBreakerIcon size={16} />}
               {tab.id === "schedules" && <CalendarClock className="h-4 w-4" aria-hidden="true" />}
               <span>{tab.label}</span>
             </button>
@@ -715,17 +738,17 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
           id="w2-panel-directory"
           role="tabpanel"
           aria-labelledby="w2-tab-directory"
-          className="mt-5 space-y-4"
+          className="space-y-4"
         >
           {dirDisabled ? (
             <FeatureDisabledBanner moduleLabel="Agent Directory" />
           ) : (
             <>
-              <div className="flex flex-wrap items-end gap-3">
-                <div className="min-w-[200px] flex-1">
+              <div className="flex flex-wrap items-end gap-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-3.5 shadow-[var(--k-shadow-xs)]">
+                <div className="min-w-0 flex-1 basis-[200px]">
                   <label
                     htmlFor="w2-dir-search"
-                    className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                   >
                     Search Directory
                   </label>
@@ -740,7 +763,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                       value={dirQuery}
                       onChange={(e) => setDirQuery(e.target.value)}
                       placeholder="Filter by name, skill, or tool…"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2 pr-3.5 pl-10 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
                 </div>
@@ -748,7 +771,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                 <div className="w-full sm:w-auto">
                   <label
                     htmlFor="w2-dir-provider"
-                    className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                   >
                     Provider
                   </label>
@@ -756,7 +779,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                     id="w2-dir-provider"
                     value={providerFilter}
                     onChange={(e) => setProviderFilter(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:w-44"
+                    className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:w-44"
                   >
                     <option value="all">All providers</option>
                     {providers.map((prov) => (
@@ -770,7 +793,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                 <div className="w-full sm:w-auto">
                   <label
                     htmlFor="w2-dir-transport"
-                    className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                    className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                   >
                     Transport
                   </label>
@@ -778,7 +801,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                     id="w2-dir-transport"
                     value={transportFilter}
                     onChange={(e) => setTransportFilter(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:w-44"
+                    className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:w-44"
                   >
                     <option value="all">All transports</option>
                     <option value="mcp_oauth">mcp_oauth</option>
@@ -817,24 +840,27 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                     return (
                       <article
                         key={profile.id}
-                        className="flex min-w-0 flex-col justify-between rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)]"
+                        className="flex min-w-0 flex-col justify-between rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] transition-all duration-[var(--k-motion)] hover:border-[var(--k-accent-border)] hover:shadow-[var(--k-shadow)]"
                       >
                         <div className="space-y-3">
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 items-center gap-3">
                               <AgentBadgeAvatar
                                 brandId={brandId}
-                                size={40}
+                                size={42}
                                 status={profile.status === "active" ? "online" : "idle"}
                               />
                               <div className="min-w-0">
-                                <h2 className="truncate text-[15px] font-semibold text-[var(--k-text)]">
+                                <h2 className="truncate text-[15px] font-bold tracking-[-0.015em] text-[var(--k-text)]">
                                   {profile.display_name}
                                 </h2>
                                 <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
                                   <span>{profile.provider}</span>
                                   <span>·</span>
-                                  <span>{profile.transport_mode}</span>
+                                  <span className="inline-flex items-center gap-1 text-[var(--k-text-secondary)]">
+                                    <TransportProtocolIcon mode={profile.transport_mode} />
+                                    {profile.transport_mode}
+                                  </span>
                                 </div>
                               </div>
                             </div>
@@ -845,7 +871,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
 
                           {profile.skills.length > 0 && (
                             <div>
-                              <div className="mb-1 font-mono text-[10.5px] text-[var(--k-text-muted)] uppercase">
+                              <div className="mb-1.5 font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
                                 Skills
                               </div>
                               <div className="flex flex-wrap gap-1.5">
@@ -860,7 +886,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
 
                           {profile.tools.length > 0 && (
                             <div>
-                              <div className="mb-1 font-mono text-[10.5px] text-[var(--k-text-muted)] uppercase">
+                              <div className="mb-1.5 font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
                                 Tools
                               </div>
                               <div className="flex flex-wrap gap-1.5">
@@ -874,15 +900,20 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                           )}
                         </div>
 
-                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--k-border)] pt-3">
-                          <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
+                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--k-border-subtle)] pt-3.5">
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--k-success)]" />
                             {profile.status}
                           </span>
                           <button
                             type="button"
                             disabled={!selectedRoomId || installingId === profile.id}
                             onClick={() => void handleInstallAgent(profile)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[12.5px] font-semibold transition-all disabled:opacity-50 ${
+                              installed
+                                ? "border border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]"
+                                : "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
+                            }`}
                           >
                             {installed ? (
                               <>
@@ -915,7 +946,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
           id="w2-panel-dag"
           role="tabpanel"
           aria-labelledby="w2-tab-dag"
-          className="mt-5 space-y-5"
+          className="space-y-5"
         >
           {dagDisabled ? (
             <FeatureDisabledBanner moduleLabel="DAG Planner" />
@@ -923,15 +954,18 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
             <>
               <form
                 onSubmit={(e) => void handleGenerateDag(e)}
-                className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
+                className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5"
               >
-                <label
-                  htmlFor="w2-dag-goal"
-                  className="block text-[14px] font-semibold text-[var(--k-text)]"
-                >
-                  Goal for Agent Lead DAG Plan
-                </label>
-                <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+                <div className="flex items-center gap-2">
+                  <SequenceStreamIcon size={18} className="text-[var(--k-accent)]" />
+                  <label
+                    htmlFor="w2-dag-goal"
+                    className="block text-[14.5px] font-bold tracking-[-0.015em] text-[var(--k-text)]"
+                  >
+                    Goal for Agent Lead DAG Plan
+                  </label>
+                </div>
+                <p className="mt-1 text-[12.5px] text-[var(--k-text-muted)]">
                   Enter a high-level objective to generate an editable multi-agent dependency graph.
                 </p>
                 <textarea
@@ -940,13 +974,13 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                   value={dagGoal}
                   onChange={(e) => setDagGoal(e.target.value)}
                   placeholder="Ship billing reconciliation audit with schema tests and PR summary…"
-                  className="mt-3 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                  className="mt-3 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                 />
                 <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="submit"
                     disabled={!selectedRoomId || !dagGoal.trim() || generatingDag}
-                    className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                    className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                   >
                     <GitFork className="h-4 w-4" aria-hidden="true" />
                     {generatingDag ? "Generating…" : "Generate Plan"}
@@ -967,11 +1001,11 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {dagLoading ? (
                 <SkeletonRows rows={3} />
               ) : activePlan ? (
-                <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--k-border)] pb-3">
+                <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--k-border)] pb-3.5">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
+                        <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                           Plan Nodes ({draftNodes.length})
                         </h2>
                         <Badge tone={activePlan.status === "materialized" ? "success" : "accent"}>
@@ -993,7 +1027,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                         type="button"
                         disabled={activePlan.status !== "draft"}
                         onClick={addDraftNode}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                         Add Node
@@ -1006,7 +1040,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                           activePlan.status !== "draft"
                         }
                         onClick={() => void handleMaterializeDag()}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                         {materializingDag
@@ -1022,12 +1056,20 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                     {draftNodes.map((node, index) => (
                       <div
                         key={`${node.key}-${index}`}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5"
+                        className="rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 transition-colors hover:border-[var(--k-accent-border)]"
                       >
-                        <div className="mb-2.5 flex items-center justify-between gap-2">
-                          <span className="font-mono text-[12px] font-semibold text-[var(--k-accent)]">
-                            {node.key}
-                          </span>
+                        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] font-mono text-[11px] font-bold text-[var(--k-accent)]">
+                              {index + 1}
+                            </span>
+                            <span className="font-mono text-[12.5px] font-semibold text-[var(--k-accent)]">
+                              {node.key}
+                            </span>
+                            {node.depends_on.length > 0 && (
+                              <Badge tone="violet">after: {node.depends_on.join(", ")}</Badge>
+                            )}
+                          </div>
                           {draftNodes.length > 1 && activePlan.status === "draft" && (
                             <button
                               type="button"
@@ -1192,7 +1234,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
           id="w2-panel-cost"
           role="tabpanel"
           aria-labelledby="w2-tab-cost"
-          className="mt-5 space-y-6"
+          className="space-y-6"
         >
           {costDisabled ? (
             <FeatureDisabledBanner moduleLabel="Cost Guard" />
@@ -1213,11 +1255,14 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               ) : (
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   {/* Budget Usage Bars */}
-                  <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
-                    <div className="mb-4 flex items-center justify-between gap-2">
-                      <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
-                        Room & Agent Budget Guard
-                      </h2>
+                  <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <FinOpsBreakerIcon size={18} className="text-[var(--k-accent)]" />
+                        <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                          Room & Agent Budget Guard
+                        </h2>
+                      </div>
                       {primaryBudget && (
                         <Badge tone="accent">
                           Per-task cap: {formatCents(primaryBudget.per_task_limit_cents)}
@@ -1226,7 +1271,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                     </div>
 
                     {primaryBudget ? (
-                      <div className="space-y-4">
+                      <div className="space-y-3">
                         <BudgetMeter
                           label="Daily Spend"
                           spentCents={primaryBudget.spent_day_cents}
@@ -1250,16 +1295,16 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                   <form
                     noValidate
                     onSubmit={(e) => void handleSaveBudget(e)}
-                    className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
+                    className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
                   >
-                    <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
+                    <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                       Configure Hard Limits (cents)
                     </h2>
                     <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div>
                         <label
                           htmlFor="w2-cap-daily"
-                          className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                          className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                         >
                           Daily Limit
                         </label>
@@ -1269,13 +1314,13 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                           min={0}
                           value={capDaily}
                           onChange={(e) => setCapDaily(e.target.value)}
-                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                         />
                       </div>
                       <div>
                         <label
                           htmlFor="w2-cap-monthly"
-                          className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                          className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                         >
                           Monthly Limit
                         </label>
@@ -1285,13 +1330,13 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                           min={0}
                           value={capMonthly}
                           onChange={(e) => setCapMonthly(e.target.value)}
-                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                         />
                       </div>
                       <div>
                         <label
                           htmlFor="w2-cap-task"
-                          className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
+                          className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
                         >
                           Per-Task Cap
                         </label>
@@ -1301,7 +1346,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                           min={0}
                           value={capPerTask}
                           onChange={(e) => setCapPerTask(e.target.value)}
-                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                          className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                         />
                       </div>
                     </div>
@@ -1309,7 +1354,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                       <button
                         type="submit"
                         disabled={!selectedRoomId || savingCap}
-                        className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                        className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                       >
                         {savingCap ? "Saving…" : "Save Limits"}
                       </button>
@@ -1319,9 +1364,9 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               )}
 
               {/* Per-task Cost Breakdown Table */}
-              <div className="overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)]">
-                <div className="border-b border-[var(--k-border)] px-4 py-3">
-                  <h2 className="text-[15px] font-semibold text-[var(--k-text)]">
+              <div className="overflow-hidden rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]">
+                <div className="border-b border-[var(--k-border)] px-5 py-3.5">
+                  <h2 className="text-[15px] font-bold tracking-[-0.015em] text-[var(--k-text)]">
                     Per-Task Cost Breakdown
                   </h2>
                 </div>
@@ -1346,7 +1391,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                         {costSummary.ledger.map((row) => (
                           <tr
                             key={row.id}
-                            className="border-b border-[var(--k-border)] last:border-b-0"
+                            className="border-b border-[var(--k-border)] transition-colors hover:bg-[var(--k-hover)] last:border-b-0"
                           >
                             <td className="px-4 py-3 font-mono text-[12px] text-[var(--k-accent)]">
                               {row.task_id ?? "—"}
@@ -1381,11 +1426,11 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
           {approvalsDisabled ? (
             <FeatureDisabledBanner moduleLabel="Risky Approvals" />
           ) : (
-            <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5">
+            <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
               <div className="mb-4 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <ShieldAlert className="h-4 w-4 text-[var(--k-warning)]" aria-hidden="true" />
-                  <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
+                  <ZeroTrustHitlIcon size={18} className="text-[var(--k-warning)]" />
+                  <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                     Risky Approvals Queue ({riskyApprovals.length})
                   </h2>
                 </div>
@@ -1470,129 +1515,18 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
         </section>
       )}
 
-      {/* Panel 4: Schedules */}
+      {/* Panel 4: Schedules — 2-Column Data-First Grid (Active Schedules FIRST in xl:col-span-7, Create Rail in xl:col-span-5) */}
       {activeTab === "schedules" && (
         <section
           id="w2-panel-schedules"
           role="tabpanel"
           aria-labelledby="w2-tab-schedules"
-          className="mt-5 space-y-5"
+          className="space-y-4"
         >
           {schedDisabled ? (
             <FeatureDisabledBanner moduleLabel="Room Schedules" />
           ) : (
             <>
-              <form
-                noValidate
-                onSubmit={(e) => void handleCreateSchedule(e)}
-                className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5"
-              >
-                <h2 className="text-[16px] font-semibold text-[var(--k-text)]">
-                  Create Recurring Schedule
-                </h2>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div>
-                    <label
-                      htmlFor="w2-sched-name"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Schedule Name
-                    </label>
-                    <input
-                      id="w2-sched-name"
-                      type="text"
-                      value={schedName}
-                      onChange={(e) => setSchedName(e.target.value)}
-                      placeholder="Weekday morning standup digest"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="w2-sched-kind"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Action Kind
-                    </label>
-                    <select
-                      id="w2-sched-kind"
-                      value={schedKind}
-                      onChange={(e) => setSchedKind(e.target.value as ScheduleActionKind)}
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    >
-                      <option value="daily_summary">daily_summary</option>
-                      <option value="weekly_report">weekly_report</option>
-                      <option value="custom_prompt">custom_prompt</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="w2-sched-cron"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Cron Expression (5-field)
-                    </label>
-                    <input
-                      id="w2-sched-cron"
-                      type="text"
-                      value={schedCron}
-                      onChange={(e) => setSchedCron(e.target.value)}
-                      placeholder="0 9 * * 1-5"
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="w2-sched-cost"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Max Cost (cents)
-                    </label>
-                    <input
-                      id="w2-sched-cost"
-                      type="number"
-                      min={0}
-                      value={schedMaxCost}
-                      onChange={(e) => setSchedMaxCost(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-
-                  <div className="md:col-span-2">
-                    <label
-                      htmlFor="w2-sched-prompt"
-                      className="mb-1 block font-mono text-[11px] text-[var(--k-text-muted)] uppercase"
-                    >
-                      Custom Prompt
-                    </label>
-                    <textarea
-                      id="w2-sched-prompt"
-                      rows={2}
-                      value={schedPrompt}
-                      onChange={(e) => setSchedPrompt(e.target.value)}
-                      placeholder="Summarize active blockers, merged PRs, and pending approvals."
-                      className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-                    />
-                  </div>
-                </div>
-
-                <div className="mt-4 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={
-                      !selectedRoomId || !schedName.trim() || !schedCron.trim() || creatingSched
-                    }
-                    className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] hover:opacity-90 disabled:opacity-50"
-                  >
-                    <CalendarClock className="h-4 w-4" aria-hidden="true" />
-                    {creatingSched ? "Creating…" : "Create Schedule"}
-                  </button>
-                </div>
-              </form>
-
               {schedError && (
                 <div
                   role="alert"
@@ -1603,81 +1537,213 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                 </div>
               )}
 
-              {schedLoading ? (
-                <SkeletonRows rows={3} />
-              ) : schedules.length === 0 ? (
-                <EmptyState
-                  title="No active schedules"
-                  description="Create a recurring cron job above to automate room summaries or reports."
-                />
-              ) : (
-                <div className="space-y-3">
-                  {schedules.map((sched) => (
-                    <div
-                      key={sched.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[14.5px] font-semibold text-[var(--k-text)]">
-                            {sched.name}
-                          </span>
-                          <Badge tone={sched.enabled ? "success" : "neutral"}>
-                            {sched.enabled ? "active" : "paused"}
-                          </Badge>
-                          <Badge tone="violet">{sched.action_kind}</Badge>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                          <span>cron: {sched.cron_expr}</span>
-                          <span>max: {formatCents(sched.max_cost_cents)}</span>
-                          {sched.next_run_at && <span>next: {sched.next_run_at}</span>}
-                        </div>
-                        {sched.prompt && (
-                          <p className="mb-0 break-words text-[12.5px] text-[var(--k-text-secondary)]">
-                            {sched.prompt}
-                          </p>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleSchedule(sched)}
-                        className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
-                      >
-                        {sched.enabled ? "Pause" : "Resume"}
-                      </button>
+              <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+                {/* Primary Data Canvas: Active Schedules + Runs FIRST */}
+                <div className="min-w-0 space-y-4 xl:col-span-7">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CalendarClock
+                        className="h-4 w-4 text-[var(--k-accent)]"
+                        aria-hidden="true"
+                      />
+                      <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                        Active Schedules ({schedules.length})
+                      </h2>
                     </div>
-                  ))}
-                </div>
-              )}
-
-              {scheduleRuns.length > 0 && (
-                <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4">
-                  <h2 className="mb-2.5 font-mono text-[11.5px] tracking-wider text-[var(--k-text-muted)] uppercase">
-                    Recent Schedule Runs ({scheduleRuns.length})
-                  </h2>
-                  <div className="space-y-2">
-                    {scheduleRuns.map((run) => (
-                      <div
-                        key={run.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <Badge tone={run.status === "completed" ? "success" : "warning"}>
-                            {run.status}
-                          </Badge>
-                          <span className="truncate text-[var(--k-text-secondary)]">
-                            {run.summary || run.schedule_id}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                          {formatCents(run.cost_cents)} · {run.ran_at}
-                        </span>
-                      </div>
-                    ))}
                   </div>
+
+                  {schedLoading ? (
+                    <SkeletonRows rows={3} />
+                  ) : schedules.length === 0 ? (
+                    <EmptyState
+                      title="No active schedules"
+                      description="Create a recurring cron job in the side panel to automate room summaries or reports."
+                    />
+                  ) : (
+                    <div className="space-y-3">
+                      {schedules.map((sched) => (
+                        <div
+                          key={sched.id}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] transition-all hover:border-[var(--k-accent-border)]"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[14.5px] font-semibold text-[var(--k-text)]">
+                                {sched.name}
+                              </span>
+                              <Badge tone={sched.enabled ? "success" : "neutral"}>
+                                {sched.enabled ? "active" : "paused"}
+                              </Badge>
+                              <Badge tone="violet">{sched.action_kind}</Badge>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                              <span>cron: {sched.cron_expr}</span>
+                              <span>max: {formatCents(sched.max_cost_cents)}</span>
+                              {sched.next_run_at && <span>next: {sched.next_run_at}</span>}
+                            </div>
+                            {sched.prompt && (
+                              <p className="mb-0 break-words text-[12.5px] text-[var(--k-text-secondary)]">
+                                {sched.prompt}
+                              </p>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleSchedule(sched)}
+                            className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+                          >
+                            {sched.enabled ? "Pause" : "Resume"}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {scheduleRuns.length > 0 && (
+                    <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)]">
+                      <h2 className="mb-2.5 font-mono text-[11.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                        Recent Schedule Runs ({scheduleRuns.length})
+                      </h2>
+                      <div className="space-y-2">
+                        {scheduleRuns.map((run) => (
+                          <div
+                            key={run.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px]"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Badge tone={run.status === "completed" ? "success" : "warning"}>
+                                {run.status}
+                              </Badge>
+                              <span className="truncate text-[var(--k-text-secondary)]">
+                                {run.summary || run.schedule_id}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                              {formatCents(run.cost_cents)} · {run.ran_at}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
+
+                {/* Right Sticky Create Rail */}
+                <form
+                  noValidate
+                  onSubmit={(e) => void handleCreateSchedule(e)}
+                  className="min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-5"
+                >
+                  <div className="flex items-center gap-2">
+                    <Plus className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
+                    <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                      Create Recurring Schedule
+                    </h2>
+                  </div>
+                  <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor="w2-sched-name"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Schedule Name
+                      </label>
+                      <input
+                        id="w2-sched-name"
+                        type="text"
+                        value={schedName}
+                        onChange={(e) => setSchedName(e.target.value)}
+                        placeholder="Weekday morning standup digest"
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="w2-sched-kind"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Action Kind
+                      </label>
+                      <select
+                        id="w2-sched-kind"
+                        value={schedKind}
+                        onChange={(e) => setSchedKind(e.target.value as ScheduleActionKind)}
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                      >
+                        <option value="daily_summary">daily_summary</option>
+                        <option value="weekly_report">weekly_report</option>
+                        <option value="custom_prompt">custom_prompt</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="w2-sched-cost"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Max Cost (cents)
+                      </label>
+                      <input
+                        id="w2-sched-cost"
+                        type="number"
+                        min={0}
+                        value={schedMaxCost}
+                        onChange={(e) => setSchedMaxCost(e.target.value)}
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor="w2-sched-cron"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Cron Expression (5-field)
+                      </label>
+                      <input
+                        id="w2-sched-cron"
+                        type="text"
+                        value={schedCron}
+                        onChange={(e) => setSchedCron(e.target.value)}
+                        placeholder="0 9 * * 1-5"
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor="w2-sched-prompt"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Custom Prompt
+                      </label>
+                      <textarea
+                        id="w2-sched-prompt"
+                        rows={2}
+                        value={schedPrompt}
+                        onChange={(e) => setSchedPrompt(e.target.value)}
+                        placeholder="Summarize active blockers, merged PRs, and pending approvals."
+                        className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-3 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={
+                        !selectedRoomId || !schedName.trim() || !schedCron.trim() || creatingSched
+                      }
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2.5 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50 sm:w-auto"
+                    >
+                      <CalendarClock className="h-4 w-4" aria-hidden="true" />
+                      {creatingSched ? "Creating…" : "Create Schedule"}
+                    </button>
+                  </div>
+                </form>
+              </div>
             </>
           )}
         </section>

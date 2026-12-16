@@ -11,12 +11,13 @@ import {
 } from "../api/kumiro";
 import { getStoredSession } from "../api/session";
 import { AgentLogo } from "../shared/agent-logos";
+import { KumiroLogoMark } from "../shared/brand";
 import { useI18n } from "../shared/i18n";
 import { roomPath, rooms, useRead, useText } from "./common";
 import Connect from "./Connect";
 import { readRooms } from "./onboarding";
-import Room from "./Room";
 import print from "./print.svg";
+import Room from "./Room";
 import "./studio.css";
 
 function Login() {
@@ -60,6 +61,12 @@ function Login() {
             </span>
           </button>
         ))}
+        <small className="trust-note">
+          {t(
+            "OAuth 2.1 PKCE · Khóa tệp xác định · Không lưu mật khẩu",
+            "OAuth 2.1 PKCE · Deterministic leases · Zero-trust room access",
+          )}
+        </small>
       </div>
     </section>
   );
@@ -72,13 +79,16 @@ function Directory({ org }: { org: string }) {
   if (!data.length) return <Connect org={org} />;
   if (data.length === 1) return <Navigate replace to={roomPath(data[0]!.id)} />;
   return (
-    <section className="sheet">
+    <section className="sheet directory">
+      <strong>{t("Không gian làm việc", "Workspace rooms")}</strong>
       <h1>{t("Chọn phòng", "Choose a room")}</h1>
-      {data.map((r) => (
-        <Link className="button light" key={r.id} to={roomPath(r.id)}>
-          {r.name}
-        </Link>
-      ))}
+      <div className="directory-list">
+        {data.map((r) => (
+          <Link className="button light" key={r.id} to={roomPath(r.id)}>
+            {r.name}
+          </Link>
+        ))}
+      </div>
     </section>
   );
 }
@@ -98,7 +108,11 @@ function Current({ org, id, connect }: { org: string; id: string; connect: boole
   return (
     <>
       {notice}
-      {failed && !data && <Link to={rooms}>{t("Quay lại danh sách phòng", "Back to rooms")}</Link>}
+      {failed && !data && (
+        <Link className="back" to={rooms}>
+          {t("Quay lại danh sách phòng", "Back to rooms")}
+        </Link>
+      )}
       {data &&
         (connect ? (
           <Connect org={org} detail={data} stale={failed} />
@@ -125,8 +139,8 @@ export default function Studio() {
     <div className="v7 notranslate" translate="no" lang={t("vi", "en")}>
       <header>
         <Link className="brand" to={rooms}>
-          <img src="/brand/icon.svg" width="36" alt="" />
-          Kumiro
+          <KumiroLogoMark size={32} />
+          <span>Kumiro</span>
         </Link>
         {org && (
           <button className="exit" onClick={() => void logout().then(() => exit(true))}>

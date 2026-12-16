@@ -44,20 +44,21 @@ export function Badge({
   tone = "neutral",
   children,
 }: {
-  tone?: "neutral" | "accent" | "violet" | "success" | "warning" | "danger";
+  tone?: "neutral" | "accent" | "violet" | "cyan" | "success" | "warning" | "danger";
   children: ReactNode;
 }) {
   const styles: Record<string, string> = {
-    neutral: "border-[var(--k-border)] bg-[var(--k-hover)] text-[var(--k-text-secondary)]",
+    neutral: "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]",
     accent: "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]",
     violet: "border-[var(--k-violet-border)] bg-[var(--k-violet-soft)] text-[var(--k-violet)]",
+    cyan: "border-[var(--k-cyan-border)] bg-[var(--k-cyan-soft)] text-[var(--k-cyan-text)]",
     success: "border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]",
     warning: "border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] text-[var(--k-warning)]",
     danger: "border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] text-[var(--k-danger)]",
   };
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium ${styles[tone]}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium shadow-[var(--k-shadow-xs)] ${styles[tone]}`}
     >
       {children}
     </span>
@@ -110,7 +111,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed right-3 bottom-[8.5rem] left-3 z-[90] flex flex-col gap-2 sm:top-[4.25rem] sm:right-4 sm:bottom-auto sm:left-auto sm:w-[360px]"
+        className="pointer-events-none fixed right-3 bottom-[4.75rem] left-3 z-[90] flex flex-col gap-2 sm:top-[4rem] sm:right-4 sm:bottom-auto sm:left-auto sm:w-[368px]"
       >
         {toasts.map((t) => {
           const Icon =
@@ -129,15 +130,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 : t.tone === "warning"
                   ? "text-[var(--k-warning)]"
                   : "text-[var(--k-accent)]";
+          const railColor =
+            t.tone === "success"
+              ? "bg-[var(--k-success)]"
+              : t.tone === "error"
+                ? "bg-[var(--k-danger)]"
+                : t.tone === "warning"
+                  ? "bg-[var(--k-warning)]"
+                  : "bg-[var(--k-accent)]";
 
           return (
             <ToastMotion key={t.id} expire={() => dismiss(t.id)}>
-              <div className="pointer-events-auto flex items-start gap-2.5 rounded-[14px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-3.5 shadow-[var(--k-shadow-card)]">
+              <div className="pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-[14px] border border-[var(--k-border)] bg-[var(--k-surface)] py-3.5 pr-3.5 pl-4 shadow-[var(--k-shadow-float)]">
+                <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-1 ${railColor}`} />
                 <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${color}`} />
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-semibold text-[var(--k-text)]">{t.title}</div>
                   {t.description && (
-                    <div className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--k-text-muted)]">
                       {t.description}
                     </div>
                   )}
@@ -146,7 +156,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                   type="button"
                   aria-label="Dismiss notification"
                   onClick={() => dismiss(t.id)}
-                  className="rounded p-0.5 text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                  className="rounded-lg p-1 text-[var(--k-text-muted)] transition-colors hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -228,22 +238,24 @@ export function Modal({
         aria-hidden="true"
       />
       <Reveal
-        className={`relative z-10 w-full ${maxWidth} max-h-[90vh] overflow-y-auto rounded-[20px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-modal)]`}
+        className={`relative z-10 w-full ${maxWidth} max-h-[90vh] overflow-y-auto rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-modal)]`}
       >
-        <div className="mb-4 flex items-start justify-between gap-4">
-          <div>
-            <h2 className="m-0 text-[18px] font-semibold tracking-tight text-[var(--k-text)]">
+        <div className="mb-4 flex items-start justify-between gap-4 border-b border-[var(--k-border-subtle)] pb-3.5">
+          <div className="min-w-0">
+            <h2 className="m-0 text-[17px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
               {title}
             </h2>
             {subtitle && (
-              <p className="mt-1 mb-0 text-[13px] text-[var(--k-text-muted)]">{subtitle}</p>
+              <p className="mt-1 mb-0 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
+                {subtitle}
+              </p>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="rounded-lg p-1.5 text-[var(--k-text-muted)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+            className="shrink-0 rounded-lg border border-transparent p-1.5 text-[var(--k-text-muted)] transition-colors hover:border-[var(--k-border)] hover:bg-[var(--k-bg-elevated)] hover:text-[var(--k-text)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -264,10 +276,14 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-[18px] border border-dashed border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-6 py-12 text-center">
+    <div className="k-grid-bg flex flex-col items-center justify-center rounded-[18px] border border-dashed border-[var(--k-border-strong)] bg-[var(--k-surface)] px-6 py-12 text-center shadow-[var(--k-shadow-xs)]">
       <StateIllustration kind="empty-room" />
-      <div className="text-[15px] font-semibold text-[var(--k-text)]">{title}</div>
-      <p className="mt-1 max-w-sm text-[13px] text-[var(--k-text-muted)]">{description}</p>
+      <div className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--k-text)]">
+        {title}
+      </div>
+      <p className="mt-1 max-w-sm text-[13px] leading-relaxed text-[var(--k-text-muted)]">
+        {description}
+      </p>
       {action && <div className="mt-4">{action}</div>}
     </div>
   );
@@ -277,7 +293,10 @@ export function SkeletonRows({ rows = 4 }: { rows?: number }) {
   return (
     <div className="space-y-2.5" aria-busy="true" aria-label="Loading">
       {Array.from({ length: rows }).map((_, i) => (
-        <div key={i} className="k-skeleton h-12 w-full" />
+        <div
+          key={i}
+          className="k-skeleton h-12 w-full rounded-[12px] border border-[var(--k-border-subtle)]"
+        />
       ))}
     </div>
   );
@@ -314,7 +333,7 @@ export function KeyboardShortcutsModal({
               <Keyboard className="h-3.5 w-3.5 text-[var(--k-accent)]" />
               {desc}
             </span>
-            <kbd className="rounded-md border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--k-text)]">
+            <kbd className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)]">
               {keyCombo}
             </kbd>
           </div>
@@ -392,11 +411,15 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, BoundarySt
           <div
             role="alert"
             data-testid="error-boundary"
-            className="w-full max-w-md rounded-[20px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6 text-center"
+            className="w-full max-w-md rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 text-center shadow-[var(--k-shadow-card)]"
           >
-            <AlertTriangle className="mx-auto h-8 w-8 text-[var(--k-warning)]" />
-            <h1 className="mt-3 text-[18px] font-semibold text-[var(--k-text)]">{text.title}</h1>
-            <p className="mt-2 font-mono text-[12px] break-words text-[var(--k-danger)]">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)]">
+              <AlertTriangle className="h-6 w-6 text-[var(--k-warning)]" />
+            </div>
+            <h1 className="mt-3.5 text-[18px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+              {text.title}
+            </h1>
+            <p className="mt-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-2 font-mono text-[12px] break-words text-[var(--k-danger)]">
               {this.state.name}: {this.state.message}
             </p>
             <p className="mt-3 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
@@ -406,14 +429,14 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, BoundarySt
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+                className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
               >
                 {text.reload}
               </button>
               {inConsole && (
                 <a
                   href="/app/rooms"
-                  className="rounded-xl border border-[var(--k-border-strong)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)]"
+                  className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
                 >
                   {text.home}
                 </a>

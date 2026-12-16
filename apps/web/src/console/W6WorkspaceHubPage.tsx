@@ -2,10 +2,7 @@ import {
   ArrowRight,
   Bell,
   BellOff,
-  Bot,
-  CheckSquare,
   Compass,
-  Hash,
   Layers,
   LayoutList,
   Palette,
@@ -27,6 +24,13 @@ import {
 } from "../api/w6";
 import { CONSOLE_URL, isW6PackOnboardingEnabled } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
+import {
+  ConvergenceRoomIcon,
+  CrdtLiveStageIcon,
+  DeterministicLeaseIcon,
+  OrchestratorNodeIcon,
+  ZeroTrustHitlIcon,
+} from "../shared/kumiro-icons";
 import { registerKumiroServiceWorker } from "../shared/pwa";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
@@ -178,14 +182,14 @@ export function W6WorkspaceHubPage() {
         label: t.console.nav.approvals,
         description: "Review pending human-in-the-loop gates",
         to: `${CONSOLE_URL}/approvals`,
-        icon: CheckSquare,
+        icon: ZeroTrustHitlIcon,
       },
       {
         id: "collab",
         label: "Collab Studio",
         description: "Docs, threads, artifacts & shares",
         to: `${CONSOLE_URL}/collab`,
-        icon: Layers,
+        icon: CrdtLiveStageIcon,
       },
       {
         id: "design-system",
@@ -341,28 +345,28 @@ export function W6WorkspaceHubPage() {
     {
       label: w6.hub.roomsActive,
       value: rooms.length,
-      icon: Hash,
+      icon: ConvergenceRoomIcon,
       tone: "accent" as const,
       to: rooms[0] ? `${CONSOLE_URL}/rooms/${rooms[0].id}` : onboardingHref,
     },
     {
       label: w6.hub.tasksOpen,
       value: summary?.openTaskCount ?? 0,
-      icon: LayoutList,
+      icon: DeterministicLeaseIcon,
       tone: "violet" as const,
       to: `${CONSOLE_URL}/tasks`,
     },
     {
       label: w6.hub.approvalsPending,
       value: summary?.pendingApprovalsCount ?? 0,
-      icon: CheckSquare,
+      icon: ZeroTrustHitlIcon,
       tone: "warning" as const,
       to: `${CONSOLE_URL}/approvals`,
     },
     {
       label: "Active Agents",
       value: summary?.activeAgentsCount ?? 0,
-      icon: Bot,
+      icon: OrchestratorNodeIcon,
       tone: "success" as const,
       to: `${CONSOLE_URL}/agents`,
     },
@@ -374,18 +378,18 @@ export function W6WorkspaceHubPage() {
       className="notranslate min-w-0 max-w-full space-y-6 overflow-x-hidden p-4 sm:p-6"
     >
       {/* Header */}
-      <header className="flex min-w-0 flex-col justify-between gap-4 sm:flex-row sm:items-center">
+      <header className="k-mesh-bg flex min-w-0 flex-col justify-between gap-4 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] sm:flex-row sm:items-center sm:p-6">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--k-accent)]">
-            <Compass className="h-4 w-4 shrink-0" />
-            <span className="truncate font-mono uppercase tracking-wider">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--k-accent)]">
+            <Compass className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate font-mono tracking-wider uppercase">
               {activeWorkspace.name}
             </span>
           </div>
-          <h1 className="mt-1 text-[22px] font-semibold tracking-[-0.02em] text-[var(--k-text)] break-words">
+          <h1 className="mt-2 text-[24px] font-semibold tracking-[-0.025em] text-[var(--k-text)] break-words">
             {w6.hub.title}
           </h1>
-          <p className="mt-1 text-[13.5px] text-[var(--k-text-muted)] break-words">
+          <p className="mt-1 text-[13.5px] text-[var(--k-text-secondary)] break-words">
             {w6.hub.subtitle}
           </p>
         </div>
@@ -393,7 +397,7 @@ export function W6WorkspaceHubPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Link
             to={onboardingHref}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)]"
           >
             <Rocket className="h-4 w-4 text-[var(--k-accent)]" />
             <span>{onboardingLabel}</span>
@@ -401,7 +405,7 @@ export function W6WorkspaceHubPage() {
           <button
             type="button"
             onClick={openNewRoomModal}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
           >
             <Plus className="h-4 w-4" />
             <span>New room</span>
@@ -415,7 +419,10 @@ export function W6WorkspaceHubPage() {
           {w6.hub.searchLabel}
         </label>
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-text-muted)]" />
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]"
+          />
           <input
             id="hub-global-search"
             type="search"
@@ -423,7 +430,7 @@ export function W6WorkspaceHubPage() {
             onChange={(e) => setQuery(e.target.value)}
             placeholder={w6.hub.searchLabel}
             aria-label={w6.hub.searchLabel}
-            className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2.5 pr-4 pl-10 text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+            className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2.5 pr-4 pl-10 text-[14px] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] outline-none focus:border-[var(--k-accent)]"
           />
         </div>
       </div>
@@ -434,7 +441,7 @@ export function W6WorkspaceHubPage() {
       ) : (
         <section
           aria-label="Workspace KPIs"
-          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+          className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4"
         >
           {kpis.map((kpi) => {
             const Icon = kpi.icon;
@@ -442,16 +449,18 @@ export function W6WorkspaceHubPage() {
               <Link
                 key={kpi.label}
                 to={kpi.to}
-                className="group flex min-w-0 flex-col justify-between gap-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 transition-colors hover:border-[var(--k-accent-border)]"
+                className="group flex min-w-0 flex-col justify-between gap-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] transition-all hover:border-[var(--k-accent-border)]"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-[12.5px] font-medium text-[var(--k-text-muted)]">
+                  <span className="truncate text-[12.5px] font-medium text-[var(--k-text-secondary)]">
                     {kpi.label}
                   </span>
-                  <Icon className="h-4 w-4 shrink-0 text-[var(--k-accent)]" />
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-accent)] transition-colors group-hover:border-[var(--k-accent-border)] group-hover:bg-[var(--k-accent-soft)]">
+                    <Icon size={16} />
+                  </span>
                 </div>
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-mono text-[26px] font-semibold tracking-tight text-[var(--k-text)]">
+                  <span className="font-mono text-[26px] font-semibold tracking-tight text-[var(--k-text)] tabular-nums">
                     {kpi.value}
                   </span>
                   <Badge tone={kpi.tone}>Live</Badge>
@@ -466,9 +475,12 @@ export function W6WorkspaceHubPage() {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="min-w-0 space-y-4 lg:col-span-2">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[16px] font-semibold tracking-tight text-[var(--k-text)]">
-              {w6.hub.roomsActive}
-            </h2>
+            <div className="flex items-center gap-2">
+              <ConvergenceRoomIcon size={18} className="text-[var(--k-accent)]" />
+              <h2 className="text-[16px] font-semibold tracking-tight text-[var(--k-text)]">
+                {w6.hub.roomsActive}
+              </h2>
+            </div>
             <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
               {filteredRooms.length} shown
             </span>
@@ -482,7 +494,7 @@ export function W6WorkspaceHubPage() {
                 <div className="flex flex-wrap justify-center gap-2">
                   <Link
                     to={onboardingHref}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
                   >
                     <Rocket className="h-4 w-4" />
                     <span>{onboardingLabel}</span>
@@ -503,16 +515,22 @@ export function W6WorkspaceHubPage() {
               No rooms match &quot;{query}&quot;.
             </div>
           ) : (
-            <div data-testid="hub-rooms-grid" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div data-testid="hub-rooms-grid" className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               {filteredRooms.map((room) => (
                 <article
                   key={room.id}
-                  className="flex min-w-0 flex-col justify-between gap-4 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 transition-colors hover:border-[var(--k-border-strong)]"
+                  className="flex min-w-0 flex-col justify-between gap-4 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent-border)] hover:shadow-[var(--k-shadow-card)]"
                 >
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-[14px] font-semibold text-[var(--k-text)]">
-                        #{room.name}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <ConvergenceRoomIcon
+                          size={16}
+                          className="shrink-0 text-[var(--k-accent)]"
+                        />
+                        <span className="truncate font-mono text-[14px] font-semibold text-[var(--k-text)]">
+                          #{room.name}
+                        </span>
                       </span>
                       <Badge tone={room.status === "active" ? "success" : "neutral"}>
                         {room.status}
@@ -526,14 +544,14 @@ export function W6WorkspaceHubPage() {
                   <div className="flex flex-wrap items-center gap-2">
                     <Link
                       to={`${CONSOLE_URL}/rooms/${room.id}`}
-                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent-soft)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent)] hover:bg-[var(--k-active)]"
+                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent-soft)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent)] transition-colors hover:bg-[var(--k-active)]"
                     >
                       <span>Open room</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </Link>
                     <Link
                       to={`${CONSOLE_URL}/collab?room=${encodeURIComponent(room.id)}`}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
                     >
                       <Layers className="h-3.5 w-3.5" />
                       <span>Collab</span>
@@ -549,7 +567,7 @@ export function W6WorkspaceHubPage() {
         <div className="min-w-0 space-y-4">
           <section
             aria-label={w6.hub.pushTitle}
-            className="min-w-0 space-y-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
+            className="min-w-0 space-y-3 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)]"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
@@ -575,7 +593,7 @@ export function W6WorkspaceHubPage() {
 
             {rooms.length > 0 && (
               <label className="block space-y-1 text-[11.5px] text-[var(--k-text-secondary)]">
-                <span className="font-mono uppercase tracking-wider text-[var(--k-text-muted)]">
+                <span className="font-mono tracking-wider text-[var(--k-text-muted)] uppercase">
                   Target room
                 </span>
                 <select
@@ -608,7 +626,7 @@ export function W6WorkspaceHubPage() {
                   type="button"
                   disabled={pushBusy || !targetRoomId}
                   onClick={() => void handleDisablePush()}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] disabled:opacity-50"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-50"
                 >
                   <BellOff className="h-4 w-4" />
                   <span>{w6.hub.pushDisable}</span>
@@ -618,7 +636,7 @@ export function W6WorkspaceHubPage() {
                   type="button"
                   disabled={pushBusy || !targetRoomId}
                   onClick={() => void handleEnablePush()}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
                 >
                   <Bell className="h-4 w-4" />
                   <span>{w6.hub.pushEnable}</span>
@@ -629,7 +647,7 @@ export function W6WorkspaceHubPage() {
 
           <section
             aria-label="Quick actions"
-            className="min-w-0 space-y-2.5 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
+            className="min-w-0 space-y-2.5 rounded-[16px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)]"
           >
             <h2 className="text-[14.5px] font-semibold text-[var(--k-text)]">Quick actions</h2>
             <div className="space-y-2">
@@ -639,7 +657,7 @@ export function W6WorkspaceHubPage() {
                   <Link
                     key={action.id}
                     to={action.to}
-                    className="flex min-h-[44px] min-w-0 items-center gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 transition-colors hover:border-[var(--k-accent-border)]"
+                    className="flex min-h-[44px] min-w-0 items-center gap-3 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]/75 p-3 transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-surface)]"
                   >
                     <Icon className="h-4 w-4 shrink-0 text-[var(--k-accent)]" />
                     <div className="min-w-0 flex-1">

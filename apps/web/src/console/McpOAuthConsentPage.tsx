@@ -1,9 +1,11 @@
-import { ShieldCheck } from "lucide-react";
+import { AlertTriangle, CheckCircle2, KeyRound, Link2, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { allItems, ApiError, listEmployees } from "../api/kumiro";
 import { getHuman, getStoredSession } from "../api/session";
+import { KumiroWordmark } from "../shared/brand";
 import { BRAND_URLS, CONSOLE_URL, V7_UI } from "../shared/constants";
+import { ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge } from "../shared/ui";
 
 const API_URL = BRAND_URLS.API_URL;
@@ -127,9 +129,14 @@ export function McpOAuthConsentPage() {
 
   if (!session) {
     return (
-      <div className="mx-auto flex min-h-screen max-w-lg items-center justify-center px-4 py-12">
-        <div className="rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)]">
-          Redirecting to sign in...
+      <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-12">
+        <div
+          aria-hidden="true"
+          className="k-grid-bg pointer-events-none absolute inset-0 opacity-65"
+        />
+        <div className="relative z-10 flex items-center gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-card)]">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
+          <span>Redirecting to sign in...</span>
         </div>
       </div>
     );
@@ -197,101 +204,181 @@ export function McpOAuthConsentPage() {
   }
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-lg items-center px-4 py-12">
-      <div className="w-full rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6">
-        <div className="flex items-center gap-2.5">
-          <ShieldCheck className="h-5 w-5 text-[var(--k-accent)]" />
-          <h1 className="text-[18px] font-semibold text-[var(--k-text)]">Authorize MCP Client</h1>
-        </div>
-        <p className="mt-2 text-[13.5px] text-[var(--k-text-secondary)]">
-          {clientLookup.status === "loading" ? (
-            "Verifying MCP client..."
-          ) : clientLookup.status === "verified" ? (
-            <>
-              <strong className="text-[var(--k-text)]">{clientLookup.clientName}</strong> is
-              requesting access to your Kumiro workspace over MCP OAuth 2.1 (PKCE S256).
-            </>
-          ) : (
-            <span className="text-[var(--k-danger)]">{clientLookup.message}</span>
-          )}
-        </p>
+    <div className="k-mesh-bg relative flex min-h-screen flex-col items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-10">
+      <div
+        aria-hidden="true"
+        className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
+      />
 
-        <div className="mt-4 space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5 text-[12.5px]">
-          <div className="break-all">
-            <span className="text-[var(--k-text-muted)]">Redirect URI: </span>
-            <span className="font-mono text-[var(--k-text)]">{redirectUri || "—"}</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[var(--k-text-muted)]">Scopes: </span>
-            {scopes.length > 0 ? (
-              scopes.map((s) => (
-                <Badge key={s} tone="accent">
-                  {s}
-                </Badge>
-              ))
-            ) : (
-              <span className="text-[var(--k-text-secondary)]">Invalid scope request</span>
+      <div className="relative z-10 w-full max-w-[520px] space-y-5">
+        <div className="flex items-center justify-between gap-3 px-1">
+          <KumiroWordmark size={26} />
+          <Badge tone="accent">PKCE S256</Badge>
+        </div>
+
+        <div className="overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]">
+          <div
+            aria-hidden="true"
+            className="h-1 w-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism),var(--k-violet))]"
+          />
+
+          <div className="p-6 sm:p-7">
+            {/* Verified Client Header */}
+            <div className="flex items-start gap-3.5">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                <ZeroTrustHitlIcon size={22} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-[20px] leading-tight font-semibold tracking-[-0.025em] text-[var(--k-text)]">
+                    Authorize MCP Client
+                  </h1>
+                  {clientLookup.status === "verified" && <Badge tone="success">Verified</Badge>}
+                </div>
+                <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                  {clientLookup.status === "loading" ? (
+                    "Verifying MCP client..."
+                  ) : clientLookup.status === "verified" ? (
+                    <>
+                      <strong className="font-semibold text-[var(--k-text)]">
+                        {clientLookup.clientName}
+                      </strong>{" "}
+                      is requesting access to your Kumiro workspace over MCP OAuth 2.1 (PKCE S256).
+                    </>
+                  ) : (
+                    <span className="text-[var(--k-danger)]">{clientLookup.message}</span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {/* Structured Permissions & Redirect Details */}
+            <div className="mt-5 space-y-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 text-[12.5px]">
+              <div className="flex items-start gap-2.5">
+                <Link2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--k-text-muted)]" />
+                <div className="min-w-0 flex-1 break-all">
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
+                    Redirect URI
+                  </span>
+                  <div className="mt-0.5 font-mono text-[12px] text-[var(--k-text)]">
+                    {redirectUri || "—"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="border-t border-[var(--k-border)] pt-3">
+                <div className="mb-2 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
+                  <ProtocolMcpIcon size={13} className="text-[var(--k-accent)]" />
+                  <span>Requested Scopes</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {scopes.length > 0 ? (
+                    scopes.map((s) => (
+                      <Badge key={s} tone="accent">
+                        {s}
+                      </Badge>
+                    ))
+                  ) : (
+                    <span className="text-[var(--k-text-secondary)]">Invalid scope request</span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Binding Selector */}
+            <div className="mt-5">
+              {listStatus === "loading" && (
+                <p
+                  role="status"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[13px] text-[var(--k-text-secondary)]"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
+                  Loading AI employees…
+                </p>
+              )}
+              {listStatus === "failed" && (
+                <p
+                  role="alert"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-3 text-[13px] text-[var(--k-danger)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    Could not load all AI employees.
+                  </span>
+                  <button
+                    type="button"
+                    className="shrink-0 font-semibold underline"
+                    onClick={() => retry((n) => n + 1)}
+                  >
+                    Retry
+                  </button>
+                </p>
+              )}
+              {listStatus === "ready" && !employees.length && (
+                <p
+                  role="status"
+                  className="rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3.5 py-3 text-[13px] text-[var(--k-warning)]"
+                >
+                  No AI employees found. Add an agent before authorizing this client.
+                </p>
+              )}
+              {employees.length > 0 && (
+                <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                  AI Employee
+                  <select
+                    value={employeeId}
+                    onChange={(e) => setEmployeeId(e.target.value)}
+                    className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                  >
+                    {V7_UI && (
+                      <option value="" disabled>
+                        Select an agent
+                      </option>
+                    )}
+                    {employees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.display_name} ({emp.id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="mt-4 flex items-start gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{error}</span>
+              </div>
             )}
           </div>
-        </div>
 
-        {listStatus === "loading" && <p role="status">Loading AI employees…</p>}
-        {listStatus === "failed" && (
-          <p role="alert" className="mt-4 text-[var(--k-danger)]">
-            Could not load all AI employees.{" "}
-            <button type="button" className="underline" onClick={() => retry((n) => n + 1)}>
-              Retry
-            </button>
-          </p>
-        )}
-        {listStatus === "ready" && !employees.length && (
-          <p role="status">No AI employees found. Add an agent before authorizing this client.</p>
-        )}
-        {employees.length > 0 && (
-          <label className="mt-4 block text-[12.5px] text-[var(--k-text-secondary)]">
-            AI Employee
-            <select
-              value={employeeId}
-              onChange={(e) => setEmployeeId(e.target.value)}
-              className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]"
-            >
-              {V7_UI && (
-                <option value="" disabled>
-                  Select an agent
-                </option>
-              )}
-              {employees.map((emp) => (
-                <option key={emp.id} value={emp.id}>
-                  {emp.display_name} ({emp.id})
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-
-        {error && (
-          <div className="mt-4 rounded-xl border border-[var(--k-danger)]/40 bg-[var(--k-danger)]/10 px-3 py-2 text-[12.5px] text-[var(--k-danger)]">
-            {error}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-6 py-4 sm:px-7">
+            <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
+              Zero-Trust OAuth 2.1
+            </span>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={busy || clientLookup.status !== "verified"}
+                onClick={() => void submitDecision("deny")}
+                className="min-h-[42px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)] disabled:opacity-50"
+              >
+                Deny
+              </button>
+              <button
+                type="button"
+                disabled={busy || clientLookup.status !== "verified" || !employeeId}
+                onClick={() => void submitDecision("approve")}
+                className="min-h-[42px] rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+              >
+                {busy ? "Authorizing..." : "Allow"}
+              </button>
+            </div>
           </div>
-        )}
-
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            disabled={busy || clientLookup.status !== "verified"}
-            onClick={() => void submitDecision("deny")}
-            className="rounded-xl border border-[var(--k-border-strong)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)] disabled:opacity-50"
-          >
-            Deny
-          </button>
-          <button
-            type="button"
-            disabled={busy || clientLookup.status !== "verified" || !employeeId}
-            onClick={() => void submitDecision("approve")}
-            className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-          >
-            {busy ? "Authorizing..." : "Allow"}
-          </button>
         </div>
       </div>
     </div>
@@ -321,9 +408,14 @@ export function McpDeviceApprovePage() {
 
   if (!session) {
     return (
-      <div className="mx-auto flex min-h-screen max-w-md items-center justify-center px-4 py-12">
-        <div className="rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)]">
-          Redirecting to sign in...
+      <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-12">
+        <div
+          aria-hidden="true"
+          className="k-grid-bg pointer-events-none absolute inset-0 opacity-65"
+        />
+        <div className="relative z-10 flex items-center gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-card)]">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
+          <span>Redirecting to sign in...</span>
         </div>
       </div>
     );
@@ -371,61 +463,102 @@ export function McpDeviceApprovePage() {
   }
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-md items-center px-4 py-12">
-      <div className="w-full rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-6">
-        <h1 className="text-[18px] font-semibold text-[var(--k-text)]">Authorize MCP Device</h1>
-        <p className="mt-1.5 text-[13px] text-[var(--k-text-secondary)]">
-          Enter the code displayed by your CLI or headless agent.
-        </p>
+    <div className="k-mesh-bg relative flex min-h-screen flex-col items-center justify-center overflow-x-clip bg-[var(--k-bg)] px-4 py-10">
+      <div
+        aria-hidden="true"
+        className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
+      />
 
-        <label className="mt-4 block text-[12.5px] text-[var(--k-text-secondary)]">
-          User Code
-          <input
-            value={userCode}
-            onChange={(e) => setUserCode(e.target.value)}
-            placeholder="ABCD-1234"
-            className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]"
+      <div className="relative z-10 w-full max-w-[460px] space-y-5">
+        <div className="flex items-center justify-between gap-3 px-1">
+          <KumiroWordmark size={26} />
+          <Badge tone="violet">Device Grant</Badge>
+        </div>
+
+        <div className="overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]">
+          <div
+            aria-hidden="true"
+            className="h-1 w-full bg-[linear-gradient(90deg,var(--k-accent),var(--k-cyan-prism),var(--k-violet))]"
           />
-        </label>
 
-        <label className="mt-3 block text-[12.5px] text-[var(--k-text-secondary)]">
-          Employee ID
-          <input
-            value={employeeId}
-            onChange={(e) => setEmployeeId(e.target.value)}
-            placeholder="emp_..."
-            className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]"
-          />
-        </label>
+          <div className="p-6 sm:p-7">
+            <div className="flex items-start gap-3.5">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
+                <ZeroTrustHitlIcon size={22} />
+              </span>
+              <div>
+                <h1 className="text-[20px] leading-tight font-semibold tracking-[-0.025em] text-[var(--k-text)]">
+                  Authorize MCP Device
+                </h1>
+                <p className="mt-1 text-[13px] leading-relaxed text-[var(--k-text-secondary)]">
+                  Enter the code displayed by your CLI or headless agent.
+                </p>
+              </div>
+            </div>
 
-        {error && (
-          <div className="mt-4 rounded-xl border border-[var(--k-danger)]/40 bg-[var(--k-danger)]/10 px-3 py-2 text-[12.5px] text-[var(--k-danger)]">
-            {error}
+            <div className="mt-5 space-y-3.5">
+              <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                User Code
+                <span className="relative mt-1.5 block">
+                  <KeyRound className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--k-accent)]" />
+                  <input
+                    value={userCode}
+                    onChange={(e) => setUserCode(e.target.value)}
+                    placeholder="ABCD-1234"
+                    className="min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2 pr-3.5 pl-10 font-mono text-[15px] font-semibold tracking-wider text-[var(--k-text)] uppercase outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                  />
+                </span>
+              </label>
+
+              <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
+                Employee ID
+                <input
+                  value={employeeId}
+                  onChange={(e) => setEmployeeId(e.target.value)}
+                  placeholder="emp_..."
+                  className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
+                />
+              </label>
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="mt-4 flex items-start gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+            {status && (
+              <div
+                role="status"
+                className="mt-4 flex items-center gap-2 rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--k-success)]"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{status}</span>
+              </div>
+            )}
           </div>
-        )}
-        {status && (
-          <div className="mt-4 rounded-xl border border-[var(--k-success)]/40 bg-[var(--k-success)]/10 px-3 py-2 text-[12.5px] text-[var(--k-success)]">
-            {status}
-          </div>
-        )}
 
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void submitDevice("deny")}
-            className="rounded-xl border border-[var(--k-border-strong)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)]"
-          >
-            Deny
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void submitDevice("approve")}
-            className="rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-          >
-            Allow
-          </button>
+          <div className="flex items-center justify-end gap-2.5 border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-6 py-4 sm:px-7">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void submitDevice("deny")}
+              className="min-h-[42px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)] disabled:opacity-50"
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void submitDevice("approve")}
+              className="min-h-[42px] rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+            >
+              Allow
+            </button>
+          </div>
         </div>
       </div>
     </div>
