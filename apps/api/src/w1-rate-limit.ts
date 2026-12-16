@@ -112,53 +112,66 @@ async function lookupMatchedPolicies(
 ): Promise<CachedPolicyEntry[]> {
   if (useCache) {
     let state = policySnapshotCache.get(db);
-    if (!state || state.generation !== policyCacheGeneration || state.expiresAt <= nowMs) {
+    if (
+      !state ||
+      state.generation !== policyCacheGeneration ||
+      state.expiresAt <= nowMs ||
+      state.inflight
+    ) {
       const gen = policyCacheGeneration;
-      const loadPromise =
-        state && state.generation === gen && state.inflight
-          ? state.inflight
-          : (async () => {
-              const rows = await db
-                .prepare(
-                  `SELECT scope_type, scope_id, rpm_limit, burst_limit, blocked_until
-                   FROM rate_limit_policies
-                   LIMIT ?`,
-                )
-                .bind(POLICY_SNAPSHOT_MAX_ROWS)
-                .all<CachedPolicyEntry>();
-              const list = rows.results ?? [];
-              const byKey = new Map<string, CachedPolicyEntry>();
-              for (const row of list) {
-                byKey.set(`${row.scope_type}:${row.scope_id}`, row);
-              }
-              return {
-                complete: list.length < POLICY_SNAPSHOT_MAX_ROWS,
-                byKey,
-              };
-            })();
-      const pendingState: PolicySnapshotCacheState = {
-        generation: gen,
-        expiresAt: nowMs + POLICY_CACHE_TTL_MS,
-        complete: false,
-        byKey: new Map(),
-        inflight: loadPromise,
-      };
-      policySnapshotCache.set(db, pendingState);
+      let loadPromise =
+        state && state.generation === gen && state.inflight ? state.inflight : undefined;
+      if (!loadPromise) {
+        loadPromise = (async () => {
+          const rows = await db
+            .prepare(
+              `SELECT scope_type, scope_id, rpm_limit, burst_limit, blocked_until
+               FROM rate_limit_policies
+               LIMIT ?`,
+            )
+            .bind(POLICY_SNAPSHOT_MAX_ROWS)
+            .all<CachedPolicyEntry>();
+          const list = rows.results ?? [];
+          const byKey = new Map<string, CachedPolicyEntry>();
+          for (const row of list) {
+            byKey.set(`${row.scope_type}:${row.scope_id}`, row);
+          }
+          return {
+            complete: list.length < POLICY_SNAPSHOT_MAX_ROWS,
+            byKey,
+          };
+        })();
+        policySnapshotCache.set(db, {
+          generation: gen,
+          expiresAt: 0,
+          complete: false,
+          byKey: new Map(),
+          inflight: loadPromise,
+        });
+      }
       try {
         const loaded = await loadPromise;
+        const current = policySnapshotCache.get(db);
         if (policyCacheGeneration === gen) {
-          state = {
-            generation: gen,
-            expiresAt: nowMs + POLICY_CACHE_TTL_MS,
-            complete: loaded.complete,
-            byKey: loaded.byKey,
-          };
-          policySnapshotCache.set(db, state);
+          if (!current || current.inflight === loadPromise || current.generation !== gen) {
+            state = {
+              generation: gen,
+              expiresAt: nowMs + POLICY_CACHE_TTL_MS,
+              complete: loaded.complete,
+              byKey: loaded.byKey,
+            };
+            policySnapshotCache.set(db, state);
+          } else {
+            state = current;
+          }
         } else {
           state = undefined;
         }
       } catch (err) {
-        policySnapshotCache.delete(db);
+        const current = policySnapshotCache.get(db);
+        if (current?.inflight === loadPromise) {
+          policySnapshotCache.delete(db);
+        }
         throw err;
       }
     }

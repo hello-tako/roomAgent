@@ -68,6 +68,30 @@ export function parseRoomSocketFrame(
       reason: typeof env.data?.code === "string" ? env.data.code : "SOCKET_ERROR",
     };
   }
+  if (env.type === "message.delta") {
+    const seq =
+      typeof env.seq === "number" && Number.isFinite(env.seq) && env.seq > 0 ? env.seq : 0;
+    const data =
+      env.data && typeof env.data === "object" && !Array.isArray(env.data) ? env.data : {};
+    const streamId =
+      typeof data.stream_id === "string" && data.stream_id.length > 0 ? data.stream_id : "delta";
+    const chunkIndex =
+      typeof data.chunk_index === "number" && Number.isFinite(data.chunk_index)
+        ? data.chunk_index
+        : 0;
+    const eventId =
+      typeof env.event_id === "string" && env.event_id.length > 0
+        ? env.event_id
+        : `evt_delta_${streamId}_${chunkIndex}`;
+    const rawEvent: Parameters<typeof normalizeRoomEvent>[0] = {
+      event_id: eventId,
+      seq,
+      type: env.type,
+      ...(typeof env.ts === "string" ? { created_at: env.ts } : {}),
+      data: data as Record<string, string | number | boolean | null>,
+    };
+    return { kind: "event", event: normalizeRoomEvent(rawEvent, roomId) };
+  }
   if (typeof env.seq === "number" && env.seq > 0) {
     const eventId = typeof env.event_id === "string" ? env.event_id : `evt_${env.seq}`;
     const rawEvent: Parameters<typeof normalizeRoomEvent>[0] = {
@@ -209,7 +233,9 @@ export function useRoomSocket({
           return;
         }
         if (parsed.kind === "event" && parsed.event) {
-          lastSeqRef.current = Math.max(lastSeqRef.current, parsed.event.seq);
+          if (typeof parsed.event.seq === "number" && parsed.event.seq > lastSeqRef.current) {
+            lastSeqRef.current = parsed.event.seq;
+          }
           onEventsRef.current([parsed.event]);
           if (
             parsed.event.type.startsWith("task.") ||
@@ -217,7 +243,8 @@ export function useRoomSocket({
             parsed.event.type.startsWith("room.paused") ||
             parsed.event.type.startsWith("room.resumed") ||
             parsed.event.type.startsWith("presence.") ||
-            parsed.event.type.startsWith("delivery.")
+            parsed.event.type.startsWith("delivery.") ||
+            parsed.event.type.startsWith("deliveries.")
           ) {
             onHintRef.current?.(parsed.event.type);
           }

@@ -253,10 +253,32 @@ export async function resolveHttpPrincipalDetails(
       ? {
           cookieHeader: cookieCtx.headers.get("cookie") ?? undefined,
           method: cookieCtx.method,
-          csrfHeader: cookieCtx.headers.get("x-csrf-token") ?? undefined,
+          csrfHeader:
+            cookieCtx.headers.get("x-csrf-token") ??
+            cookieCtx.headers.get("x-kumiro-csrf") ??
+            undefined,
           request: cookieCtx,
         }
-      : cookieCtx;
+      : cookieCtx
+        ? {
+            ...cookieCtx,
+            cookieHeader: cookieCtx.cookieHeader ?? req?.headers.get("cookie") ?? undefined,
+            method: cookieCtx.method ?? req?.method,
+            csrfHeader:
+              cookieCtx.csrfHeader ??
+              req?.headers.get("x-csrf-token") ??
+              req?.headers.get("x-kumiro-csrf") ??
+              undefined,
+          }
+        : req
+          ? {
+              cookieHeader: req.headers.get("cookie") ?? undefined,
+              method: req.method,
+              csrfHeader:
+                req.headers.get("x-csrf-token") ?? req.headers.get("x-kumiro-csrf") ?? undefined,
+              request: req,
+            }
+          : undefined;
 
   const token = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
   const method = (normalizedCtx?.method ?? req?.method ?? "GET").toUpperCase();
@@ -264,9 +286,12 @@ export async function resolveHttpPrincipalDetails(
   const allowTotpPending = normalizedCtx?.allowTotpPending === true;
   const isRuntimeEmployeeBearer = !isGatewayBearerToken(token) && /^[0-9a-f]{64}$/.test(token);
   const expectedOrgKey = orgId || "*";
+  const credKey = token
+    ? `b:${token}`
+    : `c:${normalizedCtx?.cookieHeader ?? ""}|x:${normalizedCtx?.csrfHeader ?? ""}|m:${method}`;
   const baseCacheKey = isRuntimeEmployeeBearer
-    ? `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}:emp:${employeeId ?? ""}:${scope || "*"}`
-    : `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}${allowTotpPending ? ":totp1" : ""}`;
+    ? `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}:emp:${employeeId ?? ""}:${scope || "*"}:${credKey}`
+    : `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}${allowTotpPending ? ":totp1" : ""}:${credKey}`;
 
   const computeBase = async (): Promise<ResolvedHttpPrincipalDetails> => {
     if (!token && normalizedCtx?.cookieHeader) {

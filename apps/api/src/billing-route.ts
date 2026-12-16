@@ -3,6 +3,7 @@ import { isId } from "@ai-company/domain";
 import { resolveHttpPrincipal } from "./http-principal";
 import { configuredOrigin } from "./http-guard";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { invalidateW7LiveAggregateCache } from "./w7-metering-billing";
 import {
   PLAN_LIMITS,
   TEAM_MAX_SEATS,
@@ -778,6 +779,7 @@ async function processEvent(
     return { status: 200, body: { ok: true, stale: true } };
   }
   if (orgId) {
+    invalidateW7LiveAggregateCache(c.env.DB, orgId);
     const v2PlanCode = planCode.startsWith("team_") ? "team" : "pro";
     const v2Interval = planCode.endsWith("_yearly") ? "yearly" : "monthly";
     const v2Status =

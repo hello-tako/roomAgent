@@ -65,7 +65,58 @@ export interface AgentError {
   trace_id: string;
 }
 
+/** Ephemeral realtime token-streaming delta frame broadcast over RoomDO WebSocket. */
+export interface RoomMessageDeltaData {
+  room_id: string;
+  stream_id: string;
+  trigger_seq: number;
+  actor_type: "employee";
+  actor_id: string;
+  delta: string;
+  chunk_index: number;
+  done: boolean;
+}
+
+/** Per-recipient status entry inside a batched room delivery creation frame. */
+export interface DeliveriesBatchRecipient {
+  employee_id: string;
+  status: string;
+  sla_deadline_at: string | null;
+}
+
+/** Coalesced O(M) room delivery batch creation frame. */
+export interface DeliveriesBatchCreatedData {
+  room_id: string;
+  target_seq: number;
+  target_event_id: string;
+  status: string;
+  recipients: DeliveriesBatchRecipient[];
+}
+
 const KEY = /^[A-Za-z0-9_-]{8,80}$/;
+const STREAM_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
+
+export function isValidMessageDeltaData(value: unknown): value is RoomMessageDeltaData {
+  if (!record(value)) return false;
+  return (
+    typeof value.room_id === "string" &&
+    isId(value.room_id, "room") &&
+    typeof value.stream_id === "string" &&
+    STREAM_ID_RE.test(value.stream_id) &&
+    typeof value.trigger_seq === "number" &&
+    Number.isSafeInteger(value.trigger_seq) &&
+    value.trigger_seq >= 0 &&
+    value.actor_type === "employee" &&
+    typeof value.actor_id === "string" &&
+    isId(value.actor_id, "emp") &&
+    typeof value.delta === "string" &&
+    value.delta.length <= 16_384 &&
+    typeof value.chunk_index === "number" &&
+    Number.isSafeInteger(value.chunk_index) &&
+    value.chunk_index >= 0 &&
+    typeof value.done === "boolean"
+  );
+}
 const CAPABILITY = /^[a-z][a-z0-9._-]{1,63}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const SHA256 = /^[0-9a-f]{64}$/;

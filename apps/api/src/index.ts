@@ -472,7 +472,9 @@ app.post("/orgs/:orgId/rooms/:roomId/controls", async (c) => {
     const status =
       principal.reason === "TENANT_BOUNDARY"
         ? 404
-        : principal.reason === "NO_SCOPE" || principal.reason === "SUSPENDED_AGENT_DENY"
+        : principal.reason === "NO_SCOPE" ||
+            principal.reason === "SUSPENDED_AGENT_DENY" ||
+            principal.reason === "CSRF_INVALID"
           ? 403
           : 401;
     return c.json(

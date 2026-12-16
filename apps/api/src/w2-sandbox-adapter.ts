@@ -2,7 +2,8 @@ import { isId, redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { evaluateCloudWorktreeEntitlement } from "./v9-starter-agent";
 import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -299,6 +300,32 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
     if (actor instanceof Response) return actor;
 
     const body = await readJsonObj(c);
+    const requestedCloudWorktree =
+      body?.backend === "cloud_worktree" || body?.mode === "cloud_worktree";
+    let cloudWorktreePlanTier: "free" | "pro" | "team" | null = null;
+    if (requestedCloudWorktree && isUltraFlagEnabled(c.env, "V9_STARTER_AGENT_ENABLED")) {
+      const worktreeEnt = await evaluateCloudWorktreeEntitlement(c.env.DB, actor.orgId);
+      if (!worktreeEnt.allowed) {
+        if (worktreeEnt.reason === "ORG_ABUSE_LOCKED") {
+          return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+        }
+        return c.json(
+          {
+            error: {
+              code: "PLAN_UPGRADE_REQUIRED",
+              message: "Cloud Worktree Containers require Pro ($8/mo) or Team ($20/seat/mo).",
+              required_plans: ["pro", "team"],
+              request_id: c.get("requestId"),
+            },
+            plan_tier: worktreeEnt.planTier,
+            required_plans: ["pro", "team"],
+          },
+          402,
+        );
+      }
+      cloudWorktreePlanTier = worktreeEnt.planTier;
+    }
+
     const command = typeof body?.command === "string" ? body.command : "";
     const trimmedCommand = command.trim();
     if (trimmedCommand.length > MAX_COMMAND_LENGTH) {
@@ -435,7 +462,12 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
       );
     }
 
-    return c.json({ run: runRow }, 201);
+    return c.json(
+      cloudWorktreePlanTier
+        ? { run: runRow, backend: "cloud_worktree", plan_tier: cloudWorktreePlanTier }
+        : { run: runRow },
+      201,
+    );
   });
 
   app.get("/orgs/:orgId/rooms/:roomId/sandbox/runs", async (c) => {

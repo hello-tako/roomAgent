@@ -464,6 +464,10 @@
     {
       "name": "0116_v9_n0_edge_perf_indexes.sql",
       "sha256": "72f09eab8d6c000c4a67a4706108539f7fa654e06ce63eefd453f7767d7c2372"
+    },
+    {
+      "name": "0117_v9_n1_yjs_r2_and_starter.sql",
+      "sha256": "05d7d9dbba7cca57b23849d49d08211ad77921ff439211f5db998235fe7f2505"
     }
   ]
 }

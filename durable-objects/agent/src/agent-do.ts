@@ -1441,10 +1441,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(
+    ws: WebSocket,
+    _code?: number,
+    _reason?: string,
+    _wasClean?: boolean,
+  ): Promise<void> {
     const isStream = !!readStreamAttachment(ws);
     const isInbox = !!readAttachment(ws);
-    await this.refreshAlarm();
+    await this.refreshAlarm(ws);
     if (!isStream && !isInbox) {
       return;
     }
@@ -1460,7 +1465,12 @@ export class AgentDO extends DurableObject<AgentEnv> {
 
   async webSocketError(ws: WebSocket): Promise<void> {
     console.log(JSON.stringify({ level: "error", name: "WebSocketError" }));
-    ws.close(1011, "error");
+    try {
+      ws.close(1011, "error");
+    } catch {
+      // Socket may already be closed.
+    }
+    await this.webSocketClose(ws, 1011, "error", false);
   }
 
   private async hello(
@@ -1802,9 +1812,16 @@ export class AgentDO extends DurableObject<AgentEnv> {
     return this.env.V9_EDGE_PERF_ENABLED === "1";
   }
 
-  private async refreshAlarm(): Promise<void> {
-    const allSockets = this.ctx.getWebSockets();
-    const socketDeadlines = allSockets
+  private async refreshAlarm(closingSocket?: WebSocket): Promise<void> {
+    const activeSockets = this.ctx
+      .getWebSockets()
+      .filter(
+        (socket) =>
+          socket !== closingSocket &&
+          socket.readyState !== WebSocket.CLOSING &&
+          socket.readyState !== WebSocket.CLOSED,
+      );
+    const socketDeadlines = activeSockets
       .map(readSocketAttachment)
       .filter(
         (attachment): attachment is SocketAttachment => !!attachment && !attachment.authenticated,
@@ -1812,7 +1829,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
       .map((attachment) => attachment.authDeadlineAt);
     const streamPingDeadlines = this.isV9EdgePerfEnabled()
       ? []
-      : allSockets
+      : activeSockets
           .filter((socket) => socket.readyState === WebSocket.OPEN)
           .map(readStreamAttachment)
           .filter((attachment): attachment is StreamSocketAttachment => !!attachment)

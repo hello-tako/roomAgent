@@ -13,6 +13,7 @@ import {
   resolveAndAssertSafeWebhookUrl,
   revealSigningSecret,
   signWebhookPayload,
+  WebhookKeyMissingError,
 } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -578,7 +579,20 @@ export function registerPushTargetRoutes(app: ApiApp): void {
 
     const id = makeG2Id("apt");
     const secret = `whsec_${randomHex(24)}`;
-    const stored = await protectSigningSecret(c.env, secret);
+    let stored: string;
+    try {
+      stored = await protectSigningSecret(c.env, secret);
+    } catch (err) {
+      if (err instanceof WebhookKeyMissingError) {
+        return jsonErr(
+          c,
+          503,
+          "WEBHOOK_ENCRYPTION_KEY_MISSING",
+          "Encryption key is not configured.",
+        );
+      }
+      throw err;
+    }
     const now = new Date().toISOString();
     const row = await c.env.DB.prepare(SQL.upTgt)
       .bind(id, auth.orgId, auth.empId, kind, check.url.toString(), stored, auth.userId, now, now)

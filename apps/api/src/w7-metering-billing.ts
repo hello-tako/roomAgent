@@ -3,6 +3,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { TEAM_MAX_SEATS, isPaidPlan, planForProduct, productForPlan } from "./billing-plans";
 import { DODO_API_BASES, dodoApiBase, verifyStandardWebhook } from "./billing-route";
+import { applyD1BookmarkHeader, openReadDbSession } from "./d1-session";
 import { graceUntil, resolveEntitlement } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
@@ -992,6 +993,7 @@ async function syncV1BillingSubscriptionFromV2(
     now: Date;
   },
 ): Promise<void> {
+  invalidateW7LiveAggregateCache(db, input.orgId);
   const nowIso = input.now.toISOString();
   const entitlementStatus: "active" | "grace" | "revoked" =
     input.v2Status === "active" || input.v2Status === "trialing"
@@ -1333,6 +1335,30 @@ async function computeLiveAggregates(db: D1Database, orgId: string, periodYm: st
     tool_connectors_active: toolConnectors,
     storage_bytes: Number(storageRow?.bytes ?? 0),
   };
+}
+
+type W7LiveAggregates = Awaited<ReturnType<typeof computeLiveAggregates>>;
+
+interface W7LiveAggregateCacheEntry {
+  expiresAt: number;
+  periodYm: string;
+  subRow: SubscriptionV2Row | null;
+  live: W7LiveAggregates;
+}
+
+const W7_LIVE_AGGREGATE_CACHE_TTL_MS = 30_000;
+const W7_LIVE_AGGREGATE_CACHE_MAX_ORGS = 500;
+const w7LiveAggregateCache = new WeakMap<D1Database, Map<string, W7LiveAggregateCacheEntry>>();
+
+/** Invalidates the bounded 30s W7 subscription + live aggregate cache for a DB (or single orgId). */
+export function invalidateW7LiveAggregateCache(db: D1Database, orgId?: string): void {
+  const orgMap = w7LiveAggregateCache.get(db);
+  if (!orgMap) return;
+  if (orgId !== undefined) {
+    orgMap.delete(orgId);
+    return;
+  }
+  orgMap.clear();
 }
 
 function utilizationPct(used: number, limit: number | null): number | null {
@@ -1678,10 +1704,59 @@ export async function recordServerUsageMeters(
   if (!updated) return null;
 
   const w7Env = env as W7Env;
-  const [subRow, live] = await Promise.all([
-    getSubscriptionRow(env.DB, orgId),
-    computeLiveAggregates(env.DB, orgId, periodYm),
-  ]);
+  const useEdgeCache = isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED");
+  const mutatesResourceCounts =
+    input.packs_installed !== 0 ||
+    input.integrations_active !== 0 ||
+    input.storage_bytes !== 0 ||
+    input.tasks_completed !== 0;
+
+  let subRow: SubscriptionV2Row | null;
+  let live: W7LiveAggregates;
+
+  if (useEdgeCache) {
+    if (mutatesResourceCounts) {
+      invalidateW7LiveAggregateCache(env.DB, orgId);
+    }
+    const nowMs = Date.now();
+    let orgMap = w7LiveAggregateCache.get(env.DB);
+    const cached = !mutatesResourceCounts ? orgMap?.get(orgId) : undefined;
+    if (cached && cached.expiresAt > nowMs && cached.periodYm === periodYm) {
+      subRow = cached.subRow;
+      live = cached.live;
+    } else {
+      if (cached && orgMap) {
+        orgMap.delete(orgId);
+      }
+      [subRow, live] = await Promise.all([
+        getSubscriptionRow(env.DB, orgId),
+        computeLiveAggregates(env.DB, orgId, periodYm),
+      ]);
+      if (!mutatesResourceCounts) {
+        if (!orgMap) {
+          orgMap = new Map<string, W7LiveAggregateCacheEntry>();
+          w7LiveAggregateCache.set(env.DB, orgMap);
+        }
+        if (orgMap.size >= W7_LIVE_AGGREGATE_CACHE_MAX_ORGS && !orgMap.has(orgId)) {
+          const oldestKey = orgMap.keys().next().value;
+          if (oldestKey !== undefined) {
+            orgMap.delete(oldestKey);
+          }
+        }
+        orgMap.set(orgId, {
+          expiresAt: Date.now() + W7_LIVE_AGGREGATE_CACHE_TTL_MS,
+          periodYm,
+          subRow,
+          live,
+        });
+      }
+    }
+  } else {
+    [subRow, live] = await Promise.all([
+      getSubscriptionRow(env.DB, orgId),
+      computeLiveAggregates(env.DB, orgId, periodYm),
+    ]);
+  }
   const effective = resolveEffectivePlanState(subRow);
   const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
 
@@ -1794,18 +1869,23 @@ export function registerW7MeteringBillingRoutes(
     }
 
     const w7Env = c.env as W7Env;
+    const readSession = openReadDbSession(c.env.DB, c.env, c.req.header("x-d1-bookmark"));
+    const readDb = readSession.db as D1Database;
     const [meterRow, subRow, live, ledgerRows] = await Promise.all([
-      c.env.DB.prepare(`SELECT * FROM w7_usage_meters WHERE org_id = ? AND period_ym = ? LIMIT 1`)
+      readDb
+        .prepare(`SELECT * FROM w7_usage_meters WHERE org_id = ? AND period_ym = ? LIMIT 1`)
         .bind(actor.orgId, periodYm)
         .first<UsageMeterRow>(),
-      getSubscriptionRow(c.env.DB, actor.orgId),
-      computeLiveAggregates(c.env.DB, actor.orgId, periodYm),
-      c.env.DB.prepare(
-        `SELECT * FROM w7_overage_ledger WHERE org_id = ? AND period_ym = ? ORDER BY created_at DESC LIMIT 50`,
-      )
+      getSubscriptionRow(readDb, actor.orgId),
+      computeLiveAggregates(readDb, actor.orgId, periodYm),
+      readDb
+        .prepare(
+          `SELECT * FROM w7_overage_ledger WHERE org_id = ? AND period_ym = ? ORDER BY created_at DESC LIMIT 50`,
+        )
         .bind(actor.orgId, periodYm)
         .all<OverageLedgerRow>(),
     ]);
+    applyD1BookmarkHeader(c, readSession);
 
     const effective = resolveEffectivePlanState(subRow);
     const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
@@ -1924,17 +2004,22 @@ export function registerW7MeteringBillingRoutes(
     const w7Env = c.env as W7Env;
     const now = new Date();
     const nowIso = now.toISOString();
+    const readSession = openReadDbSession(c.env.DB, c.env, c.req.header("x-d1-bookmark"));
+    const readDb = readSession.db as D1Database;
     const [subRow, invoicesRes, lockRow] = await Promise.all([
-      getSubscriptionRow(c.env.DB, actor.orgId),
-      c.env.DB.prepare(
-        `SELECT * FROM w7_billing_invoices WHERE org_id = ? ORDER BY created_at DESC LIMIT 100`,
-      )
+      getSubscriptionRow(readDb, actor.orgId),
+      readDb
+        .prepare(
+          `SELECT * FROM w7_billing_invoices WHERE org_id = ? ORDER BY created_at DESC LIMIT 100`,
+        )
         .bind(actor.orgId)
         .all<InvoiceRow>(),
-      c.env.DB.prepare(`SELECT locked, reason FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+      readDb
+        .prepare(`SELECT locked, reason FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
         .bind(actor.orgId)
         .first<{ locked: number; reason: string }>(),
     ]);
+    applyD1BookmarkHeader(c, readSession);
 
     const subscription = subRow ?? defaultFreeSubscription(actor.orgId, nowIso);
     const invoices = (invoicesRes.results ?? []).map(normalizeInvoiceRow);
@@ -2093,6 +2178,7 @@ export function registerW7MeteringBillingRoutes(
     if ((claimedTrial.meta.changes ?? 0) !== 1) {
       return jsonErr(c, 409, "TRIAL_ALREADY_USED", "Free trial has already been used.");
     }
+    invalidateW7LiveAggregateCache(c.env.DB, actor.orgId);
 
     const rollbackClaimedTrial = async () => {
       if (!existing) {
@@ -2124,6 +2210,7 @@ export function registerW7MeteringBillingRoutes(
           .run()
           .catch(() => {});
       }
+      invalidateW7LiveAggregateCache(c.env.DB, actor.orgId);
     };
 
     let synced:
@@ -2431,6 +2518,7 @@ export function registerW7MeteringBillingRoutes(
       )
         .bind(actor.orgId, pendingSubId, interval, nowIso)
         .run();
+      invalidateW7LiveAggregateCache(c.env.DB, actor.orgId);
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {
@@ -3025,11 +3113,14 @@ export function registerW7MeteringBillingRoutes(
 
     const w7Env = c.env as W7Env;
     const now = new Date();
+    const readSession = openReadDbSession(c.env.DB, c.env, c.req.header("x-d1-bookmark"));
+    const readDb = readSession.db as D1Database;
     const [sub, live, abuseLocked] = await Promise.all([
-      getSubscriptionRow(c.env.DB, actor.orgId),
-      computeLiveAggregates(c.env.DB, actor.orgId, now.toISOString().slice(0, 7)),
-      isOrgAbuseLocked(c.env.DB, actor.orgId),
+      getSubscriptionRow(readDb, actor.orgId),
+      computeLiveAggregates(readDb, actor.orgId, now.toISOString().slice(0, 7)),
+      isOrgAbuseLocked(readDb, actor.orgId),
     ]);
+    applyD1BookmarkHeader(c, readSession);
     const effective = resolveEffectivePlanState(sub, now);
     const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
 

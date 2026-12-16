@@ -280,8 +280,9 @@ export async function protectSigningSecret(env: Env, plaintext: string): Promise
 
 export async function revealSigningSecret(env: Env, stored: string): Promise<string> {
   if (!stored.startsWith("enc:v1:")) return stored;
-  const keyMaterial = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
-  if (!keyMaterial || keyMaterial.length < 16) {
+  const rawKey = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
+  const keyMaterial = typeof rawKey === "string" ? rawKey.trim() : "";
+  if (keyMaterial.length < 16) {
     throw new WebhookKeyMissingError();
   }
   const [, , ivB64, ctB64] = stored.split(":");

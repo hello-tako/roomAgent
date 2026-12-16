@@ -44,6 +44,7 @@ import {
   storeFixtureReplay,
 } from "./product-fixture";
 import { dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
+import { provisionStarterAgentBinding, registerV9StarterAgentRoutes } from "./v9-starter-agent";
 
 const W7_REPO_LIMITS: Record<string, number | null> = {
   free: 1,
@@ -243,6 +244,7 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/approvals", (c) => approvals(c));
   app.get("/orgs/:orgId/workflows", (c) => workflows(c));
   app.get("/orgs/:orgId/audit", (c) => audit(c));
+  registerV9StarterAgentRoutes(app);
 }
 
 async function fixture(c: Ctx): Promise<Response> {
@@ -1114,9 +1116,15 @@ async function createRoom(c: Ctx): Promise<Response> {
     return jsonError(c, 403, w7Rbac.reason, "Role is not permitted to create rooms.");
   }
   return mutate(c, actor.human.userId, "room.create", async () => {
-    const body = await readBody(c, ["name", "department_id"]);
+    const body = await readBody(c, ["name", "department_id"], ["activate_starter_agent"]);
     if (!body.ok) {
       return body.failure;
+    }
+    if (
+      body.value.activate_starter_agent !== undefined &&
+      typeof body.value.activate_starter_agent !== "boolean"
+    ) {
+      return failure(400, "INVALID_INPUT", "activate_starter_agent must be a boolean.");
     }
     const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
     if (useW7Entitlements) {
@@ -1177,6 +1185,35 @@ async function createRoom(c: Ctx): Promise<Response> {
               }),
             };
           }
+        }
+      }
+      if (
+        body.value.activate_starter_agent === true &&
+        isUltraFlagEnabled(c.env, "V9_STARTER_AGENT_ENABLED")
+      ) {
+        const starter = await provisionStarterAgentBinding(c.env, {
+          orgId: actor.orgId,
+          roomId: created.id,
+          activatedBy: actor.human.userId,
+        });
+        if (starter.ok) {
+          return {
+            status: 201,
+            body: {
+              id: created.id,
+              name: created.name,
+              department_id: created.departmentId,
+              starter_agent: {
+                employee_id: starter.employee_id,
+                starter_slug: starter.starter_slug,
+                status: starter.status,
+                monthly_free_runs_limit: starter.monthly_free_runs_limit,
+                used_runs: starter.used_runs,
+                remaining_runs: starter.remaining_runs,
+                plan_tier: starter.plan_tier,
+              },
+            },
+          };
         }
       }
       return {
