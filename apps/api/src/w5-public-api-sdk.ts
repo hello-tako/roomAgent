@@ -6,6 +6,9 @@ import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
 import {
   fetchWithTimeout,
   protectSigningSecret,
@@ -114,6 +117,68 @@ function hasAnyWebhookScope(principal: GatewayPrincipal): boolean {
   );
 }
 
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
+
+async function resolvePublicApiGatewayPrincipal(c: Ctx, requiredScope: string | undefined) {
+  const auth = c.req.header("authorization");
+  const primary = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, {
+    allowWhenV7Disabled: true,
+  });
+  if (
+    primary.decision === "DENY" &&
+    primary.reason === "NO_SCOPE" &&
+    requiredScope === "task.create" &&
+    isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")
+  ) {
+    const base = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, {
+      allowWhenV7Disabled: true,
+    });
+    if (base.decision === "ALLOW" && base.actorType === "human") {
+      const w7Role = await resolveW7HumanRole(c.env, base.orgId, base.actorId);
+      if (w7Role.active && w7Role.role === "guest") {
+        const tokRow = await c.env.DB.prepare(
+          `SELECT token_kind, scopes_json FROM gateway_tokens WHERE id = ? LIMIT 1`,
+        )
+          .bind(base.tokenId)
+          .first<{ token_kind: string; scopes_json: string }>();
+        if (tokRow) {
+          let tokenScopes: string[] = [];
+          try {
+            const parsed: unknown = JSON.parse(tokRow.scopes_json);
+            if (Array.isArray(parsed)) {
+              tokenScopes = parsed.filter((s): s is string => typeof s === "string");
+            }
+          } catch {
+            tokenScopes = [];
+          }
+          if (
+            tokenScopes.includes(requiredScope) ||
+            (tokRow.token_kind === "bot_pat" && tokenScopes.includes("*"))
+          ) {
+            return base;
+          }
+        }
+      }
+    }
+  }
+  return primary;
+}
+
 type WebhookActorResult =
   | { ok: true; orgId: string; actorType: "human" | "employee"; actorId: string }
   | { ok: false; response: Response };
@@ -154,6 +219,20 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
         response: apiErr(c, 401, "SESSION_INVALID", "Human session is not valid."),
       };
     }
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const w7Role = await resolveW7HumanRole(c.env, orgId, humanUserId);
+      if (!w7Role.active || (w7Role.role !== "owner" && w7Role.role !== "admin")) {
+        return {
+          ok: false,
+          response: apiErr(
+            c,
+            403,
+            w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+            "Manager permission is required.",
+          ),
+        };
+      }
+    }
     const authz = await stub.authorize({
       orgId,
       actorType: "human",
@@ -179,6 +258,20 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
   }
   if (!hasAnyWebhookScope(principal)) {
     return { ok: false, response: denyGateway(c, "NO_SCOPE") };
+  }
+  if (principal.actorType === "human" && isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, principal.orgId, principal.actorId);
+    if (!w7Role.active || (w7Role.role !== "owner" && w7Role.role !== "admin")) {
+      return {
+        ok: false,
+        response: apiErr(
+          c,
+          403,
+          w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+          "Manager permission is required.",
+        ),
+      };
+    }
   }
   return {
     ok: true,
@@ -299,7 +392,7 @@ export async function dispatchW5PublicApiWebhooks(
     memory: 1,
     dag: 1,
   }));
-  if (orgControls.locked) {
+  if (orgControls.locked || (await isW7OrgAbuseLocked(env.DB, orgId))) {
     return 0;
   }
 
@@ -414,6 +507,23 @@ async function verifyRoomTaskAccess(
       return apiErr(c, 403, "FORBIDDEN", "Read-only agents cannot create tasks in this room.");
     }
     return null;
+  }
+
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      principal.orgId,
+      principal.actorId,
+      roomId,
+      isWrite ? "task.create" : "task.read",
+    );
+    if (!w7Rbac.allow) {
+      return apiErr(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+    }
+    const w7Role = await resolveW7HumanRole(c.env, principal.orgId, principal.actorId);
+    if (w7Role.active && w7Role.role === "guest" && w7Role.roomScope.includes(roomId)) {
+      return null;
+    }
   }
 
   const isOrgOwner = principal.actorId === row.primary_owner_id || row.human_org_role === "owner";
@@ -1386,13 +1496,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
   });
 
   app.post("/v1/rooms/:roomId/tasks", async (c) => {
-    const principal = await resolveGatewayPrincipal(
-      c.env,
-      c.req.header("authorization"),
-      undefined,
-      "task.create",
-      { allowWhenV7Disabled: true },
-    );
+    const principal = await resolvePublicApiGatewayPrincipal(c, "task.create");
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);
     }
@@ -1425,6 +1529,26 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
         "INVALID_INPUT",
         "title (1..120) and objective (1..2000) are required.",
       );
+    }
+
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, principal.orgId, "tasks");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for tasks. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
     }
 
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1rmtsk_${randomHex(10)}`;

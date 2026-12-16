@@ -8,6 +8,10 @@ import {
   isW5MarketplaceEnabled,
   isW6ConsoleV2Enabled,
   isW6PackOnboardingEnabled,
+  isW7BillingV2Enabled,
+  isW7EnterpriseEnabled,
+  isW7ReferralsEnabled,
+  isW7TeamRbacV2Enabled,
   V7_UI,
 } from "../shared/constants";
 import { AuthCallbackPage, AuthPage } from "./AuthFlowPages";
@@ -29,6 +33,7 @@ const W6PackOnboardingPage = lazy(() => import("./W6PackOnboardingPage"));
 const W4PacksPage = lazy(() => import("./W4PacksPage"));
 const W5IntegrationsPage = lazy(() => import("./W5IntegrationsPage"));
 const W5MarketplacePage = lazy(() => import("./W5MarketplacePage"));
+const W7CommercialPage = lazy(() => import("./W7CommercialPage"));
 const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
 const studio = Studio && (
   <Suspense>
@@ -201,6 +206,27 @@ export default function ConsoleRoutes() {
                   }
                 >
                   <W5MarketplacePage />
+                </Suspense>
+              ) : (
+                <Navigate to="overview" replace />
+              )
+            }
+          />
+          <Route
+            path="commercial"
+            element={
+              isW7BillingV2Enabled() ||
+              isW7TeamRbacV2Enabled() ||
+              isW7EnterpriseEnabled() ||
+              isW7ReferralsEnabled() ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-[13px] text-[var(--k-text-muted)]">
+                      Loading commercial…
+                    </div>
+                  }
+                >
+                  <W7CommercialPage />
                 </Suspense>
               ) : (
                 <Navigate to="overview" replace />

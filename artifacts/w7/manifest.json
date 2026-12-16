@@ -1,0 +1,44 @@
+{
+  "wave": "w7",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w7-commercial-375.png",
+      "viewport": 375,
+      "route": "/app/commercial",
+      "size_bytes": 51726,
+      "sha256": "eb3f3d667722c7bc68d037b51765a9f9aeae3f27b2b22d4579e09b75bbf37836"
+    },
+    {
+      "filename": "w7-commercial-390.png",
+      "viewport": 390,
+      "route": "/app/commercial",
+      "size_bytes": 51826,
+      "sha256": "7078b6526abed96b30054603b3391c2c3e4291acd9aa8f8a9fd23bbb394d91ba"
+    },
+    {
+      "filename": "w7-commercial-430.png",
+      "viewport": 430,
+      "route": "/app/commercial",
+      "size_bytes": 51974,
+      "sha256": "c158c50af85c05ed82e018c0683d6dd1fe5b5cfa539417bf8212582489419af6"
+    },
+    {
+      "filename": "w7-commercial-768.png",
+      "viewport": 768,
+      "route": "/app/commercial",
+      "size_bytes": 76429,
+      "sha256": "107857c4c4cd5bc048b8662c7293c49e05a61fedc3abe6140d12e189b63fb848"
+    },
+    {
+      "filename": "w7-commercial-1280.png",
+      "viewport": 1280,
+      "route": "/app/commercial",
+      "size_bytes": 119876,
+      "sha256": "e0e05193de85f8fccb119a89a0a5f9497ffbdd9ca88fe0c8f17a9a4f7b3d8784"
+    }
+  ]
+}

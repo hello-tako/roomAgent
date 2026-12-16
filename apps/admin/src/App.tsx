@@ -18,6 +18,7 @@ import {
   Organization,
   Overview,
   Records,
+  W7CommercialOpsPanel,
   type Actions,
   type Mutation,
 } from "./views";
@@ -149,6 +150,7 @@ export function App() {
 type Resource =
   | { kind: "loading" }
   | { kind: "failed" }
+  | { kind: "commercial" }
   | { kind: "overview"; data: ReturnType<typeof overviewData> }
   | { kind: "list"; data: Row[] }
   | { kind: "detail"; data: Row };
@@ -446,6 +448,10 @@ function DataView({
     [notice, setNotice] = useState("");
   const { section, org } = route;
   useEffect(() => {
+    if (section === "commercial") {
+      setRes({ kind: "commercial" });
+      return;
+    }
     const c = new AbortController();
     setRes({ kind: "loading" });
     const endpoint =
@@ -539,11 +545,13 @@ function DataView({
           <span>Records could not be loaded.</span>
           <button onClick={() => refresh((n) => n + 1)}>Try again</button>
         </div>
+      ) : res.kind === "commercial" ? (
+        <W7CommercialOpsPanel revoke={revoke} refreshKey={version} />
       ) : res.kind === "overview" ? (
         <Overview data={res.data} navigate={navigate} />
       ) : res.kind === "detail" ? (
         <Organization row={res.data} actions={actions} />
-      ) : section !== "overview" ? (
+      ) : section !== "overview" && section !== "commercial" ? (
         <Records kind={section} rows={res.data} actions={actions} />
       ) : null}
       {change && (

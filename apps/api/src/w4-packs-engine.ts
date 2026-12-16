@@ -21,6 +21,13 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import {
+  enforceW7RoomRbacIfEnabled,
+  resolveW7HumanRole,
+  type W7HumanRole,
+} from "./w7-team-enterprise-growth";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import { registerW4DomainPackRoutes } from "./w4-domain-packs";
@@ -104,6 +111,23 @@ interface RoomRow {
 
 function makePackId(prefix: string): string {
   return `${prefix}_${randomHex(16)}`;
+}
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
 }
 
 const MAX_STEP_PAYLOAD_BYTES = 32_768;
@@ -284,7 +308,16 @@ function serializeStepRun(row: PackStepRunRow) {
 export async function requireOrgPackActor(
   c: Ctx,
   scope = "room.read",
-): Promise<Response | { orgId: string; actorType: "human" | "employee"; actorId: string }> {
+): Promise<
+  | Response
+  | {
+      orgId: string;
+      actorType: "human" | "employee";
+      actorId: string;
+      w7Role?: W7HumanRole | null;
+      w7RoomScope?: string[];
+    }
+> {
   const orgId = c.req.param("orgId");
   if (!isId(orgId, "org")) {
     return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
@@ -321,6 +354,8 @@ export async function requireOrgPackActor(
     return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
   }
 
+  let resolvedW7Role: W7HumanRole | null = null;
+  let resolvedW7RoomScope: string[] | undefined;
   if (auth.actorType === "human") {
     if (orgRow.created_by_user_id !== auth.actorId) {
       const member = await c.env.DB.prepare(
@@ -330,6 +365,31 @@ export async function requireOrgPackActor(
         .first<{ status: string }>();
       if (!member || member.status !== "active") {
         return jsonErr(c, 403, "FORBIDDEN", "Actor does not have access to this organization.");
+      }
+    }
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const w7Role = await resolveW7HumanRole(c.env, orgId, auth.actorId);
+      if (!w7Role.active || !w7Role.role || w7Role.role === "billing") {
+        return jsonErr(
+          c,
+          403,
+          w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+          "W7 role policy forbids pack access.",
+        );
+      }
+      resolvedW7Role = w7Role.role;
+      resolvedW7RoomScope = w7Role.roomScope;
+      if (w7Role.role === "guest" && scope !== "room.read") {
+        if (c.req.path.endsWith("/packs/custom")) {
+          return jsonErr(c, 403, "NO_PERMISSION", "Guest role cannot upload custom packs.");
+        }
+        return {
+          orgId,
+          actorType: "human",
+          actorId: auth.actorId,
+          w7Role: "guest",
+          w7RoomScope: w7Role.roomScope,
+        };
       }
     }
   } else {
@@ -358,7 +418,12 @@ export async function requireOrgPackActor(
     return jsonErr(c, 403, "FORBIDDEN", "Permission denied.");
   }
 
-  return { orgId, actorType: auth.actorType, actorId: auth.actorId };
+  return {
+    orgId,
+    actorType: auth.actorType,
+    actorId: auth.actorId,
+    ...(resolvedW7Role ? { w7Role: resolvedW7Role, w7RoomScope: resolvedW7RoomScope } : {}),
+  };
 }
 
 async function resolvePackForOrg(
@@ -503,11 +568,12 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
     )
       .bind(actor.actorId, actor.orgId)
       .first<{ owner_id: string; member_role: string | null }>();
-    const isOrgOwnerOrAdmin =
-      Boolean(orgRoleRow) &&
-      (orgRoleRow!.owner_id === actor.actorId ||
-        orgRoleRow!.member_role === "owner" ||
-        orgRoleRow!.member_role === "admin");
+    const isOrgOwnerOrAdmin = isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")
+      ? actor.w7Role === "owner" || actor.w7Role === "admin"
+      : Boolean(orgRoleRow) &&
+        (orgRoleRow!.owner_id === actor.actorId ||
+          orgRoleRow!.member_role === "owner" ||
+          orgRoleRow!.member_role === "admin");
 
     const existingCustom = await c.env.DB.prepare(
       `SELECT id, created_by, status
@@ -638,6 +704,7 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       );
     }
 
+    const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
     const now = new Date().toISOString();
     const statements: D1PreparedStatement[] = [];
     let targetRoom: RoomRow;
@@ -679,6 +746,23 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       if (!accessRow) {
         return jsonErr(c, 404, "NOT_FOUND", "Room was not found.");
       }
+      if (actor.actorType === "human") {
+        const w7Rbac = await enforceW7RoomRbacIfEnabled(
+          c.env,
+          actor.orgId,
+          actor.actorId,
+          accessRow.id,
+          "pack.install",
+        );
+        if (!w7Rbac.allow) {
+          return jsonErr(
+            c,
+            403,
+            w7Rbac.reason,
+            "W7 role policy forbids installing packs in this room.",
+          );
+        }
+      }
       const isRoomOwner =
         actor.actorType === "human" &&
         (actor.actorId === accessRow.owner || accessRow.org_role === "owner");
@@ -703,6 +787,9 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       });
       if (roomPerm.decision !== "ALLOW") {
         return jsonErr(c, 403, "FORBIDDEN", "Permission denied for target room.");
+      }
+      if (useW7Entitlements && (await isW7OrgAbuseLocked(c.env.DB, actor.orgId))) {
+        return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
       targetRoom = {
         id: accessRow.id,
@@ -736,13 +823,34 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         );
       }
 
-      const taskQuota = await checkTaskPlanLimit(
-        c.env,
-        actor.orgId,
-        resolved.manifest.workflow_steps.length,
-      );
-      if (taskQuota) {
-        return c.json(denialBody(c.get("requestId"), taskQuota), 402);
+      if (useW7Entitlements) {
+        const w7PacksEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "packs");
+        if (!w7PacksEval.allow) {
+          const status = w7PacksEval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+          return c.json(
+            {
+              ...w7PacksEval,
+              error: {
+                code: w7PacksEval.code,
+                message:
+                  w7PacksEval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for packs. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            status,
+          );
+        }
+      } else {
+        const taskQuota = await checkTaskPlanLimit(
+          c.env,
+          actor.orgId,
+          resolved.manifest.workflow_steps.length,
+        );
+        if (taskQuota) {
+          return c.json(denialBody(c.get("requestId"), taskQuota), 402);
+        }
       }
     } else {
       if (actor.actorType !== "human") {
@@ -753,20 +861,78 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
           "Only human operators may create new rooms when installing a pack.",
         );
       }
-      const roomQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
-      if (roomQuota) {
-        return c.json(denialBody(c.get("requestId"), roomQuota), 402);
-      }
-      const taskQuota = await checkTaskPlanLimit(
+      const w7RoomCreateRbac = await enforceW7RoomRbacIfEnabled(
         c.env,
         actor.orgId,
-        resolved.manifest.workflow_steps.length,
+        actor.actorId,
+        null,
+        "room.create",
       );
-      if (taskQuota) {
-        return c.json(denialBody(c.get("requestId"), taskQuota), 402);
+      if (!w7RoomCreateRbac.allow) {
+        return jsonErr(
+          c,
+          403,
+          w7RoomCreateRbac.reason,
+          "Guest or restricted role cannot create new rooms when installing a pack.",
+        );
       }
-      const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
-      const roomLimit = plan && effectiveLimit(plan, "rooms");
+      let roomLimit: number | null;
+      if (useW7Entitlements) {
+        const w7RoomsEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "rooms");
+        if (!w7RoomsEval.allow) {
+          const status = w7RoomsEval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+          return c.json(
+            {
+              ...w7RoomsEval,
+              error: {
+                code: w7RoomsEval.code,
+                message:
+                  w7RoomsEval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for rooms. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            status,
+          );
+        }
+        const w7PacksEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "packs");
+        if (!w7PacksEval.allow) {
+          const status = w7PacksEval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+          return c.json(
+            {
+              ...w7PacksEval,
+              error: {
+                code: w7PacksEval.code,
+                message:
+                  w7PacksEval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for packs. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            status,
+          );
+        }
+        roomLimit = w7RoomsEval.limit;
+      } else {
+        const roomQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
+        if (roomQuota) {
+          return c.json(denialBody(c.get("requestId"), roomQuota), 402);
+        }
+        const taskQuota = await checkTaskPlanLimit(
+          c.env,
+          actor.orgId,
+          resolved.manifest.workflow_steps.length,
+        );
+        if (taskQuota) {
+          return c.json(denialBody(c.get("requestId"), taskQuota), 402);
+        }
+        const plan = enforcementEnabled(c.env)
+          ? await resolveEntitlement(c.env, actor.orgId)
+          : null;
+        roomLimit = plan ? effectiveLimit(plan, "rooms") : null;
+      }
       const newRoomId = createId("room");
       const newRoomName = parsedBody.data.room_name ?? resolved.manifest.room_template.default_name;
       const roomInsert = await c.env.DB.prepare(
@@ -779,7 +945,29 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         .bind(newRoomId, newRoomName, now, actor.orgId, roomLimit, actor.orgId, roomLimit)
         .run();
       if ((roomInsert.meta?.changes ?? 0) === 0) {
-        const quota = plan ? await checkResourceLimit(c.env, actor.orgId, "rooms") : null;
+        if (useW7Entitlements) {
+          const reEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "rooms");
+          if (!reEval.allow) {
+            return c.json(
+              {
+                ...reEval,
+                error: {
+                  code: reEval.code,
+                  message:
+                    reEval.code === "ORG_ABUSE_LOCKED"
+                      ? "Organization billing is locked for abuse."
+                      : "Plan limit reached for rooms. Upgrade required.",
+                  request_id: c.get("requestId"),
+                },
+              },
+              reEval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+            );
+          }
+          return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+        }
+        const quota = enforcementEnabled(c.env)
+          ? await checkResourceLimit(c.env, actor.orgId, "rooms")
+          : null;
         if (quota) {
           return c.json(denialBody(c.get("requestId"), quota), 402);
         }

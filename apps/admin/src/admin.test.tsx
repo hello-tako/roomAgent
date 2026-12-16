@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
+  vi.stubEnv("VITE_W7_ADMIN_OPS_ENABLED", "1");
   const doc = { oninput: null, createElement: () => ({ style: {} }) };
   vi.stubGlobal("document", doc);
   vi.stubGlobal("window", { document: doc });
@@ -10,16 +11,20 @@ vi.hoisted(() => {
 import { renderToStaticMarkup } from "react-dom/server";
 import { AccessGate } from "./App";
 import { adminApi, overviewData, rowList, ApiError } from "./api";
-import { parseRoute } from "./model";
+import { isW7AdminOpsEnabled, parseRoute } from "./model";
 import {
   normalizeRateLimits,
   normalizeTelemetry,
+  normalizeW7Funnel,
+  normalizeW7FunnelDetailed,
+  normalizeW7OrgSnapshot,
   Organization,
   Overview,
   RateLimitsPanel,
   Records,
   TelemetryPanel,
   W1PlatformOps,
+  W7CommercialOpsPanel,
 } from "./views";
 const actions = { navigate: () => {}, mutate: () => {}, exportCsv: () => {} };
 describe("authorization and transport", () => {
@@ -141,6 +146,7 @@ describe("admin views", () => {
   });
   it("selects known routes only; nested details use a single safe segment", () => {
     expect(parseRoute("/orgs/example")).toEqual({ section: "orgs", org: "example" });
+    expect(parseRoute("/commercial")).toEqual({ section: "commercial" });
     expect(parseRoute("/orgs/a%2Fb")).toBeNull();
     expect(parseRoute("/weird")).toBeNull();
     expect(parseRoute("/orgs/%EA")).toBeNull();
@@ -576,6 +582,327 @@ describe("W1 observability and rate limits panels", () => {
       expect(container.text()).toContain("500 req");
       expect(container.text()).toContain("Ops Primary");
       expect(container.text()).toContain("tok_placeholder");
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("W7 commercial ops panel", () => {
+  it("normalizes org lookup snapshots and funnel analytics cleanly", () => {
+    const org = normalizeW7OrgSnapshot({
+      org: { id: "org_placeholder_w7", name: "Placeholder" },
+      subscription: { plan_code: "team", status: "active", seat_quantity: 4 },
+      usage_meters: [{ agent_messages: 120, tasks_completed: 14, runner_minutes: 45 }],
+      invoices: [{ dodo_invoice_id: "inv_1", amount_cents: 8000, status: "paid" }],
+      abuse_lock: { locked: true, reason: "Velocity hold" },
+      refund_notes: [
+        {
+          id: "rn_1",
+          invoice_id: "inv_1",
+          dodo_reference: "dodo_ref_1",
+          amount_cents: 8000,
+          reason: "14d refund",
+        },
+      ],
+    });
+    expect(org.org_id).toBe("org_placeholder_w7");
+    expect(org.plan_code).toBe("team");
+    expect(org.seat_quantity).toBe(4);
+    expect(org.abuse_locked).toBe(true);
+    expect(org.meters.length).toBe(3);
+    expect(org.invoices[0]?.id).toBe("inv_1");
+    expect(org.refund_notes[0]?.dodo_reference).toBe("dodo_ref_1");
+
+    const funnel = normalizeW7Funnel({
+      stages: [
+        { stage: "signup", events: 25, unique_orgs: 10 },
+        { stage: "paid_converted", events: 4, unique_orgs: 4 },
+      ],
+    });
+    expect(funnel).toEqual([
+      { stage: "signup", count: 25 },
+      { stage: "paid_converted", count: 4 },
+    ]);
+  });
+
+  it("loads funnel analytics cleanly and degrades on 404 without leaking errors", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), { setTimeout, HTMLIFrameElement: class {} }),
+    );
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), {
+        documentElement: {},
+        createElement: (tag: string) => new TestNode(tag),
+        createElementNS: (_ns: string, tag: string) => new TestNode(tag),
+        createTextNode: (text: string) =>
+          Object.assign(new TestNode("#text"), { nodeType: 3, textContent: text }),
+      }),
+    );
+    try {
+      const container = new TestNode("DIV");
+      const root = createRoot(container as unknown as HTMLElement);
+      const client404 = {
+        get: vi.fn(async () => {
+          throw new ApiError(404);
+        }),
+        change: vi.fn(async () => {}),
+      };
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client404} />);
+      });
+      expect(container.text()).toContain("Not enabled on this workspace");
+      expect(container.text()).toContain("Real funds execute in Dodo");
+
+      const client200 = {
+        get: vi.fn(async () => ({
+          stages: [
+            { stage: "signup", count: 12 },
+            { stage: "trial_started", count: 5 },
+          ],
+        })),
+        change: vi.fn(async () => {}),
+      };
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client200} />);
+      });
+      expect(container.text()).toContain("Signup");
+      expect(container.text()).toContain("12");
+      expect(container.text()).toContain("Trial started");
+      expect(renderToStaticMarkup(<W7CommercialOpsPanel client={client200} />)).toContain(
+        'aria-label="Refund Organization ID"',
+      );
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("gates the commercial section on VITE_W7_ADMIN_OPS_ENABLED", async () => {
+    expect(isW7AdminOpsEnabled(undefined)).toBe(false);
+    expect(isW7AdminOpsEnabled("")).toBe(false);
+    expect(isW7AdminOpsEnabled("0")).toBe(false);
+    expect(isW7AdminOpsEnabled("false")).toBe(false);
+    expect(isW7AdminOpsEnabled("1")).toBe(true);
+    expect(isW7AdminOpsEnabled("true")).toBe(true);
+    expect(isW7AdminOpsEnabled(" TRUE ")).toBe(true);
+
+    try {
+      vi.stubEnv("VITE_W7_ADMIN_OPS_ENABLED", "0");
+      expect(parseRoute("/commercial")).toBeNull();
+
+      vi.resetModules();
+      const disabledModel = await import("./model");
+      expect(disabledModel.sections.some((s) => s.id === "commercial")).toBe(false);
+      expect(disabledModel.parseRoute("/commercial")).toBeNull();
+    } finally {
+      vi.stubEnv("VITE_W7_ADMIN_OPS_ENABLED", "1");
+    }
+  });
+
+  it("parses JSON error codes in adminApi, reads live_usage/live_aggregates, displays unique_orgs, and enables direct refund notes", async () => {
+    const errClient = adminApi(async () =>
+      Response.json(
+        { error: { code: "NOT_FOUND", message: "Organization was not found." } },
+        { status: 404 },
+      ),
+    );
+    await expect(errClient.get("w7/orgs/org_missing")).rejects.toMatchObject({
+      status: 404,
+      code: "NOT_FOUND",
+      serverMessage: "Organization was not found.",
+    });
+
+    const liveOrg = normalizeW7OrgSnapshot({
+      org: { id: "org_placeholder_live" },
+      subscription: null,
+      usage_meters: [],
+      live_aggregates: {
+        tasks_completed: 7,
+        storage_bytes: 4096,
+        packs_installed: 2,
+        integrations_active: 3,
+      },
+      invoices: [],
+      refund_notes: [],
+    });
+    expect(liveOrg.meters).toEqual([
+      { metric: "tasks_completed", value: 7 },
+      { metric: "storage_bytes", value: 4096 },
+      { metric: "packs_installed", value: 2 },
+      { metric: "integrations_active", value: 3 },
+    ]);
+
+    const liveUsageOrg = normalizeW7OrgSnapshot({
+      org: { id: "org_placeholder_live_usage" },
+      usage_meters: [],
+      live_usage: { agent_messages: 33, runner_minutes: 12 },
+    });
+    expect(liveUsageOrg.meters).toEqual([
+      { metric: "agent_messages", value: 33 },
+      { metric: "runner_minutes", value: 12 },
+    ]);
+
+    expect(
+      normalizeW7FunnelDetailed({
+        stages: [
+          { stage: "signup", events: 25, unique_orgs: 10 },
+          { stage: "paid_converted", count: 4 },
+        ],
+      }),
+    ).toEqual([
+      { stage: "signup", count: 25, unique_orgs: 10 },
+      { stage: "paid_converted", count: 4, unique_orgs: null },
+    ]);
+
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), { setTimeout, HTMLIFrameElement: class {} }),
+    );
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), {
+        documentElement: {},
+        createElement: (tag: string) => new TestNode(tag),
+        createElementNS: (_ns: string, tag: string) => new TestNode(tag),
+        createTextNode: (text: string) =>
+          Object.assign(new TestNode("#text"), { nodeType: 3, textContent: text }),
+      }),
+    );
+    try {
+      const container = new TestNode("DIV");
+      const root = createRoot(container as unknown as HTMLElement);
+
+      const client = {
+        get: vi.fn(async (route: string) => {
+          if (route === "w7/analytics/funnel") {
+            return {
+              stages: [
+                { stage: "signup", events: 25, unique_orgs: 10 },
+                { stage: "activated", events: 9, unique_orgs: 6 },
+              ],
+            };
+          }
+          if (route === "w7/orgs/org_missing") {
+            throw new ApiError(404, "NOT_FOUND", "Organization was not found.");
+          }
+          if (route === "w7/orgs/org_disabled") {
+            throw new ApiError(404, "FEATURE_DISABLED", "Feature is disabled.");
+          }
+          return {
+            org: { id: "org_placeholder_direct" },
+            subscription: { plan_code: "pro", status: "active", seat_quantity: 1 },
+            usage_meters: [],
+            live_usage: { agent_messages: 51, packs_installed: 2 },
+            invoices: [],
+            refund_notes: [],
+          };
+        }),
+        change: vi.fn(async () => ({ ok: true })),
+      };
+
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client} />);
+      });
+
+      // Funnel renders both unique_orgs and event counts
+      expect(container.text()).toContain("Unique orgs");
+      expect(container.text()).toContain("Events");
+      expect(container.text()).toContain("10");
+      expect(container.text()).toContain("25");
+
+      const setInput = async (input: TestNode, value: string) => {
+        input.setAttribute("value", value);
+        const ev = new Event("input", { bubbles: true });
+        Object.defineProperty(ev, "target", { value: input });
+        await act(async () => {
+          container.dispatchEvent(ev);
+        });
+      };
+      const submitForm = async (formIndex: number) => {
+        const forms = container.all().filter((n) => n.nodeName === "FORM");
+        const form = forms[formIndex];
+        if (!form) throw new Error(`Missing form[${formIndex}]`);
+        const ev = new Event("submit", { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, "target", { value: form });
+        await act(async () => {
+          container.dispatchEvent(ev);
+        });
+      };
+
+      const inputs = container.all().filter((n) => n.nodeName === "INPUT");
+      const lookupInput = inputs[0]!;
+      const refundOrgInput = container
+        .all()
+        .find(
+          (n) => n.nodeName === "INPUT" && n.attributes["aria-label"] === "Refund Organization ID",
+        )!;
+      const invoiceInput = container
+        .all()
+        .find((n) => n.nodeName === "INPUT" && n.attributes.placeholder === "inv_...")!;
+      const dodoInput = container
+        .all()
+        .find((n) => n.nodeName === "INPUT" && n.attributes.placeholder === "dodo_ref_...")!;
+      const reasonInput = container
+        .all()
+        .find(
+          (n) => n.nodeName === "INPUT" && n.attributes.placeholder === "14-day support refund",
+        )!;
+      const refundBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text().includes("Record Refund Note"))!;
+
+      // 1. Direct typing into Refund Organization ID (with lookup input empty) enables Record Refund Note
+      expect(lookupInput.value).toBe("");
+      expect(refundBtn.disabled).toBe(true);
+      await setInput(refundOrgInput, "org_placeholder_direct");
+      await setInput(invoiceInput, "inv_placeholder_1");
+      await setInput(dodoInput, "dodo_ref_placeholder_1");
+      await setInput(reasonInput, "14-day guarantee");
+      expect(refundBtn.disabled).toBe(false);
+
+      await submitForm(1);
+      expect(client.change).toHaveBeenCalledWith(
+        "w7/orgs/org_placeholder_direct/refund-notes",
+        expect.objectContaining({
+          invoice_id: "inv_placeholder_1",
+          dodo_reference: "dodo_ref_placeholder_1",
+          amount_cents: 800,
+          reason: "14-day guarantee",
+        }),
+        expect.any(String),
+      );
+      expect(container.text()).toContain("Agent messages");
+      expect(container.text()).toContain("51");
+
+      // 2. Clearing both lookup input and refundOrgId while orgState is ready STILL enables Record Refund Note
+      await setInput(lookupInput, "");
+      await setInput(refundOrgInput, "");
+      await setInput(invoiceInput, "inv_placeholder_2");
+      await setInput(dodoInput, "dodo_ref_placeholder_2");
+      await setInput(reasonInput, "Follow-up refund note");
+      expect(refundBtn.disabled).toBe(false);
+
+      // 3. Lookup 404 NOT_FOUND shows explicit alert instead of "Not enabled on this workspace"
+      await setInput(lookupInput, "org_missing");
+      await submitForm(0);
+      expect(container.text()).toContain("Organization was not found.");
+      expect(container.text()).not.toContain("Not enabled on this workspace");
+
+      // 4. Lookup 404 FEATURE_DISABLED shows "Not enabled on this workspace"
+      await setInput(lookupInput, "org_disabled");
+      await submitForm(0);
+      expect(container.text()).toContain("Not enabled on this workspace");
+
       await act(async () => {
         root.unmount();
       });

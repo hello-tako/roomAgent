@@ -5,7 +5,9 @@ import { randomHex } from "./gateway-auth";
 import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import {
@@ -32,6 +34,23 @@ export const W5_CHAT_CHANNELS = ["slack", "discord", "telegram", "line", "teams"
 export type W5ChatChannel = (typeof W5_CHAT_CHANNELS)[number];
 
 export const W5_WAKE_POLICIES = ["none", "allowlist", "room_managers", "all_mentions"] as const;
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
 
 export type W5WakePolicy = (typeof W5_WAKE_POLICIES)[number];
 
@@ -1103,6 +1122,49 @@ export function registerW5ChatConnectorRoutes(
       );
     }
 
+    const existingBinding = await c.env.DB.prepare(
+      `SELECT id, room_id, status FROM w5_chat_connectors
+       WHERE org_id = ? AND channel = ? AND external_target_id = ? AND employee_id = ?
+       LIMIT 1`,
+    )
+      .bind(actor.orgId, input.channel, input.external_target_id, input.employee_id)
+      .first<{ id: string; room_id: string; status: string }>();
+    if (existingBinding && existingBinding.room_id !== actor.roomId) {
+      return jsonError(
+        c,
+        409,
+        "CONNECTOR_BOUND_TO_OTHER_ROOM",
+        "This channel target and agent binding already belongs to another room.",
+      );
+    }
+
+    const addsActiveIntegration =
+      input.status === "active" && (!existingBinding || existingBinding.status !== "active");
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      if (addsActiveIntegration) {
+        const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "integrations");
+        if (!w7Eval.allow) {
+          const status = w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+          return c.json(
+            {
+              ...w7Eval,
+              error: {
+                code: w7Eval.code,
+                message:
+                  w7Eval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for integrations. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            status,
+          );
+        }
+      } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+        return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
+    }
+
     const rawOutbound = input.outbound_token ?? input.bot_token;
     const secretPayload =
       rawOutbound && rawOutbound.length >= 8
@@ -1130,22 +1192,6 @@ export function registerW5ChatConnectorRoutes(
     const hint = maskSecretHint(rawSecret);
     const id = `w5c_${randomHex(16)}`;
     const now = new Date().toISOString();
-
-    const existingBinding = await c.env.DB.prepare(
-      `SELECT id, room_id FROM w5_chat_connectors
-       WHERE org_id = ? AND channel = ? AND external_target_id = ? AND employee_id = ?
-       LIMIT 1`,
-    )
-      .bind(actor.orgId, input.channel, input.external_target_id, input.employee_id)
-      .first<{ id: string; room_id: string }>();
-    if (existingBinding && existingBinding.room_id !== actor.roomId) {
-      return jsonError(
-        c,
-        409,
-        "CONNECTOR_BOUND_TO_OTHER_ROOM",
-        "This channel target and agent binding already belongs to another room.",
-      );
-    }
 
     const row = await c.env.DB.prepare(
       `INSERT INTO w5_chat_connectors (
@@ -1483,7 +1529,7 @@ export function registerW5ChatConnectorRoutes(
     }
 
     const orgControls = await controls(c.env.DB, connector.org_id);
-    if (orgControls.locked) {
+    if (orgControls.locked || (await isW7OrgAbuseLocked(c.env.DB, connector.org_id))) {
       return jsonError(c, 403, "ORG_LOCKED", "Organization is locked.");
     }
 

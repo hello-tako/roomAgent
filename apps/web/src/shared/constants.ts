@@ -28,7 +28,11 @@ export type UltraUiFlagKey =
   | "W4_PACKS_ENGINE_ENABLED"
   | "W4_GALLERY_ENABLED"
   | "W5_INTEGRATIONS_ENABLED"
-  | "W5_MARKETPLACE_ENABLED";
+  | "W5_MARKETPLACE_ENABLED"
+  | "W7_BILLING_V2_ENABLED"
+  | "W7_TEAM_RBAC_V2_ENABLED"
+  | "W7_ENTERPRISE_ENABLED"
+  | "W7_REFERRALS_ENABLED";
 
 function readUltraUiFlag(key: UltraUiFlagKey): boolean {
   const globalOverrides = globalThis as {
@@ -53,6 +57,10 @@ export const isW4PacksEnabled = () => readUltraUiFlag("W4_PACKS_ENGINE_ENABLED")
 export const isW4GalleryEnabled = () => readUltraUiFlag("W4_GALLERY_ENABLED");
 export const isW5IntegrationsEnabled = () => readUltraUiFlag("W5_INTEGRATIONS_ENABLED");
 export const isW5MarketplaceEnabled = () => readUltraUiFlag("W5_MARKETPLACE_ENABLED");
+export const isW7BillingV2Enabled = () => readUltraUiFlag("W7_BILLING_V2_ENABLED");
+export const isW7TeamRbacV2Enabled = () => readUltraUiFlag("W7_TEAM_RBAC_V2_ENABLED");
+export const isW7EnterpriseEnabled = () => readUltraUiFlag("W7_ENTERPRISE_ENABLED");
+export const isW7ReferralsEnabled = () => readUltraUiFlag("W7_REFERRALS_ENABLED");
 
 /** Route prefix of the console app on its own host. */
 export const CONSOLE_BASE = "/app";

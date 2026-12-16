@@ -734,5 +734,44 @@ class W5PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class W7PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w7_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w7 = [m for m in MIGRATIONS if int(m.name[:4]) <= 99]
+            w7 = [m for m in MIGRATIONS if 100 <= int(m.name[:4]) <= 109]
+            self.assertEqual(len(w7), 10)
+            historical = [m for m in pre_w7 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w7 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w7', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w7)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w7_usage_meters VALUES "
+                "('org_existing', '2026-12', 42, 7, 12.5, 4096, 2, 1, 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w7_org_role_bindings VALUES "
+                    "('rb_bad', 'org_existing', 'usr_existing', 'superadmin', '[]', 'usr_existing', 'active', 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w7_referral_codes VALUES ('REFW7', 'org_existing', 'usr_existing', 'referral', 'active', 'now')"
+                )
+                db.execute(
+                    "INSERT INTO w7_referral_attributions VALUES ('att_bad', 'REFW7', 'org_existing', 'paid', 'note', 'auto_paid', 'now', 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

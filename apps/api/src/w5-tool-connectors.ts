@@ -5,7 +5,9 @@ import { randomHex } from "./gateway-auth";
 import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import {
@@ -26,6 +28,23 @@ export type AppEnv = {
 };
 
 type Ctx = Context<AppEnv>;
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
 
 export const W5_TOOL_PROVIDERS = [
   "github",
@@ -689,6 +708,31 @@ export function registerW5ToolConnectorRoutes(
       );
     }
 
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      if ((input.status ?? "active") === "active") {
+        const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "integrations");
+        if (!w7Eval.allow) {
+          const status = w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
+          return c.json(
+            {
+              ...w7Eval,
+              error: {
+                code: w7Eval.code,
+                message:
+                  w7Eval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for integrations. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            status,
+          );
+        }
+      } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+        return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
+    }
+
     let secretEnc: string;
     try {
       secretEnc = await encryptSecretStrict(c.env, rawSecret);
@@ -1149,7 +1193,7 @@ export function registerW5ToolConnectorRoutes(
     }
 
     const orgControls = await controls(c.env.DB, connector.org_id);
-    if (orgControls.locked) {
+    if (orgControls.locked || (await isW7OrgAbuseLocked(c.env.DB, connector.org_id))) {
       return jsonError(c, 403, "ORG_LOCKED", "Organization is locked.");
     }
 

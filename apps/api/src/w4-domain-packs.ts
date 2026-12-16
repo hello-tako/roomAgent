@@ -14,6 +14,8 @@ import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { escapeCsvCell, recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 import {
   assertSafeWebhookUrl,
   resolveAndAssertSafeWebhookUrl,
@@ -1834,6 +1836,21 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
         "Only human operators may provision isolated client workspaces.",
       );
     }
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      actor.orgId,
+      actor.actorId,
+      actor.roomId,
+      "room.create",
+    );
+    if (!w7Rbac.allow) {
+      return jsonErr(
+        c,
+        403,
+        w7Rbac.reason,
+        "Role is not permitted to provision isolated client workspace rooms.",
+      );
+    }
 
     const body = await parseBody(c, createAgencyClientSchema);
     if (!body.ok) return body.response;
@@ -1855,13 +1872,35 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       return jsonErr(c, 409, "CLIENT_SLUG_TAKEN", "A client with this slug already exists.");
     }
 
-    const preQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
-    if (preQuota) {
-      return c.json(denialBody(c.get("requestId"), preQuota), 402);
+    const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
+    let roomLimit: number | null;
+    if (useW7Entitlements) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "rooms");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for rooms. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
+      roomLimit = w7Eval.limit;
+    } else {
+      const preQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
+      if (preQuota) {
+        return c.json(denialBody(c.get("requestId"), preQuota), 402);
+      }
+      const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
+      roomLimit = plan ? effectiveLimit(plan, "rooms") : null;
     }
-
-    const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
-    const roomLimit = plan && effectiveLimit(plan, "rooms");
     const roomInsert = await c.env.DB.prepare(
       `INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
        SELECT ?, id, ?, NULL, 'active', ?
@@ -1872,7 +1911,29 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       .bind(workspaceRoomId, roomName, now, actor.orgId, roomLimit, actor.orgId, roomLimit)
       .run();
     if ((roomInsert.meta?.changes ?? 0) === 0) {
-      const quota = plan ? await checkResourceLimit(c.env, actor.orgId, "rooms") : null;
+      if (useW7Entitlements) {
+        const reEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "rooms");
+        if (!reEval.allow) {
+          return c.json(
+            {
+              ...reEval,
+              error: {
+                code: reEval.code,
+                message:
+                  reEval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for rooms. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            reEval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+          );
+        }
+        return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+      }
+      const quota = enforcementEnabled(c.env)
+        ? await checkResourceLimit(c.env, actor.orgId, "rooms")
+        : null;
       if (quota) {
         return c.json(denialBody(c.get("requestId"), quota), 402);
       }

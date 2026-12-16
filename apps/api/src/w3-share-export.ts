@@ -5,6 +5,24 @@ import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
+import * as w7MeteringBilling from "./w7-metering-billing";
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -1401,6 +1419,9 @@ async function resolvePublicShare(c: Ctx): Promise<ExternalShareRow | Response> 
   if (!share) {
     return jsonErr(c, 404, "SHARE_NOT_FOUND", "Share link was not found.");
   }
+  if (await isW7OrgAbuseLocked(c.env.DB, share.org_id)) {
+    return jsonErr(c, 404, "SHARE_NOT_FOUND", "Share link was not found.");
+  }
   if (share.revoked_at !== null) {
     return jsonErr(c, 410, "SHARE_REVOKED", "Share link has been revoked.");
   }
@@ -1503,6 +1524,9 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
     if (actor instanceof Response) return actor;
     if (actor.actorType !== "human") {
       return jsonErr(c, 403, "FORBIDDEN", "Only human room members may create external shares.");
+    }
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const artifactId = c.req.param("artifactId");

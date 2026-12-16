@@ -10,6 +10,12 @@ import {
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { buildPublicOpenApiDocument, dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
+import { evaluateW7ResourceCreation, recordServerUsageMeters } from "./w7-metering-billing";
+import {
+  enforceW7RoomRbacIfEnabled,
+  resolveW7HumanRole,
+  resolveW7RoomScopeFilter,
+} from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -240,6 +246,52 @@ function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409, code: string, messag
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
 }
 
+async function resolveV1GatewayPrincipal(
+  c: Ctx,
+  requiredScope: string | undefined,
+  options?: { allowWhenV7Disabled?: boolean },
+) {
+  const auth = c.req.header("authorization");
+  const primary = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, options);
+  if (
+    primary.decision === "DENY" &&
+    primary.reason === "NO_SCOPE" &&
+    requiredScope &&
+    (requiredScope === "room.message.send" || requiredScope === "task.create") &&
+    isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")
+  ) {
+    const base = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, options);
+    if (base.decision === "ALLOW" && base.actorType === "human") {
+      const w7Role = await resolveW7HumanRole(c.env, base.orgId, base.actorId);
+      if (w7Role.active && w7Role.role === "guest") {
+        const tokRow = await c.env.DB.prepare(
+          `SELECT token_kind, scopes_json FROM gateway_tokens WHERE id = ? LIMIT 1`,
+        )
+          .bind(base.tokenId)
+          .first<{ token_kind: string; scopes_json: string }>();
+        if (tokRow) {
+          let tokenScopes: string[] = [];
+          try {
+            const parsed: unknown = JSON.parse(tokRow.scopes_json);
+            if (Array.isArray(parsed)) {
+              tokenScopes = parsed.filter((s): s is string => typeof s === "string");
+            }
+          } catch {
+            tokenScopes = [];
+          }
+          if (
+            tokenScopes.includes(requiredScope) ||
+            (tokRow.token_kind === "bot_pat" && tokenScopes.includes("*"))
+          ) {
+            return base;
+          }
+        }
+      }
+    }
+  }
+  return primary;
+}
+
 function denyResponse(c: Ctx, reason: string): Response {
   if (reason === "NO_SCOPE") {
     c.header("www-authenticate", 'Bearer error="insufficient_scope"');
@@ -286,10 +338,38 @@ async function resolveRoomActor(c: Ctx, roomId: string, requiredScope: string) {
     });
     if (v.decision !== "ALLOW" || !v.userId)
       return { ok: false as const, response: denyResponse(c, v.reason) };
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      row.org_id,
+      v.userId,
+      roomId,
+      requiredScope,
+    );
+    if (!w7Rbac.allow) {
+      return {
+        ok: false as const,
+        response: v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room."),
+      };
+    }
     return { ok: true as const, orgId: row.org_id, actorType: "human" as const, actorId: v.userId };
   }
   const p = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope);
   if (p.decision !== "ALLOW") return { ok: false as const, response: denyResponse(c, p.reason) };
+  if (p.actorType === "human") {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      p.orgId,
+      p.actorId,
+      roomId,
+      requiredScope,
+    );
+    if (!w7Rbac.allow) {
+      return {
+        ok: false as const,
+        response: v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room."),
+      };
+    }
+  }
   return { ok: true as const, orgId: p.orgId, actorType: p.actorType, actorId: p.actorId };
 }
 
@@ -395,6 +475,33 @@ export function registerV1RestRoutes(app: ApiApp): void {
       return c.json({ rooms: rows.results });
     }
 
+    const scopeFilter = await resolveW7RoomScopeFilter(c.env, principal.orgId, principal.actorId);
+    if (scopeFilter.restricted) {
+      if (scopeFilter.denyAll) {
+        return v1Err(
+          c,
+          403,
+          scopeFilter.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+          "W7 role policy forbids room access.",
+        );
+      }
+      const allowedIds = [...scopeFilter.allowedRoomIds];
+      if (allowedIds.length === 0) {
+        return c.json({ rooms: [] });
+      }
+      const placeholders = allowedIds.map(() => "?").join(", ");
+      const scopedRows = await c.env.DB.prepare(
+        `SELECT id, name, status, created_at
+         FROM rooms
+         WHERE org_id = ? AND status = 'active' AND id IN (${placeholders})
+         ORDER BY id ASC
+         LIMIT 100`,
+      )
+        .bind(principal.orgId, ...allowedIds)
+        .all<{ id: string; name: string; status: string; created_at: string }>();
+      return c.json({ rooms: scopedRows.results });
+    }
+
     const rows = await c.env.DB.prepare(
       `SELECT id, name, status, created_at
        FROM rooms
@@ -424,6 +531,18 @@ export function registerV1RestRoutes(app: ApiApp): void {
         { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
         404,
       );
+    }
+    if (principal.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        principal.orgId,
+        principal.actorId,
+        roomId,
+        "room.read",
+      );
+      if (!w7Rbac.allow) {
+        return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+      }
     }
     const rawLimit = Number(c.req.query("limit") ?? "50");
     const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 100 ? rawLimit : 50;
@@ -504,13 +623,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
   });
 
   app.post("/v1/rooms/:roomId/messages", async (c) => {
-    const principal = await resolveGatewayPrincipal(
-      c.env,
-      c.req.header("authorization"),
-      undefined,
-      "room.message.send",
-      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
-    );
+    const principal = await resolveV1GatewayPrincipal(c, "room.message.send", {
+      allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED"),
+    });
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
     const roomId = c.req.param("roomId");
@@ -520,6 +635,18 @@ export function registerV1RestRoutes(app: ApiApp): void {
         { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
         404,
       );
+    }
+    if (principal.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        principal.orgId,
+        principal.actorId,
+        roomId,
+        "room.message.send",
+      );
+      if (!w7Rbac.allow) {
+        return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+      }
     }
     let body: unknown;
     try {
@@ -574,6 +701,13 @@ export function registerV1RestRoutes(app: ApiApp): void {
         posted.reason === "TENANT_BOUNDARY" ? 404 : 403,
       );
     }
+    if (
+      !posted.duplicate &&
+      principal.actorType === "employee" &&
+      isUltraFlagEnabled(c.env, "W7_METERING_V2_ENABLED")
+    ) {
+      await recordServerUsageMeters(c.env, principal.orgId, { agent_messages: 1 }).catch(() => {});
+    }
     if (!posted.duplicate && isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
       const fanout = dispatchW5PublicApiWebhooks(c.env, principal.orgId, "room.message", {
         event_id: posted.event.event_id,
@@ -616,6 +750,18 @@ export function registerV1RestRoutes(app: ApiApp): void {
         { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
         404,
       );
+    }
+    if (principal.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        principal.orgId,
+        principal.actorId,
+        roomId,
+        "room.read",
+      );
+      if (!w7Rbac.allow) {
+        return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+      }
     }
     const memory = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).memory({
       orgId: principal.orgId,
@@ -765,6 +911,18 @@ export function registerV1RestRoutes(app: ApiApp): void {
   app.put("/v1/rooms/:roomId/sla", async (c) => {
     const r = await openRoomRoute(c, "room.read");
     if (!r.ok) return r.response;
+    if (r.base.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        r.base.orgId,
+        r.base.actorId,
+        r.base.roomId,
+        "room.admin",
+      );
+      if (!w7Rbac.allow) {
+        return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids configuring room SLA.");
+      }
+    }
     const body = await readJsonObj(c);
     if (!body) return v1Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
     const seen = typeof body.seen_sla_seconds === "number" ? body.seen_sla_seconds : undefined;
@@ -803,6 +961,50 @@ export function registerV1RestRoutes(app: ApiApp): void {
         400,
       );
     }
+    if (principal.actorType === "human") {
+      const scopeFilter = await resolveW7RoomScopeFilter(c.env, principal.orgId, principal.actorId);
+      if (scopeFilter.restricted) {
+        if (scopeFilter.denyAll) {
+          return v1Err(
+            c,
+            403,
+            scopeFilter.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+            "W7 role policy forbids task access.",
+          );
+        }
+        const allowedIds = [...scopeFilter.allowedRoomIds];
+        if (allowedIds.length === 0 || (roomId && !scopeFilter.allowedRoomIds.has(roomId))) {
+          return c.json({ tasks: [] });
+        }
+        const effectiveIds = roomId ? [roomId] : allowedIds;
+        const placeholders = effectiveIds.map(() => "?").join(", ");
+        const scopedRows = await c.env.DB.prepare(
+          `SELECT id, room_id, title, objective, state, assignee_id, updated_at
+           FROM tasks
+           WHERE org_id = ?
+             AND room_id IN (${placeholders})
+             AND (? IS NULL OR state = ?)
+           ORDER BY updated_at DESC
+           LIMIT 50`,
+        )
+          .bind(
+            principal.orgId,
+            ...effectiveIds,
+            state ? state.toUpperCase() : null,
+            state ? state.toUpperCase() : null,
+          )
+          .all<{
+            id: string;
+            room_id: string | null;
+            title: string;
+            objective: string;
+            state: string;
+            assignee_id: string | null;
+            updated_at: string;
+          }>();
+        return c.json({ tasks: scopedRows.results });
+      }
+    }
     const rows = await c.env.DB.prepare(
       `SELECT id, room_id, title, objective, state, assignee_id, updated_at
        FROM tasks
@@ -832,12 +1034,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
   });
 
   app.post("/v1/tasks", async (c) => {
-    const principal = await resolveGatewayPrincipal(
-      c.env,
-      c.req.header("authorization"),
-      undefined,
-      "task.create",
-    );
+    const principal = await resolveV1GatewayPrincipal(c, "task.create");
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
     const requestId = c.get("requestId");
 
@@ -891,6 +1088,37 @@ export function registerV1RestRoutes(app: ApiApp): void {
         },
         400,
       );
+    }
+    if (principal.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        principal.orgId,
+        principal.actorId,
+        roomId,
+        "task.create",
+      );
+      if (!w7Rbac.allow) {
+        return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids creating tasks in this room.");
+      }
+    }
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, principal.orgId, "tasks");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for tasks. Upgrade required.",
+              request_id: requestId,
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
     }
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1tsk_${randomHex(10)}`;
     const res = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({
@@ -975,6 +1203,18 @@ export function registerV1RestRoutes(app: ApiApp): void {
       requiredScope,
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
+    if (principal.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        principal.orgId,
+        principal.actorId,
+        null,
+        requiredScope,
+      );
+      if (!w7Rbac.allow) {
+        return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids task command execution.");
+      }
+    }
 
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1cmd_${randomHex(10)}`;
     const res = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({

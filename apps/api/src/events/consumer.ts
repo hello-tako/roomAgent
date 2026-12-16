@@ -34,6 +34,7 @@ import { DeliveryInProgress } from "../room-approvals";
 import { isUltraFlagEnabled } from "../ultra-flags";
 import { isV7GatewayEnabled } from "../v7-flag";
 import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
+import { recordServerUsageMeters } from "../w7-metering-billing";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
 
@@ -115,6 +116,22 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
     if (event.type === "task.completed" && event.room_id)
       await notifyRoom(env.DB, event.org_id, event.room_id, "completed", event.event_id);
     await enqueueDomainPushJobs(env, event);
+  }
+  if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
+    const isTaskDone = event.type === "task.completed";
+    const storageSize =
+      event.type === "artifact.version.created" &&
+      typeof event.payload.size === "number" &&
+      Number.isInteger(event.payload.size) &&
+      event.payload.size > 0
+        ? event.payload.size
+        : 0;
+    if (isTaskDone || storageSize > 0) {
+      await recordServerUsageMeters(env, event.org_id, {
+        ...(isTaskDone ? { tasks_completed: 1 } : {}),
+        ...(storageSize > 0 ? { storage_bytes: storageSize } : {}),
+      }).catch(() => {});
+    }
   }
   if (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED")) {
     await dispatchW5PublicApiWebhooks(env, event.org_id, event.type, {

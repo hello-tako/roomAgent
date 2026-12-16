@@ -4,6 +4,7 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 type Bindings = { Bindings: Env; Variables: { requestId: string } };
 export type ApiApp = Hono<Bindings>;
@@ -55,6 +56,10 @@ export async function roomAccess(
   const role = isOwner ? "owner" : (row.role ?? "member");
   if (role === "agent_readonly" && !["room.read", "task.read", "artifact.read"].includes(scope))
     return denied();
+  if (actorType === "human") {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, actorId, roomId, scope);
+    if (!w7Rbac.allow) return denied();
+  }
   const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType,

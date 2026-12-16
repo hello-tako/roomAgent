@@ -359,6 +359,43 @@ export async function executeOrgDeletion(
       .bind(orgId, orgId, nowIso),
     db
       .prepare(
+        `UPDATE w7_scim_tokens SET status = 'revoked'
+         WHERE org_id = ? AND status != 'revoked' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w7_scheduled_audit_exports WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_sso_configs SET enabled = 0, metadata_json = '{}', updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_ownership_transfers SET status = 'cancelled'
+         WHERE org_id = ? AND status = 'pending' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db.prepare(`DELETE FROM w7_org_groups WHERE org_id = ? ${guardSql}`).bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ?
+         WHERE org_id = ? AND status != 'revoked' ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_referral_codes SET status = 'paused'
+         WHERE owner_org_id = ? AND status != 'paused' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
         `UPDATE org_privacy_policies
          SET deletion_scheduled_for = NULL, updated_at = ?
          WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,
@@ -646,7 +683,7 @@ async function requireOrgOwner(
   }
 
   const ownerRow = await c.env.DB.prepare(
-    `SELECT o.id
+    `SELECT o.id, o.created_by_user_id
      FROM organizations o
      WHERE o.id = ?
        AND o.status = 'active'
@@ -662,7 +699,7 @@ async function requireOrgOwner(
        )`,
   )
     .bind(orgId, actorId, actorId)
-    .first<{ id: string }>();
+    .first<{ id: string; created_by_user_id: string }>();
 
   if (!ownerRow) {
     return {
@@ -674,6 +711,29 @@ async function requireOrgOwner(
         "Organization owner role is required for privacy lifecycle operations.",
       ),
     };
+  }
+
+  if (ownerRow.created_by_user_id !== actorId) {
+    try {
+      const w7Binding = await c.env.DB.prepare(
+        `SELECT role, status FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(orgId, actorId)
+        .first<{ role: string; status: string }>();
+      if (w7Binding && (w7Binding.status !== "active" || w7Binding.role !== "owner")) {
+        return {
+          ok: false,
+          response: errorJson(
+            c,
+            403,
+            "NO_PERMISSION",
+            "Organization owner role is required for privacy lifecycle operations.",
+          ),
+        };
+      }
+    } catch {
+      // w7_org_role_bindings absent on pre-W7 migration subsets.
+    }
   }
 
   return { ok: true, orgId, userId: actorId };

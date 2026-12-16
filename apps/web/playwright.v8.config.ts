@@ -37,6 +37,7 @@ export default defineConfig({
         "w4-packs-gallery.spec.ts",
         "w5-integrations-marketplace.spec.ts",
         "w6-ux-console-pwa.spec.ts",
+        "w7-commercial.spec.ts",
       ],
       use: {
         baseURL: CONSOLE_URL,
@@ -67,6 +68,10 @@ export default defineConfig({
         VITE_W4_GALLERY_ENABLED: "1",
         VITE_W5_INTEGRATIONS_ENABLED: "1",
         VITE_W5_MARKETPLACE_ENABLED: "1",
+        VITE_W7_BILLING_V2_ENABLED: "1",
+        VITE_W7_TEAM_RBAC_V2_ENABLED: "1",
+        VITE_W7_ENTERPRISE_ENABLED: "1",
+        VITE_W7_REFERRALS_ENABLED: "1",
       },
     },
   ],

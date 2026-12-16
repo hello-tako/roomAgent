@@ -10,6 +10,9 @@ import {
 } from "./entitlements";
 import { controls } from "./platform-control";
 import { roomAccess, type ApiApp } from "./room-access";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 const templates = new Map([
   [
@@ -55,13 +58,52 @@ export function registerRoomTemplates(app: ApiApp) {
     const actor = await requireHuman(c, "agent.invite");
     if (!actor.ok) return actor.response;
     const actorId = actor.human.userId;
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, actorId, null, "room.create");
+    if (!w7Rbac.allow) {
+      return c.json(
+        {
+          error: {
+            code: w7Rbac.reason,
+            message: "Role is not permitted to create rooms from templates.",
+            request_id: c.get("requestId"),
+          },
+        },
+        403,
+      );
+    }
     const org = c.env.ORGANIZATION.getByName(`org:${orgId}`);
     if ((await org.chargeControlPlane({ orgId, actorId })).decision !== "ALLOW")
       return c.json({ error: { code: "RATE_LIMITED" } }, 429);
 
     const db = c.env.DB;
-    const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, orgId) : null;
-    const limit = plan && effectiveLimit(plan, "rooms");
+    const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
+    let limit: number | null;
+    let allowTemplateMemory: boolean;
+    if (useW7Entitlements) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, orgId, "rooms");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for rooms. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
+      limit = w7Eval.limit;
+      allowTemplateMemory = !enforcementEnabled(c.env) || w7Eval.current_plan !== "free";
+    } else {
+      const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, orgId) : null;
+      limit = plan ? effectiveLimit(plan, "rooms") : null;
+      allowTemplateMemory = !plan || plan.limits.features.includes("room_memory");
+    }
     const id = createId("room");
     const now = new Date().toISOString();
     // Check capacity inside the insert so concurrent requests cannot claim the same slot.
@@ -88,8 +130,7 @@ export function registerRoomTemplates(app: ApiApp) {
         )
         .bind(actorId, template, orgId, id),
     ];
-    const memory =
-      (!plan || plan.limits.features.includes("room_memory")) && (await controls(db, orgId)).memory;
+    const memory = allowTemplateMemory && (await controls(db, orgId)).memory;
     if (memory)
       writes.push(
         db
@@ -101,6 +142,26 @@ export function registerRoomTemplates(app: ApiApp) {
       );
     const [created] = await db.batch(writes);
     if (!created?.meta.changes) {
+      if (useW7Entitlements) {
+        const reEval = await evaluateW7ResourceCreation(c.env, orgId, "rooms");
+        if (!reEval.allow) {
+          return c.json(
+            {
+              ...reEval,
+              error: {
+                code: reEval.code,
+                message:
+                  reEval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for rooms. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            reEval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+          );
+        }
+        return missing();
+      }
       const quota = await checkResourceLimit(c.env, orgId, "rooms");
       return quota ? c.json(denialBody(c.get("requestId"), quota), 402) : missing();
     }
@@ -111,13 +172,50 @@ export function registerRoomTemplates(app: ApiApp) {
     const actor = await roomAccess(c);
     if (actor instanceof Response) return actor;
     const { orgId, roomId } = actor;
+    if (actor.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        orgId,
+        actor.actorId,
+        roomId,
+        "room.read",
+      );
+      if (!w7Rbac.allow) {
+        return c.json({ error: { code: w7Rbac.reason } }, 403);
+      }
+    }
     const q = c.req.query("q") ?? "";
     if (!q.trim() || q.length > 80 || q.includes("\0"))
       return c.json({ error: { code: "INVALID_INPUT" } }, 400);
     if (!(await controls(c.env.DB, orgId)).memory)
       return c.json({ error: { code: "PLATFORM_POLICY" } }, 403);
-    const denial = await checkFeature(c.env, orgId, "room_memory");
-    if (denial) return c.json(denialBody(c.get("requestId"), denial), 402);
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const ev = await evaluateW7ResourceCreation(c.env, orgId, "history_days");
+      if (!ev.allow) {
+        return c.json({ error: { code: ev.code } }, 403);
+      }
+      if (enforcementEnabled(c.env) && ev.current_plan === "free") {
+        return c.json(
+          {
+            allow: false,
+            code: "FEATURE_NOT_IN_PLAN",
+            current_plan: ev.current_plan,
+            recommended_plan: "pro",
+            feature: "room_memory",
+            upgrade_url: "/app/commercial",
+            error: {
+              code: "FEATURE_NOT_IN_PLAN",
+              message: "Upgrade to pro to unlock room_memory.",
+              request_id: c.get("requestId"),
+            },
+          },
+          402,
+        );
+      }
+    } else {
+      const denial = await checkFeature(c.env, orgId, "room_memory");
+      if (denial) return c.json(denialBody(c.get("requestId"), denial), 402);
+    }
     const term = q.trim();
     const indexed = [...term].length >= 3;
     const pattern = indexed

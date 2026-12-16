@@ -74,10 +74,27 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `MARKETPLACE_REVSHARE_ENABLED`      | W5  | API Worker           | `"0"`         | Cờ Phần D2 chia doanh thu Marketplace: mặc định `"0"` chỉ cho cài miễn phí `$0`; khi `"1"` bật sổ chia tỷ lệ `revshare_bps` cấu hình được.     |
 | `VITE_W5_INTEGRATIONS_ENABLED`      | W5  | Web Console          | `"0"`         | Bật màn hình `/app/integrations` quản lý Chat/Tool Connectors, Webhook & SDK trong Console.                                                    |
 | `VITE_W5_MARKETPLACE_ENABLED`       | W5  | Web Console          | `"0"`         | Bật màn hình `/app/marketplace` duyệt, đánh giá và cài đặt Agent/Pack cộng đồng trong Console.                                                 |
+| `W7_METERING_V2_ENABLED`            | W7  | API & Web Console    | `"0"`         | Bật bảng đo lường sử dụng theo org/tháng (tin agent, việc, phút runner, dung lượng, Pack, tích hợp).                                           |
+| `BILLING_OVERAGE_ENABLED`           | W7  | API Worker           | `"0"`         | Cờ Phần D3 tính phí vượt mức (overage): mặc định `"0"` không tính phí vượt; bật `"1"` dùng đơn giá cấu hình.                                   |
+| `W7_DODO_LIFECYCLE_ENABLED`         | W7  | API & Web Console    | `"0"`         | Bật vòng đời billing Dodo đầy đủ (nâng/hạ gói, đổi tháng/năm, thêm/bớt seat, hóa đơn, thử 14d, hoàn tiền 14d, dunning, webhook idempotent).    |
+| `W7_ENTITLEMENTS_V2_ENABLED`        | W7  | API Worker           | `"0"`         | Bật thực thi giới hạn gói phía server v2 (phòng, agent, lịch sử, Pack, tích hợp) không ngắt việc đang chạy.                                    |
+| `W7_TEAM_RBAC_V2_ENABLED`           | W7  | API & Web Console    | `"0"`         | Bật 5 vai trò org (`Owner`, `Admin`, `Member`, `Guest`, `Billing`), nhóm thành viên và chuyển quyền sở hữu nguyên tử.                          |
+| `BILLING_EXTENDED_PLANS_ENABLED`    | W7  | API Worker           | `"0"`         | Cờ Phần D1 cấu hình gói Business/Enterprise & credit (giữ nguyên bảng giá công khai khi tắt).                                                  |
+| `W7_ENTERPRISE_ENABLED`             | W7  | API & Web Console    | `"0"`         | Cờ Phần D1 bật SSO OIDC/SAML, SCIM v2, xuất audit định kỳ và biểu mẫu "Contact sales" (FE: `VITE_W7_ENTERPRISE_ENABLED`).                      |
+| `DATA_RESIDENCY_ENABLED`            | W7  | API Worker           | `"0"`         | Cờ Phần D5 bật chọn vùng dữ liệu theo org (`apac`, `eu`, `us_east`, `us_west`) cho DO `locationHint` và tiền tố R2.                            |
+| `W7_ADMIN_OPS_ENABLED`              | W7  | API & Admin Console  | `"0"`         | Bật tra cứu org, ghi nhận hoàn tiền thủ công (không tự chuyển tiền) và khóa lạm dụng ở Admin nội bộ (FE: `VITE_W7_ADMIN_OPS_ENABLED`).         |
+| `W7_PRIVACY_ANALYTICS_ENABLED`      | W7  | API Worker           | `"0"`         | Bật phân tích phễu sản phẩm nội bộ trên D1 (không script bên thứ ba, chỉ băm org_id + giai đoạn).                                              |
+| `W7_REFERRALS_ENABLED`              | W7  | API & Web Console    | `"0"`         | Bật mã giới thiệu/affiliate, ghi nhận chuyển đổi và báo cáo (`recorded_only`, chưa tự trả thưởng, FE: `VITE_W7_REFERRALS_ENABLED`).            |
+| `VITE_W7_BILLING_V2_ENABLED`        | W7  | Web Console          | `"0"`         | Bật giao diện `/app/commercial` hiển thị Metering, Dodo Billing V2 & Nâng cấp trong Console.                                                   |
+| `VITE_W7_TEAM_RBAC_V2_ENABLED`      | W7  | Web Console          | `"0"`         | Bật tab 5 vai trò Team, Groups & Chuyển quyền sở hữu trong Console `/app/commercial`.                                                          |
+| `VITE_W7_ENTERPRISE_ENABLED`        | W7  | Web Console          | `"0"`         | Bật tab cấu hình SSO/SCIM/Residency & Contact Sales trong Console `/app/commercial` (sau flag Phần D1/D5).                                     |
+| `VITE_W7_REFERRALS_ENABLED`         | W7  | Web Console          | `"0"`         | Bật tab Giới thiệu & Affiliate (chỉ ghi nhận) trong Console `/app/commercial`.                                                                 |
+| `VITE_W7_ADMIN_OPS_ENABLED`         | W7  | Admin Console        | `"0"`         | Bật mục tra cứu thương mại, ghi chú hoàn tiền thủ công và khóa lạm dụng trong Admin Console.                                                   |
 
 ## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
 
-| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
-| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
-| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
-| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
+| Secret                    | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| ------------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY`     | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`         | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
+| `ANALYTICS_INGEST_SECRET` | W7  | API Worker | Khóa HMAC-SHA256 riêng (`>= 16` ký tự) cho chữ ký `x-kumiro-analytics-signature` tại `POST /v1/analytics/funnel`.  |
