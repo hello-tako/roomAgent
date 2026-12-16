@@ -37,3 +37,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W1_IMMUTABLE_AUDIT_ENABLED`     | W1  | API Worker / Console | `"0"`         | Ghi và truy vấn `org_immutable_audit_logs` bất biến dạng hash-chain + xuất CSV.                               |
 | `W1_PRIVACY_LIFECYCLE_ENABLED`   | W1  | API Worker / Console | `"0"`         | Mở xuất dữ liệu org (JSON+manifest), xoá org có hàng chờ 7 ngày, và cấu hình retention (APPI/GDPR).           |
 | `W1_SECURITY_HARDENING_ENABLED`  | W1  | API Worker           | `"0"`         | Bật xoay vòng token, phiên HttpOnly cookie kèm CSRF check, và 2FA TOTP RFC 6238 cho tài khoản người.          |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
