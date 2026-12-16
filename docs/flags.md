@@ -74,3 +74,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `MARKETPLACE_REVSHARE_ENABLED`      | W5  | API Worker           | `"0"`         | Cờ Phần D2 chia doanh thu Marketplace: mặc định `"0"` chỉ cho cài miễn phí `$0`; khi `"1"` bật sổ chia tỷ lệ `revshare_bps` cấu hình được.     |
 | `VITE_W5_INTEGRATIONS_ENABLED`      | W5  | Web Console          | `"0"`         | Bật màn hình `/app/integrations` quản lý Chat/Tool Connectors, Webhook & SDK trong Console.                                                    |
 | `VITE_W5_MARKETPLACE_ENABLED`       | W5  | Web Console          | `"0"`         | Bật màn hình `/app/marketplace` duyệt, đánh giá và cài đặt Agent/Pack cộng đồng trong Console.                                                 |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
