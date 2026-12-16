@@ -26,7 +26,7 @@ export function buildHumanHelloFrame(token: string, lastSeenSeq: number): string
 }
 
 export function buildPingFrame(): string {
-  return JSON.stringify({ v: 1, type: "ping", data: {} });
+  return "ping";
 }
 
 export function parseRoomSocketFrame(
@@ -37,6 +37,9 @@ export function parseRoomSocketFrame(
   event?: RoomEvent;
   reason?: string;
 } {
+  if (raw === "pong") {
+    return { kind: "pong" };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

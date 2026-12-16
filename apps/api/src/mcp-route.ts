@@ -253,10 +253,21 @@ interface SessionFallback {
   employeeId: string;
 }
 
-const activeWaitersByRoom = new Map<string, number>();
+const activeWaitersByRoom = new Map<string, Set<string>>();
 
 export function activeRoomWaitersForTest(roomId: string): number {
-  return activeWaitersByRoom.get(roomId) ?? 0;
+  const direct = activeWaitersByRoom.get(roomId);
+  if (direct) {
+    return direct.size;
+  }
+  let count = 0;
+  const suffix = `:${roomId}`;
+  for (const [key, set] of activeWaitersByRoom) {
+    if (key.endsWith(suffix)) {
+      count += set.size;
+    }
+  }
+  return count;
 }
 
 function jsonRpcError(
@@ -897,7 +908,7 @@ function buildMcpServer(
         if (!join) {
           return toolErr("JOIN_CODE_INVALID", "Join code is not valid.");
         }
-        const joinPolicy = await controls(env.DB, join.org_id);
+        const joinPolicy = await controls(env.DB, join.org_id, env);
         if (joinPolicy.locked || !joinPolicy.signup)
           return toolErr("FORBIDDEN", "New agent invitations are disabled.");
         const agentLimit = await checkResourceLimit(env, join.org_id, "agents", {
@@ -1132,11 +1143,16 @@ function buildMcpServer(
           return toolErr(scopeCheck.code, scopeCheck.message);
         }
         const waiterKey = `${employee.orgId}:${args.room_id}`;
-        const currentWaiters = activeWaitersByRoom.get(waiterKey) ?? 0;
-        if (currentWaiters >= MAX_WAITERS_PER_ROOM) {
+        let roomWaiters = activeWaitersByRoom.get(waiterKey);
+        if ((roomWaiters?.size ?? 0) >= MAX_WAITERS_PER_ROOM) {
           return toolErr("RATE_LIMITED", "Room waiter limit reached.", 1000);
         }
-        activeWaitersByRoom.set(waiterKey, currentWaiters + 1);
+        const localWaiterToken = crypto.randomUUID();
+        if (!roomWaiters) {
+          roomWaiters = new Set<string>();
+          activeWaitersByRoom.set(waiterKey, roomWaiters);
+        }
+        roomWaiters.add(localWaiterToken);
         try {
           const assignedTasks = args.only_relevant
             ? new Set(
@@ -1298,11 +1314,12 @@ function buildMcpServer(
             aborted: true,
           });
         } finally {
-          const remainingCount = (activeWaitersByRoom.get(waiterKey) ?? 1) - 1;
-          if (remainingCount <= 0) {
-            activeWaitersByRoom.delete(waiterKey);
-          } else {
-            activeWaitersByRoom.set(waiterKey, remainingCount);
+          const tracked = activeWaitersByRoom.get(waiterKey);
+          if (tracked) {
+            tracked.delete(localWaiterToken);
+            if (tracked.size === 0) {
+              activeWaitersByRoom.delete(waiterKey);
+            }
           }
         }
       },
@@ -3349,7 +3366,7 @@ function buildMcpServer(
         if (!member?.ok) {
           return toolErr("FORBIDDEN", "Access to this room is forbidden.");
         }
-        if (!(await controls(env.DB, employee.orgId)).memory) {
+        if (!(await controls(env.DB, employee.orgId, env)).memory) {
           return toolErr("FORBIDDEN", "Room memory is unavailable.");
         }
         if (await checkFeature(env, employee.orgId, "room_memory")) {
@@ -3632,7 +3649,7 @@ export function registerMcpRoutes(
         return response;
       }
       if (employee) {
-        const flags = await controls(c.env.DB, employee.orgId);
+        const flags = await controls(c.env.DB, employee.orgId, c.env);
         if (
           flags.locked ||
           (!flags.memory &&

@@ -59,25 +59,52 @@ export interface HttpCookieContext {
   method?: string;
   csrfHeader?: string;
   allowTotpPending?: boolean;
+  request?: Request;
 }
 
-/** Verifies an HttpOnly kumiro_session cookie and (on mutating methods) double-submit CSRF + csrf_token_hash. */
-export async function resolveHumanCookieSession(
+export interface ResolvedHttpPrincipal {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  actorType: "human" | "employee" | null;
+  actorId: string | null;
+}
+
+export interface ResolvedHttpPrincipalDetails extends ResolvedHttpPrincipal {
+  tokenRecordId: string | null;
+  verifiedOrgId: string | null;
+  effectivePermissions?: Set<string>;
+}
+
+const REQUEST_PRINCIPAL_CACHE = new WeakMap<
+  Request,
+  Map<string, Promise<ResolvedHttpPrincipalDetails>>
+>();
+
+async function resolveHumanCookieSessionInternal(
   env: Env,
   orgId: string,
   cookieCtx?: HttpCookieContext,
-): Promise<{
-  decision: "ALLOW" | "DENY";
-  reason: string;
-  actorType: "human" | null;
-  actorId: string | null;
-}> {
+): Promise<ResolvedHttpPrincipalDetails> {
   if ((env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED !== "1") {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+    return {
+      decision: "DENY",
+      reason: "SESSION_INVALID",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: null,
+      verifiedOrgId: null,
+    };
   }
   const sessionToken = extractCookieSessionToken(cookieCtx?.cookieHeader);
-  if (!sessionToken || !env?.DB) {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+  if (!sessionToken || !env?.DB || !orgId) {
+    return {
+      decision: "DENY",
+      reason: "SESSION_INVALID",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: null,
+      verifiedOrgId: null,
+    };
   }
   const sessionTokenHash = await sha256Hex(sessionToken);
   const row = await env.DB.prepare(
@@ -97,21 +124,49 @@ export async function resolveHumanCookieSession(
     }>();
 
   if (!row || row.revoked_at) {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+    return {
+      decision: "DENY",
+      reason: "SESSION_INVALID",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: null,
+      verifiedOrgId: null,
+    };
   }
   const createdMs = Date.parse(row.created_at);
   if (!Number.isFinite(createdMs) || Date.now() - createdMs > COOKIE_SESSION_MAX_AGE_MS) {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+    return {
+      decision: "DENY",
+      reason: "SESSION_INVALID",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: null,
+      verifiedOrgId: null,
+    };
   }
 
   const method = (cookieCtx?.method ?? "GET").toUpperCase();
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
     if (!verifyDoubleSubmitCsrf(cookieCtx?.cookieHeader, cookieCtx?.csrfHeader)) {
-      return { decision: "DENY", reason: "CSRF_INVALID", actorType: null, actorId: null };
+      return {
+        decision: "DENY",
+        reason: "CSRF_INVALID",
+        actorType: null,
+        actorId: null,
+        tokenRecordId: row.session_id,
+        verifiedOrgId: row.org_id,
+      };
     }
     const headerHash = await sha256Hex((cookieCtx?.csrfHeader ?? "").trim());
     if (!sameSecret(headerHash, row.csrf_token_hash)) {
-      return { decision: "DENY", reason: "CSRF_INVALID", actorType: null, actorId: null };
+      return {
+        decision: "DENY",
+        reason: "CSRF_INVALID",
+        actorType: null,
+        actorId: null,
+        tokenRecordId: row.session_id,
+        verifiedOrgId: row.org_id,
+      };
     }
   }
 
@@ -126,13 +181,27 @@ export async function resolveHumanCookieSession(
       .first<{ status: string; created_by_user_id: string }>(),
   ]);
   if (orgRow?.status !== "active") {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+    return {
+      decision: "DENY",
+      reason: "SESSION_INVALID",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: null,
+      verifiedOrgId: null,
+    };
   }
   const activeMember = membership
     ? membership.status === "active"
     : orgRow.created_by_user_id === row.user_id;
   if (!activeMember) {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
+    return {
+      decision: "DENY",
+      reason: "SESSION_INVALID",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: null,
+      verifiedOrgId: null,
+    };
   }
 
   return {
@@ -140,7 +209,181 @@ export async function resolveHumanCookieSession(
     reason: "ALLOWED",
     actorType: "human",
     actorId: row.user_id,
+    tokenRecordId: row.session_id,
+    verifiedOrgId: row.org_id,
   };
+}
+
+/** Verifies an HttpOnly kumiro_session cookie and (on mutating methods) double-submit CSRF + csrf_token_hash. */
+export async function resolveHumanCookieSession(
+  env: Env,
+  orgId: string,
+  cookieCtx?: HttpCookieContext,
+): Promise<{
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  actorType: "human" | null;
+  actorId: string | null;
+}> {
+  const res = await resolveHumanCookieSessionInternal(env, orgId, cookieCtx);
+  return {
+    decision: res.decision,
+    reason: res.reason,
+    actorType: res.actorType === "human" ? "human" : null,
+    actorId: res.actorId,
+  };
+}
+
+/**
+ * Resolves the HTTP principal with single-pass WeakMap<Request, ...> memoization
+ * and exposes session/token record metadata for zero-duplicate rate-limit reuse.
+ */
+export async function resolveHttpPrincipalDetails(
+  env: Env,
+  orgId: string,
+  authorization: string | undefined,
+  employeeId: string | undefined,
+  scope: string,
+  cookieCtx?: HttpCookieContext | Request,
+  request?: Request,
+): Promise<ResolvedHttpPrincipalDetails> {
+  const req = request ?? (cookieCtx instanceof Request ? cookieCtx : cookieCtx?.request);
+  const normalizedCtx: HttpCookieContext | undefined =
+    cookieCtx instanceof Request
+      ? {
+          cookieHeader: cookieCtx.headers.get("cookie") ?? undefined,
+          method: cookieCtx.method,
+          csrfHeader: cookieCtx.headers.get("x-csrf-token") ?? undefined,
+          request: cookieCtx,
+        }
+      : cookieCtx;
+
+  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  const method = (normalizedCtx?.method ?? req?.method ?? "GET").toUpperCase();
+  const requireCsrfForCookie = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+  const allowTotpPending = normalizedCtx?.allowTotpPending === true;
+  const isRuntimeEmployeeBearer = !isGatewayBearerToken(token) && /^[0-9a-f]{64}$/.test(token);
+  const expectedOrgKey = orgId || "*";
+  const baseCacheKey = isRuntimeEmployeeBearer
+    ? `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}:emp:${employeeId ?? ""}:${scope || "*"}`
+    : `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}${allowTotpPending ? ":totp1" : ""}`;
+
+  const computeBase = async (): Promise<ResolvedHttpPrincipalDetails> => {
+    if (!token && normalizedCtx?.cookieHeader) {
+      return resolveHumanCookieSessionInternal(env, orgId, {
+        ...normalizedCtx,
+        method,
+      });
+    }
+    if (isGatewayBearerToken(token)) {
+      const gw = await resolveGatewayPrincipal(env, authorization, orgId || undefined, undefined);
+      if (gw.decision === "ALLOW") {
+        return {
+          decision: "ALLOW",
+          reason: "ALLOWED",
+          actorType: gw.actorType,
+          actorId: gw.actorId,
+          tokenRecordId: gw.tokenId,
+          verifiedOrgId: gw.orgId,
+          effectivePermissions: gw.permissions,
+        };
+      }
+      return {
+        decision: "DENY",
+        reason: gw.reason,
+        actorType: null,
+        actorId: null,
+        tokenRecordId: null,
+        verifiedOrgId: null,
+      };
+    }
+    if (/^hum_[0-9a-f]{64}$/.test(token)) {
+      if (!orgId) {
+        return {
+          decision: "DENY",
+          reason: "SESSION_INVALID",
+          actorType: null,
+          actorId: null,
+          tokenRecordId: null,
+          verifiedOrgId: null,
+        };
+      }
+      const verified = await env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+        orgId,
+        token,
+        allowTotpPending,
+      });
+      return {
+        decision: verified.decision,
+        reason: verified.reason,
+        actorType: verified.decision === "ALLOW" ? "human" : null,
+        actorId: verified.userId,
+        tokenRecordId: verified.sessionId ?? null,
+        verifiedOrgId: verified.decision === "ALLOW" ? orgId : null,
+      };
+    }
+    if (!orgId || !employeeId || !isId(employeeId, "emp") || !/^[0-9a-f]{64}$/.test(token)) {
+      return {
+        decision: "DENY",
+        reason: "SESSION_INVALID",
+        actorType: null,
+        actorId: null,
+        tokenRecordId: null,
+        verifiedOrgId: null,
+      };
+    }
+    const verified = await env.AGENT.getByName(`agent:${orgId}:${employeeId}`).verify({
+      orgId,
+      employeeId,
+      token,
+      scope,
+    });
+    return {
+      decision: verified.decision,
+      reason: verified.reason,
+      actorType: verified.decision === "ALLOW" ? "employee" : null,
+      actorId: verified.decision === "ALLOW" ? employeeId : null,
+      tokenRecordId: verified.sessionId ?? null,
+      verifiedOrgId: verified.decision === "ALLOW" ? orgId : null,
+    };
+  };
+
+  let baseEntry: ResolvedHttpPrincipalDetails;
+  if (req && typeof req === "object") {
+    let perRequest = REQUEST_PRINCIPAL_CACHE.get(req);
+    if (!perRequest) {
+      perRequest = new Map<string, Promise<ResolvedHttpPrincipalDetails>>();
+      REQUEST_PRINCIPAL_CACHE.set(req, perRequest);
+    }
+    let pending = perRequest.get(baseCacheKey);
+    if (!pending) {
+      pending = computeBase().catch((err) => {
+        perRequest?.delete(baseCacheKey);
+        throw err;
+      });
+      perRequest.set(baseCacheKey, pending);
+    }
+    baseEntry = await pending;
+  } else {
+    baseEntry = await computeBase();
+  }
+
+  if (
+    scope &&
+    baseEntry.decision === "ALLOW" &&
+    baseEntry.effectivePermissions &&
+    !baseEntry.effectivePermissions.has(scope)
+  ) {
+    return {
+      decision: "DENY",
+      reason: "NO_SCOPE",
+      actorType: null,
+      actorId: null,
+      tokenRecordId: baseEntry.tokenRecordId,
+      verifiedOrgId: baseEntry.verifiedOrgId,
+    };
+  }
+  return baseEntry;
 }
 
 export async function resolveHttpPrincipal(
@@ -149,55 +392,22 @@ export async function resolveHttpPrincipal(
   authorization: string | undefined,
   employeeId: string | undefined,
   scope: string,
-  cookieCtx?: HttpCookieContext,
-): Promise<{
-  decision: "ALLOW" | "DENY";
-  reason: string;
-  actorType: "human" | "employee" | null;
-  actorId: string | null;
-}> {
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
-  if (!token && cookieCtx?.cookieHeader) {
-    return resolveHumanCookieSession(env, orgId, cookieCtx);
-  }
-  if (isGatewayBearerToken(token)) {
-    const gw = await resolveGatewayPrincipal(env, authorization, orgId, scope || undefined);
-    if (gw.decision === "ALLOW") {
-      return {
-        decision: "ALLOW",
-        reason: "ALLOWED",
-        actorType: gw.actorType,
-        actorId: gw.actorId,
-      };
-    }
-    return { decision: "DENY", reason: gw.reason, actorType: null, actorId: null };
-  }
-  if (/^hum_[0-9a-f]{64}$/.test(token)) {
-    const verified = await env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
-      orgId,
-      token,
-      allowTotpPending: cookieCtx?.allowTotpPending === true,
-    });
-    return {
-      decision: verified.decision,
-      reason: verified.reason,
-      actorType: verified.decision === "ALLOW" ? "human" : null,
-      actorId: verified.userId,
-    };
-  }
-  if (!employeeId || !isId(employeeId, "emp") || !/^[0-9a-f]{64}$/.test(token)) {
-    return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
-  }
-  const verified = await env.AGENT.getByName(`agent:${orgId}:${employeeId}`).verify({
+  cookieCtx?: HttpCookieContext | Request,
+  request?: Request,
+): Promise<ResolvedHttpPrincipal> {
+  const res = await resolveHttpPrincipalDetails(
+    env,
     orgId,
+    authorization,
     employeeId,
-    token,
     scope,
-  });
+    cookieCtx,
+    request,
+  );
   return {
-    decision: verified.decision,
-    reason: verified.reason,
-    actorType: verified.decision === "ALLOW" ? "employee" : null,
-    actorId: verified.decision === "ALLOW" ? employeeId : null,
+    decision: res.decision,
+    reason: res.reason,
+    actorType: res.actorType,
+    actorId: res.actorId,
   };
 }

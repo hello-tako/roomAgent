@@ -6,8 +6,8 @@ import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import {
@@ -37,7 +37,7 @@ export const W5_WAKE_POLICIES = ["none", "allowlist", "room_managers", "all_ment
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -1163,6 +1163,8 @@ export function registerW5ChatConnectorRoutes(
       } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
         return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
+    } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const rawOutbound = input.outbound_token ?? input.bot_token;
@@ -1324,6 +1326,9 @@ export function registerW5ChatConnectorRoutes(
   app.post("/orgs/:orgId/rooms/:roomId/chat-connectors/:connectorId/send", async (c) => {
     const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    }
 
     const connectorId = c.req.param("connectorId");
     const connector = await c.env.DB.prepare(

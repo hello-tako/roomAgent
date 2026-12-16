@@ -6,8 +6,8 @@ import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
 import {
   fetchWithTimeout,
@@ -119,7 +119,7 @@ function hasAnyWebhookScope(principal: GatewayPrincipal): boolean {
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -1549,6 +1549,8 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
           w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
         );
       }
+    } else if (await isW7OrgAbuseLocked(c.env.DB, principal.orgId)) {
+      return apiErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1rmtsk_${randomHex(10)}`;
@@ -1643,6 +1645,9 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
     const actor = await resolveWebhookActor(c, bodyOrgId);
     if (!actor.ok) {
       return actor.response;
+    }
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return apiErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
     const name = typeof rec.name === "string" ? rec.name.trim() : "";
     if (!name || name.length > 80) {
@@ -1785,6 +1790,9 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
     const actor = await resolveWebhookActor(c, c.req.query("org_id"));
     if (!actor.ok) {
       return actor.response;
+    }
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return apiErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const webhookId = c.req.param("webhookId");

@@ -460,6 +460,10 @@
     {
       "name": "0115_w8_r14_hardening.sql",
       "sha256": "0438820f417829f1532638ad1c208b73006a7f1ec50741b359ba9697d99cdcc6"
+    },
+    {
+      "name": "0116_v9_n0_edge_perf_indexes.sql",
+      "sha256": "72f09eab8d6c000c4a67a4706108539f7fa654e06ce63eefd453f7767d7c2372"
     }
   ]
 }

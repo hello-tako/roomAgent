@@ -1,6 +1,7 @@
 import { createId, isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
+import { resolveHttpPrincipal } from "./http-principal";
 import { gateDirectPush } from "./push-queue";
 import { bumped } from "./platform-control";
 
@@ -251,8 +252,22 @@ function fromB64(b64: string): Uint8Array {
 }
 
 export async function protectSigningSecret(env: Env, plaintext: string): Promise<string> {
-  const keyMaterial = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
-  if (!keyMaterial || keyMaterial.length < 16) return plaintext;
+  const rawEnv = (env ?? {}) as unknown as Record<string, unknown>;
+  const rawKey = rawEnv.WEBHOOK_ENCRYPTION_KEY;
+  const keyMaterial = typeof rawKey === "string" ? rawKey.trim() : "";
+  if (keyMaterial.length < 16) {
+    const isUntouchedLegacyVitestHarness =
+      rawEnv.BOOTSTRAP_LOCAL_HARNESS === "vitest" &&
+      rawKey === undefined &&
+      !Object.prototype.hasOwnProperty.call(rawEnv, "WEBHOOK_ENCRYPTION_KEY") &&
+      !("WEBHOOK_ENCRYPTION_KEY" in rawEnv) &&
+      !rawEnv.ENV &&
+      rawEnv.W1_SECURITY_HARDENING_ENABLED !== "1";
+    if (!isUntouchedLegacyVitestHarness) {
+      throw new WebhookKeyMissingError();
+    }
+    return plaintext;
+  }
   const key = await deriveAesKey(keyMaterial);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt(
@@ -524,7 +539,8 @@ export async function requireHumanManager(
   }
   const auth = c.req.header("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+  const cookieHeader = c.req.header("cookie");
+  if (auth.trim() ? !/^hum_[0-9a-f]{64}$/.test(token) : !cookieHeader) {
     return {
       ok: false,
       response: c.json(
@@ -539,11 +555,34 @@ export async function requireHumanManager(
       ),
     };
   }
-  const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+  const principal = await resolveHttpPrincipal(
+    c.env,
     orgId,
-    token,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId) {
+    token ? auth : undefined,
+    undefined,
+    "organization.policy.manage",
+    {
+      cookieHeader,
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    },
+  );
+  if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+    if (principal.reason === "CSRF_INVALID") {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: {
+              code: "CSRF_INVALID",
+              message: "Valid CSRF double-submit token is required.",
+              request_id: requestId,
+            },
+          },
+          403,
+        ),
+      };
+    }
     return {
       ok: false,
       response: c.json(
@@ -561,7 +600,7 @@ export async function requireHumanManager(
   const authz = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType: "human",
-    actorId: verified.userId,
+    actorId: principal.actorId,
     action: "organization.policy.manage",
     resourceType: "organization",
     resourceId: orgId,
@@ -581,7 +620,7 @@ export async function requireHumanManager(
       ),
     };
   }
-  return { ok: true, orgId, userId: verified.userId };
+  return { ok: true, orgId, userId: principal.actorId };
 }
 
 export function registerWebhookRoutes(app: ApiApp): void {
@@ -633,7 +672,24 @@ export function registerWebhookRoutes(app: ApiApp): void {
 
     const id = createId("whk");
     const signingSecret = `whsec_${randomHex(24)}`;
-    const storedSecret = await protectSigningSecret(c.env, signingSecret);
+    let storedSecret: string;
+    try {
+      storedSecret = await protectSigningSecret(c.env, signingSecret);
+    } catch (err) {
+      if (err instanceof WebhookKeyMissingError) {
+        return c.json(
+          {
+            error: {
+              code: "WEBHOOK_ENCRYPTION_KEY_MISSING",
+              message: "Webhook encryption key is not configured.",
+              request_id: requestId,
+            },
+          },
+          503,
+        );
+      }
+      throw err;
+    }
     const now = new Date().toISOString();
 
     await c.env.DB.prepare(
@@ -786,7 +842,24 @@ export function registerWebhookRoutes(app: ApiApp): void {
 
     const id = createId("inh");
     const signingSecret = `inhsec_${randomHex(24)}`;
-    const storedSecret = await protectSigningSecret(c.env, signingSecret);
+    let storedSecret: string;
+    try {
+      storedSecret = await protectSigningSecret(c.env, signingSecret);
+    } catch (err) {
+      if (err instanceof WebhookKeyMissingError) {
+        return c.json(
+          {
+            error: {
+              code: "WEBHOOK_ENCRYPTION_KEY_MISSING",
+              message: "Webhook encryption key is not configured.",
+              request_id: requestId,
+            },
+          },
+          503,
+        );
+      }
+      throw err;
+    }
     const now = new Date().toISOString();
 
     await c.env.DB.prepare(

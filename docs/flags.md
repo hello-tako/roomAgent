@@ -98,6 +98,14 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `VITE_W8_DOCS_V2_ENABLED`           | W8  | Landing              | `"0"`         | Bật trang tài liệu đa ngôn ngữ v2 (`/docs`) và nhật ký thay đổi (`/changelog`) nạp lười trên landing, giữ ngân sách bundle `<= 204,800 B`.               |
 | `VITE_W8_PUBLIC_STATUS_ENABLED`     | W8  | Landing              | `"0"`         | Bật liên kết và trang trạng thái công khai `/status` nạp lười trên landing.                                                                              |
 
+## Bảng đăng ký Flag cho Đợt V9 (tất cả mặc định `"0"` / OFF)
+
+| Flag                       | Đợt | Phạm vi              | Mặc định Prod | Mô tả                                                                                                                                                                                                                                                                                                   |
+| -------------------------- | --- | -------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `V9_EDGE_PERF_ENABLED`     | N0  | API Worker & DOs     | `"0"`         | Bật tối ưu chi phí & độ trễ biên V9: telemetry Workers Analytics Engine (`METRICS`, `0` D1 write), native PoP `ratelimits` (`RL_*`), cache ngắn hạn isolate (`platform_org_controls`, `rate_limit_policies`), `waitUntil`, lấy mẫu log `2xx/3xx` `10%`, và ngủ đông WebSocket thật (`0 GB-s` khi rảnh). |
+| `V9_STREAMING_ENABLED`     | N1  | API Worker & RoomDO  | `"0"`         | Dự phòng Đợt N1: Hosted Runner SSE token streaming (`message.delta`) và gom lô fan-out thông điệp phòng `O(M)`.                                                                                                                                                                                         |
+| `V9_STARTER_AGENT_ENABLED` | N1  | API Worker & Console | `"0"`         | Dự phòng Đợt N1: Instant Cloud Starter Agent (`Free` 50 lượt chạy/tháng) và phân tầng Cloud Worktree (`Pro`/`Team`+).                                                                                                                                                                                   |
+
 ## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
 
 | Secret                    | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |

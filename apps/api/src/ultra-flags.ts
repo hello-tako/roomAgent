@@ -55,6 +55,9 @@ export const ULTRA_FLAGS = {
   W8_DOCS_V2_ENABLED: "0",
   W8_PUBLIC_STATUS_ENABLED: "0",
   W8_SYSTEM_EMAILS_ENABLED: "0",
+  V9_EDGE_PERF_ENABLED: "0",
+  V9_STREAMING_ENABLED: "0",
+  V9_STARTER_AGENT_ENABLED: "0",
 } as const;
 
 export type UltraFlagName = keyof typeof ULTRA_FLAGS;

@@ -21,8 +21,8 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import {
   enforceW7RoomRbacIfEnabled,
   resolveW7HumanRole,
@@ -115,7 +115,7 @@ function makePackId(prefix: string): string {
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -505,6 +505,9 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         "Only human organization members can upload custom packs.",
       );
     }
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    }
 
     const rawBytesLen = Number(c.req.header("content-length") ?? "0");
     if (Number.isFinite(rawBytesLen) && rawBytesLen > 80_000) {
@@ -788,6 +791,9 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       if (roomPerm.decision !== "ALLOW") {
         return jsonErr(c, 403, "FORBIDDEN", "Permission denied for target room.");
       }
+      if (!useW7Entitlements && (await isW7OrgAbuseLocked(c.env.DB, actor.orgId))) {
+        return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
       if (useW7Entitlements && (await isW7OrgAbuseLocked(c.env.DB, actor.orgId))) {
         return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
@@ -916,6 +922,9 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         }
         roomLimit = w7RoomsEval.limit;
       } else {
+        if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+          return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+        }
         const roomQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
         if (roomQuota) {
           return c.json(denialBody(c.get("requestId"), roomQuota), 402);

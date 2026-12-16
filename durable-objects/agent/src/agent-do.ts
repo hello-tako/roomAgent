@@ -21,6 +21,7 @@ import {
 
 interface AgentEnv {
   V7_GATEWAY_ENABLED?: string;
+  V9_EDGE_PERF_ENABLED?: string;
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   TASK: DurableObjectNamespace;
@@ -625,10 +626,11 @@ export class AgentDO extends DurableObject<AgentEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    const edgePerf = this.isV9EdgePerfEnabled();
     for (const socket of this.ctx.getWebSockets()) {
       const streamAtt = readStreamAttachment(socket);
       if (streamAtt) {
-        if (streamAtt.nextPingAt <= now) {
+        if (!edgePerf && streamAtt.nextPingAt <= now) {
           const missedPongs = streamAtt.awaitingPong
             ? streamAtt.missedPongs + 1
             : streamAtt.missedPongs;
@@ -1796,6 +1798,10 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
   }
 
+  private isV9EdgePerfEnabled(): boolean {
+    return this.env.V9_EDGE_PERF_ENABLED === "1";
+  }
+
   private async refreshAlarm(): Promise<void> {
     const allSockets = this.ctx.getWebSockets();
     const socketDeadlines = allSockets
@@ -1804,11 +1810,13 @@ export class AgentDO extends DurableObject<AgentEnv> {
         (attachment): attachment is SocketAttachment => !!attachment && !attachment.authenticated,
       )
       .map((attachment) => attachment.authDeadlineAt);
-    const streamPingDeadlines = allSockets
-      .filter((socket) => socket.readyState === WebSocket.OPEN)
-      .map(readStreamAttachment)
-      .filter((attachment): attachment is StreamSocketAttachment => !!attachment)
-      .map((attachment) => attachment.nextPingAt);
+    const streamPingDeadlines = this.isV9EdgePerfEnabled()
+      ? []
+      : allSockets
+          .filter((socket) => socket.readyState === WebSocket.OPEN)
+          .map(readStreamAttachment)
+          .filter((attachment): attachment is StreamSocketAttachment => !!attachment)
+          .map((attachment) => attachment.nextPingAt);
     const pending = this.ctx.storage.sql
       .exec<{ next_attempt_at: string | null }>(
         `SELECT MIN(next_attempt_at) AS next_attempt_at FROM work_ack_retries`,

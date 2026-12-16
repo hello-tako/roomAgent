@@ -2312,6 +2312,24 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const currentAttachment = readSocketAttachment(ws);
+    if (
+      currentAttachment?.authenticated &&
+      typeof currentAttachment.expiresAt === "number" &&
+      Date.now() >= currentAttachment.expiresAt
+    ) {
+      this.send(
+        ws,
+        envelope("session.revoked", createId("evt"), this.seq(), { reason: "SESSION_EXPIRED" }),
+      );
+      try {
+        ws.close(4401, "session.expired");
+      } catch {
+        // Socket already closed.
+      }
+      await this.refreshAuthAlarm(ws);
+      return;
+    }
     if (typeof message !== "string") {
       this.send(ws, this.errorEnvelope("INVALID_INPUT", "Message is not valid."));
       return;
@@ -2451,18 +2469,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
   async webSocketClose(ws: WebSocket): Promise<void> {
     const attachment = readAttachment(ws);
     if (!attachment) {
-      await this.refreshAuthAlarm();
+      await this.refreshAuthAlarm(ws);
       return;
     }
     const stillOpen = this.socketsFor(attachment.employeeId).some((socket) => socket !== ws);
     if (stillOpen) {
+      await this.refreshAuthAlarm(ws);
       return;
     }
     const bound = this.bound();
     if (!bound || !(await this.roomExists(bound))) {
+      await this.refreshAuthAlarm(ws);
       return;
     }
     await this.changePresence(bound, attachment.employeeId, "offline");
+    await this.refreshAuthAlarm(ws);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -4073,7 +4094,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       .filter((socket) => readAttachment(socket)?.employeeId === employeeId);
   }
 
-  private async refreshAuthAlarm(): Promise<void> {
+  private async refreshAuthAlarm(closingSocket?: WebSocket): Promise<void> {
     const now = Date.now();
     const deadlines: number[] = [];
     try {
@@ -4100,7 +4121,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
           )
           .toArray();
         for (const r of presRows) {
-          if (this.socketsFor(r.employee_id).some((s) => s.readyState === WebSocket.OPEN)) continue;
+          if (
+            this.socketsFor(r.employee_id).some(
+              (s) => s !== closingSocket && s.readyState === WebSocket.OPEN,
+            )
+          ) {
+            continue;
+          }
           const dueAt =
             r.last_heartbeat_at_ms + (r.state === "online" ? IDLE_DECAY_MS : OFFLINE_DECAY_MS);
           deadlines.push(Math.max(now + 1_000, dueAt));
@@ -4110,14 +4137,25 @@ export class RoomDO extends DurableObject<RoomEnv> {
       // Tables may not be initialized prior to first event/ensureSchema.
     }
     for (const socket of this.ctx.getWebSockets()) {
+      if (
+        socket === closingSocket ||
+        socket.readyState === WebSocket.CLOSING ||
+        socket.readyState === WebSocket.CLOSED
+      ) {
+        continue;
+      }
       const attachment = readSocketAttachment(socket);
       if (!attachment) continue;
       if (!attachment.authenticated) {
-        deadlines.push(attachment.authDeadlineAt);
-      } else {
-        deadlines.push(
-          attachment.expiresAt ? Math.min(attachment.expiresAt, now + 60_000) : now + 60_000,
-        );
+        if (Number.isFinite(attachment.authDeadlineAt)) {
+          deadlines.push(attachment.authDeadlineAt);
+        }
+      } else if (
+        typeof attachment.expiresAt === "number" &&
+        Number.isFinite(attachment.expiresAt) &&
+        attachment.expiresAt > now
+      ) {
+        deadlines.push(attachment.expiresAt);
       }
     }
     if (deadlines.length === 0) {

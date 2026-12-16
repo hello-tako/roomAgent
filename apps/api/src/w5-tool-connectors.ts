@@ -6,8 +6,8 @@ import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import {
@@ -31,7 +31,7 @@ type Ctx = Context<AppEnv>;
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -731,6 +731,8 @@ export function registerW5ToolConnectorRoutes(
       } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
         return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
+    } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     let secretEnc: string;
@@ -843,6 +845,9 @@ export function registerW5ToolConnectorRoutes(
     if (actor instanceof Response) return actor;
     if (actor.role === "agent_readonly") {
       return jsonError(c, 403, "FORBIDDEN", "Read-only agents cannot trigger connector syncs.");
+    }
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonError(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const connectorId = c.req.param("connectorId");

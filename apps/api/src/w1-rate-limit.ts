@@ -1,10 +1,10 @@
 import { isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono, MiddlewareHandler, Next } from "hono";
-import { randomHex } from "./gateway-auth";
+import { isGatewayBearerToken, randomHex } from "./gateway-auth";
 import { securityHeaders } from "./http-guard";
-import { extractCookieSessionToken } from "./http-principal";
+import { extractCookieSessionToken, resolveHttpPrincipalDetails } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
-import { tenantIdFromPath } from "./telemetry";
+import { type AnalyticsEngineDataset, tenantIdFromPath } from "./telemetry";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -64,13 +64,187 @@ function secondsUntilNextBurstWindow(nowMs: number): number {
   return Math.max(1, Math.ceil((10_000 - elapsedMs) / 1000));
 }
 
+export interface CloudflareRateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
+type NativeRateLimitBindings = {
+  RL_IP_BURST_10S?: CloudflareRateLimitBinding;
+  RL_IP_60S?: CloudflareRateLimitBinding;
+  RL_TOKEN_60S?: CloudflareRateLimitBinding;
+  RL_ORG_60S?: CloudflareRateLimitBinding;
+  METRICS?: AnalyticsEngineDataset;
+};
+
+interface CachedPolicyEntry {
+  scope_type: RateLimitScopeType;
+  scope_id: string;
+  rpm_limit: number;
+  burst_limit: number;
+  blocked_until: string | null;
+}
+
+const POLICY_CACHE_TTL_MS = 30_000;
+const POLICY_SNAPSHOT_MAX_ROWS = 2_000;
+let policyCacheGeneration = 0;
+
+interface PolicySnapshotCacheState {
+  generation: number;
+  expiresAt: number;
+  complete: boolean;
+  byKey: Map<string, CachedPolicyEntry>;
+  inflight?: Promise<{ complete: boolean; byKey: Map<string, CachedPolicyEntry> }>;
+}
+
+const policySnapshotCache = new WeakMap<D1Database, PolicySnapshotCacheState>();
+
+/** Immediately invalidates the 30-second in-isolate rate_limit_policies cache. */
+export function clearRateLimitPolicyCache(): void {
+  policyCacheGeneration += 1;
+}
+
+async function lookupMatchedPolicies(
+  db: D1Database,
+  scopeType: RateLimitScopeType,
+  candidateIds: string[],
+  useCache: boolean,
+  nowMs: number,
+): Promise<CachedPolicyEntry[]> {
+  if (useCache) {
+    let state = policySnapshotCache.get(db);
+    if (!state || state.generation !== policyCacheGeneration || state.expiresAt <= nowMs) {
+      const gen = policyCacheGeneration;
+      const loadPromise =
+        state && state.generation === gen && state.inflight
+          ? state.inflight
+          : (async () => {
+              const rows = await db
+                .prepare(
+                  `SELECT scope_type, scope_id, rpm_limit, burst_limit, blocked_until
+                   FROM rate_limit_policies
+                   LIMIT ?`,
+                )
+                .bind(POLICY_SNAPSHOT_MAX_ROWS)
+                .all<CachedPolicyEntry>();
+              const list = rows.results ?? [];
+              const byKey = new Map<string, CachedPolicyEntry>();
+              for (const row of list) {
+                byKey.set(`${row.scope_type}:${row.scope_id}`, row);
+              }
+              return {
+                complete: list.length < POLICY_SNAPSHOT_MAX_ROWS,
+                byKey,
+              };
+            })();
+      const pendingState: PolicySnapshotCacheState = {
+        generation: gen,
+        expiresAt: nowMs + POLICY_CACHE_TTL_MS,
+        complete: false,
+        byKey: new Map(),
+        inflight: loadPromise,
+      };
+      policySnapshotCache.set(db, pendingState);
+      try {
+        const loaded = await loadPromise;
+        if (policyCacheGeneration === gen) {
+          state = {
+            generation: gen,
+            expiresAt: nowMs + POLICY_CACHE_TTL_MS,
+            complete: loaded.complete,
+            byKey: loaded.byKey,
+          };
+          policySnapshotCache.set(db, state);
+        } else {
+          state = undefined;
+        }
+      } catch (err) {
+        policySnapshotCache.delete(db);
+        throw err;
+      }
+    }
+    if (state && state.complete) {
+      const matched: CachedPolicyEntry[] = [];
+      for (const id of candidateIds) {
+        const hit = state.byKey.get(`${scopeType}:${id}`);
+        if (hit) {
+          matched.push(hit);
+        }
+      }
+      return matched;
+    }
+  }
+
+  const placeholders = candidateIds.map(() => "?").join(", ");
+  const policiesRes = await db
+    .prepare(
+      `SELECT scope_id, rpm_limit, burst_limit, blocked_until
+       FROM rate_limit_policies
+       WHERE scope_type = ? AND scope_id IN (${placeholders})`,
+    )
+    .bind(scopeType, ...candidateIds)
+    .all<{
+      scope_id: string;
+      rpm_limit: number;
+      burst_limit: number;
+      blocked_until: string | null;
+    }>();
+  return (policiesRes.results ?? []).map((row) => ({
+    scope_type: scopeType,
+    ...row,
+  }));
+}
+
+async function recordBlockedHitAudit(
+  db: D1Database,
+  env: unknown,
+  windowKey: string,
+  scopeType: RateLimitScopeType,
+  scopeId: string,
+  limit: number,
+  nowIso: string,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
+  const rlEnv = env as NativeRateLimitBindings | null | undefined;
+  if (typeof rlEnv?.METRICS?.writeDataPoint === "function") {
+    try {
+      rlEnv.METRICS.writeDataPoint({
+        indexes: ["rate_limit_block"],
+        blobs: ["rate_limit_block", scopeType, scopeId],
+        doubles: [1, limit, 0, 0, 0],
+      });
+    } catch {
+      // Best-effort WAE block audit.
+    }
+  }
+  const writeD1Audit = db
+    .prepare(
+      `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?)
+       ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
+         hits = hits + 1,
+         blocked_hits = blocked_hits + 1,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(windowKey, scopeType, scopeId, nowIso)
+    .run()
+    .catch(() => undefined);
+  if (waitUntil) {
+    waitUntil(writeD1Audit);
+  } else {
+    await writeD1Audit;
+  }
+}
+
 /**
  * Checks configured rate_limit_policies (supporting rpm_limit + 10s burst_limit)
- * and atomically updates rate_limit_events for the given scope and window.
+ * and evaluates either native in-PoP Cloudflare Rate Limit bindings (when
+ * V9_EDGE_PERF_ENABLED="1" and no custom policy overrides the scope) or D1 rate_limit_events.
  */
 export async function consumeRateLimit(
   db: D1Database,
   opts: ConsumeRateLimitOptions,
+  env?: unknown,
+  waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<ConsumeRateLimitResult> {
   const nowMs = opts.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -93,22 +267,15 @@ export async function consumeRateLimit(
       retryAfterSeconds: 0,
     };
   }
-  const placeholders = candidateIds.map(() => "?").join(", ");
-  const policiesRes = await db
-    .prepare(
-      `SELECT scope_id, rpm_limit, burst_limit, blocked_until
-       FROM rate_limit_policies
-       WHERE scope_type = ? AND scope_id IN (${placeholders})`,
-    )
-    .bind(opts.scopeType, ...candidateIds)
-    .all<{
-      scope_id: string;
-      rpm_limit: number;
-      burst_limit: number;
-      blocked_until: string | null;
-    }>();
 
-  const matchedPolicies = policiesRes.results ?? [];
+  const edgePerf = isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED");
+  const matchedPolicies = await lookupMatchedPolicies(
+    db,
+    opts.scopeType,
+    candidateIds,
+    edgePerf,
+    nowMs,
+  );
   const policy =
     matchedPolicies.find((p) => p.scope_id === opts.scopeId) ?? matchedPolicies[0] ?? null;
 
@@ -118,24 +285,132 @@ export async function consumeRateLimit(
   const blockedUntilMs = policy?.blocked_until ? Date.parse(policy.blocked_until) : Number.NaN;
 
   if (Number.isFinite(blockedUntilMs) && blockedUntilMs > nowMs) {
-    await db
-      .prepare(
-        `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
-         VALUES (?, ?, ?, 1, 1, ?)
-         ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
-           hits = hits + 1,
-           blocked_hits = blocked_hits + 1,
-           updated_at = excluded.updated_at`,
-      )
-      .bind(windowKey, opts.scopeType, effectiveScopeId, nowIso)
-      .run();
-
+    await recordBlockedHitAudit(
+      db,
+      env,
+      windowKey,
+      opts.scopeType,
+      effectiveScopeId,
+      limit,
+      nowIso,
+      edgePerf ? waitUntil : undefined,
+    );
     return {
       allowed: false,
       limit,
       remaining: 0,
       retryAfterSeconds: Math.max(1, Math.ceil((blockedUntilMs - nowMs) / 1000)),
     };
+  }
+
+  if (edgePerf && !policy) {
+    const rlEnv = env as NativeRateLimitBindings | null | undefined;
+    if (opts.scopeType === "ip") {
+      const hasIpBurst = typeof rlEnv?.RL_IP_BURST_10S?.limit === "function";
+      const hasIp60s = typeof rlEnv?.RL_IP_60S?.limit === "function";
+      if (hasIpBurst || hasIp60s) {
+        if (hasIpBurst) {
+          const burstOutcome = await rlEnv!.RL_IP_BURST_10S!.limit({ key: effectiveScopeId });
+          if (!burstOutcome.success) {
+            await recordBlockedHitAudit(
+              db,
+              env,
+              burstWindowKey,
+              opts.scopeType,
+              effectiveScopeId,
+              limit,
+              nowIso,
+              waitUntil,
+            );
+            return {
+              allowed: false,
+              limit,
+              remaining: 0,
+              retryAfterSeconds: secondsUntilNextBurstWindow(nowMs),
+            };
+          }
+        }
+        if (hasIp60s) {
+          const rpmOutcome = await rlEnv!.RL_IP_60S!.limit({ key: effectiveScopeId });
+          if (!rpmOutcome.success) {
+            await recordBlockedHitAudit(
+              db,
+              env,
+              windowKey,
+              opts.scopeType,
+              effectiveScopeId,
+              limit,
+              nowIso,
+              waitUntil,
+            );
+            return {
+              allowed: false,
+              limit,
+              remaining: 0,
+              retryAfterSeconds: secondsUntilNextMinute(nowMs),
+            };
+          }
+        }
+        return {
+          allowed: true,
+          limit,
+          remaining: Math.max(0, limit - 1),
+          retryAfterSeconds: 0,
+        };
+      }
+    } else if (opts.scopeType === "token" && typeof rlEnv?.RL_TOKEN_60S?.limit === "function") {
+      const outcome = await rlEnv.RL_TOKEN_60S.limit({ key: effectiveScopeId });
+      if (!outcome.success) {
+        await recordBlockedHitAudit(
+          db,
+          env,
+          windowKey,
+          opts.scopeType,
+          effectiveScopeId,
+          limit,
+          nowIso,
+          waitUntil,
+        );
+        return {
+          allowed: false,
+          limit,
+          remaining: 0,
+          retryAfterSeconds: secondsUntilNextMinute(nowMs),
+        };
+      }
+      return {
+        allowed: true,
+        limit,
+        remaining: Math.max(0, limit - 1),
+        retryAfterSeconds: 0,
+      };
+    } else if (opts.scopeType === "org" && typeof rlEnv?.RL_ORG_60S?.limit === "function") {
+      const outcome = await rlEnv.RL_ORG_60S.limit({ key: effectiveScopeId });
+      if (!outcome.success) {
+        await recordBlockedHitAudit(
+          db,
+          env,
+          windowKey,
+          opts.scopeType,
+          effectiveScopeId,
+          limit,
+          nowIso,
+          waitUntil,
+        );
+        return {
+          allowed: false,
+          limit,
+          remaining: 0,
+          retryAfterSeconds: secondsUntilNextMinute(nowMs),
+        };
+      }
+      return {
+        allowed: true,
+        limit,
+        remaining: Math.max(0, limit - 1),
+        retryAfterSeconds: 0,
+      };
+    }
   }
 
   const event = await db
@@ -208,6 +483,54 @@ async function resolveAuthenticatedTokenAndOrg(
 ): Promise<{ tokenScopeId: string | null; tokenAliases: string[]; verifiedOrgId: string | null }> {
   const auth = c.req.header("authorization") ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const cookieHeader = c.req.header("cookie");
+  const cookieSession = bearer.length === 0 ? extractCookieSessionToken(cookieHeader) : null;
+
+  if (!c.env?.DB) {
+    return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
+  }
+  const isKnownBearerFormat =
+    bearer.length > 0 &&
+    (isGatewayBearerToken(bearer) ||
+      /^hum_[0-9a-f]{64}$/.test(bearer) ||
+      /^[0-9a-f]{64}$/.test(bearer));
+  if (!isKnownBearerFormat && !cookieSession) {
+    return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
+  }
+
+  if (
+    isUltraFlagEnabled(c.env, "V9_EDGE_PERF_ENABLED") &&
+    (candidateOrgId !== null || isGatewayBearerToken(bearer))
+  ) {
+    const memoized = await resolveHttpPrincipalDetails(
+      c.env,
+      candidateOrgId ?? "",
+      auth || undefined,
+      c.req.header("x-employee-id"),
+      "",
+      {
+        cookieHeader,
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+        request: c.req.raw,
+      },
+    );
+    if (memoized.tokenRecordId) {
+      const tokenScopeId =
+        bearer.length > 0
+          ? (await sha256Hex(bearer)).slice(0, 32)
+          : memoized.tokenRecordId.slice(0, 32);
+      const verifiedOrgId =
+        memoized.verifiedOrgId && (!candidateOrgId || memoized.verifiedOrgId === candidateOrgId)
+          ? memoized.verifiedOrgId
+          : null;
+      return {
+        tokenScopeId,
+        tokenAliases: [memoized.tokenRecordId],
+        verifiedOrgId,
+      };
+    }
+  }
 
   if (bearer.length > 0 && c.env?.DB) {
     const tokenHash = await sha256Hex(bearer);
@@ -263,7 +586,6 @@ async function resolveAuthenticatedTokenAndOrg(
     return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
   }
 
-  const cookieSession = extractCookieSessionToken(c.req.header("cookie"));
   if (cookieSession && c.env?.DB) {
     const cookieSessionHash = await sha256Hex(cookieSession);
     const row = await c.env.DB.prepare(
@@ -331,14 +653,31 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
       checks.push({ scopeType: "org", scopeId: resolved.verifiedOrgId });
     }
 
+    let waitUntilFn: ((promise: Promise<unknown>) => void) | undefined;
+    if (isUltraFlagEnabled(c.env, "V9_EDGE_PERF_ENABLED")) {
+      try {
+        const execCtx = c.executionCtx;
+        if (execCtx && typeof execCtx.waitUntil === "function") {
+          waitUntilFn = execCtx.waitUntil.bind(execCtx);
+        }
+      } catch {
+        waitUntilFn = undefined;
+      }
+    }
+
     let summaryResult: ConsumeRateLimitResult | null = null;
     for (const check of checks) {
-      const result = await consumeRateLimit(c.env.DB, {
-        scopeType: check.scopeType,
-        scopeId: check.scopeId,
-        aliasScopeIds: check.aliasScopeIds,
-        defaultRpm,
-      });
+      const result = await consumeRateLimit(
+        c.env.DB,
+        {
+          scopeType: check.scopeType,
+          scopeId: check.scopeId,
+          aliasScopeIds: check.aliasScopeIds,
+          defaultRpm,
+        },
+        c.env,
+        waitUntilFn,
+      );
       if (
         !summaryResult ||
         result.remaining < summaryResult.remaining ||
@@ -594,6 +933,8 @@ export function registerW1RateLimitRoutes(app: ApiApp): void {
     )
       .bind(id, scopeType, scopeId, rpmLimit, burstLimit, blockedUntil, admin.email, now)
       .first<PolicyRow>();
+
+    clearRateLimitPolicyCache();
 
     return c.json({ policy });
   });

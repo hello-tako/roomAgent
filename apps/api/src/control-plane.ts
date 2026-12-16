@@ -7,8 +7,8 @@ import {
   resolveEntitlement,
 } from "./entitlements";
 import { isUltraFlagEnabled } from "./ultra-flags";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation, resolveW7HistoryDays } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import {
   enforceW7RoomRbacIfEnabled,
   resolveW7HumanRole,
@@ -55,7 +55,7 @@ const W7_REPO_LIMITS: Record<string, number | null> = {
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -545,6 +545,8 @@ async function createEmployee(c: Ctx): Promise<Response> {
           },
         };
       }
+    } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
     try {
       const store = new FoundationStore(c.env.DB);
@@ -1136,6 +1138,9 @@ async function createRoom(c: Ctx): Promise<Response> {
         };
       }
     } else {
+      if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
       const roomLimit = await checkResourceLimit(c.env, actor.orgId, "rooms");
       if (roomLimit) return { status: 402, body: denialBody(c.get("requestId"), roomLimit) };
     }
@@ -1593,6 +1598,8 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
             },
           };
         }
+      } else if (!taskId && (await isW7OrgAbuseLocked(c.env.DB, actor.orgId))) {
+        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
       const expectedHandoff = body.value.expected_handoff;
       if (expectedHandoff !== undefined && actor.actorType !== "human")
@@ -2044,11 +2051,11 @@ async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory):
     )
       .bind(actor.orgId, repoFullName)
       .first();
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    }
     const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
     if (useW7Entitlements) {
-      if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
-        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
-      }
       if (!already) {
         const w7PlanEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "history_days");
         if (!w7PlanEval.allow) {

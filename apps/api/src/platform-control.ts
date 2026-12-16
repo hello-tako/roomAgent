@@ -1,11 +1,56 @@
+import { isUltraFlagEnabled } from "./ultra-flags";
+
 export type Controls = { locked: number; signup: number; memory: number; dag: number };
-export async function controls(db: D1Database, org: string): Promise<Controls> {
-  return (
-    (await db
-      .prepare("SELECT locked,signup,memory,dag FROM platform_org_controls WHERE org_id=?")
-      .bind(org)
-      .first<Controls>()) ?? { locked: 0, signup: 1, memory: 1, dag: 1 }
-  );
+
+const PLATFORM_CONTROL_CACHE_TTL_MS = 10_000;
+const PLATFORM_CONTROL_CACHE_MAX_ENTRIES = 500;
+const platformControlCache = new Map<
+  string,
+  { db: D1Database; value: Controls; expiresAt: number }
+>();
+
+/** Clears the in-isolate platform_org_controls cache (all orgs or a single org). */
+export function clearPlatformControlCache(org?: string): void {
+  if (org !== undefined) {
+    platformControlCache.delete(org);
+    return;
+  }
+  platformControlCache.clear();
+}
+
+export async function controls(db: D1Database, org: string, env?: unknown): Promise<Controls> {
+  const useCache = isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED");
+  if (useCache) {
+    const now = Date.now();
+    const hit = platformControlCache.get(org);
+    if (hit && hit.db === db && hit.expiresAt > now) {
+      return hit.value;
+    }
+    if (hit) {
+      platformControlCache.delete(org);
+    }
+  }
+  const resolved = (await db
+    .prepare("SELECT locked,signup,memory,dag FROM platform_org_controls WHERE org_id=?")
+    .bind(org)
+    .first<Controls>()) ?? { locked: 0, signup: 1, memory: 1, dag: 1 };
+  if (useCache) {
+    if (
+      platformControlCache.size >= PLATFORM_CONTROL_CACHE_MAX_ENTRIES &&
+      !platformControlCache.has(org)
+    ) {
+      const oldestKey = platformControlCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        platformControlCache.delete(oldestKey);
+      }
+    }
+    platformControlCache.set(org, {
+      db,
+      value: resolved,
+      expiresAt: Date.now() + PLATFORM_CONTROL_CACHE_TTL_MS,
+    });
+  }
+  return resolved;
 }
 export async function digest(value: string) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
