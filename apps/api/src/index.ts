@@ -88,6 +88,7 @@ import {
   registerW7TeamEnterpriseGrowthRoutes,
   runDueW7ScheduledAuditExports,
 } from "./w7-team-enterprise-growth";
+import { registerW8StatusEmailRoutes } from "./w8-status-emails";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -827,6 +828,7 @@ registerKumiroBootstrapRoutes(app);
 registerW1ObservabilityRoutes(app);
 registerW1RateLimitRoutes(app);
 registerW7TeamEnterpriseGrowthRoutes(app);
+registerW8StatusEmailRoutes(app);
 registerPlatformAdmin(app);
 registerArtifactRoutes(app);
 registerGovernanceRoutes(app);
@@ -861,6 +863,8 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     path.startsWith("/v1/shares/") ||
     /^\/v1\/rooms\/[^/]+\/a2a$/.test(path) ||
     path.startsWith("/v1/connectors/") ||
+    path === "/v1/status/public" ||
+    path === "/v1/changelog/public" ||
     (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") && isW5PublicApiV1Path(path)) ||
     path.startsWith("/v1/scim/") ||
     path.startsWith("/v1/enterprise/") ||

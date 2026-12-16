@@ -2356,6 +2356,37 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
         .bind(createId("evt"), retOrg.id, "0".repeat(64), oldHash, retOrg.createdByUserId, oldIso)
         .run();
 
+      await appendImmutableAuditEvent(
+        env.DB,
+        {
+          orgId: retOrg.id,
+          actorType: "human",
+          actorId: retOrg.createdByUserId,
+          category: "auth.login",
+          action: "recent.retained",
+        },
+        { auditChainKey: "placeholder-r14-audit-hmac-key-0123456789" },
+      );
+
+      await runW1PrivacyLifecycleSweep(keyedEnv);
+      const remainingCount = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM org_immutable_audit_logs WHERE org_id = ? AND action = 'legacy.expired'`,
+      )
+        .bind(retOrg.id)
+        .first<{ n: number }>();
+      expect(remainingCount?.n ?? 0).toBe(0);
+
+      const postPruneVerify = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${retOrg.id}/immutable-audit/verify`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${retOwnerSession.token}` },
+        }),
+        keyedEnv,
+        ctx,
+      );
+      expect(postPruneVerify.status).toBe(200);
+      expect(((await postPruneVerify.json()) as { valid: boolean }).valid).toBe(true);
+
       const auditListRes = await worker.fetch(
         new Request(`https://placeholder-api.test/orgs/${retOrg.id}/immutable-audit`, {
           headers: { authorization: `Bearer ${retOwnerSession.token}` },
@@ -2369,6 +2400,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
         chain_valid: boolean;
       };
       expect(listed.events.some((e) => e.action === "legacy.expired")).toBe(false);
+      expect(listed.events.some((e) => e.action === "recent.retained")).toBe(true);
       expect(listed.chain_valid).toBe(true);
     } finally {
       warnSpy.mockRestore();

@@ -10,17 +10,31 @@ import {
   PricingPage,
   SecurityPage,
 } from "./landing";
+import { useLandingSeo } from "./landing/seo";
 import { SupportPage } from "./landing/SupportPage";
 import {
   BRAND_URLS,
   CONSOLE_BASE,
   CONSOLE_URL,
   isW6PersonaLandingEnabled,
+  isW8DocsV2Enabled,
+  isW8PublicStatusEnabled,
 } from "./shared/constants";
+import { useI18n } from "./shared/i18n";
 
 const W6PersonaRoute = lazy(() => import("./landing/W6PersonaPages"));
+const W8DocsHubRoute = lazy(() => import("./landing/w8/W8DocsHubPage"));
+const W8StatusRoute = lazy(() => import("./landing/w8/W8StatusPage"));
+const W8ChangelogRoute = lazy(() => import("./landing/w8/W8ChangelogPage"));
 
 const page = (node: ReactNode) => <LandingLayout>{node}</LandingLayout>;
+
+function LandingSeoSync() {
+  const { pathname } = useLocation();
+  const { locale } = useI18n();
+  useLandingSeo({ pathname, lang: locale });
+  return null;
+}
 
 export function resolveConsoleRedirectHref(
   pathname: string,
@@ -70,6 +84,7 @@ function ToConsole() {
 export default function LandingApp() {
   return (
     <AppShell>
+      <LandingSeoSync />
       <Routes>
         <Route path="/" element={page(<HomePage />)} />
         <Route path="/support" element={page(<SupportPage />)} />
@@ -88,9 +103,45 @@ export default function LandingApp() {
             )
           }
         />
-        <Route path="/docs" element={page(<DocsPage />)} />
+        <Route
+          path="/docs/*"
+          element={
+            isW8DocsV2Enabled()
+              ? page(
+                  <Suspense fallback={null}>
+                    <W8DocsHubRoute />
+                  </Suspense>,
+                )
+              : page(<DocsPage />)
+          }
+        />
         <Route path="/security" element={page(<SecurityPage />)} />
-        <Route path="/changelog" element={page(<ChangelogPage />)} />
+        <Route
+          path="/changelog"
+          element={
+            isW8DocsV2Enabled()
+              ? page(
+                  <Suspense fallback={null}>
+                    <W8ChangelogRoute />
+                  </Suspense>,
+                )
+              : page(<ChangelogPage />)
+          }
+        />
+        <Route
+          path="/status"
+          element={
+            isW8PublicStatusEnabled() ? (
+              page(
+                <Suspense fallback={null}>
+                  <W8StatusRoute />
+                </Suspense>,
+              )
+            ) : (
+              <Navigate to="/" replace />
+            )
+          }
+        />
         <Route path="/privacy" element={page(<LegalPage kind="privacy" />)} />
         <Route path="/terms" element={page(<LegalPage kind="terms" />)} />
         <Route path="/refund" element={page(<LegalPage kind="refund" />)} />

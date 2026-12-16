@@ -1,0 +1,18 @@
+-- Rollback: DROP INDEX IF EXISTS idx_w7_referral_codes_owner; DROP INDEX IF EXISTS idx_w7_manual_refund_notes_org; DROP INDEX IF EXISTS idx_w7_transfers_one_pending; DROP INDEX IF EXISTS idx_w7_transfers_token_hash; DROP INDEX IF EXISTS idx_w7_org_group_members_org; DROP INDEX IF EXISTS idx_w7_overage_ledger_org_period; DROP INDEX IF EXISTS idx_w4_research_reports_room; DROP INDEX IF EXISTS idx_w4_creator_assets_room; DROP INDEX IF EXISTS idx_w4_education_submissions_rubric; DROP INDEX IF EXISTS idx_w4_education_rubrics_room; DROP INDEX IF EXISTS idx_w4_pack_step_runs_install; DROP INDEX IF EXISTS idx_w4_pack_step_runs_room; DROP INDEX IF EXISTS idx_w2_cost_ledger_room_created; DROP INDEX IF EXISTS idx_w2_schedule_runs_sched_ran; DROP INDEX IF EXISTS idx_w2_milestones_room_created; DROP INDEX IF EXISTS idx_w2_elicitations_room_status; DROP INDEX IF EXISTS idx_w1_cookie_sessions_org_user;
+CREATE INDEX IF NOT EXISTS idx_w1_cookie_sessions_org_user ON human_cookie_sessions(org_id, user_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_w2_elicitations_room_status ON mcp_elicitations(org_id, room_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w2_milestones_room_created ON room_milestones(org_id, room_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w2_schedule_runs_sched_ran ON room_schedule_runs(schedule_id, ran_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w2_cost_ledger_room_created ON task_cost_ledger(org_id, room_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w4_pack_step_runs_room ON w4_pack_step_runs(org_id, room_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w4_pack_step_runs_install ON w4_pack_step_runs(installation_id);
+CREATE INDEX IF NOT EXISTS idx_w4_education_rubrics_room ON w4_education_rubrics(org_id, room_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w4_education_submissions_rubric ON w4_education_submissions(rubric_id);
+CREATE INDEX IF NOT EXISTS idx_w4_creator_assets_room ON w4_creator_assets(org_id, room_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w4_research_reports_room ON w4_research_reports(org_id, room_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w7_overage_ledger_org_period ON w7_overage_ledger(org_id, period_ym, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w7_org_group_members_org ON w7_org_group_members(org_id, added_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_w7_transfers_token_hash ON w7_ownership_transfers(token_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_w7_transfers_one_pending ON w7_ownership_transfers(org_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_w7_manual_refund_notes_org ON w7_admin_manual_refund_notes(org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_w7_referral_codes_owner ON w7_referral_codes(owner_org_id, created_at DESC);

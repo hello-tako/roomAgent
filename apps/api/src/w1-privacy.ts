@@ -395,6 +395,9 @@ export async function executeOrgDeletion(
       )
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM w8_system_email_outbox WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(
         `UPDATE org_privacy_policies
          SET deletion_scheduled_for = NULL, updated_at = ?

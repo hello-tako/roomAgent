@@ -21,6 +21,7 @@ export default defineConfig({
         "v8-motion.spec.ts",
         "v8-satellites.spec.ts",
         "w6-personas-landing.spec.ts",
+        "w8-docs-status-seo.spec.ts",
       ],
       use: {
         baseURL: LANDING_URL,
@@ -52,6 +53,8 @@ export default defineConfig({
       env: {
         VITE_SURFACE: "landing",
         VITE_W6_PERSONA_LANDING_ENABLED: "1",
+        VITE_W8_DOCS_V2_ENABLED: "1",
+        VITE_W8_PUBLIC_STATUS_ENABLED: "1",
       },
     },
     {

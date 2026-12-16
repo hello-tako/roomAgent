@@ -82,12 +82,20 @@ export function syncPersonaSeoHead(options: {
   const ogImageUrl = `${siteOrigin}/brand/og-image.png`;
   const ogLocale = OG_LOCALE_BY_LOCALE[options.locale] ?? OG_LOCALE_BY_LOCALE.en;
 
+  const head = getHeadContainer() as
+    | (ParentNode & {
+        appendChild?: (node: Node) => Node;
+        removeChild?: (node: Node) => Node;
+      })
+    | null;
   if (typeof document.querySelectorAll === "function") {
     document.querySelectorAll("script[data-kumiro-seo]").forEach((node) => {
       if (typeof node.remove === "function") {
         node.remove();
-      } else {
-        node.parentNode?.removeChild(node);
+      } else if (node.parentNode) {
+        node.parentNode.removeChild(node);
+      } else if (typeof head?.removeChild === "function") {
+        head.removeChild(node);
       }
     });
   }
@@ -100,6 +108,7 @@ export function syncPersonaSeoHead(options: {
   upsertMeta("property", "og:description", options.summary);
   upsertMeta("property", "og:url", canonicalUrl);
   upsertMeta("property", "og:type", "website");
+  upsertMeta("property", "og:site_name", "Kumiro");
   upsertMeta("property", "og:image", ogImageUrl);
   upsertMeta("property", "og:locale", ogLocale);
 

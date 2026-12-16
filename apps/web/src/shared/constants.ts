@@ -32,7 +32,9 @@ export type UltraUiFlagKey =
   | "W7_BILLING_V2_ENABLED"
   | "W7_TEAM_RBAC_V2_ENABLED"
   | "W7_ENTERPRISE_ENABLED"
-  | "W7_REFERRALS_ENABLED";
+  | "W7_REFERRALS_ENABLED"
+  | "W8_DOCS_V2_ENABLED"
+  | "W8_PUBLIC_STATUS_ENABLED";
 
 function readUltraUiFlag(key: UltraUiFlagKey): boolean {
   const globalOverrides = globalThis as {
@@ -61,6 +63,8 @@ export const isW7BillingV2Enabled = () => readUltraUiFlag("W7_BILLING_V2_ENABLED
 export const isW7TeamRbacV2Enabled = () => readUltraUiFlag("W7_TEAM_RBAC_V2_ENABLED");
 export const isW7EnterpriseEnabled = () => readUltraUiFlag("W7_ENTERPRISE_ENABLED");
 export const isW7ReferralsEnabled = () => readUltraUiFlag("W7_REFERRALS_ENABLED");
+export const isW8DocsV2Enabled = () => readUltraUiFlag("W8_DOCS_V2_ENABLED");
+export const isW8PublicStatusEnabled = () => readUltraUiFlag("W8_PUBLIC_STATUS_ENABLED");
 
 /** Route prefix of the console app on its own host. */
 export const CONSOLE_BASE = "/app";
@@ -91,6 +95,12 @@ export const SHOW_MOCK_HINTS: boolean = import.meta.env.VITE_MOCK_HINTS === "tru
 
 /** Email one-time-code sign-in. Off until the backend ships it (EMAIL_AUTH_ENABLED). */
 export const EMAIL_AUTH_ENABLED: boolean = import.meta.env.VITE_EMAIL_AUTH === "true";
+
+/** Public self-serve signup toggle (defaults to true unless explicitly set to "0" or "false"). */
+export function isSignupEnabled(): boolean {
+  const raw = (import.meta.env.VITE_ENABLE_SIGNUP ?? "").trim().toLowerCase();
+  return raw !== "0" && raw !== "false";
+}
 
 export const PRICING_NUMBERS = {
   proMonthlyUsd: 8,

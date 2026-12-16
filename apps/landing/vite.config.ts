@@ -32,8 +32,13 @@ const PERSONA_LANDING_ROUTES = [
 export function resolveLandingRoutes(
   envVars: Record<string, string | undefined> = process.env,
 ): readonly string[] {
-  const enabled = ["1", "true"].includes(envVars.VITE_W6_PERSONA_LANDING_ENABLED ?? "");
-  return [...BASE_LANDING_ROUTES, ...(enabled ? PERSONA_LANDING_ROUTES : [])];
+  const personaEnabled = ["1", "true"].includes(envVars.VITE_W6_PERSONA_LANDING_ENABLED ?? "");
+  const statusEnabled = ["1", "true"].includes(envVars.VITE_W8_PUBLIC_STATUS_ENABLED ?? "");
+  return [
+    ...BASE_LANDING_ROUTES,
+    ...(statusEnabled ? ["/status"] : []),
+    ...(personaEnabled ? PERSONA_LANDING_ROUTES : []),
+  ];
 }
 
 /** Public discovery files for the landing host, stamped with the build's site origin. */

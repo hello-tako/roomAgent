@@ -9,71 +9,71 @@
       "filename": "w5-integrations-375.png",
       "viewport": 375,
       "route": "/app/integrations",
-      "size_bytes": 52431,
-      "sha256": "66c48457d017f91ec7cb38620e536c21acee61d41a1b845ecf53c1a696181645"
+      "size_bytes": 52226,
+      "sha256": "1d000c5174ed97364d3b1dfa3f8352689d8e523190645787448aa06bdde7e4a3"
     },
     {
       "filename": "w5-marketplace-375.png",
       "viewport": 375,
       "route": "/app/marketplace",
-      "size_bytes": 47457,
-      "sha256": "b8c6099fbb891c89fa8da6d88501383441b8dc20da2b302c70f6390e5fd23839"
+      "size_bytes": 47250,
+      "sha256": "ab91f97a795f358638475c444592e15b4088d221ac5a3372e72d540c9099b736"
     },
     {
       "filename": "w5-integrations-390.png",
       "viewport": 390,
       "route": "/app/integrations",
-      "size_bytes": 53126,
-      "sha256": "9566fa4d79074f8c61e58a585cbed6655df893bc77e5639bf0d8600f6b70e37a"
+      "size_bytes": 52390,
+      "sha256": "eae5713a8aad83996b00b153fe849eac52e8302af12184b3891858b96840f121"
     },
     {
       "filename": "w5-marketplace-390.png",
       "viewport": 390,
       "route": "/app/marketplace",
-      "size_bytes": 47374,
-      "sha256": "1515aedc65ab3b98deb218cdedf86364974db3b63043783ade09df5b0007c945"
+      "size_bytes": 47166,
+      "sha256": "ed05b30aedad49096d7a73e7777f9be6be753721bf2af483278dabca40d79104"
     },
     {
       "filename": "w5-integrations-430.png",
       "viewport": 430,
       "route": "/app/integrations",
-      "size_bytes": 53141,
-      "sha256": "685963b7d60ddba7ff8f1b304b8ab25b477e52703ba5cfb2bb29217b280729bd"
+      "size_bytes": 52931,
+      "sha256": "329a5e2d7927e6999fbadcb864bc80a31cc739181571114100c80fe7e9b11d78"
     },
     {
       "filename": "w5-marketplace-430.png",
       "viewport": 430,
       "route": "/app/marketplace",
-      "size_bytes": 47934,
-      "sha256": "1958dc38095ae6f00077feadd210b308368add5f7ff4ac004c98d73fda1e61fe"
+      "size_bytes": 47726,
+      "sha256": "1adac6b532a952fa1b445923de9b3f5c31a3f9eff069e01ebe1028b0f12c9465"
     },
     {
       "filename": "w5-integrations-768.png",
       "viewport": 768,
       "route": "/app/integrations",
-      "size_bytes": 74578,
-      "sha256": "28cb00bf75b48f486179c59abf5fc36b55ad952419fa2bd521bf2675d5e328d0"
+      "size_bytes": 77946,
+      "sha256": "924fb54b048d7fe0788c6afc41c46160bd0b639935e743f1d520d3be1a481986"
     },
     {
       "filename": "w5-marketplace-768.png",
       "viewport": 768,
       "route": "/app/marketplace",
-      "size_bytes": 53909,
-      "sha256": "f1a2e5b0ede9593069383a96dd7414729a926e235d8ac24cde25a178e980a418"
+      "size_bytes": 53750,
+      "sha256": "3e14cb7a7a0c0683260b97516278ad1468a2ed445fb73c1cc1839531dda09241"
     },
     {
       "filename": "w5-integrations-1280.png",
       "viewport": 1280,
       "route": "/app/integrations",
-      "size_bytes": 110490,
-      "sha256": "f68df0d49a7cf80d61486f3ca0abfdcdec2557b7959b5d0d3c3e7a16da9e9519"
+      "size_bytes": 115426,
+      "sha256": "8276e68e955975e702b5489daced3582e830b092db02220671a6fdaca86f716b"
     },
     {
       "filename": "w5-marketplace-1280.png",
       "viewport": 1280,
       "route": "/app/marketplace",
-      "size_bytes": 90894,
-      "sha256": "3e3654cc863a4c206fc9df07692c19ab3aa8caf55abbf2cd85459d8d6db10aec"
+      "size_bytes": 89898,
+      "sha256": "e5c376183c0c2e74013b46dbe62634231dd52ce3dd94e4f86f710866afb89996"
     }
   ]
 }

@@ -20,6 +20,10 @@ export function configuredOrigin(env: Env): string | null {
   return null;
 }
 
+function isPublicLandingReadPath(path: string): boolean {
+  return path === "/v1/status/public" || path === "/v1/changelog/public";
+}
+
 export function originDecision(c: GuardContext): OriginDecision {
   const origin = c.req.header("origin");
   if (!origin) {
@@ -28,6 +32,18 @@ export function originDecision(c: GuardContext): OriginDecision {
   const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
   const path = c.req.path;
   if (path === "/billing/plans" && origin === vars.LANDING_ORIGIN && origin) return "match";
+  if (isPublicLandingReadPath(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
+    const webOrigin = configuredOrigin(c.env);
+    if (
+      (typeof vars.LANDING_ORIGIN === "string" &&
+        vars.LANDING_ORIGIN.length > 0 &&
+        origin === vars.LANDING_ORIGIN) ||
+      (webOrigin !== null && origin === webOrigin)
+    ) {
+      return "match";
+    }
+    return "reject";
+  }
   if (path === "/v1/enterprise/contact-sales" || path === "/v1/analytics/funnel") {
     const webOrigin = configuredOrigin(c.env);
     const isPostOrOptions = c.req.method === "POST" || c.req.method === "OPTIONS";
@@ -100,6 +116,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   c.header("vary", "origin");
   if (
     c.req.path !== "/public/waitlist" &&
+    !isPublicLandingReadPath(c.req.path) &&
     !c.req.path.startsWith("/v1/shares/") &&
     !isLandingPublicW7
   ) {

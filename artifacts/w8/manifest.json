@@ -1,0 +1,114 @@
+{
+  "wave": "w8",
+  "viewports": [375, 390, 430, 768, 1280],
+  "a11y": {
+    "serious_or_critical": 0
+  },
+  "screenshots": [
+    {
+      "filename": "w8-changelog-375.png",
+      "viewport": 375,
+      "route": "/changelog",
+      "size_bytes": 77407,
+      "sha256": "93b4e6af4ef79fe12f1be4c533435cc7b0472e3ae87c0e0f9e7014c1856e8f39"
+    },
+    {
+      "filename": "w8-docs-375.png",
+      "viewport": 375,
+      "route": "/docs",
+      "size_bytes": 65901,
+      "sha256": "dfd1fd63a4879515493c60b81dd0b57dc86e168fdb9bc051b32ffc88e6efdb6e"
+    },
+    {
+      "filename": "w8-status-375.png",
+      "viewport": 375,
+      "route": "/status",
+      "size_bytes": 53160,
+      "sha256": "791b03d75a919377269e1b5cd7c8d9ed453bbec022ac92e5229789a3f2375e29"
+    },
+    {
+      "filename": "w8-changelog-390.png",
+      "viewport": 390,
+      "route": "/changelog",
+      "size_bytes": 78275,
+      "sha256": "5a5597cf5f0d0341c1adb3d6f270e2f8ffc41a2131644ef7336a7a723e8c0f32"
+    },
+    {
+      "filename": "w8-docs-390.png",
+      "viewport": 390,
+      "route": "/docs",
+      "size_bytes": 65804,
+      "sha256": "c368d921906b38ead5f99da5c3d3b89ef2c1fcfd4bad4f2b603555039c9e6047"
+    },
+    {
+      "filename": "w8-status-390.png",
+      "viewport": 390,
+      "route": "/status",
+      "size_bytes": 53262,
+      "sha256": "90c2c408cd4f4322a69a1e8ea9454528e74ff3d5135bffc7b3ea302c98f23c53"
+    },
+    {
+      "filename": "w8-changelog-430.png",
+      "viewport": 430,
+      "route": "/changelog",
+      "size_bytes": 85233,
+      "sha256": "cc1cb999c239379e5fd61a0b5e63ab28a8fe34cc8ee46e977b2e08cefef7a84a"
+    },
+    {
+      "filename": "w8-docs-430.png",
+      "viewport": 430,
+      "route": "/docs",
+      "size_bytes": 70938,
+      "sha256": "aa55d0249b5b59bef8bbb7cb808e2d110f880d263847182bb9ac89c387e85086"
+    },
+    {
+      "filename": "w8-status-430.png",
+      "viewport": 430,
+      "route": "/status",
+      "size_bytes": 55391,
+      "sha256": "f4ce9d2d89996875815a7f168e8ecc7a4242fc045a3ec0afc85862d19b743198"
+    },
+    {
+      "filename": "w8-changelog-768.png",
+      "viewport": 768,
+      "route": "/changelog",
+      "size_bytes": 135043,
+      "sha256": "9d57b718eaf65724e4765efdd684a43a57ddb14d582422e37de05f43b0d5ca44"
+    },
+    {
+      "filename": "w8-docs-768.png",
+      "viewport": 768,
+      "route": "/docs",
+      "size_bytes": 104869,
+      "sha256": "558b20c4b0c79949ac9b7596904f25e3b8b403dc46af0374513f6ee21acc9fa5"
+    },
+    {
+      "filename": "w8-status-768.png",
+      "viewport": 768,
+      "route": "/status",
+      "size_bytes": 76539,
+      "sha256": "beb2f7a26f7bb2c7a35c4b49f75d3dcb7e1582c9c6807abf96ce147f29caa91a"
+    },
+    {
+      "filename": "w8-changelog-1280.png",
+      "viewport": 1280,
+      "route": "/changelog",
+      "size_bytes": 135760,
+      "sha256": "5e2823eab528a7a0f9925dbcd4b63c5cf0e6f523b715a4358d68fe1d494052a5"
+    },
+    {
+      "filename": "w8-docs-1280.png",
+      "viewport": 1280,
+      "route": "/docs",
+      "size_bytes": 126828,
+      "sha256": "25dd3a3531ad8cc255dc8bf59979a6e323513994687ed09a9de529fe66677e09"
+    },
+    {
+      "filename": "w8-status-1280.png",
+      "viewport": 1280,
+      "route": "/status",
+      "size_bytes": 73980,
+      "sha256": "3f7204642a2bcb5ab791dc291db76863cdb441988c5f076664a954eb84922903"
+    }
+  ]
+}

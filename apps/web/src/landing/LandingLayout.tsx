@@ -3,7 +3,12 @@ import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { getSession, subscribeSession } from "../api/kumiro";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, isW6PersonaLandingEnabled, SUPPORT_EMAIL } from "../shared/constants";
+import {
+  CONSOLE_URL,
+  isW6PersonaLandingEnabled,
+  isW8PublicStatusEnabled,
+  SUPPORT_EMAIL,
+} from "../shared/constants";
 import { LanguageSwitcher, useI18n, type Locale } from "../shared/i18n";
 import { navigateWithTransition } from "../shared/ui";
 import { PageTransition } from "../shared/motion/PageTransition";
@@ -285,6 +290,13 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                     {t.nav.changelog}
                   </Link>
                 </li>
+                {isW8PublicStatusEnabled() && (
+                  <li>
+                    <Link to="/status" className="hover:text-[var(--k-text)]">
+                      {t.footer.statusLink}
+                    </Link>
+                  </li>
+                )}
               </ul>
             </div>
 
