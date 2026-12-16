@@ -474,19 +474,22 @@ export function W8StatusPage() {
               className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-3 text-[13px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)]"
             >
               <div className="flex flex-wrap items-center gap-2.5">
-                <span
-                  aria-hidden="true"
-                  className={`h-2 w-2 rounded-full ${
-                    isLive ? "bg-[var(--k-success)]" : "bg-[var(--k-border-strong)]"
-                  }`}
-                />
                 <Badge tone={isLive ? "accent" : "neutral"}>
-                  {isLive ? copy.sourceLiveLabel : copy.sourceFallbackLabel}
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      isLive ? "bg-[var(--k-success)]" : "bg-[var(--k-border-strong)]"
+                    }`}
+                  />
+                  <span>{isLive ? copy.sourceLiveLabel : copy.sourceFallbackLabel}</span>
                 </Badge>
               </div>
               {lastChecked && (
                 <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
-                  {copy.lastCheckedLabel}: {lastChecked}
+                  {copy.lastCheckedLabel}:{" "}
+                  {Number.isNaN(Date.parse(lastChecked))
+                    ? lastChecked
+                    : `${new Date(lastChecked).toISOString().slice(0, 16).replace("T", " ")} UTC`}
                 </span>
               )}
             </div>

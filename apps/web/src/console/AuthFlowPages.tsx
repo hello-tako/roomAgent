@@ -232,7 +232,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)]">
                 <ZeroTrustHitlIcon size={13} className="text-[var(--k-accent)]" />
-                {mode === "signup" ? "Workspace Provisioning" : "Verified Session"}
+                {mode === "signup" ? "Workspace Provisioning" : "Zero-Trust Sign-In"}
               </span>
               {plan && <Badge tone="accent">Selected plan: {plan.replace("_", " ")}</Badge>}
             </div>

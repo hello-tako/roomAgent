@@ -723,7 +723,11 @@ export function W5IntegrationsPage() {
                 ) : chatConnectors.length === 0 ? (
                   <EmptyState title={t.w5.chatTab} description={t.w5.emptyConnectors} />
                 ) : (
-                  <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
+                  <div
+                    className={`grid min-w-0 grid-cols-1 gap-4 ${
+                      chatConnectors.length > 1 ? "md:grid-cols-2" : ""
+                    }`}
+                  >
                     {chatConnectors.map((conn) => {
                       const allowlist = parseAllowlist(
                         conn.sender_allowlist,
@@ -826,15 +830,15 @@ export function W5IntegrationsPage() {
               {/* Sticky Right Rail: Add Chat Connector */}
               <form
                 onSubmit={handleCreateChatConnector}
-                className="min-w-0 space-y-3.5 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-4"
+                className="min-w-0 space-y-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] xl:sticky xl:top-4 xl:col-span-4"
               >
                 <div className="flex items-center gap-2">
                   <Plus className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
-                  <h2 className="m-0 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                  <h2 className="m-0 text-[15px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
                     {t.w5.addChatConnector}
                   </h2>
                 </div>
-                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-1">
+                <div className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <div className="min-w-0">
                     <label
                       htmlFor="w5-chat-channel"
@@ -1019,7 +1023,11 @@ export function W5IntegrationsPage() {
                 ) : toolConnectors.length === 0 ? (
                   <EmptyState title={t.w5.toolsTab} description={t.w5.emptyConnectors} />
                 ) : (
-                  <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
+                  <div
+                    className={`grid min-w-0 grid-cols-1 gap-4 ${
+                      toolConnectors.length > 1 ? "md:grid-cols-2" : ""
+                    }`}
+                  >
                     {toolConnectors.map((conn) => {
                       const lastSync = lastSyncByTool[conn.id];
                       return (

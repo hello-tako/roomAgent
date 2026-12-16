@@ -441,7 +441,7 @@ export function W6WorkspaceHubPage() {
       ) : (
         <section
           aria-label="Workspace KPIs"
-          className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4"
+          className="grid grid-cols-2 gap-3 sm:gap-3.5 lg:grid-cols-4"
         >
           {kpis.map((kpi) => {
             const Icon = kpi.icon;
@@ -636,7 +636,11 @@ export function W6WorkspaceHubPage() {
                   type="button"
                   disabled={pushBusy || !targetRoomId}
                   onClick={() => void handleEnablePush()}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                  className={
+                    pushConfigured
+                      ? "inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                      : "inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)] disabled:opacity-50"
+                  }
                 >
                   <Bell className="h-4 w-4" />
                   <span>{w6.hub.pushEnable}</span>

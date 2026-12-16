@@ -449,7 +449,7 @@ export function W5MarketplacePage() {
                 type="button"
                 aria-pressed={active}
                 onClick={() => setKindFilter(k)}
-                className={`min-h-[44px] rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold transition-colors sm:min-h-[36px] ${
+                className={`min-h-[44px] rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold capitalize transition-colors sm:min-h-[36px] ${
                   active
                     ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
                     : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
@@ -475,10 +475,10 @@ export function W5MarketplacePage() {
             onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
             className="min-h-[44px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] sm:min-h-[38px]"
           >
-            <option value="all">all</option>
-            <option value="approved">approved</option>
-            <option value="pending">pending</option>
-            <option value="rejected">rejected</option>
+            <option value="all">All</option>
+            <option value="approved">Approved</option>
+            <option value="pending">Pending</option>
+            <option value="rejected">Rejected</option>
           </select>
 
           <label

@@ -30,6 +30,7 @@ function PricingCard({
   cta,
   onSelect,
   variant,
+  popularLabel = "Popular",
 }: {
   name: string;
   desc: string;
@@ -40,6 +41,7 @@ function PricingCard({
   cta: string;
   onSelect: () => void;
   variant: "free" | "pro" | "team";
+  popularLabel?: string;
 }) {
   const isPro = variant === "pro";
   const isTeam = variant === "team";
@@ -49,7 +51,7 @@ function PricingCard({
       {isPro && <div className="k-prism-rule absolute inset-x-0 top-0 h-1" aria-hidden="true" />}
       <div className="flex items-center justify-between gap-2">
         <span className="text-[18px] font-bold text-[var(--k-text)]">{name}</span>
-        {isPro && <Badge tone="accent">Popular</Badge>}
+        {isPro && <Badge tone="accent">{popularLabel}</Badge>}
       </div>
       <p className="mt-1.5 text-[13.5px] text-[var(--k-text-muted)]">{desc}</p>
       <div className="mt-6 flex items-baseline gap-1.5">
@@ -100,7 +102,37 @@ function PricingCard({
 }
 
 export function HomePage() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const ui =
+    locale === "vi"
+      ? {
+          popular: "Phổ biến",
+          refundNote: "Hoàn tiền 100% trong 14 ngày",
+          quickConnect: "Kết nối nhanh MCP",
+          transport: "Streamable HTTP MCP",
+          copied: "Đã sao chép",
+          copyCmd: "Sao chép lệnh",
+          freeSubnote: "USD · Không cần thẻ",
+        }
+      : locale === "ja"
+        ? {
+            popular: "人気",
+            refundNote: "14日間100%返金保証",
+            quickConnect: "MCP クイック接続",
+            transport: "Streamable HTTP MCP",
+            copied: "コピー済み",
+            copyCmd: "コマンドをコピー",
+            freeSubnote: "USD · カード不要",
+          }
+        : {
+            popular: "Popular",
+            refundNote: "100% refund within 14 days",
+            quickConnect: "Quick-connect MCP",
+            transport: "Streamable HTTP MCP",
+            copied: "Copied",
+            copyCmd: "Copy command",
+            freeSubnote: "USD · No card required",
+          };
   const reduced = useReducedMotion();
   const navigate = useNavigate();
   const location = useLocation();
@@ -185,14 +217,14 @@ export function HomePage() {
               <Link to="/docs" className="k-btn-secondary min-h-12 px-5 py-3 text-[14px]">
                 {t.nav.docs}
               </Link>
-              <span className="v8-refund-promise">100% refund within 14 days</span>
+              <span className="v8-refund-promise">{ui.refundNote}</span>
             </div>
 
             <div className="mt-7 overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2">
                 <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.08em] text-[var(--k-text-muted)] uppercase">
                   <ProtocolAcpIcon size={14} className="text-[var(--k-accent)]" />
-                  <span>Quick-connect MCP</span>
+                  <span>{ui.quickConnect}</span>
                 </div>
                 <div
                   role="tablist"
@@ -221,13 +253,21 @@ export function HomePage() {
               </div>
 
               <div className="p-3">
-                <pre className="m-0 overflow-x-auto rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg)] px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--k-text)]">
+                <pre
+                  tabIndex={0}
+                  translate="no"
+                  aria-label="Quick-connect MCP command"
+                  className="notranslate m-0 overflow-x-auto rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg)] px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--k-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+                >
                   <code>{quickSnippet}</code>
                 </pre>
 
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                    Streamable HTTP MCP
+                  <span
+                    translate="no"
+                    className="notranslate font-mono text-[11px] text-[var(--k-text-muted)]"
+                  >
+                    {ui.transport}
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
                     {quickDeepLink && selectedQuick[2] && (
@@ -250,10 +290,10 @@ export function HomePage() {
                             className="h-3.5 w-3.5 text-[var(--k-success)]"
                             aria-hidden="true"
                           />
-                          <span className="text-[var(--k-success)]">Copied</span>
+                          <span className="text-[var(--k-success)]">{ui.copied}</span>
                         </>
                       ) : (
-                        <span>Copy command</span>
+                        <span>{ui.copyCmd}</span>
                       )}
                     </button>
                   </div>
@@ -341,13 +381,14 @@ export function HomePage() {
             desc={t.pricing.plans.free.desc}
             price={0}
             unit={t.pricing.perMonth}
-            subnote="USD · No card required"
+            subnote={ui.freeSubnote}
             features={t.pricing.plans.free.features}
             cta={t.pricing.startFree}
             onSelect={() => go(`${CONSOLE_URL}/signup`)}
           />
           <PricingCard
             variant="pro"
+            popularLabel={ui.popular}
             name={t.pricing.plans.pro.name}
             desc={t.pricing.plans.pro.desc}
             price={yearly ? PRICING_NUMBERS.proYearlyUsd : PRICING_NUMBERS.proMonthlyUsd}

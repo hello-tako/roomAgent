@@ -1152,7 +1152,7 @@ export function W4PacksPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-nowrap">
           <button
             type="button"
             onClick={() => {
@@ -1344,7 +1344,9 @@ export function W4PacksPage() {
                               {title}
                             </h2>
                             <div className="mt-0.5 font-mono text-[11px] text-[var(--k-text-muted)]">
-                              {pack.id} · v{pack.version} · {cat}
+                              {cat === pack.id
+                                ? `${pack.id} · v${pack.version}`
+                                : `${pack.id} · v${pack.version} · ${cat}`}
                             </div>
                           </div>
                         </div>

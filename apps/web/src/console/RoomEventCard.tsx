@@ -107,7 +107,7 @@ function SeqStamp({
     );
   }
   return (
-    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)] opacity-75 transition-opacity group-hover:opacity-100">
+    <span className="shrink-0 font-mono text-[10.5px] text-[var(--k-text-muted)]">
       #{seq}
       {clock ? ` · ${clock}` : ""}
     </span>
@@ -258,11 +258,11 @@ export function RoomEventCard({
 
     return (
       <div className="group min-w-0 overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-cyan-border)]">
-        <div className="flex min-w-0 items-center justify-between gap-2 px-3.5 py-2.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <AgentBadgeAvatar brandId={brandId} size={26} />
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
+        <div className="px-3.5 py-2.5">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <AgentBadgeAvatar brandId={brandId} size={26} />
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <GlassBoxThoughtIcon size={15} className="text-[var(--k-cyan-text)]" />
                 <span className="truncate text-[12.5px] font-semibold text-[var(--k-text)]">
                   {displayName}
@@ -275,28 +275,28 @@ export function RoomEventCard({
                 )}
                 {operatorMode && <Badge tone="neutral">{traceStatus}</Badge>}
               </div>
-              <p className="mt-0.5 truncate text-[12px] text-[var(--k-text-secondary)]">
-                {summaryText}
-              </p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                aria-expanded={traceOpen}
+                onClick={() => setTraceOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
+              >
+                {traceOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+                {traceOpen ? "Hide trace" : "Trace"}
+              </button>
+              <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
             </div>
           </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              aria-expanded={traceOpen}
-              onClick={() => setTraceOpen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
-            >
-              {traceOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-              {traceOpen ? "Hide trace" : "Trace"}
-            </button>
-            <SeqStamp seq={event.seq} clock={clock} operatorMode={operatorMode} />
-          </div>
+          <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-[var(--k-text-secondary)] sm:pl-9">
+            {summaryText}
+          </p>
         </div>
 
         {traceOpen && (
@@ -308,8 +308,10 @@ export function RoomEventCard({
               </div>
             )}
             <pre
+              tabIndex={0}
+              aria-label="Tool trace payload"
               translate="no"
-              className="notranslate max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 font-mono text-[11.5px] leading-5 text-[var(--k-text-secondary)]"
+              className="notranslate max-h-56 overflow-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5 font-mono text-[11.5px] leading-5 text-[var(--k-text-secondary)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
             >
               <code translate="no" className="notranslate">
                 {traceJson}
@@ -382,7 +384,7 @@ export function RoomEventCard({
                   <code
                     key={pattern}
                     translate="no"
-                    className="notranslate break-all rounded-md border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-2 py-0.5 font-mono text-[11.5px] font-medium text-[var(--k-accent)]"
+                    className="notranslate break-words rounded-md border border-[var(--k-accent-border)]/40 bg-[var(--k-accent-soft)] px-2 py-0.5 font-mono text-[11.5px] font-medium text-[var(--k-accent)]"
                   >
                     {pattern}
                   </code>

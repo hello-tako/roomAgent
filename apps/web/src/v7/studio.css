@@ -117,7 +117,7 @@
   & #chat > small.stream-live { background: var(--k-success-soft); color: var(--k-success); border: 1px solid var(--k-success-border); }
   & #chat > small.stream-sync { background: var(--k-bg-elevated); color: var(--muted); border: var(--rule); }
   & [role=log] { max-height: 50svh; overflow-y: auto; padding-right: 4px; }
-  & .empty-log { text-align: center; padding: 24px 12px; }
+  & .empty-log { display: flex; align-items: center; justify-content: center; gap: 10px; text-align: center; padding: 28px 12px; color: var(--k-text-secondary); }
   & .message { align-items: flex-start; margin: 14px 0; padding: 12px 14px; border-radius: 16px; border: var(--rule); background: var(--k-surface-warm); }
   & .message[data-actor="human"] { background: var(--k-accent-soft); border-color: var(--k-indigo-200); }
   & .message-body { min-width: 0; flex: 1; }
@@ -133,10 +133,13 @@
   & .v8-turn-cap-banner { margin: 10px 0 6px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--k-warning-border); background: var(--k-warning-soft); color: var(--k-warning); font-size: 13px; font-weight: 600; }
   & .compose { border-radius: 15px; padding: 6px 8px; border: 1px solid var(--k-border-strong); background: var(--k-bg-elevated); margin-top: 12px; transition: border-color var(--k-motion-fast), background var(--k-motion-fast); }
   & .compose:focus-within { border-color: var(--blue); background: var(--k-surface); box-shadow: var(--k-shadow-xs); }
-  & .compose textarea { padding: 6px 8px; border: 0; margin: 0; background: transparent; }
+  & .compose textarea { padding: 6px 8px; border: 0; margin: 0; background: transparent; resize: none; }
   & .compose button { background: var(--blue); color: var(--k-accent-fg); width: 44px; height: 40px; flex: none; border-radius: 10px; border: 0; font-size: 18px; box-shadow: var(--k-shadow-xs); }
   & .compose button:disabled { background: var(--lilac); color: var(--blue); box-shadow: none; }
-  & progress { display: block; width: 100%; height: 7px; accent-color: var(--blue); appearance: auto; margin-bottom: 12px; border-radius: 9999px; }
+  & progress { display: block; width: 100%; height: 7px; accent-color: var(--blue); appearance: none; -webkit-appearance: none; background: var(--k-bg-elevated); margin-bottom: 12px; border-radius: 9999px; overflow: hidden; }
+  & progress::-webkit-progress-bar { background: var(--k-bg-elevated); border-radius: 9999px; }
+  & progress::-webkit-progress-value { background: linear-gradient(90deg, var(--blue), var(--k-cyan-prism)); border-radius: 9999px; }
+  & progress::-moz-progress-bar { background: linear-gradient(90deg, var(--blue), var(--k-cyan-prism)); border-radius: 9999px; }
   & .row, & summary { padding: 12px 0; font-size: 14px; border-top: var(--rule); }
   & .row select { display: block; width: auto; max-width: 100%; margin-top: 0; font: inherit; appearance: auto; color: inherit; cursor: pointer; min-height: 36px; border: 1px solid var(--k-border-strong); border-radius: 8px; padding: 6px 10px; background: var(--k-surface); }
   & .row > small { text-align: end; flex: none; max-width: 38%; }
@@ -174,7 +177,8 @@
   .v7 .print img { height: auto; max-height: 360px; }
   .v7 .welcome { padding: 48px 36px; display: flex; flex-direction: column; justify-content: center; }
   .v7 .tabs { display: none; }
-  .v7 .studio { display: grid; grid-template-columns: 1.2fr 1.1fr; gap: 18px; margin-top: 18px; grid-template-rows: auto 1fr; }
+  .v7 .studio { display: grid; grid-template-columns: 1.15fr 1.15fr; gap: 16px; margin-top: 16px; grid-template-rows: auto 1fr; }
+  .v7 .studio .v8-board { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-columns: auto; overflow-x: visible; padding-bottom: 4px; }
   .v7 .roster { gap: 14px; }
   .v7 .studio article[data-active], .v7 #chat h2 { display: block; }
   .v7 #chat { grid-row: span 2; display: flex; flex-direction: column; }

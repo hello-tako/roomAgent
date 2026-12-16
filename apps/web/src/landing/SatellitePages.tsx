@@ -356,7 +356,11 @@ export function PricingPage() {
         </div>
 
         <div className="k-specular-card mt-6 hidden overflow-hidden rounded-[22px] sm:block">
-          <div className="overflow-x-auto">
+          <div
+            tabIndex={0}
+            aria-label="Pricing comparison matrix"
+            className="overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+          >
             <table className="w-full min-w-[640px] border-collapse text-left text-[13.5px]">
               <thead>
                 <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
@@ -583,8 +587,10 @@ export function DocsPage() {
                 </div>
                 <div className="k-terminal-body">
                   <pre
+                    tabIndex={0}
+                    aria-label="MCP configuration snippet"
                     translate="no"
-                    className="notranslate m-0 max-w-full overflow-x-auto font-mono text-[12.5px] leading-relaxed text-[var(--k-text)]"
+                    className="notranslate m-0 max-w-full overflow-x-auto font-mono text-[12.5px] leading-relaxed text-[var(--k-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
                   >
                     <code>{snippet}</code>
                   </pre>

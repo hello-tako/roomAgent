@@ -368,7 +368,7 @@ export function escapeHtml(value: unknown): string {
 }
 
 function renderEmailLink(href: string, label: string): string {
-  return `<a href="${escapeHtml(href)}" style="color:${themes.light.accent};font-weight:600;">${escapeHtml(label)}</a>`;
+  return `<a href="${escapeHtml(href)}" style="display:inline-block;padding:11px 20px;border-radius:${tokens.radius};background:${themes.light.accent};color:${themes.light.accentFg};font-size:14px;font-weight:600;text-decoration:none;">${escapeHtml(label)}</a>`;
 }
 
 function wrapHtmlEmail(
@@ -387,13 +387,21 @@ function wrapHtmlEmail(
     '<meta name="supported-color-schemes" content="light">',
     `<title>${escapeHtml(title)}</title>`,
     "</head>",
-    `<body style='margin:0;background:${themes.light.bg};color:${themes.light.text};font-family:${tokens.body};padding:24px;'>`,
-    `<div style="max-width:600px;margin:0 auto;background:${themes.light.surface};border:1px solid ${themes.light.border};border-radius:${tokens.radius};padding:24px;">`,
-    `<p style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:${themes.light.accent};font-weight:700;margin:0 0 12px;">Kumiro</p>`,
-    `<h1 style='font-family:${tokens.display};font-size:20px;margin:0 0 16px;color:${themes.light.text};'>${escapeHtml(title)}</h1>`,
-    bodyHtml,
+    `<body style='margin:0;background:${themes.light.bg};color:${themes.light.text};font-family:${tokens.body};padding:28px 16px;'>`,
+    `<div style="max-width:600px;margin:0 auto;background:${themes.light.surface};border:1px solid ${themes.light.border};border-top:4px solid ${themes.light.accent};border-radius:${tokens.radiusLg};padding:28px;box-shadow:${tokens.shadowCard};">`,
+    `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;border-collapse:collapse;"><tr>`,
+    `<td style="vertical-align:middle;">`,
+    `<span style='display:inline-block;width:28px;height:28px;line-height:28px;text-align:center;border-radius:8px;background:${themes.light.accent};color:${themes.light.accentFg};font-family:${tokens.display};font-size:15px;font-weight:700;vertical-align:middle;margin-right:10px;'>K</span>`,
+    `<span style='font-family:${tokens.display};font-size:18px;font-weight:700;letter-spacing:-0.03em;color:${themes.light.text};vertical-align:middle;'>Kumiro</span>`,
+    `</td>`,
+    `<td style="text-align:right;vertical-align:middle;">`,
+    `<span style='display:inline-block;padding:4px 10px;border-radius:${tokens.radiusPill};border:1px solid ${themes.light.accentBorder};background:${themes.light.accentSoft};color:${themes.light.accent};font-family:${tokens.mono};font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;'>Control Room</span>`,
+    `</td>`,
+    `</tr></table>`,
+    `<h1 style='font-family:${tokens.display};font-size:22px;line-height:1.25;letter-spacing:-0.03em;margin:0 0 16px;color:${themes.light.text};'>${escapeHtml(title)}</h1>`,
+    `<div style="font-size:14.5px;line-height:1.65;color:${themes.light.textSecondary};">${bodyHtml}</div>`,
     `<hr style="border:none;border-top:1px solid ${themes.light.border};margin:24px 0 16px;">`,
-    `<p style="font-size:12px;color:${themes.light.textMuted};margin:0;">${escapeHtml(footer)}</p>`,
+    `<p style='font-family:${tokens.mono};font-size:11.5px;line-height:1.5;color:${themes.light.textMuted};margin:0;'>${escapeHtml(footer)}</p>`,
     "</div>",
     "</body>",
     "</html>",

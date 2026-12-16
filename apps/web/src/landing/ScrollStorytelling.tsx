@@ -426,7 +426,11 @@ function BentoMicroVisual({ index }: { index: number }) {
             <span className="k-tone-pill rounded-md">sha256:8c4e1b</span>
           </div>
         </div>
-        <div className="overflow-x-auto p-2 leading-relaxed">
+        <div
+          tabIndex={0}
+          aria-label="Leased diff preview"
+          className="overflow-x-auto p-2 leading-relaxed focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+        >
           <div className="k-diff-line" data-kind="del">
             - await submitOrder(cartId);
           </div>

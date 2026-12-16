@@ -178,7 +178,7 @@ const EN_COPY: W8CopyBundle = {
     subtitle:
       "Connect Claude Code, Gemini CLI, Codex CLI, Cursor, or custom REST/A2A agents in three steps with deterministic file leases and human approval gates.",
     searchLabel: "Filter documentation",
-    searchPlaceholder: "Filter docs (e.g. claude, webhook, lease, creator, totp)...",
+    searchPlaceholder: "Filter docs (claude, lease, webhook)...",
     clearSearch: "Clear filter",
     noResultsTitle: "No matching documentation sections",
     noResultsBody: "Try another keyword such as MCP, bridge, lease, SDK, or pricing.",
@@ -706,7 +706,7 @@ const VI_COPY: W8CopyBundle = {
     subtitle:
       "Kết nối Claude Code, Gemini CLI, Codex CLI, Cursor hoặc tác nhân REST/A2A tùy chỉnh trong 3 bước với khóa tệp xác định và cổng phê duyệt bởi con người.",
     searchLabel: "Lọc tài liệu",
-    searchPlaceholder: "Tìm nhanh tài liệu (vd: claude, webhook, lease, creator, totp)...",
+    searchPlaceholder: "Tìm tài liệu (claude, lease, webhook)...",
     clearSearch: "Xóa bộ lọc",
     noResultsTitle: "Không tìm thấy mục tài liệu phù hợp",
     noResultsBody: "Hãy thử từ khóa khác như MCP, bridge, lease, SDK hoặc bảng giá.",
@@ -1224,7 +1224,7 @@ const JA_COPY: W8CopyBundle = {
     subtitle:
       "Claude Code、Gemini CLI、Codex CLI、Cursor、またはカスタム REST/A2A エージェントを3ステップで接続し、決定論的ファイルリースと人間承認ゲートを適用できます。",
     searchLabel: "ドキュメントを絞り込む",
-    searchPlaceholder: "キーワード検索（例: claude, webhook, lease, creator, totp）...",
+    searchPlaceholder: "ドキュメント検索（claude, lease, webhook）...",
     clearSearch: "検索をクリア",
     noResultsTitle: "一致するドキュメントが見つかりません",
     noResultsBody: "MCP、bridge、lease、SDK、料金などの別キーワードをお試しください。",

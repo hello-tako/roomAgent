@@ -188,7 +188,11 @@ function renderInline(text: string): ReactNode[] {
 export function DiffCodeView({ content }: { content: string }) {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   return (
-    <div className="overflow-x-auto font-mono text-[12px] leading-5">
+    <div
+      tabIndex={0}
+      aria-label="Code diff"
+      className="overflow-x-auto font-mono text-[12px] leading-5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+    >
       {lines.map((line, idx) => {
         const isHunk = line.startsWith("@@");
         const isMeta = line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ");
@@ -247,7 +251,11 @@ function CodeBlock({ language, content }: { language: string; content: string })
           <DiffCodeView content={content} />
         </div>
       ) : (
-        <pre className="overflow-x-auto bg-[var(--k-surface-warm)] p-3 font-mono text-[12px] leading-5 text-[var(--k-text)]">
+        <pre
+          tabIndex={0}
+          aria-label="Code block"
+          className="overflow-x-auto bg-[var(--k-surface-warm)] p-3 font-mono text-[12px] leading-5 text-[var(--k-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+        >
           <code>{content}</code>
         </pre>
       )}

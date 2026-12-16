@@ -433,7 +433,7 @@ export function TelemetryPanel({
     <section className="panel listPanel" aria-labelledby="w1-admin-telemetry-heading">
       <div className="panelHead">
         <div>
-          <p className="eyebrow">W1-1 OBSERVABILITY</p>
+          <p className="eyebrow">PLATFORM OBSERVABILITY</p>
           <h2 id="w1-admin-telemetry-heading">System telemetry &amp; alert webhooks</h2>
         </div>
         <div className="buttonRow">
@@ -658,7 +658,7 @@ export function RateLimitsPanel({
     <section className="panel listPanel" aria-labelledby="w1-admin-ratelimits-heading">
       <div className="panelHead">
         <div>
-          <p className="eyebrow">W1-2 ABUSE PROTECTION</p>
+          <p className="eyebrow">ABUSE PROTECTION</p>
           <h2 id="w1-admin-ratelimits-heading">Rate limits &amp; 429 events</h2>
         </div>
         <div className="buttonRow">

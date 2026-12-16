@@ -256,7 +256,11 @@ export function LiveRoomHeroShowcase() {
             ))}
           </div>
 
-          <div className="k-tone-pill max-w-full rounded-lg" data-tone="cyan">
+          <div
+            translate="no"
+            className="notranslate k-tone-pill max-w-full rounded-lg"
+            data-tone="cyan"
+          >
             <DeterministicLeaseIcon size={13} />
             <span className="truncate">
               LEASED {lease} · {ttl}
@@ -292,7 +296,10 @@ export function LiveRoomHeroShowcase() {
             </button>
 
             {isTraceOpen && (
-              <div className="mt-2 space-y-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] p-2.5 font-mono text-[11px]">
+              <div
+                translate="no"
+                className="notranslate mt-2 space-y-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] p-2.5 font-mono text-[11px]"
+              >
                 {e41[4].map(([tool, target, result]) => (
                   <div
                     key={tool}
@@ -318,7 +325,7 @@ export function LiveRoomHeroShowcase() {
             </span>
           }
         >
-          <div className="k-diff-box">
+          <div translate="no" className="notranslate k-diff-box">
             <div className="k-diff-head">
               <span className="font-medium text-[var(--k-text)]">{lease}</span>
               <span className="inline-flex items-center gap-1 text-[var(--k-cyan-text)]">
@@ -326,10 +333,16 @@ export function LiveRoomHeroShowcase() {
                 LEASED · {ttl}
               </span>
             </div>
-            <div className="overflow-x-auto p-1.5 leading-relaxed">
+            <div
+              tabIndex={0}
+              aria-label="Inline diff preview"
+              className="overflow-x-auto p-1.5 leading-relaxed focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+            >
               {e42[3].map(([kind, lineNo, code], idx) => (
                 <div key={`${lineNo}-${idx}`} className="k-diff-line" data-kind={kind}>
-                  <span className="w-5 shrink-0 text-right opacity-70 select-none">{lineNo}</span>
+                  <span className="w-5 shrink-0 text-right font-semibold select-none">
+                    {lineNo}
+                  </span>
                   <span className="w-3 shrink-0 font-bold select-none">
                     {kind === "del" ? "-" : "+"}
                   </span>
@@ -346,7 +359,10 @@ export function LiveRoomHeroShowcase() {
           summary={e43[1]}
           tone={isApproved ? "success" : "accent"}
           right={
-            <span className="inline-flex items-center gap-1 font-mono text-[10.5px] font-medium text-[var(--k-text-secondary)]">
+            <span
+              translate="no"
+              className="notranslate inline-flex items-center gap-1 font-mono text-[10.5px] font-medium text-[var(--k-text-secondary)]"
+            >
               <MerkleAuditIcon size={12} className="text-[var(--k-accent)]" />
               sha256:{e43[2]}
             </span>

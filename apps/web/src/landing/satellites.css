@@ -126,8 +126,8 @@
 .k-timeline-rail::before {
   content: "";
   position: absolute;
-  top: 14px;
-  bottom: 14px;
+  top: 28px;
+  bottom: 20px;
   left: 0;
   width: 2px;
   border-radius: 9999px;

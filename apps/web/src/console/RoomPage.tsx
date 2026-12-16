@@ -105,9 +105,9 @@ function socketBadgeMeta(status: RoomSocketStatus): {
 type InspectorTab = "tasks" | "dag" | "leases" | "memory" | "agents";
 type TimelineFilter = "all" | "messages" | "tasks" | "leases";
 
-const STAGE_MIN_WIDTH = 300;
+const STAGE_MIN_WIDTH = 340;
 const STAGE_MAX_WIDTH = 580;
-const STAGE_DEFAULT_WIDTH = 380;
+const STAGE_DEFAULT_WIDTH = 416;
 
 const SLASH_COMMANDS = [
   { cmd: "/task ", hint: "Create a room task (e.g. /task Audit auth middleware)" },
@@ -289,8 +289,8 @@ export function RoomPage() {
       listBotTemplates().catch(() => ({ templates: [] as BotTemplateItem[] })),
       listPlaybooks().catch(() => ({ playbooks: [] as RoomPlaybookItem[] })),
     ]).then(([tRes, pRes]) => {
-      setBotTemplates(tRes.templates);
-      setPlaybooks(pRes.playbooks);
+      setBotTemplates(Array.isArray(tRes.templates) ? tRes.templates : []);
+      setPlaybooks(Array.isArray(pRes.playbooks) ? pRes.playbooks : []);
     });
   }, []);
 
@@ -667,39 +667,42 @@ export function RoomPage() {
 
   const renderStageBody = () => (
     <>
-      <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/70 px-2 pt-1.5">
+      <div className="grid grid-cols-5 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/70 px-1.5 pt-1.5">
         {(
           [
-            { id: "tasks", label: `Tasks (${tasks.length})`, icon: Workflow },
-            { id: "dag", label: "DAG", icon: GitBranch },
+            { id: "tasks", label: "Tasks", count: tasks.length, icon: Workflow },
+            { id: "dag", label: "DAG", count: null, icon: GitBranch },
             {
               id: "leases",
-              label: `Leases (${activeLeases.length})`,
+              label: "Leases",
+              count: activeLeases.length,
               icon: DeterministicLeaseIcon,
             },
-            { id: "memory", label: `Memory (${memory.length})`, icon: Brain },
+            { id: "memory", label: "Memory", count: memory.length, icon: Brain },
             {
               id: "agents",
-              label: `Agents (${detail.members.length})`,
+              label: "Agents",
+              count: detail.members.length,
               icon: OrchestratorNodeIcon,
             },
           ] as const
         ).map((tab) => {
-          const Icon = tab.icon;
           const active = rightTab === tab.id;
           return (
             <button
               key={tab.id}
               type="button"
               onClick={() => setRightTab(tab.id)}
-              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-[11.5px] font-medium transition-colors ${
+              className={`inline-flex min-w-0 items-center justify-center gap-0.5 border-b-2 px-1 py-2 text-[11px] font-medium transition-colors ${
                 active
                   ? "border-[var(--k-accent)] text-[var(--k-accent)]"
                   : "border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
               }`}
             >
-              <Icon className="h-3.5 w-3.5" />
-              {tab.label}
+              <span className="truncate">{tab.label}</span>
+              {tab.count !== null && (
+                <span className="font-mono text-[10px] font-semibold">({tab.count})</span>
+              )}
             </button>
           );
         })}
@@ -1097,12 +1100,13 @@ export function RoomPage() {
           <button
             type="button"
             aria-expanded={mobileStageOpen}
-            aria-label="Open contextual stage"
             onClick={() => setMobileStageOpen(true)}
             className="inline-flex items-center gap-1 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] lg:hidden"
           >
             <PanelRightOpen className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-            <span>Stage ({activeTasksCount})</span>
+            <span>
+              Stage ({activeTasksCount})<span className="sr-only"> panel</span>
+            </span>
           </button>
 
           <button
@@ -1536,7 +1540,7 @@ export function RoomPage() {
                       onChange={(e) => setSelectedProtocol(e.target.value as GatewayProtocol)}
                       className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                     >
-                      {activeTemplate.supportedProtocols.map((p) => (
+                      {(activeTemplate.supportedProtocols ?? []).map((p) => (
                         <option key={p} value={p}>
                           {p.toUpperCase()}
                         </option>

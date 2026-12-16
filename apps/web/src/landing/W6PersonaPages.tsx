@@ -205,7 +205,13 @@ export function W6PersonaRoute() {
                 </span>
                 <Badge tone="accent">
                   <ZeroTrustHitlIcon size={13} />
-                  <span>{pack.headingPrefix}</span>
+                  <span>
+                    {locale === "vi"
+                      ? "Gói giải pháp ngành"
+                      : locale === "ja"
+                        ? "業界別ソリューション"
+                        : "Industry Solution"}
+                  </span>
                 </Badge>
               </div>
 

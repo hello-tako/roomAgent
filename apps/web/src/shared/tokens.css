@@ -32,6 +32,11 @@
   }
 }
 
+h1[tabindex="-1"]:focus,
+h1[tabindex="-1"]:focus-visible {
+  outline: none;
+}
+
 /* Precision Optical Mesh & Architectural Coordinate Grid */
 .k-mesh-bg {
   background-image:

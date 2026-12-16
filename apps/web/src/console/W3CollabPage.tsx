@@ -2155,7 +2155,10 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                        Updated {activeDoc.updated_at}
+                        Updated{" "}
+                        {Number.isNaN(Date.parse(activeDoc.updated_at))
+                          ? activeDoc.updated_at
+                          : `${new Date(activeDoc.updated_at).toISOString().slice(0, 16).replace("T", " ")} UTC`}
                       </span>
                       <button
                         type="button"

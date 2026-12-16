@@ -199,7 +199,10 @@ export function Modal({
       modalRef.current?.querySelectorAll?.<HTMLElement>(
         'button, input, textarea, select, a[href], [tabindex="0"]',
       );
-    focusable()?.[0]?.focus?.();
+    const autoTarget = modalRef.current?.querySelector?.<HTMLElement>(
+      "[autofocus], [data-autofocus], input:not([disabled]), textarea:not([disabled])",
+    );
+    (autoTarget ?? focusable()?.[0])?.focus?.();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
       if (e.key === "Tab") {

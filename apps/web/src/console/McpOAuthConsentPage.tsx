@@ -260,7 +260,10 @@ export function McpOAuthConsentPage() {
                   <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--k-text-muted)]">
                     Redirect URI
                   </span>
-                  <div className="mt-0.5 font-mono text-[12px] text-[var(--k-text)]">
+                  <div
+                    translate="no"
+                    className="notranslate mt-0.5 font-mono text-[12px] text-[var(--k-text)]"
+                  >
                     {redirectUri || "—"}
                   </div>
                 </div>
@@ -275,7 +278,9 @@ export function McpOAuthConsentPage() {
                   {scopes.length > 0 ? (
                     scopes.map((s) => (
                       <Badge key={s} tone="accent">
-                        {s}
+                        <span translate="no" className="notranslate">
+                          {s}
+                        </span>
                       </Badge>
                     ))
                   ) : (
@@ -336,8 +341,9 @@ export function McpOAuthConsentPage() {
                       </option>
                     )}
                     {employees.map((emp) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.display_name} ({emp.id})
+                      <option key={emp.id} value={emp.id} translate="no" className="notranslate">
+                        {emp.display_name} (
+                        {emp.id.length > 14 ? `${emp.id.slice(0, 12)}…` : emp.id})
                       </option>
                     ))}
                   </select>

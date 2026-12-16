@@ -468,23 +468,54 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         : []),
     ];
 
+    const hubCopy =
+      locale === "vi"
+        ? {
+            inbox: "Hộp thư",
+            rooms: t.console.nav.rooms,
+            agents: "Agent & Kết nối",
+            packsMarket: "Gói ngành & Chợ",
+            packs: "Gói ngành",
+            market: "Chợ tiện ích",
+            workspace: "Không gian",
+          }
+        : locale === "ja"
+          ? {
+              inbox: "受信箱",
+              rooms: t.console.nav.rooms,
+              agents: "エージェント & 連携",
+              packsMarket: "パック & マーケット",
+              packs: "パック",
+              market: "マーケット",
+              workspace: "ワークスペース",
+            }
+          : {
+              inbox: "Inbox",
+              rooms: "Rooms",
+              agents: "Agents & Connectors",
+              packsMarket: "Packs & Marketplace",
+              packs: "Packs",
+              market: "Marketplace",
+              workspace: "Workspace",
+            };
+
     const hubs: NavHubDef[] = [
-      { id: "inbox", title: "Inbox", items: inboxItems },
-      { id: "rooms", title: "Rooms", items: roomsItems, includeRoomsTree: true },
-      { id: "agents", title: "Agents & Connectors", items: agentsItems },
+      { id: "inbox", title: hubCopy.inbox, items: inboxItems },
+      { id: "rooms", title: hubCopy.rooms, items: roomsItems, includeRoomsTree: true },
+      { id: "agents", title: hubCopy.agents, items: agentsItems },
     ];
 
     if (packsItems.length > 0) {
       const packsTitle =
         w4PacksEnabled && w5MarketplaceEnabled
-          ? "Packs & Marketplace"
+          ? hubCopy.packsMarket
           : w4PacksEnabled
-            ? "Packs"
-            : "Marketplace";
+            ? hubCopy.packs
+            : hubCopy.market;
       hubs.push({ id: "packs", title: packsTitle, items: packsItems });
     }
 
-    hubs.push({ id: "workspace", title: "Workspace", items: workspaceItems });
+    hubs.push({ id: "workspace", title: hubCopy.workspace, items: workspaceItems });
     return hubs;
   }, [
     firstRoomHref,
@@ -515,10 +546,16 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const flatNavItems = useMemo(() => navHubs.flatMap((hub) => hub.items), [navHubs]);
 
   const mobileBottomHubs = useMemo(() => {
+    const mCopy =
+      locale === "vi"
+        ? { inbox: "Hộp thư", packs: "Gói ngành", market: "Chợ", workspace: "Không gian" }
+        : locale === "ja"
+          ? { inbox: "受信箱", packs: "パック", market: "市場", workspace: "設定" }
+          : { inbox: "Inbox", packs: "Packs", market: "Market", workspace: "Workspace" };
     const fourthHub = w4PacksEnabled
       ? {
           id: "packs",
-          label: "Packs",
+          label: mCopy.packs,
           to: `${CONSOLE_URL}/packs`,
           matchPrefixes: [`${CONSOLE_URL}/packs`, `${CONSOLE_URL}/marketplace`],
           icon: Package as NavIconComponent,
@@ -526,7 +563,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       : w5MarketplaceEnabled
         ? {
             id: "market",
-            label: "Market",
+            label: mCopy.market,
             to: `${CONSOLE_URL}/marketplace`,
             matchPrefixes: [`${CONSOLE_URL}/marketplace`],
             icon: Store as NavIconComponent,
@@ -543,7 +580,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       w4PacksEnabled || w5MarketplaceEnabled
         ? {
             id: "workspace",
-            label: "Workspace",
+            label: mCopy.workspace,
             to: `${CONSOLE_URL}/tasks`,
             matchPrefixes: [
               `${CONSOLE_URL}/tasks`,
@@ -558,7 +595,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
           }
         : {
             id: "workspace",
-            label: "Workspace",
+            label: mCopy.workspace,
             to: `${CONSOLE_URL}/settings`,
             matchPrefixes: [
               `${CONSOLE_URL}/audit`,
@@ -573,7 +610,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     return [
       {
         id: "inbox",
-        label: "Inbox",
+        label: mCopy.inbox,
         to: `${CONSOLE_URL}/overview`,
         matchPrefixes: [
           `${CONSOLE_URL}/overview`,
@@ -883,7 +920,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       >
         {/* Desktop Precision Cool Slate Rail */}
         <aside
-          className={`hidden shrink-0 border-r border-[var(--k-border)] bg-[var(--k-bg-rail)] transition-[width] duration-150 lg:block ${
+          className={`hidden shrink-0 border-r border-[var(--k-border)] bg-[var(--k-bg-rail)] transition-[width] duration-150 lg:sticky lg:top-0 lg:block lg:h-screen ${
             collapsed ? "w-[60px]" : "w-[236px]"
           }`}
         >
@@ -1063,15 +1100,18 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
               <div className="relative">
                 <button
                   type="button"
-                  aria-label={`Account menu for ${user?.display_name ?? "user"}`}
                   onClick={() => setUserMenuOpen((v) => !v)}
                   className="inline-flex h-9 items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2 text-[12.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] sm:px-2.5"
                 >
-                  <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--k-violet-border)]/40 bg-[var(--k-violet-soft)] font-mono text-[11px] font-semibold text-[var(--k-violet)]">
+                  <span className="sr-only">Account menu for </span>
+                  <span
+                    aria-hidden="true"
+                    className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--k-violet-border)]/40 bg-[var(--k-violet-soft)] font-mono text-[11px] font-semibold text-[var(--k-violet)]"
+                  >
                     {userInitials}
                   </span>
-                  <span className="hidden max-w-[100px] truncate sm:inline">
-                    {user?.display_name}
+                  <span className="sr-only sm:not-sr-only sm:inline sm:max-w-[100px] sm:truncate">
+                    {user?.display_name ?? "user"}
                   </span>
                 </button>
                 {userMenuOpen && (

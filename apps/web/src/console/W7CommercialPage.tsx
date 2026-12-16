@@ -918,8 +918,8 @@ export function W7CommercialPage() {
     <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-6 p-4 sm:p-6">
       {/* V9 Precision Optical Header */}
       <header className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex min-w-0 items-start gap-3.5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
             <div
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
               aria-hidden="true"
@@ -929,7 +929,7 @@ export function W7CommercialPage() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--k-accent)]">
-                  Wave W7 Commercial
+                  Commercial &amp; Billing
                 </span>
                 {billing?.subscription && (
                   <Badge tone={billingStatusTone(billing.subscription.status)}>
@@ -1040,7 +1040,11 @@ export function W7CommercialPage() {
                         </p>
                       </div>
                     </div>
-                    <Badge tone="neutral">{usage?.overage_status ?? "disabled_off"}</Badge>
+                    <Badge tone="neutral">
+                      {!usage || usage.overage_status === "disabled_off"
+                        ? "Overage Off"
+                        : usage.overage_status}
+                    </Badge>
                   </div>
 
                   {(!usage || usage.overage_status === "disabled_off") && (
@@ -1132,7 +1136,7 @@ export function W7CommercialPage() {
                             id="w7-dodo-heading"
                             className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                           >
-                            Dodo Billing V2 Subscription
+                            Dodo Billing Subscription
                           </h2>
                           <p className="mt-1 break-words text-[12.5px] text-[var(--k-text-secondary)]">
                             Pro ${PRICING_NUMBERS.proMonthlyUsd}/mo or $
@@ -1319,7 +1323,11 @@ export function W7CommercialPage() {
                         No billing v2 invoices recorded yet.
                       </p>
                     ) : (
-                      <div className="mt-3.5 w-full overflow-x-auto rounded-[12px] border border-[var(--k-border)]">
+                      <div
+                        tabIndex={0}
+                        aria-label="Billing v2 invoices table"
+                        className="mt-3.5 w-full overflow-x-auto rounded-[12px] border border-[var(--k-border)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+                      >
                         <table
                           data-testid="w7-invoices-table"
                           className="w-full min-w-[540px] border-collapse text-left text-[13px]"
@@ -2569,7 +2577,11 @@ export function W7CommercialPage() {
                       No referral attributions recorded yet.
                     </p>
                   ) : (
-                    <div className="mt-3.5 w-full overflow-x-auto rounded-[12px] border border-[var(--k-border)]">
+                    <div
+                      tabIndex={0}
+                      aria-label="Referral attributions table"
+                      className="mt-3.5 w-full overflow-x-auto rounded-[12px] border border-[var(--k-border)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
+                    >
                       <table
                         data-testid="w7-referrals-table"
                         className="w-full min-w-[560px] border-collapse text-left text-[13px]"

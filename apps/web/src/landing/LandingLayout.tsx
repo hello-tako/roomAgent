@@ -119,45 +119,54 @@ export function LandingLayout({ children }: { children: ReactNode }) {
     <div className="v8-landing min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
       <header className="sticky top-0 z-[80] isolate border-b border-[var(--k-border)] bg-[var(--k-header-bg)] shadow-[var(--k-shadow-xs)] backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-[1240px] items-center justify-between gap-4 px-4 sm:px-6">
-          <button
-            type="button"
-            onClick={() => go("/")}
+          <Link
+            to="/"
+            aria-label="Kumiro home"
             className="k-btn-compact flex items-center rounded-xl py-1 transition-opacity hover:opacity-90"
           >
             <KumiroWordmark size={28} />
-          </button>
+          </Link>
 
           <nav
             aria-label="Primary navigation"
-            className="hidden items-center gap-1 rounded-full border border-[var(--k-border)] bg-[var(--k-surface-glass)] p-1 shadow-[var(--k-shadow-xs)] md:flex"
+            className="hidden items-center gap-1 rounded-full border border-[var(--k-border)] bg-[var(--k-surface-glass)] p-1 shadow-[var(--k-shadow-xs)] lg:flex"
           >
             {navLinks.map((item) => {
               const active = item.isStory
                 ? location.pathname === "/" && location.hash === "#story"
                 : location.pathname === item.to ||
                   (item.to === "/docs" && location.pathname.startsWith("/docs/"));
-              return (
+              return item.isStory ? (
                 <button
                   key={item.to}
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => (item.isStory ? goProduct() : go(item.to))}
+                  onClick={goProduct}
                   className="k-nav-pill k-btn-compact"
                 >
                   {item.label}
                 </button>
+              ) : (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  aria-current={active ? "page" : undefined}
+                  className="k-nav-pill k-btn-compact"
+                >
+                  {item.label}
+                </Link>
               );
             })}
           </nav>
 
-          <div className="hidden items-center gap-2.5 md:flex">
+          <div className="hidden items-center gap-2.5 lg:flex">
             <LanguageSwitcher compact />
             <span className="h-5 w-px bg-[var(--k-border)]" aria-hidden="true" />
             {signedIn ? (
               <button
                 type="button"
                 onClick={() => go(CONSOLE_URL)}
-                className="k-btn-primary k-btn-compact px-4 py-2 text-[13px]"
+                className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
               >
                 {t.nav.openConsole}
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -167,14 +176,14 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                 <button
                   type="button"
                   onClick={() => go(`${CONSOLE_URL}/login`)}
-                  className="k-btn-compact rounded-xl px-3 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  className="k-btn-compact whitespace-nowrap rounded-xl px-3 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
                 >
                   {t.nav.signIn}
                 </button>
                 <button
                   type="button"
                   onClick={() => go(`${CONSOLE_URL}/signup`)}
-                  className="k-btn-primary k-btn-compact px-4 py-2 text-[13px]"
+                  className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
                 >
                   {t.nav.startFree}
                 </button>
@@ -187,7 +196,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             aria-label="Toggle navigation menu"
             aria-expanded={mobileOpen}
             onClick={() => setMobileOpen((v) => !v)}
-            className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] md:hidden"
+            className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] lg:hidden"
           >
             {mobileOpen ? (
               <X className="h-5 w-5" aria-hidden="true" />
@@ -198,7 +207,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
         </div>
 
         {mobileOpen && (
-          <div className="border-t border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-4 shadow-[var(--k-shadow-float)] md:hidden">
+          <div className="border-t border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-4 shadow-[var(--k-shadow-float)] lg:hidden">
             <div className="flex flex-col gap-1.5">
               {navLinks.map((item) =>
                 item.isStory ? (
@@ -279,7 +288,8 @@ export function LandingLayout({ children }: { children: ReactNode }) {
                   to="/support"
                   className="text-[var(--k-text-secondary)] underline decoration-[var(--k-border-strong)] underline-offset-4 transition-colors hover:text-[var(--k-accent)]"
                 >
-                  Support · {SUPPORT_EMAIL}
+                  {locale === "vi" ? "Hỗ trợ" : locale === "ja" ? "サポート" : "Support"} ·{" "}
+                  {SUPPORT_EMAIL}
                 </Link>
               </div>
             </div>

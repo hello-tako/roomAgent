@@ -179,10 +179,10 @@ export function W6DesignSystemPage() {
               {CORE_VECTOR_ICONS.map(({ name, Icon }) => (
                 <div
                   key={name}
-                  className="flex min-w-0 flex-col items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3 text-center shadow-[var(--k-shadow-xs)]"
+                  className="flex min-w-0 flex-col items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-1.5 py-3 text-center shadow-[var(--k-shadow-xs)]"
                 >
                   <Icon size={22} className="text-[var(--k-accent)]" />
-                  <span className="max-w-full truncate font-mono text-[10.5px] text-[var(--k-text-secondary)]">
+                  <span className="max-w-full truncate font-mono text-[9.5px] tracking-tight text-[var(--k-text-secondary)]">
                     {name}
                   </span>
                 </div>
@@ -253,8 +253,10 @@ export function W6DesignSystemPage() {
                 Code &amp; Telemetry · Geist Mono Variable
               </div>
               <pre
+                tabIndex={0}
+                aria-label="Design token usage example"
                 translate="no"
-                className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--k-accent)]"
+                className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--k-accent)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
               >
                 <code translate="no" className="notranslate">
                   room_join --lease src/console/W6DesignSystemPage.tsx
@@ -408,7 +410,7 @@ export function W6DesignSystemPage() {
                     }`}
                   >
                     <span className="truncate">{item.label}</span>
-                    <span className="font-mono text-[11px] opacity-80">{item.state}</span>
+                    <span className="font-mono text-[11px]">{item.state}</span>
                   </button>
                 );
               })}

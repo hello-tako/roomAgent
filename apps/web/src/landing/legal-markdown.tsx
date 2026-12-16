@@ -164,7 +164,9 @@ export function LegalMarkdown({ source }: { source: string }) {
           return (
             <div
               key={i}
-              className="my-6 overflow-x-auto rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)]"
+              tabIndex={0}
+              aria-label="Reference table"
+              className="my-6 overflow-x-auto rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
             >
               <table className="w-full min-w-[460px] border-collapse text-left text-[13.5px] leading-relaxed">
                 <thead>

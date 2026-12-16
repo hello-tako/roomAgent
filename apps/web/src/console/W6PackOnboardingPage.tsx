@@ -424,7 +424,7 @@ export function W6PackOnboardingPage() {
       <header className="min-w-0 space-y-2">
         <div className="inline-flex items-center gap-2 rounded-full border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1 text-[11.5px] font-medium text-[var(--k-accent)]">
           <ConvergenceRoomIcon size={14} />
-          <span className="font-mono uppercase tracking-wider">Onboarding v2</span>
+          <span className="font-mono uppercase tracking-wider">Workspace Setup</span>
         </div>
         <h1 className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)] break-words">
           {w6.onboarding.title}
@@ -471,7 +471,7 @@ export function W6PackOnboardingPage() {
                 >
                   {done ? <Check className="h-3 w-3" /> : s.num}
                 </span>
-                <span className="truncate">{s.title}</span>
+                <span className="truncate">{s.title.replace(/^\d+\.\s*/, "")}</span>
               </button>
             );
           })}

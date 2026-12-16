@@ -200,7 +200,7 @@ export function W8DocsHubPage() {
                       >
                         {String(idx + 1).padStart(2, "0")}
                       </span>
-                      <span className="truncate">{sec.navLabel}</span>
+                      <span className="truncate">{sec.navLabel.replace(/^\d+\.\s*/, "")}</span>
                     </a>
                   );
                 })}
@@ -486,8 +486,10 @@ export function W8DocsHubPage() {
 
                                   <div className="k-terminal-body">
                                     <pre
+                                      tabIndex={0}
+                                      aria-label={item.code.label || item.title}
                                       translate="no"
-                                      className="notranslate m-0 max-w-full overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-text)]"
+                                      className="notranslate m-0 max-w-full overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
                                     >
                                       <code>{item.code.code}</code>
                                     </pre>
