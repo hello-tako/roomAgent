@@ -19,12 +19,14 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Plug,
   Plus,
   Rocket,
   ScrollText,
   Search,
   Settings,
   ShieldCheck,
+  Store,
   Sun,
   X,
 } from "lucide-react";
@@ -61,6 +63,8 @@ import {
   CONSOLE_URL,
   isW4GalleryEnabled,
   isW4PacksEnabled,
+  isW5IntegrationsEnabled,
+  isW5MarketplaceEnabled,
   isW6ConsoleV2Enabled,
   isW6PackOnboardingEnabled,
   isW6PwaPushEnabled,
@@ -379,6 +383,26 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             to: `${CONSOLE_URL}/packs`,
             matchPrefix: `${CONSOLE_URL}/packs`,
             icon: Package,
+          },
+        ]
+      : []),
+    ...(isW5IntegrationsEnabled()
+      ? [
+          {
+            label: t.w5.navIntegrations,
+            to: `${CONSOLE_URL}/integrations`,
+            matchPrefix: `${CONSOLE_URL}/integrations`,
+            icon: Plug,
+          },
+        ]
+      : []),
+    ...(isW5MarketplaceEnabled()
+      ? [
+          {
+            label: t.w5.navMarketplace,
+            to: `${CONSOLE_URL}/marketplace`,
+            matchPrefix: `${CONSOLE_URL}/marketplace`,
+            icon: Store,
           },
         ]
       : []),

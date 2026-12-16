@@ -35,6 +35,8 @@ import {
   readFixtureReplay,
   storeFixtureReplay,
 } from "./product-fixture";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -1156,6 +1158,21 @@ async function postMessage(c: Ctx): Promise<Response> {
       const status =
         posted.reason === "TENANT_BOUNDARY" ? 404 : posted.reason === "INVALID_INPUT" ? 400 : 403;
       return failure(status, posted.reason, "Message was rejected.");
+    }
+    if (!posted.duplicate && isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      const fanout = dispatchW5PublicApiWebhooks(c.env, actor.orgId, "room.message", {
+        event_id: posted.event.event_id,
+        room_id: roomId,
+        seq: posted.event.seq,
+        actor_type: "human",
+        actor_id: actor.human.userId,
+        text,
+      }).catch(() => 0);
+      try {
+        c.executionCtx.waitUntil(fanout);
+      } catch {
+        await fanout;
+      }
     }
     return {
       status: posted.duplicate ? 200 : 201,

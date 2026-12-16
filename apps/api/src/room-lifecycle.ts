@@ -343,6 +343,21 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
           `DELETE FROM w4_agency_clients WHERE org_id=? AND workspace_room_id=? ${purgeGuard}`,
         ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
         env.DB.prepare(
+          `DELETE FROM w5_chat_connector_events WHERE org_id=? AND connector_id IN (SELECT id FROM w5_chat_connectors WHERE org_id=? AND room_id=?) ${purgeGuard}`,
+        ).bind(orgId, orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w5_chat_connectors WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w5_tool_sync_deliveries WHERE org_id=? AND connector_id IN (SELECT id FROM w5_tool_connectors WHERE org_id=? AND room_id=?) ${purgeGuard}`,
+        ).bind(orgId, orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w5_tool_connectors WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
+          `DELETE FROM w5_marketplace_installs WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, cutoff),
+        env.DB.prepare(
           "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
         ).bind(orgId, roomId, cutoff),
       ]);

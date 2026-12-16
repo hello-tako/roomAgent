@@ -7,6 +7,9 @@ import {
   mapPresenceJson,
   parseSseCursor,
 } from "./sse-stream";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { isV7GatewayEnabled } from "./v7-flag";
+import { buildPublicOpenApiDocument, dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -314,12 +317,47 @@ async function readJsonObj(c: Ctx): Promise<Record<string, unknown> | null> {
 
 export function registerV1RestRoutes(app: ApiApp): void {
   app.get("/v1/openapi.json", (c) => {
+    const w5Enabled = isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED");
+    const v7Enabled = isV7GatewayEnabled(c.env);
+    if (!w5Enabled && !v7Enabled) {
+      return c.json(
+        {
+          error: {
+            code: "FEATURE_DISABLED",
+            message: "Feature is disabled.",
+            request_id: c.get("requestId"),
+          },
+        },
+        404,
+      );
+    }
     const url = new URL(c.req.url);
-    return c.json(buildOpenApiSpec(`${url.protocol}//${url.host}`));
+    const baseUrl = `${url.protocol}//${url.host}`;
+    if (w5Enabled && !v7Enabled) {
+      return c.json(buildPublicOpenApiDocument(baseUrl));
+    }
+    if (w5Enabled && v7Enabled) {
+      const w5Doc = buildPublicOpenApiDocument(baseUrl);
+      const v7Doc = buildOpenApiSpec(baseUrl);
+      return c.json({
+        ...w5Doc,
+        paths: {
+          ...(v7Doc.paths as Record<string, unknown>),
+          ...(w5Doc.paths as Record<string, unknown>),
+        },
+      });
+    }
+    return c.json(buildOpenApiSpec(baseUrl));
   });
 
   app.get("/v1/me", async (c) => {
-    const principal = await resolveGatewayPrincipal(c.env, c.req.header("authorization"));
+    const principal = await resolveGatewayPrincipal(
+      c.env,
+      c.req.header("authorization"),
+      undefined,
+      undefined,
+      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
+    );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
     return c.json({
       org_id: principal.orgId,
@@ -339,6 +377,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       c.req.header("authorization"),
       undefined,
       "room.read",
+      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
@@ -374,6 +413,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       c.req.header("authorization"),
       undefined,
       "room.read",
+      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
@@ -387,6 +427,62 @@ export function registerV1RestRoutes(app: ApiApp): void {
     }
     const rawLimit = Number(c.req.query("limit") ?? "50");
     const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 100 ? rawLimit : 50;
+    const rawAfterSeq = c.req.query("after_seq") ?? c.req.query("afterSeq");
+
+    if (rawAfterSeq !== undefined) {
+      if (!/^\d+$/.test(rawAfterSeq.trim())) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "after_seq must be a non-negative integer.",
+              request_id: requestId,
+            },
+          },
+          400,
+        );
+      }
+      const afterSeq = Number(rawAfterSeq.trim());
+      if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "after_seq must be a non-negative integer.",
+              request_id: requestId,
+            },
+          },
+          400,
+        );
+      }
+      const sinceLog = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).eventsSince({
+        orgId: principal.orgId,
+        roomId,
+        actorType: principal.actorType,
+        actorId: principal.actorId,
+        afterSeq,
+      });
+      if (sinceLog.decision !== "ALLOW") {
+        if (sinceLog.reason === "INVALID_SEQUENCE" && afterSeq > sinceLog.seq) {
+          return c.json({ room_id: roomId, events: [] });
+        }
+        return c.json(
+          {
+            error: {
+              code: sinceLog.reason,
+              message: "Room history was rejected.",
+              request_id: requestId,
+            },
+          },
+          sinceLog.reason === "TENANT_BOUNDARY"
+            ? 404
+            : sinceLog.reason === "RESYNC_REQUIRED"
+              ? 409
+              : 403,
+        );
+      }
+      return c.json({ room_id: roomId, events: sinceLog.events.slice(0, limit) });
+    }
 
     const log = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).history({
       orgId: principal.orgId,
@@ -413,6 +509,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       c.req.header("authorization"),
       undefined,
       "room.message.send",
+      { allowWhenV7Disabled: isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
@@ -476,6 +573,21 @@ export function registerV1RestRoutes(app: ApiApp): void {
         { error: { code: posted.reason, message: "Message was rejected.", request_id: requestId } },
         posted.reason === "TENANT_BOUNDARY" ? 404 : 403,
       );
+    }
+    if (!posted.duplicate && isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      const fanout = dispatchW5PublicApiWebhooks(c.env, principal.orgId, "room.message", {
+        event_id: posted.event.event_id,
+        room_id: roomId,
+        seq: posted.event.seq,
+        actor_type: principal.actorType,
+        actor_id: principal.actorId,
+        text,
+      }).catch(() => 0);
+      try {
+        c.executionCtx.waitUntil(fanout);
+      } catch {
+        await fanout;
+      }
     }
     return c.json(
       {

@@ -68,8 +68,9 @@ export async function resolveGatewayPrincipal(
   authorization: string | undefined,
   requestedOrgId?: string,
   requiredScope?: string,
+  options?: { allowWhenV7Disabled?: boolean },
 ): Promise<GatewayPrincipal | GatewayDeny> {
-  if (!isV7GatewayEnabled(env)) {
+  if (!options?.allowWhenV7Disabled && !isV7GatewayEnabled(env)) {
     return { decision: "DENY", reason: "FEATURE_DISABLED" };
   }
   const raw = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";

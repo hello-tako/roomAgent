@@ -693,5 +693,46 @@ class W4PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class W5PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w5_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w5 = [m for m in MIGRATIONS if int(m.name[:4]) <= 89]
+            w5 = [m for m in MIGRATIONS if 90 <= int(m.name[:4]) <= 99]
+            self.assertEqual(len(w5), 10)
+            historical = [m for m in pre_w5 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w5 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w5', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w5)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w5_chat_connectors VALUES "
+                "('cc_w5_1', 'org_existing', 'room_existing', 'emp_existing', 'slack', 'C12345', 'enc:v1:mock', '****', 'allowlist', '[\"U999\"]', 'active', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_tool_connectors VALUES "
+                    "('tc_w5_bad', 'org_existing', 'room_existing', 'figma', 'read_write', 'fig-1', 'enc:v1:mock', '****', '{}', 'active', 'usr_existing', 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w5_marketplace_listings VALUES "
+                    "('ml_w5_1', 'org_existing', 'usr_existing', 'slug-w5', 'pack', 'Pack', 'Summary', '1.0.0', '{}', 'pending', NULL, NULL, 0, 0, 0, 0, 0, 'now', 'now')"
+                )
+                db.execute(
+                    "INSERT INTO w5_marketplace_reviews VALUES "
+                    "('mr_bad', 'ml_w5_1', 'org_existing', 'usr_existing', 6, 'too high', 'now', 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

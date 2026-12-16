@@ -31,7 +31,9 @@ import {
   recordPushDeadLetter,
 } from "../push-queue";
 import { DeliveryInProgress } from "../room-approvals";
+import { isUltraFlagEnabled } from "../ultra-flags";
 import { isV7GatewayEnabled } from "../v7-flag";
+import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
 
@@ -113,6 +115,19 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
     if (event.type === "task.completed" && event.room_id)
       await notifyRoom(env.DB, event.org_id, event.room_id, "completed", event.event_id);
     await enqueueDomainPushJobs(env, event);
+  }
+  if (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED")) {
+    await dispatchW5PublicApiWebhooks(env, event.org_id, event.type, {
+      event_id: event.event_id,
+      room_id: event.room_id,
+      actor_type: event.actor_type,
+      actor_id: event.actor_id,
+      subject_type: event.subject_type,
+      subject_id: event.subject_id,
+      seq: event.seq,
+      occurred_at: event.occurred_at,
+      payload: event.payload,
+    });
   }
 }
 

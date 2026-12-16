@@ -356,6 +356,46 @@
     {
       "name": "0089_w4_reserved_slot.sql",
       "sha256": "f9797332cf112e5a0d3aff15146f90ea1c43490506ca36f5eb99b8f32c1a4aa1"
+    },
+    {
+      "name": "0090_w5_chat_connectors.sql",
+      "sha256": "85d7fe57fef35328907758d75b9b0c0aaeefd3a451d3b67a585bdb6e92cf36ba"
+    },
+    {
+      "name": "0091_w5_chat_connector_events.sql",
+      "sha256": "c6a69f2a22d33ce70a967ab5ced0d62ee797b5bb21d18403157834fcd2addf90"
+    },
+    {
+      "name": "0092_w5_tool_connectors.sql",
+      "sha256": "e59c2be38a3d89c1a63b2b4f750775203399997faa665ad9f2acb054ab233b07"
+    },
+    {
+      "name": "0093_w5_tool_sync_deliveries.sql",
+      "sha256": "83bd3e7eaadb61a84d003e6b3960a5b6fe12b0e4313841681355c3cf82fb9d3a"
+    },
+    {
+      "name": "0094_w5_public_api_clients.sql",
+      "sha256": "d82ead0fbc8e0f9989d6261b53d352c10c8ff99d28afc172d8b3e312bf4a7caa"
+    },
+    {
+      "name": "0095_w5_marketplace_listings.sql",
+      "sha256": "f49d6c5ea51212e91eeafc33573d055606c9d12834b8cb10b7971a93dddac7cb"
+    },
+    {
+      "name": "0096_w5_marketplace_reviews.sql",
+      "sha256": "f183ac052d84542216d8c307bf43774a072e520d6e6a2372d4df3b40b5526196"
+    },
+    {
+      "name": "0097_w5_marketplace_installs.sql",
+      "sha256": "2f6e92d4ee5940f78497f849a305504e5fff027aa36ec1f3775dd77d57e32013"
+    },
+    {
+      "name": "0098_w5_indexes.sql",
+      "sha256": "1e25268222d308427fb8dd8109862190691fc12e9da1bcec6d9ac5797d6058a4"
+    },
+    {
+      "name": "0099_w5_reserved_slot.sql",
+      "sha256": "71f5147dfaa237940c5f22313a93403c926bcebc6b63bbe4e455d2d29557753f"
     }
   ]
 }
