@@ -3,6 +3,7 @@ import type { Context, Hono, MiddlewareHandler } from "hono";
 import { randomHex } from "./gateway-auth";
 import { securityHeaders } from "./http-guard";
 import { verifyPlatformAdmin } from "./platform-admin";
+import type { AnalyticsEngineDataset } from "./telemetry";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import {
   assertSafeWebhookUrl,
@@ -273,7 +274,15 @@ export function registerW1ObservabilityRoutes(app: ApiApp): void {
     const avgLatencyMs =
       totalRequests > 0 ? Math.round((totalLatencyMs / totalRequests) * 100) / 100 : 0;
 
+    const waeBinding = (c.env as Env & { METRICS?: AnalyticsEngineDataset }).METRICS;
+    const telemetryBackend =
+      isUltraFlagEnabled(c.env, "V9_EDGE_PERF_ENABLED") &&
+      typeof waeBinding?.writeDataPoint === "function"
+        ? "analytics_engine"
+        : "d1";
+
     return c.json({
+      telemetry_backend: telemetryBackend,
       total_requests: totalRequests,
       errors_5xx: errors5xx,
       do_busy: doBusy,

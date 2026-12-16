@@ -4,7 +4,12 @@ import { buildOutboundRequest } from "./chat-bridges";
 import { readJsonObj } from "./push-queue";
 import { roomAccess, type ApiApp } from "./room-access";
 import { isV7GatewayEnabled } from "./v7-flag";
-import { fetchWithTimeout, protectSigningSecret, revealSigningSecret } from "./webhooks-route";
+import {
+  fetchWithTimeout,
+  protectSigningSecret,
+  revealSigningSecret,
+  WebhookKeyMissingError,
+} from "./webhooks-route";
 
 const messages = {
   approval: "Approval requested",
@@ -155,7 +160,14 @@ export function registerRoomNotifications(app: ApiApp) {
           if (!config) return c.json({ error: { code: "PUSH_UNAVAILABLE" } }, 503);
           const raw = decode(value.keys.p256dh);
           if (raw[0] !== 4 || !(await importPeer(raw).catch(() => null))) return invalid();
-          target = await protectSigningSecret(c.env, JSON.stringify(value));
+          try {
+            target = await protectSigningSecret(c.env, JSON.stringify(value));
+          } catch (err) {
+            if (err instanceof WebhookKeyMissingError) {
+              return c.json({ error: { code: "WEBHOOK_ENCRYPTION_KEY_MISSING" } }, 503);
+            }
+            throw err;
+          }
         }
         writes.push(
           db

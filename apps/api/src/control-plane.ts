@@ -7,8 +7,8 @@ import {
   resolveEntitlement,
 } from "./entitlements";
 import { isUltraFlagEnabled } from "./ultra-flags";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation, resolveW7HistoryDays } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import {
   enforceW7RoomRbacIfEnabled,
   resolveW7HumanRole,
@@ -44,6 +44,7 @@ import {
   storeFixtureReplay,
 } from "./product-fixture";
 import { dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
+import { provisionStarterAgentBinding, registerV9StarterAgentRoutes } from "./v9-starter-agent";
 
 const W7_REPO_LIMITS: Record<string, number | null> = {
   free: 1,
@@ -55,7 +56,7 @@ const W7_REPO_LIMITS: Record<string, number | null> = {
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -243,6 +244,7 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/approvals", (c) => approvals(c));
   app.get("/orgs/:orgId/workflows", (c) => workflows(c));
   app.get("/orgs/:orgId/audit", (c) => audit(c));
+  registerV9StarterAgentRoutes(app);
 }
 
 async function fixture(c: Ctx): Promise<Response> {
@@ -545,6 +547,8 @@ async function createEmployee(c: Ctx): Promise<Response> {
           },
         };
       }
+    } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
     try {
       const store = new FoundationStore(c.env.DB);
@@ -1112,9 +1116,15 @@ async function createRoom(c: Ctx): Promise<Response> {
     return jsonError(c, 403, w7Rbac.reason, "Role is not permitted to create rooms.");
   }
   return mutate(c, actor.human.userId, "room.create", async () => {
-    const body = await readBody(c, ["name", "department_id"]);
+    const body = await readBody(c, ["name", "department_id"], ["activate_starter_agent"]);
     if (!body.ok) {
       return body.failure;
+    }
+    if (
+      body.value.activate_starter_agent !== undefined &&
+      typeof body.value.activate_starter_agent !== "boolean"
+    ) {
+      return failure(400, "INVALID_INPUT", "activate_starter_agent must be a boolean.");
     }
     const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
     if (useW7Entitlements) {
@@ -1136,6 +1146,9 @@ async function createRoom(c: Ctx): Promise<Response> {
         };
       }
     } else {
+      if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
       const roomLimit = await checkResourceLimit(c.env, actor.orgId, "rooms");
       if (roomLimit) return { status: 402, body: denialBody(c.get("requestId"), roomLimit) };
     }
@@ -1172,6 +1185,35 @@ async function createRoom(c: Ctx): Promise<Response> {
               }),
             };
           }
+        }
+      }
+      if (
+        body.value.activate_starter_agent === true &&
+        isUltraFlagEnabled(c.env, "V9_STARTER_AGENT_ENABLED")
+      ) {
+        const starter = await provisionStarterAgentBinding(c.env, {
+          orgId: actor.orgId,
+          roomId: created.id,
+          activatedBy: actor.human.userId,
+        });
+        if (starter.ok) {
+          return {
+            status: 201,
+            body: {
+              id: created.id,
+              name: created.name,
+              department_id: created.departmentId,
+              starter_agent: {
+                employee_id: starter.employee_id,
+                starter_slug: starter.starter_slug,
+                status: starter.status,
+                monthly_free_runs_limit: starter.monthly_free_runs_limit,
+                used_runs: starter.used_runs,
+                remaining_runs: starter.remaining_runs,
+                plan_tier: starter.plan_tier,
+              },
+            },
+          };
         }
       }
       return {
@@ -1593,6 +1635,8 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
             },
           };
         }
+      } else if (!taskId && (await isW7OrgAbuseLocked(c.env.DB, actor.orgId))) {
+        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
       const expectedHandoff = body.value.expected_handoff;
       if (expectedHandoff !== undefined && actor.actorType !== "human")
@@ -2044,11 +2088,11 @@ async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory):
     )
       .bind(actor.orgId, repoFullName)
       .first();
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    }
     const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
     if (useW7Entitlements) {
-      if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
-        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
-      }
       if (!already) {
         const w7PlanEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "history_days");
         if (!w7PlanEval.allow) {

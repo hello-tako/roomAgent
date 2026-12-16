@@ -9,6 +9,7 @@ import {
   sha256Hex,
   type TaskCommandName,
 } from "@ai-company/domain";
+import { isValidMessageDeltaData } from "../../../packages/domain/src/agent-protocol";
 import type { OrganizationDO } from "@ai-company/organization";
 import { ArtifactError } from "./artifact-draft";
 import {
@@ -55,6 +56,7 @@ interface RoomEnv {
   TASK: DurableObjectNamespace<TaskDO>;
   AGENT_DELIVERY?: Queue;
   V7_GATEWAY_ENABLED?: string;
+  V9_STREAMING_ENABLED?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -2312,6 +2314,24 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const currentAttachment = readSocketAttachment(ws);
+    if (
+      currentAttachment?.authenticated &&
+      typeof currentAttachment.expiresAt === "number" &&
+      Date.now() >= currentAttachment.expiresAt
+    ) {
+      this.send(
+        ws,
+        envelope("session.revoked", createId("evt"), this.seq(), { reason: "SESSION_EXPIRED" }),
+      );
+      try {
+        ws.close(4401, "session.expired");
+      } catch {
+        // Socket already closed.
+      }
+      await this.refreshAuthAlarm(ws);
+      return;
+    }
     if (typeof message !== "string") {
       this.send(ws, this.errorEnvelope("INVALID_INPUT", "Message is not valid."));
       return;
@@ -2448,26 +2468,44 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(
+    ws: WebSocket,
+    _code?: number,
+    _reason?: string,
+    _wasClean?: boolean,
+  ): Promise<void> {
     const attachment = readAttachment(ws);
     if (!attachment) {
-      await this.refreshAuthAlarm();
+      await this.refreshAuthAlarm(ws);
       return;
     }
-    const stillOpen = this.socketsFor(attachment.employeeId).some((socket) => socket !== ws);
+    const stillOpen = this.socketsFor(attachment.employeeId).some(
+      (socket) =>
+        socket !== ws &&
+        socket.readyState !== WebSocket.CLOSING &&
+        socket.readyState !== WebSocket.CLOSED,
+    );
     if (stillOpen) {
+      await this.refreshAuthAlarm(ws);
       return;
     }
     const bound = this.bound();
     if (!bound || !(await this.roomExists(bound))) {
+      await this.refreshAuthAlarm(ws);
       return;
     }
     await this.changePresence(bound, attachment.employeeId, "offline");
+    await this.refreshAuthAlarm(ws);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     console.log(JSON.stringify({ level: "error", name: "WebSocketError" }));
-    ws.close(1011, "error");
+    try {
+      ws.close(1011, "error");
+    } catch {
+      // Socket may already be closed.
+    }
+    await this.webSocketClose(ws, 1011, "error", false);
   }
 
   private async hello(
@@ -2883,8 +2921,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
         duplicate: true,
       };
     }
-    await this.project(input.orgId, input.roomId, applied);
-    this.broadcast(applied.envelope);
+    if ((this.env as { V9_STREAMING_ENABLED?: string }).V9_STREAMING_ENABLED === "1") {
+      this.broadcast(applied.envelope);
+      await this.project(input.orgId, input.roomId, applied);
+    } else {
+      await this.project(input.orgId, input.roomId, applied);
+      this.broadcast(applied.envelope);
+    }
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
   }
 
@@ -3601,17 +3644,48 @@ export class RoomDO extends DurableObject<RoomEnv> {
     const slaMs = this.readSlaConfig().seenSlaSeconds * 1000;
     const at = new Date(nowMs).toISOString();
     const sql = `INSERT OR IGNORE INTO message_deliveries (seq, event_id, employee_id, status, detail, sla_deadline_ms, updated_at) VALUES (?, ?, ?, 'delivered', NULL, ?, ?)`;
-    for (const empId of targets) {
-      const mode = modeMap.get(empId) ?? "stream";
-      const state = presMap.get(empId) ?? "offline";
-      const trackSla = mode !== "manual" && mode !== "hosted_runner" && state !== "offline";
-      const deadlineMs = trackSla ? nowMs + slaMs : 0;
-      const deadlineAt = trackSla ? new Date(deadlineMs).toISOString() : null;
-      this.ctx.storage.sql.exec(sql, event.seq, event.event_id, empId, deadlineMs, at);
-      this.emitDelivery(event.seq, event.event_id, empId, "delivered", {
-        sla_deadline_at: deadlineAt,
-        at,
+    const batchRecipients: Array<{
+      employee_id: string;
+      status: "delivered";
+      sla_deadline_at: string | null;
+    }> = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const empId of targets) {
+        const mode = modeMap.get(empId) ?? "stream";
+        const state = presMap.get(empId) ?? "offline";
+        const trackSla = mode !== "manual" && mode !== "hosted_runner" && state !== "offline";
+        const deadlineMs = trackSla ? nowMs + slaMs : 0;
+        const deadlineAt = trackSla ? new Date(deadlineMs).toISOString() : null;
+        this.ctx.storage.sql.exec(sql, event.seq, event.event_id, empId, deadlineMs, at);
+        batchRecipients.push({
+          employee_id: empId,
+          status: "delivered",
+          sla_deadline_at: deadlineAt,
+        });
+      }
+    });
+    if ((this.env as { V9_STREAMING_ENABLED?: string }).V9_STREAMING_ENABLED === "1") {
+      this.broadcastRaw({
+        v: 1,
+        type: "deliveries.batch_created",
+        seq: event.seq,
+        event_id: event.event_id,
+        ts: at,
+        data: {
+          room_id: roomId,
+          target_seq: event.seq,
+          target_event_id: event.event_id,
+          status: "delivered",
+          recipients: batchRecipients,
+        },
       });
+    } else {
+      for (const recipient of batchRecipients) {
+        this.emitDelivery(event.seq, event.event_id, recipient.employee_id, "delivered", {
+          sla_deadline_at: recipient.sla_deadline_at,
+          at,
+        });
+      }
     }
     await this.refreshAuthAlarm();
   }
@@ -3634,45 +3708,85 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return;
     }
     try {
-      if (body.trim().length > 0) {
-        const bridges = await this.env.DB.prepare(
-          `SELECT id, employee_id FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND status = 'active' LIMIT 20`,
-        )
-          .bind(orgId, roomId)
-          .all<{ id: string; employee_id: string }>();
-        for (const b of bridges.results ?? []) {
-          if (actorType === "employee" && b.employee_id === actorId) continue;
-          if (options?.sourceBridgeId && b.id === options.sourceBridgeId) continue;
-          await this.env.AGENT_DELIVERY.send({
-            kind: "v7_chat_bridge_outbound",
-            org_id: orgId,
-            room_id: roomId,
-            bridge_id: b.id,
-            employee_id: b.employee_id,
-            seq,
-            event_id: eventId,
-            actor_type: actorType,
-            actor_id: actorId,
-            body: body.slice(0, 1800),
-            attempt: 1,
-          });
+      const wantBridges = body.trim().length > 0;
+      const wantWakes = options?.allowAgentWakes !== false && targets.length > 0;
+      if (!wantBridges && !wantWakes) {
+        return;
+      }
+
+      const targetChunks: string[][] = [];
+      if (wantWakes) {
+        for (let i = 0; i < targets.length; i += 90) {
+          targetChunks.push(targets.slice(i, i + 90));
         }
       }
-      if (options?.allowAgentWakes === false || targets.length === 0) return;
-      const ph = targets.map(() => "?").join(",");
-      const pushRows = await this.env.DB.prepare(
-        `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
-      )
-        .bind(orgId, ...targets)
-        .all<{ id: string; employee_id: string }>();
-      for (const t of pushRows.results ?? []) {
-        const deliveryId = `whd_${(await sha256Hex(`${eventId}:${t.id}`)).slice(0, 24)}`;
-        await this.env.AGENT_DELIVERY.send({
+
+      const [bridgesRes, pushChunks, runnerChunks] = await Promise.all([
+        wantBridges
+          ? this.env.DB.prepare(
+              `SELECT id, employee_id FROM chat_app_bridges WHERE org_id = ? AND room_id = ? AND status = 'active' LIMIT 20`,
+            )
+              .bind(orgId, roomId)
+              .all<{ id: string; employee_id: string }>()
+          : Promise.resolve({ results: [] as Array<{ id: string; employee_id: string }> }),
+        wantWakes
+          ? Promise.all(
+              targetChunks.map((chunk) => {
+                const ph = chunk.map(() => "?").join(",");
+                return this.env.DB.prepare(
+                  `SELECT id, employee_id FROM agent_push_targets WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+                )
+                  .bind(orgId, ...chunk)
+                  .all<{ id: string; employee_id: string }>();
+              }),
+            )
+          : Promise.resolve([] as Array<{ results?: Array<{ id: string; employee_id: string }> }>),
+        wantWakes
+          ? Promise.all(
+              targetChunks.map((chunk) => {
+                const ph = chunk.map(() => "?").join(",");
+                return this.env.DB.prepare(
+                  `SELECT employee_id FROM hosted_agent_runners WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
+                )
+                  .bind(orgId, ...chunk)
+                  .all<{ employee_id: string }>();
+              }),
+            )
+          : Promise.resolve([] as Array<{ results?: Array<{ employee_id: string }> }>),
+      ]);
+
+      const jobs: unknown[] = [];
+
+      for (const b of bridgesRes.results ?? []) {
+        if (actorType === "employee" && b.employee_id === actorId) continue;
+        if (options?.sourceBridgeId && b.id === options.sourceBridgeId) continue;
+        jobs.push({
+          kind: "v7_chat_bridge_outbound",
+          org_id: orgId,
+          room_id: roomId,
+          bridge_id: b.id,
+          employee_id: b.employee_id,
+          seq,
+          event_id: eventId,
+          actor_type: actorType,
+          actor_id: actorId,
+          body: body.slice(0, 1800),
+          attempt: 1,
+        });
+      }
+
+      const pushRows = pushChunks.flatMap((res) => res.results ?? []);
+      const pushDeliveryIds = await Promise.all(
+        pushRows.map(async (t) => `whd_${(await sha256Hex(`${eventId}:${t.id}`)).slice(0, 24)}`),
+      );
+      for (let idx = 0; idx < pushRows.length; idx += 1) {
+        const t = pushRows[idx]!;
+        jobs.push({
           kind: "v7_push_delivery",
           job_kind: "agent_push",
           org_id: orgId,
           target_id: t.id,
-          delivery_id: deliveryId,
+          delivery_id: pushDeliveryIds[idx]!,
           event_id: eventId,
           event_type: "room.message.created",
           room_id: roomId,
@@ -3688,13 +3802,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
           attempt: 1,
         });
       }
-      const runners = await this.env.DB.prepare(
-        `SELECT employee_id FROM hosted_agent_runners WHERE org_id = ? AND status = 'active' AND employee_id IN (${ph})`,
-      )
-        .bind(orgId, ...targets)
-        .all<{ employee_id: string }>();
-      for (const r of runners.results ?? []) {
-        await this.env.AGENT_DELIVERY.send({
+
+      for (const r of runnerChunks.flatMap((res) => res.results ?? [])) {
+        jobs.push({
           kind: "v7_hosted_runner",
           org_id: orgId,
           room_id: roomId,
@@ -3706,6 +3816,21 @@ export class RoomDO extends DurableObject<RoomEnv> {
           body: body.slice(0, 1500),
           attempt: 1,
         });
+      }
+
+      if (jobs.length === 0) return;
+
+      const queue = this.env.AGENT_DELIVERY;
+      const hasSendBatch = typeof (queue as { sendBatch?: unknown }).sendBatch === "function";
+      for (let i = 0; i < jobs.length; i += 100) {
+        const chunk = jobs.slice(i, i + 100);
+        if (hasSendBatch) {
+          await queue.sendBatch(chunk.map((msg) => ({ body: msg })));
+        } else {
+          for (const msg of chunk) {
+            await queue.send(msg);
+          }
+        }
       }
     } catch {
       // Queue / migration table may be absent in isolated legacy DO unit tests.
@@ -4010,7 +4135,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
 
   private broadcast(event: RoomEnvelope, except?: WebSocket): void {
     this.notifyWaiters();
-    const text = JSON.stringify(event);
+    this.broadcastRaw(event, except);
+  }
+
+  private broadcastRaw(frame: unknown, except?: WebSocket): void {
+    const text = JSON.stringify(frame);
     const now = Date.now();
     for (const socket of this.ctx.getWebSockets()) {
       const active = readAttachment(socket) ?? readHumanAttachment(socket);
@@ -4039,6 +4168,48 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
     }
+  }
+
+  async streamMessageDelta(input: {
+    orgId: string;
+    roomId: string;
+    streamId: string;
+    triggerSeq: number;
+    employeeId: string;
+    delta: string;
+    chunkIndex: number;
+    done?: boolean;
+  }): Promise<{ ok: boolean }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { ok: false };
+    }
+    if (typeof input.delta !== "string" || input.delta.length > 16_384) {
+      return { ok: false };
+    }
+    const data = {
+      room_id: input.roomId,
+      stream_id: input.streamId,
+      trigger_seq: input.triggerSeq,
+      actor_type: "employee" as const,
+      actor_id: input.employeeId,
+      delta: redactSecrets(input.delta),
+      chunk_index: input.chunkIndex,
+      done: Boolean(input.done),
+    };
+    if (!isValidMessageDeltaData(data)) {
+      return { ok: false };
+    }
+    if (data.delta.length === 0 && !data.done) {
+      return { ok: true };
+    }
+    this.broadcastRaw({
+      v: 1,
+      type: "message.delta",
+      ts: new Date().toISOString(),
+      data,
+    });
+    return { ok: true };
   }
 
   private send(ws: WebSocket, event: RoomEnvelope): void {
@@ -4073,7 +4244,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       .filter((socket) => readAttachment(socket)?.employeeId === employeeId);
   }
 
-  private async refreshAuthAlarm(): Promise<void> {
+  private async refreshAuthAlarm(closingSocket?: WebSocket): Promise<void> {
     const now = Date.now();
     const deadlines: number[] = [];
     try {
@@ -4100,7 +4271,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
           )
           .toArray();
         for (const r of presRows) {
-          if (this.socketsFor(r.employee_id).some((s) => s.readyState === WebSocket.OPEN)) continue;
+          if (
+            this.socketsFor(r.employee_id).some(
+              (s) => s !== closingSocket && s.readyState === WebSocket.OPEN,
+            )
+          ) {
+            continue;
+          }
           const dueAt =
             r.last_heartbeat_at_ms + (r.state === "online" ? IDLE_DECAY_MS : OFFLINE_DECAY_MS);
           deadlines.push(Math.max(now + 1_000, dueAt));
@@ -4110,14 +4287,24 @@ export class RoomDO extends DurableObject<RoomEnv> {
       // Tables may not be initialized prior to first event/ensureSchema.
     }
     for (const socket of this.ctx.getWebSockets()) {
+      if (
+        socket === closingSocket ||
+        socket.readyState === WebSocket.CLOSING ||
+        socket.readyState === WebSocket.CLOSED
+      ) {
+        continue;
+      }
       const attachment = readSocketAttachment(socket);
       if (!attachment) continue;
       if (!attachment.authenticated) {
-        deadlines.push(attachment.authDeadlineAt);
-      } else {
-        deadlines.push(
-          attachment.expiresAt ? Math.min(attachment.expiresAt, now + 60_000) : now + 60_000,
-        );
+        if (Number.isFinite(attachment.authDeadlineAt)) {
+          deadlines.push(attachment.authDeadlineAt);
+        }
+      } else if (
+        typeof attachment.expiresAt === "number" &&
+        Number.isFinite(attachment.expiresAt)
+      ) {
+        deadlines.push(Math.max(now + 100, attachment.expiresAt));
       }
     }
     if (deadlines.length === 0) {
@@ -4157,21 +4344,40 @@ export class RoomDO extends DurableObject<RoomEnv> {
         yjsStateB64: string;
         stateVectorB64: string;
         plainText: string;
+        previousVersion: number | null;
+        previousYjsStateB64: string | null;
       }
     | {
         ok: false;
         reason: string;
       }
   > {
-    const bound = this.bound();
-    if (bound && (bound.orgId !== input.orgId || bound.roomId !== input.roomId)) {
+    if (!isId(input.orgId, "org") || !isId(input.roomId, "room")) {
       return { ok: false, reason: "TENANT_MISMATCH" };
+    }
+    const bound = this.bound();
+    if (bound) {
+      if (bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+        return { ok: false, reason: "TENANT_MISMATCH" };
+      }
+    } else {
+      const metaRow = this.ctx.storage.sql
+        .exec<{ org_id: string; room_id: string }>(`SELECT org_id, room_id FROM meta LIMIT 1`)
+        .toArray()[0];
+      if (metaRow) {
+        if (metaRow.org_id !== input.orgId || metaRow.room_id !== input.roomId) {
+          return { ok: false, reason: "TENANT_MISMATCH" };
+        }
+      } else if (!(await this.roomExists({ orgId: input.orgId, roomId: input.roomId }))) {
+        return { ok: false, reason: "TENANT_MISMATCH" };
+      }
     }
     if (typeof input.docId !== "string" || !input.docId.trim()) {
       return { ok: false, reason: "INVALID_DOC_ID" };
     }
 
     return this.ctx.storage.transactionSync(() => {
+      this.ensureMeta(input.orgId, input.roomId);
       this.ensureW3CrdtTable();
       const existing = this.ctx.storage.sql
         .exec<{ doc_id: string; yjs_state_b64: string; version: number; updated_at: string }>(
@@ -4188,6 +4394,20 @@ export class RoomDO extends DurableObject<RoomEnv> {
         input.seedVersion >= 0
           ? input.seedVersion
           : 0;
+
+      const previousVersion: number | null = existing
+        ? existing.version
+        : input.operation !== "create" &&
+            typeof input.seedYjsStateB64 === "string" &&
+            input.seedYjsStateB64.length > 0 &&
+            seedVersion > 0
+          ? seedVersion
+          : null;
+      const previousYjsStateB64: string | null = existing
+        ? existing.yjs_state_b64
+        : previousVersion !== null && typeof input.seedYjsStateB64 === "string"
+          ? input.seedYjsStateB64
+          : null;
 
       const ydoc = new Y.Doc();
       try {
@@ -4312,10 +4532,74 @@ export class RoomDO extends DurableObject<RoomEnv> {
           yjsStateB64,
           stateVectorB64,
           plainText,
+          previousVersion,
+          previousYjsStateB64,
         };
       } finally {
         ydoc.destroy();
       }
+    });
+  }
+
+  async w3CollabRollbackDoc(input: {
+    orgId: string;
+    roomId: string;
+    docId: string;
+    expectedVersion?: number;
+    previousVersion: number | null;
+    previousYjsStateB64: string | null;
+  }): Promise<{ ok: boolean }> {
+    if (!isId(input.orgId, "org") || !isId(input.roomId, "room")) {
+      return { ok: false };
+    }
+    const bound = this.bound();
+    if (bound) {
+      if (bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+        return { ok: false };
+      }
+    } else {
+      const metaRow = this.ctx.storage.sql
+        .exec<{ org_id: string; room_id: string }>(`SELECT org_id, room_id FROM meta LIMIT 1`)
+        .toArray()[0];
+      if (!metaRow || metaRow.org_id !== input.orgId || metaRow.room_id !== input.roomId) {
+        return { ok: false };
+      }
+    }
+    if (typeof input.docId !== "string" || !input.docId.trim()) {
+      return { ok: false };
+    }
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureW3CrdtTable();
+      const current = this.ctx.storage.sql
+        .exec<{ version: number }>(
+          `SELECT version FROM w3_do_crdt_docs WHERE doc_id = ?`,
+          input.docId,
+        )
+        .toArray()[0];
+      if (!current) {
+        return { ok: true };
+      }
+      if (typeof input.expectedVersion === "number" && current.version !== input.expectedVersion) {
+        return { ok: false };
+      }
+      if (
+        input.previousYjsStateB64 !== null &&
+        typeof input.previousVersion === "number" &&
+        input.previousVersion > 0
+      ) {
+        this.ctx.storage.sql.exec(
+          `UPDATE w3_do_crdt_docs
+           SET yjs_state_b64 = ?, version = ?, updated_at = ?
+           WHERE doc_id = ?`,
+          input.previousYjsStateB64,
+          input.previousVersion,
+          new Date().toISOString(),
+          input.docId,
+        );
+      } else {
+        this.ctx.storage.sql.exec(`DELETE FROM w3_do_crdt_docs WHERE doc_id = ?`, input.docId);
+      }
+      return { ok: true };
     });
   }
 }

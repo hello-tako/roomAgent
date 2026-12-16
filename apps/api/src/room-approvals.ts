@@ -1,7 +1,10 @@
-import { sha256Hex } from "@ai-company/domain";
+import { isId, sha256Hex } from "@ai-company/domain";
+import type { Context } from "hono";
+import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
 import { MAX_PUSH_ATTEMPTS } from "./push-queue";
-import { roomAccess, type ApiApp } from "./room-access";
+import { roomAccess, type ApiApp, type RoomActor } from "./room-access";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 interface RoomAction {
   orgId: string;
@@ -219,10 +222,73 @@ export async function externalApproval(
   };
 }
 
+type ApprovalsCtx = Context<{ Bindings: Env; Variables: { requestId: string } }>;
+
+function isInteractiveHumanAuth(c: ApprovalsCtx): boolean {
+  const auth = c.req.header("authorization");
+  if (auth) {
+    return /^Bearer hum_[0-9a-f]{64}$/.test(auth.trim());
+  }
+  return Boolean(extractCookieSessionToken(c.req.header("cookie")));
+}
+
+async function cookieAwareRoomAccess(
+  c: ApprovalsCtx,
+  scope = "room.read",
+): Promise<Response | RoomActor> {
+  const cookieHeader = c.req.header("cookie");
+  if (c.req.header("authorization") || !cookieHeader) {
+    return roomAccess(c, scope);
+  }
+  const orgId = c.req.param("orgId");
+  const roomId = c.req.param("roomId");
+  const missing = () => c.json({ error: { code: "NOT_FOUND" } }, 404);
+  const denied = () => c.json({ error: { code: "FORBIDDEN" } }, 403);
+  if (!isV7GatewayEnabled(c.env) || !isId(orgId, "org") || !isId(roomId, "room")) return missing();
+
+  const auth = await resolveHttpPrincipal(c.env, orgId, undefined, undefined, scope, {
+    cookieHeader,
+    method: c.req.method,
+    csrfHeader: c.req.header("x-csrf-token"),
+  });
+  if (auth.decision !== "ALLOW" || auth.actorType !== "human" || !auth.actorId) {
+    if (auth.reason === "TENANT_BOUNDARY") return missing();
+    if (auth.reason === "CSRF_INVALID") return c.json({ error: { code: "CSRF_INVALID" } }, 403);
+    return auth.reason === "SESSION_INVALID"
+      ? c.json({ error: { code: "SESSION_INVALID" } }, 401)
+      : denied();
+  }
+  const row = await c.env.DB.prepare(
+    `SELECT o.created_by_user_id AS owner, rr.role,
+    EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS active
+    FROM rooms r JOIN organizations o ON o.id=r.org_id AND o.status='active'
+    LEFT JOIN room_roles rr ON rr.org_id=r.org_id AND rr.room_id=r.id AND rr.actor_type='human' AND rr.actor_id=?
+    WHERE r.org_id=? AND r.id=? AND r.status='active'`,
+  )
+    .bind(auth.actorId, auth.actorId, orgId, roomId)
+    .first<{ owner: string; role: RoomActor["role"] | null; active: number }>();
+  if (!row) return missing();
+  const isOwner = auth.actorId === row.owner;
+  if (!isOwner && !(row.active && row.role)) return denied();
+  const role: RoomActor["role"] = isOwner ? "owner" : (row.role ?? "member");
+  const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, auth.actorId, roomId, scope);
+  if (!w7Rbac.allow) return denied();
+  const permission = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
+    orgId,
+    actorType: "human",
+    actorId: auth.actorId,
+    action: scope,
+    resourceType: "room",
+    resourceId: roomId,
+  });
+  if (permission.decision !== "ALLOW") return denied();
+  return { orgId, roomId, actorType: "human", actorId: auth.actorId, role };
+}
+
 const base = "/orgs/:orgId/rooms/:roomId/ops";
 export function registerRoomApprovals(app: ApiApp) {
   app.get(`${base}/approval-policy`, async (c) => {
-    const actor = await roomAccess(c);
+    const actor = await cookieAwareRoomAccess(c);
     if (actor instanceof Response) return actor;
     const row = await c.env.DB.prepare(
       `SELECT p.enabled,p.require_outbound_approval AS required,${mergeGate} AS managed
@@ -237,9 +303,9 @@ export function registerRoomApprovals(app: ApiApp) {
     });
   });
   app.put(`${base}/approval-policy`, async (c) => {
-    const actor = await roomAccess(c, "agent.invite");
+    const actor = await cookieAwareRoomAccess(c, "agent.invite");
     if (actor instanceof Response) return actor;
-    if (actor.role !== "owner" || !c.req.header("authorization")?.startsWith("Bearer hum_"))
+    if (actor.actorType !== "human" || actor.role !== "owner" || !isInteractiveHumanAuth(c))
       return c.json({ error: { code: "FORBIDDEN" } }, 403);
     const body = await c.req
       .json<{ enabled?: unknown; require_outbound_approval?: unknown }>()
@@ -305,7 +371,7 @@ export function registerRoomApprovals(app: ApiApp) {
   });
 
   app.get(`${base}/approvals`, async (c) => {
-    const actor = await roomAccess(c);
+    const actor = await cookieAwareRoomAccess(c);
     if (actor instanceof Response) return actor;
     const rows = await c.env.DB.prepare(
       `SELECT id,actor_id,action,target,job_hash,
@@ -318,14 +384,14 @@ export function registerRoomApprovals(app: ApiApp) {
   });
 
   app.post(`${base}/approvals/:id/decision`, async (c) => {
-    const actor = await roomAccess(c, "room.message.send");
+    const actor = await cookieAwareRoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
     const { orgId, roomId, actorId, role } = actor;
     const denied = () => c.json({ error: { code: "FORBIDDEN" } }, 403);
     if (
       actor.actorType !== "human" ||
       (role !== "owner" && role !== "approver") ||
-      !c.req.header("authorization")?.startsWith("Bearer hum_")
+      !isInteractiveHumanAuth(c)
     )
       return denied();
     const body = await c.req.json<{ decision?: unknown }>().catch(() => null);

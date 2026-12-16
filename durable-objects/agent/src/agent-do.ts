@@ -21,6 +21,7 @@ import {
 
 interface AgentEnv {
   V7_GATEWAY_ENABLED?: string;
+  V9_EDGE_PERF_ENABLED?: string;
   DB: D1Database;
   ORGANIZATION: DurableObjectNamespace<OrganizationDO>;
   TASK: DurableObjectNamespace;
@@ -625,10 +626,11 @@ export class AgentDO extends DurableObject<AgentEnv> {
 
   async alarm(): Promise<void> {
     const now = Date.now();
+    const edgePerf = this.isV9EdgePerfEnabled();
     for (const socket of this.ctx.getWebSockets()) {
       const streamAtt = readStreamAttachment(socket);
       if (streamAtt) {
-        if (streamAtt.nextPingAt <= now) {
+        if (!edgePerf && streamAtt.nextPingAt <= now) {
           const missedPongs = streamAtt.awaitingPong
             ? streamAtt.missedPongs + 1
             : streamAtt.missedPongs;
@@ -1439,10 +1441,15 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(
+    ws: WebSocket,
+    _code?: number,
+    _reason?: string,
+    _wasClean?: boolean,
+  ): Promise<void> {
     const isStream = !!readStreamAttachment(ws);
     const isInbox = !!readAttachment(ws);
-    await this.refreshAlarm();
+    await this.refreshAlarm(ws);
     if (!isStream && !isInbox) {
       return;
     }
@@ -1458,7 +1465,12 @@ export class AgentDO extends DurableObject<AgentEnv> {
 
   async webSocketError(ws: WebSocket): Promise<void> {
     console.log(JSON.stringify({ level: "error", name: "WebSocketError" }));
-    ws.close(1011, "error");
+    try {
+      ws.close(1011, "error");
+    } catch {
+      // Socket may already be closed.
+    }
+    await this.webSocketClose(ws, 1011, "error", false);
   }
 
   private async hello(
@@ -1796,19 +1808,32 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
   }
 
-  private async refreshAlarm(): Promise<void> {
-    const allSockets = this.ctx.getWebSockets();
-    const socketDeadlines = allSockets
+  private isV9EdgePerfEnabled(): boolean {
+    return this.env.V9_EDGE_PERF_ENABLED === "1";
+  }
+
+  private async refreshAlarm(closingSocket?: WebSocket): Promise<void> {
+    const activeSockets = this.ctx
+      .getWebSockets()
+      .filter(
+        (socket) =>
+          socket !== closingSocket &&
+          socket.readyState !== WebSocket.CLOSING &&
+          socket.readyState !== WebSocket.CLOSED,
+      );
+    const socketDeadlines = activeSockets
       .map(readSocketAttachment)
       .filter(
         (attachment): attachment is SocketAttachment => !!attachment && !attachment.authenticated,
       )
       .map((attachment) => attachment.authDeadlineAt);
-    const streamPingDeadlines = allSockets
-      .filter((socket) => socket.readyState === WebSocket.OPEN)
-      .map(readStreamAttachment)
-      .filter((attachment): attachment is StreamSocketAttachment => !!attachment)
-      .map((attachment) => attachment.nextPingAt);
+    const streamPingDeadlines = this.isV9EdgePerfEnabled()
+      ? []
+      : activeSockets
+          .filter((socket) => socket.readyState === WebSocket.OPEN)
+          .map(readStreamAttachment)
+          .filter((attachment): attachment is StreamSocketAttachment => !!attachment)
+          .map((attachment) => attachment.nextPingAt);
     const pending = this.ctx.storage.sql
       .exec<{ next_attempt_at: string | null }>(
         `SELECT MIN(next_attempt_at) AS next_attempt_at FROM work_ack_retries`,

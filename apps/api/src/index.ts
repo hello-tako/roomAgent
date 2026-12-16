@@ -2,7 +2,13 @@ import { registerKumiroBootstrapRoutes } from "./kumiro-bootstrap-route";
 import { accessConfig, verifyApplicationAccess } from "./access-jwt";
 import { registerWaitlist } from "./public-waitlist";
 import { registerPlatformAdmin, verifyPlatformAdmin } from "./platform-admin";
-import { bumped, controls, digest, recordHealth } from "./platform-control";
+import {
+  bumped,
+  clearPlatformControlCache,
+  controls,
+  digest,
+  recordHealth,
+} from "./platform-control";
 import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
 import { Hono, type Context, type Next } from "hono";
@@ -81,7 +87,6 @@ import { registerW5MarketplaceRoutes } from "./w5-marketplace";
 import { registerW5PublicApiSdkRoutes } from "./w5-public-api-sdk";
 import { registerW5ToolConnectorRoutes } from "./w5-tool-connectors";
 import { registerW6PwaPushRoutes } from "./w6-pwa-push";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { registerW7MeteringBillingRoutes } from "./w7-metering-billing";
 import {
   enforceW7RoomRbacIfEnabled,
@@ -149,7 +154,7 @@ app.use("*", async (c, next) => {
   }
   const identityPath = /^\/orgs\/(org_[a-f0-9]{32})(?:\/|$)/.exec(c.req.path);
   if (identityPath?.[1]) {
-    const flags = await controls(c.env.DB, identityPath[1]);
+    const flags = await controls(c.env.DB, identityPath[1], c.env);
     const path = c.req.path,
       method = c.req.method;
     if (
@@ -172,21 +177,52 @@ app.use("*", async (c, next) => {
   }
   const startedAt = Date.now();
   await next();
+  if (
+    c.req.method !== "GET" &&
+    c.req.method !== "HEAD" &&
+    (c.req.path === "/admin" || c.req.path.startsWith("/admin/"))
+  ) {
+    clearPlatformControlCache();
+  }
   const durationMs = Math.max(0, Date.now() - startedAt);
-  await recordHttpRequest(c.env, {
-    requestId,
-    correlationId: correlationIdFrom(c.req.header("x-correlation-id"), requestId),
-    method: c.req.method,
-    path: c.req.path,
-    status: c.res.status,
-    durationMs,
-  });
-  await recordObservabilityBucket(c.env, {
-    routeGroup: routeGroup(c.req.path),
-    status: c.res.status,
-    durationMs,
-    doBusy: c.res.status === 503 || c.res.status === 423,
-  });
+  const resStatus = c.res.status;
+  const reqMethod = c.req.method;
+  const reqPath = c.req.path;
+  const correlationId = correlationIdFrom(c.req.header("x-correlation-id"), requestId);
+  const tenantId = identityPath?.[1];
+  const runTelemetry = async () => {
+    const tenantHash = tenantId ? (await sha256Hex(tenantId)).slice(0, 24) : undefined;
+    await recordHttpRequest(c.env, {
+      requestId,
+      correlationId,
+      method: reqMethod,
+      path: reqPath,
+      status: resStatus,
+      durationMs,
+      orgId: tenantId,
+    });
+    await recordObservabilityBucket(c.env, {
+      routeGroup: routeGroup(reqPath),
+      status: resStatus,
+      durationMs,
+      doBusy: resStatus === 503 || resStatus === 423,
+      method: reqMethod,
+      tenantHash,
+    });
+  };
+  let execCtx: { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
+  if (isUltraFlagEnabled(c.env, "V9_EDGE_PERF_ENABLED")) {
+    try {
+      execCtx = c.executionCtx;
+    } catch {
+      execCtx = undefined;
+    }
+  }
+  if (execCtx && typeof execCtx.waitUntil === "function") {
+    execCtx.waitUntil(runTelemetry());
+  } else {
+    await runTelemetry();
+  }
   if (c.res.status !== 101) {
     const contentType = (c.res.headers.get("content-type") ?? "").toLowerCase();
     if (
@@ -247,6 +283,7 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
         cookieHeader: c.req.header("cookie"),
         method: c.req.method,
         csrfHeader: c.req.header("x-csrf-token"),
+        request: c.req.raw,
       },
     );
     if (principal.decision === "ALLOW" && principal.actorType === "human" && principal.actorId) {
@@ -429,12 +466,15 @@ app.post("/orgs/:orgId/rooms/:roomId/controls", async (c) => {
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "agent.remove",
+    { request: c.req.raw },
   );
   if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
     const status =
       principal.reason === "TENANT_BOUNDARY"
         ? 404
-        : principal.reason === "NO_SCOPE" || principal.reason === "SUSPENDED_AGENT_DENY"
+        : principal.reason === "NO_SCOPE" ||
+            principal.reason === "SUSPENDED_AGENT_DENY" ||
+            principal.reason === "CSRF_INVALID"
           ? 403
           : 401;
     return c.json(
@@ -1141,11 +1181,10 @@ export default {
 };
 
 async function isIndexOrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
-  const helper = (
-    w7MeteringBilling as { isOrgAbuseLocked?: (db: D1Database, orgId: string) => Promise<boolean> }
-  ).isOrgAbuseLocked;
+  const mod: Record<string, unknown> = await import("./w7-team-enterprise-growth");
+  const helper = mod["isOrgAbuseLocked"];
   if (typeof helper === "function") {
-    return helper(db, orgId);
+    return (helper as (db: D1Database, orgId: string) => Promise<boolean>)(db, orgId);
   }
   const row = await db
     .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)

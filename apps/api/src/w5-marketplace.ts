@@ -12,8 +12,8 @@ import { verifyPlatformAdmin } from "./platform-admin";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
-import * as w7MeteringBilling from "./w7-metering-billing";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import {
   enforceW7RoomRbacIfEnabled,
   resolveW7HumanRole,
@@ -140,7 +140,7 @@ function makeMktId(prefix: string): string {
 
 async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
   const exportedFn = (
-    w7MeteringBilling as {
+    w7TeamEnterpriseGrowth as {
       isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
     }
   ).isOrgAbuseLocked;
@@ -710,6 +710,9 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
   app.post("/orgs/:orgId/marketplace/listings", async (c) => {
     const actor = await resolveMarketplaceActor(c, "task.create", { requireHuman: true });
     if (actor instanceof Response) return actor;
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return mktErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    }
 
     const rawBody = await readJsonObj(c);
     if (!rawBody) {
@@ -1004,6 +1007,9 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
   app.post("/orgs/:orgId/marketplace/listings/:listingId/reviews", async (c) => {
     const actor = await resolveMarketplaceActor(c, "task.create", { requireHuman: true });
     if (actor instanceof Response) return actor;
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return mktErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+    }
 
     const listingId = c.req.param("listingId");
     if (!LISTING_ID_RE.test(listingId)) {
@@ -1228,6 +1234,8 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
         return mktErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
       }
+    } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return mktErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const revshareBps = revshareEnabled ? listing.revshare_bps : 0;

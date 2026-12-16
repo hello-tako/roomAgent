@@ -29,6 +29,34 @@
     },
   ],
   "r2_buckets": [{ "binding": "ARTIFACTS", "bucket_name": "kumiro-artifacts" }],
+  "analytics_engine_datasets": [
+    {
+      "binding": "METRICS",
+      "dataset": "kumiro_staging_http_metrics",
+    },
+  ],
+  "ratelimits": [
+    {
+      "name": "RL_IP_BURST_10S",
+      "namespace_id": "1001",
+      "simple": { "limit": 40, "period": 10 },
+    },
+    {
+      "name": "RL_IP_60S",
+      "namespace_id": "1002",
+      "simple": { "limit": 120, "period": 60 },
+    },
+    {
+      "name": "RL_TOKEN_60S",
+      "namespace_id": "1003",
+      "simple": { "limit": 120, "period": 60 },
+    },
+    {
+      "name": "RL_ORG_60S",
+      "namespace_id": "1004",
+      "simple": { "limit": 600, "period": 60 },
+    },
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "ORGANIZATION", "class_name": "OrganizationDO" },
@@ -61,16 +89,16 @@
     "consumers": [
       {
         "queue": "kumiro-domain-events",
-        "max_batch_size": 10,
-        "max_batch_timeout": 0,
+        "max_batch_size": 50,
+        "max_batch_timeout": 2,
         "max_retries": 2,
         "retry_delay": 30,
         "dead_letter_queue": "kumiro-dead-letter",
       },
       {
         "queue": "kumiro-agent-delivery",
-        "max_batch_size": 10,
-        "max_batch_timeout": 0,
+        "max_batch_size": 25,
+        "max_batch_timeout": 1,
         "max_retries": 2,
         "retry_delay": 30,
         "dead_letter_queue": "kumiro-dead-letter",
@@ -85,7 +113,7 @@
   },
   "observability": {
     "enabled": true,
-    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "logs": { "enabled": true, "head_sampling_rate": 0.1 },
     "traces": { "enabled": true, "head_sampling_rate": 0.1 },
   },
 }

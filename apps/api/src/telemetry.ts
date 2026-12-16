@@ -34,6 +34,10 @@ export function routeGroup(path: string): string {
   return "public";
 }
 
+export interface AnalyticsEngineDataset {
+  writeDataPoint(event?: { indexes?: string[]; blobs?: string[]; doubles?: number[] }): void;
+}
+
 export type RequestTelemetry = {
   requestId: string;
   correlationId: string;
@@ -49,6 +53,13 @@ export type RequestTelemetry = {
 export async function recordHttpRequest(env: unknown, request: RequestTelemetry): Promise<void> {
   if (
     (env as { OBSERVABILITY_LOGS?: string } | null | undefined)?.OBSERVABILITY_LOGS !== "enabled"
+  ) {
+    return;
+  }
+  if (
+    isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED") &&
+    request.status < 400 &&
+    Math.random() >= 0.1
   ) {
     return;
   }
@@ -71,7 +82,11 @@ export async function recordHttpRequest(env: unknown, request: RequestTelemetry)
   );
 }
 
-/** Atomically records per-minute system request metrics when W1_OBSERVABILITY_ADMIN_ENABLED is "1". */
+/**
+ * Records request metrics to Workers Analytics Engine (0 D1 writes) when V9_EDGE_PERF_ENABLED="1"
+ * and METRICS binding is present; otherwise records per-minute D1 system_request_metrics buckets
+ * when W1_OBSERVABILITY_ADMIN_ENABLED="1".
+ */
 export async function recordObservabilityBucket(
   env: Env,
   args: {
@@ -80,16 +95,10 @@ export async function recordObservabilityBucket(
     durationMs: number;
     doBusy?: boolean;
     queueDepth?: number;
+    method?: string;
+    tenantHash?: string;
   },
 ): Promise<void> {
-  if (!isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
-    return;
-  }
-  if (!env?.DB) {
-    return;
-  }
-  const nowIso = new Date().toISOString();
-  const bucketMinute = nowIso.slice(0, 16);
   const group = args.routeGroup || "public";
   const is5xx = Number.isFinite(args.status) && args.status >= 500 ? 1 : 0;
   const isDoBusy = args.doBusy || args.status === 503 || args.status === 423 ? 1 : 0;
@@ -98,6 +107,33 @@ export async function recordObservabilityBucket(
       ? Math.max(0, Math.round(args.queueDepth))
       : 0;
   const latencyMs = Number.isFinite(args.durationMs) ? Math.max(0, Math.round(args.durationMs)) : 0;
+
+  const metrics = (env as (Env & { METRICS?: AnalyticsEngineDataset }) | null | undefined)?.METRICS;
+  if (
+    isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED") &&
+    metrics &&
+    typeof metrics.writeDataPoint === "function"
+  ) {
+    try {
+      metrics.writeDataPoint({
+        indexes: [group],
+        blobs: [group, args.method ?? "", args.tenantHash ?? ""],
+        doubles: [1, is5xx, isDoBusy, latencyMs, queueDepth],
+      });
+    } catch {
+      // Best-effort WAE telemetry write.
+    }
+    return;
+  }
+
+  if (!isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
+    return;
+  }
+  if (!env?.DB) {
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  const bucketMinute = nowIso.slice(0, 16);
   try {
     await env.DB.prepare(
       `INSERT INTO system_request_metrics (

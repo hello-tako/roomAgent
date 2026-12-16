@@ -1,5 +1,6 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { resolveHttpPrincipal } from "./http-principal";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
@@ -213,7 +214,8 @@ async function requireHumanForTokens(
   }
   const auth = c.req.header("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+  const cookieHeader = c.req.header("cookie");
+  if (auth.trim() ? !/^hum_[0-9a-f]{64}$/.test(token) : !cookieHeader) {
     return {
       ok: false,
       response: c.json(
@@ -228,11 +230,34 @@ async function requireHumanForTokens(
       ),
     };
   }
-  const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+  const principal = await resolveHttpPrincipal(
+    c.env,
     orgId,
-    token,
-  });
-  if (verified.decision !== "ALLOW" || !verified.userId) {
+    token ? auth : undefined,
+    undefined,
+    permission,
+    {
+      cookieHeader,
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    },
+  );
+  if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+    if (principal.reason === "CSRF_INVALID") {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: {
+              code: "CSRF_INVALID",
+              message: "Valid CSRF double-submit token is required.",
+              request_id: requestId,
+            },
+          },
+          403,
+        ),
+      };
+    }
     return {
       ok: false,
       response: c.json(
@@ -250,7 +275,7 @@ async function requireHumanForTokens(
   const authz = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType: "human",
-    actorId: verified.userId,
+    actorId: principal.actorId,
     action: permission,
     resourceType: "organization",
     resourceId: orgId,
@@ -264,7 +289,7 @@ async function requireHumanForTokens(
       ),
     };
   }
-  return { ok: true, orgId, userId: verified.userId };
+  return { ok: true, orgId, userId: principal.actorId };
 }
 
 export function registerGatewayTokenRoutes(app: ApiApp): void {
