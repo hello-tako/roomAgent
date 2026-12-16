@@ -554,10 +554,22 @@ export async function runW1PrivacyLifecycleSweep(
            ?,
            '-' || MAX(30, COALESCE(p.audit_retention_days, ?)) || ' days'
          )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM org_immutable_audit_logs prior
+           WHERE prior.org_id = a.org_id
+             AND prior.seq < a.seq
+             AND prior.created_at > strftime(
+               '%Y-%m-%dT%H:%M:%fZ',
+               ?,
+               '-' || MAX(30, COALESCE(p.audit_retention_days, ?)) || ' days'
+             )
+         )
+         ORDER BY a.org_id ASC, a.seq ASC
          LIMIT 500
        )`,
     )
-      .bind(nowIso, RETENTION_DEFAULT_DAYS)
+      .bind(nowIso, RETENTION_DEFAULT_DAYS, nowIso, RETENTION_DEFAULT_DAYS)
       .run();
     prunedAuditLogs = auditRes.meta?.changes ?? 0;
   } catch {

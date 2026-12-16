@@ -417,9 +417,9 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
-    // Authenticate the invitee's active human session.
+    // Authenticate the invitee's active human session (including TOTP 2FA verification).
     const sessionRow = await c.env.DB.prepare(
-      `SELECT s.user_id
+      `SELECT s.org_id, s.user_id
        FROM human_sessions s
        LEFT JOIN human_identities i ON i.id = s.identity_id
        WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
@@ -427,13 +427,34 @@ export function registerHumanMemberRoutes(app: App): void {
        LIMIT 1`,
     )
       .bind(await sha256Hex(bearerToken), nowIso)
-      .first<{ user_id: string }>();
-    if (!sessionRow || !isId(sessionRow.user_id, "usr")) {
+      .first<{ org_id: string; user_id: string }>();
+    if (!sessionRow || !isId(sessionRow.org_id, "org") || !isId(sessionRow.user_id, "usr")) {
       return c.json(
         {
           error: {
             code: "SESSION_INVALID",
             message: "Human session is not valid.",
+            request_id: requestId,
+          },
+        },
+        401,
+      );
+    }
+    const verifiedSession = await c.env.ORGANIZATION.getByName(
+      `org:${sessionRow.org_id}`,
+    ).verifyHumanSession({
+      orgId: sessionRow.org_id,
+      token: bearerToken,
+    });
+    if (verifiedSession.decision !== "ALLOW" || verifiedSession.userId !== sessionRow.user_id) {
+      return c.json(
+        {
+          error: {
+            code: verifiedSession.reason === "TOTP_REQUIRED" ? "TOTP_REQUIRED" : "SESSION_INVALID",
+            message:
+              verifiedSession.reason === "TOTP_REQUIRED"
+                ? "Two-factor TOTP verification is required."
+                : "Human session is not valid.",
             request_id: requestId,
           },
         },
