@@ -3,6 +3,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
+import { resolveVapidPublicKey } from "./room-notifications";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
@@ -52,6 +53,24 @@ function isValidP256dhKey(value: string): boolean {
   return Boolean(bytes && bytes.byteLength === 65 && bytes[0] === 0x04);
 }
 
+async function isP256CurvePoint(value: string): Promise<boolean> {
+  if (!P256DH_RE.test(value)) return false;
+  const bytes = decodeBase64Url(value);
+  if (!bytes || bytes.byteLength !== 65 || bytes[0] !== 0x04) return false;
+  try {
+    const imported = await crypto.subtle.importKey(
+      "raw",
+      bytes as Uint8Array<ArrayBuffer>,
+      { name: "ECDH", namedCurve: "P-256" },
+      false,
+      [],
+    );
+    return Boolean(imported);
+  } catch {
+    return false;
+  }
+}
+
 function isValidPushAuthKey(value: string): boolean {
   if (!AUTH_SECRET_RE.test(value)) return false;
   const bytes = decodeBase64Url(value);
@@ -66,6 +85,7 @@ const subscribeBodySchema = z.object({
   }),
   triggers: z
     .array(z.enum(["mention", "approval", "sla_breach"]))
+    .min(1)
     .max(3)
     .optional(),
 });
@@ -111,13 +131,6 @@ function getEncryptionKey(env: Env): string {
 
 function isEncryptionConfigured(env: Env): boolean {
   return getEncryptionKey(env).length >= 16;
-}
-
-function getVapidPublicKey(env: Env): string | null {
-  const raw = (env as Env & { WEB_PUSH_PUBLIC_KEY?: string }).WEB_PUSH_PUBLIC_KEY;
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : null;
 }
 
 /**
@@ -339,11 +352,15 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
             .first<{ cnt: number }>()
         : null;
 
+    const encryptionReady = isEncryptionConfigured(c.env);
+    const vapidPublicKey = encryptionReady ? await resolveVapidPublicKey(c.env) : null;
+    const vapidConfigured = Boolean(isEncryptionConfigured(c.env) && vapidPublicKey);
+
     return c.json({
       ok: true,
       enabled: true,
-      vapidConfigured: isEncryptionConfigured(c.env),
-      vapidPublicKey: getVapidPublicKey(c.env),
+      vapidConfigured,
+      vapidPublicKey,
       subscribed: Number(userSubRow?.cnt ?? 0) > 0,
       pushCount: Number(countRow?.cnt ?? 0),
     });
@@ -453,6 +470,15 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
       );
     }
 
+    if (!(await isP256CurvePoint(parsed.data.keys.p256dh))) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_P256DH_KEY",
+        "Web Push p256dh key is not a valid uncompressed P-256 curve point.",
+      );
+    }
+
     if (!isEncryptionConfigured(c.env)) {
       return jsonError(
         c,
@@ -491,7 +517,15 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
       );
     }
 
-    const targetHash = await sha256Hex(parsed.data.endpoint);
+    const canonicalTarget = JSON.stringify({
+      endpoint: parsed.data.endpoint,
+      keys: {
+        p256dh: parsed.data.keys.p256dh,
+        auth: parsed.data.keys.auth,
+      },
+      triggers: [...triggers].sort(),
+    });
+    const targetHash = await sha256Hex(canonicalTarget);
     const revision = crypto.randomUUID();
 
     await c.env.DB.prepare(
@@ -501,7 +535,11 @@ export function registerW6PwaPushRoutes(app: Hono<AppEnv>): void {
        ON CONFLICT (org_id, room_id, user_id, channel) DO UPDATE SET
          target = excluded.target,
          target_hash = excluded.target_hash,
-         revision = excluded.revision`,
+         revision = CASE
+           WHEN room_notification_preferences.target_hash = excluded.target_hash
+           THEN room_notification_preferences.revision
+           ELSE excluded.revision
+         END`,
     )
       .bind(actor.orgId, actor.roomId, actor.actorId, encryptedTarget, targetHash, revision)
       .run();

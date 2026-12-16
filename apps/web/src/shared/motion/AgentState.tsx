@@ -13,6 +13,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import type { AnimationItem } from "lottie-web";
 import { useMotionActivity } from "./index";
+import { useReducedMotion } from "./tokens";
 
 const icons = {
   idle: CircleDot,
@@ -39,13 +40,13 @@ function StateArt({
   reducedMotionOverride?: boolean;
 }) {
   const { ref, active, reduced } = useMotionActivity();
-  const suppressMotion = reducedMotionOverride ?? reduced;
+  const effectiveReduced = Boolean(reducedMotionOverride) || reduced;
   const instance = useRef<AnimationItem | null>(null);
   const [ready, setReady] = useState(false);
   const played = useRef(new Set<string>());
   const Icon = icons[state];
   useEffect(() => {
-    if (!active || suppressMotion || !ref.current) {
+    if (!active || effectiveReduced || !ref.current) {
       instance.current?.pause();
       return;
     }
@@ -78,9 +79,14 @@ function StateArt({
       instance.current = null;
       setReady(false);
     };
-  }, [active, suppressMotion, state, ref]);
+  }, [active, effectiveReduced, state, ref]);
   return (
-    <span aria-hidden="true" className="v8-state-art" style={{ position: "relative" }}>
+    <span
+      aria-hidden="true"
+      data-reduced-motion={effectiveReduced ? "true" : "false"}
+      className="v8-state-art"
+      style={{ position: "relative" }}
+    >
       <span className="v8-static-state" style={{ visibility: ready ? "hidden" : "visible" }}>
         <Icon size={20} />
       </span>
@@ -104,10 +110,14 @@ export function AgentState({
   label: string;
   reducedMotion?: boolean;
 }) {
+  const systemReduced = useReducedMotion();
+  const effectiveReduced = Boolean(reducedMotion) || systemReduced;
   return (
-    <span className="v8-state">
+    <span className="v8-state" data-reduced-motion={effectiveReduced ? "true" : "false"}>
       {state === "offline" ? (
-        <CircleDot aria-hidden="true" size={18} />
+        <span aria-hidden="true" className="v8-static-state" style={{ flex: "none" }}>
+          <CircleDot size={20} />
+        </span>
       ) : (
         <StateArt
           state={state === "online" ? "idle" : state}
