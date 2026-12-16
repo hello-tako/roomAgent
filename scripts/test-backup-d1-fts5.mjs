@@ -644,3 +644,59 @@ test("standalone .sql file ignores unrelated sibling manifest.json while dump.sq
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("sanitizeD1SqlDump extracts CREATE VIRTUAL TABLE from Python 3.12 / sqlite3 .dump writable_schema sqlite_master and sqlite_schema rows", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "d1-fts5-writable-schema-"));
+  try {
+    const py312Dump = [
+      "BEGIN TRANSACTION;",
+      "CREATE TABLE organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL);",
+      "INSERT INTO \"organizations\" VALUES('org_01','Acme');",
+      "CREATE TABLE rooms (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id), name TEXT NOT NULL);",
+      "INSERT INTO \"rooms\" VALUES('room_01','org_01','Core');",
+      "CREATE TABLE room_notes (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id), room_id TEXT NOT NULL REFERENCES rooms(id), body TEXT NOT NULL, superseded_by TEXT);",
+      "INSERT INTO \"room_notes\" VALUES('n1','org_01','room_01','Rollback drill complete',NULL);",
+      "INSERT INTO \"room_notes\" VALUES('n2','org_01','room_01','Canary verification healthy',NULL);",
+      "PRAGMA writable_schema=ON;",
+      "INSERT INTO sqlite_master(type,name,tbl_name,rootpage,sql)VALUES('table','room_notes_fts','room_notes_fts',0,'CREATE VIRTUAL TABLE room_notes_fts USING fts5(body, tokenize=''trigram'')');",
+      "CREATE TABLE 'room_notes_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;",
+      "INSERT INTO \"room_notes_fts_config\" VALUES('version',4);",
+      "CREATE TABLE 'room_notes_fts_content'(id INTEGER PRIMARY KEY, c0);",
+      "INSERT INTO \"room_notes_fts_content\" VALUES(1,'Rollback drill complete');",
+      "INSERT INTO \"room_notes_fts_content\" VALUES(2,'Canary verification healthy');",
+      "CREATE TABLE 'room_notes_fts_data'(id INTEGER PRIMARY KEY, block BLOB);",
+      "CREATE TABLE 'room_notes_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);",
+      "CREATE TABLE 'room_notes_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;",
+      "CREATE TRIGGER room_notes_ai AFTER INSERT ON room_notes WHEN NEW.superseded_by IS NULL BEGIN INSERT INTO room_notes_fts(rowid, body) VALUES (NEW.rowid, NEW.body); END;",
+      "PRAGMA writable_schema=OFF;",
+      "COMMIT;",
+    ].join("\n");
+
+    const sanitized = sanitizeD1SqlDump(py312Dump);
+    assert.equal(/writable_schema/i.test(sanitized.sql), false);
+    assert.equal(/sqlite_master/i.test(sanitized.sql), false);
+    assert.match(sanitized.sql, /CREATE VIRTUAL TABLE room_notes_fts USING fts5/i);
+
+    const cleanPath = join(workDir, "py312-clean.sql");
+    writeFileSync(cleanPath, sanitized.sql, "utf8");
+    const restoredDb = join(workDir, "py312-restored.sqlite");
+    const restored = restoreSqliteWithFtsRebuild(cleanPath, restoredDb, { engine: "node" });
+    assert.equal(restored.ok, true);
+
+    const conn = new DatabaseSync(restoredDb);
+    try {
+      const ftsCount = Number(
+        conn.prepare("SELECT COUNT(*) AS count FROM room_notes_fts").get().count,
+      );
+      assert.equal(ftsCount, 2);
+      const hits = conn
+        .prepare("SELECT rowid FROM room_notes_fts WHERE room_notes_fts MATCH 'Rollback'")
+        .all();
+      assert.equal(hits.length, 1);
+    } finally {
+      conn.close();
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
