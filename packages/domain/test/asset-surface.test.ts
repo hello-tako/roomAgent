@@ -68,4 +68,87 @@ describe("native asset Workers", () => {
     );
     expect(await landing.text()).toBe("fixture");
   });
+  it("includes style-src-attr 'unsafe-inline' alongside style-src 'self' across all surfaces", async () => {
+    const plainAssets = {
+      ASSETS: {
+        fetch: async () =>
+          new Response('<!doctype html><div style="display:flex">ok</div>', {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
+      },
+    };
+    for (const [surface, origin] of [
+      ["landing", urls.SITE_URL],
+      ["console", urls.CONSOLE_URL],
+      ["admin", urls.ADMIN_URL],
+    ] as const) {
+      const res = await assetSurface(surface).fetch(new Request(origin + "/"), plainAssets);
+      expect(res.status).toBe(200);
+      const csp = res.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("style-src 'self'");
+      expect(csp).toContain("style-src-attr 'unsafe-inline'");
+    }
+  });
+  it("falls back to index.html 200 for all known landing routes and /docs/* subpaths while returning 404 for unknown paths", async () => {
+    const spaAssets = {
+      ASSETS: {
+        fetch: async (req: Request) => {
+          const pathname = new URL(req.url).pathname;
+          if (pathname === "/") {
+            return new Response("<!doctype html><title>Kumiro</title>", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            });
+          }
+          return new Response("Not found", {
+            status: 404,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
+        },
+      },
+    };
+    const landing = assetSurface("landing");
+    const validRoutes = [
+      "/",
+      "/pricing",
+      "/docs",
+      "/docs/getting-started",
+      "/docs/api/rooms_v1",
+      "/docs/mcp-guide/",
+      "/security",
+      "/changelog",
+      "/privacy",
+      "/terms",
+      "/refund",
+      "/legal/commerce",
+      "/support",
+      "/tokushoho",
+      "/legal/privacy",
+      "/legal/terms",
+      "/legal/refund",
+      "/status",
+      "/for/dev",
+      "/for/creator",
+      "/for/commerce",
+      "/for/research",
+      "/for/support",
+      "/for/agency",
+    ];
+    for (const route of validRoutes) {
+      const res = await landing.fetch(new Request(urls.SITE_URL + route), spaAssets);
+      expect(res.status, `expected 200 for ${route}`).toBe(200);
+      expect(await res.text()).toContain("Kumiro");
+    }
+
+    for (const unknownRoute of [
+      "/unknown-404",
+      "/for/unknown",
+      "/legal/unknown",
+      "/docs/missing.js",
+    ]) {
+      const res = await landing.fetch(new Request(urls.SITE_URL + unknownRoute), spaAssets);
+      expect(res.status, `expected 404 for ${unknownRoute}`).toBe(404);
+    }
+  });
 });

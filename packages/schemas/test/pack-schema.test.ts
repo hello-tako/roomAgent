@@ -6,6 +6,7 @@ import {
   safeValidatePackManifest,
   validatePackManifest,
 } from "../src/index";
+import { MAX_PACK_JSON_BYTES, utf8ByteLength } from "../src/pack-schema";
 import { BUILTIN_PACKS } from "../../../packs/index";
 
 interface NodeDirent {
@@ -219,6 +220,14 @@ describe("industry pack schema and registry", () => {
             sample_output:
               "Flagged uncapped IP indemnity in Section 9.2; proposed standard 12-month fee cap fallback.",
           },
+          {
+            id: "send_redline",
+            title: "Human Counsel Sign-Off on Counterparty Redline",
+            owner_role: "clause_analyst",
+            output_kind: "redline_gate",
+            sample_output:
+              "Redline package ready. Awaiting human counsel sign-off on send_redline.",
+          },
         ],
         docs_md:
           "# Contract Review Desk\n\nStructured clause comparison with mandatory human counsel sign-off on `send_redline`.",
@@ -306,6 +315,88 @@ describe("industry pack schema and registry", () => {
     expect(() => loadPacksFromEntries([["bad/pack.json", "{not-json"]])).toThrow(
       /Failed to load pack from "bad\/pack\.json"/,
     );
+  });
+
+  it("enforces cross-field referential integrity on workflow_steps and approval_gates", () => {
+    const basePack = validatePackManifest(BUILTIN_PACKS[0]);
+    const firstStep = basePack.workflow_steps[0]!;
+
+    // 1. Duplicate workflow_steps[*].id must fail at the duplicate index
+    const dupStepResult = safeValidatePackManifest({
+      ...basePack,
+      workflow_steps: [
+        ...basePack.workflow_steps,
+        {
+          ...firstStep,
+          title: "Duplicate Step ID Entry",
+        },
+      ],
+    });
+    expect(dupStepResult.success).toBe(false);
+    if (!dupStepResult.success) {
+      expect(
+        dupStepResult.error.issues.some(
+          (issue) =>
+            issue.path.join(".") === `workflow_steps.${basePack.workflow_steps.length}.id` &&
+            /Duplicate workflow step id/.test(issue.message),
+        ),
+      ).toBe(true);
+    }
+
+    // 2. Dangling approval_gates[*].step_id must fail
+    const danglingGateResult = safeValidatePackManifest({
+      ...basePack,
+      approval_gates: [
+        ...basePack.approval_gates,
+        {
+          step_id: "typo_nonexistent_step",
+          action_kind: "publish_external",
+          requires_human_approval: true,
+        },
+      ],
+    });
+    expect(danglingGateResult.success).toBe(false);
+    if (!danglingGateResult.success) {
+      expect(
+        danglingGateResult.error.issues.some(
+          (issue) =>
+            issue.path.join(".") === `approval_gates.${basePack.approval_gates.length}.step_id` &&
+            /does not match any workflow_steps/.test(issue.message),
+        ),
+      ).toBe(true);
+    }
+
+    // 3. Unknown workflow_steps[*].owner_role must fail
+    const unknownOwnerRoleResult = safeValidatePackManifest({
+      ...basePack,
+      workflow_steps: basePack.workflow_steps.map((step, idx) =>
+        idx === 0 ? { ...step, owner_role: "ghost_unregistered_role" } : step,
+      ),
+    });
+    expect(unknownOwnerRoleResult.success).toBe(false);
+    if (!unknownOwnerRoleResult.success) {
+      expect(
+        unknownOwnerRoleResult.error.issues.some(
+          (issue) =>
+            issue.path.join(".") === "workflow_steps.0.owner_role" &&
+            /does not match any suggested_roles/.test(issue.message),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("enforces MAX_PACK_JSON_BYTES using UTF-8 byte length rather than UTF-16 code units", () => {
+    const basePack = validatePackManifest(BUILTIN_PACKS[0]);
+    // Each '語' is 1 UTF-16 code unit (.length === 1) but 3 UTF-8 bytes.
+    // 23,000 * 3 = 69,000 UTF-8 bytes (> 65,536), while rawJson.length is ~25,000 (< 65,536).
+    const multibytePadding = "語".repeat(23_000);
+    const multibyteRaw = JSON.stringify({
+      ...basePack,
+      extra_unparsed_note: multibytePadding,
+    });
+    expect(multibyteRaw.length).toBeLessThan(MAX_PACK_JSON_BYTES);
+    expect(utf8ByteLength(multibyteRaw)).toBeGreaterThan(MAX_PACK_JSON_BYTES);
+    expect(() => parsePackJson(multibyteRaw)).toThrow(/exceeds 65536 byte limit/);
   });
 
   it("keeps pack-schema.ts and packs/index.ts free of node:* imports", () => {

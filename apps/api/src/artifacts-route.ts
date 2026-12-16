@@ -13,6 +13,8 @@ import {
 } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { resolveHttpPrincipal } from "./http-principal";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -190,6 +192,45 @@ export function registerArtifactRoutes(app: App): void {
       const reason = target.decision === "DENY" ? target.reason : "UPLOAD_CAPABILITY_INVALID";
       return c.json(errorBody(requestId, reason, messageFor(reason)), statusFor(reason));
     }
+    if (
+      isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED") &&
+      (c.req.header("authorization") || c.req.header("cookie"))
+    ) {
+      const principal = await resolveHttpPrincipal(
+        c.env,
+        orgId,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        "artifact.read",
+        {
+          cookieHeader: c.req.header("cookie"),
+          method: c.req.method,
+          csrfHeader: c.req.header("x-csrf-token"),
+        },
+      );
+      if (principal.decision === "ALLOW" && principal.actorType === "human" && principal.actorId) {
+        const artRow = target.artifactId
+          ? await c.env.DB.prepare(
+              `SELECT room_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+            )
+              .bind(orgId, target.artifactId)
+              .first<{ room_id: string | null }>()
+          : null;
+        const w7Rbac = await enforceW7RoomRbacIfEnabled(
+          c.env,
+          orgId,
+          principal.actorId,
+          artRow?.room_id ?? null,
+          "artifact.read",
+        );
+        if (!w7Rbac.allow) {
+          return c.json(
+            errorBody(requestId, w7Rbac.reason, "W7 role policy forbids access to this artifact."),
+            403,
+          );
+        }
+      }
+    }
     return readResponse(c, requestId, {
       decision: "ALLOW",
       reason: "ALLOWED",
@@ -220,6 +261,11 @@ async function openSession(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     scope,
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    },
   );
   if (principal.decision === "DENY" || !principal.actorType || !principal.actorId) {
     return {
@@ -229,6 +275,89 @@ async function openSession(
         sessionStatus(principal.reason),
       ),
     };
+  }
+  if (principal.actorType === "human" && isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, orgId, principal.actorId);
+    if (!w7Role.active || !w7Role.role || w7Role.role === "billing") {
+      return {
+        ok: false,
+        response: c.json(
+          errorBody(
+            requestId,
+            w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+            "W7 role policy forbids artifact access.",
+          ),
+          403,
+        ),
+      };
+    }
+    const roomId = c.req.param("roomId");
+    const artifactId = c.req.param("artifactId");
+    if (roomId) {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        orgId,
+        principal.actorId,
+        roomId,
+        scope,
+      );
+      if (!w7Rbac.allow) {
+        return {
+          ok: false,
+          response: c.json(
+            errorBody(requestId, w7Rbac.reason, "W7 role policy forbids access to this room."),
+            403,
+          ),
+        };
+      }
+    } else if (artifactId) {
+      const artRow = await c.env.DB.prepare(
+        `SELECT room_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(orgId, artifactId)
+        .first<{ room_id: string | null }>();
+      if (artRow) {
+        const w7Rbac = await enforceW7RoomRbacIfEnabled(
+          c.env,
+          orgId,
+          principal.actorId,
+          artRow.room_id,
+          scope,
+        );
+        if (!w7Rbac.allow) {
+          return {
+            ok: false,
+            response: c.json(
+              errorBody(
+                requestId,
+                w7Rbac.reason,
+                "W7 role policy forbids access to this artifact.",
+              ),
+              403,
+            ),
+          };
+        }
+      } else if (w7Role.role === "guest" && scope !== "artifact.read") {
+        return {
+          ok: false,
+          response: c.json(
+            errorBody(requestId, "NO_PERMISSION", "W7 role policy forbids modifying artifacts."),
+            403,
+          ),
+        };
+      }
+    } else {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(c.env, orgId, principal.actorId, null, scope);
+      if (!w7Rbac.allow) {
+        return {
+          ok: false,
+          response: c.json(
+            errorBody(requestId, w7Rbac.reason, "W7 role policy forbids artifact uploads."),
+            403,
+          ),
+        };
+      }
+    }
   }
   return {
     ok: true,

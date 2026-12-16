@@ -11,17 +11,27 @@ import {
   ShieldCheck,
   Terminal,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { Link } from "react-router-dom";
 import {
+  ApiError,
+  addRoomMember,
   createRoom,
   issueAgentJoinCode,
   listEmployees,
+  makeIdempotencyKey,
   postRoomMessage,
+  prepareOnboardingAgent,
   readW6Text,
 } from "../api/w6";
-import { AgentLogo, type AgentBrandId } from "../shared/agent-logos";
-import { CONSOLE_URL, MCP_URL } from "../shared/constants";
+import { AGENT_BRANDS, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
+import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { Badge, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
@@ -107,8 +117,7 @@ const DEFAULT_AGENT_OPTION: OnboardingAgentOption = {
   id: "claude",
   label: "Claude Code",
   vendor: "Anthropic",
-  buildCommand: (code) =>
-    `claude mcp add kumiro --transport http ${MCP_URL} --header "X-Kumiro-Join: ${code}"`,
+  buildCommand: (code) => AGENT_BRANDS.claude.mcpSnippet(code),
 };
 
 const AGENT_OPTIONS: readonly OnboardingAgentOption[] = [
@@ -117,25 +126,42 @@ const AGENT_OPTIONS: readonly OnboardingAgentOption[] = [
     id: "gemini",
     label: "Gemini CLI",
     vendor: "Google",
-    buildCommand: (code) =>
-      `gemini mcp add kumiro --transport http ${MCP_URL} --header "X-Kumiro-Join: ${code}"`,
+    buildCommand: (code) => AGENT_BRANDS.gemini.mcpSnippet(code),
   },
   {
     id: "codex",
     label: "Codex CLI",
     vendor: "OpenAI",
-    buildCommand: (code) => `codex mcp add kumiro --url ${MCP_URL} --join-code ${code}`,
+    buildCommand: (code) => AGENT_BRANDS.codex.mcpSnippet(code),
   },
   {
     id: "cursor",
     label: "Cursor",
     vendor: "Cursor",
-    buildCommand: (code) =>
-      `npx @kumiro/cli connect --client cursor --mcp ${MCP_URL} --join-code ${code}`,
+    buildCommand: (code) => AGENT_BRANDS.cursor.mcpSnippet(code),
   },
 ];
 
 const PLACEHOLDER_JOIN_CODE = "placeholder-join-code";
+
+function formatStepHeading(stepNum: number, title: string): string {
+  const trimmed = title.trim();
+  return /^\d+\./.test(trimmed) ? trimmed : `${stepNum}. ${trimmed}`;
+}
+
+async function ensureRoomMembership(orgId: string, roomId: string, employeeId: string) {
+  try {
+    await addRoomMember(orgId, roomId, employeeId);
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      (err.status === 409 || /already|duplicate|conflict/i.test(`${err.code} ${err.message}`))
+    ) {
+      return;
+    }
+    throw err;
+  }
+}
 
 export function W6PackOnboardingPage() {
   const { orgId, user, activeWorkspace, rooms, refreshRooms } = useConsole();
@@ -194,8 +220,50 @@ export function W6PackOnboardingPage() {
 
   const setupCommand = selectedAgent.buildCommand(joinCode || PLACEHOLDER_JOIN_CODE);
   const copyTimerRef = useRef<number | null>(null);
+  const packRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const agentRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState("");
+
+  const handlePackRadioKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (index + 1) % STARTER_PACKS.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (index - 1 + STARTER_PACKS.length) % STARTER_PACKS.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = STARTER_PACKS.length - 1;
+    }
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const targetPack = STARTER_PACKS[nextIndex];
+    if (targetPack) {
+      handleSelectPack(targetPack);
+      packRadioRefs.current[nextIndex]?.focus();
+    }
+  };
+
+  const handleAgentRadioKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (index + 1) % AGENT_OPTIONS.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (index - 1 + AGENT_OPTIONS.length) % AGENT_OPTIONS.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = AGENT_OPTIONS.length - 1;
+    }
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const targetAgent = AGENT_OPTIONS[nextIndex];
+    if (targetAgent) {
+      setAgentId(targetAgent.id);
+      agentRadioRefs.current[nextIndex]?.focus();
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -247,16 +315,40 @@ export function W6PackOnboardingPage() {
     setIssuingJoinCode(true);
     setJoinNote(null);
     try {
-      const pool = employees.length > 0 ? employees : (await listEmployees(orgId)).items;
+      let pool = employees.length > 0 ? employees : (await listEmployees(orgId)).items;
       if (employees.length === 0 && pool.length > 0) {
-        setEmployees(pool.map((e) => ({ id: e.id, display_name: e.display_name })));
+        const mapped = pool.map((e) => ({ id: e.id, display_name: e.display_name }));
+        setEmployees(mapped);
+        if (mapped[0]) {
+          setSelectedEmployeeId((prev) => prev || mapped[0]!.id);
+        }
       }
-      const targetEmployee = pool.find((e) => e.id === selectedEmployeeId) ?? pool[0];
-      if (!targetEmployee) {
-        setJoinNote(
-          "No agent seat found yet — use the placeholder join command or add an agent on the Agents page.",
-        );
-        return;
+      if (pool.length === 0) {
+        const retryKey = makeIdempotencyKey("onb").replace(/[^a-zA-Z0-9_-]/g, "");
+        const provisioned = await prepareOnboardingAgent(orgId, selectedAgent.label, retryKey);
+        const seat = {
+          id: provisioned.id,
+          display_name: provisioned.display_name || selectedAgent.label,
+        };
+        pool = [seat];
+        setEmployees([seat]);
+        setSelectedEmployeeId(seat.id);
+      }
+      const targetEmployee = pool.find((e) => e.id === selectedEmployeeId) ?? pool[0]!;
+      let targetRoomId =
+        selectedRoomId && selectedRoomId !== "__new__" ? selectedRoomId : (rooms[0]?.id ?? "");
+      if (!targetRoomId) {
+        const createdRoom = await createRoom(orgId, newRoomName.trim() || selectedPack.defaultRoom);
+        if (createdRoom?.id) {
+          targetRoomId = createdRoom.id;
+          setSelectedRoomId(createdRoom.id);
+          await refreshRooms();
+        }
+      } else if (selectedRoomId === "__new__") {
+        setSelectedRoomId(targetRoomId);
+      }
+      if (targetRoomId) {
+        await ensureRoomMembership(orgId, targetRoomId, targetEmployee.id);
       }
       const issued = await issueAgentJoinCode(orgId, targetEmployee.id);
       setJoinCode(issued.code);
@@ -284,6 +376,10 @@ export function W6PackOnboardingPage() {
         targetId = created.id;
         await refreshRooms();
         setSelectedRoomId(targetId);
+        const activeEmployeeId = selectedEmployeeId || employees[0]?.id;
+        if (activeEmployeeId) {
+          await ensureRoomMembership(orgId, targetId, activeEmployeeId);
+        }
       }
       await postRoomMessage(orgId, targetId, starterPrompt.trim());
       setCompletedRoomId(targetId);
@@ -363,7 +459,7 @@ export function W6PackOnboardingPage() {
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                1. {w6.onboarding.step1Title}
+                {formatStepHeading(1, w6.onboarding.step1Title)}
               </h2>
               <Badge tone="success">Verified</Badge>
             </div>
@@ -415,7 +511,7 @@ export function W6PackOnboardingPage() {
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                2. {w6.onboarding.step2Title}
+                {formatStepHeading(2, w6.onboarding.step2Title)}
               </h2>
               <Badge tone="violet">{selectedPack.name}</Badge>
             </div>
@@ -425,15 +521,20 @@ export function W6PackOnboardingPage() {
               aria-label={w6.onboarding.step2Title}
               className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
             >
-              {STARTER_PACKS.map((pack) => {
+              {STARTER_PACKS.map((pack, index) => {
                 const selected = pack.id === packId;
                 return (
                   <button
                     key={pack.id}
+                    ref={(el) => {
+                      packRadioRefs.current[index] = el;
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     onClick={() => handleSelectPack(pack)}
+                    onKeyDown={(e) => handlePackRadioKeyDown(e, index)}
                     className={`flex min-h-[116px] min-w-0 flex-col justify-between gap-2 rounded-[14px] border p-4 text-left transition-colors ${
                       selected
                         ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]"
@@ -491,7 +592,7 @@ export function W6PackOnboardingPage() {
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                3. {w6.onboarding.step3Title}
+                {formatStepHeading(3, w6.onboarding.step3Title)}
               </h2>
               <Badge tone="accent">{selectedAgent.label}</Badge>
             </div>
@@ -501,15 +602,20 @@ export function W6PackOnboardingPage() {
               aria-label="Choose MCP agent client"
               className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4"
             >
-              {AGENT_OPTIONS.map((agent) => {
+              {AGENT_OPTIONS.map((agent, index) => {
                 const selected = agent.id === agentId;
                 return (
                   <button
                     key={agent.id}
+                    ref={(el) => {
+                      agentRadioRefs.current[index] = el;
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     onClick={() => setAgentId(agent.id)}
+                    onKeyDown={(e) => handleAgentRadioKeyDown(e, index)}
                     className={`flex min-h-[56px] min-w-0 items-center gap-3 rounded-[14px] border p-3 text-left transition-colors ${
                       selected
                         ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-text)]"
@@ -572,10 +678,13 @@ export function W6PackOnboardingPage() {
               </div>
 
               <pre
+                translate="no"
                 data-testid="onboarding-setup-command"
-                className="overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] p-3 font-mono text-[12px] text-[var(--k-accent)]"
+                className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] p-3 font-mono text-[12px] text-[var(--k-accent)]"
               >
-                <code>{setupCommand}</code>
+                <code translate="no" className="notranslate">
+                  {setupCommand}
+                </code>
               </pre>
 
               {joinNote && <p className="text-[12px] text-[var(--k-text-secondary)]">{joinNote}</p>}
@@ -606,7 +715,7 @@ export function W6PackOnboardingPage() {
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[18px] font-semibold text-[var(--k-text)]">
-                4. {w6.onboarding.step4Title}
+                {formatStepHeading(4, w6.onboarding.step4Title)}
               </h2>
               {completedRoomId && <Badge tone="success">Room Ready</Badge>}
             </div>

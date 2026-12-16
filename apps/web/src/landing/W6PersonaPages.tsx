@@ -2,16 +2,119 @@ import { ArrowRight, CheckCircle2, Layers } from "lucide-react";
 import { useEffect } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { AGENT_BRAND_LIST, AgentLogo } from "../shared/agent-logos";
-import { CONSOLE_URL } from "../shared/constants";
-import { useI18n } from "../shared/i18n";
+import { BRAND_URLS, CONSOLE_URL } from "../shared/constants";
+import { useI18n, type Locale } from "../shared/i18n";
 import { Badge, navigateWithTransition } from "../shared/ui";
 
 export const PERSONA_IDS = ["dev", "creator", "commerce", "research", "support", "agency"] as const;
 
 export type PersonaId = (typeof PERSONA_IDS)[number];
 
+const OG_LOCALE_BY_LOCALE: Record<Locale, string> = {
+  en: "en_US",
+  vi: "vi_VN",
+  ja: "ja_JP",
+};
+
+const HREFLANG_CODES = ["en", "vi", "ja", "x-default"] as const;
+
 function isPersonaId(value: string | undefined): value is PersonaId {
   return typeof value === "string" && (PERSONA_IDS as readonly string[]).includes(value);
+}
+
+function getHeadContainer(): (ParentNode & { appendChild?: (node: Node) => Node }) | null {
+  if (typeof document === "undefined") return null;
+  return document.head ?? null;
+}
+
+export function upsertMeta(attr: "name" | "property", key: string, content: string): void {
+  if (typeof document === "undefined") return;
+  const selector = `meta[${attr}="${key}"]`;
+  const head = getHeadContainer();
+  let el =
+    (typeof head?.querySelector === "function"
+      ? head.querySelector<HTMLMetaElement>(selector)
+      : typeof document.querySelector === "function"
+        ? document.querySelector<HTMLMetaElement>(selector)
+        : null) ?? null;
+  if (!el) {
+    if (typeof document.createElement !== "function" || typeof head?.appendChild !== "function") {
+      return;
+    }
+    el = document.createElement("meta");
+    el.setAttribute(attr, key);
+    head.appendChild(el);
+  }
+  el.setAttribute("content", content);
+}
+
+export function upsertLink(selector: string, attrs: Record<string, string>): void {
+  if (typeof document === "undefined") return;
+  const head = getHeadContainer();
+  let el =
+    (typeof head?.querySelector === "function"
+      ? head.querySelector<HTMLLinkElement>(selector)
+      : typeof document.querySelector === "function"
+        ? document.querySelector<HTMLLinkElement>(selector)
+        : null) ?? null;
+  if (!el) {
+    if (typeof document.createElement !== "function" || typeof head?.appendChild !== "function") {
+      return;
+    }
+    el = document.createElement("link");
+    head.appendChild(el);
+  }
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, v);
+  }
+}
+
+export function syncPersonaSeoHead(options: {
+  persona: PersonaId;
+  fullTitle: string;
+  summary: string;
+  locale: Locale;
+  siteUrl?: string;
+}): void {
+  if (typeof document === "undefined") return;
+  const siteOrigin = (options.siteUrl ?? BRAND_URLS.SITE_URL).replace(/\/$/, "");
+  const canonicalUrl = `${siteOrigin}/for/${options.persona}`;
+  const ogImageUrl = `${siteOrigin}/brand/og-image.png`;
+  const ogLocale = OG_LOCALE_BY_LOCALE[options.locale] ?? OG_LOCALE_BY_LOCALE.en;
+
+  if (typeof document.querySelectorAll === "function") {
+    document.querySelectorAll("script[data-kumiro-seo]").forEach((node) => {
+      if (typeof node.remove === "function") {
+        node.remove();
+      } else {
+        node.parentNode?.removeChild(node);
+      }
+    });
+  }
+
+  document.title = options.fullTitle;
+  upsertMeta("name", "description", options.summary);
+  upsertLink('link[rel="canonical"]', { rel: "canonical", href: canonicalUrl });
+
+  upsertMeta("property", "og:title", options.fullTitle);
+  upsertMeta("property", "og:description", options.summary);
+  upsertMeta("property", "og:url", canonicalUrl);
+  upsertMeta("property", "og:type", "website");
+  upsertMeta("property", "og:image", ogImageUrl);
+  upsertMeta("property", "og:locale", ogLocale);
+
+  upsertMeta("name", "twitter:card", "summary_large_image");
+  upsertMeta("name", "twitter:title", options.fullTitle);
+  upsertMeta("name", "twitter:description", options.summary);
+  upsertMeta("name", "twitter:image", ogImageUrl);
+
+  for (const hreflang of HREFLANG_CODES) {
+    upsertLink(`link[rel="alternate"][hreflang="${hreflang}"]`, {
+      rel: "alternate",
+      hreflang,
+      href: canonicalUrl,
+    });
+  }
 }
 
 /**
@@ -20,7 +123,7 @@ function isPersonaId(value: string | undefined): value is PersonaId {
  */
 export function W6PersonaRoute() {
   const { persona } = useParams<{ persona: string }>();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const navigate = useNavigate();
 
   const valid = isPersonaId(persona) ? persona : null;
@@ -29,14 +132,13 @@ export function W6PersonaRoute() {
 
   useEffect(() => {
     if (!active || !valid) return;
-    document.title = `${pack.headingPrefix} ${active.title} · Kumiro`;
-    const meta = document.querySelector('meta[name="description"]');
-    if (meta) meta.setAttribute("content", active.summary);
-    const canonical = document.querySelector('link[rel="canonical"]');
-    if (canonical && typeof window !== "undefined") {
-      canonical.setAttribute("href", `${window.location.origin}/for/${valid}`);
-    }
-  }, [active, pack.headingPrefix, valid]);
+    syncPersonaSeoHead({
+      persona: valid,
+      fullTitle: `${pack.headingPrefix} ${active.title} · Kumiro`,
+      summary: active.summary,
+      locale,
+    });
+  }, [active, locale, pack.headingPrefix, valid]);
 
   if (!valid || !active) {
     return <Navigate to="/" replace />;

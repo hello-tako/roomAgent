@@ -7,8 +7,13 @@ import {
   resolveEntitlement,
 } from "./entitlements";
 import { isUltraFlagEnabled } from "./ultra-flags";
-import { evaluateW7ResourceCreation } from "./w7-metering-billing";
-import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation, resolveW7HistoryDays } from "./w7-metering-billing";
+import {
+  enforceW7RoomRbacIfEnabled,
+  resolveW7HumanRole,
+  type W7HumanRole,
+} from "./w7-team-enterprise-growth";
 import { isHandoffRef, artifactExpectations, type WorkKind } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
 import {
@@ -38,6 +43,79 @@ import {
   readFixtureReplay,
   storeFixtureReplay,
 } from "./product-fixture";
+import { dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
+
+const W7_REPO_LIMITS: Record<string, number | null> = {
+  free: 1,
+  pro: 5,
+  team: null,
+  business: null,
+  enterprise: null,
+};
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
+
+async function checkW7FeatureGate(
+  c: Ctx,
+  orgId: string,
+  feature: "room_memory" | "roles" | "audit_log",
+): Promise<Response | null> {
+  if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    const ev = await evaluateW7ResourceCreation(c.env, orgId, "history_days");
+    if (!ev.allow) {
+      return jsonError(c, 403, ev.code, "Organization billing is locked for abuse.");
+    }
+    if (!enforcementEnabled(c.env)) {
+      return null;
+    }
+    const allowed =
+      feature === "room_memory"
+        ? ev.current_plan !== "free"
+        : ev.current_plan === "team" ||
+          ev.current_plan === "business" ||
+          ev.current_plan === "enterprise";
+    if (!allowed) {
+      const recommendedPlan = feature === "room_memory" ? "pro" : "team";
+      return c.json(
+        {
+          allow: false,
+          code: "FEATURE_NOT_IN_PLAN",
+          current_plan: ev.current_plan,
+          recommended_plan: recommendedPlan,
+          feature,
+          upgrade_url: "/app/commercial",
+          error: {
+            code: "FEATURE_NOT_IN_PLAN",
+            message: `Upgrade to ${recommendedPlan} to unlock ${feature}.`,
+            request_id: c.get("requestId"),
+          },
+        },
+        402,
+      );
+    }
+    return null;
+  }
+  const denial = await checkFeature(c.env, orgId, feature);
+  if (denial) {
+    return c.json(denialBody(c.get("requestId"), denial), 402);
+  }
+  return null;
+}
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -138,10 +216,10 @@ export function registerControlPlaneRoutes(
   app.get("/orgs/:orgId/rooms/:roomId/memory", async (c) => {
     const actor = await requireHuman(c, "room.read");
     if (!actor.ok) return actor.response;
-    const denial = await checkFeature(c.env, actor.orgId, "room_memory");
-    if (denial) return c.json(denialBody(c.get("requestId"), denial), 402);
     const roomId = c.req.param("roomId");
     if (!isId(roomId, "room")) return jsonError(c, 404, "NOT_FOUND", "Room not found.");
+    const featureGate = await checkW7FeatureGate(c, actor.orgId, "room_memory");
+    if (featureGate) return featureGate;
     const memory = await c.env.ROOM.getByName(`room:${actor.orgId}:${roomId}`).memory(
       { orgId: actor.orgId, roomId, actorType: "human", actorId: actor.human.userId },
       true,
@@ -844,9 +922,9 @@ async function createRole(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
-  const roleFeature = await checkFeature(c.env, actor.orgId, "roles");
+  const roleFeature = await checkW7FeatureGate(c, actor.orgId, "roles");
   if (roleFeature) {
-    return c.json(denialBody(c.get("requestId"), roleFeature), 402);
+    return roleFeature;
   }
   return mutate(c, actor.human.userId, "role.create", async () => {
     const body = await readBody(c, ["code", "name"]);
@@ -883,9 +961,9 @@ async function grantPermission(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
-  const roleFeature = await checkFeature(c.env, actor.orgId, "roles");
+  const roleFeature = await checkW7FeatureGate(c, actor.orgId, "roles");
   if (roleFeature) {
-    return c.json(denialBody(c.get("requestId"), roleFeature), 402);
+    return roleFeature;
   }
   const roleId = c.req.param("roleId");
   if (!isId(roleId, "role")) {
@@ -978,6 +1056,29 @@ async function rooms(c: Ctx): Promise<Response> {
   const like = query.trim()
     ? `%${query.trim().replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`
     : null;
+  if (actor.w7Role === "guest") {
+    const scopedRoomIds = [...new Set(actor.w7RoomScope ?? [])];
+    if (scopedRoomIds.length === 0) {
+      return c.json({ items: [], next_cursor: null });
+    }
+    const scopePlaceholders = scopedRoomIds.map(() => "?").join(", ");
+    const rows = await c.env.DB.prepare(
+      `SELECT id, name, department_id, status, created_at FROM rooms
+       WHERE org_id = ? AND status = 'active' AND id IN (${scopePlaceholders})
+         AND (? IS NULL OR id > ?)
+         AND (? IS NULL OR name LIKE ? ESCAPE '\\')
+       ORDER BY id ASC LIMIT ?`,
+    )
+      .bind(actor.orgId, ...scopedRoomIds, page.after, page.after, like, like, page.limit + 1)
+      .all<{
+        id: string;
+        name: string;
+        department_id: string | null;
+        status: string;
+        created_at: string;
+      }>();
+    return c.json(pageBody(rows.results, page.limit, (row) => row));
+  }
   const rows = await c.env.DB.prepare(
     `SELECT id, name, department_id, status, created_at FROM rooms
      WHERE org_id = ? AND status = 'active' AND (? IS NULL OR id > ?)
@@ -1015,7 +1116,8 @@ async function createRoom(c: Ctx): Promise<Response> {
     if (!body.ok) {
       return body.failure;
     }
-    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
+    if (useW7Entitlements) {
       const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "rooms");
       if (!w7Eval.allow) {
         return {
@@ -1033,16 +1135,17 @@ async function createRoom(c: Ctx): Promise<Response> {
           },
         };
       }
+    } else {
+      const roomLimit = await checkResourceLimit(c.env, actor.orgId, "rooms");
+      if (roomLimit) return { status: 402, body: denialBody(c.get("requestId"), roomLimit) };
     }
-    const roomLimit = await checkResourceLimit(c.env, actor.orgId, "rooms");
-    if (roomLimit) return { status: 402, body: denialBody(c.get("requestId"), roomLimit) };
     try {
       const store = new FoundationStore(c.env.DB);
       const created = await store.createRoom(actor.orgId, {
         name: body.value.name,
         departmentId: body.value.department_id,
       });
-      if (enforcementEnabled(c.env)) {
+      if (!useW7Entitlements && enforcementEnabled(c.env)) {
         const ent = await resolveEntitlement(c.env, actor.orgId);
         const limit = effectiveLimit(ent, "rooms");
         if (limit !== null) {
@@ -1248,6 +1351,21 @@ async function postMessage(c: Ctx): Promise<Response> {
         posted.reason === "TENANT_BOUNDARY" ? 404 : posted.reason === "INVALID_INPUT" ? 400 : 403;
       return failure(status, posted.reason, "Message was rejected.");
     }
+    if (!posted.duplicate && isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      const fanout = dispatchW5PublicApiWebhooks(c.env, actor.orgId, "room.message", {
+        event_id: posted.event.event_id,
+        room_id: roomId,
+        seq: posted.event.seq,
+        actor_type: "human",
+        actor_id: actor.human.userId,
+        text,
+      }).catch(() => 0);
+      try {
+        c.executionCtx.waitUntil(fanout);
+      } catch {
+        await fanout;
+      }
+    }
     return {
       status: posted.duplicate ? 200 : 201,
       body: { event: posted.event, duplicate: posted.duplicate },
@@ -1278,12 +1396,17 @@ async function roomEvents(c: Ctx): Promise<Response> {
   if (!/^\d+$/.test(after) || Number(after) > 1_000_000) {
     return jsonError(c, 400, "INVALID_INPUT", "Sequence is not valid.");
   }
-  const minCreatedAt = enforcementEnabled(c.env)
-    ? new Date(
-        Date.now() -
-          (await resolveEntitlement(c.env, actor.orgId)).limits.history_days * 86_400_000,
-      ).toISOString()
-    : undefined;
+  let minCreatedAt: string | undefined;
+  if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    const historyDays = await resolveW7HistoryDays(c.env, actor.orgId);
+    if (historyDays !== null) {
+      minCreatedAt = new Date(Date.now() - historyDays * 86_400_000).toISOString();
+    }
+  } else if (enforcementEnabled(c.env)) {
+    minCreatedAt = new Date(
+      Date.now() - (await resolveEntitlement(c.env, actor.orgId)).limits.history_days * 86_400_000,
+    ).toISOString();
+  }
   const log = await c.env.ROOM.getByName(`room:${actor.orgId}:${roomId}`).eventsSince({
     orgId: actor.orgId,
     roomId,
@@ -1333,6 +1456,39 @@ async function tasks(c: Ctx): Promise<Response> {
   }
   const placeholders = states ? states.map(() => "?").join(", ") : "";
   const stateSql = states ? `AND state IN (${placeholders})` : "";
+  if (actor.w7Role === "guest") {
+    const scopedRoomIds = [...new Set(actor.w7RoomScope ?? [])];
+    if (scopedRoomIds.length === 0 || (roomId && !scopedRoomIds.includes(roomId))) {
+      return c.json({ items: [], next_cursor: null });
+    }
+    const effectiveRooms = roomId ? [roomId] : scopedRoomIds;
+    const roomPlaceholders = effectiveRooms.map(() => "?").join(", ");
+    const rows = await c.env.DB.prepare(
+      `SELECT id, title, state, assignee_id, room_id, handoff_count, pause_reason, updated_at
+       FROM tasks
+       WHERE org_id = ? AND (? IS NULL OR id > ?) AND room_id IN (${roomPlaceholders}) ${stateSql}
+       ORDER BY id ASC LIMIT ?`,
+    )
+      .bind(
+        actor.orgId,
+        page.after,
+        page.after,
+        ...effectiveRooms,
+        ...(states ?? []),
+        page.limit + 1,
+      )
+      .all<{
+        id: string;
+        title: string;
+        state: string;
+        assignee_id: string | null;
+        room_id: string | null;
+        handoff_count: number;
+        pause_reason: string | null;
+        updated_at: string;
+      }>();
+    return c.json(pageBody(rows.results, page.limit, (row) => row));
+  }
   const rows = await c.env.DB.prepare(
     `SELECT id, title, state, assignee_id, room_id, handoff_count, pause_reason, updated_at
      FROM tasks
@@ -1388,6 +1544,28 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
   if (!body.ok) {
     return c.json(body.failure.body, body.failure.status as 400);
   }
+  if (
+    !taskId &&
+    actor.actorType === "human" &&
+    isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")
+  ) {
+    const targetRoomId = typeof body.value.room_id === "string" ? body.value.room_id : null;
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      actor.orgId,
+      actor.actorId,
+      targetRoomId,
+      "task.create",
+    );
+    if (!w7Rbac.allow) {
+      return jsonError(
+        c,
+        403,
+        w7Rbac.reason,
+        "W7 role policy forbids creating tasks in this room.",
+      );
+    }
+  }
   return mutate(
     c,
     actor.actorId,
@@ -1396,6 +1574,25 @@ async function sendTask(c: Ctx, taskId: string | null): Promise<Response> {
       const command = taskId ? body.value.command : "create";
       if (typeof command !== "string" || !TASK_COMMANDS.has(command)) {
         return failure(400, "INVALID_INPUT", "Task command is not valid.");
+      }
+      if (!taskId && isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+        const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "tasks");
+        if (!w7Eval.allow) {
+          return {
+            status: w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+            body: {
+              ...w7Eval,
+              error: {
+                code: w7Eval.code,
+                message:
+                  w7Eval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for tasks. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+          };
+        }
       }
       const expectedHandoff = body.value.expected_handoff;
       if (expectedHandoff !== undefined && actor.actorType !== "human")
@@ -1500,6 +1697,12 @@ async function task(c: Ctx): Promise<Response> {
     .first<Record<string, string | number | null>>();
   if (!row) {
     return jsonError(c, 404, "NOT_FOUND", "Task was not found.");
+  }
+  if (actor.w7Role === "guest") {
+    const taskRoomId = typeof row.room_id === "string" ? row.room_id : null;
+    if (!taskRoomId || !(actor.w7RoomScope ?? []).includes(taskRoomId)) {
+      return jsonError(c, 403, "ROOM_SCOPE_DENIED", "W7 role policy forbids access to this task.");
+    }
   }
   const dependencies = await c.env.DB.prepare(
     `SELECT depends_on FROM task_dependencies WHERE org_id = ? AND task_id = ? ORDER BY depends_on ASC`,
@@ -1607,6 +1810,9 @@ async function dagGraph(c: Ctx): Promise<Response> {
     .bind(org, id)
     .first<{ plan_id: string; room_id: string }>();
   if (!node) return jsonError(c, 404, "NOT_FOUND", "Task plan was not found.");
+  if (actor.w7Role === "guest" && !(actor.w7RoomScope ?? []).includes(node.room_id)) {
+    return jsonError(c, 403, "ROOM_SCOPE_DENIED", "W7 role policy forbids access to this task.");
+  }
   const nodes = (
     await c.env.DB.prepare(
       "SELECT t.id,n.node_key AS key,t.title,t.state,t.assignee_id AS assignee FROM task_plan_nodes n JOIN tasks t ON t.org_id=n.org_id AND t.id=n.task_id WHERE n.org_id=? AND n.room_id=? AND n.plan_id=? ORDER BY n.node_key",
@@ -1711,6 +1917,12 @@ async function leases(c: Ctx): Promise<Response> {
         expires_at: lease.expiresAt,
       })),
     });
+  }
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, orgId, principal.actorId);
+    if (!w7Role.active || !w7Role.role || w7Role.role === "billing" || w7Role.role === "guest") {
+      return jsonError(c, 403, "NO_PERMISSION", "Request was rejected.");
+    }
   }
   const orgWide = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
@@ -1832,8 +2044,51 @@ async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory):
     )
       .bind(actor.orgId, repoFullName)
       .first();
-    const repoLimit = already ? null : await checkResourceLimit(c.env, actor.orgId, "repos");
-    if (repoLimit) return { status: 402, body: denialBody(c.get("requestId"), repoLimit) };
+    const useW7Entitlements = isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED");
+    if (useW7Entitlements) {
+      if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+        return failure(403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
+      if (!already) {
+        const w7PlanEval = await evaluateW7ResourceCreation(c.env, actor.orgId, "history_days");
+        if (!w7PlanEval.allow) {
+          return failure(403, w7PlanEval.code, "Organization billing is locked for abuse.");
+        }
+        const repoLimitMax = W7_REPO_LIMITS[w7PlanEval.current_plan] ?? null;
+        if (repoLimitMax !== null) {
+          const countRow = await c.env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM org_repos WHERE org_id = ?",
+          )
+            .bind(actor.orgId)
+            .first<{ n: number }>();
+          const currentRepos = Number(countRow?.n ?? 0);
+          if (currentRepos >= repoLimitMax) {
+            const recommendedPlan = w7PlanEval.current_plan === "free" ? "pro" : "team";
+            return {
+              status: 402,
+              body: {
+                allow: false,
+                code: "UPGRADE_REQUIRED",
+                current_plan: w7PlanEval.current_plan,
+                recommended_plan: recommendedPlan,
+                resource: "repos",
+                limit: repoLimitMax,
+                current_usage: currentRepos,
+                upgrade_url: "/app/commercial",
+                error: {
+                  code: "UPGRADE_REQUIRED",
+                  message: "Plan limit reached for repos. Upgrade required.",
+                  request_id: c.get("requestId"),
+                },
+              },
+            };
+          }
+        }
+      }
+    } else {
+      const repoLimit = already ? null : await checkResourceLimit(c.env, actor.orgId, "repos");
+      if (repoLimit) return { status: 402, body: denialBody(c.get("requestId"), repoLimit) };
+    }
     const installation = await c.env.DB.prepare(
       `SELECT revoked_at FROM github_installations WHERE org_id = ? AND installation_id = ?`,
     )
@@ -1922,7 +2177,7 @@ async function linkGithubRepo(c: Ctx, githubClientFactory: GitHubClientFactory):
           now,
         ),
       ]);
-      if (!already && enforcementEnabled(c.env)) {
+      if (!already && !useW7Entitlements && enforcementEnabled(c.env)) {
         const ent = await resolveEntitlement(c.env, actor.orgId);
         const limit = effectiveLimit(ent, "repos");
         if (limit !== null) {
@@ -2020,6 +2275,25 @@ async function artifacts(c: Ctx): Promise<Response> {
   if (!page.ok) {
     return page.response;
   }
+  if (actor.w7Role === "guest") {
+    const scopedRoomIds = [...new Set(actor.w7RoomScope ?? [])];
+    if (scopedRoomIds.length === 0) {
+      return c.json({ items: [], next_cursor: null });
+    }
+    const scopePlaceholders = scopedRoomIds.map(() => "?").join(", ");
+    const rows = await c.env.DB.prepare(
+      `SELECT a.id, a.room_id, a.task_id, a.creator_type, a.creator_id, a.canonical_version, a.updated_at,
+              v.sha256, v.media_type, v.size, v.filename
+       FROM artifacts a
+       JOIN artifact_versions v
+         ON v.org_id = a.org_id AND v.artifact_id = a.id AND v.version = a.canonical_version
+       WHERE a.org_id = ? AND a.room_id IN (${scopePlaceholders}) AND (? IS NULL OR a.id > ?)
+       ORDER BY a.id ASC LIMIT ?`,
+    )
+      .bind(actor.orgId, ...scopedRoomIds, page.after, page.after, page.limit + 1)
+      .all<Record<string, string | number | null>>();
+    return c.json(pageBody(rows.results, page.limit, (row) => row));
+  }
   const rows = await c.env.DB.prepare(
     `SELECT a.id, a.room_id, a.task_id, a.creator_type, a.creator_id, a.canonical_version, a.updated_at,
             v.sha256, v.media_type, v.size, v.filename
@@ -2084,20 +2358,25 @@ async function audit(c: Ctx): Promise<Response> {
   if (!actor.ok) {
     return actor.response;
   }
-  const auditFeature = await checkFeature(c.env, actor.orgId, "audit_log");
+  const auditFeature = await checkW7FeatureGate(c, actor.orgId, "audit_log");
   if (auditFeature) {
-    return c.json(denialBody(c.get("requestId"), auditFeature), 402);
+    return auditFeature;
   }
   const page = readPage(c, "evt");
   if (!page.ok) {
     return page.response;
   }
-  const cutoff = enforcementEnabled(c.env)
-    ? new Date(
-        Date.now() -
-          (await resolveEntitlement(c.env, actor.orgId)).limits.history_days * 86_400_000,
-      ).toISOString()
-    : "";
+  let cutoff = "";
+  if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    const historyDays = await resolveW7HistoryDays(c.env, actor.orgId);
+    if (historyDays !== null) {
+      cutoff = new Date(Date.now() - historyDays * 86_400_000).toISOString();
+    }
+  } else if (enforcementEnabled(c.env)) {
+    cutoff = new Date(
+      Date.now() - (await resolveEntitlement(c.env, actor.orgId)).limits.history_days * 86_400_000,
+    ).toISOString();
+  }
   const rows = await c.env.DB.prepare(
     `SELECT event_id, type, actor_type, actor_id, subject_type, subject_id, seq, occurred_at,
             authorization_decision, policy_version
@@ -2220,6 +2499,15 @@ async function requireManagerActor(
       ),
     };
   }
+  if (principal.actorType === "human" && isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, orgId, principal.actorId);
+    if (!w7Role.active || (w7Role.role !== "owner" && w7Role.role !== "admin")) {
+      return {
+        ok: false,
+        response: jsonError(c, 403, "NO_PERMISSION", "Manager access is required."),
+      };
+    }
+  }
   const authority = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
     orgId,
     actorType: principal.actorType,
@@ -2283,7 +2571,16 @@ async function closeEmployeeSockets(
 export async function requireHuman(
   c: Ctx,
   permission: string | null,
-): Promise<{ ok: true; human: HumanActor; orgId: string } | { ok: false; response: Response }> {
+): Promise<
+  | {
+      ok: true;
+      human: HumanActor;
+      orgId: string;
+      w7Role?: W7HumanRole | null;
+      w7RoomScope?: string[];
+    }
+  | { ok: false; response: Response }
+> {
   const orgId = c.req.param("orgId");
   if (!isId(orgId, "org")) {
     return { ok: false, response: jsonError(c, 404, "NOT_FOUND", "Organization was not found.") };
@@ -2299,6 +2596,87 @@ export async function requireHuman(
   });
   if (verified.decision !== "ALLOW" || !verified.userId || !verified.sessionId) {
     return { ok: false, response: jsonError(c, 401, "SESSION_INVALID", "Session is not valid.") };
+  }
+  let resolvedW7Role: W7HumanRole | null = null;
+  let resolvedW7RoomScope: string[] | undefined;
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, orgId, verified.userId);
+    if (!w7Role.active || !w7Role.role) {
+      return {
+        ok: false,
+        response: jsonError(c, 403, "NO_PERMISSION", "Request was rejected."),
+      };
+    }
+    if (w7Role.role === "billing") {
+      return {
+        ok: false,
+        response: jsonError(
+          c,
+          403,
+          "NO_PERMISSION",
+          "Billing role does not have control-plane access.",
+        ),
+      };
+    }
+    resolvedW7Role = w7Role.role;
+    resolvedW7RoomScope = w7Role.roomScope;
+    if (w7Role.role === "guest") {
+      const roomId = c.req.param("roomId");
+      if (roomId !== undefined) {
+        if (!isId(roomId, "room")) {
+          return { ok: false, response: jsonError(c, 404, "NOT_FOUND", "Room was not found.") };
+        }
+        const w7Rbac = await enforceW7RoomRbacIfEnabled(
+          c.env,
+          orgId,
+          verified.userId,
+          roomId,
+          permission ?? "room.read",
+        );
+        if (!w7Rbac.allow) {
+          return {
+            ok: false,
+            response: jsonError(
+              c,
+              403,
+              w7Rbac.reason,
+              "W7 role policy forbids access to this room.",
+            ),
+          };
+        }
+        return {
+          ok: true,
+          orgId,
+          human: { userId: verified.userId, sessionId: verified.sessionId },
+          w7Role: "guest",
+          w7RoomScope: w7Role.roomScope,
+        };
+      }
+      const method = c.req.method.toUpperCase();
+      const path = c.req.path;
+      const guestAllowedNonRoomRoute =
+        (method === "GET" && /^\/orgs\/[^/]+\/(me|rooms|tasks|artifacts)$/.test(path)) ||
+        (method === "GET" && /^\/orgs\/[^/]+\/tasks\/[^/]+(\/graph)?$/.test(path)) ||
+        (method === "POST" && /^\/orgs\/[^/]+\/tasks$/.test(path));
+      if (!guestAllowedNonRoomRoute) {
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            403,
+            "NO_PERMISSION",
+            "Guest role is restricted to scoped room endpoints.",
+          ),
+        };
+      }
+      return {
+        ok: true,
+        orgId,
+        human: { userId: verified.userId, sessionId: verified.sessionId },
+        w7Role: "guest",
+        w7RoomScope: w7Role.roomScope,
+      };
+    }
   }
   if (permission) {
     const decision = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
@@ -2321,6 +2699,7 @@ export async function requireHuman(
     ok: true,
     orgId,
     human: { userId: verified.userId, sessionId: verified.sessionId },
+    ...(resolvedW7Role ? { w7Role: resolvedW7Role, w7RoomScope: resolvedW7RoomScope } : {}),
   };
 }
 

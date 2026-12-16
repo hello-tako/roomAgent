@@ -1,6 +1,8 @@
+import { notifyRoom } from "@ai-company/room";
 import { env } from "cloudflare:workers";
 import { Hono } from "hono";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { dispatchRoomNotifications } from "../src/room-notifications";
 import { registerW6PwaPushRoutes, type AppEnv } from "../src/w6-pwa-push";
 import { createStudio, organizationStub } from "./helpers";
 
@@ -53,11 +55,60 @@ async function issueHumanToken(orgId: string, userId: string): Promise<string> {
   return issued.token;
 }
 
-const VALID_KEYS = {
-  // 65-byte uncompressed P-256 point (0x04 + 64 bytes -> 87 base64url chars) & 16-byte auth (22 chars)
-  p256dh: "B" + "A".repeat(86),
+function encodeBase64Url(raw: Uint8Array): string {
+  return btoa(String.fromCharCode(...raw))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+async function generateOnCurvePushMaterial(): Promise<{ p256dh: string; auth: string }> {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  const rawPublic = new Uint8Array(
+    (await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer,
+  );
+  const rawAuth = crypto.getRandomValues(new Uint8Array(16));
+  return {
+    p256dh: encodeBase64Url(rawPublic),
+    auth: encodeBase64Url(rawAuth),
+  };
+}
+
+async function generateVapidFixture(): Promise<{
+  privateJwkJson: string;
+  publicBase64Url: string;
+}> {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  const rawPublic = new Uint8Array(
+    (await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer,
+  );
+  return {
+    privateJwkJson: JSON.stringify(privateJwk),
+    publicBase64Url: encodeBase64Url(rawPublic),
+  };
+}
+
+// 65-byte uncompressed header (0x04 + 64 zero bytes -> 87 base64url chars), off the P-256 curve.
+const OFF_CURVE_P256DH = "B" + "A".repeat(86);
+
+let VALID_KEYS = {
+  p256dh: "",
   auth: "A".repeat(22),
 };
+
+beforeAll(async () => {
+  VALID_KEYS = await generateOnCurvePushMaterial();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("Wave W6 PWA & Web Push API", () => {
   it("gates all routes behind W6_PWA_PUSH_ENABLED (404 FEATURE_DISABLED when OFF)", async () => {
@@ -287,7 +338,7 @@ describe("Wave W6 PWA & Web Push API", () => {
     expect(await statusRes.json()).toEqual({
       ok: true,
       enabled: true,
-      vapidConfigured: true,
+      vapidConfigured: false,
       vapidPublicKey: null,
       subscribed: true,
       pushCount: 1,
@@ -565,5 +616,399 @@ describe("Wave W6 PWA & Web Push API", () => {
       ctx,
     );
     expect(crossOrgRes.status).toBe(404);
+  });
+
+  it("derives vapidPublicKey from VAPID_PRIVATE_JWK + VAPID_SUBJECT and reports vapidConfigured accurately", async () => {
+    const app = createTestApp();
+    const { org } = await createStudio("W6 VAPID Parity Org");
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const vapidFixture = await generateVapidFixture();
+
+    // 1. WEBHOOK_ENCRYPTION_KEY present, neither VAPID_PRIVATE_JWK nor WEB_PUSH_PUBLIC_KEY set -> false / null
+    const noVapidRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/pwa/status`, {
+        headers: { authorization: `Bearer ${ownerAuth}` },
+      }),
+      w6Env({
+        VAPID_PRIVATE_JWK: undefined,
+        VAPID_SUBJECT: undefined,
+        WEB_PUSH_PUBLIC_KEY: undefined,
+      }),
+      ctx,
+    );
+    expect(noVapidRes.status).toBe(200);
+    expect(await noVapidRes.json()).toEqual({
+      ok: true,
+      enabled: true,
+      vapidConfigured: false,
+      vapidPublicKey: null,
+      subscribed: false,
+      pushCount: 0,
+    });
+
+    // 2. VAPID_PRIVATE_JWK + VAPID_SUBJECT + WEBHOOK_ENCRYPTION_KEY (WEB_PUSH_PUBLIC_KEY unset) -> derived 87-char key
+    const derivedRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/pwa/status`, {
+        headers: { authorization: `Bearer ${ownerAuth}` },
+      }),
+      w6Env({
+        VAPID_PRIVATE_JWK: vapidFixture.privateJwkJson,
+        VAPID_SUBJECT: "https://placeholder.example.test",
+        WEB_PUSH_PUBLIC_KEY: undefined,
+      }),
+      ctx,
+    );
+    expect(derivedRes.status).toBe(200);
+    expect(await derivedRes.json()).toEqual({
+      ok: true,
+      enabled: true,
+      vapidConfigured: true,
+      vapidPublicKey: vapidFixture.publicBase64Url,
+      subscribed: false,
+      pushCount: 0,
+    });
+    expect(vapidFixture.publicBase64Url).toHaveLength(87);
+
+    // 3. Valid on-curve WEB_PUSH_PUBLIC_KEY fallback when VAPID_PRIVATE_JWK is unset
+    const fallbackRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/pwa/status`, {
+        headers: { authorization: `Bearer ${ownerAuth}` },
+      }),
+      w6Env({
+        VAPID_PRIVATE_JWK: undefined,
+        VAPID_SUBJECT: undefined,
+        WEB_PUSH_PUBLIC_KEY: vapidFixture.publicBase64Url,
+      }),
+      ctx,
+    );
+    expect(fallbackRes.status).toBe(200);
+    expect(await fallbackRes.json()).toEqual({
+      ok: true,
+      enabled: true,
+      vapidConfigured: true,
+      vapidPublicKey: vapidFixture.publicBase64Url,
+      subscribed: false,
+      pushCount: 0,
+    });
+
+    // 4. Off-curve or malformed WEB_PUSH_PUBLIC_KEY is rejected -> vapidConfigured: false, vapidPublicKey: null
+    const badFallbackRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/pwa/status`, {
+        headers: { authorization: `Bearer ${ownerAuth}` },
+      }),
+      w6Env({
+        VAPID_PRIVATE_JWK: undefined,
+        VAPID_SUBJECT: undefined,
+        WEB_PUSH_PUBLIC_KEY: OFF_CURVE_P256DH,
+      }),
+      ctx,
+    );
+    expect(badFallbackRes.status).toBe(200);
+    expect(await badFallbackRes.json()).toEqual({
+      ok: true,
+      enabled: true,
+      vapidConfigured: false,
+      vapidPublicKey: null,
+      subscribed: false,
+      pushCount: 0,
+    });
+  });
+
+  it("rejects off-curve 65-byte 0x04 p256dh points and empty triggers: [] with 400 while defaulting omitted triggers", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W6 Curve & Triggers Validation Org");
+    const room = await store.createRoom(org.id, { name: "Validation Room", departmentId: null });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const activeEnv = w6Env();
+
+    // Off-curve 65-byte 0x04... key must fail with 400
+    const offCurveRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint: "https://fcm.googleapis.com/fcm/send/placeholder-off-curve",
+          keys: {
+            p256dh: OFF_CURVE_P256DH,
+            auth: VALID_KEYS.auth,
+          },
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(offCurveRes.status).toBe(400);
+    const offCurveBody = (await offCurveRes.json()) as { error: { code: string } };
+    expect(offCurveBody.error.code).toBe("INVALID_P256DH_KEY");
+
+    // Empty triggers: [] must fail with 400
+    const emptyTriggersRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint: "https://fcm.googleapis.com/fcm/send/placeholder-empty-triggers",
+          keys: VALID_KEYS,
+          triggers: [],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(emptyTriggersRes.status).toBe(400);
+    const emptyTriggersBody = (await emptyTriggersRes.json()) as { error: { code: string } };
+    expect(emptyTriggersBody.error.code).toBe("INVALID_INPUT");
+
+    // Omitted triggers defaults to ["mention", "approval", "sla_breach"]
+    const defaultTriggersRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint: "https://fcm.googleapis.com/fcm/send/placeholder-default-triggers",
+          keys: VALID_KEYS,
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(defaultTriggersRes.status).toBe(200);
+    const defaultTriggersBody = (await defaultTriggersRes.json()) as {
+      subscription: { triggers: string[] };
+    };
+    expect(defaultTriggersBody.subscription.triggers).toEqual([
+      "mention",
+      "approval",
+      "sla_breach",
+    ]);
+  });
+
+  it("preserves revision on idempotent re-subscribe and updates revision when triggers or keys change", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W6 Revision Stability Org");
+    const room = await store.createRoom(org.id, { name: "Revision Room", departmentId: null });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const activeEnv = w6Env();
+    const endpoint = "https://fcm.googleapis.com/fcm/send/placeholder-revision-sub";
+
+    const readPrefRow = () =>
+      env.DB.prepare(
+        `SELECT target_hash, revision
+         FROM room_notification_preferences
+         WHERE org_id = ? AND room_id = ? AND user_id = ? AND channel = 'web_push'`,
+      )
+        .bind(org.id, room.id, org.createdByUserId)
+        .first<{ target_hash: string; revision: string }>();
+
+    // Initial subscribe
+    const firstRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint,
+          keys: VALID_KEYS,
+          triggers: ["mention", "approval"],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(firstRes.status).toBe(200);
+    const firstRow = await readPrefRow();
+    expect(firstRow).not.toBeNull();
+
+    // Idempotent re-subscribe (identical endpoint, keys, and triggers)
+    const secondRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint,
+          keys: VALID_KEYS,
+          triggers: ["approval", "mention"],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(secondRes.status).toBe(200);
+    const secondRow = await readPrefRow();
+    expect(secondRow?.target_hash).toBe(firstRow?.target_hash);
+    expect(secondRow?.revision).toBe(firstRow?.revision);
+
+    // Changing triggers rotates target_hash and revision
+    const thirdRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint,
+          keys: VALID_KEYS,
+          triggers: ["sla_breach"],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(thirdRes.status).toBe(200);
+    const thirdRow = await readPrefRow();
+    expect(thirdRow?.target_hash).not.toBe(secondRow?.target_hash);
+    expect(thirdRow?.revision).not.toBe(secondRow?.revision);
+
+    // Changing keys on the same endpoint rotates target_hash and revision
+    const rotatedMaterial = await generateOnCurvePushMaterial();
+    const fourthRes = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAuth}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint,
+          keys: rotatedMaterial,
+          triggers: ["sla_breach"],
+        }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(fourthRes.status).toBe(200);
+    const fourthRow = await readPrefRow();
+    expect(fourthRow?.target_hash).not.toBe(thirdRow?.target_hash);
+    expect(fourthRow?.revision).not.toBe(thirdRow?.revision);
+  });
+
+  it("filters real Web Push delivery in room-notifications.ts against W6 stored triggers and preserves queued jobs on idempotent re-subscribe", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W6 Delivery Trigger Filter Org");
+    const room = await store.createRoom(org.id, {
+      name: "Delivery Filter Room",
+      departmentId: null,
+    });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const vapidFixture = await generateVapidFixture();
+    const deliveryEnv = w6Env({
+      V7_GATEWAY_ENABLED: "1",
+      VAPID_PRIVATE_JWK: vapidFixture.privateJwkJson,
+      VAPID_SUBJECT: "mailto:ops@placeholder.example.test",
+    });
+    const endpoint = "https://fcm.googleapis.com/fcm/send/placeholder-delivery-filter";
+
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(
+      async () => new Response(null, { status: 201 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      // 1. Subscribe with ["mention"] only -> "approval" and "sla" jobs should be skipped ("cancelled")
+      const mentionOnlyRes = await app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ownerAuth}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            endpoint,
+            keys: VALID_KEYS,
+            triggers: ["mention"],
+          }),
+        }),
+        deliveryEnv,
+        ctx,
+      );
+      expect(mentionOnlyRes.status).toBe(200);
+
+      const baseNow = Date.now();
+      await notifyRoom(env.DB, org.id, room.id, "approval", "placeholder-approval-skip");
+      await notifyRoom(env.DB, org.id, room.id, "sla", "placeholder-sla-skip");
+      await dispatchRoomNotifications(deliveryEnv, baseNow);
+
+      const skippedJobs = await env.DB.prepare(
+        `SELECT event, status FROM room_notification_jobs WHERE org_id = ? AND room_id = ? ORDER BY id ASC`,
+      )
+        .bind(org.id, room.id)
+        .all<{ event: string; status: string }>();
+      expect(skippedJobs.results).toEqual([
+        { event: "approval", status: "cancelled" },
+        { event: "sla", status: "cancelled" },
+      ]);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 2. Subscribe with ["sla_breach"], enqueue "sla" + "approval", re-subscribe identically before dispatch, and verify "sla" sends while "approval" cancels
+      const slaSubBody = JSON.stringify({
+        endpoint,
+        keys: VALID_KEYS,
+        triggers: ["sla_breach"],
+      });
+      const slaSubRes = await app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ownerAuth}`,
+            "content-type": "application/json",
+          },
+          body: slaSubBody,
+        }),
+        deliveryEnv,
+        ctx,
+      );
+      expect(slaSubRes.status).toBe(200);
+
+      await notifyRoom(env.DB, org.id, room.id, "sla", "placeholder-sla-deliver");
+      await notifyRoom(env.DB, org.id, room.id, "approval", "placeholder-approval-skip-2");
+
+      // Re-subscribe with identical config while jobs are queued: revision must stay intact so "sla" job still delivers!
+      const idempotentRes = await app.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/push/subscribe`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ownerAuth}`,
+            "content-type": "application/json",
+          },
+          body: slaSubBody,
+        }),
+        deliveryEnv,
+        ctx,
+      );
+      expect(idempotentRes.status).toBe(200);
+
+      await dispatchRoomNotifications(deliveryEnv, baseNow + 180_000);
+
+      const allJobs = await env.DB.prepare(
+        `SELECT event, status FROM room_notification_jobs WHERE org_id = ? AND room_id = ? ORDER BY id ASC`,
+      )
+        .bind(org.id, room.id)
+        .all<{ event: string; status: string }>();
+      expect(allJobs.results).toEqual([
+        { event: "approval", status: "cancelled" },
+        { event: "sla", status: "cancelled" },
+        { event: "sla", status: "sent" },
+        { event: "approval", status: "cancelled" },
+      ]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(endpoint);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

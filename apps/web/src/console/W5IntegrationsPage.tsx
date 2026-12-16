@@ -9,6 +9,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Send,
   Trash2,
   Webhook,
   Wrench,
@@ -24,16 +25,21 @@ import {
   createPublicWebhook,
   createToolConnector,
   deleteChatConnector,
+  deletePublicWebhook,
+  deleteToolConnector,
+  getRoomSnapshot,
   isW5FeatureDisabledError,
   listChatConnectors,
   listPublicWebhooks,
   listToolConnectors,
   publicOpenApiUrl,
   syncToolConnector,
+  testPublicWebhook,
   type ChatChannel,
   type ChatConnectorRecord,
   type ChatWakePolicy,
   type PublicWebhookRecord,
+  type PublicWebhookTestResult,
   type ToolConnectorMode,
   type ToolConnectorRecord,
   type ToolProvider,
@@ -95,7 +101,14 @@ export function W5IntegrationsPage() {
   const [activeTab, setActiveTab] = useState<IntegrationsTab>("chat");
   const [selectedRoomId, setSelectedRoomId] = useState("");
   const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
-  const [featureDisabled, setFeatureDisabled] = useState(false);
+  const [roomMemberIds, setRoomMemberIds] = useState<string[] | null>(null);
+  const [featureDisabledByTab, setFeatureDisabledByTab] = useState<
+    Record<IntegrationsTab, boolean>
+  >({
+    chat: false,
+    tools: false,
+    api: false,
+  });
 
   // Chat connectors state
   const [chatConnectors, setChatConnectors] = useState<ChatConnectorRecord[]>([]);
@@ -104,6 +117,7 @@ export function W5IntegrationsPage() {
   const [chatTarget, setChatTarget] = useState("");
   const [chatEmployeeId, setChatEmployeeId] = useState("");
   const [chatSecret, setChatSecret] = useState("");
+  const [chatOutboundCredential, setChatOutboundCredential] = useState("");
   const [chatWakePolicy, setChatWakePolicy] = useState<ChatWakePolicy>("allowlist");
   const [chatAllowlist, setChatAllowlist] = useState("");
   const [creatingChat, setCreatingChat] = useState(false);
@@ -118,6 +132,7 @@ export function W5IntegrationsPage() {
   const [toolSecret, setToolSecret] = useState("");
   const [creatingTool, setCreatingTool] = useState(false);
   const [syncingToolId, setSyncingToolId] = useState<string | null>(null);
+  const [deletingToolId, setDeletingToolId] = useState<string | null>(null);
   const [lastSyncByTool, setLastSyncByTool] = useState<Record<string, ToolSyncDeliveryRecord>>({});
 
   // Public API & webhooks state
@@ -128,10 +143,23 @@ export function W5IntegrationsPage() {
   const [webhookSecret, setWebhookSecret] = useState("");
   const [webhookEvents, setWebhookEvents] = useState("room.message,task.updated");
   const [creatingWebhook, setCreatingWebhook] = useState(false);
+  const [deletingWebhookId, setDeletingWebhookId] = useState<string | null>(null);
+  const [testingWebhookId, setTestingWebhookId] = useState<string | null>(null);
+  const [lastTestByWebhook, setLastTestByWebhook] = useState<
+    Record<string, PublicWebhookTestResult>
+  >({});
   const [createdWebhookSecret, setCreatedWebhookSecret] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const openApiUrl = useMemo(() => publicOpenApiUrl(), []);
+
+  const selectableAgents = useMemo(() => {
+    if (!roomMemberIds || roomMemberIds.length === 0) {
+      return employees;
+    }
+    const allowed = new Set(roomMemberIds);
+    return employees.filter((emp) => allowed.has(emp.id));
+  }, [employees, roomMemberIds]);
 
   useEffect(() => {
     document.title = `${t.w5.integrationsTitle} - Kumiro Console`;
@@ -150,11 +178,10 @@ export function W5IntegrationsPage() {
     listEmployees(orgId)
       .then((res) => {
         if (cancelled) return;
-        const list = (res.items ?? []).map((e) => ({ id: e.id, display_name: e.display_name }));
+        const list = (res.items ?? [])
+          .filter((e) => !e.status || e.status === "active")
+          .map((e) => ({ id: e.id, display_name: e.display_name }));
         setEmployees(list);
-        if (list.length > 0 && !chatEmployeeId) {
-          setChatEmployeeId(list[0]!.id);
-        }
       })
       .catch(() => {
         if (!cancelled) setEmployees([]);
@@ -162,14 +189,55 @@ export function W5IntegrationsPage() {
     return () => {
       cancelled = true;
     };
-  }, [orgId, chatEmployeeId]);
+  }, [orgId]);
+
+  useEffect(() => {
+    if (!orgId || !selectedRoomId) {
+      setRoomMemberIds(null);
+      return;
+    }
+    let cancelled = false;
+    setRoomMemberIds(null);
+    getRoomSnapshot(orgId, selectedRoomId)
+      .then((snap) => {
+        if (cancelled) return;
+        const snapMembers =
+          Array.isArray(snap?.members) && snap.members.length > 0
+            ? snap.members
+            : Array.isArray(snap?.room?.members) && snap.room.members.length > 0
+              ? snap.room.members
+              : null;
+        if (!snapMembers) {
+          setRoomMemberIds(null);
+          return;
+        }
+        const activeIds = snapMembers
+          .filter((m) => !m.status || m.status === "active")
+          .map((m) => m.employee_id ?? m.id ?? "")
+          .filter((id) => id.length > 0);
+        setRoomMemberIds(activeIds.length > 0 ? activeIds : null);
+      })
+      .catch(() => {
+        if (!cancelled) setRoomMemberIds(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [orgId, selectedRoomId]);
+
+  useEffect(() => {
+    if (selectableAgents.length === 0) return;
+    if (!chatEmployeeId || !selectableAgents.some((emp) => emp.id === chatEmployeeId)) {
+      setChatEmployeeId(selectableAgents[0]!.id);
+    }
+  }, [selectableAgents, chatEmployeeId]);
 
   const loadRoomConnectors = useCallback(
     async (roomId: string) => {
       if (!orgId || !roomId) return;
       setLoadingChat(true);
       setLoadingTools(true);
-      setFeatureDisabled(false);
+      setFeatureDisabledByTab((prev) => ({ ...prev, chat: false, tools: false }));
       try {
         const [chatRes, toolRes] = await Promise.allSettled([
           listChatConnectors(orgId, roomId),
@@ -204,9 +272,11 @@ export function W5IntegrationsPage() {
           }
         }
 
-        if (chatDisabled && toolsDisabled) {
-          setFeatureDisabled(true);
-        }
+        setFeatureDisabledByTab((prev) => ({
+          ...prev,
+          chat: chatDisabled,
+          tools: toolsDisabled,
+        }));
       } finally {
         setLoadingChat(false);
         setLoadingTools(false);
@@ -217,12 +287,13 @@ export function W5IntegrationsPage() {
 
   const loadPublicApi = useCallback(async () => {
     setLoadingWebhooks(true);
+    setFeatureDisabledByTab((prev) => ({ ...prev, api: false }));
     try {
       const res = await listPublicWebhooks(orgId);
       setWebhooks(res.webhooks);
     } catch (err) {
       if (isW5FeatureDisabledError(err)) {
-        setFeatureDisabled(true);
+        setFeatureDisabledByTab((prev) => ({ ...prev, api: true }));
         setWebhooks([]);
       } else {
         pushToast({ tone: "error", title: errorText(err, "Failed to load webhooks") });
@@ -267,10 +338,18 @@ export function W5IntegrationsPage() {
     const empId = chatEmployeeId.trim();
     const target = chatTarget.trim();
     const trimmedSecret = chatSecret.trim();
+    const trimmedOutbound = chatOutboundCredential.trim();
     if (!empId || !target || trimmedSecret.length < 8) {
       pushToast({
         tone: "error",
         title: "Signing secret (>= 8 characters) is required.",
+      });
+      return;
+    }
+    if (trimmedOutbound.length > 0 && trimmedOutbound.length < 8) {
+      pushToast({
+        tone: "error",
+        title: "Outbound bot token must be at least 8 characters when provided.",
       });
       return;
     }
@@ -285,12 +364,17 @@ export function W5IntegrationsPage() {
         channel: chatChannel,
         external_target_id: target,
         signing_secret: trimmedSecret,
+        ...(trimmedOutbound ? { outbound_token: trimmedOutbound } : {}),
         wake_policy: chatWakePolicy,
         sender_allowlist: allowlist,
       });
-      setChatConnectors((prev) => [res.connector, ...prev]);
+      setChatConnectors((prev) => [
+        res.connector,
+        ...prev.filter((c) => c.id !== res.connector.id),
+      ]);
       setChatTarget("");
       setChatSecret("");
+      setChatOutboundCredential("");
       setChatAllowlist("");
       pushToast({ tone: "success", title: "Chat connector saved" });
     } catch (err) {
@@ -319,6 +403,14 @@ export function W5IntegrationsPage() {
     if (!orgId || !selectedRoomId) return;
     const targetRef = toolTargetRef.trim();
     if (!targetRef) return;
+    const trimmedToolSecret = toolSecret.trim();
+    if (trimmedToolSecret.length > 0 && trimmedToolSecret.length < 8) {
+      pushToast({
+        tone: "error",
+        title: "Signing secret must be at least 8 characters when provided.",
+      });
+      return;
+    }
     const effectiveMode: ToolConnectorMode = toolProvider === "figma" ? "read_only" : toolMode;
     setCreatingTool(true);
     try {
@@ -326,9 +418,12 @@ export function W5IntegrationsPage() {
         provider: toolProvider,
         mode: effectiveMode,
         target_ref: targetRef,
-        signing_secret: toolSecret.trim() || undefined,
+        signing_secret: trimmedToolSecret || undefined,
       });
-      setToolConnectors((prev) => [res.connector, ...prev]);
+      setToolConnectors((prev) => [
+        res.connector,
+        ...prev.filter((c) => c.id !== res.connector.id),
+      ]);
       setToolTargetRef("");
       setToolSecret("");
       pushToast({ tone: "success", title: "Tool connector added" });
@@ -339,6 +434,25 @@ export function W5IntegrationsPage() {
     }
   };
 
+  const handleDeleteToolConnector = async (connectorId: string) => {
+    if (!orgId || !selectedRoomId) return;
+    setDeletingToolId(connectorId);
+    try {
+      await deleteToolConnector(orgId, selectedRoomId, connectorId);
+      setToolConnectors((prev) => prev.filter((c) => c.id !== connectorId));
+      setLastSyncByTool((prev) => {
+        const next = { ...prev };
+        delete next[connectorId];
+        return next;
+      });
+      pushToast({ tone: "success", title: "Tool connector removed" });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to remove tool connector") });
+    } finally {
+      setDeletingToolId(null);
+    }
+  };
+
   const handleSyncToolConnector = async (connectorId: string) => {
     if (!orgId || !selectedRoomId) return;
     setSyncingToolId(connectorId);
@@ -346,6 +460,11 @@ export function W5IntegrationsPage() {
       const res = await syncToolConnector(orgId, selectedRoomId, connectorId);
       if (res.delivery) {
         setLastSyncByTool((prev) => ({ ...prev, [connectorId]: res.delivery! }));
+      }
+      if (res.connector) {
+        setToolConnectors((prev) =>
+          prev.map((c) => (c.id === res.connector!.id ? res.connector! : c)),
+        );
       }
       pushToast({ tone: "success", title: "Sync dispatched" });
     } catch (err) {
@@ -360,6 +479,14 @@ export function W5IntegrationsPage() {
     const name = webhookName.trim();
     const url = webhookUrl.trim();
     if (!name || !url) return;
+    const trimmedWhSecret = webhookSecret.trim();
+    if (trimmedWhSecret.length > 0 && trimmedWhSecret.length < 16) {
+      pushToast({
+        tone: "error",
+        title: "Webhook signing secret must be at least 16 characters when provided.",
+      });
+      return;
+    }
     setCreatingWebhook(true);
     try {
       const events = webhookEvents
@@ -370,10 +497,10 @@ export function W5IntegrationsPage() {
         org_id: orgId,
         name,
         target_url: url,
-        signing_secret: webhookSecret.trim() || undefined,
+        signing_secret: trimmedWhSecret || undefined,
         events: events.length > 0 ? events : ["room.message", "task.updated"],
       });
-      setWebhooks((prev) => [res.webhook, ...prev]);
+      setWebhooks((prev) => [res.webhook, ...prev.filter((w) => w.id !== res.webhook.id)]);
       if (res.signing_secret) {
         setCreatedWebhookSecret(res.signing_secret);
       }
@@ -385,6 +512,43 @@ export function W5IntegrationsPage() {
       pushToast({ tone: "error", title: errorText(err, "Failed to create webhook") });
     } finally {
       setCreatingWebhook(false);
+    }
+  };
+
+  const handleDeleteWebhook = async (webhookId: string) => {
+    if (!orgId) return;
+    setDeletingWebhookId(webhookId);
+    try {
+      await deletePublicWebhook(orgId, webhookId);
+      setWebhooks((prev) => prev.filter((w) => w.id !== webhookId));
+      setLastTestByWebhook((prev) => {
+        const next = { ...prev };
+        delete next[webhookId];
+        return next;
+      });
+      pushToast({ tone: "success", title: "Webhook removed" });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to remove webhook") });
+    } finally {
+      setDeletingWebhookId(null);
+    }
+  };
+
+  const handleTestWebhook = async (webhookId: string) => {
+    if (!orgId) return;
+    setTestingWebhookId(webhookId);
+    try {
+      const res = await testPublicWebhook(orgId, webhookId);
+      setLastTestByWebhook((prev) => ({ ...prev, [webhookId]: res }));
+      if (res.ok === false || res.delivered === false) {
+        pushToast({ tone: "error", title: "Webhook test delivery failed" });
+      } else {
+        pushToast({ tone: "success", title: "Test webhook delivered" });
+      }
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Webhook test failed") });
+    } finally {
+      setTestingWebhookId(null);
     }
   };
 
@@ -506,9 +670,10 @@ export function W5IntegrationsPage() {
         </button>
       </div>
 
-      {featureDisabled && (
+      {featureDisabledByTab[activeTab] && (
         <div
           role="status"
+          data-testid="w5-feature-disabled-banner"
           className="flex items-start gap-3 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-3.5 text-[13.5px] text-[var(--k-text-secondary)]"
         >
           <AlertTriangle
@@ -585,14 +750,14 @@ export function W5IntegrationsPage() {
                     >
                       {t.w5.agentLabel}
                     </label>
-                    {employees.length > 0 ? (
+                    {selectableAgents.length > 0 ? (
                       <select
                         id="w5-chat-agent"
                         value={chatEmployeeId}
                         onChange={(e) => setChatEmployeeId(e.target.value)}
                         className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                       >
-                        {employees.map((emp) => (
+                        {selectableAgents.map((emp) => (
                           <option key={emp.id} value={emp.id}>
                             {emp.display_name}
                           </option>
@@ -667,6 +832,24 @@ export function W5IntegrationsPage() {
                       className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                     />
                   </div>
+
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="w5-chat-outbound-token"
+                      className="mb-1 block text-[12px] font-medium text-[var(--k-text-muted)]"
+                    >
+                      Outbound Bot Token (optional)
+                    </label>
+                    <input
+                      id="w5-chat-outbound-token"
+                      type="password"
+                      minLength={chatOutboundCredential.trim().length > 0 ? 8 : undefined}
+                      value={chatOutboundCredential}
+                      onChange={(e) => setChatOutboundCredential(e.target.value)}
+                      placeholder="placeholder-outbound-bot-token"
+                      className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex justify-end">
@@ -713,8 +896,8 @@ export function W5IntegrationsPage() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                            <Badge tone="violet">wake: {conn.wake_policy}</Badge>
-                            <Badge tone="neutral">agent: {conn.employee_id}</Badge>
+                            <Badge tone="violet">{`wake: ${conn.wake_policy}`}</Badge>
+                            <Badge tone="neutral">{`agent: ${conn.employee_id}`}</Badge>
                             {conn.secret_hint && (
                               <Badge tone="neutral">
                                 <KeyRound className="h-3 w-3" aria-hidden="true" />
@@ -730,6 +913,40 @@ export function W5IntegrationsPage() {
                                   {sender}
                                 </Badge>
                               ))}
+                            </div>
+                          )}
+
+                          {conn.inbound_url && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[11.5px]">
+                              <code
+                                data-testid={`chat-connector-inbound-url-${conn.id}`}
+                                className="min-w-0 flex-1 break-all font-mono text-[var(--k-text-secondary)]"
+                              >
+                                {conn.inbound_url}
+                              </code>
+                              <button
+                                type="button"
+                                data-testid={`copy-chat-inbound-url-${conn.id}`}
+                                aria-label={`Copy inbound URL for ${conn.external_target_id}`}
+                                onClick={() =>
+                                  void handleCopy(`chat-inbound-${conn.id}`, conn.inbound_url!)
+                                }
+                                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
+                              >
+                                {copiedKey === `chat-inbound-${conn.id}` ? (
+                                  <Check
+                                    className="h-3 w-3 text-[var(--k-success)]"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {copiedKey === `chat-inbound-${conn.id}`
+                                    ? t.w5.copiedBtn
+                                    : t.w5.copyBtn}
+                                </span>
+                              </button>
                             </div>
                           )}
                         </div>
@@ -842,6 +1059,7 @@ export function W5IntegrationsPage() {
                     <input
                       id="w5-tool-secret"
                       type="password"
+                      minLength={toolSecret.trim().length > 0 ? 8 : undefined}
                       value={toolSecret}
                       onChange={(e) => setToolSecret(e.target.value)}
                       placeholder="placeholder-tool-secret"
@@ -927,9 +1145,43 @@ export function W5IntegrationsPage() {
                               </Badge>
                             )}
                           </div>
+
+                          {conn.inbound_url && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5 text-[11.5px]">
+                              <code
+                                data-testid={`tool-connector-inbound-url-${conn.id}`}
+                                className="min-w-0 flex-1 break-all font-mono text-[var(--k-text-secondary)]"
+                              >
+                                {conn.inbound_url}
+                              </code>
+                              <button
+                                type="button"
+                                data-testid={`copy-tool-inbound-url-${conn.id}`}
+                                aria-label={`Copy inbound URL for ${conn.target_ref}`}
+                                onClick={() =>
+                                  void handleCopy(`tool-inbound-${conn.id}`, conn.inbound_url!)
+                                }
+                                className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)]"
+                              >
+                                {copiedKey === `tool-inbound-${conn.id}` ? (
+                                  <Check
+                                    className="h-3 w-3 text-[var(--k-success)]"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {copiedKey === `tool-inbound-${conn.id}`
+                                    ? t.w5.copiedBtn
+                                    : t.w5.copyBtn}
+                                </span>
+                              </button>
+                            </div>
+                          )}
                         </div>
 
-                        <div className="flex justify-end">
+                        <div className="flex flex-wrap items-center justify-end gap-2">
                           <button
                             type="button"
                             disabled={syncingToolId === conn.id}
@@ -939,6 +1191,16 @@ export function W5IntegrationsPage() {
                           >
                             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>{t.w5.syncBtn}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingToolId === conn.id}
+                            data-testid={`delete-tool-connector-${conn.id}`}
+                            onClick={() => void handleDeleteToolConnector(conn.id)}
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)] disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t.w5.deleteBtn}</span>
                           </button>
                         </div>
                       </article>
@@ -1066,6 +1328,7 @@ export function W5IntegrationsPage() {
                 <input
                   id="w5-wh-secret"
                   type="password"
+                  minLength={webhookSecret.trim().length > 0 ? 16 : undefined}
                   value={webhookSecret}
                   onChange={(e) => setWebhookSecret(e.target.value)}
                   placeholder="placeholder-webhook-secret"
@@ -1110,30 +1373,69 @@ export function W5IntegrationsPage() {
             <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
               {webhooks.map((wh) => {
                 const events = parseEvents(wh.events, wh.events_json);
+                const lastTest = lastTestByWebhook[wh.id];
                 return (
                   <article
                     key={wh.id}
                     data-testid={`public-webhook-card-${wh.id}`}
-                    className="min-w-0 space-y-2 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
+                    className="flex min-w-0 flex-col justify-between gap-3 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[14px] font-semibold text-[var(--k-text)] break-words">
-                        {wh.name}
-                      </span>
-                      <Badge tone={wh.status === "active" ? "success" : "neutral"}>
-                        {wh.status}
-                      </Badge>
-                    </div>
-                    <div className="font-mono text-[12px] text-[var(--k-text-secondary)] break-all">
-                      {wh.target_url}
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {events.map((ev) => (
-                        <Badge key={`${wh.id}-${ev}`} tone="accent">
-                          {ev}
+                    <div className="min-w-0 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[14px] font-semibold text-[var(--k-text)] break-words">
+                          {wh.name}
+                        </span>
+                        <Badge tone={wh.status === "active" ? "success" : "neutral"}>
+                          {wh.status}
                         </Badge>
-                      ))}
-                      {wh.secret_hint && <Badge tone="neutral">{wh.secret_hint}</Badge>}
+                      </div>
+                      <div className="font-mono text-[12px] text-[var(--k-text-secondary)] break-all">
+                        {wh.target_url}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {events.map((ev) => (
+                          <Badge key={`${wh.id}-${ev}`} tone="accent">
+                            {ev}
+                          </Badge>
+                        ))}
+                        {wh.secret_hint && <Badge tone="neutral">{wh.secret_hint}</Badge>}
+                        {lastTest && (
+                          <Badge
+                            tone={
+                              lastTest.ok !== false && lastTest.delivered !== false
+                                ? "success"
+                                : "warning"
+                            }
+                          >
+                            {lastTest.ok !== false && lastTest.delivered !== false
+                              ? "delivered"
+                              : "test_failed"}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={testingWebhookId === wh.id}
+                        data-testid={`test-public-webhook-${wh.id}`}
+                        onClick={() => void handleTestWebhook(wh.id)}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)] disabled:opacity-50"
+                      >
+                        <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Test</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingWebhookId === wh.id}
+                        data-testid={`delete-public-webhook-${wh.id}`}
+                        onClick={() => void handleDeleteWebhook(wh.id)}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-danger)] hover:bg-[var(--k-danger-soft)] disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t.w5.deleteBtn}</span>
+                      </button>
                     </div>
                   </article>
                 );

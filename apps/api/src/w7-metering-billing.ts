@@ -7,6 +7,8 @@ import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
+import { fetchWithTimeout } from "./webhooks-route";
 
 export type AppEnv = {
   Bindings: Env;
@@ -33,6 +35,7 @@ export type W7EntitlementResource =
   | "integrations"
   | "integration"
   | "history_days"
+  | "tasks"
   | "task"
   | "task_step";
 
@@ -83,6 +86,8 @@ type W7Env = Env & {
   OVERAGE_RATE_TASKS_COMPLETED_CENTS?: string;
   OVERAGE_RATE_RUNNER_MINUTE_CENTS?: string;
   OVERAGE_RATE_RUNNER_MINUTES_CENTS?: string;
+  OVERAGE_RATE_STORAGE_GB_CENTS?: string;
+  OVERAGE_RATE_STORAGE_GIB_CENTS?: string;
   OVERAGE_RATE_STORAGE_BYTE_CENTS?: string;
   OVERAGE_RATE_STORAGE_BYTES_CENTS?: string;
 };
@@ -187,6 +192,8 @@ const DAY_MS = 86_400_000;
 const TRIAL_DAYS = 14;
 const REFUND_DAYS = 14;
 const GRACE_DAYS = 7;
+const GIB_BYTES = 1_073_741_824;
+const DODO_HTTP_TIMEOUT_MS = 5_000;
 const MAX_WEBHOOK_BODY = 128_000;
 const WEBHOOK_TOLERANCE_SECONDS = 300;
 const PERIOD_YM_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -249,10 +256,38 @@ const subscriptionSchema = z.object({
 });
 
 class DodoUpstreamError extends Error {
-  constructor(message: string) {
+  readonly status: number;
+
+  constructor(statusOrMessage: number | string, maybeMessage?: string) {
+    const status = typeof statusOrMessage === "number" ? statusOrMessage : 502;
+    const message =
+      typeof statusOrMessage === "number"
+        ? (maybeMessage ?? "Dodo upstream request failed.")
+        : statusOrMessage;
     super(message);
     this.name = "DodoUpstreamError";
+    this.status = status;
   }
+}
+
+async function dodoFetch(fetcher: typeof fetch, url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetchWithTimeout(
+      fetcher,
+      url,
+      { ...init, redirect: "manual" },
+      DODO_HTTP_TIMEOUT_MS,
+    );
+  } catch (err) {
+    if (err instanceof DodoUpstreamError) {
+      throw err;
+    }
+    throw new DodoUpstreamError(502, "Dodo upstream request failed.");
+  }
+}
+
+function isRealUpstreamDodoSubId(value: string | null | undefined): value is string {
+  return Boolean(value && !value.startsWith("sub_local_") && /^sub_[A-Za-z0-9_-]+$/.test(value));
 }
 
 function resolveDodoApiKey(env: W7Env, base: string | null): string | null {
@@ -280,6 +315,28 @@ function w7DodoProductId(
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
+function w7PlanIntervalForProduct(
+  env: W7Env,
+  productId: string,
+): { code: string; planCode: W7PlanCode; interval: W7BillingInterval } | null {
+  const trimmed = productId.trim();
+  if (!trimmed) return null;
+  const std = planForProduct(env, trimmed);
+  if (std) {
+    const planCode: W7PlanCode = std.startsWith("team_") ? "team" : "pro";
+    const interval: W7BillingInterval = std.endsWith("_yearly") ? "yearly" : "monthly";
+    return { code: std, planCode, interval };
+  }
+  for (const planCode of ["business", "enterprise"] as const) {
+    for (const interval of ["monthly", "yearly"] as const) {
+      if (w7DodoProductId(env, planCode, interval) === trimmed) {
+        return { code: `${planCode}_${interval}`, planCode, interval };
+      }
+    }
+  }
+  return null;
+}
+
 function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient | null {
   const base = dodoApiBase(env);
   const key = resolveDodoApiKey(env, base);
@@ -297,16 +354,17 @@ function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient |
       const productId = w7DodoProductId(env, planCode, billingInterval);
       if (!productId) {
         throw new DodoUpstreamError(
+          502,
           `Dodo product id is not configured for ${planCode}_${billingInterval}.`,
         );
       }
-      const url =
-        action !== "activate" &&
-        dodoSubscriptionId &&
-        /^sub_[A-Za-z0-9_-]+$/.test(dodoSubscriptionId)
-          ? `${base}/subscriptions/${encodeURIComponent(dodoSubscriptionId)}/change-plan`
-          : `${base}/subscriptions`;
-      const res = await fetcher(url, {
+      const isChangeOnExisting =
+        isRealUpstreamDodoSubId(dodoSubscriptionId) &&
+        (action === "change_plan" || action === "change_interval" || action === "update_seats");
+      const url = isChangeOnExisting
+        ? `${base}/subscriptions/${encodeURIComponent(dodoSubscriptionId)}/change-plan`
+        : `${base}/subscriptions`;
+      const res = await dodoFetch(fetcher, url, {
         method: "POST",
         headers: {
           authorization: `Bearer ${key}`,
@@ -320,15 +378,15 @@ function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient |
         }),
       });
       if (!res.ok) {
-        throw new DodoUpstreamError(`Dodo subscription sync returned HTTP ${res.status}.`);
+        throw new DodoUpstreamError(502, `Dodo subscription sync returned HTTP ${res.status}.`);
       }
       const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       const subId =
         typeof payload?.subscription_id === "string" && payload.subscription_id.trim()
           ? payload.subscription_id.trim()
-          : (dodoSubscriptionId ?? undefined);
+          : undefined;
       if (!subId) {
-        throw new DodoUpstreamError("Dodo response omitted subscription_id.");
+        throw new DodoUpstreamError(502, "Dodo response omitted subscription_id.");
       }
       const invId =
         typeof payload?.invoice_id === "string" && payload.invoice_id.trim()
@@ -339,7 +397,7 @@ function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient |
       return { dodo_subscription_id: subId, dodo_invoice_id: invId };
     },
     async refundPayment({ orgId, dodoSubscriptionId, dodoInvoiceId, amountCents }) {
-      const res = await fetcher(`${base}/refunds`, {
+      const res = await dodoFetch(fetcher, `${base}/refunds`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${key}`,
@@ -353,7 +411,7 @@ function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient |
         }),
       });
       if (!res.ok) {
-        throw new DodoUpstreamError(`Dodo refund returned HTTP ${res.status}.`);
+        throw new DodoUpstreamError(502, `Dodo refund returned HTTP ${res.status}.`);
       }
       const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       return {
@@ -361,21 +419,25 @@ function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient |
       };
     },
     async cancelSubscription({ dodoSubscriptionId, immediate }) {
-      if (!dodoSubscriptionId || !/^sub_[A-Za-z0-9_-]+$/.test(dodoSubscriptionId)) {
+      if (!isRealUpstreamDodoSubId(dodoSubscriptionId)) {
         return;
       }
-      const res = await fetcher(`${base}/subscriptions/${encodeURIComponent(dodoSubscriptionId)}`, {
-        method: "PATCH",
-        headers: {
-          authorization: `Bearer ${key}`,
-          "content-type": "application/json",
+      const res = await dodoFetch(
+        fetcher,
+        `${base}/subscriptions/${encodeURIComponent(dodoSubscriptionId)}`,
+        {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${key}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(
+            immediate ? { status: "cancelled" } : { cancel_at_next_billing_date: true },
+          ),
         },
-        body: JSON.stringify(
-          immediate ? { status: "cancelled" } : { cancel_at_next_billing_date: true },
-        ),
-      });
+      );
       if (!res.ok) {
-        throw new DodoUpstreamError(`Dodo subscription cancel returned HTTP ${res.status}.`);
+        throw new DodoUpstreamError(502, `Dodo subscription cancel returned HTTP ${res.status}.`);
       }
     },
   };
@@ -403,6 +465,7 @@ const entitlementCheckSchema = z.object({
     "integrations",
     "integration",
     "history_days",
+    "tasks",
     "task",
     "task_step",
   ]),
@@ -620,9 +683,42 @@ function overageRateCentsFor(env: W7Env, metric: W7OverageMetric): number {
         env.OVERAGE_RATE_RUNNER_MINUTE_CENTS ?? env.OVERAGE_RATE_RUNNER_MINUTES_CENTS,
         2,
       );
-    case "storage_bytes":
-      return envInt(env.OVERAGE_RATE_STORAGE_BYTE_CENTS ?? env.OVERAGE_RATE_STORAGE_BYTES_CENTS, 0);
+    case "storage_bytes": {
+      const gbRaw = env.OVERAGE_RATE_STORAGE_GB_CENTS ?? env.OVERAGE_RATE_STORAGE_GIB_CENTS;
+      if (gbRaw !== undefined) {
+        return envInt(gbRaw, 25);
+      }
+      const byteRaw = env.OVERAGE_RATE_STORAGE_BYTE_CENTS ?? env.OVERAGE_RATE_STORAGE_BYTES_CENTS;
+      if (byteRaw !== undefined) {
+        const parsed = Number(byteRaw);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          return parsed > 0 && parsed < 1
+            ? Math.max(1, Math.round(parsed * GIB_BYTES))
+            : Math.round(parsed);
+        }
+      }
+      return 25;
+    }
   }
+}
+
+function estimateOverageMetricCents(
+  env: W7Env,
+  metric: W7OverageMetric,
+  overageUnits: number,
+): number {
+  if (!isOverageEnabled(env) || overageUnits <= 0) return 0;
+  if (metric === "storage_bytes") {
+    const gbRaw = env.OVERAGE_RATE_STORAGE_GB_CENTS ?? env.OVERAGE_RATE_STORAGE_GIB_CENTS;
+    const byteRaw = env.OVERAGE_RATE_STORAGE_BYTE_CENTS ?? env.OVERAGE_RATE_STORAGE_BYTES_CENTS;
+    if (gbRaw === undefined && byteRaw !== undefined) {
+      const parsed = Number(byteRaw);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(overageUnits * parsed) : 0;
+    }
+    const ratePerGbCents = envInt(gbRaw, 25);
+    return ratePerGbCents > 0 ? Math.ceil((overageUnits / GIB_BYTES) * ratePerGbCents) : 0;
+  }
+  return Math.round(overageUnits * overageRateCentsFor(env, metric));
 }
 
 function jsonErr(
@@ -747,47 +843,12 @@ async function resolveW7Actor(
     return { orgId, actorType: "employee", actorId: auth.actorId, role: "employee" };
   }
 
-  const [w7RoleRow, membershipRow] = await Promise.all([
-    c.env.DB.prepare(
-      `SELECT role, status FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
-    )
-      .bind(orgId, auth.actorId)
-      .first<{ role: string; status: string }>(),
-    c.env.DB.prepare(
-      `SELECT role, status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
-    )
-      .bind(orgId, auth.actorId)
-      .first<{ role: string; status: string }>(),
-  ]);
-
-  let role: string | null = null;
-  if (w7RoleRow) {
-    if (w7RoleRow.status !== "active") {
-      return jsonErr(c, 403, "FORBIDDEN", "Organization role binding is revoked.");
-    }
-    role = w7RoleRow.role;
-  } else if (org.created_by_user_id === auth.actorId) {
-    role = "owner";
-  } else if (membershipRow) {
-    if (membershipRow.status !== "active") {
-      return jsonErr(c, 403, "FORBIDDEN", "Organization membership is inactive.");
-    }
-    role = membershipRow.role;
-  } else {
-    const perm = await c.env.ORGANIZATION.getByName(`org:${orgId}`).describeActor({
-      orgId,
-      actorType: "human",
-      actorId: auth.actorId,
-    });
-    if (perm.decision === "ALLOW" && perm.roles[0]) {
-      role = perm.roles[0];
-    }
-  }
-
-  if (!role) {
+  const resolved = await resolveW7HumanRole(c.env, orgId, auth.actorId);
+  if (!resolved.active || !resolved.role) {
     return jsonErr(c, 403, "FORBIDDEN", "Actor is not an active member of this organization.");
   }
 
+  const role = resolved.role;
   if (options.allowedHumanRoles && !options.allowedHumanRoles.includes(role)) {
     return jsonErr(c, 403, "FORBIDDEN", "Insufficient role for this operation.");
   }
@@ -866,9 +927,10 @@ function resolveEffectivePlanState(
     return { planCode: "free", status: "trialing", seatQuantity: 1, graceActive: false };
   }
   if (sub.status === "dunning" || sub.status === "past_due") {
-    const updatedMs = Date.parse(sub.updated_at);
+    const graceAnchorRaw = sub.current_period_end ?? sub.trial_ends_at ?? sub.updated_at;
+    const anchorMs = Date.parse(graceAnchorRaw);
     const graceExpired =
-      Number.isFinite(updatedMs) && now.getTime() - updatedMs > GRACE_DAYS * DAY_MS;
+      !Number.isFinite(anchorMs) || now.getTime() > anchorMs + GRACE_DAYS * DAY_MS;
     if (!graceExpired) {
       return {
         planCode: sub.plan_code,
@@ -990,7 +1052,7 @@ function computeOveragePreview(
     const used = usage[metric];
     const overageUnits = Math.max(0, used - included);
     const unitRateCents = enabled ? overageRateCentsFor(env, metric) : 0;
-    const estimatedCents = enabled ? Math.round(overageUnits * unitRateCents) : 0;
+    const estimatedCents = enabled ? estimateOverageMetricCents(env, metric, overageUnits) : 0;
     return {
       metric,
       included_units: included,
@@ -1030,6 +1092,7 @@ function normalizeResource(
       return "integrations";
     case "history_days":
       return "history_days";
+    case "tasks":
     case "task":
     case "task_step":
       return "task";
@@ -1086,18 +1149,27 @@ export async function allowInFlightWorkCompletion(
     return { allow: false, reason: "NOT_FOUND" };
   }
   const stepRow = await env.DB.prepare(
-    `SELECT org_id, status FROM w4_pack_step_runs WHERE id = ? LIMIT 1`,
+    `SELECT org_id, status FROM w4_pack_step_runs WHERE id = ? AND status = 'pending_approval' LIMIT 1`,
   )
     .bind(taskId)
     .first<{ org_id: string; status: string }>();
-  if (
-    stepRow &&
-    stepRow.org_id === orgId &&
-    (stepRow.status === "running" || stepRow.status === "pending_approval")
-  ) {
+  if (stepRow && stepRow.org_id === orgId && stepRow.status === "pending_approval") {
     return { allow: true, in_flight: true, task_id: taskId, grace_reason: "IN_FLIGHT_WORK_EXEMPT" };
   }
   return { allow: false, reason: "NOT_FOUND" };
+}
+
+export async function resolveW7HistoryDays(env: Env, orgId: string): Promise<number | null> {
+  if (!isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    return null;
+  }
+  const w7Env = env as W7Env;
+  const sub = isId(orgId, "org") ? await getSubscriptionRow(env.DB, orgId) : null;
+  const effective = resolveEffectivePlanState(sub, new Date());
+  const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
+  return typeof quotas.history_days === "number" && quotas.history_days >= 1
+    ? quotas.history_days
+    : null;
 }
 
 export type W7EntitlementEvaluation =
@@ -1248,7 +1320,7 @@ export function registerW7MeteringBillingRoutes(
   app.get("/orgs/:orgId/metering", async (c) => {
     const actor = await resolveW7Actor(c, {
       requireHuman: true,
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "viewer"],
+      allowedHumanRoles: ["owner", "admin", "member", "billing", "guest", "viewer"],
     });
     if (actor instanceof Response) return actor;
 
@@ -1383,49 +1455,86 @@ export function registerW7MeteringBillingRoutes(
     }
 
     const w7Env = c.env as W7Env;
-    const subRow = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const [subRow, live] = await Promise.all([
+      getSubscriptionRow(c.env.DB, actor.orgId),
+      computeLiveAggregates(c.env.DB, actor.orgId, periodYm),
+    ]);
     const effective = resolveEffectivePlanState(subRow);
     const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
-    const overage = computeOveragePreview(w7Env, updated, quotas);
+
+    const prevMeter = {
+      agent_messages: Math.max(0, Number(updated.agent_messages) - input.agent_messages),
+      tasks_completed: Math.max(0, Number(updated.tasks_completed) - input.tasks_completed),
+      runner_minutes: Math.max(0, Number(updated.runner_minutes) - input.runner_minutes),
+      storage_bytes: Math.max(0, Number(updated.storage_bytes) - input.storage_bytes),
+      packs_installed: Math.max(0, Number(updated.packs_installed) - input.packs_installed),
+      integrations_active: Math.max(
+        0,
+        Number(updated.integrations_active) - input.integrations_active,
+      ),
+    };
+
+    const prevUsage: Record<W7OverageMetric, number> = {
+      agent_messages: prevMeter.agent_messages,
+      tasks_completed: Math.max(prevMeter.tasks_completed, live.tasks_completed),
+      runner_minutes: prevMeter.runner_minutes,
+      storage_bytes: Math.max(prevMeter.storage_bytes, live.storage_bytes),
+    };
+
+    const nextUsage: Record<W7OverageMetric, number> = {
+      agent_messages: Number(updated.agent_messages),
+      tasks_completed: Math.max(Number(updated.tasks_completed), live.tasks_completed),
+      runner_minutes: Number(updated.runner_minutes),
+      storage_bytes: Math.max(Number(updated.storage_bytes), live.storage_bytes),
+    };
+
+    const overage = computeOveragePreview(w7Env, nextUsage, quotas);
 
     const recordedLedger: OverageLedgerRow[] = [];
-    for (const item of overage.items) {
-      const deltaForMetric = input[item.metric];
-      if (deltaForMetric > 0 && item.overage_units > 0) {
-        const ledgerRow: OverageLedgerRow = {
-          id: `ovg_${randomHex(12)}`,
-          org_id: actor.orgId,
-          period_ym: periodYm,
-          metric: item.metric,
-          included_units: item.included_units,
-          used_units: item.used_units,
-          overage_units: item.overage_units,
-          unit_rate_cents: item.unit_rate_cents,
-          estimated_cents: item.estimated_cents,
-          billed_status: item.billed_status,
-          created_at: nowIso,
-        };
-        await c.env.DB.prepare(
-          `INSERT INTO w7_overage_ledger (
-             id, org_id, period_ym, metric, included_units, used_units,
-             overage_units, unit_rate_cents, estimated_cents, billed_status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-          .bind(
-            ledgerRow.id,
-            ledgerRow.org_id,
-            ledgerRow.period_ym,
-            ledgerRow.metric,
-            ledgerRow.included_units,
-            ledgerRow.used_units,
-            ledgerRow.overage_units,
-            ledgerRow.unit_rate_cents,
-            ledgerRow.estimated_cents,
-            ledgerRow.billed_status,
-            ledgerRow.created_at,
+    if (isOverageEnabled(w7Env)) {
+      for (const metric of OVERAGE_METRICS) {
+        const includedUnits = quotas[metric];
+        const prevTotal = prevUsage[metric];
+        const nextTotal = nextUsage[metric];
+        const deltaOverage = Math.max(0, nextTotal - Math.max(includedUnits, prevTotal));
+        if (deltaOverage > 0) {
+          const unitRateCents = overageRateCentsFor(w7Env, metric);
+          const estimatedCents = estimateOverageMetricCents(w7Env, metric, deltaOverage);
+          const ledgerRow: OverageLedgerRow = {
+            id: `ovg_${randomHex(12)}`,
+            org_id: actor.orgId,
+            period_ym: periodYm,
+            metric,
+            included_units: includedUnits,
+            used_units: nextTotal,
+            overage_units: deltaOverage,
+            unit_rate_cents: unitRateCents,
+            estimated_cents: estimatedCents,
+            billed_status: "recorded_preview",
+            created_at: nowIso,
+          };
+          await c.env.DB.prepare(
+            `INSERT INTO w7_overage_ledger (
+               id, org_id, period_ym, metric, included_units, used_units,
+               overage_units, unit_rate_cents, estimated_cents, billed_status, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run();
-        recordedLedger.push(ledgerRow);
+            .bind(
+              ledgerRow.id,
+              ledgerRow.org_id,
+              ledgerRow.period_ym,
+              ledgerRow.metric,
+              ledgerRow.included_units,
+              ledgerRow.used_units,
+              ledgerRow.overage_units,
+              ledgerRow.unit_rate_cents,
+              ledgerRow.estimated_cents,
+              ledgerRow.billed_status,
+              ledgerRow.created_at,
+            )
+            .run();
+          recordedLedger.push(ledgerRow);
+        }
       }
     }
 
@@ -1447,9 +1556,12 @@ export function registerW7MeteringBillingRoutes(
   app.use("/billing/v2/*", requireUltraFlag("W7_DODO_LIFECYCLE_ENABLED"));
 
   app.get("/orgs/:orgId/billing/v2", async (c) => {
+    const rbacV2 = isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED");
     const actor = await resolveW7Actor(c, {
       requireHuman: true,
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "viewer"],
+      allowedHumanRoles: rbacV2
+        ? ["owner", "admin", "billing"]
+        : ["owner", "admin", "member", "billing", "guest", "viewer"],
     });
     if (actor instanceof Response) return actor;
 
@@ -1469,6 +1581,7 @@ export function registerW7MeteringBillingRoutes(
     ]);
 
     const subscription = subRow ?? defaultFreeSubscription(actor.orgId, nowIso);
+    const invoices = invoicesRes.results ?? [];
     const effective = resolveEffectivePlanState(subRow, now);
     const activeSpec = getPlanSpec(w7Env, effective.planCode);
     const extendedEnabled = isExtendedPlansEnabled(c.env);
@@ -1477,11 +1590,16 @@ export function registerW7MeteringBillingRoutes(
       : ["free", "pro", "team"];
 
     const refundDeadlineMs = effectiveRefundDeadlineMs(subscription);
+    const hasUnrefundedPaidInvoice = invoices.some((inv) => {
+      if (inv.status !== "paid" || inv.amount_cents <= inv.refunded_cents) return false;
+      const invDeadlineMs = effectiveRefundDeadlineMs(subscription, inv);
+      return invDeadlineMs !== null && now.getTime() <= invDeadlineMs;
+    });
     const refundEligible =
       refundDeadlineMs !== null &&
       now.getTime() <= refundDeadlineMs &&
-      subscription.status !== "refunded" &&
-      Boolean(subscription.paid_started_at);
+      Boolean(subscription.paid_started_at) &&
+      hasUnrefundedPaidInvoice;
 
     const dodoHost = dodoApiBase(w7Env) ?? DODO_API_BASES.test;
 
@@ -1493,7 +1611,7 @@ export function registerW7MeteringBillingRoutes(
       effective_plan: effective.planCode,
       plan: activeSpec,
       available_plans: visiblePlanCodes.map((code) => getPlanSpec(w7Env, code)),
-      invoices: invoicesRes.results ?? [],
+      invoices,
       trial: {
         used: Boolean(subscription.trial_started_at || subscription.paid_started_at),
         active:
@@ -1547,8 +1665,10 @@ export function registerW7MeteringBillingRoutes(
     }
 
     const existing = await getSubscriptionRow(c.env.DB, actor.orgId);
-    const trialInv = await c.env.DB.prepare(
-      `SELECT id FROM w7_billing_invoices WHERE org_id = ? AND status = 'trialing' LIMIT 1`,
+    const priorInv = await c.env.DB.prepare(
+      `SELECT id FROM w7_billing_invoices
+       WHERE org_id = ? AND (status IN ('trialing', 'paid', 'refunded') OR refunded_cents > 0)
+       LIMIT 1`,
     )
       .bind(actor.orgId)
       .first<{ id: string }>();
@@ -1556,7 +1676,7 @@ export function registerW7MeteringBillingRoutes(
       existing?.trial_started_at ||
       existing?.status === "trialing" ||
       existing?.paid_started_at ||
-      trialInv
+      priorInv
     ) {
       return jsonErr(c, 409, "TRIAL_ALREADY_USED", "Free trial has already been used.");
     }
@@ -1564,20 +1684,9 @@ export function registerW7MeteringBillingRoutes(
     const now = new Date();
     const nowIso = now.toISOString();
     const trialEndsAt = new Date(now.getTime() + TRIAL_DAYS * DAY_MS).toISOString();
-    const dodoSubId = existing?.dodo_subscription_id ?? `sub_${randomHex(12)}`;
-
-    const synced = await options.dodoClient?.syncSubscription?.({
-      orgId: actor.orgId,
-      planCode,
-      billingInterval: interval,
-      seatQuantity,
-      amountCents: 0,
-      action: "trial_start",
-      dodoSubscriptionId: dodoSubId,
-    });
-    const finalSubId = synced?.dodo_subscription_id ?? dodoSubId;
-    const invoiceId = `inv_${randomHex(12)}`;
-    const dodoInvoiceId = synced?.dodo_invoice_id ?? `dinv_${randomHex(12)}`;
+    const w7Env = c.env as W7Env;
+    const activeDodoClient =
+      options.dodoClient ?? createHttpDodoClient(w7Env, options.fetcher ?? fetch);
 
     const claimedTrial = await c.env.DB.prepare(
       `INSERT INTO w7_billing_subscriptions_v2 (
@@ -1585,9 +1694,9 @@ export function registerW7MeteringBillingRoutes(
          trial_started_at, trial_ends_at, paid_started_at, refundable_until,
          current_period_start, current_period_end, dunning_attempt, next_retry_at,
          cancel_at_period_end, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 'trialing', ?, ?, NULL, NULL, ?, ?, 0, NULL, 0, ?)
+       ) VALUES (?, NULL, ?, ?, ?, 'trialing', ?, ?, NULL, NULL, ?, ?, 0, NULL, 0, ?)
        ON CONFLICT(org_id) DO UPDATE SET
-         dodo_subscription_id = excluded.dodo_subscription_id,
+         dodo_subscription_id = NULL,
          plan_code = excluded.plan_code,
          billing_interval = excluded.billing_interval,
          seat_quantity = excluded.seat_quantity,
@@ -1606,7 +1715,6 @@ export function registerW7MeteringBillingRoutes(
     )
       .bind(
         actor.orgId,
-        finalSubId,
         planCode,
         interval,
         seatQuantity,
@@ -1621,6 +1729,78 @@ export function registerW7MeteringBillingRoutes(
     if ((claimedTrial.meta.changes ?? 0) !== 1) {
       return jsonErr(c, 409, "TRIAL_ALREADY_USED", "Free trial has already been used.");
     }
+
+    const rollbackClaimedTrial = async () => {
+      if (!existing) {
+        await c.env.DB.prepare(
+          `DELETE FROM w7_billing_subscriptions_v2 WHERE org_id = ? AND status = 'trialing'`,
+        )
+          .bind(actor.orgId)
+          .run()
+          .catch(() => {});
+      } else {
+        await c.env.DB.prepare(
+          `UPDATE w7_billing_subscriptions_v2
+           SET dodo_subscription_id = ?, plan_code = ?, billing_interval = ?, seat_quantity = ?,
+               status = ?, trial_started_at = NULL, trial_ends_at = NULL,
+               current_period_start = ?, current_period_end = ?, updated_at = ?
+           WHERE org_id = ?`,
+        )
+          .bind(
+            existing.dodo_subscription_id,
+            existing.plan_code,
+            existing.billing_interval,
+            existing.seat_quantity,
+            existing.status,
+            existing.current_period_start,
+            existing.current_period_end,
+            existing.updated_at,
+            actor.orgId,
+          )
+          .run()
+          .catch(() => {});
+      }
+    };
+
+    let synced: { dodo_subscription_id?: string; dodo_invoice_id?: string } | undefined;
+    if (activeDodoClient?.syncSubscription) {
+      try {
+        synced = await activeDodoClient.syncSubscription({
+          orgId: actor.orgId,
+          planCode,
+          billingInterval: interval,
+          seatQuantity,
+          amountCents: 0,
+          action: "trial_start",
+          dodoSubscriptionId: null,
+        });
+        if (synced?.dodo_subscription_id) {
+          const conflict = await c.env.DB.prepare(
+            `SELECT org_id FROM w7_billing_subscriptions_v2 WHERE dodo_subscription_id = ? AND org_id != ? LIMIT 1`,
+          )
+            .bind(synced.dodo_subscription_id, actor.orgId)
+            .first<{ org_id: string }>();
+          if (conflict) {
+            throw new DodoUpstreamError(502, "Dodo returned a conflicting subscription_id.");
+          }
+          await c.env.DB.prepare(
+            `UPDATE w7_billing_subscriptions_v2 SET dodo_subscription_id = ? WHERE org_id = ?`,
+          )
+            .bind(synced.dodo_subscription_id, actor.orgId)
+            .run();
+        }
+      } catch (err) {
+        await rollbackClaimedTrial();
+        if (err instanceof DodoUpstreamError) {
+          return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
+        }
+        throw err;
+      }
+    }
+
+    const finalSubId: string | null = synced?.dodo_subscription_id ?? null;
+    const invoiceId = `inv_${randomHex(12)}`;
+    const dodoInvoiceId = synced?.dodo_invoice_id ?? `dinv_${randomHex(12)}`;
 
     await c.env.DB.prepare(
       `INSERT INTO w7_billing_invoices (
@@ -1649,7 +1829,7 @@ export function registerW7MeteringBillingRoutes(
       category: "billing.event",
       action: "billing.v2.trial_started",
       targetType: "subscription",
-      targetId: finalSubId,
+      targetId: finalSubId ?? actor.orgId,
       metadata: { plan_code: planCode, billing_interval: interval, seat_quantity: seatQuantity },
     });
 
@@ -1710,30 +1890,32 @@ export function registerW7MeteringBillingRoutes(
       now.getTime() + (interval === "yearly" ? 365 : 30) * DAY_MS,
     ).toISOString();
 
-    const isFreshPaidActivation =
-      amountCents > 0 &&
-      (!existing?.paid_started_at ||
-        existing.status === "cancelled" ||
-        existing.status === "refunded" ||
-        existing.status === "free" ||
-        existing.status === "trialing");
+    const hasPriorRefund =
+      existing?.status === "refunded" || (await hasOrgPriorRefund(c.env.DB, actor.orgId));
+    const isFirstEverPaidConversion =
+      amountCents > 0 && !existing?.paid_started_at && !hasPriorRefund;
 
     const paidStartedAt =
-      amountCents > 0
-        ? isFreshPaidActivation
-          ? nowIso
-          : (existing?.paid_started_at ?? nowIso)
-        : (existing?.paid_started_at ?? null);
+      amountCents > 0 ? (existing?.paid_started_at ?? nowIso) : (existing?.paid_started_at ?? null);
     const refundableUntil =
       amountCents > 0
-        ? isFreshPaidActivation
-          ? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString()
-          : (existing?.refundable_until ??
-            new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString())
-        : (existing?.refundable_until ?? null);
+        ? hasPriorRefund
+          ? null
+          : isFirstEverPaidConversion
+            ? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString()
+            : (existing?.refundable_until ?? null)
+        : hasPriorRefund
+          ? null
+          : (existing?.refundable_until ?? null);
 
     const nextStatus: W7SubscriptionStatus = planCode === "free" ? "free" : "active";
-    const dodoSubId = existing?.dodo_subscription_id ?? `sub_${randomHex(12)}`;
+    const hasActiveUpstreamSub = Boolean(
+      isRealUpstreamDodoSubId(existing?.dodo_subscription_id) &&
+      (existing?.status === "active" ||
+        existing?.status === "dunning" ||
+        existing?.status === "past_due"),
+    );
+    const upstreamSubId = hasActiveUpstreamSub ? existing!.dodo_subscription_id : null;
     const activeDodoClient =
       options.dodoClient ?? createHttpDodoClient(w7Env, options.fetcher ?? fetch);
 
@@ -1755,15 +1937,31 @@ export function registerW7MeteringBillingRoutes(
           seatQuantity,
           amountCents,
           action,
-          dodoSubscriptionId: existing?.dodo_subscription_id ?? dodoSubId,
+          dodoSubscriptionId: upstreamSubId,
         });
+        if (synced?.dodo_subscription_id) {
+          const conflict = await c.env.DB.prepare(
+            `SELECT org_id FROM w7_billing_subscriptions_v2 WHERE dodo_subscription_id = ? AND org_id != ? LIMIT 1`,
+          )
+            .bind(synced.dodo_subscription_id, actor.orgId)
+            .first<{ org_id: string }>();
+          if (conflict) {
+            throw new DodoUpstreamError(502, "Dodo returned a conflicting subscription_id.");
+          }
+        }
       } catch (err) {
         if (err instanceof DodoUpstreamError) {
           return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
         }
         throw err;
       }
-    } else if (existing?.dodo_subscription_id && activeDodoClient?.cancelSubscription) {
+    } else if (
+      isRealUpstreamDodoSubId(existing?.dodo_subscription_id) &&
+      existing?.status !== "cancelled" &&
+      existing?.status !== "refunded" &&
+      existing?.status !== "free" &&
+      activeDodoClient?.cancelSubscription
+    ) {
       try {
         await activeDodoClient.cancelSubscription({
           orgId: actor.orgId,
@@ -1777,7 +1975,12 @@ export function registerW7MeteringBillingRoutes(
         throw err;
       }
     }
-    const finalSubId = synced?.dodo_subscription_id ?? dodoSubId;
+    const finalSubId: string | null =
+      planCode === "free"
+        ? null
+        : (synced?.dodo_subscription_id ??
+          upstreamSubId ??
+          (activeDodoClient ? null : `sub_local_${randomHex(12)}`));
     const invoiceId = `inv_${randomHex(12)}`;
     const dodoInvoiceId = synced?.dodo_invoice_id ?? `dinv_${randomHex(12)}`;
 
@@ -1850,7 +2053,7 @@ export function registerW7MeteringBillingRoutes(
       category: "billing.event",
       action: `billing.v2.${action}`,
       targetType: "subscription",
-      targetId: finalSubId,
+      targetId: finalSubId ?? actor.orgId,
       metadata: {
         plan_code: planCode,
         billing_interval: interval,
@@ -1971,32 +2174,66 @@ export function registerW7MeteringBillingRoutes(
     if (!subscription) {
       return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No subscription found.");
     }
-    if (subscription.status === "refunded") {
-      return jsonErr(c, 409, "ALREADY_REFUNDED", "Subscription has already been refunded.");
-    }
-
-    const invoice = parsed.data.invoice_id
-      ? await c.env.DB.prepare(
-          `SELECT * FROM w7_billing_invoices WHERE id = ? AND org_id = ? LIMIT 1`,
-        )
-          .bind(parsed.data.invoice_id, actor.orgId)
-          .first<InvoiceRow>()
-      : await c.env.DB.prepare(
-          `SELECT * FROM w7_billing_invoices
-           WHERE org_id = ? AND status = 'paid' AND amount_cents > 0
-           ORDER BY created_at DESC LIMIT 1`,
-        )
-          .bind(actor.orgId)
-          .first<InvoiceRow>();
-
-    if (!invoice || invoice.status !== "paid" || invoice.amount_cents <= 0) {
-      return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No paid invoice eligible for refund.");
-    }
 
     const now = new Date();
-    const deadlineMs = effectiveRefundDeadlineMs(subscription, invoice);
-    if (deadlineMs === null || now.getTime() > deadlineMs) {
-      return jsonErr(c, 409, "REFUND_WINDOW_EXPIRED", "The 14-day 100% refund window has expired.");
+    let targetInvoices: InvoiceRow[];
+
+    if (parsed.data.invoice_id) {
+      const invoice = await c.env.DB.prepare(
+        `SELECT * FROM w7_billing_invoices WHERE id = ? AND org_id = ? LIMIT 1`,
+      )
+        .bind(parsed.data.invoice_id, actor.orgId)
+        .first<InvoiceRow>();
+      if (!invoice) {
+        return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No paid invoice eligible for refund.");
+      }
+      if (
+        invoice.status === "refunded" ||
+        (invoice.amount_cents > 0 && invoice.refunded_cents >= invoice.amount_cents)
+      ) {
+        return jsonErr(c, 409, "ALREADY_REFUNDED", "Invoice has already been refunded.");
+      }
+      if (invoice.status !== "paid" || invoice.amount_cents <= 0) {
+        return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No paid invoice eligible for refund.");
+      }
+      const deadlineMs = effectiveRefundDeadlineMs(subscription, invoice);
+      if (deadlineMs === null || now.getTime() > deadlineMs) {
+        return jsonErr(
+          c,
+          409,
+          "REFUND_WINDOW_EXPIRED",
+          "The 14-day 100% refund window has expired.",
+        );
+      }
+      targetInvoices = [invoice];
+    } else {
+      const paidRes = await c.env.DB.prepare(
+        `SELECT * FROM w7_billing_invoices
+         WHERE org_id = ? AND status = 'paid' AND amount_cents > refunded_cents
+         ORDER BY created_at DESC`,
+      )
+        .bind(actor.orgId)
+        .all<InvoiceRow>();
+      const paidInvoices = paidRes.results ?? [];
+      if (paidInvoices.length === 0) {
+        if (subscription.status === "refunded") {
+          return jsonErr(c, 409, "ALREADY_REFUNDED", "Subscription has already been refunded.");
+        }
+        return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No paid invoice eligible for refund.");
+      }
+      const withinWindow = paidInvoices.filter((inv) => {
+        const deadlineMs = effectiveRefundDeadlineMs(subscription, inv);
+        return deadlineMs !== null && now.getTime() <= deadlineMs;
+      });
+      if (withinWindow.length === 0) {
+        return jsonErr(
+          c,
+          409,
+          "REFUND_WINDOW_EXPIRED",
+          "The 14-day 100% refund window has expired.",
+        );
+      }
+      targetInvoices = withinWindow;
     }
 
     const w7Env = c.env as W7Env;
@@ -2007,37 +2244,76 @@ export function registerW7MeteringBillingRoutes(
     }
 
     const nowIso = now.toISOString();
-    const claimedRefund = await c.env.DB.prepare(
-      `UPDATE w7_billing_invoices
-       SET status = 'refunded', refunded_cents = amount_cents, reason = ?, updated_at = ?
-       WHERE id = ? AND org_id = ? AND status = 'paid'`,
-    )
-      .bind(parsed.data.reason ?? "14_day_refund", nowIso, invoice.id, actor.orgId)
-      .run();
-    if ((claimedRefund.meta.changes ?? 0) !== 1) {
+    const refundReason = parsed.data.reason ?? "14_day_refund";
+    const claimedInvoices: InvoiceRow[] = [];
+
+    for (const inv of targetInvoices) {
+      const claimed = await c.env.DB.prepare(
+        `UPDATE w7_billing_invoices
+         SET status = 'refunded', refunded_cents = amount_cents, reason = ?, updated_at = ?
+         WHERE id = ? AND org_id = ? AND status = 'paid' AND amount_cents > refunded_cents`,
+      )
+        .bind(refundReason, nowIso, inv.id, actor.orgId)
+        .run();
+      if ((claimed.meta.changes ?? 0) === 1) {
+        claimedInvoices.push(inv);
+      }
+    }
+
+    if (claimedInvoices.length === 0) {
       return jsonErr(c, 409, "ALREADY_REFUNDED", "Invoice has already been refunded.");
     }
 
+    let totalRefundedCents = 0;
+    const completedIds = new Set<string>();
     try {
-      await activeDodoClient.refundPayment({
-        orgId: actor.orgId,
-        dodoSubscriptionId: subscription.dodo_subscription_id,
-        dodoInvoiceId: invoice.dodo_invoice_id,
-        amountCents: invoice.amount_cents,
-      });
+      for (const inv of claimedInvoices) {
+        const amountToRefund = inv.amount_cents - inv.refunded_cents;
+        await activeDodoClient.refundPayment({
+          orgId: actor.orgId,
+          dodoSubscriptionId: subscription.dodo_subscription_id,
+          dodoInvoiceId: inv.dodo_invoice_id,
+          amountCents: amountToRefund,
+        });
+        completedIds.add(inv.id);
+        totalRefundedCents += amountToRefund;
+      }
     } catch (err) {
-      await c.env.DB.prepare(
-        `UPDATE w7_billing_invoices
-         SET status = 'paid', refunded_cents = 0, reason = ?, updated_at = ?
-         WHERE id = ? AND org_id = ?`,
-      )
-        .bind(invoice.reason, invoice.updated_at, invoice.id, actor.orgId)
-        .run()
-        .catch(() => {});
+      for (const inv of claimedInvoices) {
+        if (!completedIds.has(inv.id)) {
+          await c.env.DB.prepare(
+            `UPDATE w7_billing_invoices
+             SET status = 'paid', refunded_cents = ?, reason = ?, updated_at = ?
+             WHERE id = ? AND org_id = ?`,
+          )
+            .bind(inv.refunded_cents, inv.reason, inv.updated_at, inv.id, actor.orgId)
+            .run()
+            .catch(() => {});
+        }
+      }
       if (err instanceof DodoUpstreamError) {
         return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
       }
       throw err;
+    }
+
+    const shouldCancelUpstream =
+      isRealUpstreamDodoSubId(subscription.dodo_subscription_id) &&
+      ((subscription.status !== "cancelled" && subscription.status !== "refunded") ||
+        subscription.cancel_at_period_end === 1);
+    if (shouldCancelUpstream && activeDodoClient.cancelSubscription) {
+      try {
+        await activeDodoClient.cancelSubscription({
+          orgId: actor.orgId,
+          dodoSubscriptionId: subscription.dodo_subscription_id,
+          immediate: true,
+        });
+      } catch (err) {
+        if (err instanceof DodoUpstreamError) {
+          return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
+        }
+        throw err;
+      }
     }
 
     await c.env.DB.prepare(
@@ -2048,6 +2324,7 @@ export function registerW7MeteringBillingRoutes(
       .bind(nowIso, actor.orgId)
       .run();
 
+    const primaryInvoice = claimedInvoices[0]!;
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: actor.orgId,
       actorType: actor.actorType,
@@ -2055,27 +2332,31 @@ export function registerW7MeteringBillingRoutes(
       category: "billing.event",
       action: "billing.v2.refunded",
       targetType: "invoice",
-      targetId: invoice.id,
+      targetId: primaryInvoice.id,
       metadata: {
-        refunded_cents: invoice.amount_cents,
-        currency: invoice.currency,
-        dodo_invoice_id: invoice.dodo_invoice_id,
+        refunded_cents: totalRefundedCents,
+        currency: primaryInvoice.currency,
+        dodo_invoice_id: primaryInvoice.dodo_invoice_id,
+        refunded_invoice_ids: claimedInvoices.map((i) => i.id),
       },
     });
 
-    const [updatedSub, updatedInv] = await Promise.all([
-      getSubscriptionRow(c.env.DB, actor.orgId),
-      c.env.DB.prepare(`SELECT * FROM w7_billing_invoices WHERE id = ?`)
-        .bind(invoice.id)
-        .first<InvoiceRow>(),
-    ]);
+    const updatedSub = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const updatedInvoices: InvoiceRow[] = [];
+    for (const inv of claimedInvoices) {
+      const row = await c.env.DB.prepare(`SELECT * FROM w7_billing_invoices WHERE id = ?`)
+        .bind(inv.id)
+        .first<InvoiceRow>();
+      if (row) updatedInvoices.push(row);
+    }
 
     return c.json({
       refunded: true,
-      refunded_cents: invoice.amount_cents,
+      refunded_cents: totalRefundedCents,
       currency: "USD",
       subscription: updatedSub,
-      invoice: updatedInv,
+      invoice: updatedInvoices[0] ?? null,
+      invoices: updatedInvoices,
     });
   });
 
@@ -2191,9 +2472,11 @@ export function registerW7MeteringBillingRoutes(
         orgId,
         eventType,
         eventId,
+        event,
         data,
         metadata,
         dodoSubId,
+        timestamp,
         now,
       );
       if (outcome.rejected) {
@@ -2230,19 +2513,23 @@ export function registerW7MeteringBillingRoutes(
   app.get("/orgs/:orgId/entitlements/v2", async (c) => {
     const actor = await resolveW7Actor(c, {
       requireHuman: true,
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "viewer"],
+      allowedHumanRoles: ["owner", "admin", "member", "billing", "guest", "viewer"],
     });
     if (actor instanceof Response) return actor;
 
     const w7Env = c.env as W7Env;
     const now = new Date();
-    const sub = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const [sub, live, abuseLocked] = await Promise.all([
+      getSubscriptionRow(c.env.DB, actor.orgId),
+      computeLiveAggregates(c.env.DB, actor.orgId, now.toISOString().slice(0, 7)),
+      isOrgAbuseLocked(c.env.DB, actor.orgId),
+    ]);
     const effective = resolveEffectivePlanState(sub, now);
     const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
-    const live = await computeLiveAggregates(c.env.DB, actor.orgId, now.toISOString().slice(0, 7));
 
     return c.json({
       org_id: actor.orgId,
+      abuse_locked: abuseLocked,
       effective_plan: effective.planCode,
       subscription_status: effective.status,
       seat_quantity: effective.seatQuantity,
@@ -2261,12 +2548,15 @@ export function registerW7MeteringBillingRoutes(
         integrations: live.integrations_active,
       },
       can_create: {
-        rooms: quotas.rooms === null || live.rooms_active < quotas.rooms,
-        agents: quotas.agents === null || live.agents_active < quotas.agents,
-        packs: quotas.packs_installed === null || live.packs_installed < quotas.packs_installed,
+        rooms: !abuseLocked && (quotas.rooms === null || live.rooms_active < quotas.rooms),
+        agents: !abuseLocked && (quotas.agents === null || live.agents_active < quotas.agents),
+        packs:
+          !abuseLocked &&
+          (quotas.packs_installed === null || live.packs_installed < quotas.packs_installed),
         integrations:
-          quotas.integrations_active === null ||
-          live.integrations_active < quotas.integrations_active,
+          !abuseLocked &&
+          (quotas.integrations_active === null ||
+            live.integrations_active < quotas.integrations_active),
       },
       in_flight_work_exempt: true,
       upgrade_url: "/app/commercial",
@@ -2275,7 +2565,7 @@ export function registerW7MeteringBillingRoutes(
 
   app.post("/orgs/:orgId/entitlements/v2/check", async (c) => {
     const actor = await resolveW7Actor(c, {
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "viewer"],
+      allowedHumanRoles: ["owner", "admin", "member", "billing", "guest", "viewer"],
       employeeScopes: ["task.create", "room.message.send", "room.read"],
     });
     if (actor instanceof Response) return actor;
@@ -2353,10 +2643,28 @@ async function isOrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean>
   return row?.locked === 1;
 }
 
+async function hasOrgPriorRefund(db: D1Database, orgId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS ok FROM w7_billing_invoices
+       WHERE org_id = ? AND (status = 'refunded' OR refunded_cents > 0)
+       LIMIT 1`,
+    )
+    .bind(orgId)
+    .first<{ ok: number }>();
+  return Boolean(row);
+}
+
 function effectiveRefundDeadlineMs(
   sub: SubscriptionV2Row,
   invoice?: InvoiceRow | null,
 ): number | null {
+  if (invoice && invoice.refundable_until === null) {
+    return null;
+  }
+  if (!invoice && sub.refundable_until === null) {
+    return null;
+  }
   const candidates: number[] = [];
   if (sub.paid_started_at) {
     const ms = Date.parse(sub.paid_started_at);
@@ -2371,6 +2679,42 @@ function effectiveRefundDeadlineMs(
     if (Number.isFinite(ms)) candidates.push(ms);
   }
   return candidates.length > 0 ? Math.min(...candidates) : null;
+}
+
+function isWebhookStaleAgainstTerminalState(
+  existing: SubscriptionV2Row,
+  event: Record<string, unknown>,
+  data: Record<string, unknown>,
+  headerTimestamp: string,
+): boolean {
+  if (existing.status !== "cancelled" && existing.status !== "refunded") {
+    return false;
+  }
+  const existingMs = Date.parse(existing.updated_at);
+  if (!Number.isFinite(existingMs)) {
+    return false;
+  }
+  const payloadTs = event.timestamp ?? event.created_at ?? data.timestamp ?? data.created_at;
+  if (typeof payloadTs === "string" && payloadTs.trim()) {
+    const trimmed = payloadTs.trim();
+    if (/^\d{1,12}$/.test(trimmed)) {
+      return Number(trimmed) < Math.floor(existingMs / 1000);
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (Number.isFinite(parsedMs)) {
+      return parsedMs < existingMs;
+    }
+  } else if (typeof payloadTs === "number" && Number.isFinite(payloadTs)) {
+    if (payloadTs >= 1e12) {
+      return payloadTs < existingMs;
+    }
+    return payloadTs < Math.floor(existingMs / 1000);
+  }
+
+  if (/^\d{1,12}$/.test(headerTimestamp)) {
+    return Number(headerTimestamp) < Math.floor(existingMs / 1000);
+  }
+  return false;
 }
 
 function validWebhookTimestamp(value: string): boolean {
@@ -2410,9 +2754,11 @@ async function processW7WebhookEvent(
   orgId: string,
   eventType: string,
   eventId: string,
+  event: Record<string, unknown>,
   data: Record<string, unknown>,
   metadata: Record<string, unknown>,
   dodoSubId: string | null,
+  headerTimestamp: string,
   now: Date,
 ): Promise<
   | { rejected: true; status: 403 | 422; code: string; message: string }
@@ -2421,7 +2767,16 @@ async function processW7WebhookEvent(
   const existing = await getSubscriptionRow(env.DB, orgId);
   const nowIso = now.toISOString();
 
-  if (existing?.dodo_subscription_id && dodoSubId && existing.dodo_subscription_id !== dodoSubId) {
+  const hasLockedUpstreamSub =
+    existing?.status === "active" ||
+    existing?.status === "past_due" ||
+    existing?.status === "dunning";
+  if (
+    existing?.dodo_subscription_id &&
+    dodoSubId &&
+    existing.dodo_subscription_id !== dodoSubId &&
+    hasLockedUpstreamSub
+  ) {
     return {
       rejected: true,
       status: 422,
@@ -2430,13 +2785,92 @@ async function processW7WebhookEvent(
     };
   }
 
+  const canResurrectActiveOrDunning =
+    eventType === "subscription.active" ||
+    eventType === "subscription.renewed" ||
+    eventType === "subscription.plan_changed" ||
+    eventType === "payment.succeeded" ||
+    eventType === "payment.failed";
+
+  if (
+    existing &&
+    canResurrectActiveOrDunning &&
+    isWebhookStaleAgainstTerminalState(existing, event, data, headerTimestamp)
+  ) {
+    return {
+      rejected: false,
+      body: { stale: true, ignored: true, status: existing.status },
+      audit: { stale: true, preserved_status: existing.status },
+    };
+  }
+
   if (
     eventType === "subscription.active" ||
     eventType === "subscription.renewed" ||
     eventType === "subscription.plan_changed"
   ) {
-    const planCode =
-      parsePlanCode(metadata.plan_code ?? data.plan_code) ?? existing?.plan_code ?? "pro";
+    const rawClaimedPlan = metadata.plan_code ?? data.plan_code;
+    const rawClaimedInterval = metadata.billing_interval ?? data.billing_interval;
+    const claimedPlanCode = parsePlanCode(rawClaimedPlan);
+    const claimedInterval = parseInterval(rawClaimedPlan, rawClaimedInterval);
+
+    const incomingProductId =
+      typeof data.product_id === "string" && data.product_id.trim() ? data.product_id.trim() : null;
+    const mappedProduct = incomingProductId
+      ? w7PlanIntervalForProduct(w7Env, incomingProductId)
+      : null;
+
+    let planCode: W7PlanCode;
+    let interval: W7BillingInterval;
+
+    if (mappedProduct) {
+      if (
+        (claimedPlanCode !== null && claimedPlanCode !== mappedProduct.planCode) ||
+        (claimedInterval !== null && claimedInterval !== mappedProduct.interval)
+      ) {
+        return {
+          rejected: true,
+          status: 422,
+          code: "PRODUCT_PLAN_MISMATCH",
+          message: "Webhook product_id conflicts with payload plan_code or billing_interval.",
+        };
+      }
+      planCode = mappedProduct.planCode;
+      interval = mappedProduct.interval;
+      if (mappedProduct.code !== `${planCode}_${interval}`) {
+        return {
+          rejected: true,
+          status: 422,
+          code: "PRODUCT_PLAN_MISMATCH",
+          message: "Webhook product_id does not match plan and billing interval.",
+        };
+      }
+    } else {
+      planCode = claimedPlanCode ?? existing?.plan_code ?? "pro";
+      interval = claimedInterval ?? existing?.billing_interval ?? "monthly";
+      if (incomingProductId) {
+        const expectedProd =
+          planCode !== "free" ? w7DodoProductId(w7Env, planCode, interval) : null;
+        if (expectedProd && incomingProductId !== expectedProd) {
+          return {
+            rejected: true,
+            status: 422,
+            code: "PLAN_PRODUCT_MISMATCH",
+            message: "Webhook product_id does not match the claimed plan.",
+          };
+        }
+      }
+    }
+
+    if (planCode === "free") {
+      return {
+        rejected: true,
+        status: 422,
+        code: "INVALID_PAID_PLAN",
+        message: "Free plan cannot be activated as a paid subscription.",
+      };
+    }
+
     if (EXTENDED_PLANS.has(planCode) && !isExtendedPlansEnabled(env)) {
       return {
         rejected: true,
@@ -2445,36 +2879,10 @@ async function processW7WebhookEvent(
         message: "Extended plans are disabled.",
       };
     }
-    const interval =
-      parseInterval(
-        metadata.plan_code ?? data.plan_code,
-        metadata.billing_interval ?? data.billing_interval,
-      ) ??
-      existing?.billing_interval ??
-      "monthly";
-    const incomingProductId =
-      typeof data.product_id === "string" && data.product_id.trim() ? data.product_id.trim() : null;
-    if (incomingProductId) {
-      const expectedStd =
-        planCode === "pro" || planCode === "team"
-          ? w7DodoProductId(w7Env, planCode, interval)
-          : w7DodoProductId(w7Env, planCode, interval);
-      const mappedStd = planForProduct(w7Env, incomingProductId);
-      if (
-        (expectedStd && incomingProductId !== expectedStd) ||
-        (mappedStd && !mappedStd.startsWith(planCode))
-      ) {
-        return {
-          rejected: true,
-          status: 422,
-          code: "PLAN_PRODUCT_MISMATCH",
-          message: "Webhook product_id does not match the claimed plan.",
-        };
-      }
-    }
+
     const rawQty = Number(data.quantity ?? metadata.seat_quantity ?? existing?.seat_quantity ?? 1);
     const seatQuantity =
-      planCode === "free" || planCode === "pro"
+      planCode === "pro"
         ? 1
         : Number.isInteger(rawQty) && rawQty >= 1
           ? Math.min(rawQty, 1000)
@@ -2488,10 +2896,17 @@ async function processW7WebhookEvent(
         : typeof data.current_period_end === "string"
           ? data.current_period_end
           : new Date(now.getTime() + (interval === "yearly" ? 365 : 30) * DAY_MS).toISOString();
+
+    const hasPriorRefund =
+      existing?.status === "refunded" || (await hasOrgPriorRefund(env.DB, orgId));
+    const isFirstEverPaidConversion = !existing?.paid_started_at && !hasPriorRefund;
     const paidStartedAt = existing?.paid_started_at ?? nowIso;
-    const refundableUntil =
-      existing?.refundable_until ?? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString();
-    const finalSubId = dodoSubId ?? existing?.dodo_subscription_id ?? `sub_${randomHex(12)}`;
+    const refundableUntil = hasPriorRefund
+      ? null
+      : isFirstEverPaidConversion
+        ? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString()
+        : (existing?.refundable_until ?? null);
+    const finalSubId = dodoSubId ?? existing?.dodo_subscription_id ?? null;
 
     await env.DB.prepare(
       `INSERT INTO w7_billing_subscriptions_v2 (
@@ -2506,8 +2921,8 @@ async function processW7WebhookEvent(
          billing_interval = excluded.billing_interval,
          seat_quantity = excluded.seat_quantity,
          status = 'active',
-         paid_started_at = COALESCE(w7_billing_subscriptions_v2.paid_started_at, excluded.paid_started_at),
-         refundable_until = COALESCE(w7_billing_subscriptions_v2.refundable_until, excluded.refundable_until),
+         paid_started_at = excluded.paid_started_at,
+         refundable_until = excluded.refundable_until,
          current_period_start = excluded.current_period_start,
          current_period_end = excluded.current_period_end,
          dunning_attempt = 0,
@@ -2567,7 +2982,12 @@ async function processW7WebhookEvent(
 
     return {
       rejected: false,
-      body: { status: "active", plan_code: planCode, seat_quantity: seatQuantity },
+      body: {
+        status: "active",
+        plan_code: planCode,
+        billing_interval: interval,
+        seat_quantity: seatQuantity,
+      },
       audit: { plan_code: planCode, billing_interval: interval, seat_quantity: seatQuantity },
     };
   }
@@ -2587,6 +3007,11 @@ async function processW7WebhookEvent(
       typeof data.next_retry_at === "string"
         ? data.next_retry_at
         : new Date(now.getTime() + retryHours * 3_600_000).toISOString();
+    const fallbackPeriodEnd =
+      existing.current_period_end ??
+      (typeof data.current_period_end === "string" && data.current_period_end.trim()
+        ? data.current_period_end.trim()
+        : (existing.trial_ends_at ?? nowIso));
     const dodoInvId =
       typeof data.invoice_id === "string" && data.invoice_id.trim()
         ? data.invoice_id.trim()
@@ -2606,9 +3031,13 @@ async function processW7WebhookEvent(
     await env.DB.batch([
       env.DB.prepare(
         `UPDATE w7_billing_subscriptions_v2
-         SET status = 'dunning', dunning_attempt = ?, next_retry_at = ?, updated_at = ?
+         SET status = 'dunning',
+             dunning_attempt = ?,
+             next_retry_at = ?,
+             current_period_end = COALESCE(current_period_end, ?),
+             updated_at = ?
          WHERE org_id = ?`,
-      ).bind(nextAttempt, nextRetryAt, nowIso, orgId),
+      ).bind(nextAttempt, nextRetryAt, fallbackPeriodEnd, nowIso, orgId),
       env.DB.prepare(
         `INSERT INTO w7_billing_invoices (
            id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
@@ -2647,9 +3076,15 @@ async function processW7WebhookEvent(
         message: "No subscription exists for payment succeeded event.",
       };
     }
+    const hasPriorRefund =
+      existing.status === "refunded" || (await hasOrgPriorRefund(env.DB, orgId));
+    const isFirstEverPaidConversion = !existing.paid_started_at && !hasPriorRefund;
     const paidStartedAt = existing.paid_started_at ?? nowIso;
-    const refundableUntil =
-      existing.refundable_until ?? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString();
+    const refundableUntil = hasPriorRefund
+      ? null
+      : isFirstEverPaidConversion
+        ? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString()
+        : (existing.refundable_until ?? null);
     const dodoInvId =
       typeof data.invoice_id === "string" && data.invoice_id.trim()
         ? data.invoice_id.trim()
@@ -2665,18 +3100,29 @@ async function processW7WebhookEvent(
             existing.billing_interval,
             existing.seat_quantity,
           );
+    const nextPeriodEnd =
+      typeof data.next_billing_date === "string"
+        ? data.next_billing_date
+        : typeof data.current_period_end === "string"
+          ? data.current_period_end
+          : (existing.current_period_end ??
+            new Date(
+              now.getTime() + (existing.billing_interval === "yearly" ? 365 : 30) * DAY_MS,
+            ).toISOString());
 
     await env.DB.batch([
       env.DB.prepare(
         `UPDATE w7_billing_subscriptions_v2
-         SET status = 'active',
+         SET dodo_subscription_id = COALESCE(?, dodo_subscription_id),
+             status = 'active',
              dunning_attempt = 0,
              next_retry_at = NULL,
-             paid_started_at = COALESCE(paid_started_at, ?),
-             refundable_until = COALESCE(refundable_until, ?),
+             paid_started_at = ?,
+             refundable_until = ?,
+             current_period_end = ?,
              updated_at = ?
          WHERE org_id = ?`,
-      ).bind(paidStartedAt, refundableUntil, nowIso, orgId),
+      ).bind(dodoSubId, paidStartedAt, refundableUntil, nextPeriodEnd, nowIso, orgId),
       env.DB.prepare(
         `INSERT INTO w7_billing_invoices (
            id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,

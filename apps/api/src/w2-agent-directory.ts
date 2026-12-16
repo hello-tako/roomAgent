@@ -6,10 +6,12 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { saveParticipantMode } from "./sse-stream";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { w2RoomAccess } from "./w2-room-access";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { resolveAndAssertSafeWebhookUrl } from "./webhooks-route";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -348,6 +350,20 @@ async function requireOrgPrincipal(
         return { ok: false, response: errorJson(c, 403, "FORBIDDEN", "Access denied.") };
       }
     }
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const w7Role = await resolveW7HumanRole(c.env, orgId, principal.actorId);
+      if (!w7Role.active || !w7Role.role || w7Role.role === "billing" || w7Role.role === "guest") {
+        return {
+          ok: false,
+          response: errorJson(
+            c,
+            403,
+            w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+            "W7 role policy forbids agent directory access.",
+          ),
+        };
+      }
+    }
   } else {
     const emp = await c.env.DB.prepare(
       `SELECT status FROM employees WHERE org_id = ? AND id = ? AND status = 'active'`,
@@ -603,14 +619,51 @@ export function registerW2AgentDirectoryRoutes(app: ApiApp): void {
       typeof body.display_name === "string" && body.display_name.trim().length > 0
         ? body.display_name.trim()
         : profile.display_name;
-    const providerOverride =
-      typeof body.provider === "string" && body.provider.trim().length > 0
-        ? body.provider.trim().toLowerCase()
-        : profile.provider;
+    let providerOverride = profile.provider;
+    if (body.provider !== undefined) {
+      if (typeof body.provider !== "string") {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "provider override must be a valid provider slug.",
+        );
+      }
+      const normalizedProvider = body.provider.trim().toLowerCase();
+      if (!PROVIDER_RE.test(normalizedProvider)) {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "provider override must match valid provider format.",
+        );
+      }
+      providerOverride = normalizedProvider;
+    }
 
-    const agentLimit = await checkResourceLimit(c.env, actor.orgId, "agents");
-    if (agentLimit) {
-      return c.json(denialBody(c.get("requestId"), agentLimit), 402);
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "agents");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for agents. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
+    } else {
+      const agentLimit = await checkResourceLimit(c.env, actor.orgId, "agents");
+      if (agentLimit) {
+        return c.json(denialBody(c.get("requestId"), agentLimit), 402);
+      }
     }
 
     const store = new FoundationStore(c.env.DB);

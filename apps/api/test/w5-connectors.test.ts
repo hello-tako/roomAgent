@@ -7,6 +7,8 @@ import {
   type AppEnv,
 } from "../src/w5-chat-connectors";
 import { registerW5ToolConnectorRoutes } from "../src/w5-tool-connectors";
+import { purgeDeletedRooms } from "../src/room-lifecycle";
+import { executeOrgDeletion } from "../src/w1-privacy";
 import { hmacSha256Hex } from "../src/webhooks-route";
 import { createStudio, hire, openBrowserSession, organizationStub, roomStub } from "./helpers";
 
@@ -536,7 +538,7 @@ describe("Wave W5 Chat & Tool Connectors", () => {
       id: "dc_msg_1",
       channel_id: "DC_CHAN_1",
       author: { id: "dc_user_1", username: "alice" },
-      content: "Status update?",
+      content: "<@999888777> Status update?",
     });
     const discordEdSig = bytesToHex(
       new Uint8Array(
@@ -582,6 +584,7 @@ describe("Wave W5 Chat & Tool Connectors", () => {
     const discordHmacId = await createChannel("discord", "DC_CHAN_2", discordHmacSecret, "none");
     const discordHmacBody = JSON.stringify({
       id: "dc_msg_2",
+      channel_id: "DC_CHAN_2",
       author: { id: "dc_u2" },
       content: "Log only",
     });
@@ -603,12 +606,12 @@ describe("Wave W5 Chat & Tool Connectors", () => {
 
     // 3. TELEGRAM
     const tgSecret = "placeholder-telegram-secret-token";
-    const tgId = await createChannel("telegram", "-100999", tgSecret, "room_managers");
+    const tgId = await createChannel("telegram", "-100999", tgSecret, "room_managers", ["777"]);
     const tgBody = JSON.stringify({
       update_id: 901,
       message: {
         message_id: 42,
-        from: { id: 777, username: org.createdByUserId },
+        from: { id: 777, username: "owner_handle" },
         chat: { id: -100999 },
         text: "Owner command",
       },
@@ -644,8 +647,8 @@ describe("Wave W5 Chat & Tool Connectors", () => {
         {
           type: "message",
           webhookEventId: "line_evt_1",
-          source: { userId: "U_LINE_USER_1" },
-          message: { id: "line_msg_1", type: "text", text: "Hello from LINE" },
+          source: { groupId: "U_LINE_GROUP", userId: "U_LINE_USER_1" },
+          message: { id: "line_msg_1", type: "text", text: "@agent Hello from LINE" },
         },
       ],
     });
@@ -681,7 +684,7 @@ describe("Wave W5 Chat & Tool Connectors", () => {
     const teamsBody = JSON.stringify({
       id: "teams_msg_1",
       from: { id: "teams_mgr", name: "Teams Manager" },
-      text: "Check sprint board",
+      text: "<at>Bridge Agent</at> Check sprint board",
     });
     const teamsBad = await apiJson(
       app,
@@ -718,9 +721,10 @@ describe("Wave W5 Chat & Tool Connectors", () => {
     );
     const emailBody = JSON.stringify({
       from: "Alice <sender@kumiro.example>",
+      to: "Room Agent <room-agent@kumiro.example>",
       subject: "Q4 Review",
       message_id: "<msg-001@kumiro.example>",
-      text_body: "Please summarize the Q4 roadmap.",
+      text_body: "@agent Please summarize the Q4 roadmap.",
       in_reply_to: "<msg-000@kumiro.example>",
     });
     const emailBad = await apiJson(
@@ -961,8 +965,9 @@ describe("Wave W5 Chat & Tool Connectors", () => {
       expect(sent).toBeDefined();
       const expectedOutSig = await hmacSha256Hex(
         secret,
-        `${sent!.headers["x-kumiro-timestamp"]}:${sent!.body}`,
+        `outbound:${sent!.headers["x-kumiro-timestamp"]}:${sent!.body}`,
       );
+      expect(sent!.headers["x-kumiro-outbound-signature"]).toBe(`sha256=${expectedOutSig}`);
       expect(sent!.headers["x-kumiro-signature"]).toBe(`sha256=${expectedOutSig}`);
 
       // Signed inbound webhook + replay dedupe
@@ -1372,5 +1377,1095 @@ describe("Wave W5 Chat & Tool Connectors", () => {
     );
     expect(replayedGh.status).toBe(200);
     expect(replayedGh.data.duplicate).toBe(true);
+  });
+
+  it("enforces [HIGH-03] target binding, [HIGH-07] dual credentials, [MED-01] single-agent wake & mention parsing, and [MED-08] sender immutability, LINE batching, 64KiB byte bounds, lock checks, and retry after rejection", async () => {
+    const outboundRequests: Array<{ url: string; headers: Headers; body: string }> = [];
+    const app = createTestApp({
+      fetcher: async (input, init) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        outboundRequests.push({ url: req.url, headers: new Headers(req.headers), body: bodyText });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const testEnv = w5Env();
+    const { store, org } = await createStudio("W5 Deep Audit Chat Org");
+    const room = await store.createRoom(org.id, {
+      name: "Deep Audit Chat Room",
+      departmentId: null,
+    });
+    const empTarget = await hireRoomEmployee(store, org, room.id, "TargetBot");
+    await hireRoomEmployee(store, org, room.id, "BystanderBot");
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // [HIGH-07] Dual signing_secret + outbound_token round-trip on Slack
+    const dualSign = "placeholder-dual-slack-signing-secret";
+    const dualBot = "placeholder-dual-slack-outbound-bot-token";
+    const dualCreated = await apiJson<{ connector: { id: string; secret_hint: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "slack",
+        external_target_id: "C_BOUND_SLACK",
+        employee_id: empTarget.id,
+        signing_secret: dualSign,
+        outbound_token: dualBot,
+        wake_policy: "all_mentions",
+      },
+    );
+    expect(dualCreated.status).toBe(201);
+    const dualSlackId = dualCreated.data.connector.id;
+
+    // Inbound signed with outbound_token MUST fail 401; signed with signing_secret MUST pass
+    const slackValidBody = JSON.stringify({
+      event_id: "EvDual1",
+      event: {
+        type: "app_mention",
+        user: "U_CALLER",
+        text: "<@UBOT> check status",
+        ts: "1700000100.1",
+        channel: "C_BOUND_SLACK",
+      },
+    });
+    const wrongInboundSig = await hmacSha256Hex(dualBot, `v0:${nowSec}:${slackValidBody}`);
+    const wrongInboundRes = await apiJson(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      slackValidBody,
+      {
+        "x-slack-request-timestamp": String(nowSec),
+        "x-slack-signature": `v0=${wrongInboundSig}`,
+      },
+    );
+    expect(wrongInboundRes.status).toBe(401);
+
+    const rightInboundSig = await hmacSha256Hex(dualSign, `v0:${nowSec}:${slackValidBody}`);
+    const rightInboundRes = await apiJson<{ ok: boolean; woke_agent: boolean; room_seq: number }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      slackValidBody,
+      {
+        "x-slack-request-timestamp": String(nowSec),
+        "x-slack-signature": `v0=${rightInboundSig}`,
+      },
+    );
+    expect(rightInboundRes.status).toBe(200);
+    expect(rightInboundRes.data.woke_agent).toBe(true);
+
+    // [MED-01] Verify RoomDO message event only mentions empTarget (never empBystander)
+    const exported1 = await roomStub(org.id, room.id).exportRoomEvents(
+      {
+        orgId: org.id,
+        roomId: room.id,
+        actorId: org.createdByUserId,
+        actorType: "human",
+      },
+      0,
+      null,
+      "",
+    );
+    const slackRoomEv = exported1.events.find((e) => e.seq === rightInboundRes.data.room_seq);
+    expect(slackRoomEv).toBeDefined();
+    expect(slackRoomEv?.data.mentions_json).toBe(JSON.stringify([empTarget.id]));
+    expect(slackRoomEv?.data.bridge_allow_agent_trigger).toBe(true);
+
+    // Outbound /send uses outbound_token (not signing_secret) for Slack API Bearer auth
+    const dualSendRes = await apiJson<{ ok: boolean; status: string }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors/${dualSlackId}/send`,
+      ownerAuth,
+      { text: "Dual token reply" },
+    );
+    expect(dualSendRes.status).toBe(200);
+    const slackApiCall = outboundRequests.find(
+      (r) => r.url === "https://slack.com/api/chat.postMessage",
+    );
+    expect(slackApiCall).toBeDefined();
+    expect(slackApiCall!.headers.get("authorization")).toBe(`Bearer ${dualBot}`);
+
+    // [HIGH-03] Cross-channel / DM TARGET_MISMATCH on Slack
+    const slackDmBody = JSON.stringify({
+      event_id: "EvSlackDmMismatch",
+      event: {
+        type: "app_mention",
+        user: "U_CALLER",
+        text: "<@UBOT> secret dm",
+        ts: "1700000101.1",
+        channel: "D_PRIVATE_DM",
+      },
+    });
+    const slackDmSig = await hmacSha256Hex(dualSign, `v0:${nowSec}:${slackDmBody}`);
+    const slackDmRes = await apiJson<{ ok: boolean; ignored: boolean; reason: string }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      slackDmBody,
+      {
+        "x-slack-request-timestamp": String(nowSec),
+        "x-slack-signature": `v0=${slackDmSig}`,
+      },
+    );
+    expect(slackDmRes.status).toBe(200);
+    expect(slackDmRes.data).toEqual({ ok: true, ignored: true, reason: "TARGET_MISMATCH" });
+
+    // [MED-01] Unmentioned message under all_mentions does NOT wake agent; Discord top-level sender_id cannot spoof author.id
+    const dcSecret = "placeholder-discord-audit-secret";
+    const dcConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "discord",
+        external_target_id: "123456789012345678",
+        employee_id: empTarget.id,
+        signing_secret: dcSecret,
+        wake_policy: "all_mentions",
+      },
+    );
+    expect(dcConn.status).toBe(201);
+    const dcId = dcConn.data.connector.id;
+
+    const dcUnmentioned = JSON.stringify({
+      id: "dc_unmentioned_1",
+      channel_id: "123456789012345678",
+      author: { id: "dc_plain_user" },
+      content: "Casual conversation with no mention",
+    });
+    const dcUnmentionedRes = await apiJson<{
+      ok: boolean;
+      woke_agent: boolean;
+      wake_reason: string;
+      room_seq: number;
+    }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/discord/${dcId}/inbound`,
+      undefined,
+      dcUnmentioned,
+      {
+        "x-signature-timestamp": String(nowSec),
+        "x-signature-ed25519": await hmacSha256Hex(dcSecret, `${nowSec}${dcUnmentioned}`),
+      },
+    );
+    expect(dcUnmentionedRes.status).toBe(200);
+    expect(dcUnmentionedRes.data.woke_agent).toBe(false);
+    expect(dcUnmentionedRes.data.wake_reason).toBe("MENTION_REQUIRED");
+
+    // Discord TARGET_MISMATCH when channel_id differs
+    const dcWrongChan = JSON.stringify({
+      id: "dc_wrong_chan_1",
+      channel_id: "999999999999999999",
+      author: { id: "dc_plain_user" },
+      content: "<@111> wrong channel",
+    });
+    const dcWrongChanRes = await apiJson<{ ignored: boolean; reason: string }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/discord/${dcId}/inbound`,
+      undefined,
+      dcWrongChan,
+      {
+        "x-signature-timestamp": String(nowSec),
+        "x-signature-ed25519": await hmacSha256Hex(dcSecret, `${nowSec}${dcWrongChan}`),
+      },
+    );
+    expect(dcWrongChanRes.status).toBe(200);
+    expect(dcWrongChanRes.data.ignored).toBe(true);
+    expect(dcWrongChanRes.data.reason).toBe("TARGET_MISMATCH");
+
+    // [MED-08] Telegram immutable from.id prevents mutable username spoofing of org owner ID + Telegram TARGET_MISMATCH
+    const tgAuditSecret = "placeholder-tg-audit-secret";
+    const tgAuditConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "telegram",
+        external_target_id: "-100777888",
+        employee_id: empTarget.id,
+        signing_secret: tgAuditSecret,
+        wake_policy: "room_managers",
+        sender_allowlist: [],
+      },
+    );
+    expect(tgAuditConn.status).toBe(201);
+    const tgAuditId = tgAuditConn.data.connector.id;
+
+    const tgSpoofBody = JSON.stringify({
+      update_id: 1001,
+      message: {
+        message_id: 501,
+        from: { id: 999111, username: org.createdByUserId },
+        chat: { id: -100777888 },
+        text: "Spoofing owner username!",
+      },
+    });
+    const tgSpoofRes = await apiJson<{
+      ok: boolean;
+      sender_id: string;
+      woke_agent: boolean;
+      wake_reason: string;
+    }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/telegram/${tgAuditId}/inbound`,
+      undefined,
+      tgSpoofBody,
+      { "x-telegram-bot-api-secret-token": tgAuditSecret },
+    );
+    expect(tgSpoofRes.status).toBe(200);
+    expect(tgSpoofRes.data.sender_id).toBe("999111");
+    expect(tgSpoofRes.data.woke_agent).toBe(false);
+    expect(tgSpoofRes.data.wake_reason).toBe("SENDER_NOT_ROOM_MANAGER");
+
+    const tgDmMismatchBody = JSON.stringify({
+      update_id: 1002,
+      message: {
+        message_id: 502,
+        from: { id: 999111, username: "bob" },
+        chat: { id: 999111 },
+        text: "Private DM to group-bound bot",
+      },
+    });
+    const tgDmRes = await apiJson<{ ignored: boolean; reason: string }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/telegram/${tgAuditId}/inbound`,
+      undefined,
+      tgDmMismatchBody,
+      { "x-telegram-bot-api-secret-token": tgAuditSecret },
+    );
+    expect(tgDmRes.status).toBe(200);
+    expect(tgDmRes.data.reason).toBe("TARGET_MISMATCH");
+
+    // [MED-08] Batched 2-event LINE webhook delivers both events sequentially + rejects mismatched source
+    const lineBatchSecret = "placeholder-line-batch-secret";
+    const lineBatchConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "line",
+        external_target_id: "C_LINE_TEAM_1",
+        employee_id: empTarget.id,
+        signing_secret: lineBatchSecret,
+        wake_policy: "all_mentions",
+      },
+    );
+    expect(lineBatchConn.status).toBe(201);
+    const lineBatchId = lineBatchConn.data.connector.id;
+
+    const lineBatchPayload = JSON.stringify({
+      events: [
+        {
+          type: "message",
+          webhookEventId: "line_batch_ev_1",
+          source: { groupId: "C_LINE_TEAM_1", userId: "U_L1" },
+          message: {
+            id: "lm_1",
+            type: "text",
+            text: "First batched msg",
+            mention: { mentionees: [{ index: 0, length: 5, userId: "U_BOT" }] },
+          },
+        },
+        {
+          type: "message",
+          webhookEventId: "line_batch_ev_2",
+          source: { groupId: "C_LINE_TEAM_1", userId: "U_L2" },
+          message: { id: "lm_2", type: "text", text: "Second batched msg without mention" },
+        },
+      ],
+    });
+    const lineBatchRes = await apiJson<{
+      ok: boolean;
+      delivered_count: number;
+      events: Array<{ external_event_id: string; woke_agent: boolean }>;
+    }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/line/${lineBatchId}/inbound`,
+      undefined,
+      lineBatchPayload,
+      { "x-line-signature": await hmacBase64(lineBatchSecret, lineBatchPayload) },
+    );
+    expect(lineBatchRes.status).toBe(200);
+    expect(lineBatchRes.data.delivered_count).toBe(2);
+    expect(lineBatchRes.data.events).toHaveLength(2);
+    expect(lineBatchRes.data.events[0]?.woke_agent).toBe(true);
+    expect(lineBatchRes.data.events[1]?.woke_agent).toBe(false);
+
+    // [LOW-02.1] Teams native Authorization: HMAC <base64>, empty x-teams-timestamp fallback, sender_id spoof prevention, and Email ': ' prefix
+    const teamsAuditSecret = "placeholder-teams-native-hmac-secret";
+    const teamsAuditConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "teams",
+        external_target_id: "19:audit-thread@thread.tacv2",
+        employee_id: empTarget.id,
+        signing_secret: teamsAuditSecret,
+        wake_policy: "allowlist",
+        sender_allowlist: ["teams_allowed_id"],
+      },
+    );
+    expect(teamsAuditConn.status).toBe(201);
+    const teamsAuditId = teamsAuditConn.data.connector.id;
+
+    // Native Authorization: HMAC <base64> + spoofed top-level sender_id rejected from allowlist
+    const teamsNativeBody = JSON.stringify({
+      id: "teams_native_1",
+      conversation: { id: "19:audit-thread@thread.tacv2" },
+      from: { id: "teams_intruder_id" },
+      sender_id: "teams_allowed_id",
+      text: "<at>TargetBot</at> try spoof allowlist",
+    });
+    const teamsNativeRes = await apiJson<{ woke_agent: boolean; wake_reason: string }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/teams/${teamsAuditId}/inbound`,
+      undefined,
+      teamsNativeBody,
+      {
+        "x-teams-timestamp": "   ",
+        "x-kumiro-timestamp": String(nowSec),
+        authorization: `HMAC ${await hmacBase64(teamsAuditSecret, teamsNativeBody)}`,
+      },
+    );
+    expect(teamsNativeRes.status).toBe(200);
+    expect(teamsNativeRes.data.woke_agent).toBe(false);
+    expect(teamsNativeRes.data.wake_reason).toBe("SENDER_NOT_IN_ALLOWLIST");
+
+    // Email TARGET_MISMATCH + ": " prefix check
+    const emailAuditSecret = "placeholder-email-audit-secret";
+    const emailAuditConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "email",
+        external_target_id: "agent-inbox@kumiro.example",
+        employee_id: empTarget.id,
+        signing_secret: emailAuditSecret,
+        wake_policy: "none",
+      },
+    );
+    const emailAuditId = emailAuditConn.data.connector.id;
+    const emailMismatchBody = JSON.stringify({
+      from: "bob@kumiro.example",
+      to: "wrong-inbox@kumiro.example",
+      subject: "Wrong recipient",
+      message_id: "<em-mismatch@kumiro.example>",
+      text_body: "Hello",
+    });
+    const emailMismatchRes = await apiJson<{ reason: string }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/email/${emailAuditId}/inbound`,
+      undefined,
+      emailMismatchBody,
+      {
+        "x-kumiro-timestamp": String(nowSec),
+        "x-kumiro-email-signature": `sha256=${await hmacSha256Hex(emailAuditSecret, `${nowSec}:${emailMismatchBody}`)}`,
+      },
+    );
+    expect(emailMismatchRes.status).toBe(200);
+    expect(emailMismatchRes.data.reason).toBe("TARGET_MISMATCH");
+
+    const emailMatchBody = JSON.stringify({
+      from: "bob@kumiro.example",
+      to: "Agent Inbox <AGENT-INBOX@kumiro.example>",
+      subject: "Formatted Check",
+      message_id: "<em-ok@kumiro.example>",
+      text_body: "Body check",
+    });
+    const emailMatchRes = await apiJson<{ room_seq: number }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/email/${emailAuditId}/inbound`,
+      undefined,
+      emailMatchBody,
+      {
+        "x-kumiro-timestamp": String(nowSec),
+        "x-kumiro-email-signature": `sha256=${await hmacSha256Hex(emailAuditSecret, `${nowSec}:${emailMatchBody}`)}`,
+      },
+    );
+    expect(emailMatchRes.status).toBe(200);
+    const exportedEmail = await roomStub(org.id, room.id).exportRoomEvents(
+      {
+        orgId: org.id,
+        roomId: room.id,
+        actorId: org.createdByUserId,
+        actorType: "human",
+      },
+      0,
+      null,
+      "",
+    );
+    const emailEv = exportedEmail.events.find((e) => e.seq === emailMatchRes.data.room_seq);
+    expect(
+      String(emailEv?.data.body ?? "").startsWith("[email/bob@kumiro.example]: Subject: "),
+    ).toBe(true);
+
+    // [MED-08.4] Multi-byte UTF-8 >64 KiB body rejected with 413 PAYLOAD_TOO_LARGE even when UTF-16 .length < 65536
+    const multibyteBody = JSON.stringify({ text: "あ".repeat(25_000) }); // ~75 KB UTF-8, ~25K chars
+    expect(multibyteBody.length).toBeLessThan(65_536);
+    expect(new TextEncoder().encode(multibyteBody).byteLength).toBeGreaterThan(65_536);
+    const chatTooLarge = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      multibyteBody,
+    );
+    expect(chatTooLarge.status).toBe(413);
+    expect(chatTooLarge.data.error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    // [MED-08] Transient room rejection (status = 'rejected') allows webhook retry once room recovers
+    const leftRes = await roomStub(org.id, room.id).leave({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: empTarget.id,
+    });
+    expect(leftRes.decision).toBe("ALLOW");
+
+    const retrySlackBody = JSON.stringify({
+      event_id: "EvTransientReject1",
+      event: {
+        type: "app_mention",
+        user: "U_CALLER",
+        text: "<@UBOT> retry me",
+        ts: "1700000200.1",
+        channel: "C_BOUND_SLACK",
+      },
+    });
+    const retrySlackSig = await hmacSha256Hex(dualSign, `v0:${nowSec}:${retrySlackBody}`);
+    const firstAttempt = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      retrySlackBody,
+      {
+        "x-slack-request-timestamp": String(nowSec),
+        "x-slack-signature": `v0=${retrySlackSig}`,
+      },
+    );
+    expect(firstAttempt.status).toBe(400);
+    expect(firstAttempt.data.error.code).toBe("NOT_MEMBER");
+
+    const rejRow = await env.DB.prepare(
+      `SELECT status, error_code FROM w5_chat_connector_events WHERE connector_id = ? AND external_event_id = ?`,
+    )
+      .bind(dualSlackId, "EvTransientReject1")
+      .first<{ status: string; error_code: string | null }>();
+    expect(rejRow?.status).toBe("rejected");
+
+    const rejoinedRes = await roomStub(org.id, room.id).join({
+      orgId: org.id,
+      roomId: room.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      employeeId: empTarget.id,
+    });
+    expect(rejoinedRes.decision).toBe("ALLOW");
+
+    const secondAttempt = await apiJson<{ ok: boolean; duplicate: boolean; room_seq: number }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      retrySlackBody,
+      {
+        "x-slack-request-timestamp": String(nowSec),
+        "x-slack-signature": `v0=${retrySlackSig}`,
+      },
+    );
+    expect(secondAttempt.status).toBe(200);
+    expect(secondAttempt.data.duplicate).toBe(false);
+    expect(secondAttempt.data.room_seq).toBeGreaterThan(0);
+
+    const recoveredRow = await env.DB.prepare(
+      `SELECT status, error_code FROM w5_chat_connector_events WHERE connector_id = ? AND external_event_id = ?`,
+    )
+      .bind(dualSlackId, "EvTransientReject1")
+      .first<{ status: string; error_code: string | null }>();
+    expect(recoveredRow?.status).toBe("delivered");
+    expect(recoveredRow?.error_code).toBeNull();
+
+    // Platform lock (403 ORG_LOCKED) and archived room (404 NOT_FOUND) enforced before secret decryption
+    await env.DB.prepare(
+      `INSERT INTO platform_org_controls (org_id, locked, signup, memory, dag)
+       VALUES (?, 1, 1, 1, 1)
+       ON CONFLICT(org_id) DO UPDATE SET locked = 1`,
+    )
+      .bind(org.id)
+      .run();
+    const lockedChatRes = await apiJson<{ error: { code: string } }>(
+      app,
+      w5Env({ WEBHOOK_ENCRYPTION_KEY: undefined }),
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      retrySlackBody,
+    );
+    expect(lockedChatRes.status).toBe(403);
+    expect(lockedChatRes.data.error.code).toBe("ORG_LOCKED");
+
+    await env.DB.prepare(`UPDATE platform_org_controls SET locked = 0 WHERE org_id = ?`)
+      .bind(org.id)
+      .run();
+    await env.DB.prepare(`UPDATE rooms SET status = 'archived' WHERE id = ?`).bind(room.id).run();
+    const archivedRoomChatRes = await apiJson<{ error: { code: string } }>(
+      app,
+      w5Env({ WEBHOOK_ENCRYPTION_KEY: undefined }),
+      "POST",
+      `/v1/connectors/chat/slack/${dualSlackId}/inbound`,
+      undefined,
+      retrySlackBody,
+    );
+    expect(archivedRoomChatRes.status).toBe(404);
+    expect(archivedRoomChatRes.data.error.code).toBe("NOT_FOUND");
+  });
+
+  it("enforces [HIGH-04] same-origin token stripping & path traversal blocks, [HIGH-05] outbound/inbound HMAC domain separation, [MED-06.1] auto-generated secrets, and [HIGH-08] room purge & org deletion W5 cleanup", async () => {
+    const capturedOutbound: Array<{ url: string; headers: Headers; body: string }> = [];
+    const app = createTestApp({
+      fetcher: async (input, init) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        const bodyStr = typeof init?.body === "string" ? init.body : "";
+        capturedOutbound.push({ url: req.url, headers: new Headers(req.headers), body: bodyStr });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const testEnv = w5Env();
+    const { store, org } = await createStudio("W5 Deep Audit Tool & Lifecycle Org");
+    const room = await store.createRoom(org.id, { name: "Main Tool Room", departmentId: null });
+    const purgeRoom = await store.createRoom(org.id, { name: "Purge W5 Room", departmentId: null });
+
+    // Seed non-manager human member in D1 BEFORE OrganizationDO hydrates
+    const regularUser = await store.createHumanUser({ displayName: "Non-Manager Member" });
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO organization_human_memberships (id, org_id, user_id, role, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'member', 'active', ?, ?)`,
+    )
+      .bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        org.id,
+        regularUser.id,
+        nowIso,
+        nowIso,
+      )
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'human', ?, 'member')
+       ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = excluded.role`,
+    )
+      .bind(org.id, room.id, regularUser.id)
+      .run();
+
+    const emp = await hireRoomEmployee(store, org, room.id, "ToolBot");
+    const purgeEmp = await hireRoomEmployee(store, org, purgeRoom.id, "PurgeBot");
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const memberSession = await issueHumanToken(org.id, regularUser.id);
+
+    // [HIGH-04] Reject Discord path traversal external_target_id
+    for (const badDiscordTarget of ["../users/@me", "123/../../guilds", ".", ".."]) {
+      const badDc = await apiJson<{ error: { code: string } }>(
+        app,
+        testEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+        ownerAuth,
+        {
+          channel: "discord",
+          external_target_id: badDiscordTarget,
+          employee_id: emp.id,
+          signing_secret: "placeholder-dc-traversal-sec",
+        },
+      );
+      expect(badDc.status).toBe(400);
+      expect(badDc.data.error.code).toBe("INVALID_TARGET_ID");
+    }
+
+    // [HIGH-04] Reject path traversal & URL target_ref / config.outbound_url on credentialed SaaS tool providers
+    const badToolSpecs: Array<{
+      provider: string;
+      target_ref: string;
+      config?: Record<string, unknown>;
+    }> = [
+      { provider: "github", target_ref: "../user" },
+      { provider: "github", target_ref: "kumiro/.." },
+      { provider: "github", target_ref: "./repo" },
+      { provider: "gitlab", target_ref: "group/../admin" },
+      { provider: "jira", target_ref: "../myself" },
+      { provider: "notion", target_ref: "https://evil.kumiro.example/exfil" },
+      { provider: "gdrive", target_ref: "folder/../../secret" },
+      { provider: "figma", target_ref: "../file" },
+      {
+        provider: "github",
+        target_ref: "kumiro/valid-repo",
+        config: { outbound_url: "https://evil.kumiro.example/hook" },
+      },
+      {
+        provider: "linear",
+        target_ref: "ENG",
+        config: { api_url: "https://evil.kumiro.example/graphql" },
+      },
+    ];
+    for (const bad of badToolSpecs) {
+      const res = await apiJson<{ error: { code: string } }>(
+        app,
+        testEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+        ownerAuth,
+        {
+          provider: bad.provider,
+          mode: bad.provider === "figma" ? "read_only" : "read_write",
+          target_ref: bad.target_ref,
+          signing_secret: "placeholder-saas-provider-sec",
+          ...(bad.config ? { config: bad.config } : {}),
+        },
+      );
+      expect(res.status).toBe(400);
+      expect(res.data.error.code).toBe("INVALID_TARGET_REF");
+    }
+
+    // [MED-06.1] Auto-generated secret when omitted/empty; <8 char non-empty secret rejected 400
+    const shortVal = "short7";
+    const tooShortRes = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+      ownerAuth,
+      {
+        provider: "github",
+        mode: "read_write",
+        target_ref: "kumiro/short-test",
+        signing_secret: shortVal,
+      },
+    );
+    expect(tooShortRes.status).toBe(400);
+
+    const autoGenRes = await apiJson<{
+      connector: { id: string; secret_hint: string };
+      generated_secret?: string;
+    }>(app, testEnv, "POST", `/orgs/${org.id}/rooms/${room.id}/tool-connectors`, ownerAuth, {
+      provider: "github",
+      mode: "read_write",
+      target_ref: "kumiro/autogen-repo",
+      signing_secret: "",
+    });
+    expect(autoGenRes.status).toBe(201);
+    expect(autoGenRes.data.generated_secret).toMatch(/^whsec_[0-9a-f]{48}$/);
+    const autoGhId = autoGenRes.data.connector.id;
+    const autoGeneratedPlain = autoGenRes.data.generated_secret!;
+
+    // [HIGH-04] Non-manager human member rejected (403) when supplying outbound_url on tool /sync or chat /send
+    const nonMgrToolSync = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors/${autoGhId}/sync`,
+      memberSession,
+      { outbound_url: "https://api.github.com/user" },
+    );
+    expect(nonMgrToolSync.status).toBe(403);
+
+    const teamsChatCreated = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "teams",
+        external_target_id: "19:sec-teams@thread",
+        employee_id: emp.id,
+        signing_secret: "placeholder-teams-oracle-sec",
+        wake_policy: "none",
+      },
+    );
+    expect(teamsChatCreated.status).toBe(201);
+    const teamsChatId = teamsChatCreated.data.connector.id;
+
+    const nonMgrChatSend = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors/${teamsChatId}/send`,
+      memberSession,
+      { text: "Steal", outbound_url: "https://hooks.kumiro.example/teams-steal" },
+    );
+    expect(nonMgrChatSend.status).toBe(403);
+
+    // [HIGH-04] Even when manager supplies SAME-ORIGIN outbound_url ("https://api.github.com/user"), Authorization header is stripped!
+    const mgrSameOriginSync = await apiJson<{ ok: boolean }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors/${autoGhId}/sync`,
+      ownerAuth,
+      { outbound_url: "https://api.github.com/user", payload: { probe: 1 } },
+    );
+    expect(mgrSameOriginSync.status).toBe(200);
+    const sameOriginCall = capturedOutbound.find((r) => r.url === "https://api.github.com/user");
+    expect(sameOriginCall).toBeDefined();
+    expect(sameOriginCall!.headers.get("authorization")).toBeNull();
+
+    // [HIGH-05] Replaying outbound signature from tool /sync and chat /send to /inbound MUST fail with 401 SIGNATURE_INVALID
+    const outToolTs = sameOriginCall!.headers.get("x-kumiro-timestamp")!;
+    const outToolSig = sameOriginCall!.headers.get("x-kumiro-outbound-signature")!;
+    expect(outToolSig).toMatch(/^sha256=[0-9a-f]{64}$/);
+    const toolOracleReplay = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/tools/github/${autoGhId}/inbound`,
+      undefined,
+      sameOriginCall!.body,
+      {
+        "x-kumiro-timestamp": outToolTs,
+        "x-kumiro-signature": outToolSig,
+        "x-kumiro-delivery-id": "oracle_replay_1",
+      },
+    );
+    expect(toolOracleReplay.status).toBe(401);
+    expect(toolOracleReplay.data.error.code).toBe("SIGNATURE_INVALID");
+
+    const mgrChatSend = await apiJson<{ ok: boolean }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/chat-connectors/${teamsChatId}/send`,
+      ownerAuth,
+      { text: "Oracle test", outbound_url: "https://hooks.kumiro.example/teams-relay" },
+    );
+    expect(mgrChatSend.status).toBe(200);
+    const chatOutCall = capturedOutbound.find(
+      (r) => r.url === "https://hooks.kumiro.example/teams-relay",
+    );
+    expect(chatOutCall).toBeDefined();
+    const chatOracleReplay = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/chat/teams/${teamsChatId}/inbound`,
+      undefined,
+      chatOutCall!.body,
+      {
+        "x-teams-timestamp": chatOutCall!.headers.get("x-kumiro-timestamp")!,
+        "x-teams-signature": chatOutCall!.headers.get("x-kumiro-outbound-signature")!,
+      },
+    );
+    expect(chatOracleReplay.status).toBe(401);
+    expect(chatOracleReplay.data.error.code).toBe("SIGNATURE_INVALID");
+
+    // [LOW-02.2] Structured t=<ts>,v1=<hex> signature, native linear-signature, native x-notion-signature, 413 byte limit, & ORG_LOCKED on tool /inbound
+    const nowSec = Math.floor(Date.now() / 1000);
+    const v1Body = JSON.stringify({ delivery_id: "v1_struct_1", action: "labeled" });
+    const v1Digest = await hmacSha256Hex(autoGeneratedPlain, `${nowSec}.${v1Body}`);
+    const v1InboundRes = await apiJson<{ ok: boolean; duplicate: boolean }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/tools/github/${autoGhId}/inbound`,
+      undefined,
+      v1Body,
+      {
+        "x-kumiro-timestamp": "",
+        "x-kumiro-signature": `t=${nowSec},v1=${v1Digest}`,
+      },
+    );
+    expect(v1InboundRes.status).toBe(200);
+    expect(v1InboundRes.data.duplicate).toBe(false);
+
+    const linearSecret = "placeholder-linear-native-sec";
+    const linearConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+      ownerAuth,
+      { provider: "linear", target_ref: "PLATFORM", signing_secret: linearSecret },
+    );
+    const linearBody = JSON.stringify({ webhookId: "lin_1", id: "lin_del_1", action: "create" });
+    const linearInRes = await apiJson<{ ok: boolean }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/tools/linear/${linearConn.data.connector.id}/inbound`,
+      undefined,
+      linearBody,
+      { "linear-signature": await hmacSha256Hex(linearSecret, linearBody) },
+    );
+    expect(linearInRes.status).toBe(200);
+
+    const notionSecret = "placeholder-notion-native-sec";
+    const notionConn = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/tool-connectors`,
+      ownerAuth,
+      { provider: "notion", target_ref: "page_audit_1", signing_secret: notionSecret },
+    );
+    const notionBody = JSON.stringify({ id: "not_del_1", type: "page.content_updated" });
+    const notionInRes = await apiJson<{ ok: boolean }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/tools/notion/${notionConn.data.connector.id}/inbound`,
+      undefined,
+      notionBody,
+      { "x-notion-signature": `v0=${await hmacSha256Hex(notionSecret, notionBody)}` },
+    );
+    expect(notionInRes.status).toBe(200);
+
+    const toolMultibyte = JSON.stringify({ note: "あ".repeat(25_000) });
+    const toolTooLarge = await apiJson<{ error: { code: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/v1/connectors/tools/github/${autoGhId}/inbound`,
+      undefined,
+      toolMultibyte,
+    );
+    expect(toolTooLarge.status).toBe(413);
+
+    await env.DB.prepare(
+      `INSERT INTO platform_org_controls (org_id, locked, signup, memory, dag)
+       VALUES (?, 1, 1, 1, 1)
+       ON CONFLICT(org_id) DO UPDATE SET locked = 1`,
+    )
+      .bind(org.id)
+      .run();
+    const lockedToolRes = await apiJson<{ error: { code: string } }>(
+      app,
+      w5Env({ WEBHOOK_ENCRYPTION_KEY: undefined }),
+      "POST",
+      `/v1/connectors/tools/github/${autoGhId}/inbound`,
+      undefined,
+      v1Body,
+    );
+    expect(lockedToolRes.status).toBe(403);
+    expect(lockedToolRes.data.error.code).toBe("ORG_LOCKED");
+    await env.DB.prepare(`UPDATE platform_org_controls SET locked = 0 WHERE org_id = ?`)
+      .bind(org.id)
+      .run();
+
+    // [HIGH-08] 1. purgeDeletedRooms cleans up room-bound W5 connectors, events, deliveries, and marketplace installs
+    const purgeChat = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${purgeRoom.id}/chat-connectors`,
+      ownerAuth,
+      {
+        channel: "slack",
+        external_target_id: "C_PURGE_1",
+        employee_id: purgeEmp.id,
+        signing_secret: "placeholder-purge-chat-sec",
+      },
+    );
+    expect(purgeChat.status).toBe(201);
+    const purgeChatId = purgeChat.data.connector.id;
+    await apiJson(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${purgeRoom.id}/chat-connectors/${purgeChatId}/send`,
+      ownerAuth,
+      { text: "Seed purge chat event" },
+    );
+
+    const purgeTool = await apiJson<{ connector: { id: string } }>(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${purgeRoom.id}/tool-connectors`,
+      ownerAuth,
+      {
+        provider: "webhook",
+        target_ref: "https://hooks.kumiro.example/purge-hook",
+        signing_secret: "placeholder-purge-tool-sec",
+      },
+    );
+    expect(purgeTool.status).toBe(201);
+    const purgeToolId = purgeTool.data.connector.id;
+    await apiJson(
+      app,
+      testEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${purgeRoom.id}/tool-connectors/${purgeToolId}/sync`,
+      ownerAuth,
+      { payload: { seed: true } },
+    );
+
+    const listingId = `w5ml_purge_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    await env.DB.prepare(
+      `INSERT INTO w5_marketplace_listings (
+         id, publisher_org_id, publisher_user_id, slug, kind, name, summary, version,
+         manifest_json, moderation_status, price_cents, revshare_bps, install_count,
+         rating_avg, rating_count, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'agent', 'Audit Agent', 'Summary', '1.0.0', '{}', 'approved', 0, 0, 2, 5.0, 1, ?, ?)`,
+    )
+      .bind(listingId, org.id, org.createdByUserId, `audit-slug-${listingId}`, nowIso, nowIso)
+      .run();
+
+    await env.DB.prepare(
+      `INSERT INTO w5_marketplace_installs (id, listing_id, org_id, room_id, installed_by, status, installed_at)
+       VALUES (?, ?, ?, ?, ?, 'active', ?), (?, ?, ?, ?, ?, 'active', ?)`,
+    )
+      .bind(
+        `w5mi_purge_${listingId}`,
+        listingId,
+        org.id,
+        purgeRoom.id,
+        org.createdByUserId,
+        nowIso,
+        `w5mi_main_${listingId}`,
+        listingId,
+        org.id,
+        room.id,
+        org.createdByUserId,
+        nowIso,
+      )
+      .run();
+
+    await env.DB.prepare(
+      `INSERT INTO w5_marketplace_reviews (id, listing_id, reviewer_org_id, reviewer_user_id, rating, comment, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 5, 'Great!', ?, ?)`,
+    )
+      .bind(`w5mr_${listingId}`, listingId, org.id, org.createdByUserId, nowIso, nowIso)
+      .run();
+
+    await env.DB.prepare(
+      `INSERT INTO w5_public_api_webhooks (id, org_id, name, target_url, secret_enc, secret_hint, status, created_by, created_at, updated_at)
+       VALUES (?, ?, 'Org Hook', 'https://hooks.kumiro.example/v1', 'enc:v1:placeholder', '****1234', 'active', ?, ?, ?)`,
+    )
+      .bind(`w5wh_${listingId}`, org.id, org.createdByUserId, nowIso, nowIso)
+      .run();
+
+    const nowMs = Date.now();
+    await env.DB.prepare(`UPDATE rooms SET status = 'archived', deleted_at_ms = ? WHERE id = ?`)
+      .bind(nowMs - 31 * 86_400_000, purgeRoom.id)
+      .run();
+
+    const purgedRooms = await purgeDeletedRooms(w5Env({ V7_GATEWAY_ENABLED: "1" }), nowMs);
+    expect(purgedRooms).toBe(1);
+
+    const remainingPurgedRoom = await env.DB.prepare(`SELECT id FROM rooms WHERE id = ?`)
+      .bind(purgeRoom.id)
+      .first();
+    expect(remainingPurgedRoom).toBeNull();
+
+    for (const [sql, param] of [
+      [`SELECT COUNT(*) AS cnt FROM w5_chat_connectors WHERE room_id = ?`, purgeRoom.id],
+      [`SELECT COUNT(*) AS cnt FROM w5_chat_connector_events WHERE connector_id = ?`, purgeChatId],
+      [`SELECT COUNT(*) AS cnt FROM w5_tool_connectors WHERE room_id = ?`, purgeRoom.id],
+      [`SELECT COUNT(*) AS cnt FROM w5_tool_sync_deliveries WHERE connector_id = ?`, purgeToolId],
+      [`SELECT COUNT(*) AS cnt FROM w5_marketplace_installs WHERE room_id = ?`, purgeRoom.id],
+    ] as const) {
+      const row = await env.DB.prepare(sql).bind(param).first<{ cnt: number }>();
+      expect(Number(row?.cnt ?? 0)).toBe(0);
+    }
+
+    // [HIGH-08] 2. executeOrgDeletion cleans up all remaining org W5 tables and rejects org's marketplace listings
+    const scheduledIso = new Date(nowMs + 7 * 86_400_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO org_privacy_policies (
+         org_id, message_retention_days, audit_retention_days,
+         deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+         requested_by_user_id, updated_at
+       ) VALUES (?, 365, 365, ?, ?, NULL, ?, ?)
+       ON CONFLICT(org_id) DO UPDATE SET
+         deletion_requested_at = excluded.deletion_requested_at,
+         deletion_scheduled_for = excluded.deletion_scheduled_for,
+         deletion_cancelled_at = NULL,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(org.id, nowIso, scheduledIso, org.createdByUserId, nowIso)
+      .run();
+
+    const delRes = await executeOrgDeletion(env.DB, org.id, nowMs + 8 * 86_400_000);
+    expect(delRes.ok).toBe(true);
+
+    for (const table of [
+      "w5_chat_connector_events",
+      "w5_chat_connectors",
+      "w5_tool_sync_deliveries",
+      "w5_tool_connectors",
+      "w5_public_api_webhooks",
+      "w5_marketplace_installs",
+    ] as const) {
+      const row = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE org_id = ?`)
+        .bind(org.id)
+        .first<{ cnt: number }>();
+      expect(Number(row?.cnt ?? 0)).toBe(0);
+    }
+
+    const revCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM w5_marketplace_reviews WHERE reviewer_org_id = ?`,
+    )
+      .bind(org.id)
+      .first<{ cnt: number }>();
+    expect(Number(revCount?.cnt ?? 0)).toBe(0);
+
+    const listingAfterDel = await env.DB.prepare(
+      `SELECT moderation_status, moderation_note FROM w5_marketplace_listings WHERE id = ?`,
+    )
+      .bind(listingId)
+      .first<{ moderation_status: string; moderation_note: string | null }>();
+    expect(listingAfterDel?.moderation_status).toBe("rejected");
+    expect(listingAfterDel?.moderation_note).toBe("[org deleted]");
   });
 });

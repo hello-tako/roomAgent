@@ -2,11 +2,14 @@ import { createId, isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal, type GatewayPrincipal } from "./gateway-auth";
 import { resolveHumanCookieSession } from "./http-principal";
+import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
-import { requireUltraFlag } from "./ultra-flags";
+import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
 import {
-  assertSafeWebhookUrl,
   fetchWithTimeout,
   protectSigningSecret,
   resolveAndAssertSafeWebhookUrl,
@@ -114,6 +117,68 @@ function hasAnyWebhookScope(principal: GatewayPrincipal): boolean {
   );
 }
 
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
+
+async function resolvePublicApiGatewayPrincipal(c: Ctx, requiredScope: string | undefined) {
+  const auth = c.req.header("authorization");
+  const primary = await resolveGatewayPrincipal(c.env, auth, undefined, requiredScope, {
+    allowWhenV7Disabled: true,
+  });
+  if (
+    primary.decision === "DENY" &&
+    primary.reason === "NO_SCOPE" &&
+    requiredScope === "task.create" &&
+    isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")
+  ) {
+    const base = await resolveGatewayPrincipal(c.env, auth, undefined, undefined, {
+      allowWhenV7Disabled: true,
+    });
+    if (base.decision === "ALLOW" && base.actorType === "human") {
+      const w7Role = await resolveW7HumanRole(c.env, base.orgId, base.actorId);
+      if (w7Role.active && w7Role.role === "guest") {
+        const tokRow = await c.env.DB.prepare(
+          `SELECT token_kind, scopes_json FROM gateway_tokens WHERE id = ? LIMIT 1`,
+        )
+          .bind(base.tokenId)
+          .first<{ token_kind: string; scopes_json: string }>();
+        if (tokRow) {
+          let tokenScopes: string[] = [];
+          try {
+            const parsed: unknown = JSON.parse(tokRow.scopes_json);
+            if (Array.isArray(parsed)) {
+              tokenScopes = parsed.filter((s): s is string => typeof s === "string");
+            }
+          } catch {
+            tokenScopes = [];
+          }
+          if (
+            tokenScopes.includes(requiredScope) ||
+            (tokRow.token_kind === "bot_pat" && tokenScopes.includes("*"))
+          ) {
+            return base;
+          }
+        }
+      }
+    }
+  }
+  return primary;
+}
+
 type WebhookActorResult =
   | { ok: true; orgId: string; actorType: "human" | "employee"; actorId: string }
   | { ok: false; response: Response };
@@ -154,6 +219,20 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
         response: apiErr(c, 401, "SESSION_INVALID", "Human session is not valid."),
       };
     }
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const w7Role = await resolveW7HumanRole(c.env, orgId, humanUserId);
+      if (!w7Role.active || (w7Role.role !== "owner" && w7Role.role !== "admin")) {
+        return {
+          ok: false,
+          response: apiErr(
+            c,
+            403,
+            w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+            "Manager permission is required.",
+          ),
+        };
+      }
+    }
     const authz = await stub.authorize({
       orgId,
       actorType: "human",
@@ -179,6 +258,20 @@ async function resolveWebhookActor(c: Ctx, orgIdHint?: string | null): Promise<W
   }
   if (!hasAnyWebhookScope(principal)) {
     return { ok: false, response: denyGateway(c, "NO_SCOPE") };
+  }
+  if (principal.actorType === "human" && isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, principal.orgId, principal.actorId);
+    if (!w7Role.active || (w7Role.role !== "owner" && w7Role.role !== "admin")) {
+      return {
+        ok: false,
+        response: apiErr(
+          c,
+          403,
+          w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+          "Manager permission is required.",
+        ),
+      };
+    }
   }
   return {
     ok: true,
@@ -218,6 +311,227 @@ function serializeWebhook(row: WebhookRow) {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+}
+
+let scopedTestOptions: W5PublicApiOptions | undefined;
+
+/** Scoped test helper allowing HTTP and queue fanout tests to intercept outbound W5 webhooks cleanly. */
+export async function withW5WebhookTestFetchers<T>(
+  options: W5PublicApiOptions,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous = scopedTestOptions;
+  scopedTestOptions = options;
+  try {
+    return await run();
+  } finally {
+    scopedTestOptions = previous;
+  }
+}
+
+function matchesWebhookEvent(subscribed: string[], eventType: string): boolean {
+  for (const pattern of subscribed) {
+    if (pattern === "*" || pattern === eventType) {
+      return true;
+    }
+    if (
+      pattern === "room.message" &&
+      (eventType === "room.message" ||
+        eventType === "room.message.created" ||
+        eventType === "message.created")
+    ) {
+      return true;
+    }
+    if (
+      pattern === "task.updated" &&
+      (eventType === "task.updated" || eventType.startsWith("task."))
+    ) {
+      return true;
+    }
+    if (pattern.endsWith(".*") && eventType.startsWith(pattern.slice(0, -1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Dispatches signed W5 Public API v1 webhooks for matching organization subscriptions. */
+export async function dispatchW5PublicApiWebhooks(
+  env: Env,
+  orgId: string,
+  eventType: string,
+  payload: Record<string, unknown>,
+  options?: W5PublicApiOptions,
+): Promise<number> {
+  if (!isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") || !isId(orgId, "org")) {
+    return 0;
+  }
+
+  const rows = await env.DB.prepare(
+    `SELECT w.id, w.org_id, w.name, w.target_url, w.secret_enc, w.events_json
+     FROM w5_public_api_webhooks w
+     JOIN organizations o ON o.id = w.org_id
+     WHERE w.org_id = ? AND w.status = 'active' AND o.status = 'active'
+     ORDER BY w.created_at ASC
+     LIMIT 50`,
+  )
+    .bind(orgId)
+    .all<Pick<WebhookRow, "id" | "org_id" | "name" | "target_url" | "secret_enc" | "events_json">>()
+    .catch(() => ({ results: [] }));
+
+  const matching = rows.results.filter((row) =>
+    matchesWebhookEvent(parseEventsJson(row.events_json), eventType),
+  );
+  if (matching.length === 0) {
+    return 0;
+  }
+
+  const orgControls = await controls(env.DB, orgId).catch(() => ({
+    locked: 0,
+    signup: 1,
+    memory: 1,
+    dag: 1,
+  }));
+  if (orgControls.locked || (await isW7OrgAbuseLocked(env.DB, orgId))) {
+    return 0;
+  }
+
+  const fetcher = options?.webhookFetcher ?? scopedTestOptions?.webhookFetcher ?? fetch;
+  const dnsFetcher = options?.dnsFetcher ?? scopedTestOptions?.dnsFetcher ?? fetch;
+
+  let delivered = 0;
+  for (const row of matching) {
+    try {
+      const urlCheck = await resolveAndAssertSafeWebhookUrl(row.target_url, dnsFetcher);
+      if (!urlCheck.ok) {
+        continue;
+      }
+      const signingSecret = await decryptSecretStrict(env, row.secret_enc);
+      const eventId =
+        typeof payload.event_id === "string" && payload.event_id
+          ? payload.event_id
+          : createId("evt");
+      const tsSec = Math.floor(Date.now() / 1000);
+      const rawBody = JSON.stringify({
+        id: eventId,
+        type: eventType,
+        org_id: orgId,
+        webhook_id: row.id,
+        occurred_at: new Date(tsSec * 1000).toISOString(),
+        data: payload,
+      });
+      const signatureHeader = await signWebhookPayload(signingSecret, tsSec, rawBody);
+      const response = await fetchWithTimeout(
+        fetcher,
+        urlCheck.url.toString(),
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            "content-type": "application/json",
+            "x-kumiro-signature": signatureHeader,
+            "x-kumiro-event": eventType,
+            "x-kumiro-delivery": eventId,
+          },
+          body: rawBody,
+        },
+        OUTBOUND_TEST_TIMEOUT_MS,
+      );
+      if (response.ok) {
+        delivered += 1;
+      }
+    } catch {
+      // Isolate individual webhook errors so one failing endpoint never breaks event processing.
+    }
+  }
+
+  return delivered;
+}
+
+async function verifyRoomTaskAccess(
+  c: Ctx,
+  principal: GatewayPrincipal,
+  roomId: string,
+  isWrite: boolean,
+): Promise<Response | null> {
+  if (!isId(roomId, "room")) {
+    return apiErr(c, 404, "NOT_FOUND", "Room was not found.");
+  }
+  const row = await c.env.DB.prepare(
+    `SELECT r.id,
+            o.created_by_user_id AS primary_owner_id,
+            rr.role AS room_role,
+            EXISTS(
+              SELECT 1 FROM room_memberships m
+              WHERE m.org_id = r.org_id AND m.room_id = r.id
+                AND m.employee_id = ? AND m.status = 'active'
+            ) AS employee_joined,
+            (
+              SELECT h.role FROM organization_human_memberships h
+              WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
+              LIMIT 1
+            ) AS human_org_role
+     FROM rooms r
+     JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+     LEFT JOIN room_roles rr
+       ON rr.org_id = r.org_id AND rr.room_id = r.id
+      AND rr.actor_type = ? AND rr.actor_id = ?
+     WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
+     LIMIT 1`,
+  )
+    .bind(
+      principal.actorId,
+      principal.actorId,
+      principal.actorType,
+      principal.actorId,
+      principal.orgId,
+      roomId,
+    )
+    .first<{
+      id: string;
+      primary_owner_id: string;
+      room_role: string | null;
+      employee_joined: number;
+      human_org_role: string | null;
+    }>();
+
+  if (!row) {
+    return apiErr(c, 404, "NOT_FOUND", "Room was not found.");
+  }
+
+  if (principal.actorType === "employee") {
+    if (!row.employee_joined) {
+      return apiErr(c, 403, "FORBIDDEN", "Agent is not an active member of this room.");
+    }
+    if (isWrite && row.room_role === "agent_readonly") {
+      return apiErr(c, 403, "FORBIDDEN", "Read-only agents cannot create tasks in this room.");
+    }
+    return null;
+  }
+
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      principal.orgId,
+      principal.actorId,
+      roomId,
+      isWrite ? "task.create" : "task.read",
+    );
+    if (!w7Rbac.allow) {
+      return apiErr(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+    }
+    const w7Role = await resolveW7HumanRole(c.env, principal.orgId, principal.actorId);
+    if (w7Role.active && w7Role.role === "guest" && w7Role.roomScope.includes(roomId)) {
+      return null;
+    }
+  }
+
+  const isOrgOwner = principal.actorId === row.primary_owner_id || row.human_org_role === "owner";
+  const hasActiveHumanRoomRole = Boolean(row.human_org_role && row.room_role);
+  if (!isOrgOwner && !hasActiveHumanRoomRole) {
+    return apiErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
+  }
+  return null;
 }
 
 /** Builds the complete OpenAPI 3.1.0 specification for Kumiro Public API v1 & Marketplace. */
@@ -308,6 +622,24 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             task_id: { type: "string" },
           },
         },
+        RoomEvent: {
+          type: "object",
+          required: ["type", "event_id", "seq", "data"],
+          properties: {
+            type: { type: "string" },
+            event_id: { type: "string" },
+            seq: { type: "integer" },
+            data: { type: "object", additionalProperties: true },
+          },
+        },
+        ListRoomMessagesResponse: {
+          type: "object",
+          required: ["room_id", "events"],
+          properties: {
+            room_id: { type: "string" },
+            events: { type: "array", items: { $ref: "#/components/schemas/RoomEvent" } },
+          },
+        },
         MessageResponse: {
           type: "object",
           required: ["room_id", "seq", "event_id", "duplicate"],
@@ -380,10 +712,47 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
           type: "object",
           required: ["name", "target_url"],
           properties: {
+            org_id: { type: "string" },
             name: { type: "string", minLength: 1, maxLength: 80 },
             target_url: { type: "string", format: "uri" },
             events: { type: "array", items: { type: "string" } },
             secret: { type: "string", minLength: 16, maxLength: 256 },
+          },
+        },
+        CreateWebhookResponse: {
+          type: "object",
+          required: ["webhook", "signing_secret"],
+          properties: {
+            webhook: { $ref: "#/components/schemas/WebhookSubscription" },
+            signing_secret: { type: "string" },
+          },
+        },
+        DeleteWebhookResponse: {
+          type: "object",
+          required: ["ok", "id", "deleted"],
+          properties: {
+            ok: { type: "boolean" },
+            id: { type: "string" },
+            deleted: { type: "boolean" },
+          },
+        },
+        TestWebhookResponse: {
+          type: "object",
+          required: [
+            "ok",
+            "delivered",
+            "webhook_id",
+            "event_id",
+            "status_code",
+            "signature_header",
+          ],
+          properties: {
+            ok: { type: "boolean" },
+            delivered: { type: "boolean" },
+            webhook_id: { type: "string" },
+            event_id: { type: "string" },
+            status_code: { type: "integer" },
+            signature_header: { type: "string" },
           },
         },
         IndustryPackManifest: {
@@ -442,7 +811,10 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             summary: { type: "string" },
             version: { type: "string" },
             manifest: {
-              oneOf: [{ $ref: "#/components/schemas/IndustryPackManifest" }, { type: "object" }],
+              anyOf: [
+                { $ref: "#/components/schemas/IndustryPackManifest" },
+                { type: "object", additionalProperties: true },
+              ],
             },
             moderation_status: { type: "string", enum: ["pending", "approved", "rejected"] },
             moderation_note: { type: ["string", "null"] },
@@ -451,8 +823,50 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             install_count: { type: "integer", minimum: 0 },
             rating_avg: { type: "number" },
             rating_count: { type: "integer", minimum: 0 },
+            installed: { type: "boolean" },
             created_at: { type: "string", format: "date-time" },
             updated_at: { type: "string", format: "date-time" },
+          },
+        },
+        SubmitMarketplaceListingRequest: {
+          type: "object",
+          required: ["slug", "kind", "name", "summary", "version", "manifest"],
+          properties: {
+            slug: { type: "string", minLength: 3, maxLength: 61 },
+            kind: { type: "string", enum: ["agent", "pack"] },
+            name: { type: "string", minLength: 2, maxLength: 80 },
+            summary: { type: "string", minLength: 10, maxLength: 400 },
+            version: { type: "string" },
+            manifest: {
+              anyOf: [
+                { $ref: "#/components/schemas/IndustryPackManifest" },
+                { type: "object", additionalProperties: true },
+              ],
+            },
+            price_cents: { type: "integer", minimum: 0, maximum: 10000000 },
+            revshare_bps: { type: "integer", minimum: 0, maximum: 10000 },
+          },
+        },
+        ModerateMarketplaceListingRequest: {
+          type: "object",
+          required: ["decision"],
+          properties: {
+            decision: { type: "string", enum: ["approved", "rejected"] },
+            note: { type: "string", maxLength: 500 },
+          },
+        },
+        ReviewMarketplaceListingRequest: {
+          type: "object",
+          required: ["rating"],
+          properties: {
+            rating: { type: "integer", minimum: 1, maximum: 5 },
+            comment: { type: "string", maxLength: 2000 },
+          },
+        },
+        InstallMarketplaceListingRequest: {
+          type: "object",
+          properties: {
+            room_id: { type: "string" },
           },
         },
         MarketplaceReview: {
@@ -560,13 +974,36 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
               required: false,
               schema: { type: "integer", minimum: 1, maximum: 100 },
             },
+            {
+              name: "after_seq",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 0 },
+            },
           ],
-          responses: { "200": { description: "Room messages" } },
+          responses: {
+            "200": {
+              description: "Room messages",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ListRoomMessagesResponse" },
+                },
+              },
+            },
+          },
         },
         post: {
           operationId: "createMessage",
           summary: "Post a message to a room.",
-          parameters: [{ name: "roomId", in: "path", required: true, schema: { type: "string" } }],
+          parameters: [
+            { name: "roomId", in: "path", required: true, schema: { type: "string" } },
+            {
+              name: "X-Idempotency-Key",
+              in: "header",
+              required: false,
+              schema: { type: "string", minLength: 1, maxLength: 128 },
+            },
+          ],
           requestBody: {
             required: true,
             content: {
@@ -576,6 +1013,14 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             },
           },
           responses: {
+            "200": {
+              description: "Idempotent duplicate message replay",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/MessageResponse" },
+                },
+              },
+            },
             "201": {
               description: "Message created",
               content: {
@@ -616,7 +1061,15 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
         post: {
           operationId: "createTask",
           summary: "Create a new task inside a room.",
-          parameters: [{ name: "roomId", in: "path", required: true, schema: { type: "string" } }],
+          parameters: [
+            { name: "roomId", in: "path", required: true, schema: { type: "string" } },
+            {
+              name: "X-Idempotency-Key",
+              in: "header",
+              required: false,
+              schema: { type: "string", minLength: 1, maxLength: 128 },
+            },
+          ],
           requestBody: {
             required: true,
             content: {
@@ -626,6 +1079,14 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             },
           },
           responses: {
+            "200": {
+              description: "Idempotent duplicate task replay",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/CreateTaskResponse" },
+                },
+              },
+            },
             "201": {
               description: "Task created",
               content: {
@@ -641,6 +1102,9 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
         get: {
           operationId: "listWebhooks",
           summary: "List outbound Public API webhook subscriptions for the caller organization.",
+          parameters: [
+            { name: "org_id", in: "query", required: false, schema: { type: "string" } },
+          ],
           responses: {
             "200": {
               description: "Webhook subscriptions",
@@ -664,6 +1128,9 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
         post: {
           operationId: "createWebhook",
           summary: "Create an HTTPS-only Public API webhook subscription with SSRF protection.",
+          parameters: [
+            { name: "org_id", in: "query", required: false, schema: { type: "string" } },
+          ],
           requestBody: {
             required: true,
             content: {
@@ -672,7 +1139,16 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
               },
             },
           },
-          responses: { "201": { description: "Webhook created" } },
+          responses: {
+            "201": {
+              description: "Webhook created",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/CreateWebhookResponse" },
+                },
+              },
+            },
+          },
         },
       },
       "/v1/webhooks/{webhookId}": {
@@ -681,8 +1157,18 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
           summary: "Delete a Public API webhook subscription.",
           parameters: [
             { name: "webhookId", in: "path", required: true, schema: { type: "string" } },
+            { name: "org_id", in: "query", required: false, schema: { type: "string" } },
           ],
-          responses: { "200": { description: "Webhook deleted" } },
+          responses: {
+            "200": {
+              description: "Webhook deleted",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/DeleteWebhookResponse" },
+                },
+              },
+            },
+          },
         },
       },
       "/v1/webhooks/{webhookId}/test": {
@@ -691,8 +1177,18 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
           summary: "Dispatch a signed webhook.test event (X-Kumiro-Signature: t=<ts>,v1=<hmac>).",
           parameters: [
             { name: "webhookId", in: "path", required: true, schema: { type: "string" } },
+            { name: "org_id", in: "query", required: false, schema: { type: "string" } },
           ],
-          responses: { "200": { description: "Test webhook dispatched" } },
+          responses: {
+            "200": {
+              description: "Test webhook dispatched",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/TestWebhookResponse" },
+                },
+              },
+            },
+          },
         },
       },
       "/orgs/{orgId}/marketplace/listings": {
@@ -714,6 +1210,7 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
               required: false,
               schema: { type: "string", enum: ["pending", "approved", "rejected"] },
             },
+            { name: "room_id", in: "query", required: false, schema: { type: "string" } },
           ],
           responses: {
             "200": {
@@ -722,8 +1219,14 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
                 "application/json": {
                   schema: {
                     type: "object",
-                    required: ["listings"],
+                    required: ["ok", "can_moderate", "installed_listing_ids", "listings"],
                     properties: {
+                      ok: { type: "boolean" },
+                      can_moderate: { type: "boolean" },
+                      installed_listing_ids: {
+                        type: "array",
+                        items: { type: "string" },
+                      },
                       listings: {
                         type: "array",
                         items: { $ref: "#/components/schemas/MarketplaceListing" },
@@ -739,7 +1242,65 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
           operationId: "submitMarketplaceListing",
           summary: "Submit an agent or industry pack listing for moderation.",
           parameters: [{ name: "orgId", in: "path", required: true, schema: { type: "string" } }],
-          responses: { "201": { description: "Listing submitted" } },
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/SubmitMarketplaceListingRequest" },
+              },
+            },
+          },
+          responses: {
+            "201": {
+              description: "Listing submitted",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "listing"],
+                    properties: {
+                      ok: { type: "boolean" },
+                      listing: { $ref: "#/components/schemas/MarketplaceListing" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/orgs/{orgId}/marketplace/installs": {
+        get: {
+          operationId: "listMarketplaceInstalls",
+          summary: "List active marketplace installations for the organization or room.",
+          parameters: [
+            { name: "orgId", in: "path", required: true, schema: { type: "string" } },
+            { name: "room_id", in: "query", required: false, schema: { type: "string" } },
+          ],
+          responses: {
+            "200": {
+              description: "Active marketplace installations",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "installed_listing_ids", "installs"],
+                    properties: {
+                      ok: { type: "boolean" },
+                      installed_listing_ids: {
+                        type: "array",
+                        items: { type: "string" },
+                      },
+                      installs: {
+                        type: "array",
+                        items: { $ref: "#/components/schemas/MarketplaceInstall" },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
       },
       "/orgs/{orgId}/marketplace/listings/{listingId}/moderate": {
@@ -750,7 +1311,31 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             { name: "orgId", in: "path", required: true, schema: { type: "string" } },
             { name: "listingId", in: "path", required: true, schema: { type: "string" } },
           ],
-          responses: { "200": { description: "Moderation decision recorded" } },
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ModerateMarketplaceListingRequest" },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Moderation decision recorded",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "listing"],
+                    properties: {
+                      ok: { type: "boolean" },
+                      listing: { $ref: "#/components/schemas/MarketplaceListing" },
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
       },
       "/orgs/{orgId}/marketplace/listings/{listingId}/reviews": {
@@ -761,7 +1346,37 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             { name: "orgId", in: "path", required: true, schema: { type: "string" } },
             { name: "listingId", in: "path", required: true, schema: { type: "string" } },
           ],
-          responses: { "200": { description: "Review saved" } },
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ReviewMarketplaceListingRequest" },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Review saved",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "review", "listing"],
+                    properties: {
+                      ok: { type: "boolean" },
+                      review: { $ref: "#/components/schemas/MarketplaceReview" },
+                      listing: {
+                        anyOf: [
+                          { $ref: "#/components/schemas/MarketplaceListing" },
+                          { type: "null" },
+                        ],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
       },
       "/orgs/{orgId}/marketplace/listings/{listingId}/install": {
@@ -772,6 +1387,14 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
             { name: "orgId", in: "path", required: true, schema: { type: "string" } },
             { name: "listingId", in: "path", required: true, schema: { type: "string" } },
           ],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/InstallMarketplaceListingRequest" },
+              },
+            },
+          },
           responses: {
             "201": {
               description: "Listing installed",
@@ -796,10 +1419,9 @@ export function buildPublicOpenApiDocument(baseUrl: string): Record<string, unkn
   };
 }
 
-/** Registers Wave W5-3 Public API v1 OpenAPI, status, room-tasks, and webhook routes. */
+/** Registers Wave W5-3 Public API v1 status, room-tasks, and webhook routes. */
 export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiOptions): void {
   const flag = requireUltraFlag("W5_PUBLIC_API_SDK_ENABLED");
-  app.use("/v1/openapi.json", flag);
   app.use("/v1/status", flag);
   app.use("/v1/rooms/:roomId/tasks", flag);
   app.use("/v1/webhooks", flag);
@@ -807,11 +1429,6 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
 
   const fetcher: typeof fetch = options?.webhookFetcher ?? fetch;
   const dnsFetcher: typeof fetch = options?.dnsFetcher ?? fetch;
-
-  app.get("/v1/openapi.json", (c) => {
-    const url = new URL(c.req.url);
-    return c.json(buildPublicOpenApiDocument(`${url.protocol}//${url.host}`));
-  });
 
   app.get("/v1/status", async (c) => {
     const principal = await resolveGatewayPrincipal(
@@ -845,16 +1462,9 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
     }
 
     const roomId = c.req.param("roomId");
-    if (!isId(roomId, "room")) {
-      return apiErr(c, 404, "NOT_FOUND", "Room was not found.");
-    }
-    const room = await c.env.DB.prepare(
-      `SELECT id FROM rooms WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
-    )
-      .bind(principal.orgId, roomId)
-      .first<{ id: string }>();
-    if (!room) {
-      return apiErr(c, 404, "NOT_FOUND", "Room was not found.");
+    const roomAccessErr = await verifyRoomTaskAccess(c, principal, roomId, false);
+    if (roomAccessErr) {
+      return roomAccessErr;
     }
 
     const state = c.req.query("state");
@@ -886,20 +1496,15 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
   });
 
   app.post("/v1/rooms/:roomId/tasks", async (c) => {
-    const principal = await resolveGatewayPrincipal(
-      c.env,
-      c.req.header("authorization"),
-      undefined,
-      "task.create",
-      { allowWhenV7Disabled: true },
-    );
+    const principal = await resolvePublicApiGatewayPrincipal(c, "task.create");
     if (principal.decision !== "ALLOW") {
       return denyGateway(c, principal.reason);
     }
 
     const roomId = c.req.param("roomId");
-    if (!isId(roomId, "room")) {
-      return apiErr(c, 404, "NOT_FOUND", "Room was not found.");
+    const roomAccessErr = await verifyRoomTaskAccess(c, principal, roomId, true);
+    if (roomAccessErr) {
+      return roomAccessErr;
     }
 
     const rec = await readJsonObj(c);
@@ -926,6 +1531,26 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
       );
     }
 
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, principal.orgId, "tasks");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for tasks. Upgrade required.",
+              request_id: c.get("requestId"),
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
+    }
+
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1rmtsk_${randomHex(10)}`;
     const res = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({
       orgId: principal.orgId,
@@ -947,6 +1572,42 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
         res.reason,
         "Task creation was rejected.",
       );
+    }
+    if (res.taskId) {
+      await c.env.DB.prepare(
+        `INSERT INTO room_board (org_id, room_id, task_id, rank, due_at, human_id)
+         VALUES (?, ?, ?, 0, NULL, ?)
+         ON CONFLICT (org_id, room_id, task_id) DO NOTHING`,
+      )
+        .bind(
+          principal.orgId,
+          roomId,
+          res.taskId,
+          principal.actorType === "human" ? principal.actorId : null,
+        )
+        .run();
+    }
+    if (!res.duplicate) {
+      const fanout = dispatchW5PublicApiWebhooks(
+        c.env,
+        principal.orgId,
+        "task.updated",
+        {
+          task_id: res.taskId,
+          room_id: roomId,
+          state: res.state,
+          title,
+          objective,
+          actor_type: principal.actorType,
+          actor_id: principal.actorId,
+        },
+        options,
+      ).catch(() => 0);
+      try {
+        c.executionCtx.waitUntil(fanout);
+      } catch {
+        await fanout;
+      }
     }
     return c.json(
       { task_id: res.taskId, state: res.state, duplicate: res.duplicate },
@@ -989,10 +1650,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
     }
 
     const targetUrlRaw = typeof rec.target_url === "string" ? rec.target_url.trim() : "";
-    const urlCheck =
-      dnsFetcher === fetch && options?.webhookFetcher
-        ? assertSafeWebhookUrl(targetUrlRaw)
-        : await resolveAndAssertSafeWebhookUrl(targetUrlRaw, dnsFetcher);
+    const urlCheck = await resolveAndAssertSafeWebhookUrl(targetUrlRaw, dnsFetcher);
     if (!urlCheck.ok) {
       return apiErr(c, 400, urlCheck.reason, "Webhook target_url was rejected by security policy.");
     }
@@ -1146,10 +1804,7 @@ export function registerW5PublicApiSdkRoutes(app: ApiApp, options?: W5PublicApiO
       return apiErr(c, 404, "NOT_FOUND", "Webhook was not found.");
     }
 
-    const urlCheck =
-      dnsFetcher === fetch && options?.webhookFetcher
-        ? assertSafeWebhookUrl(row.target_url)
-        : await resolveAndAssertSafeWebhookUrl(row.target_url, dnsFetcher);
+    const urlCheck = await resolveAndAssertSafeWebhookUrl(row.target_url, dnsFetcher);
     if (!urlCheck.ok) {
       return apiErr(c, 400, urlCheck.reason, "Webhook target_url was rejected by security policy.");
     }

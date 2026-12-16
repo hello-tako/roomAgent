@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -82,7 +84,7 @@ def _compute_retry_delay(
     if retry_after is not None:
         try:
             parsed = float(retry_after.strip())
-            if parsed >= 0:
+            if math.isfinite(parsed) and parsed >= 0:
                 return min(MAX_RETRY_DELAY_SECONDS, parsed)
         except ValueError:
             pass
@@ -96,18 +98,23 @@ def _parse_error(status: int, body: bytes) -> KumiroApiError:
     details: Any = None
     if body:
         try:
-            parsed = json.loads(body.decode("utf-8"))
-            err = parsed.get("error") if isinstance(parsed, dict) else None
-            if isinstance(err, dict):
-                if isinstance(err.get("code"), str) and err["code"]:
-                    code = err["code"]
-                if isinstance(err.get("message"), str) and err["message"]:
-                    message = err["message"]
-                if isinstance(err.get("request_id"), str) and err["request_id"]:
-                    request_id = err["request_id"]
-                if "details" in err:
-                    details = err["details"]
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            decoded = body.decode("utf-8").strip()
+            if decoded:
+                try:
+                    parsed = json.loads(decoded)
+                    err = parsed.get("error") if isinstance(parsed, dict) else None
+                    if isinstance(err, dict):
+                        if isinstance(err.get("code"), str) and err["code"]:
+                            code = err["code"]
+                        if isinstance(err.get("message"), str) and err["message"]:
+                            message = err["message"]
+                        if isinstance(err.get("request_id"), str) and err["request_id"]:
+                            request_id = err["request_id"]
+                        if "details" in err:
+                            details = err["details"]
+                except json.JSONDecodeError:
+                    message = decoded[:300]
+        except UnicodeDecodeError:
             pass
     return KumiroApiError(
         message,
@@ -118,17 +125,95 @@ def _parse_error(status: int, body: bytes) -> KumiroApiError:
     )
 
 
+def _is_within_replay_window(
+    ts: int,
+    now_seconds: Optional[Union[int, float]],
+    tolerance_seconds: Union[int, float],
+) -> bool:
+    if (
+        isinstance(tolerance_seconds, bool)
+        or not isinstance(tolerance_seconds, (int, float))
+        or not math.isfinite(tolerance_seconds)
+        or tolerance_seconds < 0
+    ):
+        return False
+    current: Union[int, float] = int(time.time()) if now_seconds is None else now_seconds
+    if (
+        isinstance(current, bool)
+        or not isinstance(current, (int, float))
+        or not math.isfinite(current)
+    ):
+        return False
+    return abs(current - ts) <= tolerance_seconds
+
+
+def verify_connector_signature(
+    secret: str,
+    signature_header: Optional[str],
+    timestamp_header: Optional[str],
+    raw_body: Union[str, bytes],
+    *,
+    tolerance_seconds: Union[int, float] = DEFAULT_REPLAY_TOLERANCE_SECONDS,
+    now_seconds: Optional[Union[int, float]] = None,
+) -> bool:
+    """Verify a Kumiro connector outbound signature (sha256=<hex> + X-Kumiro-Timestamp)."""
+    if not secret or not signature_header or not timestamp_header:
+        return False
+
+    sig = signature_header.strip()
+    if len(sig) != 71 or not sig.lower().startswith("sha256="):
+        return False
+    digest_hex = sig[7:]
+    try:
+        bytes.fromhex(digest_hex)
+    except ValueError:
+        return False
+
+    ts_str = timestamp_header.strip()
+    if not ts_str.isascii() or not ts_str.isdigit() or len(ts_str) < 10 or len(ts_str) > 12:
+        return False
+
+    ts = int(ts_str)
+    if not _is_within_replay_window(ts, now_seconds, tolerance_seconds):
+        return False
+
+    body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else raw_body
+    secret_bytes = secret.encode("utf-8")
+    expected_colon = hmac.new(
+        secret_bytes, f"{ts}:".encode("utf-8") + body_bytes, hashlib.sha256
+    ).hexdigest()
+    expected_prefixed = hmac.new(
+        secret_bytes, f"outbound:{ts}:".encode("utf-8") + body_bytes, hashlib.sha256
+    ).hexdigest()
+    lower_digest = digest_hex.lower()
+    match_colon = hmac.compare_digest(expected_colon, lower_digest)
+    match_prefixed = hmac.compare_digest(expected_prefixed, lower_digest)
+    return match_colon or match_prefixed
+
+
 def verify_webhook_signature(
     secret: str,
     signature_header: Optional[str],
     raw_body: Union[str, bytes],
     *,
-    tolerance_seconds: int = DEFAULT_REPLAY_TOLERANCE_SECONDS,
-    now_seconds: Optional[int] = None,
+    tolerance_seconds: Union[int, float] = DEFAULT_REPLAY_TOLERANCE_SECONDS,
+    now_seconds: Optional[Union[int, float]] = None,
+    timestamp_header: Optional[str] = None,
 ) -> bool:
-    """Verify an X-Kumiro-Signature header (t=<ts>,v1=<hmac-sha256>)."""
+    """Verify an X-Kumiro-Signature header (t=<ts>,v1=<hmac-sha256> or connector sha256=<hmac-sha256>)."""
     if not secret or not signature_header:
         return False
+
+    trimmed_sig = signature_header.strip()
+    if timestamp_header is not None and trimmed_sig.lower().startswith("sha256="):
+        return verify_connector_signature(
+            secret,
+            trimmed_sig,
+            timestamp_header,
+            raw_body,
+            tolerance_seconds=tolerance_seconds,
+            now_seconds=now_seconds,
+        )
 
     ts_part: Optional[str] = None
     v1_part: Optional[str] = None
@@ -153,8 +238,7 @@ def verify_webhook_signature(
         return False
 
     ts = int(ts_part)
-    current = int(time.time()) if now_seconds is None else now_seconds
-    if abs(current - ts) > tolerance_seconds:
+    if not _is_within_replay_window(ts, now_seconds, tolerance_seconds):
         return False
 
     body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else raw_body
@@ -225,16 +309,23 @@ class KumiroClient:
             headers["Content-Type"] = "application/json"
             encoded_body = json.dumps(payload).encode("utf-8")
 
-        for attempt in range(self.max_retries + 1):
+        has_idempotency_key = any(
+            k.lower() == "x-idempotency-key" and bool(v.strip()) for k, v in headers.items()
+        )
+        effective_max_retries = (
+            self.max_retries if (method.upper() != "POST" or has_idempotency_key) else 0
+        )
+
+        for attempt in range(effective_max_retries + 1):
             resp = self._transport(method, url, headers, encoded_body, self.timeout)
             lower_headers = {k.lower(): v for k, v in resp.headers.items()}
             if 200 <= resp.status < 300:
-                if not resp.body:
+                if resp.status == 204 or not resp.body or not resp.body.strip():
                     return {}
                 parsed = json.loads(resp.body.decode("utf-8"))
                 return parsed if isinstance(parsed, dict) else {"data": parsed}
 
-            if resp.status in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+            if resp.status in RETRYABLE_STATUS_CODES and attempt < effective_max_retries:
                 delay = _compute_retry_delay(lower_headers, attempt, self.retry_base_delay)
                 if delay > 0:
                     self._sleep(delay)
@@ -253,6 +344,22 @@ class KumiroClient:
     def list_rooms(self) -> Dict[str, Any]:
         return self._request("GET", "/v1/rooms")
 
+    def list_room_messages(
+        self,
+        room_id: str,
+        *,
+        limit: Optional[int] = None,
+        after_seq: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        encoded_room = urllib.parse.quote(room_id, safe="")
+        params: Dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if after_seq is not None:
+            params["after_seq"] = after_seq
+        query = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return self._request("GET", f"/v1/rooms/{encoded_room}/messages{query}")
+
     def create_message(
         self,
         room_id: str,
@@ -268,11 +375,12 @@ class KumiroClient:
         if task_id is not None:
             body["task_id"] = task_id
         encoded_room = urllib.parse.quote(room_id, safe="")
+        resolved_key = (idempotency_key or "").strip() or str(uuid.uuid4())
         return self._request(
             "POST",
             f"/v1/rooms/{encoded_room}/messages",
             payload=body,
-            idempotency_key=idempotency_key,
+            idempotency_key=resolved_key,
         )
 
     def list_tasks(self, room_id: str, *, state: Optional[str] = None) -> Dict[str, Any]:
@@ -293,11 +401,12 @@ class KumiroClient:
         if depends_on is not None:
             body["depends_on"] = depends_on
         encoded_room = urllib.parse.quote(room_id, safe="")
+        resolved_key = (idempotency_key or "").strip() or str(uuid.uuid4())
         return self._request(
             "POST",
             f"/v1/rooms/{encoded_room}/tasks",
             payload=body,
-            idempotency_key=idempotency_key,
+            idempotency_key=resolved_key,
         )
 
     def list_webhooks(self) -> Dict[str, Any]:

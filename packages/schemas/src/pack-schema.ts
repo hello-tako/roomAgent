@@ -61,24 +61,61 @@ export const workflowStepSchema = z.object({
   sample_output: z.string().trim().min(1).max(4000),
 });
 
-export const industryPackSchema = z.object({
-  id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,40}$/),
-  version: z.string().regex(/^\d+\.\d+\.\d+$/),
-  name: z.string().trim().min(1).max(80),
-  category: z.enum(PACK_CATEGORIES),
-  flag: z
-    .string()
-    .regex(/^[A-Z0-9_]+$/)
-    .optional(),
-  summary: z.string().trim().min(10).max(400),
-  room_template: roomTemplateSchema,
-  suggested_roles: z.array(suggestedRoleSchema).min(1).max(20),
-  tools: z.array(z.string().trim().min(1).max(80)).min(1).max(30),
-  approval_gates: z.array(approvalGateSchema).max(30),
-  workflow_steps: z.array(workflowStepSchema).min(1).max(50),
-  docs_md: z.string().trim().min(20).max(8000),
-  starter_prompts: z.array(z.string().trim().min(5).max(1000)).min(1).max(20),
-});
+export const industryPackSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,40}$/),
+    version: z.string().regex(/^\d+\.\d+\.\d+$/),
+    name: z.string().trim().min(1).max(80),
+    category: z.enum(PACK_CATEGORIES),
+    flag: z
+      .string()
+      .regex(/^[A-Z0-9_]+$/)
+      .optional(),
+    summary: z.string().trim().min(10).max(400),
+    room_template: roomTemplateSchema,
+    suggested_roles: z.array(suggestedRoleSchema).min(1).max(20),
+    tools: z.array(z.string().trim().min(1).max(80)).min(1).max(30),
+    approval_gates: z.array(approvalGateSchema).max(30),
+    workflow_steps: z.array(workflowStepSchema).min(1).max(50),
+    docs_md: z.string().trim().min(20).max(8000),
+    starter_prompts: z.array(z.string().trim().min(5).max(1000)).min(1).max(20),
+  })
+  .superRefine((manifest, ctx) => {
+    const stepIds = new Set<string>();
+    const roleIds = new Set(manifest.suggested_roles.map((role) => role.role_id));
+
+    for (let idx = 0; idx < manifest.workflow_steps.length; idx += 1) {
+      const step = manifest.workflow_steps[idx]!;
+      if (stepIds.has(step.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["workflow_steps", idx, "id"],
+          message: `Duplicate workflow step id "${step.id}".`,
+        });
+      } else {
+        stepIds.add(step.id);
+      }
+
+      if (manifest.suggested_roles.length > 0 && !roleIds.has(step.owner_role)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["workflow_steps", idx, "owner_role"],
+          message: `Workflow step owner_role "${step.owner_role}" does not match any suggested_roles[*].role_id.`,
+        });
+      }
+    }
+
+    for (let idx = 0; idx < manifest.approval_gates.length; idx += 1) {
+      const gate = manifest.approval_gates[idx]!;
+      if (!stepIds.has(gate.step_id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["approval_gates", idx, "step_id"],
+          message: `Approval gate step_id "${gate.step_id}" does not match any workflow_steps[*].id.`,
+        });
+      }
+    }
+  });
 
 export type IndustryPackManifest = z.infer<typeof industryPackSchema>;
 
@@ -94,8 +131,20 @@ export function safeValidatePackManifest(
 
 export const MAX_PACK_JSON_BYTES = 65_536;
 
+interface Utf8Encoder {
+  encode(input?: string): Uint8Array;
+}
+
+export function utf8ByteLength(value: string): number {
+  const Encoder = (globalThis as { TextEncoder?: new () => Utf8Encoder }).TextEncoder;
+  if (!Encoder) {
+    throw new Error("TextEncoder is required.");
+  }
+  return new Encoder().encode(value).byteLength;
+}
+
 export function parsePackJson(rawJson: string): IndustryPackManifest {
-  if (rawJson.length > MAX_PACK_JSON_BYTES) {
+  if (utf8ByteLength(rawJson) > MAX_PACK_JSON_BYTES) {
     throw new Error(`Pack JSON exceeds ${MAX_PACK_JSON_BYTES} byte limit.`);
   }
   let parsed: unknown;

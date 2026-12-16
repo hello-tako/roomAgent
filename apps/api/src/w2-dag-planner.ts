@@ -10,6 +10,7 @@ import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import { BUILT_IN_AGENT_CATALOG, type AgentDirectoryProfile } from "./w2-agent-directory";
 import { w2RoomAccess } from "./w2-room-access";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -77,6 +78,54 @@ function parseSkillsJson(raw: string): string[] {
   }
 }
 
+function normalizeCatalogLookupKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function matchBuiltInAgentProfile(
+  displayName: string,
+  installedSlug: string | null,
+): AgentDirectoryProfile | undefined {
+  const slugLower = installedSlug?.trim().toLowerCase() ?? "";
+  if (slugLower) {
+    const byInstalledSlug = BUILT_IN_AGENT_CATALOG.find(
+      (p) => p.status === "active" && p.slug.toLowerCase() === slugLower,
+    );
+    if (byInstalledSlug) return byInstalledSlug;
+  }
+  const rawLower = displayName.trim().toLowerCase();
+  const normKey = normalizeCatalogLookupKey(displayName);
+  if (!rawLower) return undefined;
+  return BUILT_IN_AGENT_CATALOG.find(
+    (p) =>
+      p.status === "active" &&
+      (p.slug.toLowerCase() === rawLower ||
+        p.display_name.toLowerCase() === rawLower ||
+        (normKey.length > 0 &&
+          (p.slug.toLowerCase() === normKey ||
+            normalizeCatalogLookupKey(p.display_name) === normKey))),
+  );
+}
+
+async function makeDagIdemKey(prefix: string, ...parts: string[]): Promise<string> {
+  const raw = `${prefix}:${parts.join(":")}`;
+  const sanitized = `${prefix}_${parts.map((p) => p.replace(/[^A-Za-z0-9_-]/g, "_")).join("_")}`;
+  if (sanitized.length >= 8 && sanitized.length <= 76) {
+    return sanitized;
+  }
+  const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+  const hex = [...new Uint8Array(digestBuf)]
+    .slice(0, 20)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24);
+  return `${safePrefix}_${hex}`;
+}
+
 async function listEligibleRoomAgents(
   db: D1Database,
   orgId: string,
@@ -86,18 +135,39 @@ async function listEligibleRoomAgents(
     .prepare(
       `SELECT e.id AS employee_id,
               e.display_name,
-              COALESCE(adp.skills_json, '[]') AS skills_json,
-              COALESCE(adp.est_cost_per_1k_cents, 1) AS est_cost_per_1k_cents
+              (SELECT substr(ra.subject, 1, instr(ra.subject, ':') - 1)
+               FROM room_activity ra
+               WHERE ra.org_id = m.org_id
+                 AND ra.room_id = m.room_id
+                 AND ra.action = 'agent_directory.install'
+                 AND ra.subject LIKE '%:' || e.id
+                 AND instr(ra.subject, ':') > 1
+               LIMIT 1) AS installed_slug,
+              adp.id AS adp_id,
+              adp.status AS adp_status,
+              adp.skills_json AS adp_skills_json,
+              adp.est_cost_per_1k_cents AS adp_est_cost_per_1k_cents
        FROM room_memberships m
        JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id AND e.status = 'active'
        LEFT JOIN room_roles rr
          ON rr.org_id = m.org_id AND rr.room_id = m.room_id
         AND rr.actor_type = 'employee' AND rr.actor_id = e.id
        LEFT JOIN agent_directory_profiles adp
-         ON adp.org_id = e.org_id AND adp.status = 'active'
+         ON adp.org_id = e.org_id
         AND (lower(adp.display_name) = lower(e.display_name)
              OR lower(adp.slug) = lower(e.display_name)
-             OR adp.id = e.id)
+             OR adp.id = e.id
+             OR lower(adp.slug) = lower(COALESCE(
+               (SELECT substr(ra2.subject, 1, instr(ra2.subject, ':') - 1)
+                FROM room_activity ra2
+                WHERE ra2.org_id = m.org_id
+                  AND ra2.room_id = m.room_id
+                  AND ra2.action = 'agent_directory.install'
+                  AND ra2.subject LIKE '%:' || e.id
+                  AND instr(ra2.subject, ':') > 1
+                LIMIT 1),
+               ''
+             )))
        WHERE m.org_id = ? AND m.room_id = ? AND m.status = 'active'
          AND COALESCE(rr.role, 'member') != 'agent_readonly'
        ORDER BY m.joined_at ASC, e.id ASC`,
@@ -106,8 +176,11 @@ async function listEligibleRoomAgents(
     .all<{
       employee_id: string;
       display_name: string;
-      skills_json: string;
-      est_cost_per_1k_cents: number;
+      installed_slug: string | null;
+      adp_id: string | null;
+      adp_status: string | null;
+      adp_skills_json: string | null;
+      adp_est_cost_per_1k_cents: number | null;
     }>();
 
   const seen = new Set<string>();
@@ -115,11 +188,34 @@ async function listEligibleRoomAgents(
   for (const row of results ?? []) {
     if (seen.has(row.employee_id)) continue;
     seen.add(row.employee_id);
+
+    let skills: string[];
+    let estCostPer1kCents: number;
+    if (row.adp_id !== null) {
+      if (row.adp_status === "active") {
+        skills = parseSkillsJson(row.adp_skills_json ?? "[]");
+        const parsedCost = Number(row.adp_est_cost_per_1k_cents);
+        estCostPer1kCents = Number.isFinite(parsedCost) ? Math.max(0, parsedCost) : 1;
+      } else {
+        skills = [];
+        estCostPer1kCents = 1;
+      }
+    } else {
+      const builtIn = matchBuiltInAgentProfile(row.display_name, row.installed_slug);
+      if (builtIn) {
+        skills = builtIn.skills.map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
+        estCostPer1kCents = Math.max(0, builtIn.est_cost_per_1k_cents);
+      } else {
+        skills = [];
+        estCostPer1kCents = 1;
+      }
+    }
+
     candidates.push({
       employee_id: row.employee_id,
       display_name: row.display_name,
-      skills: parseSkillsJson(row.skills_json),
-      est_cost_per_1k_cents: Math.max(0, Number(row.est_cost_per_1k_cents) || 1),
+      skills,
+      est_cost_per_1k_cents: estCostPer1kCents,
     });
   }
   return candidates;
@@ -613,6 +709,151 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
     return c.json({ plan: serializePlan(updated) });
   });
 
+  app.post("/orgs/:orgId/rooms/:roomId/dag-plans/:planId/approve", async (c) => {
+    let actor = await w2RoomAccess(c, "workflow.approve");
+    if (actor instanceof Response && actor.status === 403) {
+      actor = await w2RoomAccess(c, "task.create");
+    }
+    if (actor instanceof Response) return actor;
+
+    if (actor.actorType !== "human" || (actor.role !== "owner" && actor.role !== "approver")) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Human owner or approver is required to approve a DAG plan.",
+      );
+    }
+
+    const planId = c.req.param("planId");
+    if (!PLAN_ID_RE.test(planId)) {
+      return jsonErr(c, 404, "NOT_FOUND", "DAG plan was not found.");
+    }
+
+    const existing = await c.env.DB.prepare(
+      `SELECT * FROM room_dag_plans WHERE id = ? AND org_id = ? AND room_id = ?`,
+    )
+      .bind(planId, actor.orgId, actor.roomId)
+      .first<DagPlanRow>();
+    if (!existing) {
+      return jsonErr(c, 404, "NOT_FOUND", "DAG plan was not found.");
+    }
+    if (existing.status !== "draft") {
+      return jsonErr(
+        c,
+        409,
+        "INVALID_PLAN_STATE",
+        `Cannot approve plan in status '${existing.status}'.`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const approved = await c.env.DB.prepare(
+      `UPDATE room_dag_plans
+       SET status = 'approved',
+           approved_by = ?,
+           approved_at = ?,
+           updated_at = ?
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'draft'
+       RETURNING *`,
+    )
+      .bind(actor.actorId, nowIso, nowIso, planId, actor.orgId, actor.roomId)
+      .first<DagPlanRow>();
+
+    if (!approved) {
+      return jsonErr(c, 409, "INVALID_PLAN_STATE", "Only draft DAG plans can be approved.");
+    }
+
+    await recordRoomActivity(c.env.DB, actor, "dag_plan.approved", planId);
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: actor.orgId,
+      actorType: "human",
+      actorId: actor.actorId,
+      category: "task.approval",
+      action: "dag_plan.approved",
+      targetType: "dag_plan",
+      targetId: planId,
+      metadata: { room_id: actor.roomId },
+    });
+
+    return c.json({ plan: serializePlan(approved) });
+  });
+
+  app.post("/orgs/:orgId/rooms/:roomId/dag-plans/:planId/cancel", async (c) => {
+    let actor = await w2RoomAccess(c, "task.cancel");
+    if (actor instanceof Response && actor.status === 403) {
+      actor = await w2RoomAccess(c, "task.create");
+    }
+    if (actor instanceof Response) return actor;
+
+    const planId = c.req.param("planId");
+    if (!PLAN_ID_RE.test(planId)) {
+      return jsonErr(c, 404, "NOT_FOUND", "DAG plan was not found.");
+    }
+
+    const existing = await c.env.DB.prepare(
+      `SELECT * FROM room_dag_plans WHERE id = ? AND org_id = ? AND room_id = ?`,
+    )
+      .bind(planId, actor.orgId, actor.roomId)
+      .first<DagPlanRow>();
+    if (!existing) {
+      return jsonErr(c, 404, "NOT_FOUND", "DAG plan was not found.");
+    }
+
+    const isHumanApproverOrOwner =
+      actor.actorType === "human" && (actor.role === "owner" || actor.role === "approver");
+    const isPlanLead =
+      actor.actorType === existing.lead_actor_type && actor.actorId === existing.lead_actor_id;
+    if (!isHumanApproverOrOwner && !isPlanLead) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Only a room owner, approver, or the plan creator may cancel this DAG plan.",
+      );
+    }
+
+    if (existing.status !== "draft" && existing.status !== "approved") {
+      return jsonErr(
+        c,
+        409,
+        "INVALID_PLAN_STATE",
+        `Cannot cancel plan in status '${existing.status}'.`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const cancelled = await c.env.DB.prepare(
+      `UPDATE room_dag_plans
+       SET status = 'cancelled',
+           updated_at = ?
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status IN ('draft', 'approved')
+       RETURNING *`,
+    )
+      .bind(nowIso, planId, actor.orgId, actor.roomId)
+      .first<DagPlanRow>();
+
+    if (!cancelled) {
+      return jsonErr(c, 409, "INVALID_PLAN_STATE", "DAG plan can no longer be cancelled.");
+    }
+
+    await recordRoomActivity(c.env.DB, actor, "dag_plan.cancelled", planId);
+    if (actor.actorType === "human") {
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: actor.orgId,
+        actorType: "human",
+        actorId: actor.actorId,
+        category: "task.approval",
+        action: "dag_plan.cancelled",
+        targetType: "dag_plan",
+        targetId: planId,
+        metadata: { room_id: actor.roomId },
+      });
+    }
+
+    return c.json({ plan: serializePlan(cancelled) });
+  });
+
   app.post("/orgs/:orgId/rooms/:roomId/dag-plans/:planId/materialize", async (c) => {
     const actor = await w2RoomAccess(c, "task.create");
     if (actor instanceof Response) return actor;
@@ -667,6 +908,81 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       candidates,
     );
 
+    const humanFallbackId =
+      actor.actorType === "human"
+        ? actor.actorId
+        : plan.approved_by && isId(plan.approved_by, "usr")
+          ? plan.approved_by
+          : null;
+
+    if (!creatorEmployeeId && !humanFallbackId) {
+      return jsonErr(c, 403, "NO_PERMISSION", "No eligible employee or human approver available.");
+    }
+    if (!creatorEmployeeId && humanFallbackId) {
+      for (const node of sortedNodes) {
+        if (node.depends_on.length > 8) {
+          return jsonErr(
+            c,
+            400,
+            "DAG_INVALID",
+            "Nodes without an active room agent support at most 8 direct dependencies.",
+          );
+        }
+      }
+    }
+
+    // Atomically claim the plan before calling TaskDO (using only allowed CHECK status values).
+    const claimIso = new Date().toISOString();
+    const approvedBy = plan.approved_by ?? (actor.actorType === "human" ? actor.actorId : null);
+    const approvedAt = plan.approved_at ?? (approvedBy ? claimIso : null);
+    const claimed = await c.env.DB.prepare(
+      `UPDATE room_dag_plans
+       SET status = 'materialized',
+           approved_by = ?,
+           approved_at = ?,
+           updated_at = ?
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = ? AND updated_at = ?`,
+    )
+      .bind(
+        approvedBy,
+        approvedAt,
+        claimIso,
+        planId,
+        actor.orgId,
+        actor.roomId,
+        plan.status,
+        plan.updated_at,
+      )
+      .run();
+
+    if (!claimed.meta.changes) {
+      return jsonErr(
+        c,
+        409,
+        "INVALID_PLAN_STATE",
+        "DAG plan state changed concurrently and could not be materialized.",
+      );
+    }
+
+    const releaseClaimIfUnmaterialized = async () => {
+      await c.env.DB.prepare(
+        `UPDATE room_dag_plans
+         SET status = ?, approved_by = ?, approved_at = ?, updated_at = ?
+         WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'materialized' AND updated_at = ?`,
+      )
+        .bind(
+          plan.status,
+          plan.approved_by,
+          plan.approved_at,
+          new Date().toISOString(),
+          planId,
+          actor.orgId,
+          actor.roomId,
+          claimIso,
+        )
+        .run();
+    };
+
     const keyToTaskId = new Map<string, string>();
     const createdSummary: Array<{
       id: string;
@@ -675,76 +991,70 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       assignee_id: string | null;
     }> = [];
 
-    const humanFallbackId =
-      actor.actorType === "human"
-        ? actor.actorId
-        : plan.approved_by && isId(plan.approved_by, "usr")
-          ? plan.approved_by
-          : null;
-
-    if (creatorEmployeeId) {
-      const planResult = await taskStub.plan({
-        orgId: actor.orgId,
-        employeeId: creatorEmployeeId,
-        roomId: actor.roomId,
-        idempotencyKey: `w2_dag_mat_${plan.id}`,
-        tasks: sortedNodes.map((n) => ({
-          key: n.key,
-          title: n.title,
-          objective: n.objective,
-          depends_on: n.depends_on,
-          suggested_paths: n.suggested_paths,
-          ...(n.work_kind ? { work_kind: n.work_kind } : {}),
-        })),
-      });
-      if (planResult.reason !== "ALLOWED" || !planResult.tasks) {
-        const status =
-          planResult.reason === "DAG_CYCLE" || planResult.reason === "DAG_INVALID" ? 400 : 403;
-        return jsonErr(
-          c,
-          status,
-          planResult.reason,
-          "Task engine rejected DAG plan materialization.",
-        );
-      }
-      for (const t of planResult.tasks) {
-        keyToTaskId.set(t.key, t.id);
-      }
-    } else if (humanFallbackId) {
-      // Fallback when a room has no active employee with task.create: create tasks sequentially via TaskDO.
-      for (const node of sortedNodes) {
-        const depIds = node.depends_on
-          .map((depKey) => keyToTaskId.get(depKey))
-          .filter((id): id is string => Boolean(id));
-        if (depIds.length > 8) {
+    try {
+      if (creatorEmployeeId) {
+        const planResult = await taskStub.plan({
+          orgId: actor.orgId,
+          employeeId: creatorEmployeeId,
+          roomId: actor.roomId,
+          idempotencyKey: await makeDagIdemKey("w2_dag_mat", plan.id),
+          tasks: sortedNodes.map((n) => ({
+            key: n.key,
+            title: n.title,
+            objective: n.objective,
+            depends_on: n.depends_on,
+            suggested_paths: n.suggested_paths,
+            ...(n.work_kind ? { work_kind: n.work_kind } : {}),
+          })),
+        });
+        if (planResult.reason !== "ALLOWED" || !planResult.tasks) {
+          await releaseClaimIfUnmaterialized();
+          const status =
+            planResult.reason === "DAG_CYCLE" || planResult.reason === "DAG_INVALID" ? 400 : 403;
           return jsonErr(
             c,
-            400,
-            "DAG_INVALID",
-            "Nodes without an active room agent support at most 8 direct dependencies.",
+            status,
+            planResult.reason,
+            "Task engine rejected DAG plan materialization.",
           );
         }
-        const created = await taskStub.execute({
-          orgId: actor.orgId,
-          actorType: "human",
-          actorId: humanFallbackId,
-          idempotencyKey: `w2_dag_cr_${plan.id}_${node.key}`,
-          command: "create",
-          taskId: null,
-          assigneeId: null,
-          title: node.title,
-          objective: node.objective,
-          roomId: actor.roomId,
-          dependsOn: depIds,
-          expectedRoomId: actor.roomId,
-        });
-        if (created.decision !== "ALLOW" || !created.taskId) {
-          return jsonErr(c, 403, created.reason, "Task creation failed during materialization.");
+        for (const t of planResult.tasks) {
+          keyToTaskId.set(t.key, t.id);
         }
-        keyToTaskId.set(node.key, created.taskId);
+      } else if (humanFallbackId) {
+        // Fallback when a room has no active employee with task.create: create tasks sequentially via TaskDO.
+        for (const node of sortedNodes) {
+          const depIds = node.depends_on
+            .map((depKey) => keyToTaskId.get(depKey))
+            .filter((id): id is string => Boolean(id));
+          const created = await taskStub.execute({
+            orgId: actor.orgId,
+            actorType: "human",
+            actorId: humanFallbackId,
+            idempotencyKey: await makeDagIdemKey("w2_dag_cr", plan.id, node.key),
+            command: "create",
+            taskId: null,
+            assigneeId: null,
+            title: node.title,
+            objective: node.objective,
+            roomId: actor.roomId,
+            dependsOn: depIds,
+            expectedRoomId: actor.roomId,
+          });
+          if (created.decision !== "ALLOW" || !created.taskId) {
+            if (keyToTaskId.size === 0) {
+              await releaseClaimIfUnmaterialized();
+            }
+            return jsonErr(c, 403, created.reason, "Task creation failed during materialization.");
+          }
+          keyToTaskId.set(node.key, created.taskId);
+        }
       }
-    } else {
-      return jsonErr(c, 403, "NO_PERMISSION", "No eligible employee or human approver available.");
+    } catch (err) {
+      if (keyToTaskId.size === 0) {
+        await releaseClaimIfUnmaterialized();
+      }
+      throw err;
     }
 
     const nowIso = new Date().toISOString();
@@ -769,6 +1079,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       const taskId = keyToTaskId.get(node.key)!;
       let finalState = node.depends_on.length > 0 ? "BLOCKED" : "QUEUED";
       let finalAssignee: string | null = null;
+      let persistedNodeAssignee: string | null = node.assignee_id;
 
       // Initial nodes with no unresolved blockers get assigned immediately in TaskDO.
       if (node.depends_on.length === 0 && node.assignee_id) {
@@ -776,7 +1087,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
           orgId: actor.orgId,
           actorType: assignActorType,
           actorId: assignActorId,
-          idempotencyKey: `w2_dag_asg_${plan.id}_${node.key}`,
+          idempotencyKey: await makeDagIdemKey("w2_dag_asg", plan.id, node.key),
           command: "assign",
           taskId,
           assigneeId: node.assignee_id,
@@ -789,6 +1100,8 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
         if (assigned.decision === "ALLOW") {
           finalState = assigned.state ?? "QUEUED";
           finalAssignee = node.assignee_id;
+        } else {
+          persistedNodeAssignee = null;
         }
       }
 
@@ -809,7 +1122,7 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
         ),
       );
 
-      updatedNodes.push({ ...node, task_id: taskId });
+      updatedNodes.push({ ...node, assignee_id: persistedNodeAssignee, task_id: taskId });
       createdSummary.push({
         id: taskId,
         key: node.key,
@@ -822,28 +1135,14 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       await c.env.DB.batch(boardStatements);
     }
 
-    const approvedBy = plan.approved_by ?? actor.actorId;
-    const approvedAt = plan.approved_at ?? nowIso;
-
     const materializedRow = await c.env.DB.prepare(
       `UPDATE room_dag_plans
-       SET status = 'materialized',
-           nodes_json = ?,
-           approved_by = ?,
-           approved_at = ?,
+       SET nodes_json = ?,
            updated_at = ?
-       WHERE id = ? AND org_id = ? AND room_id = ? AND status IN ('draft', 'approved')
+       WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'materialized'
        RETURNING *`,
     )
-      .bind(
-        JSON.stringify(updatedNodes),
-        approvedBy,
-        approvedAt,
-        nowIso,
-        planId,
-        actor.orgId,
-        actor.roomId,
-      )
+      .bind(JSON.stringify(updatedNodes), nowIso, planId, actor.orgId, actor.roomId)
       .first<DagPlanRow>();
 
     if (!materializedRow) {
@@ -978,7 +1277,12 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
           orgId: actor.orgId,
           actorType: actor.actorType,
           actorId: actor.actorId,
-          idempotencyKey: `w2_dag_res_${plan.id}_${failedTaskId}_${Date.now()}`,
+          idempotencyKey: await makeDagIdemKey(
+            "w2_dag_res",
+            plan.id,
+            failedTaskId,
+            String(Date.now()),
+          ),
           command: "resume",
           taskId: failedTaskId,
           assigneeId: null,
@@ -994,14 +1298,34 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       }
 
       if (taskRow.state === "FAILED" || taskRow.state === "CANCELLED") {
-        const depIds = (targetNode?.depends_on ?? [])
-          .map((dk) => nodes.find((n) => n.key === dk)?.task_id)
-          .filter((id): id is string => Boolean(id));
+        const depIds = [
+          ...new Set(
+            (targetNode?.depends_on ?? [])
+              .map((dk) => nodes.find((n) => n.key === dk)?.task_id)
+              .filter((id): id is string => Boolean(id)),
+          ),
+        ];
+        const retryCreatorEmpId = await pickTaskPlanCreatorEmployee(
+          c.env,
+          actor.orgId,
+          actor.roomId,
+          chosen.employee_id,
+          candidates,
+        );
+        const retryCreatorType: "human" | "employee" = retryCreatorEmpId
+          ? "employee"
+          : actor.actorType;
+        const retryCreatorId = retryCreatorEmpId ?? actor.actorId;
         const recreated = await taskStub.execute({
           orgId: actor.orgId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          idempotencyKey: `w2_dag_retry_${plan.id}_${failedTaskId}_${Date.now()}`,
+          actorType: retryCreatorType,
+          actorId: retryCreatorId,
+          idempotencyKey: await makeDagIdemKey(
+            "w2_dag_retry",
+            plan.id,
+            failedTaskId,
+            String(Date.now()),
+          ),
           command: "create",
           taskId: null,
           assigneeId: null,
@@ -1014,11 +1338,28 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
         if (recreated.decision !== "ALLOW" || !recreated.taskId) {
           return jsonErr(c, 403, recreated.reason, "Failed to create fallback retry task.");
         }
+
+        const rewired = await taskStub.replaceDependency({
+          orgId: actor.orgId,
+          roomId: actor.roomId,
+          oldParentTaskId: failedTaskId,
+          newParentTaskId: recreated.taskId,
+          additionalParentDeps: depIds.slice(8),
+        });
+        if (rewired.decision !== "ALLOW") {
+          return jsonErr(
+            c,
+            rewired.reason === "DEPENDENCY_CYCLE" ? 400 : 403,
+            rewired.reason,
+            "Failed to rewire downstream task dependencies for retry task.",
+          );
+        }
+
         const assigned = await taskStub.execute({
           orgId: actor.orgId,
           actorType: actor.actorType,
           actorId: actor.actorId,
-          idempotencyKey: `w2_dag_rasg_${plan.id}_${recreated.taskId}`,
+          idempotencyKey: await makeDagIdemKey("w2_dag_rasg", plan.id, recreated.taskId),
           command: "assign",
           taskId: recreated.taskId,
           assigneeId: chosen.employee_id,
@@ -1037,20 +1378,25 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
           targetNode.previous_task_ids = [...prev, failedTaskId];
           targetNode.task_id = recreated.taskId;
           targetNode.assignee_id = chosen.employee_id;
-          await c.env.DB.prepare(
-            `INSERT INTO room_board (org_id, room_id, task_id, rank, due_at, human_id)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(org_id, room_id, task_id) DO UPDATE SET due_at = COALESCE(excluded.due_at, room_board.due_at)`,
-          )
-            .bind(
+          await c.env.DB.batch([
+            c.env.DB.prepare(
+              `DELETE FROM room_board WHERE org_id = ? AND room_id = ? AND task_id = ?`,
+            ).bind(actor.orgId, actor.roomId, failedTaskId),
+            c.env.DB.prepare(
+              `INSERT INTO room_board (org_id, room_id, task_id, rank, due_at, human_id)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(org_id, room_id, task_id) DO UPDATE SET
+                 rank = excluded.rank,
+                 due_at = COALESCE(excluded.due_at, room_board.due_at)`,
+            ).bind(
               actor.orgId,
               actor.roomId,
               recreated.taskId,
               nodes.indexOf(targetNode),
               targetNode.deadline_iso ?? null,
               actor.actorType === "human" ? actor.actorId : null,
-            )
-            .run();
+            ),
+          ]);
         }
         reassigned = {
           failed_task_id: failedTaskId,
@@ -1064,7 +1410,13 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
           orgId: actor.orgId,
           actorType: actor.actorType,
           actorId: actor.actorId,
-          idempotencyKey: `w2_dag_reasg_${plan.id}_${failedTaskId}_${chosen.employee_id}_${Date.now()}`,
+          idempotencyKey: await makeDagIdemKey(
+            "w2_dag_reasg",
+            plan.id,
+            failedTaskId,
+            chosen.employee_id,
+            String(Date.now()),
+          ),
           command: "assign",
           taskId: failedTaskId,
           assigneeId: chosen.employee_id,
@@ -1123,6 +1475,23 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       state: string | null;
     }> = [];
 
+    let unblockUserId: string | null =
+      actor.actorType === "human"
+        ? actor.actorId
+        : plan.approved_by && isId(plan.approved_by, "usr")
+          ? plan.approved_by
+          : null;
+    if (!unblockUserId) {
+      const orgOwnerRow = await c.env.DB.prepare(
+        `SELECT created_by_user_id FROM organizations WHERE id = ? AND status = 'active'`,
+      )
+        .bind(actor.orgId)
+        .first<{ created_by_user_id: string }>();
+      if (orgOwnerRow?.created_by_user_id && isId(orgOwnerRow.created_by_user_id, "usr")) {
+        unblockUserId = orgOwnerRow.created_by_user_id;
+      }
+    }
+
     for (const node of nodes) {
       if (!node.task_id) continue;
       const snap = taskStateMap.get(node.task_id);
@@ -1136,19 +1505,13 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
       if (!allDepsCompleted) continue;
 
       let currentState = snap.state;
-      const unblockUserId =
-        actor.actorType === "human"
-          ? actor.actorId
-          : plan.approved_by && isId(plan.approved_by, "usr")
-            ? plan.approved_by
-            : null;
       if (currentState === "BLOCKED" && unblockUserId) {
         const unblocked = await taskStub.manageDag({
           orgId: actor.orgId,
           userId: unblockUserId,
           taskId: node.task_id,
           action: "unblock",
-          idempotencyKey: `w2_dag_unblk_${plan.id}_${node.task_id}`,
+          idempotencyKey: await makeDagIdemKey("w2_dag_unblk", plan.id, node.task_id),
         });
         if (unblocked.reason === "ALLOWED") {
           currentState = "QUEUED";
@@ -1165,7 +1528,12 @@ export function registerW2DagPlannerRoutes(app: ApiApp): void {
           orgId: actor.orgId,
           actorType: actor.actorType,
           actorId: actor.actorId,
-          idempotencyKey: `w2_dag_adv_${plan.id}_${node.task_id}_${node.assignee_id}`,
+          idempotencyKey: await makeDagIdemKey(
+            "w2_dag_adv",
+            plan.id,
+            node.task_id,
+            node.assignee_id,
+          ),
           command: "assign",
           taskId: node.task_id,
           assigneeId: node.assignee_id,

@@ -113,6 +113,40 @@ export async function registerKumiroServiceWorker(): Promise<ServiceWorkerRegist
   }
 }
 
+/**
+ * Waits for `navigator.serviceWorker.ready` bounded by `timeoutMs`, returning `null`
+ * if Service Workers are unavailable, rejected, or fail to activate in time.
+ */
+export async function waitForServiceWorkerReady(
+  timeoutMs = 4000,
+): Promise<ServiceWorkerRegistration | null> {
+  if (
+    typeof window === "undefined" ||
+    typeof navigator === "undefined" ||
+    !("serviceWorker" in navigator)
+  ) {
+    return null;
+  }
+  const readyPromise = navigator.serviceWorker?.ready;
+  if (!readyPromise || typeof readyPromise.then !== "function") {
+    return null;
+  }
+  const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 4000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race<ServiceWorkerRegistration | null>([
+      readyPromise.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), boundedMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export function getOrgPwaStatus(orgId: string): Promise<OrgPwaStatusResponse> {
   return requestJson<OrgPwaStatusResponse>(`/orgs/${encodeURIComponent(orgId)}/pwa/status`);
 }

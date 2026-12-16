@@ -83,8 +83,16 @@ export async function consumeRateLimit(
       : 120;
 
   const candidateIds = [opts.scopeId, ...(opts.aliasScopeIds ?? [])].filter(
-    (v, idx, arr) => v.length > 0 && arr.indexOf(v) === idx,
+    (v, idx, arr) => v.trim().length > 0 && arr.indexOf(v) === idx,
   );
+  if (candidateIds.length === 0) {
+    return {
+      allowed: true,
+      limit: fallbackRpm,
+      remaining: fallbackRpm,
+      retryAfterSeconds: 0,
+    };
+  }
   const placeholders = candidateIds.map(() => "?").join(", ");
   const policiesRes = await db
     .prepare(
@@ -145,8 +153,11 @@ export async function consumeRateLimit(
 
   const hits = event?.hits ?? 1;
   const rpmAllowed = hits <= limit;
+  const hasDistinctBurst = Boolean(policy && burstLimit < limit);
+  const effectiveBurst = hasDistinctBurst ? burstLimit : limit;
+  let burstHits = hits;
   let burstAllowed = true;
-  if (policy && burstLimit < limit) {
+  if (hasDistinctBurst) {
     const burstEvent = await db
       .prepare(
         `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
@@ -159,11 +170,14 @@ export async function consumeRateLimit(
       )
       .bind(burstWindowKey, opts.scopeType, effectiveScopeId, burstLimit, nowIso, burstLimit)
       .first<{ hits: number }>();
-    burstAllowed = (burstEvent?.hits ?? 1) <= burstLimit;
+    burstHits = burstEvent?.hits ?? 1;
+    burstAllowed = burstHits <= burstLimit;
   }
 
   const allowed = rpmAllowed && burstAllowed;
-  const remaining = Math.max(0, limit - hits);
+  const remaining = allowed
+    ? Math.min(Math.max(0, limit - hits), Math.max(0, effectiveBurst - burstHits))
+    : 0;
   const retryAfterSeconds = !rpmAllowed
     ? secondsUntilNextMinute(nowMs)
     : !burstAllowed
@@ -200,6 +214,7 @@ async function resolveAuthenticatedTokenAndOrg(
     const tokenPrefixHash = tokenHash.slice(0, 32);
     const aliases: string[] = [];
     let verifiedOrgId: string | null = null;
+    let matched = false;
 
     if (bearer.startsWith("kmr_bot_") || bearer.startsWith("kmr_at_")) {
       const row = await c.env.DB.prepare(
@@ -208,6 +223,7 @@ async function resolveAuthenticatedTokenAndOrg(
         .bind(tokenHash)
         .first<{ id: string; org_id: string }>();
       if (row) {
+        matched = true;
         aliases.push(row.id);
         if (!candidateOrgId || row.org_id === candidateOrgId) {
           verifiedOrgId = row.org_id;
@@ -215,16 +231,36 @@ async function resolveAuthenticatedTokenAndOrg(
       }
     } else if (/^hum_[0-9a-f]{64}$/.test(bearer)) {
       const row = await c.env.DB.prepare(
-        `SELECT org_id FROM human_sessions WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1`,
+        `SELECT id, org_id FROM human_sessions WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1`,
       )
         .bind(tokenHash)
-        .first<{ org_id: string }>();
-      if (row && (!candidateOrgId || row.org_id === candidateOrgId)) {
-        verifiedOrgId = row.org_id;
+        .first<{ id: string; org_id: string }>();
+      if (row) {
+        matched = true;
+        aliases.push(row.id);
+        if (!candidateOrgId || row.org_id === candidateOrgId) {
+          verifiedOrgId = row.org_id;
+        }
+      }
+    } else if (/^[0-9a-f]{64}$/.test(bearer)) {
+      const row = await c.env.DB.prepare(
+        `SELECT id, org_id FROM runtime_sessions WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1`,
+      )
+        .bind(tokenHash)
+        .first<{ id: string; org_id: string }>();
+      if (row) {
+        matched = true;
+        aliases.push(row.id);
+        if (!candidateOrgId || row.org_id === candidateOrgId) {
+          verifiedOrgId = row.org_id;
+        }
       }
     }
 
-    return { tokenScopeId: tokenPrefixHash, tokenAliases: aliases, verifiedOrgId };
+    if (matched) {
+      return { tokenScopeId: tokenPrefixHash, tokenAliases: aliases, verifiedOrgId };
+    }
+    return { tokenScopeId: null, tokenAliases: [], verifiedOrgId: null };
   }
 
   const cookieSession = extractCookieSessionToken(c.req.header("cookie"));
@@ -258,7 +294,8 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
       !c.env?.DB ||
       c.req.path === "/health" ||
       c.req.path === "/healthz" ||
-      c.req.path.startsWith("/admin/w1/")
+      c.req.path === "/admin" ||
+      c.req.path.startsWith("/admin/")
     ) {
       await next();
       return;
@@ -271,12 +308,14 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
     }> = [];
 
     const rawIp = c.req.header("cf-connecting-ip")?.split(",", 1)[0]?.trim() || "";
-    const ipHash = await sha256Hex(rawIp || "unknown");
-    checks.push({
-      scopeType: "ip",
-      scopeId: ipHash,
-      aliasScopeIds: rawIp ? [rawIp] : [],
-    });
+    if (rawIp.length > 0) {
+      const ipHash = await sha256Hex(rawIp);
+      checks.push({
+        scopeType: "ip",
+        scopeId: ipHash,
+        aliasScopeIds: [rawIp],
+      });
+    }
 
     const requestedOrgId = extractRequestedOrgId(c);
     const resolved = await resolveAuthenticatedTokenAndOrg(c, requestedOrgId);
@@ -299,7 +338,13 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
         aliasScopeIds: check.aliasScopeIds,
         defaultRpm,
       });
-      summaryResult = result;
+      if (
+        !summaryResult ||
+        result.remaining < summaryResult.remaining ||
+        (result.remaining === summaryResult.remaining && result.limit < summaryResult.limit)
+      ) {
+        summaryResult = result;
+      }
       if (!result.allowed) {
         c.header("X-RateLimit-Limit", String(result.limit));
         c.header("X-RateLimit-Remaining", String(result.remaining));
@@ -329,8 +374,21 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
 
 /** Registers W1 rate limit administration routes. */
 export function registerW1RateLimitRoutes(app: ApiApp): void {
-  app.use("/admin/w1/rate-limits", requireUltraFlag("W1_RATE_LIMIT_ENABLED"));
-  app.use("/admin/w1/rate-limits/*", requireUltraFlag("W1_RATE_LIMIT_ENABLED"));
+  const requireAdminGuard: MiddlewareHandler<EnvVars> = async (c, next) => {
+    applyAdminSecurityHeaders(c);
+    const admin = await verifyPlatformAdmin(c);
+    if (!admin) {
+      return c.json(
+        { error: { code: "FORBIDDEN", message: "Access denied.", request_id: c.get("requestId") } },
+        403,
+      );
+    }
+    await next();
+  };
+  const requireRlFlag = requireUltraFlag("W1_RATE_LIMIT_ENABLED");
+
+  app.use("/admin/w1/rate-limits", requireAdminGuard, requireRlFlag);
+  app.use("/admin/w1/rate-limits/*", requireAdminGuard, requireRlFlag);
 
   app.get("/admin/w1/rate-limits", async (c) => {
     applyAdminSecurityHeaders(c);
@@ -465,6 +523,18 @@ export function registerW1RateLimitRoutes(app: ApiApp): void {
           error: {
             code: "INVALID_INPUT",
             message: "burst_limit must be an integer between 1 and 100000.",
+            request_id: c.get("requestId"),
+          },
+        },
+        400,
+      );
+    }
+    if (burstLimit > rpmLimit) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "burst_limit cannot exceed rpm_limit.",
             request_id: c.get("requestId"),
           },
         },

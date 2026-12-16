@@ -250,7 +250,73 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       if (roomId && (await isRoomReadonly(this.env, orgId, roomId, actorId)))
         return deny("NO_PERMISSION", this.policyVersion());
     }
-    return decideAuthorization(this.snapshot(), command);
+    const snap = this.snapshot();
+    if (
+      actorType === "human" &&
+      actorId !== snap.ownerHumanId &&
+      (this.env as unknown as { W7_TEAM_RBAC_V2_ENABLED?: string }).W7_TEAM_RBAC_V2_ENABLED === "1"
+    ) {
+      const w7Row = await this.env.DB.prepare(
+        "SELECT role, room_scope_json FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+      )
+        .bind(orgId, actorId)
+        .first<{ role: string; room_scope_json: string }>()
+        .catch(() => null);
+      if (w7Row?.role === "billing") {
+        return deny("NO_PERMISSION", snap.policyVersion);
+      }
+      if (w7Row?.role === "guest") {
+        const guestAllowedActions = new Set([
+          "room.read",
+          "room.message.send",
+          "task.read",
+          "task.create",
+          "artifact.read",
+          "artifact.comment",
+        ]);
+        if (!guestAllowedActions.has(action)) {
+          return deny("NO_PERMISSION", snap.policyVersion);
+        }
+        let targetRoomId = command.writeRoomId ?? null;
+        if (!targetRoomId && resourceType === "room") {
+          targetRoomId = resourceId;
+        }
+        if (!targetRoomId && resourceType === "task" && resourceId) {
+          targetRoomId =
+            (await this.env.DB.prepare("SELECT room_id FROM tasks WHERE org_id=? AND id=?")
+              .bind(orgId, resourceId)
+              .first<string>("room_id")
+              .catch(() => null)) ?? null;
+        }
+        if (!targetRoomId && resourceType === "artifact" && resourceId) {
+          targetRoomId =
+            (await this.env.DB.prepare("SELECT room_id FROM artifacts WHERE org_id=? AND id=?")
+              .bind(orgId, resourceId)
+              .first<string>("room_id")
+              .catch(() => null)) ?? null;
+        }
+        let roomScope: string[] = [];
+        try {
+          const parsed: unknown = JSON.parse(w7Row.room_scope_json);
+          if (Array.isArray(parsed)) {
+            roomScope = parsed.filter((v): v is string => typeof v === "string");
+          }
+        } catch {
+          roomScope = [];
+        }
+        if (!targetRoomId || !roomScope.includes(targetRoomId)) {
+          return deny("NO_PERMISSION", snap.policyVersion);
+        }
+        const member = snap.humanMembers?.get(actorId);
+        if (!member || member.status !== "active") {
+          return deny("NO_PERMISSION", snap.policyVersion);
+        }
+        const scopedMembers = new Map(snap.humanMembers);
+        scopedMembers.set(actorId, { role: "member", status: "active" });
+        return decideAuthorization({ ...snap, humanMembers: scopedMembers }, command);
+      }
+    }
+    return decideAuthorization(snap, command);
   }
 
   // Trusted RPC bootstrap only; HTTP never accepts a claimed human identity.
@@ -504,6 +570,14 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (!targetRow || targetRow.status !== "active") {
       return deny("NO_PERMISSION", this.policyVersion());
     }
+    const d1TargetRow = await this.env.DB.prepare(
+      `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(command.orgId, command.targetUserId)
+      .first<{ status: string }>();
+    if (d1TargetRow && d1TargetRow.status !== "active") {
+      return deny("NO_PERMISSION", this.policyVersion());
+    }
     const prevOwnerRow =
       this.ctx.storage.sql
         .exec<{ role: string; status: string }>(
@@ -559,6 +633,13 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
          WHERE id = ? AND created_by_user_id = ? AND status = 'active'`,
       ).bind(command.targetUserId, command.orgId, prevOwnerId),
       this.env.DB.prepare(
+        `INSERT INTO oauth_workspace_links (oauth_identity_id, org_id, linked_by_user_id, created_at)
+         SELECT oi.id, ?, ?, ?
+         FROM oauth_identities oi
+         WHERE oi.user_id = ?
+         ON CONFLICT(oauth_identity_id, org_id) DO NOTHING`,
+      ).bind(command.orgId, command.targetUserId, at, command.targetUserId),
+      this.env.DB.prepare(
         `INSERT INTO organization_human_memberships
            (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
          VALUES (?, ?, ?, 'owner', 'active', ?, ?, ?)
@@ -584,6 +665,42 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
            updated_at = excluded.updated_at`,
       ).bind(
         `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        command.orgId,
+        prevOwnerId,
+        command.targetUserId,
+        at,
+        at,
+      ),
+      this.env.DB.prepare(
+        `INSERT INTO w7_org_role_bindings (
+           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
+         ) VALUES (?, ?, ?, 'owner', '[]', ?, 'active', ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           role = 'owner',
+           room_scope_json = '[]',
+           granted_by = excluded.granted_by,
+           status = 'active',
+           updated_at = excluded.updated_at`,
+      ).bind(
+        `w7rb_${crypto.randomUUID().replaceAll("-", "")}`,
+        command.orgId,
+        command.targetUserId,
+        prevOwnerId,
+        at,
+        at,
+      ),
+      this.env.DB.prepare(
+        `INSERT INTO w7_org_role_bindings (
+           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
+         ) VALUES (?, ?, ?, 'admin', '[]', ?, 'active', ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           role = 'admin',
+           room_scope_json = '[]',
+           granted_by = excluded.granted_by,
+           status = 'active',
+           updated_at = excluded.updated_at`,
+      ).bind(
+        `w7rb_${crypto.randomUUID().replaceAll("-", "")}`,
         command.orgId,
         prevOwnerId,
         command.targetUserId,
@@ -666,6 +783,10 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         `UPDATE human_sessions SET revoked_at = ?
          WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       ).bind(at, command.orgId, command.targetUserId),
+      this.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ?
+         WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+      ).bind(at, command.orgId, command.targetUserId),
       // M2: Removing a member immediately revokes all PATs and OAuth tokens they created.
       this.env.DB.prepare(
         `UPDATE gateway_tokens SET revoked_at = ?
@@ -675,9 +796,201 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         `UPDATE mcp_oauth_grants SET status = 'denied'
          WHERE org_id = ? AND created_by_user_id = ? AND status IN ('pending', 'approved')`,
       ).bind(command.orgId, command.targetUserId),
+      this.env.DB.prepare(
+        `UPDATE w7_org_role_bindings
+         SET status = 'revoked', updated_at = ?
+         WHERE org_id = ? AND user_id = ?`,
+      ).bind(at, command.orgId, command.targetUserId),
+      this.env.DB.prepare(
+        `DELETE FROM w7_org_group_members
+         WHERE org_id = ? AND user_id = ?`,
+      ).bind(command.orgId, command.targetUserId),
+      this.env.DB.prepare(
+        `UPDATE w7_ownership_transfers
+         SET status = 'cancelled'
+         WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+      ).bind(command.orgId, command.targetUserId, command.targetUserId),
+      this.env.DB.prepare(
+        `DELETE FROM room_roles
+         WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+      ).bind(command.orgId, command.targetUserId),
       this.policyProjection(command.orgId, applied.version),
     ]);
     return allow(applied.version);
+  }
+
+  async upsertScimProfile(input: {
+    orgId: string;
+    userId: string;
+    userName: string;
+    externalId: string | null;
+  }): Promise<{ ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" }> {
+    if (this.boundary(input.orgId)) {
+      throw new DomainError("FORBIDDEN", "Tenant boundary mismatch.");
+    }
+    const normalizedName = input.userName.trim();
+    const normalizedLower = normalizedName.toLowerCase();
+    const normalizedExternalId =
+      input.externalId !== null && input.externalId.trim().length > 0
+        ? input.externalId.trim()
+        : null;
+
+    const existingByName =
+      this.ctx.storage.sql
+        .exec<{ user_id: string }>(
+          `SELECT user_id FROM w7_scim_profiles WHERE org_id = ? AND user_name_lower = ? LIMIT 1`,
+          input.orgId,
+          normalizedLower,
+        )
+        .toArray()[0] ?? null;
+
+    let staleConflictUserId: string | null = null;
+    if (existingByName && existingByName.user_id !== input.userId) {
+      const [orgOwner, memberRow] = await Promise.all([
+        this.env.DB.prepare(
+          `SELECT created_by_user_id FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
+        )
+          .bind(input.orgId)
+          .first<{ created_by_user_id: string }>(),
+        this.env.DB.prepare(
+          `SELECT status FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
+        )
+          .bind(input.orgId, existingByName.user_id)
+          .first<{ status: string }>(),
+      ]);
+      const isPrimary = orgOwner?.created_by_user_id === existingByName.user_id;
+      const isNonRemoved =
+        (isPrimary && (!memberRow || memberRow.status !== "removed")) ||
+        (memberRow !== null && memberRow.status !== "removed");
+      if (isNonRemoved) {
+        return { ok: false, reason: "USER_NAME_CONFLICT" };
+      }
+      staleConflictUserId = existingByName.user_id;
+    }
+
+    if (!staleConflictUserId && (!existingByName || existingByName.user_id === input.userId)) {
+      const fallbackRows = await this.env.DB.prepare(
+        `SELECT m.user_id
+         FROM organization_human_memberships m
+         JOIN human_users u ON u.id = m.user_id
+         WHERE m.org_id = ? AND m.status != 'removed' AND m.user_id != ? AND lower(u.display_name) = ?`,
+      )
+        .bind(input.orgId, input.userId, normalizedLower)
+        .all<{ user_id: string }>();
+      for (const row of fallbackRows.results ?? []) {
+        const customProfile =
+          this.ctx.storage.sql
+            .exec<{ user_name_lower: string }>(
+              `SELECT user_name_lower FROM w7_scim_profiles WHERE org_id = ? AND user_id = ? LIMIT 1`,
+              input.orgId,
+              row.user_id,
+            )
+            .toArray()[0] ?? null;
+        if (!customProfile || customProfile.user_name_lower === normalizedLower) {
+          return { ok: false, reason: "USER_NAME_CONFLICT" };
+        }
+      }
+    }
+
+    const updatedAt = this.now();
+    this.ctx.storage.transactionSync(() => {
+      if (staleConflictUserId) {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM w7_scim_profiles WHERE org_id = ? AND user_id = ?`,
+          input.orgId,
+          staleConflictUserId,
+        );
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO w7_scim_profiles (org_id, user_id, user_name, user_name_lower, external_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           user_name = excluded.user_name,
+           user_name_lower = excluded.user_name_lower,
+           external_id = excluded.external_id,
+           updated_at = excluded.updated_at`,
+        input.orgId,
+        input.userId,
+        normalizedName,
+        normalizedLower,
+        normalizedExternalId,
+        updatedAt,
+      );
+    });
+    return { ok: true };
+  }
+
+  async listScimProfiles(
+    orgId: string,
+  ): Promise<Array<{ userId: string; userName: string; externalId: string | null }>> {
+    if (this.boundary(orgId)) {
+      return [];
+    }
+    return this.ctx.storage.sql
+      .exec<{ user_id: string; user_name: string; external_id: string | null }>(
+        `SELECT user_id, user_name, external_id FROM w7_scim_profiles WHERE org_id = ?`,
+        orgId,
+      )
+      .toArray()
+      .map((row) => ({
+        userId: row.user_id,
+        userName: row.user_name,
+        externalId: row.external_id,
+      }));
+  }
+
+  async deleteScimProfile(orgId: string, userId: string): Promise<void> {
+    if (this.boundary(orgId)) {
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      `DELETE FROM w7_scim_profiles WHERE org_id = ? AND user_id = ?`,
+      orgId,
+      userId,
+    );
+  }
+
+  async getAuditExportCursor(orgId: string, exportId: string): Promise<number | null> {
+    if (this.boundary(orgId)) {
+      return null;
+    }
+    const row =
+      this.ctx.storage.sql
+        .exec<{ last_seq: number }>(
+          `SELECT last_seq FROM w7_audit_export_cursors WHERE org_id = ? AND export_id = ? LIMIT 1`,
+          orgId,
+          exportId,
+        )
+        .toArray()[0] ?? null;
+    return row ? Number(row.last_seq) : null;
+  }
+
+  async setAuditExportCursor(orgId: string, exportId: string, lastSeq: number): Promise<void> {
+    if (this.boundary(orgId)) {
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO w7_audit_export_cursors (org_id, export_id, last_seq, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(org_id, export_id) DO UPDATE SET
+         last_seq = excluded.last_seq,
+         updated_at = excluded.updated_at`,
+      orgId,
+      exportId,
+      lastSeq,
+      this.now(),
+    );
+  }
+
+  async deleteAuditExportCursor(orgId: string, exportId: string): Promise<void> {
+    if (this.boundary(orgId)) {
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      `DELETE FROM w7_audit_export_cursors WHERE org_id = ? AND export_id = ?`,
+      orgId,
+      exportId,
+    );
   }
 
   private humanRoleOf(snapshot: AuthoritySnapshot, userId: string): HumanWorkspaceRole | null {
@@ -756,6 +1069,90 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       reason: "ALLOWED",
       sessionId: verified.sessionId,
     };
+  }
+
+  // Revokes all active human bearer and cookie sessions and evicts cached authority memberships on org deletion.
+  async revokeAllHumanSessions(orgId: string): Promise<{
+    decision: "ALLOW" | "DENY";
+    reason: string;
+    revoked: number;
+  }> {
+    if (this.boundary(orgId)) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", revoked: 0 };
+    }
+    const at = this.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE human_memberships SET status = 'removed' WHERE status != 'removed'`,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE employees SET status = 'suspended' WHERE status != 'suspended'`,
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE join_codes SET status = 'revoked', revoked_at = ? WHERE status = 'active'`,
+        at,
+      );
+      if (this.isReady()) {
+        const nextVersion = this.policyVersion() + 1;
+        this.ctx.storage.sql.exec(`UPDATE meta SET policy_version = ?`, nextVersion);
+      }
+      this.invalidateSnapshot();
+      this.invalidateControlCache();
+    });
+
+    const pendingAuditRows = await this.env.DB.prepare(
+      `SELECT s.id, s.user_id, s.identity_id, s.auth_source
+       FROM human_sessions s
+       WHERE s.org_id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM human_session_audit a
+           WHERE a.session_id = s.id AND a.action = 'revoked'
+         )
+       LIMIT 500`,
+    )
+      .bind(orgId)
+      .all<{
+        id: string;
+        user_id: string;
+        identity_id: string | null;
+        auth_source: string;
+      }>();
+
+    const stmts: D1PreparedStatement[] = [
+      this.env.DB.prepare(
+        `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+      ).bind(at, orgId),
+      this.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+      ).bind(at, orgId),
+    ];
+    for (const s of pendingAuditRows.results ?? []) {
+      stmts.push(
+        this.env.DB.prepare(
+          `INSERT INTO human_session_audit
+             (id, org_id, session_id, user_id, identity_id, action, method, recorded_at, auth_source)
+           SELECT ?, ?, ?, ?, ?, 'revoked', ?, ?, ?
+           WHERE NOT EXISTS (
+             SELECT 1 FROM human_session_audit
+             WHERE session_id = ? AND action = 'revoked'
+           )`,
+        ).bind(
+          createId("evt"),
+          orgId,
+          s.id,
+          s.user_id,
+          s.identity_id,
+          s.identity_id === null ? "trusted_rpc" : "cloudflare_access",
+          at,
+          s.auth_source || "trusted_rpc",
+          s.id,
+        ),
+      );
+    }
+
+    const batchRes = await this.env.DB.batch(stmts);
+    const revokedCount = (batchRes[0]?.meta?.changes ?? 0) + (batchRes[1]?.meta?.changes ?? 0);
+    return { decision: "ALLOW", reason: "ALLOWED", revoked: revokedCount };
   }
 
   // Socket revalidation after hello. The raw bearer is not stored on the socket.
@@ -1841,6 +2238,23 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         body TEXT,
         created_at_ms INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (actor_id, idempotency_key)
+      )`,
+      `CREATE TABLE IF NOT EXISTS w7_scim_profiles (
+        org_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        user_name TEXT NOT NULL,
+        user_name_lower TEXT NOT NULL,
+        external_id TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (org_id, user_id),
+        UNIQUE (org_id, user_name_lower)
+      )`,
+      `CREATE TABLE IF NOT EXISTS w7_audit_export_cursors (
+        org_id TEXT NOT NULL,
+        export_id TEXT NOT NULL,
+        last_seq INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (org_id, export_id)
       )`,
     ];
     for (const statement of statements) {

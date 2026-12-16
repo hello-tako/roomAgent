@@ -37,6 +37,6 @@ jobs:
           name: v8-playwright-evidence-${{ github.sha }}
           path: |
             apps/web/test-results/v8
-            artifacts/w0
+            artifacts/w*
           if-no-files-found: ignore
           retention-days: 14

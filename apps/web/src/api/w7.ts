@@ -93,7 +93,7 @@ export interface RoleBindingRecord {
   role: RbacRole;
   room_scope: string[];
   granted_by: string;
-  status: "active" | "revoked";
+  status: "active" | "suspended" | "removed" | "revoked";
   created_at: string;
   updated_at: string;
 }
@@ -196,7 +196,7 @@ export interface ReferralAttributionRecord {
 }
 
 export function isW7FeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && (err.code === "FEATURE_DISABLED" || err.status === 404);
+  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
 }
 
 function orgPath(orgId: string, suffix: string): string {
@@ -311,6 +311,10 @@ function normalizeSubscription(
   };
 }
 
+function formatUsdFromCents(cents: number): string {
+  return cents % 100 === 0 ? String(cents / 100) : (cents / 100).toFixed(2);
+}
+
 function extractExtendedPlans(res: Record<string, unknown>): BillingV2ExtendedPlan[] {
   if (Array.isArray(res.extended_plans)) {
     return res.extended_plans as BillingV2ExtendedPlan[];
@@ -324,10 +328,16 @@ function extractExtendedPlans(res: Record<string, unknown>): BillingV2ExtendedPl
       }))
       .filter(({ code }) => code === "business" || code === "enterprise")
       .map(({ raw: p, code }) => {
-        const monthlyUsd =
-          typeof p.monthly_cents === "number" ? Math.round(p.monthly_cents / 100) : null;
-        const yearlyUsd =
-          typeof p.yearly_cents === "number" ? Math.round(p.yearly_cents / 100) : null;
+        const monthlyCents =
+          typeof p.monthly_cents === "number" && Number.isFinite(p.monthly_cents)
+            ? p.monthly_cents
+            : null;
+        const yearlyCents =
+          typeof p.yearly_cents === "number" && Number.isFinite(p.yearly_cents)
+            ? p.yearly_cents
+            : null;
+        const monthlyUsd = monthlyCents !== null ? Number((monthlyCents / 100).toFixed(2)) : null;
+        const yearlyUsd = yearlyCents !== null ? Number((yearlyCents / 100).toFixed(2)) : null;
         return {
           code,
           name:
@@ -337,9 +347,11 @@ function extractExtendedPlans(res: Record<string, unknown>): BillingV2ExtendedPl
           price_label:
             typeof p.price_label === "string"
               ? p.price_label
-              : monthlyUsd !== null && monthlyUsd > 0
-                ? `$${monthlyUsd}/seat/mo`
-                : "Custom",
+              : monthlyCents !== null && monthlyCents > 0
+                ? `$${formatUsdFromCents(monthlyCents)}/seat/mo`
+                : yearlyCents !== null && yearlyCents > 0
+                  ? `$${formatUsdFromCents(yearlyCents)}/seat/yr`
+                  : "Custom",
         };
       });
   }
@@ -396,6 +408,7 @@ export async function changeBillingV2Plan(
     plan_code: BillingV2PlanCode;
     billing_interval: BillingV2Interval;
     seat_quantity: number;
+    action?: "activate" | "change_plan";
   },
 ): Promise<BillingV2Summary> {
   const seatQuantity =
@@ -411,7 +424,7 @@ export async function changeBillingV2Plan(
       plan_code: input.plan_code,
       billing_interval: input.billing_interval,
       seat_quantity: seatQuantity,
-      action: "change_plan",
+      action: input.action ?? "change_plan",
     },
     idempotencyKey: makeIdempotencyKey("w7plan"),
   });
@@ -485,6 +498,13 @@ function normalizeGroup(orgId: string, r: Record<string, unknown>): OrgGroupReco
   };
 }
 
+function normalizeBindingStatus(raw: unknown): RoleBindingRecord["status"] {
+  if (raw === "suspended" || raw === "removed" || raw === "revoked") {
+    return raw;
+  }
+  return "active";
+}
+
 export async function getTeamV2Snapshot(orgId: string): Promise<{
   bindings: RoleBindingRecord[];
   groups: OrgGroupRecord[];
@@ -513,7 +533,7 @@ export async function getTeamV2Snapshot(orgId: string): Promise<{
         : "member",
     room_scope: parseJsonStringArray(r.room_scope ?? r.room_scope_json),
     granted_by: String(r.granted_by ?? ""),
-    status: r.status === "revoked" ? "revoked" : "active",
+    status: normalizeBindingStatus(r.status),
     created_at: String(r.created_at ?? ""),
     updated_at: String(r.updated_at ?? ""),
   }));
@@ -545,7 +565,7 @@ export async function assignRbacRole(
     role: input.role,
     room_scope: parseJsonStringArray(r.room_scope ?? r.room_scope_json ?? input.room_scope),
     granted_by: String(r.granted_by ?? ""),
-    status: "active",
+    status: normalizeBindingStatus(r.status),
     created_at: String(r.created_at ?? ""),
     updated_at: String(r.updated_at ?? ""),
   };
@@ -580,6 +600,34 @@ export async function addOrgGroupMember(
     },
   );
   return res.group ? normalizeGroup(orgId, res.group) : null;
+}
+
+export async function removeGroupMember(
+  orgId: string,
+  groupId: string,
+  userId: string,
+): Promise<{ ok: boolean; group_id: string; user_id: string; removed: boolean }> {
+  const res = await requestJson<{
+    ok?: boolean;
+    group_id?: string;
+    user_id?: string;
+    removed?: boolean;
+  } | null>(
+    orgPath(
+      orgId,
+      `/team/v2/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+    ),
+    {
+      method: "DELETE",
+      idempotencyKey: makeIdempotencyKey("w7grprm"),
+    },
+  );
+  return {
+    ok: res?.ok ?? true,
+    group_id: res?.group_id ?? groupId,
+    user_id: res?.user_id ?? userId,
+    removed: res?.removed ?? true,
+  };
 }
 
 export async function initiateOwnershipTransfer(
@@ -625,6 +673,20 @@ export async function acceptOwnershipTransfer(
       method: "POST",
       body: { transfer_token: transferToken },
       idempotencyKey: makeIdempotencyKey("w7xacc"),
+    },
+  );
+}
+
+export async function cancelOwnershipTransfer(
+  orgId: string,
+  transferId: string,
+): Promise<{ transfer_id?: string; status?: string; transfer?: OwnershipTransferRecord }> {
+  return requestJson<{ transfer_id?: string; status?: string; transfer?: OwnershipTransferRecord }>(
+    orgPath(orgId, `/team/v2/ownership-transfer/${encodeURIComponent(transferId)}/cancel`),
+    {
+      method: "POST",
+      body: {},
+      idempotencyKey: makeIdempotencyKey("w7xcnl"),
     },
   );
 }
@@ -707,6 +769,24 @@ export async function issueScimToken(
   };
 }
 
+export async function revokeScimToken(
+  orgId: string,
+  tokenId: string,
+): Promise<{ ok: boolean; id: string; status: "revoked" }> {
+  const res = await requestJson<{ ok?: boolean; id?: string; status?: string } | null>(
+    orgPath(orgId, `/enterprise/scim/tokens/${encodeURIComponent(tokenId)}`),
+    {
+      method: "DELETE",
+      idempotencyKey: makeIdempotencyKey("w7scimrev"),
+    },
+  );
+  return {
+    ok: res?.ok ?? true,
+    id: res?.id ?? tokenId,
+    status: "revoked",
+  };
+}
+
 export async function listAuditExports(orgId: string): Promise<ScheduledAuditExportRecord[]> {
   const res = await requestJson<{
     schedules?: ScheduledAuditExportRecord[];
@@ -756,6 +836,51 @@ export async function runAuditExport(
     id: res.export_id ?? exportId,
     last_row_count: typeof res.row_count === "number" ? res.row_count : 0,
     last_exported_at: res.last_exported_at ?? null,
+  };
+}
+
+export async function updateAuditExport(
+  orgId: string,
+  exportId: string,
+  input: { status: "active" | "paused"; cadence?: AuditExportCadence },
+): Promise<{ id: string; status: "active" | "paused"; schedule?: ScheduledAuditExportRecord }> {
+  const res = await requestJson<{
+    schedule?: ScheduledAuditExportRecord;
+    export_schedule?: ScheduledAuditExportRecord;
+    id?: string;
+    status?: string;
+  } | null>(orgPath(orgId, `/enterprise/audit-exports/${encodeURIComponent(exportId)}`), {
+    method: "PATCH",
+    body: input,
+    idempotencyKey: makeIdempotencyKey("w7audupd"),
+  });
+  const sched = res?.schedule ?? res?.export_schedule;
+  return {
+    id: sched?.id ?? res?.id ?? exportId,
+    status:
+      sched?.status === "paused" || res?.status === "paused"
+        ? "paused"
+        : sched?.status === "active" || res?.status === "active"
+          ? "active"
+          : input.status,
+    schedule: sched,
+  };
+}
+
+export async function deleteAuditExport(
+  orgId: string,
+  exportId: string,
+): Promise<{ ok: boolean; id: string }> {
+  const res = await requestJson<{ ok?: boolean; id?: string } | null>(
+    orgPath(orgId, `/enterprise/audit-exports/${encodeURIComponent(exportId)}`),
+    {
+      method: "DELETE",
+      idempotencyKey: makeIdempotencyKey("w7auddel"),
+    },
+  );
+  return {
+    ok: res?.ok ?? true,
+    id: res?.id ?? exportId,
   };
 }
 
@@ -822,14 +947,17 @@ export async function submitEnterpriseContactSales(input: {
 export async function listReferrals(orgId: string): Promise<{
   codes: ReferralCodeRecord[];
   attributions: ReferralAttributionRecord[];
+  referred_by?: ReferralAttributionRecord | null;
 }> {
   const res = await requestJson<{
     codes?: ReferralCodeRecord[];
     attributions?: ReferralAttributionRecord[];
+    referred_by?: ReferralAttributionRecord | null;
   }>(orgPath(orgId, "/referrals"));
   return {
     codes: res.codes ?? [],
     attributions: res.attributions ?? [],
+    referred_by: res.referred_by ?? null,
   };
 }
 
@@ -843,4 +971,29 @@ export async function createReferralCode(
     idempotencyKey: makeIdempotencyKey("w7ref"),
   });
   return res.code;
+}
+
+export async function attributeReferralCode(
+  orgId: string,
+  code: string,
+): Promise<ReferralAttributionRecord> {
+  const normalized = code.trim().toUpperCase();
+  const res = await requestJson<
+    { attribution?: ReferralAttributionRecord } & Partial<ReferralAttributionRecord>
+  >(orgPath(orgId, "/referrals/attribute"), {
+    method: "POST",
+    body: { code: normalized },
+    idempotencyKey: makeIdempotencyKey("w7refattr"),
+  });
+  if (res.attribution) return res.attribution;
+  return {
+    id: String(res.id ?? ""),
+    code: String(res.code ?? normalized),
+    referred_org_id: String(res.referred_org_id ?? orgId),
+    stage: res.stage === "paid" || res.stage === "activated" ? res.stage : "signed_up",
+    reward_note: String(res.reward_note ?? ""),
+    payout_status: "recorded_only",
+    created_at: String(res.created_at ?? new Date().toISOString()),
+    updated_at: String(res.updated_at ?? new Date().toISOString()),
+  };
 }

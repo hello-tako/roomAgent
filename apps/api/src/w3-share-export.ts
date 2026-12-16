@@ -5,6 +5,24 @@ import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
+import * as w7MeteringBilling from "./w7-metering-billing";
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type Ctx = Context<EnvVars>;
@@ -19,6 +37,9 @@ const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 256;
 const SHARE_PW_MAX_ATTEMPTS = 5;
 const SHARE_PW_WINDOW_MS = 300_000;
+const SHARE_PBKDF2_ITERATIONS = 100_000;
+const SHARE_PBKDF2_BITS = 256;
+const MAX_OPTIONAL_JSON_BYTES = 4096;
 const PDF_WRAP_COLS = 84;
 const PDF_LINES_PER_PAGE = 48;
 
@@ -105,6 +126,7 @@ export interface ArtifactMarkdownInput {
   review_status: string;
   version: number;
   updated_at: string;
+  doc_id?: string | null;
   content?: Record<string, unknown>;
   content_json?: string;
   plain_text?: string | null;
@@ -151,20 +173,163 @@ export function crc32(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function sanitizePdfAscii(raw: string): string {
-  const normalized = raw.replaceAll("\r\n", "\n").replaceAll("\r", "\n").replaceAll("\t", "  ");
+const WINANSI_SPECIAL_MAP = new Map<number, number>([
+  [0x20ac, 0x80], // €
+  [0x201a, 0x82], // ‚
+  [0x0192, 0x83], // ƒ
+  [0x201e, 0x84], // „
+  [0x2026, 0x85], // …
+  [0x2020, 0x86], // †
+  [0x2021, 0x87], // ‡
+  [0x02c6, 0x88], // ˆ
+  [0x2030, 0x89], // ‰
+  [0x0160, 0x8a], // Š
+  [0x2039, 0x8b], // ‹
+  [0x0152, 0x8c], // Œ
+  [0x017d, 0x8e], // Ž
+  [0x2018, 0x91], // ‘
+  [0x2019, 0x92], // ’
+  [0x201c, 0x93], // “
+  [0x201d, 0x94], // ”
+  [0x2022, 0x95], // •
+  [0x2013, 0x96], // –
+  [0x2014, 0x97], // —
+  [0x02dc, 0x98], // ˜
+  [0x2122, 0x99], // ™
+  [0x0161, 0x9a], // š
+  [0x203a, 0x9b], // ›
+  [0x0153, 0x9c], // œ
+  [0x017e, 0x9e], // ž
+  [0x0178, 0x9f], // Ÿ
+]);
+
+const LATIN_TRANSLIT_MAP: Readonly<Record<string, string>> = {
+  Đ: "D",
+  đ: "d",
+  Ł: "L",
+  ł: "l",
+  Ħ: "H",
+  ħ: "h",
+  Ŧ: "T",
+  ŧ: "t",
+  Ŋ: "NG",
+  ŋ: "ng",
+  ı: "i",
+  ȷ: "j",
+  ĸ: "k",
+  ſ: "s",
+  ʼ: "'",
+  "‐": "-",
+  "‑": "-",
+  "‒": "-",
+  "−": "-",
+  "→": "->",
+  "←": "<-",
+  "↔": "<->",
+  "⇒": "=>",
+  "≤": "<=",
+  "≥": ">=",
+  "≠": "!=",
+};
+
+function isCombiningMarkCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  );
+}
+
+function stripZeroWidthChars(value: string): string {
   let out = "";
-  for (const ch of normalized) {
-    const code = ch.charCodeAt(0);
-    if (ch === "\n" || (code >= 0x20 && code <= 0x7e)) {
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    if ((cp >= 0x200b && cp <= 0x200d) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0xfeff) {
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function stripCombiningMarks(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    if (!isCombiningMarkCodePoint(ch.codePointAt(0)!)) {
       out += ch;
     }
   }
   return out;
 }
 
-function wrapAsciiText(raw: string, maxCols = PDF_WRAP_COLS): string[] {
-  const clean = sanitizePdfAscii(raw);
+function toWinAnsiByte(cp: number): number | null {
+  if (cp >= 0x20 && cp <= 0x7e) return cp;
+  if (cp >= 0xa0 && cp <= 0xff) return cp;
+  return WINANSI_SPECIAL_MAP.get(cp) ?? null;
+}
+
+function normalizePdfWinAnsiText(raw: string): string {
+  const normalized = stripZeroWidthChars(
+    raw.replaceAll("\r\n", "\n").replaceAll("\r", "\n").replaceAll("\t", "  "),
+  ).normalize("NFC");
+  let out = "";
+  for (const ch of normalized) {
+    if (ch === "\n") {
+      out += "\n";
+      continue;
+    }
+    const cp = ch.codePointAt(0)!;
+    if (cp < 0x20 || cp === 0x7f) {
+      continue;
+    }
+    if (cp <= 0xffff && toWinAnsiByte(cp) !== null) {
+      out += ch;
+      continue;
+    }
+    if (isCombiningMarkCodePoint(cp)) {
+      continue;
+    }
+    if ((cp >= 0x2000 && cp <= 0x200a) || cp === 0x202f || cp === 0x205f || cp === 0x3000) {
+      out += " ";
+      continue;
+    }
+    const directTranslit = LATIN_TRANSLIT_MAP[ch];
+    if (directTranslit !== undefined) {
+      out += directTranslit;
+      continue;
+    }
+    const decomposed = stripCombiningMarks(ch.normalize("NFD"));
+    if (decomposed.length > 0 && decomposed !== ch) {
+      let mapped = "";
+      let allSupported = true;
+      for (const baseCh of decomposed) {
+        const baseTranslit = LATIN_TRANSLIT_MAP[baseCh];
+        if (baseTranslit !== undefined) {
+          mapped += baseTranslit;
+          continue;
+        }
+        const baseCp = baseCh.codePointAt(0)!;
+        if (baseCp <= 0xffff && toWinAnsiByte(baseCp) !== null) {
+          mapped += baseCh;
+        } else {
+          allSupported = false;
+          break;
+        }
+      }
+      if (allSupported && mapped.length > 0) {
+        out += mapped;
+        continue;
+      }
+    }
+    out += `[U+${cp.toString(16).toUpperCase().padStart(4, "0")}]`;
+  }
+  return out;
+}
+
+function wrapPdfText(raw: string, maxCols = PDF_WRAP_COLS): string[] {
+  const clean = normalizePdfWinAnsiText(raw);
   const rawLines = clean.split("\n");
   const wrapped: string[] = [];
 
@@ -190,8 +355,26 @@ function wrapAsciiText(raw: string, maxCols = PDF_WRAP_COLS): string[] {
   return wrapped;
 }
 
-function escapePdfLiteral(line: string): string {
-  return line.replaceAll("\\", "\\\\").replaceAll("(", "\\(").replaceAll(")", "\\)");
+function escapePdfWinAnsiLiteral(line: string): string {
+  let out = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const cp = line.charCodeAt(i);
+    if (cp === 0x5c) {
+      out += "\\\\";
+    } else if (cp === 0x28) {
+      out += "\\(";
+    } else if (cp === 0x29) {
+      out += "\\)";
+    } else if (cp >= 0x20 && cp <= 0x7e) {
+      out += line[i]!;
+    } else {
+      const winByte = toWinAnsiByte(cp);
+      if (winByte !== null) {
+        out += `\\${winByte.toString(8).padStart(3, "0")}`;
+      }
+    }
+  }
+  return out;
 }
 
 function buildPdfPageStream(lines: readonly string[]): string {
@@ -199,10 +382,10 @@ function buildPdfPageStream(lines: readonly string[]): string {
   if (lines.length === 0) {
     commands.push("() Tj");
   } else {
-    commands.push(`(${escapePdfLiteral(lines[0]!)}) Tj`);
+    commands.push(`(${escapePdfWinAnsiLiteral(lines[0]!)}) Tj`);
     for (let i = 1; i < lines.length; i += 1) {
       commands.push("T*");
-      commands.push(`(${escapePdfLiteral(lines[i]!)}) Tj`);
+      commands.push(`(${escapePdfWinAnsiLiteral(lines[i]!)}) Tj`);
     }
   }
   commands.push("ET");
@@ -211,21 +394,21 @@ function buildPdfPageStream(lines: readonly string[]): string {
 
 /**
  * Builds a deterministic, standards-compliant `%PDF-1.4` binary using Helvetica Type1 font
- * and exact byte-offset 20-char zero-padded `xref` entries.
+ * (`/WinAnsiEncoding`) and exact byte-offset 20-char zero-padded `xref` entries.
  */
 export function buildDeterministicPdf(input: DeterministicPdfInput): Uint8Array {
   const headerLines = [
-    ...wrapAsciiText(input.title || "Untitled Artifact"),
-    ...wrapAsciiText(`Kind: ${input.kind} | Status: ${input.status} | Version: v${input.version}`),
+    ...wrapPdfText(input.title || "Untitled Artifact"),
+    ...wrapPdfText(`Kind: ${input.kind} | Status: ${input.status} | Version: v${input.version}`),
     "------------------------------------------------------------------------------------",
     "",
   ];
-  const bodyLines = wrapAsciiText(input.bodyText || "(empty)");
+  const bodyLines = wrapPdfText(input.bodyText || "(empty)");
   const commentLines: string[] = [];
   if (input.comments && input.comments.length > 0) {
     commentLines.push("", `Comments (${input.comments.length}):`);
     for (const comment of input.comments) {
-      commentLines.push(...wrapAsciiText(`- [${comment.anchor_ref}] ${comment.body}`));
+      commentLines.push(...wrapPdfText(`- [${comment.anchor_ref}] ${comment.body}`));
     }
   }
 
@@ -259,7 +442,10 @@ export function buildDeterministicPdf(input: DeterministicPdfInput): Uint8Array 
     2,
     `<< /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pages.length} >>`,
   );
-  bodies.set(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+  bodies.set(
+    4,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+  );
 
   for (let p = 0; p < pages.length; p += 1) {
     const pageId = pageObjIds[p]!;
@@ -413,15 +599,45 @@ function formatCanvasMarkdown(content: Record<string, unknown>): string {
   return lines.join("\n");
 }
 
+function escapeMarkdownTableCell(raw: unknown): string {
+  return String(raw ?? "")
+    .replaceAll("\r\n", " ")
+    .replaceAll("\r", " ")
+    .replaceAll("\n", " ")
+    .replaceAll("|", "\\|");
+}
+
+function parseSheetCellCoord(ref: string): { row: number; col: number } | null {
+  const match = /^([A-Za-z]+)(\d+)$/.exec(ref.trim());
+  if (!match) return null;
+  const colLetters = match[1]!.toUpperCase();
+  const row = Number.parseInt(match[2]!, 10);
+  if (!Number.isSafeInteger(row) || row < 1) return null;
+  let col = 0;
+  for (let i = 0; i < colLetters.length; i += 1) {
+    col = col * 26 + (colLetters.charCodeAt(i) - 64);
+  }
+  return { row, col };
+}
+
+function compareSheetCellRefs(a: string, b: string): number {
+  const coordA = parseSheetCellCoord(a);
+  const coordB = parseSheetCellCoord(b);
+  if (coordA && coordB) {
+    if (coordA.row !== coordB.row) return coordA.row - coordB.row;
+    if (coordA.col !== coordB.col) return coordA.col - coordB.col;
+    return a.localeCompare(b);
+  }
+  if (coordA) return -1;
+  if (coordB) return 1;
+  return a.localeCompare(b);
+}
+
 function formatSheetMarkdown(content: Record<string, unknown>): string {
   const rows = Array.isArray(content.rows) ? content.rows : [];
   if (rows.length > 0 && Array.isArray(rows[0])) {
     const tableRows = rows.map((row) =>
-      (Array.isArray(row) ? row : [row]).map((cell) =>
-        String(cell ?? "")
-          .replaceAll("|", "\\|")
-          .replaceAll("\n", " "),
-      ),
+      (Array.isArray(row) ? row : [row]).map((cell) => escapeMarkdownTableCell(cell)),
     );
     const colCount = Math.max(...tableRows.map((r) => r.length), 1);
     const padRow = (r: string[]) => {
@@ -435,19 +651,38 @@ function formatSheetMarkdown(content: Record<string, unknown>): string {
     return [header, sep, ...body].join("\n");
   }
 
-  const cells =
+  const computedCells =
+    content.computed_cells &&
+    typeof content.computed_cells === "object" &&
+    !Array.isArray(content.computed_cells)
+      ? (content.computed_cells as Record<string, unknown>)
+      : null;
+  const rawCells =
     content.cells && typeof content.cells === "object" && !Array.isArray(content.cells)
       ? (content.cells as Record<string, unknown>)
       : null;
-  if (cells && Object.keys(cells).length > 0) {
-    const entries = Object.entries(cells).sort(([a], [b]) => a.localeCompare(b));
+
+  const refSet = new Set<string>([
+    ...Object.keys(computedCells ?? {}),
+    ...Object.keys(rawCells ?? {}),
+  ]);
+  if (refSet.size > 0) {
+    const sortedRefs = [...refSet].sort(compareSheetCellRefs);
     const lines = ["| Cell | Value |", "| --- | --- |"];
-    for (const [ref, rawVal] of entries) {
+    for (const ref of sortedRefs) {
+      const hasComputed =
+        computedCells !== null &&
+        Object.prototype.hasOwnProperty.call(computedCells, ref) &&
+        computedCells[ref] !== undefined;
+      const rawVal = hasComputed ? computedCells[ref] : rawCells?.[ref];
       const val =
-        rawVal && typeof rawVal === "object" && "value" in (rawVal as Record<string, unknown>)
+        rawVal &&
+        typeof rawVal === "object" &&
+        !Array.isArray(rawVal) &&
+        "value" in (rawVal as Record<string, unknown>)
           ? (rawVal as Record<string, unknown>).value
           : rawVal;
-      lines.push(`| ${ref} | ${String(val ?? "").replaceAll("|", "\\|")} |`);
+      lines.push(`| ${escapeMarkdownTableCell(ref)} | ${escapeMarkdownTableCell(val)} |`);
     }
     return lines.join("\n");
   }
@@ -507,14 +742,15 @@ function formatArtifactBodyByKind(input: ArtifactMarkdownInput): string {
   const content = parseContentObj(input);
   switch (input.kind) {
     case "doc": {
-      const text =
-        content.markdown ??
-        content.text ??
-        content.body ??
-        content.content ??
-        input.plain_text ??
-        "";
-      return typeof text === "string" ? text : JSON.stringify(content, null, 2);
+      const candidates = input.doc_id
+        ? [input.plain_text, content.markdown, content.text, content.body, content.content]
+        : [content.markdown, content.text, content.body, content.content, input.plain_text];
+      for (const candidate of candidates) {
+        if (typeof candidate === "string" && candidate.length > 0) {
+          return candidate;
+        }
+      }
+      return "";
     }
     case "code":
       return formatCodeMarkdown(content, input.linked_pr_url);
@@ -676,7 +912,7 @@ export function buildDeterministicZip(
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 410 | 429,
+  status: 400 | 401 | 403 | 404 | 410 | 413 | 429,
   code: string,
   message: string,
 ): Response {
@@ -685,19 +921,194 @@ function jsonErr(
 
 async function readOptionalJsonObj(
   c: Ctx,
-): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false }> {
-  const raw = await c.req.text();
+  maxBytes = MAX_OPTIONAL_JSON_BYTES,
+): Promise<
+  { ok: true; value: Record<string, unknown> } | { ok: false; reason: "too_large" | "invalid_json" }
+> {
+  const contentLength = c.req.header("content-length");
+  if (contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, reason: "too_large" };
+    }
+  }
+
+  const stream = c.req.raw.body;
+  if (!stream) {
+    return { ok: true, value: {} };
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, reason: "too_large" };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return { ok: true, value: {} };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const raw = new TextDecoder().decode(merged);
   if (!raw.trim()) {
     return { ok: true, value: {} };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false };
+      return { ok: false, reason: "invalid_json" };
     }
     return { ok: true, value: parsed as Record<string, unknown> };
   } catch {
-    return { ok: false };
+    return { ok: false, reason: "invalid_json" };
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function pbkdf2Sha256Hex(
+  password: string,
+  salt: string,
+  iterations: number,
+): Promise<string> {
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      hash: "SHA-256",
+      salt: encoder.encode(salt),
+      iterations,
+    },
+    keyMaterial,
+    SHARE_PBKDF2_BITS,
+  );
+  return bytesToHex(new Uint8Array(derived));
+}
+
+/** Derives a PBKDF2-SHA256 (`100_000` iterations, 256-bit) share password hash formatted as `pbkdf2$100000$<hex>`. */
+export async function hashSharePassword(password: string, salt: string): Promise<string> {
+  const hex = await pbkdf2Sha256Hex(password, salt, SHARE_PBKDF2_ITERATIONS);
+  return `pbkdf2$${SHARE_PBKDF2_ITERATIONS}$${hex}`;
+}
+
+function constantTimeEqualAscii(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0 && sameSecret(a, b);
+}
+
+/** Verifies `pbkdf2$<iterations>$<hex>` hashes and legacy 64-hex `sha256("${salt}:${password}")` hashes in constant time. */
+export async function verifySharePassword(
+  suppliedPassword: string,
+  salt: string | null,
+  storedHash: string,
+): Promise<boolean> {
+  if (suppliedPassword.length > MAX_PASSWORD_LEN) {
+    return false;
+  }
+  const effectiveSalt = salt ?? "";
+  if (storedHash.startsWith("pbkdf2$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 3 || parts[0] !== "pbkdf2") return false;
+    const iterations = Number(parts[1]);
+    const expectedHex = (parts[2] ?? "").toLowerCase();
+    if (
+      !Number.isSafeInteger(iterations) ||
+      iterations < 1 ||
+      iterations > SHARE_PBKDF2_ITERATIONS ||
+      !/^[0-9a-f]{64}$/.test(expectedHex)
+    ) {
+      return false;
+    }
+    const candidateHex = await pbkdf2Sha256Hex(suppliedPassword, effectiveSalt, iterations);
+    return constantTimeEqualAscii(candidateHex, expectedHex);
+  }
+
+  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+    const candidateHex = await sha256Hex(`${effectiveSalt}:${suppliedPassword}`);
+    return constantTimeEqualAscii(candidateHex, storedHash.toLowerCase());
+  }
+
+  return false;
+}
+
+function extractClientIp(c: Ctx): string | null {
+  const cfIp = c.req.header("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  const xff = c.req.header("x-forwarded-for");
+  if (xff) {
+    const first = xff.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = c.req.header("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  return null;
+}
+
+function mediaExtensionForMime(mimeType: string | null | undefined): string {
+  const normalized = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  switch (normalized) {
+    case "image/png":
+      return "png";
+    case "image/jpeg":
+      return "jpg";
+    case "image/webp":
+      return "webp";
+    case "image/gif":
+      return "gif";
+    case "application/pdf":
+      return "pdf";
+    case "audio/mpeg":
+      return "mp3";
+    case "audio/wav":
+      return "wav";
+    case "audio/ogg":
+      return "ogg";
+    case "video/mp4":
+      return "mp4";
+    case "video/webm":
+      return "webm";
+    case "text/plain":
+      return "txt";
+    case "application/json":
+      return "json";
+    default:
+      return "bin";
   }
 }
 
@@ -750,12 +1161,18 @@ async function loadArtifactBundle(
     .prepare(
       `SELECT a.*, d.plain_text AS plain_text
        FROM w3_rich_artifacts a
-       LEFT JOIN w3_collab_documents d ON d.id = a.doc_id AND d.org_id = a.org_id
+       LEFT JOIN w3_collab_documents d
+         ON d.id = a.doc_id
+        AND d.org_id = a.org_id
+        AND d.room_id = a.room_id
        WHERE a.org_id = ? AND a.room_id = ? AND a.id = ?`,
     )
     .bind(orgId, roomId, artifactId)
     .first<RichArtifactRow>();
   if (!artifact) return null;
+  if (typeof artifact.plain_text === "string") {
+    artifact.plain_text = redactSecrets(artifact.plain_text);
+  }
 
   const commentsRes = await db
     .prepare(
@@ -786,7 +1203,8 @@ async function loadArtifactBundle(
   };
 }
 
-function buildExportResponse(
+async function buildExportResponse(
+  env: Env,
   format: string,
   bundle: {
     artifact: RichArtifactRow;
@@ -794,7 +1212,7 @@ function buildExportResponse(
     reviews: ArtifactReviewRow[];
   },
   sanitizePublic: boolean,
-): Response | null {
+): Promise<Response | null> {
   if (format !== "pdf" && format !== "md" && format !== "zip") {
     return null;
   }
@@ -804,6 +1222,8 @@ function buildExportResponse(
     unknown
   >;
   const safeTitle = redactSecrets(artifact.title);
+  const safePlainText =
+    typeof artifact.plain_text === "string" ? redactSecrets(artifact.plain_text) : null;
   const safeComments = comments.map((cmt) => ({
     anchor_kind: cmt.anchor_kind,
     anchor_ref: cmt.anchor_ref,
@@ -828,8 +1248,9 @@ function buildExportResponse(
     review_status: artifact.review_status,
     version: artifact.current_version,
     updated_at: artifact.updated_at,
+    doc_id: artifact.doc_id,
     content: parsedContent,
-    plain_text: artifact.plain_text ? redactSecrets(artifact.plain_text) : null,
+    plain_text: safePlainText,
     linked_pr_url: artifact.linked_pr_url,
     mime_type: artifact.mime_type,
     byte_size: artifact.byte_size,
@@ -845,8 +1266,9 @@ function buildExportResponse(
     review_status: artifact.review_status,
     version: artifact.current_version,
     updated_at: artifact.updated_at,
+    doc_id: artifact.doc_id,
     content: parsedContent,
-    plain_text: artifact.plain_text ? redactSecrets(artifact.plain_text) : null,
+    plain_text: safePlainText,
     linked_pr_url: artifact.linked_pr_url,
     mime_type: artifact.mime_type,
     byte_size: artifact.byte_size,
@@ -888,6 +1310,18 @@ function buildExportResponse(
     });
   }
 
+  let mediaZipEntry: { name: string; data: Uint8Array } | null = null;
+  if (artifact.kind === "media" && artifact.r2_key) {
+    const r2Obj = await env.ARTIFACTS.get(artifact.r2_key);
+    if (r2Obj) {
+      const ext = mediaExtensionForMime(artifact.mime_type ?? r2Obj.httpMetadata?.contentType);
+      mediaZipEntry = {
+        name: `media/${baseName}.${ext}`,
+        data: new Uint8Array(await r2Obj.arrayBuffer()),
+      };
+    }
+  }
+
   const metadata = sanitizePublic
     ? {
         id: artifact.id,
@@ -899,6 +1333,7 @@ function buildExportResponse(
         mime_type: artifact.mime_type,
         byte_size: artifact.byte_size,
         sha256: artifact.sha256,
+        ...(mediaZipEntry ? { media_file: mediaZipEntry.name } : {}),
         updated_at: artifact.updated_at,
         comment_count: safeComments.length,
       }
@@ -908,22 +1343,29 @@ function buildExportResponse(
         room_id: artifact.room_id,
         kind: artifact.kind,
         title: safeTitle,
+        doc_id: artifact.doc_id,
         review_status: artifact.review_status,
         current_version: artifact.current_version,
         linked_pr_url: artifact.linked_pr_url,
         mime_type: artifact.mime_type,
         byte_size: artifact.byte_size,
         sha256: artifact.sha256,
+        ...(mediaZipEntry ? { media_file: mediaZipEntry.name } : {}),
         updated_at: artifact.updated_at,
         comment_count: safeComments.length,
         review_count: safeReviews.length,
       };
 
-  const zipBytes = buildDeterministicZip([
+  const zipEntries: Array<{ name: string; data: Uint8Array }> = [
     { name: "artifact.md", data: encoder.encode(mdText) },
     { name: "artifact.pdf", data: pdfBytes },
     { name: "metadata.json", data: encoder.encode(`${JSON.stringify(metadata, null, 2)}\n`) },
-  ]);
+  ];
+  if (mediaZipEntry) {
+    zipEntries.push(mediaZipEntry);
+  }
+
+  const zipBytes = buildDeterministicZip(zipEntries);
 
   return new Response(zipBytes, {
     status: 200,
@@ -939,16 +1381,46 @@ function buildExportResponse(
 async function resolvePublicShare(c: Ctx): Promise<ExternalShareRow | Response> {
   const token = c.req.param("token");
   if (!SHARE_TOKEN_RE.test(token)) {
-    return jsonErr(c, 404, "NOT_FOUND", "Share link was not found.");
+    return jsonErr(c, 404, "SHARE_NOT_FOUND", "Share link was not found.");
+  }
+
+  let postBody: Record<string, unknown> | null = null;
+  if (c.req.method === "POST") {
+    const parsedBody = await readOptionalJsonObj(c);
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === "too_large") {
+        return jsonErr(
+          c,
+          413,
+          "PAYLOAD_TOO_LARGE",
+          `Request body must not exceed ${MAX_OPTIONAL_JSON_BYTES} bytes.`,
+        );
+      }
+      return jsonErr(c, 400, "INVALID_INPUT", "Request body must be a JSON object.");
+    }
+    postBody = parsedBody.value;
   }
 
   const tokenHash = await sha256Hex(token);
-  const share = await c.env.DB.prepare(`SELECT * FROM w3_external_shares WHERE token_hash = ?`)
+  const share = await c.env.DB.prepare(
+    `SELECT s.*
+     FROM w3_external_shares s
+     JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+     JOIN rooms r ON r.org_id = s.org_id AND r.id = s.room_id AND r.status = 'active'
+     WHERE s.token_hash = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM platform_org_controls c
+         WHERE c.org_id = s.org_id AND c.locked = 1
+       )`,
+  )
     .bind(tokenHash)
     .first<ExternalShareRow>();
 
   if (!share) {
-    return jsonErr(c, 404, "NOT_FOUND", "Share link was not found.");
+    return jsonErr(c, 404, "SHARE_NOT_FOUND", "Share link was not found.");
+  }
+  if (await isW7OrgAbuseLocked(c.env.DB, share.org_id)) {
+    return jsonErr(c, 404, "SHARE_NOT_FOUND", "Share link was not found.");
   }
   if (share.revoked_at !== null) {
     return jsonErr(c, 410, "SHARE_REVOKED", "Share link has been revoked.");
@@ -959,23 +1431,23 @@ async function resolvePublicShare(c: Ctx): Promise<ExternalShareRow | Response> 
   }
 
   if (share.password_hash !== null) {
+    const rawIp = extractClientIp(c);
+    const clientIpHash = rawIp ? await sha256Hex(rawIp) : "local";
     const windowKey = `w3shr_${Math.floor(Date.now() / SHARE_PW_WINDOW_MS)}`;
-    const scopeId = `share_pw:${share.id}`;
-    const rateRow = await c.env.DB.prepare(
-      `SELECT hits FROM rate_limit_events
-       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+    const scopeId = `share_pw:${share.id}:${clientIpHash}`;
+    const retryAfterSec = String(Math.ceil(SHARE_PW_WINDOW_MS / 1000));
+
+    const alreadyLocked = await c.env.DB.prepare(
+      `UPDATE rate_limit_events
+       SET blocked_hits = blocked_hits + 1, updated_at = ?
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ? AND hits >= ?
+       RETURNING hits`,
     )
-      .bind(windowKey, scopeId)
+      .bind(new Date().toISOString(), windowKey, scopeId, SHARE_PW_MAX_ATTEMPTS)
       .first<{ hits: number }>();
 
-    if ((rateRow?.hits ?? 0) >= SHARE_PW_MAX_ATTEMPTS) {
-      await c.env.DB.prepare(
-        `UPDATE rate_limit_events SET blocked_hits = blocked_hits + 1, updated_at = ?
-         WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
-      )
-        .bind(new Date().toISOString(), windowKey, scopeId)
-        .run();
-      c.header("retry-after", String(Math.ceil(SHARE_PW_WINDOW_MS / 1000)));
+    if (alreadyLocked) {
+      c.header("retry-after", retryAfterSec);
       return jsonErr(
         c,
         429,
@@ -985,28 +1457,55 @@ async function resolvePublicShare(c: Ctx): Promise<ExternalShareRow | Response> 
     }
 
     let suppliedPassword = c.req.header("x-share-password") ?? "";
-    if (!suppliedPassword && c.req.method === "POST") {
-      const parsedBody = await readOptionalJsonObj(c);
-      if (parsedBody.ok && typeof parsedBody.value.password === "string") {
-        suppliedPassword = parsedBody.value.password;
-      }
+    if (!suppliedPassword && postBody && typeof postBody.password === "string") {
+      suppliedPassword = postBody.password;
     }
     if (!suppliedPassword) {
       return jsonErr(c, 401, "PASSWORD_REQUIRED", "Password is required to access this share.");
     }
-    const candidateHash = await sha256Hex(`${share.password_salt ?? ""}:${suppliedPassword}`);
-    if (!sameSecret(candidateHash, share.password_hash)) {
-      await c.env.DB.prepare(
-        `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
-         VALUES (?, 'token', ?, 1, 0, ?)
-         ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
-           hits = hits + 1,
-           updated_at = excluded.updated_at`,
-      )
-        .bind(windowKey, scopeId, new Date().toISOString())
-        .run();
+
+    const claimed = await c.env.DB.prepare(
+      `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+       VALUES (?, 'token', ?, 1, 0, ?)
+       ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
+         hits = rate_limit_events.hits + 1,
+         blocked_hits = CASE
+           WHEN rate_limit_events.hits >= ? THEN rate_limit_events.blocked_hits + 1
+           ELSE rate_limit_events.blocked_hits
+         END,
+         updated_at = excluded.updated_at
+       RETURNING hits`,
+    )
+      .bind(windowKey, scopeId, new Date().toISOString(), SHARE_PW_MAX_ATTEMPTS)
+      .first<{ hits: number }>();
+
+    if ((claimed?.hits ?? 1) > SHARE_PW_MAX_ATTEMPTS) {
+      c.header("retry-after", retryAfterSec);
+      return jsonErr(
+        c,
+        429,
+        "RATE_LIMITED",
+        "Too many failed password attempts for this share link.",
+      );
+    }
+
+    const validPassword = await verifySharePassword(
+      suppliedPassword,
+      share.password_salt,
+      share.password_hash,
+    );
+    if (!validPassword) {
       return jsonErr(c, 403, "INVALID_SHARE_PASSWORD", "Invalid share password.");
     }
+
+    await c.env.DB.prepare(
+      `UPDATE rate_limit_events
+       SET hits = CASE WHEN hits > 0 THEN hits - 1 ELSE 0 END,
+           updated_at = ?
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+    )
+      .bind(new Date().toISOString(), windowKey, scopeId)
+      .run();
   }
 
   return share;
@@ -1021,10 +1520,13 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
   app.use("/v1/shares/*", flag);
 
   app.post("/orgs/:orgId/rooms/:roomId/collab/artifacts/:artifactId/shares", async (c) => {
-    const actor = await w2RoomAccess(c, "artifact.read");
+    const actor = await w2RoomAccess(c, "artifact.create");
     if (actor instanceof Response) return actor;
     if (actor.actorType !== "human") {
       return jsonErr(c, 403, "FORBIDDEN", "Only human room members may create external shares.");
+    }
+    if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+      return jsonErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
     }
 
     const artifactId = c.req.param("artifactId");
@@ -1034,6 +1536,14 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
 
     const bodyResult = await readOptionalJsonObj(c);
     if (!bodyResult.ok) {
+      if (bodyResult.reason === "too_large") {
+        return jsonErr(
+          c,
+          413,
+          "PAYLOAD_TOO_LARGE",
+          `Request body must not exceed ${MAX_OPTIONAL_JSON_BYTES} bytes.`,
+        );
+      }
       return jsonErr(c, 400, "INVALID_INPUT", "Request body must be a JSON object.");
     }
     const body = bodyResult.value;
@@ -1080,7 +1590,7 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
         );
       }
       passwordSalt = randomHex(16);
-      passwordHash = await sha256Hex(`${passwordSalt}:${body.password}`);
+      passwordHash = await hashSharePassword(body.password, passwordSalt);
     }
 
     const artifact = await c.env.DB.prepare(
@@ -1228,13 +1738,60 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
     }
 
     const existing = await c.env.DB.prepare(
-      `SELECT id, artifact_id, revoked_at FROM w3_external_shares
+      `SELECT id, artifact_id, revoked_at, created_by_type, created_by_id
+       FROM w3_external_shares
        WHERE org_id = ? AND room_id = ? AND id = ?`,
     )
       .bind(actor.orgId, actor.roomId, shareId)
-      .first<{ id: string; artifact_id: string; revoked_at: string | null }>();
+      .first<{
+        id: string;
+        artifact_id: string;
+        revoked_at: string | null;
+        created_by_type: "human" | "employee";
+        created_by_id: string;
+      }>();
     if (!existing) {
       return jsonErr(c, 404, "NOT_FOUND", "Share was not found.");
+    }
+
+    const isShareCreator =
+      existing.created_by_type === actor.actorType && existing.created_by_id === actor.actorId;
+    if (!isShareCreator) {
+      const actorRoles = actor as unknown as { roomRole?: unknown; orgRole?: unknown };
+      const hasActorPrivilegedRole =
+        actorRoles.roomRole === "owner" ||
+        actorRoles.roomRole === "approver" ||
+        actorRoles.orgRole === "owner";
+      let hasDbPrivilegedRole = false;
+      if (!hasActorPrivilegedRole) {
+        const privRow = await c.env.DB.prepare(
+          `SELECT 1 AS ok
+           FROM organizations o
+           WHERE o.id = ?
+             AND (
+               o.created_by_user_id = ?
+               OR EXISTS (
+                 SELECT 1 FROM room_roles rr
+                 WHERE rr.org_id = o.id
+                   AND rr.room_id = ?
+                   AND rr.actor_type = 'human'
+                   AND rr.actor_id = ?
+                   AND rr.role IN ('owner', 'approver')
+               )
+             )`,
+        )
+          .bind(actor.orgId, actor.actorId, actor.roomId, actor.actorId)
+          .first<{ ok: number }>();
+        hasDbPrivilegedRole = Boolean(privRow);
+      }
+      if (!hasActorPrivilegedRole && !hasDbPrivilegedRole) {
+        return jsonErr(
+          c,
+          403,
+          "FORBIDDEN",
+          "Only room owners, approvers, or the share creator may revoke external shares.",
+        );
+      }
     }
 
     const revokedAt = existing.revoked_at ?? new Date().toISOString();
@@ -1323,7 +1880,7 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
       return jsonErr(c, 404, "NOT_FOUND", "Artifact was not found.");
     }
 
-    const response = buildExportResponse(format, bundle, false);
+    const response = await buildExportResponse(c.env, format, bundle, false);
     if (!response) {
       return jsonErr(c, 400, "INVALID_INPUT", "Unsupported export format.");
     }
@@ -1341,7 +1898,7 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
       share.artifact_id,
     );
     if (!bundle) {
-      return jsonErr(c, 404, "NOT_FOUND", "Shared artifact was not found.");
+      return jsonErr(c, 404, "SHARE_NOT_FOUND", "Shared artifact was not found.");
     }
 
     const viewedAt = new Date().toISOString();
@@ -1355,7 +1912,19 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
 
     const { artifact, comments } = bundle;
     const safeTitle = redactSecrets(artifact.title);
-    const sanitizedContent = redactDeep(parseContentSafe(artifact.content_json));
+    const safePlainText =
+      typeof artifact.plain_text === "string" ? redactSecrets(artifact.plain_text) : null;
+    const sanitizedContentObj = redactDeep(parseContentSafe(artifact.content_json)) as Record<
+      string,
+      unknown
+    >;
+    const resolvedContent =
+      artifact.kind === "doc" &&
+      artifact.doc_id &&
+      safePlainText !== null &&
+      Object.keys(sanitizedContentObj).length === 0
+        ? { plain_text: safePlainText }
+        : sanitizedContentObj;
 
     return c.json({
       share: {
@@ -1368,9 +1937,11 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
         id: artifact.id,
         kind: artifact.kind,
         title: safeTitle,
+        doc_id: artifact.doc_id,
+        plain_text: safePlainText,
         review_status: artifact.review_status,
         current_version: artifact.current_version,
-        content: sanitizedContent,
+        content: resolvedContent,
         linked_pr_url: artifact.linked_pr_url,
         mime_type: artifact.mime_type,
         byte_size: artifact.byte_size,
@@ -1414,14 +1985,14 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
       share.artifact_id,
     );
     if (!bundle) {
-      return jsonErr(c, 404, "NOT_FOUND", "Shared artifact was not found.");
+      return jsonErr(c, 404, "SHARE_NOT_FOUND", "Shared artifact was not found.");
     }
 
     await c.env.DB.prepare(`UPDATE w3_external_shares SET last_viewed_at = ? WHERE id = ?`)
       .bind(new Date().toISOString(), share.id)
       .run();
 
-    const response = buildExportResponse(format, bundle, true);
+    const response = await buildExportResponse(c.env, format, bundle, true);
     if (!response) {
       return jsonErr(c, 400, "INVALID_INPUT", "Unsupported export format.");
     }
@@ -1430,4 +2001,68 @@ export function registerW3ShareExportRoutes(app: ApiApp): void {
 
   app.get("/v1/shares/:token/export", handlePublicShareExport);
   app.post("/v1/shares/:token/export", handlePublicShareExport);
+
+  const handlePublicShareMedia = async (c: Ctx): Promise<Response> => {
+    const share = await resolvePublicShare(c);
+    if (share instanceof Response) return share;
+
+    const artifact = await c.env.DB.prepare(
+      `SELECT id, kind, title, r2_key, mime_type, byte_size, sha256
+       FROM w3_rich_artifacts
+       WHERE org_id = ? AND room_id = ? AND id = ?`,
+    )
+      .bind(share.org_id, share.room_id, share.artifact_id)
+      .first<
+        Pick<
+          RichArtifactRow,
+          "id" | "kind" | "title" | "r2_key" | "mime_type" | "byte_size" | "sha256"
+        >
+      >();
+
+    if (!artifact) {
+      return jsonErr(c, 404, "SHARE_NOT_FOUND", "Shared artifact was not found.");
+    }
+    if (artifact.kind !== "media" || !artifact.r2_key) {
+      return jsonErr(
+        c,
+        404,
+        "MEDIA_NOT_FOUND",
+        "Shared artifact does not have an uploaded media payload.",
+      );
+    }
+
+    const r2Obj = await c.env.ARTIFACTS.get(artifact.r2_key);
+    if (!r2Obj) {
+      return jsonErr(c, 404, "MEDIA_NOT_FOUND", "Media object was not found.");
+    }
+
+    await c.env.DB.prepare(`UPDATE w3_external_shares SET last_viewed_at = ? WHERE id = ?`)
+      .bind(new Date().toISOString(), share.id)
+      .run();
+
+    const safeTitle = redactSecrets(artifact.title);
+    const baseName = safeFileBase(safeTitle, artifact.id);
+    const contentType =
+      artifact.mime_type ?? r2Obj.httpMetadata?.contentType ?? "application/octet-stream";
+    const ext = mediaExtensionForMime(contentType);
+
+    const headers: Record<string, string> = {
+      "content-type": contentType,
+      "content-disposition": `attachment; filename="${baseName}.${ext}"`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; sandbox",
+    };
+    if (artifact.sha256) {
+      headers["x-checksum-sha256"] = artifact.sha256;
+    }
+
+    return new Response(r2Obj.body, {
+      status: 200,
+      headers,
+    });
+  };
+
+  app.get("/v1/shares/:token/media", handlePublicShareMedia);
+  app.post("/v1/shares/:token/media", handlePublicShareMedia);
 }

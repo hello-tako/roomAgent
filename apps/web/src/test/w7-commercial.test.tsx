@@ -714,4 +714,521 @@ describe("W7 Commercial Console UI", () => {
       },
     ]);
   });
+
+  it("distinguishes 404 FEATURE_DISABLED from business 404 NOT_FOUND, sends activate vs change_plan, gates trial label, allows 1000 seats, and formats fractional cents", async () => {
+    const { ApiError } = await import("../api/kumiro");
+    const { isW7FeatureDisabledError, getBillingV2Summary } = await import("../api/w7");
+
+    expect(isW7FeatureDisabledError(new ApiError(404, "FEATURE_DISABLED", "Disabled"))).toBe(true);
+    expect(isW7FeatureDisabledError(new ApiError(404, "NOT_FOUND", "Org missing"))).toBe(false);
+    expect(
+      isW7FeatureDisabledError(new ApiError(404, "REFERRAL_CODE_NOT_FOUND", "Code missing")),
+    ).toBe(false);
+    expect(isW7FeatureDisabledError(new ApiError(403, "FEATURE_DISABLED", "Denied"))).toBe(false);
+    expect(isW7FeatureDisabledError(new Error("404"))).toBe(false);
+
+    // Fractional cents + yearly-only plan formatting
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        makeJsonResponse({
+          subscription: {
+            org_id: ORG_ID,
+            plan_code: "free",
+            billing_interval: "monthly",
+            seat_quantity: 1,
+            status: "free",
+          },
+          invoices: [],
+          available_plans: [
+            { plan_code: "business", monthly_cents: 4950, yearly_cents: 49599 },
+            { plan_code: "enterprise", monthly_cents: 0, yearly_cents: 99950 },
+          ],
+        }),
+      ),
+    );
+    const parsedSummary = await getBillingV2Summary(ORG_ID);
+    expect(parsedSummary.extended_plans).toEqual([
+      {
+        code: "business",
+        name: "Business",
+        monthly_usd: 49.5,
+        yearly_usd: 495.99,
+        price_label: "$49.50/seat/mo",
+      },
+      {
+        code: "enterprise",
+        name: "Enterprise",
+        monthly_usd: 0,
+        yearly_usd: 999.5,
+        price_label: "$999.50/seat/yr",
+      },
+    ]);
+
+    const recordedActions: string[] = [];
+    let subscription: Record<string, unknown> = {
+      org_id: ORG_ID,
+      dodo_subscription_id: "sub_placeholder_prev_trial",
+      plan_code: "pro",
+      billing_interval: "monthly",
+      seat_quantity: 1,
+      status: "trialing",
+      trial_ends_at: "2026-12-29T00:00:00Z",
+      refundable_until: null,
+      dunning_attempt: 0,
+      cancel_at_period_end: false,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes(`/orgs/${ORG_ID}/rooms`)) {
+        return makeJsonResponse({ items: [], next_cursor: null });
+      }
+      if (url.includes(`/orgs/${ORG_ID}/notifications`)) {
+        return makeJsonResponse([]);
+      }
+      if (url.includes(`/orgs/${ORG_ID}/metering`)) {
+        return makeJsonResponse(
+          { error: { code: "FEATURE_DISABLED", message: "Feature is disabled." } },
+          404,
+        );
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2`) && method === "GET") {
+        return makeJsonResponse({
+          subscription,
+          invoices: [],
+          available_plans: [{ plan_code: "business", monthly_cents: 4500, yearly_cents: 45000 }],
+        });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/subscription`) && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        recordedActions.push(String(body.action));
+        subscription = {
+          ...subscription,
+          plan_code: String(body.plan_code),
+          billing_interval: String(body.billing_interval),
+          seat_quantity: Number(body.seat_quantity),
+          status: "active",
+          refundable_until: "2026-12-30T00:00:00Z",
+          cancel_at_period_end: false,
+        };
+        return makeJsonResponse({ subscription, invoices: [] });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/cancel`) && method === "POST") {
+        subscription = { ...subscription, cancel_at_period_end: true };
+        return makeJsonResponse({ subscription });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/referrals`) && method === "GET") {
+        return makeJsonResponse(
+          { error: { code: "NOT_FOUND", message: "Organization was not found." } },
+          404,
+        );
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    await renderInConsole("/app/commercial", fetchMock as unknown as typeof fetch);
+    await flushUi();
+
+    // Metering 404 FEATURE_DISABLED shows metering-disabled notice instead of fake 0 / Unlimited meters
+    expect(findByTestId(host.container, "w7-metering-gated").text()).toContain(
+      "Usage metering is disabled",
+    );
+    expect(
+      host.container.all().some((n) => n.attributes["data-testid"] === "w7-meter-agent_messages"),
+    ).toBe(false);
+
+    // Seat input max is 1000 and extended plan option renders yearly pricing
+    const seatsInput = findById(host.container, "w7-seats-input");
+    expect(seatsInput.attributes.max).toBe("1000");
+    expect(findById(host.container, "w7-plan-select").text()).toContain(
+      "Business ($45/seat/mo · $450/seat/yr)",
+    );
+
+    // Trialing workspace shows "Trial ends 2026-12-29"
+    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
+      "Trial ends 2026-12-29",
+    );
+
+    // Activating from trialing sends action="activate" and switches window label to "Refundable until 2026-12-30"
+    await setControlValue(host.container, "w7-plan-select", "team", "change");
+    await setControlValue(host.container, "w7-seats-input", "750", "input");
+    await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
+    await flushUi();
+    expect(recordedActions).toEqual(["activate"]);
+    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
+      "Refundable until 2026-12-30",
+    );
+    expect(findByTestId(host.container, "w7-billing-status-card").text()).not.toContain(
+      "Trial ends 2026-12-29",
+    );
+
+    // Updating an active subscription sends action="change_plan"
+    await setControlValue(host.container, "w7-seats-input", "900", "input");
+    await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
+    await flushUi();
+    expect(recordedActions).toEqual(["activate", "change_plan"]);
+    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("900");
+
+    // Scheduling cancellation at period end shows "Cancels at period end" despite trial_ends_at & refundable_until
+    await clickNode(host.container, findByTestId(host.container, "w7-cancel-btn"));
+    await flushUi();
+    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
+      "Cancels at period end",
+    );
+
+    // Business 404 NOT_FOUND on referrals tab must NOT treat referrals as feature-disabled
+    await clickNode(host.container, findByTestId(host.container, "w7-tab-referrals"));
+    await flushUi();
+    expect(
+      host.container.all().some((n) => n.attributes["data-testid"] === "w7-referrals-gated"),
+    ).toBe(false);
+    expect(host.container.text()).toContain("Organization was not found.");
+  });
+
+  it("preserves suspended/removed member statuses, removes group members, cancels and syncs ownership transfers", async () => {
+    const members = [
+      {
+        id: "rb_owner",
+        org_id: ORG_ID,
+        user_id: USER_ID,
+        role: "owner",
+        room_scope: [] as string[],
+        granted_by: USER_ID,
+        status: "active",
+        created_at: "2026-12-15T00:00:00Z",
+        updated_at: "2026-12-15T00:00:00Z",
+      },
+      {
+        id: "rb_susp",
+        org_id: ORG_ID,
+        user_id: "usr_placeholder_suspended",
+        role: "member",
+        room_scope: [] as string[],
+        granted_by: USER_ID,
+        status: "suspended",
+        created_at: "2026-12-15T00:00:00Z",
+        updated_at: "2026-12-15T00:00:00Z",
+      },
+      {
+        id: "rb_rem",
+        org_id: ORG_ID,
+        user_id: "usr_placeholder_removed",
+        role: "guest",
+        room_scope: [ROOM_ID],
+        granted_by: USER_ID,
+        status: "removed",
+        created_at: "2026-12-15T00:00:00Z",
+        updated_at: "2026-12-15T00:00:00Z",
+      },
+    ];
+    let groups = [
+      {
+        id: "grp_ops",
+        org_id: ORG_ID,
+        name: "Ops Reviewers",
+        slug: "ops-reviewers",
+        description: "Approvers",
+        member_user_ids: ["usr_placeholder_m1", "usr_placeholder_m2"],
+        created_by: USER_ID,
+        created_at: "2026-12-15T00:00:00Z",
+        updated_at: "2026-12-15T00:00:00Z",
+      },
+    ];
+    let transfers: Array<Record<string, unknown>> = [
+      {
+        id: "xfer_old",
+        org_id: ORG_ID,
+        from_user_id: USER_ID,
+        to_user_id: "usr_placeholder_prev",
+        status: "pending",
+        expires_at: "2026-12-22T00:00:00Z",
+        created_at: "2026-12-15T00:00:00Z",
+      },
+    ];
+    let teamV2Fetches = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes(`/orgs/${ORG_ID}/rooms`)) {
+        return makeJsonResponse({ items: [], next_cursor: null });
+      }
+      if (url.includes(`/orgs/${ORG_ID}/notifications`)) {
+        return makeJsonResponse([]);
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/team/v2`) && method === "GET") {
+        teamV2Fetches += 1;
+        return makeJsonResponse({
+          members,
+          groups,
+          pending_ownership_transfers: transfers,
+        });
+      }
+      if (
+        url.endsWith(`/orgs/${ORG_ID}/team/v2/groups/grp_ops/members/usr_placeholder_m1`) &&
+        method === "DELETE"
+      ) {
+        groups = [
+          {
+            ...groups[0]!,
+            member_user_ids: ["usr_placeholder_m2"],
+          },
+        ];
+        return makeJsonResponse({
+          ok: true,
+          group_id: "grp_ops",
+          user_id: "usr_placeholder_m1",
+          removed: true,
+        });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/team/v2/ownership-transfer`) && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        // Backend cancels prior pending transfer and keeps only the newly initiated pending transfer
+        const nextTr = {
+          id: "xfer_new",
+          org_id: ORG_ID,
+          from_user_id: USER_ID,
+          to_user_id: String(body.to_user_id),
+          status: "pending",
+          expires_at: "2026-12-23T00:00:00Z",
+          created_at: "2026-12-16T00:00:00Z",
+        };
+        transfers = [nextTr];
+        return makeJsonResponse(
+          {
+            transfer_id: nextTr.id,
+            transfer: nextTr,
+            transfer_token: "placeholder_kmr_xfer_new",
+          },
+          201,
+        );
+      }
+      if (
+        url.endsWith(`/orgs/${ORG_ID}/team/v2/ownership-transfer/xfer_new/cancel`) &&
+        method === "POST"
+      ) {
+        transfers = [];
+        return makeJsonResponse({ transfer_id: "xfer_new", status: "cancelled" });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    await renderInConsole("/app/commercial?tab=rbac", fetchMock as unknown as typeof fetch);
+    await flushUi();
+
+    // Preserves suspended (warning badge) and removed (danger badge)
+    const suspRow = findByTestId(host.container, "w7-binding-usr_placeholder_suspended");
+    expect(suspRow.text()).toContain("suspended");
+    expect(suspRow.all().some((n) => (n.attributes.class ?? "").includes("--k-warning"))).toBe(
+      true,
+    );
+
+    const remRow = findByTestId(host.container, "w7-binding-usr_placeholder_removed");
+    expect(remRow.text()).toContain("removed");
+    expect(remRow.all().some((n) => (n.attributes.class ?? "").includes("--k-danger"))).toBe(true);
+
+    // Remove group member
+    await clickNode(
+      host.container,
+      findByTestId(host.container, "w7-remove-group-member-grp_ops-usr_placeholder_m1"),
+    );
+    await flushUi();
+    expect(findByTestId(host.container, "w7-group-grp_ops").text()).not.toContain(
+      "usr_placeholder_m1",
+    );
+    expect(findByTestId(host.container, "w7-group-grp_ops").text()).toContain("usr_placeholder_m2");
+
+    // Initiating a new transfer calls loadRbacTab so server-cancelled xfer_old disappears
+    expect(findByTestId(host.container, "w7-transfer-xfer_old").text()).toContain(
+      "usr_placeholder_prev",
+    );
+    const beforeInitiateFetches = teamV2Fetches;
+    await setControlValue(host.container, "w7-transfer-to-user", "usr_placeholder_next2", "input");
+    await submitFormByButtonTestId(host.container, "w7-initiate-transfer-btn");
+    await flushUi();
+    expect(teamV2Fetches).toBeGreaterThan(beforeInitiateFetches);
+    expect(
+      host.container.all().some((n) => n.attributes["data-testid"] === "w7-transfer-xfer_old"),
+    ).toBe(false);
+    expect(findByTestId(host.container, "w7-transfer-xfer_new").text()).toContain("pending");
+
+    // Cancelling the pending transfer calls cancel endpoint and reloads RBAC snapshot
+    const beforeCancelFetches = teamV2Fetches;
+    await clickNode(host.container, findByTestId(host.container, "w7-cancel-transfer-xfer_new"));
+    await flushUi();
+    expect(teamV2Fetches).toBeGreaterThan(beforeCancelFetches);
+    expect(
+      host.container.all().some((n) => n.attributes["data-testid"] === "w7-transfer-xfer_new"),
+    ).toBe(false);
+  });
+
+  it("isolates DATA_RESIDENCY_ENABLED from enterprise suite, uses org-<id>/<region>/ R2 fallback, revokes SCIM tokens, pauses/deletes audit exports, and redeems referral codes", async () => {
+    let residencyEnabled = false;
+    const scimTokens = [
+      {
+        id: "scim_live_1",
+        org_id: ORG_ID,
+        name: "Azure AD SCIM",
+        token_hint: "scim_****9999",
+        status: "active",
+        created_by: USER_ID,
+        created_at: "2026-12-15T00:00:00Z",
+      },
+    ];
+    let auditExports = [
+      {
+        id: "exp_live_1",
+        org_id: ORG_ID,
+        cadence: "daily",
+        format: "jsonl",
+        destination_ref: "r2://audit/main",
+        status: "active",
+        last_row_count: 12,
+        created_at: "2026-12-15T00:00:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes(`/orgs/${ORG_ID}/rooms`)) {
+        return makeJsonResponse({ items: [], next_cursor: null });
+      }
+      if (url.includes(`/orgs/${ORG_ID}/notifications`)) {
+        return makeJsonResponse([]);
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/enterprise/sso`)) {
+        return makeJsonResponse({ sso: null });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/enterprise/scim/tokens`) && method === "GET") {
+        return makeJsonResponse({ tokens: scimTokens });
+      }
+      if (
+        url.endsWith(`/orgs/${ORG_ID}/enterprise/scim/tokens/scim_live_1`) &&
+        method === "DELETE"
+      ) {
+        scimTokens[0] = { ...scimTokens[0]!, status: "revoked" };
+        return makeJsonResponse({ ok: true, id: "scim_live_1", status: "revoked" });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/enterprise/audit-exports`) && method === "GET") {
+        return makeJsonResponse({ schedules: auditExports });
+      }
+      if (
+        url.endsWith(`/orgs/${ORG_ID}/enterprise/audit-exports/exp_live_1`) &&
+        method === "PATCH"
+      ) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { status: string };
+        auditExports = [{ ...auditExports[0]!, status: body.status }];
+        return makeJsonResponse({ schedule: auditExports[0] });
+      }
+      if (
+        url.endsWith(`/orgs/${ORG_ID}/enterprise/audit-exports/exp_live_1`) &&
+        method === "DELETE"
+      ) {
+        auditExports = [];
+        return makeJsonResponse({ ok: true, id: "exp_live_1" });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/enterprise/residency`) && method === "GET") {
+        if (!residencyEnabled) {
+          return makeJsonResponse(
+            { error: { code: "FEATURE_DISABLED", message: "Feature is disabled." } },
+            404,
+          );
+        }
+        // Return 500 so residency stays null (testing JSX fallback prefix!)
+        return makeJsonResponse(
+          { error: { code: "UPSTREAM_UNAVAILABLE", message: "Temporary residency lookup error." } },
+          500,
+        );
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/referrals`) && method === "GET") {
+        return makeJsonResponse({ codes: [], attributions: [], referred_by: null });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/referrals/attribute`) && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { code: string };
+        return makeJsonResponse(
+          {
+            attribution: {
+              id: "attr_redeemed_1",
+              code: body.code,
+              referred_org_id: ORG_ID,
+              stage: "signed_up",
+              reward_note: "",
+              payout_status: "recorded_only",
+              created_at: "2026-12-16T00:00:00Z",
+              updated_at: "2026-12-16T00:00:00Z",
+            },
+          },
+          201,
+        );
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    await renderInConsole("/app/commercial?tab=enterprise", fetchMock as unknown as typeof fetch);
+    await flushUi();
+
+    // DATA_RESIDENCY_ENABLED=0 disables ONLY the residency card while SSO, SCIM, Audit Exports, and Contact Sales remain active
+    expect(findByTestId(host.container, "w7-residency-gated").text()).toContain(
+      "Data residency is disabled",
+    );
+    expect(
+      host.container.all().some((n) => n.attributes["data-testid"] === "w7-save-residency-btn"),
+    ).toBe(false);
+    expect(findByTestId(host.container, "w7-contact-sales-btn").text()).toContain("Contact Sales");
+
+    // Revoke SCIM token
+    await clickNode(host.container, findByTestId(host.container, "w7-revoke-scim-scim_live_1"));
+    await flushUi();
+    expect(findByTestId(host.container, "w7-scim-row-scim_live_1").text()).toContain("revoked");
+    expect(
+      host.container
+        .all()
+        .some((n) => n.attributes["data-testid"] === "w7-revoke-scim-scim_live_1"),
+    ).toBe(false);
+
+    // Pause, resume, and delete scheduled audit export
+    await clickNode(host.container, findByTestId(host.container, "w7-toggle-export-exp_live_1"));
+    await flushUi();
+    expect(findByTestId(host.container, "w7-audit-export-exp_live_1").text()).toContain("paused");
+    expect(findByTestId(host.container, "w7-toggle-export-exp_live_1").text()).toContain("Resume");
+    expect("disabled" in findByTestId(host.container, "w7-run-export-exp_live_1").attributes).toBe(
+      true,
+    );
+
+    await clickNode(host.container, findByTestId(host.container, "w7-toggle-export-exp_live_1"));
+    await flushUi();
+    expect(findByTestId(host.container, "w7-audit-export-exp_live_1").text()).toContain("active");
+
+    await clickNode(host.container, findByTestId(host.container, "w7-delete-export-exp_live_1"));
+    await flushUi();
+    expect(
+      host.container
+        .all()
+        .some((n) => n.attributes["data-testid"] === "w7-audit-export-exp_live_1"),
+    ).toBe(false);
+
+    // Verify R2 prefix fallback uses org-${ORG_ID}/auto/ when residency endpoint is enabled (non-404) but residency record is null
+    residencyEnabled = true;
+    const refreshBtn = host.container
+      .all()
+      .find((n) => n.attributes["aria-label"] === "Refresh commercial view")!;
+    await clickNode(host.container, refreshBtn);
+    await flushUi();
+    expect(host.container.text()).toContain(`org-${ORG_ID}/auto/`);
+    expect(host.container.text()).not.toContain(`orgs/${ORG_ID}/`);
+
+    // Redeem referral code on Referrals tab
+    await clickNode(host.container, findByTestId(host.container, "w7-tab-referrals"));
+    await flushUi();
+    await setControlValue(host.container, "w7-redeem-referral-code", "kmr-partner-01", "input");
+    await submitFormByButtonTestId(host.container, "w7-redeem-referral-btn");
+    await flushUi();
+    expect(findByTestId(host.container, "w7-referred-by-banner").text()).toContain(
+      "KMR-PARTNER-01",
+    );
+    expect(findByTestId(host.container, "w7-referred-by-banner").text()).toContain("signed_up");
+  });
 });

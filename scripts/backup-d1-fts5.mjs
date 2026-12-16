@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
@@ -191,7 +191,7 @@ function isInternalName(name) {
 }
 
 function isFts5CreateSql(sql) {
-  return /^\s*CREATE\s+VIRTUAL\s+TABLE\b[\s\S]*\bUSING\s+fts5\b/i.test(String(sql ?? ""));
+  return /^CREATE\s+VIRTUAL\s+TABLE\b[\s\S]*\bUSING\s+fts5\b/i.test(stripLeadingSqlComments(sql));
 }
 
 function hasFts5ContentOption(sql) {
@@ -478,14 +478,17 @@ function loadDumpBundle(dumpSource) {
     const sqlPath = stat.isDirectory() ? join(resolved, "dump.sql") : resolved;
     const manifestPath = stat.isDirectory()
       ? join(resolved, "manifest.json")
-      : join(dirname(resolved), "manifest.json");
+      : basename(resolved) === "dump.sql"
+        ? join(dirname(resolved), "manifest.json")
+        : null;
     if (!existsSync(sqlPath)) {
       throw new Error(`Missing dump SQL file: ${sqlPath}`);
     }
     const sql = readFileSync(sqlPath, "utf8");
-    const manifest = existsSync(manifestPath)
-      ? JSON.parse(readFileSync(manifestPath, "utf8"))
-      : null;
+    const manifest =
+      manifestPath && existsSync(manifestPath)
+        ? JSON.parse(readFileSync(manifestPath, "utf8"))
+        : null;
     return {
       sql,
       expectedSha256: manifest?.sha256 ?? null,
@@ -743,36 +746,237 @@ function splitSqlStatements(rawSql) {
   return statements;
 }
 
+function stripLeadingSqlComments(sql) {
+  let s = String(sql ?? "");
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\n");
+      if (nl === -1) return "";
+      s = s.slice(nl + 1);
+      continue;
+    }
+    if (s.startsWith("/*")) {
+      const end = s.indexOf("*/", 2);
+      if (end === -1) return "";
+      s = s.slice(end + 2);
+      continue;
+    }
+    break;
+  }
+  return s;
+}
+
+function stripSqlCommentsPreservingStrings(sql) {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    const next = sql[i + 1] ?? "";
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+        out += " ";
+      }
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "-" && next === "-") {
+        inLineComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+    }
+    out += ch;
+    if (ch === "'" && !inDouble) {
+      if (inSingle && next === "'") {
+        out += next;
+        i += 1;
+      } else {
+        inSingle = !inSingle;
+      }
+    } else if (ch === '"' && !inSingle) {
+      if (inDouble && next === '"') {
+        out += next;
+        i += 1;
+      } else {
+        inDouble = !inDouble;
+      }
+    }
+  }
+  return out;
+}
+
+function splitTopLevelSqlCsv(input) {
+  const parts = [];
+  let buf = "";
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const next = input[i + 1] ?? "";
+    if (ch === "'" && !inDouble) {
+      buf += ch;
+      if (inSingle && next === "'") {
+        buf += next;
+        i += 1;
+      } else {
+        inSingle = !inSingle;
+      }
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      buf += ch;
+      if (inDouble && next === '"') {
+        buf += next;
+        i += 1;
+      } else {
+        inDouble = !inDouble;
+      }
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "(") parenDepth += 1;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === "," && parenDepth === 0) {
+        if (buf.trim()) parts.push(buf.trim());
+        buf = "";
+        continue;
+      }
+    }
+    buf += ch;
+  }
+  if (buf.trim()) parts.push(buf.trim());
+  return parts;
+}
+
 function parseFts5Definition(stmt) {
-  const match = stmt.match(
-    /CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?([A-Za-z0-9_]+)["`\]]?\s+USING\s+fts5\s*\(([\s\S]+)\)\s*;?$/i,
+  const cleanStmt = stripLeadingSqlComments(stmt);
+  const match = cleanStmt.match(
+    /^CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?([A-Za-z0-9_]+)['"`\]]?\s+USING\s+fts5\s*\(([\s\S]+)\)\s*;?$/i,
   );
   if (!match) return null;
   const name = match[1];
-  const args = match[2]
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const args = splitTopLevelSqlCsv(stripSqlCommentsPreservingStrings(match[2]));
   let hasExternalContent = false;
+  let isContentless = false;
   const columns = [];
   for (const arg of args) {
     if (arg.includes("=")) {
       const contentMatch = arg.match(/^content\s*=\s*(['"]?)(.*?)\1$/i);
-      if (contentMatch && contentMatch[2].trim().length > 0) {
-        hasExternalContent = true;
+      if (contentMatch) {
+        if (contentMatch[2].trim().length > 0) {
+          hasExternalContent = true;
+        } else {
+          isContentless = true;
+        }
       }
       continue;
     }
-    const colToken = arg.replace(/^["`[]/, "").split(/["`\s\]]/)[0];
+    const colToken = arg.replace(/^['"`[]/, "").split(/['"`\s\]]/)[0];
     if (colToken && !/^(UNINDEXED)$/i.test(colToken)) {
       columns.push(colToken);
     }
   }
-  return { name, columns, hasExternalContent };
+  return { name, columns, hasExternalContent, isContentless };
+}
+
+function isFtsControlInsert(cleanStmt, ftsNameLower) {
+  const colListMatch = cleanStmt.match(
+    /^INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?[A-Za-z0-9_]+['"`\]]?\s*\(([^)]*)\)/i,
+  );
+  if (!colListMatch) return false;
+  const cols = colListMatch[1]
+    .split(",")
+    .map((c) =>
+      c
+        .trim()
+        .replace(/^['"`[]|['"`\]]$/g, "")
+        .toLowerCase(),
+    )
+    .filter(Boolean);
+  return cols.includes(ftsNameLower);
+}
+
+function unquoteSqlStringLiteral(expr) {
+  const trimmed = String(expr ?? "").trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replaceAll("''", "'");
+  }
+  return null;
+}
+
+function extractWritableSchemaVirtualTableSql(stmt) {
+  const cleanStmt = stripLeadingSqlComments(stmt).trim();
+  const match = cleanStmt.match(
+    /^INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?sqlite_(?:master|schema)['"`\]]?(?:\s*\(([^)]*)\))?\s*VALUES\s*\(([\s\S]+)\)\s*;?$/i,
+  );
+  if (!match) return null;
+  const values = splitTopLevelSqlCsv(match[2]);
+  let typeIdx = 0;
+  let sqlIdx = 4;
+  if (match[1]) {
+    const cols = match[1]
+      .split(",")
+      .map((c) =>
+        c
+          .trim()
+          .replace(/^['"`[]|['"`\]]$/g, "")
+          .toLowerCase(),
+      )
+      .filter(Boolean);
+    typeIdx = cols.indexOf("type");
+    sqlIdx = cols.indexOf("sql");
+  }
+  if (typeIdx < 0 || sqlIdx < 0 || values.length <= Math.max(typeIdx, sqlIdx)) {
+    return null;
+  }
+  const entryType = unquoteSqlStringLiteral(values[typeIdx]);
+  const rawCreateSql = unquoteSqlStringLiteral(values[sqlIdx]);
+  if (!entryType || entryType.toLowerCase() !== "table" || !rawCreateSql) {
+    return null;
+  }
+  if (!/^CREATE\s+VIRTUAL\s+TABLE\b/i.test(stripLeadingSqlComments(rawCreateSql))) {
+    return null;
+  }
+  return ensureSemicolon(rawCreateSql);
 }
 
 export function sanitizeD1SqlDump(rawSql) {
-  const statements = splitSqlStatements(rawSql);
+  const rawStatements = splitSqlStatements(rawSql);
+  let strippedCount = 0;
+  const statements = [];
+  for (const rawStmt of rawStatements) {
+    const cleanRaw = stripLeadingSqlComments(rawStmt).trim();
+    if (/^PRAGMA\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?writable_schema\s*=/i.test(cleanRaw)) {
+      strippedCount += 1;
+      continue;
+    }
+    const extractedVirtualDdl = extractWritableSchemaVirtualTableSql(rawStmt);
+    if (extractedVirtualDdl) {
+      strippedCount += 1;
+      statements.push(extractedVirtualDdl);
+      continue;
+    }
+    statements.push(rawStmt);
+  }
   const ftsMeta = new Map();
   for (const stmt of statements) {
     const parsed = parseFts5Definition(stmt);
@@ -788,28 +992,92 @@ export function sanitizeD1SqlDump(rawSql) {
     }
   }
 
-  const kept = [];
-  let strippedCount = 0;
+  const ftsWithDirectDataInserts = new Set();
   for (const stmt of statements) {
-    const targetMatch = stmt.match(
-      /^(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+["`[]?([A-Za-z0-9_]+)["`\]]?/i,
+    const cleanStmt = stripLeadingSqlComments(stmt);
+    if (!cleanStmt) continue;
+    const insertMatch = cleanStmt.match(
+      /^INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?([A-Za-z0-9_]+)['"`\]]?/i,
     );
-    const targetName = targetMatch?.[1]?.toLowerCase() ?? null;
+    const targetLower = insertMatch?.[1]?.toLowerCase() ?? null;
+    if (targetLower && ftsMeta.has(targetLower) && !isFtsControlInsert(cleanStmt, targetLower)) {
+      ftsWithDirectDataInserts.add(targetLower);
+    }
+  }
+
+  const kept = [];
+  const deferredTriggers = [];
+  const createdFts = new Set();
+  const pendingFtsInserts = new Map();
+
+  for (const stmt of statements) {
+    const cleanStmt = stripLeadingSqlComments(stmt);
+    if (!cleanStmt) continue;
+
+    const parsedFts = parseFts5Definition(cleanStmt);
+    if (parsedFts) {
+      const ftsKey = parsedFts.name.toLowerCase();
+      createdFts.add(ftsKey);
+      kept.push(ensureSemicolon(stmt));
+      if (pendingFtsInserts.has(ftsKey)) {
+        kept.push(...pendingFtsInserts.get(ftsKey));
+        pendingFtsInserts.delete(ftsKey);
+      }
+      continue;
+    }
+
+    if (/^CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i.test(cleanStmt)) {
+      const triggerTableMatch = cleanStmt.match(
+        /\bON\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?([A-Za-z0-9_]+)['"`\]]?/i,
+      );
+      const triggerTable = triggerTableMatch?.[1]?.toLowerCase() ?? null;
+      if (
+        triggerTable &&
+        (shadowToFts.has(triggerTable) ||
+          /_fts_(?:data|idx|content|docsize|config)$/i.test(triggerTable))
+      ) {
+        strippedCount += 1;
+        continue;
+      }
+      deferredTriggers.push(ensureSemicolon(stmt));
+      continue;
+    }
+
+    const targetMatch = cleanStmt.match(
+      /^(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|UPDATE(?:\s+OR\s+\w+)?|ALTER\s+TABLE|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?([A-Za-z0-9_]+)['"`\]]?/i,
+    );
+    const indexTargetMatch = cleanStmt.match(
+      /^CREATE\s+(?:UNIQUE\s+)?INDEX(?:\s+IF\s+NOT\s+EXISTS)?\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?[A-Za-z0-9_]+['"`\]]?\s+ON\s+['"`[]?([A-Za-z0-9_]+)['"`\]]?/i,
+    );
+    const targetName = (targetMatch?.[1] ?? indexTargetMatch?.[1])?.toLowerCase() ?? null;
     if (targetName) {
       const meta = shadowToFts.get(targetName);
       if (
         meta &&
         meta.suffix === "_content" &&
         !meta.hasExternalContent &&
+        !meta.isContentless &&
         meta.columns.length > 0 &&
-        /^INSERT(?:\s+OR\s+\w+)?\s+INTO\b/i.test(stmt)
+        /^INSERT(?:\s+OR\s+\w+)?\s+INTO\b/i.test(cleanStmt)
       ) {
-        const valuesMatch = stmt.match(/\bVALUES\s*\([\s\S]+\)\s*;?$/i);
+        const ftsKey = meta.name.toLowerCase();
+        if (ftsWithDirectDataInserts.has(ftsKey)) {
+          strippedCount += 1;
+          continue;
+        }
+        const valuesMatch = cleanStmt.match(
+          /^INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(?:['"`[]?main['"`\]]?\s*\.\s*)?['"`[]?[A-Za-z0-9_]+['"`\]]?(?:\s*\([^)]*\))?\s+(VALUES\s*\([\s\S]+\))\s*;?$/i,
+        );
         if (valuesMatch) {
           const colList = ["rowid", ...meta.columns].map((c) => quoteIdent(c)).join(", ");
-          kept.push(
-            `INSERT INTO ${quoteIdent(meta.name)}(${colList}) ${valuesMatch[0].replace(/;?$/, ";")}`,
-          );
+          const rewritten = `INSERT INTO ${quoteIdent(meta.name)}(${colList}) ${valuesMatch[1].replace(/;?$/, ";")}`;
+          if (createdFts.has(ftsKey)) {
+            kept.push(rewritten);
+          } else {
+            const list = pendingFtsInserts.get(ftsKey) ?? [];
+            list.push(rewritten);
+            pendingFtsInserts.set(ftsKey, list);
+          }
           strippedCount += 1;
           continue;
         }
@@ -819,25 +1087,75 @@ export function sanitizeD1SqlDump(rawSql) {
         continue;
       }
     }
-    kept.push(stmt);
+    kept.push(ensureSemicolon(stmt));
   }
 
+  for (const list of pendingFtsInserts.values()) {
+    kept.push(...list);
+  }
+
+  const beforeCommitStmts = [];
   for (const meta of ftsMeta.values()) {
-    if (!meta.hasExternalContent) continue;
+    if (meta.isContentless) continue;
     const rebuildStmt = `INSERT INTO ${quoteIdent(meta.name)}(${quoteIdent(meta.name)}) VALUES('rebuild');`;
-    const alreadyPresent = kept.some(
-      (s) =>
-        s.toLowerCase().includes(meta.name.toLowerCase()) &&
-        /VALUES\s*\(\s*'rebuild'\s*\)/i.test(s),
-    );
+    const alreadyPresent = kept.some((s) => {
+      const clean = stripLeadingSqlComments(s);
+      return (
+        clean.toLowerCase().includes(meta.name.toLowerCase()) &&
+        /VALUES\s*\(\s*'rebuild'\s*\)/i.test(clean)
+      );
+    });
     if (!alreadyPresent) {
-      const commitIdx = kept.findIndex((s) => /^COMMIT\s*;?$/i.test(s));
-      if (commitIdx !== -1) {
-        kept.splice(commitIdx, 0, rebuildStmt);
-      } else {
-        kept.push(rebuildStmt);
+      beforeCommitStmts.push(rebuildStmt);
+    }
+  }
+  beforeCommitStmts.push(...deferredTriggers);
+
+  if (beforeCommitStmts.length > 0) {
+    let commitIdx = -1;
+    for (let i = kept.length - 1; i >= 0; i -= 1) {
+      if (/^(?:COMMIT|END)(?:\s+TRANSACTION)?\s*;?$/i.test(stripLeadingSqlComments(kept[i]))) {
+        commitIdx = i;
+        break;
       }
     }
+    if (commitIdx !== -1) {
+      kept.splice(commitIdx, 0, ...beforeCommitStmts);
+    } else {
+      kept.push(...beforeCommitStmts);
+    }
+  }
+
+  const firstBeginIdx = kept.findIndex((s) =>
+    /^BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\s*;?$/i.test(
+      stripLeadingSqlComments(s),
+    ),
+  );
+  const searchEndForFkOff = firstBeginIdx === -1 ? kept.length : firstBeginIdx;
+  const hasFkOffBeforeBegin = kept
+    .slice(0, searchEndForFkOff)
+    .some((s) =>
+      /^PRAGMA\s+foreign_keys\s*=\s*(?:OFF|0|FALSE)\s*;?$/i.test(stripLeadingSqlComments(s)),
+    );
+  if (!hasFkOffBeforeBegin) {
+    kept.unshift("PRAGMA foreign_keys = OFF;");
+  }
+
+  let lastCommitIdx = -1;
+  for (let i = kept.length - 1; i >= 0; i -= 1) {
+    if (/^(?:COMMIT|END)(?:\s+TRANSACTION)?\s*;?$/i.test(stripLeadingSqlComments(kept[i]))) {
+      lastCommitIdx = i;
+      break;
+    }
+  }
+  const searchStartForFkOn = lastCommitIdx === -1 ? 0 : lastCommitIdx + 1;
+  const hasFkOnAfterCommit = kept
+    .slice(searchStartForFkOn)
+    .some((s) =>
+      /^PRAGMA\s+foreign_keys\s*=\s*(?:ON|1|TRUE)\s*;?$/i.test(stripLeadingSqlComments(s)),
+    );
+  if (!hasFkOnAfterCommit) {
+    kept.push("PRAGMA foreign_keys = ON;");
   }
 
   const sql = `${kept.join("\n")}\n`;

@@ -1,6 +1,15 @@
 import { env } from "cloudflare:workers";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
+import { purgeDeletedRooms } from "../src/room-lifecycle";
+import { executeOrgDeletion } from "../src/w1-privacy";
+import {
+  escapeSrtText,
+  parseCsvRecords,
+  parseStrictCsvPriceCents,
+  resolveAndValidateCitationUrl,
+  validateCitationUrl,
+} from "../src/w4-domain-packs";
 import { registerW4PacksRoutes, type AppEnv } from "../src/w4-packs-engine";
 import { createStudio, hire, openBrowserSession, organizationStub } from "./helpers";
 
@@ -1160,5 +1169,795 @@ describe("Wave W4 Industry Packs Engine & Domain Operations", () => {
       { csv: "sku,title,price_cents,image_url\nSKU-XSS,Bad Image,1000,javascript:alert(1)" },
     );
     expect(badImgCsv.status).toBe(400);
+  });
+
+  it("[H-01] blocks slashless/private/IPv6-mapped SSRF URLs across Research, Commerce, and Creator while persisting normalized URLs", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W4 H01 SSRF Audit Org");
+    const room = await store.createRoom(org.id, { name: "SSRF Guard Room", departmentId: null });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const activeEnv = w4Env();
+
+    const ssrfPayloads = [
+      "http:127.0.0.1",
+      "http:/127.0.0.1",
+      "http:///127.0.0.1",
+      "http://127.0.0.1",
+      "http://127.0.0.1:8080/api",
+      "http://10.0.0.5/secret",
+      "http://172.16.0.1/internal",
+      "http://192.168.1.10/router",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::1]/loopback",
+      "http://[fc00::1]/ula",
+      "http://[fe80::1]/link-local",
+      "http://[::ffff:127.0.0.1]/mapped",
+      "http://[::ffff:7f00:1]/mapped-hex",
+      "https://internal.local/admin",
+      "https://metadata.google.internal/computeMetadata/v1/",
+      "https://localhost/health",
+      "https://user:pass@example.com/resource",
+    ];
+
+    for (const badUrl of ssrfPayloads) {
+      expect(validateCitationUrl(badUrl).ok).toBe(false);
+
+      const resSrc = await apiJson<{ error: { code: string } }>(
+        app,
+        activeEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/pack-ops/research/sources`,
+        ownerAuth,
+        { claim_id: "ssrf-check", title: "Blocked Citation", source_url: badUrl },
+      );
+      expect(resSrc.status).toBe(400);
+      expect(resSrc.data.error.code).toBe("INVALID_CITATION_URL");
+
+      const comProd = await apiJson<{ error: { code: string } }>(
+        app,
+        activeEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/pack-ops/commerce/products`,
+        ownerAuth,
+        { sku: "SKU-SSRF", title: "Blocked Product", price_cents: 1000, image_url: badUrl },
+      );
+      expect(comProd.status).toBe(400);
+
+      const comCsv = await apiJson<{ error: { code: string } }>(
+        app,
+        activeEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/pack-ops/commerce/products/import-csv`,
+        ownerAuth,
+        { csv: `sku,title,price_cents,image_url\nSKU-CSV-SSRF,Blocked CSV,1000,${badUrl}` },
+      );
+      expect(comCsv.status).toBe(400);
+
+      const creAsset = await apiJson<{ error: { code: string } }>(
+        app,
+        activeEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${room.id}/pack-ops/creator/assets`,
+        ownerAuth,
+        {
+          asset_type: "image",
+          title: "Blocked Asset",
+          license_name: "CC-BY-4.0",
+          license_url: badUrl,
+          asset_uri: "r2://assets/blocked.png",
+        },
+      );
+      expect(creAsset.status).toBe(400);
+    }
+
+    // DNS-rebinding helper rejects domains resolving to private IPs and accepts public IPs
+    const privateDnsFetcher: typeof fetch = async () =>
+      new Response(JSON.stringify({ Answer: [{ type: 1, data: "127.0.0.1" }] }), {
+        status: 200,
+        headers: { "content-type": "application/dns-json" },
+      });
+    const publicDnsFetcher: typeof fetch = async () =>
+      new Response(JSON.stringify({ Answer: [{ type: 1, data: "93.184.216.34" }] }), {
+        status: 200,
+        headers: { "content-type": "application/dns-json" },
+      });
+    expect(
+      (await resolveAndValidateCitationUrl("https://rebind.kumiro.example/doc", privateDnsFetcher))
+        .ok,
+    ).toBe(false);
+    expect(
+      await resolveAndValidateCitationUrl("HTTP://EXAMPLE.COM/Docs/Guide", publicDnsFetcher),
+    ).toEqual({ ok: true, url: "http://example.com/Docs/Guide" });
+
+    // Valid public URLs are accepted and persisted in normalized URL form across all 4 endpoints
+    const srcCreated = await apiJson<{ ok: boolean; source: { source_url: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/research/sources`,
+      ownerAuth,
+      {
+        claim_id: "norm-1",
+        title: "Normalized Source",
+        source_url: "HTTPS://EXAMPLE.COM:443/Path/To/Paper?ref=1",
+      },
+    );
+    expect(srcCreated.status).toBe(201);
+    expect(srcCreated.data.source.source_url).toBe("https://example.com/Path/To/Paper?ref=1");
+
+    const prodCreated = await apiJson<{ ok: boolean; product: { image_url: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/commerce/products`,
+      ownerAuth,
+      {
+        sku: "NORM-PROD-1",
+        title: "Normalized Product",
+        price_cents: 2500,
+        image_url: "HTTP://CDN.EXAMPLE.COM:80/images/hero.png",
+      },
+    );
+    expect(prodCreated.status).toBe(201);
+    expect(prodCreated.data.product.image_url).toBe("http://cdn.example.com/images/hero.png");
+
+    const csvCreated = await apiJson<{
+      ok: boolean;
+      products: Array<{ sku: string; image_url: string }>;
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/commerce/products/import-csv`,
+      ownerAuth,
+      {
+        csv: "sku,title,price,image_url\nNORM-CSV-1,CSV Normalized,19.99,HTTPS://ASSETS.EXAMPLE.COM/catalog/item.webp",
+      },
+    );
+    expect(csvCreated.status).toBe(201);
+    const csvProd = csvCreated.data.products.find((p) => p.sku === "NORM-CSV-1");
+    expect(csvProd?.image_url).toBe("https://assets.example.com/catalog/item.webp");
+
+    const assetCreated = await apiJson<{ ok: boolean; asset: { license_url: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/creator/assets`,
+      ownerAuth,
+      {
+        asset_type: "font",
+        title: "Normalized Font",
+        license_name: "OFL",
+        license_url: "HTTPS://SCRIPTS.SIL.ORG/OFL",
+        asset_uri: "r2://assets/ofl.woff2",
+      },
+    );
+    expect(assetCreated.status).toBe(201);
+    expect(assetCreated.data.asset.license_url).toBe("https://scripts.sil.org/OFL");
+  });
+
+  it("[H-09] preserves 100% Shopify & TikTok Shop CSV round-trip fidelity, multi-locale rows, unquoted inch quotes, and strict price parsing", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W4 H09 CSV Roundtrip Org");
+    const sourceRoom = await store.createRoom(org.id, {
+      name: "Catalog Source Room",
+      departmentId: null,
+    });
+    const shopifyImportRoom = await store.createRoom(org.id, {
+      name: "Shopify Roundtrip Room",
+      departmentId: null,
+    });
+    const tiktokImportRoom = await store.createRoom(org.id, {
+      name: "TikTok Roundtrip Room",
+      departmentId: null,
+    });
+    const externalCsvRoom = await store.createRoom(org.id, {
+      name: "External Aliases Room",
+      departmentId: null,
+    });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const activeEnv = w4Env();
+
+    // Direct parser checks for unquoted mid-field quotes and strict integer/decimal prices
+    const rawUnquotedInchRows = parseCsvRecords(
+      [
+        "sku,title,description,price,locale,publish_channel,currency,image_url",
+        'SKU-SLEEVE-15,15" Laptop Sleeve,Fits 15" pro notebooks,29.99,en,shopify,USD,https://cdn.example.com/sleeve-en.png',
+        'SKU-SLEEVE-15,Túi chống sốc 15",Vải dày cho máy 15",750000,vi,tiktok_shop,VND,https://cdn.example.com/sleeve-vi.png',
+        'SKU-SLEEVE-15,15" スリーブケース,15" ノート対応,4500.5,ja,custom,JPY,https://cdn.example.com/sleeve-ja.png',
+      ].join("\n"),
+    );
+    expect(rawUnquotedInchRows).toHaveLength(4);
+    expect(rawUnquotedInchRows[1]?.[1]).toBe('15" Laptop Sleeve');
+    expect(parseStrictCsvPriceCents("29.99", "decimal")).toBe(2999);
+    expect(parseStrictCsvPriceCents("19.9", "decimal")).toBe(1990);
+    expect(parseStrictCsvPriceCents("0x10", "cents")).toBeNull();
+    expect(parseStrictCsvPriceCents("12.345", "decimal")).toBeNull();
+    expect(parseStrictCsvPriceCents("-5.00", "decimal")).toBeNull();
+
+    // Reject malformed price tokens via HTTP 400 INVALID_CSV
+    for (const badPrice of ["0x10", "12.345", "-5.00", "NaN", "1e4"]) {
+      const badPriceRes = await apiJson<{ error: { code: string } }>(
+        app,
+        activeEnv,
+        "POST",
+        `/orgs/${org.id}/rooms/${sourceRoom.id}/pack-ops/commerce/products/import-csv`,
+        ownerAuth,
+        { csv: `sku,title,price\nSKU-BAD,Bad Price,${badPrice}` },
+      );
+      expect(badPriceRes.status).toBe(400);
+      expect(badPriceRes.data.error.code).toBe("INVALID_CSV");
+    }
+
+    // Import multi-locale (en/vi/ja) catalog with unquoted 15" inch marks in titles & descriptions
+    const seedCsv = [
+      "sku,title,description,price,locale,publish_channel,currency,image_url",
+      'SKU-SLEEVE-15,15" Laptop Sleeve,Fits 15" pro notebooks,29.99,en,shopify,USD,https://cdn.example.com/sleeve-en.png',
+      'SKU-SLEEVE-15,Túi chống sốc 15",Vải dày cho máy 15",7500.00,vi,tiktok_shop,VND,https://cdn.example.com/sleeve-vi.png',
+      'SKU-SLEEVE-15,15" スリーブケース,15" ノート対応,4500.5,ja,custom,JPY,https://cdn.example.com/sleeve-ja.png',
+      'SKU-STAND-27,27" Monitor Stand,Heavy duty 27" riser,89.95,en,shopify,USD,https://cdn.example.com/stand-en.png',
+    ].join("\n");
+
+    const seedRes = await apiJson<{
+      ok: boolean;
+      imported_count: number;
+      products: Array<{
+        sku: string;
+        title: string;
+        description: string;
+        price_cents: number;
+        currency: string;
+        image_url: string | null;
+        locale: string;
+        publish_channel: string;
+      }>;
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${sourceRoom.id}/pack-ops/commerce/products/import-csv`,
+      ownerAuth,
+      { csv: seedCsv },
+    );
+    expect(seedRes.status).toBe(201);
+    expect(seedRes.data.imported_count).toBe(4);
+    expect(seedRes.data.products).toHaveLength(4);
+
+    const normalizeCatalog = (
+      items: Array<{
+        sku: string;
+        title: string;
+        description: string;
+        price_cents: number;
+        currency: string;
+        image_url: string | null;
+        locale: string;
+        publish_channel: string;
+      }>,
+    ) =>
+      [...items]
+        .map((p) => ({
+          sku: p.sku,
+          title: p.title,
+          description: p.description,
+          price_cents: p.price_cents,
+          currency: p.currency,
+          image_url: p.image_url,
+          locale: p.locale,
+          publish_channel: p.publish_channel,
+        }))
+        .sort((a, b) => `${a.sku}:${a.locale}`.localeCompare(`${b.sku}:${b.locale}`));
+
+    const expectedCatalog = normalizeCatalog(seedRes.data.products);
+
+    // 1. Export Shopify CSV and import directly back into shopifyImportRoom
+    const shopifyExportRes = await app.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${sourceRoom.id}/pack-ops/commerce/products/export.csv?channel=shopify`,
+        { headers: { authorization: `Bearer ${ownerAuth}` } },
+      ),
+      activeEnv,
+      ctx,
+    );
+    expect(shopifyExportRes.status).toBe(200);
+    const shopifyCsv = await shopifyExportRes.text();
+
+    const shopifyReimport = await apiJson<{
+      ok: boolean;
+      imported_count: number;
+      products: typeof seedRes.data.products;
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${shopifyImportRoom.id}/pack-ops/commerce/products/import-csv`,
+      ownerAuth,
+      { csv: shopifyCsv },
+    );
+    expect(shopifyReimport.status).toBe(201);
+    expect(shopifyReimport.data.imported_count).toBe(4);
+    expect(normalizeCatalog(shopifyReimport.data.products)).toEqual(expectedCatalog);
+
+    // 2. Export TikTok Shop CSV and import directly back into tiktokImportRoom
+    const tiktokExportRes = await app.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${sourceRoom.id}/pack-ops/commerce/products/export.csv?channel=tiktok_shop`,
+        { headers: { authorization: `Bearer ${ownerAuth}` } },
+      ),
+      activeEnv,
+      ctx,
+    );
+    expect(tiktokExportRes.status).toBe(200);
+    const tiktokCsv = await tiktokExportRes.text();
+
+    const tiktokReimport = await apiJson<{
+      ok: boolean;
+      imported_count: number;
+      products: typeof seedRes.data.products;
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${tiktokImportRoom.id}/pack-ops/commerce/products/import-csv`,
+      ownerAuth,
+      { csv: tiktokCsv },
+    );
+    expect(tiktokReimport.status).toBe(201);
+    expect(tiktokReimport.data.imported_count).toBe(4);
+    expect(normalizeCatalog(tiktokReimport.data.products)).toEqual(expectedCatalog);
+
+    // 3. External TikTok Shop & Shopify header auto-detection when Publish Channel / Locale columns are omitted
+    const extTiktok = await apiJson<{
+      ok: boolean;
+      products: Array<{ sku: string; publish_channel: string; locale: string }>;
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${externalCsvRoom.id}/pack-ops/commerce/products/import-csv`,
+      ownerAuth,
+      {
+        csv: "SKU,Product Name,Description,Price,Currency,Image URL\nEXT-TT-1,Ring Light,Studio LED,34.50,USD,https://cdn.example.com/light.png",
+        default_locale: "vi",
+      },
+    );
+    expect(extTiktok.status).toBe(201);
+    expect(extTiktok.data.products[0]).toMatchObject({
+      sku: "EXT-TT-1",
+      publish_channel: "tiktok_shop",
+      locale: "vi",
+    });
+  });
+
+  it("[M-05] & [M-06] resets rejected Support drafts to pending for inline approval and collapses whitespace-only lines in Creator SRT", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W4 M05 M06 Org");
+    const room = await store.createRoom(org.id, { name: "Support & SRT Room", departmentId: null });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const emp = await hireAuthorizedEmployee(store, org, "Support Triage Bot");
+    await store.addRoomMember(org.id, room.id, emp.id);
+    const empSession = await openBrowserSession(org, emp.id);
+    const activeEnv = w4Env();
+
+    // [M-05] Create ticket -> reject -> approve fails 409 -> revise via /draft -> resets to pending -> /approve with inline final_reply succeeds
+    const createdTicket = await apiJson<{
+      ok: boolean;
+      ticket: { id: string; approval_status: string };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/support/tickets`,
+      ownerAuth,
+      {
+        channel: "slack",
+        requester_ref: "vip@kumiro.example",
+        subject: "Refund status inquiry",
+        draft_reply: "Initial draft needing revision.",
+      },
+    );
+    expect(createdTicket.status).toBe(201);
+    const ticketId = createdTicket.data.ticket.id;
+
+    const rejectedTicket = await apiJson<{
+      ok: boolean;
+      ticket: { approval_status: string; approved_by: string | null };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/support/tickets/${ticketId}/reject`,
+      ownerAuth,
+      {},
+    );
+    expect(rejectedTicket.status).toBe(200);
+    expect(rejectedTicket.data.ticket.approval_status).toBe("rejected");
+    expect(rejectedTicket.data.ticket.approved_by).toBe(org.createdByUserId);
+
+    const blockedApprove = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/support/tickets/${ticketId}/approve`,
+      ownerAuth,
+      { final_reply: "Should not approve while rejected" },
+    );
+    expect(blockedApprove.status).toBe(409);
+    expect(blockedApprove.data.error.code).toBe("INVALID_STATE");
+
+    const revisedDraft = await apiJson<{
+      ok: boolean;
+      ticket: { approval_status: string; approved_by: string | null; draft_reply: string };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/support/tickets/${ticketId}/draft`,
+      empSession.token,
+      { draft_reply: "Revised polite refund timeline response." },
+      { "x-employee-id": emp.id },
+    );
+    expect(revisedDraft.status).toBe(200);
+    expect(revisedDraft.data.ticket.approval_status).toBe("pending");
+    expect(revisedDraft.data.ticket.approved_by).toBeNull();
+    expect(revisedDraft.data.ticket.draft_reply).toBe("Revised polite refund timeline response.");
+
+    const approvedTicket = await apiJson<{
+      ok: boolean;
+      ticket: { approval_status: string; final_reply: string; approved_by: string };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/support/tickets/${ticketId}/approve`,
+      ownerAuth,
+      { final_reply: "Final human-edited refund confirmation sent." },
+    );
+    expect(approvedTicket.status).toBe(200);
+    expect(approvedTicket.data.ticket.approval_status).toBe("approved");
+    expect(approvedTicket.data.ticket.final_reply).toBe(
+      "Final human-edited refund confirmation sent.",
+    );
+    expect(approvedTicket.data.ticket.approved_by).toBe(org.createdByUserId);
+
+    // [M-06] escapeSrtText collapses \n   \n and \r\n\t\r\n so whitespace-only lines never split an SRT cue
+    expect(escapeSrtText("Intro line\n   \nSecond line\r\n\t \r\n\nThird line")).toBe(
+      "Intro line\nSecond line\nThird line",
+    );
+
+    const sbScene = await apiJson<{ ok: boolean }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${room.id}/pack-ops/creator/storyboards`,
+      ownerAuth,
+      {
+        title: "Whitespace Cue Scene",
+        scene_no: 1,
+        speaker: "Narrator",
+        dialogue: "First line\n   \nSecond line\r\n\t\r\nThird line",
+        duration_sec: 6,
+      },
+    );
+    expect(sbScene.status).toBe(201);
+
+    const srtRes = await app.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/pack-ops/creator/storyboards/export.srt`,
+        { headers: { authorization: `Bearer ${ownerAuth}` } },
+      ),
+      activeEnv,
+      ctx,
+    );
+    expect(srtRes.status).toBe(200);
+    const srtBody = await srtRes.text();
+    expect(srtBody.trim().split(/\n\n+/)).toHaveLength(1);
+    expect(srtBody).toContain("Narrator: First line\nSecond line\nThird line");
+    expect(srtBody).not.toMatch(/\n[ \t]+\n/);
+  });
+
+  it("[H-07.2] & [M-08] enforces Agency room quota, non-admin hub listing with hub_room_id & report-preview, engine RBAC/idempotency/kill-switch/notes, and room/org deletion cleanup", async () => {
+    const app = createTestApp();
+    const { store, org } = await createStudio("W4 Agency & Lifecycle Org");
+    const hubRoom = await store.createRoom(org.id, { name: "Agency Hub Room", departmentId: null });
+    const ownerAuth = await issueHumanToken(org.id, org.createdByUserId);
+    const activeEnv = w4Env();
+
+    // Non-admin human operators A and B in hubRoom
+    const operatorA = await store.createHumanUser({ displayName: "Agency Operator A" });
+    const operatorB = await store.createHumanUser({ displayName: "Agency Operator B" });
+    for (const user of [operatorA, operatorB]) {
+      await organizationStub(org.id).upsertHumanMember({
+        orgId: org.id,
+        actorType: "human",
+        actorId: org.createdByUserId,
+        targetUserId: user.id,
+        role: "member",
+      });
+      await env.DB.prepare(
+        `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+         VALUES (?, ?, 'human', ?, 'member')`,
+      )
+        .bind(org.id, hubRoom.id, user.id)
+        .run();
+    }
+    const operatorAAuth = await issueHumanToken(org.id, operatorA.id);
+    const operatorBAuth = await issueHumanToken(org.id, operatorB.id);
+
+    // [M-08] Non-admin operator A provisions an Agency client from hubRoom and lists it back with hub_room_id
+    const createdClient = await apiJson<{
+      ok: boolean;
+      client: {
+        id: string;
+        hub_room_id: string | null;
+        workspace_room_id: string;
+        has_report_share: boolean;
+        report_share_ref: string;
+      };
+      report_view_code: string;
+      report_share_url: string;
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients`,
+      operatorAAuth,
+      {
+        client_name: " Horizon Retail ",
+        content_calendar: [{ week: 1, deliverable: "Launch Reel" }],
+      },
+    );
+    expect(createdClient.status).toBe(201);
+    expect(createdClient.data.client.hub_room_id).toBe(hubRoom.id);
+    expect(createdClient.data.client.has_report_share).toBe(true);
+    expect(createdClient.data.report_view_code).toMatch(/^shr_[0-9a-f]{32}$/);
+    expect(createdClient.data.report_share_url).toContain("/report-preview?code=");
+
+    const operatorAList = await apiJson<{
+      ok: boolean;
+      clients: Array<{ id: string; hub_room_id: string | null; has_report_share: boolean }>;
+    }>(
+      app,
+      activeEnv,
+      "GET",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients`,
+      operatorAAuth,
+    );
+    expect(operatorAList.status).toBe(200);
+    expect(operatorAList.data.clients).toHaveLength(1);
+    expect(operatorAList.data.clients[0]).toMatchObject({
+      id: createdClient.data.client.id,
+      hub_room_id: hubRoom.id,
+      has_report_share: true,
+    });
+
+    // Unassigned non-admin operator B in hubRoom cannot see operator A's isolated client
+    const operatorBList = await apiJson<{ ok: boolean; clients: unknown[] }>(
+      app,
+      activeEnv,
+      "GET",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients`,
+      operatorBAuth,
+    );
+    expect(operatorBList.status).toBe(200);
+    expect(operatorBList.data.clients).toEqual([]);
+
+    // One-time report_view_code unlocks read-only report-preview; wrong code returns 403
+    const validPreview = await app.fetch(
+      new Request(`https://placeholder-api.test${createdClient.data.report_share_url}`),
+      activeEnv,
+      ctx,
+    );
+    expect(validPreview.status).toBe(200);
+    const previewData = (await validPreview.json()) as {
+      ok: boolean;
+      report_preview: { client_id: string; hub_room_id: string };
+    };
+    expect(previewData.report_preview.client_id).toBe(createdClient.data.client.id);
+    expect(previewData.report_preview.hub_room_id).toBe(hubRoom.id);
+
+    const wrongPreview = await app.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients/${createdClient.data.client.id}/report-preview?code=shr_00000000000000000000000000000000`,
+      ),
+      activeEnv,
+      ctx,
+    );
+    expect(wrongPreview.status).toBe(403);
+
+    // [H-07.2] Free plan (limit=2 active rooms) blocks 3rd room creation via Agency client with 402 PLAN_LIMIT_REACHED
+    const billingOnEnv = w4Env({ BILLING_ENABLED: "1" });
+    const overQuotaClient = await apiJson<{ error: { code: string; resource: string } }>(
+      app,
+      billingOnEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients`,
+      ownerAuth,
+      { client_name: "Over Quota Client" },
+    );
+    expect(overQuotaClient.status).toBe(402);
+    expect(overQuotaClient.data.error.code).toBe("PLAN_LIMIT_REACHED");
+    expect(overQuotaClient.data.error.resource).toBe("rooms");
+
+    // Custom pack overwrite RBAC: operatorA creates custom pack; operatorB blocked 403; operatorA & owner succeed
+    const customUploadA = await apiJson<{ ok: boolean }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/packs/custom`,
+      operatorAAuth,
+      CUSTOM_LEGAL_PACK,
+    );
+    expect(customUploadA.status).toBe(201);
+
+    const hijackOverwriteB = await apiJson<{ error: { code: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/packs/custom`,
+      operatorBAuth,
+      { ...CUSTOM_LEGAL_PACK, version: "1.1.0" },
+    );
+    expect(hijackOverwriteB.status).toBe(403);
+    expect(hijackOverwriteB.data.error.code).toBe("FORBIDDEN");
+
+    const authorUpdateA = await apiJson<{ ok: boolean; pack: { version: string } }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/packs/custom`,
+      operatorAAuth,
+      { ...CUSTOM_LEGAL_PACK, version: "1.1.0" },
+    );
+    expect(authorUpdateA.status).toBe(201);
+    expect(authorUpdateA.data.pack.version).toBe("1.1.0");
+
+    // Idempotent pack install into hubRoom returns 200 deduplicated=true without duplicating tasks
+    const firstInstall = await apiJson<{
+      ok: boolean;
+      installation: { id: string };
+      scaffolded_tasks: unknown[];
+    }>(app, activeEnv, "POST", `/orgs/${org.id}/packs/legal-contract-review/install`, ownerAuth, {
+      room_id: hubRoom.id,
+    });
+    expect(firstInstall.status).toBe(201);
+    expect(firstInstall.data.scaffolded_tasks).toHaveLength(2);
+
+    const secondInstall = await apiJson<{
+      ok: boolean;
+      deduplicated: boolean;
+      installation: { id: string };
+      scaffolded_tasks: unknown[];
+    }>(app, activeEnv, "POST", `/orgs/${org.id}/packs/legal-contract-review/install`, ownerAuth, {
+      room_id: hubRoom.id,
+    });
+    expect(secondInstall.status).toBe(200);
+    expect(secondInstall.data.deduplicated).toBe(true);
+    expect(secondInstall.data.installation.id).toBe(firstInstall.data.installation.id);
+    expect(secondInstall.data.scaffolded_tasks).toEqual([]);
+
+    // Step kill-switch recheck: disabling W4_CUSTOM_PACKS_ENABLED blocks step execution with 404 FEATURE_DISABLED
+    const killSwitchStep = await apiJson<{ error: { code: string } }>(
+      app,
+      w4Env({ W4_CUSTOM_PACKS_ENABLED: "0" }),
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/packs/${firstInstall.data.installation.id}/steps/extract_clauses/run`,
+      ownerAuth,
+      {},
+    );
+    expect(killSwitchStep.status).toBe(404);
+    expect(killSwitchStep.data.error.code).toBe("FEATURE_DISABLED");
+
+    // Step approval_note persistence (and stripping spoofed caller approval fields)
+    const gatedCustomStep = await apiJson<{
+      ok: boolean;
+      step_run: { id: string; status: string; output: Record<string, unknown> };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/packs/${firstInstall.data.installation.id}/steps/counsel_signoff/run`,
+      ownerAuth,
+      { output: { approval_note: "spoofed-note", approved_by: "spoofed-user" } },
+    );
+    expect(gatedCustomStep.status).toBe(201);
+    expect(gatedCustomStep.data.step_run.status).toBe("pending_approval");
+    expect(gatedCustomStep.data.step_run.output.approval_note).toBeUndefined();
+
+    const approvedCustomStep = await apiJson<{
+      ok: boolean;
+      step_run: { status: string; output: { approval_note: string; approved_by: string } };
+    }>(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/packs/steps/${gatedCustomStep.data.step_run.id}/approve`,
+      ownerAuth,
+      { note: "Counsel verified liability cap at 12 months." },
+    );
+    expect(approvedCustomStep.status).toBe(200);
+    expect(approvedCustomStep.data.step_run.status).toBe("completed");
+    expect(approvedCustomStep.data.step_run.output.approval_note).toBe(
+      "Counsel verified liability cap at 12 months.",
+    );
+    expect(approvedCustomStep.data.step_run.output.approved_by).toBe(org.createdByUserId);
+
+    // Seed domain data in client workspace room, archive & purge it via purgeDeletedRooms
+    const clientWsId = createdClient.data.client.workspace_room_id;
+    await apiJson(app, activeEnv, "POST", `/orgs/${org.id}/packs/commerce/install`, ownerAuth, {
+      room_id: clientWsId,
+    });
+    await apiJson(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${clientWsId}/pack-ops/commerce/products`,
+      ownerAuth,
+      { sku: "PURGE-SKU-1", title: "Purge Test Item", price_cents: 900 },
+    );
+
+    const nowMs = Date.now();
+    const expiredDeletedAtMs = nowMs - 31 * 86_400_000;
+    await env.DB.prepare(`UPDATE rooms SET status = 'archived', deleted_at_ms = ? WHERE id = ?`)
+      .bind(expiredDeletedAtMs, clientWsId)
+      .run();
+
+    const purgedCount = await purgeDeletedRooms(w4Env({ V7_GATEWAY_ENABLED: "1" }), nowMs);
+    expect(purgedCount).toBeGreaterThanOrEqual(1);
+
+    const purgedRoomRow = await env.DB.prepare(`SELECT id FROM rooms WHERE id = ?`)
+      .bind(clientWsId)
+      .first();
+    expect(purgedRoomRow).toBeNull();
+    const purgedAgencyRow = await env.DB.prepare(
+      `SELECT id FROM w4_agency_clients WHERE workspace_room_id = ?`,
+    )
+      .bind(clientWsId)
+      .first();
+    expect(purgedAgencyRow).toBeNull();
+
+    // executeOrgDeletion cleans up all remaining W4 tables (custom packs, installations, step runs, agency clients, domain rows)
+    await apiJson(
+      app,
+      activeEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients`,
+      ownerAuth,
+      { client_name: "Org Deletion Client" },
+    );
+    const reqIso = new Date(nowMs).toISOString();
+    const schedIso = new Date(nowMs + 7 * 86_400_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO org_privacy_policies (
+         org_id, message_retention_days, audit_retention_days,
+         deletion_requested_at, deletion_scheduled_for, deletion_cancelled_at,
+         requested_by_user_id, updated_at
+       ) VALUES (?, 365, 365, ?, ?, NULL, ?, ?)
+       ON CONFLICT(org_id) DO UPDATE SET
+         deletion_requested_at = excluded.deletion_requested_at,
+         deletion_scheduled_for = excluded.deletion_scheduled_for,
+         deletion_cancelled_at = NULL,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(org.id, reqIso, schedIso, org.createdByUserId, reqIso)
+      .run();
+
+    const orgDelResult = await executeOrgDeletion(env.DB, org.id, nowMs + 8 * 86_400_000);
+    expect(orgDelResult.ok).toBe(true);
+
+    for (const w4Table of [
+      "w4_pack_step_runs",
+      "w4_pack_installations",
+      "w4_custom_pack_manifests",
+      "w4_agency_clients",
+      "w4_commerce_products",
+    ]) {
+      const remaining = await env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM ${w4Table} WHERE org_id = ?`,
+      )
+        .bind(org.id)
+        .first<{ cnt: number }>();
+      expect(Number(remaining?.cnt ?? 0)).toBe(0);
+    }
   });
 });

@@ -1,11 +1,11 @@
 import { registerKumiroBootstrapRoutes } from "./kumiro-bootstrap-route";
 import { accessConfig, verifyApplicationAccess } from "./access-jwt";
 import { registerWaitlist } from "./public-waitlist";
-import { registerPlatformAdmin } from "./platform-admin";
+import { registerPlatformAdmin, verifyPlatformAdmin } from "./platform-admin";
 import { bumped, controls, digest, recordHealth } from "./platform-control";
 import { sweepRecovery } from "./recovery";
 import { sha256Hex, isId } from "@ai-company/domain";
-import { Hono } from "hono";
+import { Hono, type Context, type Next } from "hono";
 import { registerArtifactRoutes } from "./artifacts-route";
 import { registerGovernanceRoutes } from "./governance-route";
 import { registerHumanBootstrapRoutes } from "./human-bootstrap-route";
@@ -61,7 +61,7 @@ import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
 import { registerW1AuditRoutes } from "./w1-audit-log";
-import { registerW1PrivacyRoutes } from "./w1-privacy";
+import { registerW1PrivacyRoutes, runW1PrivacyLifecycleSweep } from "./w1-privacy";
 import { registerW1SecurityRoutes } from "./w1-security";
 import { registerW2AgentDirectoryRoutes } from "./w2-agent-directory";
 import { registerW2McpA2ARoutes } from "./w2-mcp-a2a";
@@ -81,8 +81,13 @@ import { registerW5MarketplaceRoutes } from "./w5-marketplace";
 import { registerW5PublicApiSdkRoutes } from "./w5-public-api-sdk";
 import { registerW5ToolConnectorRoutes } from "./w5-tool-connectors";
 import { registerW6PwaPushRoutes } from "./w6-pwa-push";
+import * as w7MeteringBilling from "./w7-metering-billing";
 import { registerW7MeteringBillingRoutes } from "./w7-metering-billing";
-import { registerW7TeamEnterpriseGrowthRoutes } from "./w7-team-enterprise-growth";
+import {
+  enforceW7RoomRbacIfEnabled,
+  registerW7TeamEnterpriseGrowthRoutes,
+  runDueW7ScheduledAuditExports,
+} from "./w7-team-enterprise-growth";
 import { registerW8StatusEmailRoutes } from "./w8-status-emails";
 
 export { AgentDO } from "@ai-company/agent";
@@ -228,6 +233,44 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
       404,
     );
   }
+  if (
+    isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED") &&
+    (c.req.header("authorization") || c.req.header("cookie"))
+  ) {
+    const principal = await resolveHttpPrincipal(
+      c.env,
+      orgId,
+      c.req.header("authorization"),
+      c.req.header("x-employee-id"),
+      "room.read",
+      {
+        cookieHeader: c.req.header("cookie"),
+        method: c.req.method,
+        csrfHeader: c.req.header("x-csrf-token"),
+      },
+    );
+    if (principal.decision === "ALLOW" && principal.actorType === "human" && principal.actorId) {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        orgId,
+        principal.actorId,
+        roomId,
+        "room.read",
+      );
+      if (!w7Rbac.allow) {
+        return c.json(
+          {
+            error: {
+              code: w7Rbac.reason,
+              message: "Room socket access was rejected.",
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
+    }
+  }
   if ((c.req.header("Upgrade") ?? "").toLowerCase() !== "websocket") {
     return c.json(
       {
@@ -277,6 +320,11 @@ app.get("/orgs/:orgId/rooms/:roomId/snapshot", async (c) => {
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "room.read",
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+    },
   );
   if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
     return c.json(
@@ -289,6 +337,27 @@ app.get("/orgs/:orgId/rooms/:roomId/snapshot", async (c) => {
       },
       401,
     );
+  }
+  if (principal.actorType === "human") {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      orgId,
+      principal.actorId,
+      roomId,
+      "room.read",
+    );
+    if (!w7Rbac.allow) {
+      return c.json(
+        {
+          error: {
+            code: w7Rbac.reason,
+            message: "Room snapshot was rejected.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
   }
   const snapshot = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).snapshot({
     orgId,
@@ -385,6 +454,25 @@ app.post("/orgs/:orgId/rooms/:roomId/controls", async (c) => {
         error: {
           code: "NO_PERMISSION",
           message: "Room controls are restricted to human operators.",
+          request_id: requestId,
+        },
+      },
+      403,
+    );
+  }
+  const w7ControlRbac = await enforceW7RoomRbacIfEnabled(
+    c.env,
+    orgId,
+    principal.actorId,
+    roomId,
+    "agent.remove",
+  );
+  if (!w7ControlRbac.allow) {
+    return c.json(
+      {
+        error: {
+          code: w7ControlRbac.reason,
+          message: "Room control was rejected.",
           request_id: requestId,
         },
       },
@@ -542,10 +630,25 @@ app.post("/orgs/:orgId/join", async (c) => {
     .bind(orgId, employeeId, await sha256Hex(code))
     .first<{ ok: number }>();
   if (matchingCode) {
-    const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
-      excludeEmployeeId: employeeId,
-    });
-    if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      if (await isIndexOrgAbuseLocked(c.env.DB, orgId)) {
+        return c.json(
+          {
+            error: {
+              code: "ORG_ABUSE_LOCKED",
+              message: "Organization billing is locked for abuse.",
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
+    } else {
+      const agentLimit = await checkResourceLimit(c.env, orgId, "agents", {
+        excludeEmployeeId: employeeId,
+      });
+      if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+    }
   }
   const result = await c.env.AGENT.getByName(`agent:${orgId}:${employeeId}`).redeem({
     orgId,
@@ -608,10 +711,25 @@ app.post("/j/:token", async (c) => {
     .bind(await sha256Hex(token))
     .first<{ org_id: string; employee_id: string }>();
   if (!join) return c.json(notFoundBody(requestId, "Join was not found."), 404);
-  const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
-    excludeEmployeeId: join.employee_id,
-  });
-  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    if (await isIndexOrgAbuseLocked(c.env.DB, join.org_id)) {
+      return c.json(
+        {
+          error: {
+            code: "ORG_ABUSE_LOCKED",
+            message: "Organization billing is locked for abuse.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+  } else {
+    const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
+      excludeEmployeeId: join.employee_id,
+    });
+    if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  }
   const result = await c.env.AGENT.getByName(`agent:${join.org_id}:${join.employee_id}`).redeem({
     orgId: join.org_id,
     employeeId: join.employee_id,
@@ -674,6 +792,37 @@ app.get("/orgs/:orgId/agents/:employeeId/socket", async (c) => {
   return stub.fetch(c.req.raw);
 });
 
+const requirePlatformAdminMiddleware = async (
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+  next: Next,
+) => {
+  if (c.req.method === "OPTIONS") return next();
+  try {
+    const admin = await verifyPlatformAdmin(c);
+    if (!admin) {
+      return Response.json(
+        { error: "Access denied" },
+        {
+          status: 403,
+          headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+        },
+      );
+    }
+  } catch {
+    return Response.json(
+      { error: "Operations unavailable" },
+      {
+        status: 503,
+        headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+      },
+    );
+  }
+  return next();
+};
+
+app.use("/admin", requirePlatformAdminMiddleware);
+app.use("/admin/*", requirePlatformAdminMiddleware);
+
 registerWaitlist(app);
 registerKumiroBootstrapRoutes(app);
 registerW1ObservabilityRoutes(app);
@@ -695,23 +844,41 @@ registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
 // W2/W3/W5/W7 own specific `/v1/*` routes outside V7_GATEWAY_ENABLED.
+function isW5PublicApiV1Path(path: string): boolean {
+  return (
+    path === "/v1/openapi.json" ||
+    path === "/v1/status" ||
+    path === "/v1/me" ||
+    path === "/v1/rooms" ||
+    /^\/v1\/rooms\/[^/]+\/messages$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
+    path === "/v1/webhooks" ||
+    path.startsWith("/v1/webhooks/")
+  );
+}
+
 function isUltraOwnedV1Path(path: string, env: Env): boolean {
   return (
     path.startsWith("/v1/approvals/callbacks/") ||
     path.startsWith("/v1/shares/") ||
     /^\/v1\/rooms\/[^/]+\/a2a$/.test(path) ||
     path.startsWith("/v1/connectors/") ||
-    path === "/v1/status" ||
     path === "/v1/status/public" ||
     path === "/v1/changelog/public" ||
-    path === "/v1/webhooks" ||
-    path.startsWith("/v1/webhooks/") ||
-    /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
-    (path === "/v1/openapi.json" && isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED")) ||
+    (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") && isW5PublicApiV1Path(path)) ||
     path.startsWith("/v1/scim/") ||
     path.startsWith("/v1/enterprise/") ||
     path.startsWith("/v1/analytics/")
   );
+}
+
+for (const tokenPattern of ["/orgs/:orgId/tokens", "/orgs/:orgId/tokens/*"]) {
+  app.use(tokenPattern, async (c, next) => {
+    if (isV7GatewayEnabled(c.env) || isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      return next();
+    }
+    return requireV7Gateway(c, next);
+  });
 }
 
 for (const pattern of [
@@ -719,8 +886,6 @@ for (const pattern of [
   "/.well-known/oauth-authorization-server",
   "/oauth/mcp/*",
   "/acp/*",
-  "/orgs/:orgId/tokens",
-  "/orgs/:orgId/tokens/*",
   "/orgs/:orgId/webhooks",
   "/orgs/:orgId/webhooks/*",
   "/orgs/:orgId/inbound-hooks",
@@ -908,10 +1073,25 @@ async function redeemJoin(
   if (!join) {
     return c.json(notFoundBody(requestId, "Join was not found."), 404);
   }
-  const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
-    excludeEmployeeId: join.employee_id,
-  });
-  if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    if (await isIndexOrgAbuseLocked(c.env.DB, join.org_id)) {
+      return c.json(
+        {
+          error: {
+            code: "ORG_ABUSE_LOCKED",
+            message: "Organization billing is locked for abuse.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+  } else {
+    const agentLimit = await checkResourceLimit(c.env, join.org_id, "agents", {
+      excludeEmployeeId: join.employee_id,
+    });
+    if (agentLimit) return c.json(denialBody(requestId, agentLimit), 402);
+  }
   const result = await c.env.AGENT.getByName(`agent:${join.org_id}:${join.employee_id}`).redeem({
     orgId: join.org_id,
     employeeId: join.employee_id,
@@ -944,8 +1124,14 @@ export default {
     if (isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
       ctx.waitUntil(evaluateAndDispatchW1Alerts(env, event.scheduledTime));
     }
+    if (isUltraFlagEnabled(env, "W1_PRIVACY_LIFECYCLE_ENABLED")) {
+      ctx.waitUntil(runW1PrivacyLifecycleSweep(env, event.scheduledTime));
+    }
     if (isUltraFlagEnabled(env, "W2_SCHEDULES_ENABLED")) {
       ctx.waitUntil(runDueRoomSchedules(env, event.scheduledTime));
+    }
+    if (isUltraFlagEnabled(env, "W7_ENTERPRISE_ENABLED")) {
+      ctx.waitUntil(runDueW7ScheduledAuditExports(env, event.scheduledTime));
     }
   },
   fetch: app.fetch.bind(app),
@@ -953,3 +1139,18 @@ export default {
     return handleQueue(batch, env, ctx);
   },
 };
+
+async function isIndexOrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const helper = (
+    w7MeteringBilling as { isOrgAbuseLocked?: (db: D1Database, orgId: string) => Promise<boolean> }
+  ).isOrgAbuseLocked;
+  if (typeof helper === "function") {
+    return helper(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
+}

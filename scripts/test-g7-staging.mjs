@@ -1485,6 +1485,10 @@ test("report output flags validate before IO, writeReportFiles writes via mock I
     ["--gates=5", "--json-out=scripts/report.json"],
     ["--gates=5", "--markdown-out=migrations/report.md"],
     ["--gates=5", "--json-out=apps/api/report.json"],
+    ["--gates=5", "--json-out=package.json"],
+    ["--gates=5", "--json-out=packages/domain/report.json"],
+    ["--gates=5", "--markdown-out=handoff/c1-a2/report.md"],
+    ["--gates=5", "--markdown-out=docs/report.md"],
     ["--gates=5", "--json-out=/tmp/a.json", "--json-out=/tmp/b.json"],
     ["--gates=5", "--markdown-out=/tmp/a.md", "--markdown-out=/tmp/b.md"],
   ]) {
