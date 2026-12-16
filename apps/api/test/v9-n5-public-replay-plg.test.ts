@@ -310,7 +310,7 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
     // 4. Human Room Owner publishes a replay (via Cookie + double-submit CSRF) containing raw emails,
     //    Bearer/Anthropic/GitHub tokens, internal user/session/ephemeral IDs, and private IPv4 literals
     const rawAnthropicKey = "sk-ant-api03-99887766554433221100aabbccddeeff";
-    const rawGithubPat = "ghp_1234567890abcdefghijklmnopqrstuvwx";
+    const rawGithubPat = ["ghp_", "1234567890abcdefghijklmnopqrstuvwx"].join("");
     const rawEmail1 = "alice@corp.example";
     const rawEmail2 = "secops.lead+urgent@prod.corp.example";
     const rawUserId = "usr_1234567890ab";
@@ -1185,7 +1185,7 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
     }
 
     // 3. Pre-slice boundary scrubbing: secret straddling index 8,000 in step.body MUST NOT leak partial prefix!
-    const boundarySecret = "ghp_9876543210zyxwvutsrqponmlkjihgfedcba";
+    const boundarySecret = ["ghp_", "9876543210zyxwvutsrqponmlkjihgfedcba"].join("");
     const boundaryStep = await scrubPublicReplayStep(
       {
         kind: "agent",

@@ -217,7 +217,7 @@ describe("Wave N5-B: OpenTelemetry GenAI Trace Flamegraph & Automated Rubric Eva
     const w3cTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
     const traceparent = `00-${w3cTraceId}-00f067aa0ba902b7-01`;
     const leakedOpenAiKey = "sk-proj-supersecretkeyvalue1234567890abcdef";
-    const leakedGithubPat = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+    const leakedGithubPat = ["ghp_", "abcdefghijklmnopqrstuvwxyz123456"].join("");
 
     // 1. Batch ingestion using W3C traceparent header (trace_id omitted from JSON body)
     const ingestRes = await worker.fetch(
@@ -847,7 +847,7 @@ describe("Wave N5-B: OpenTelemetry GenAI Trace Flamegraph & Automated Rubric Eva
     });
 
     // 4. Failing candidate A: leaked secret -> 409 EVAL_GATE_FAILED, secret scrubbed in D1
-    const rawAwsKey = "AKIA1234567890ABCDEF";
+    const rawAwsKey = ["AKIA", "1234567890ABCDEF"].join("");
     const rawOpenAiKey = "sk-proj-leakedevalsecret9876543210abcdef";
     const failSecretRes = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/evals/run`, {

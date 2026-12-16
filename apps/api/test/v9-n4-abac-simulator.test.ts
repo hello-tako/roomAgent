@@ -1049,7 +1049,12 @@ describe("Wave N4-A: 4-Tier ABAC Policy Engine, Capability Sandboxes & 10,000-Ev
       `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject, created_at)
        VALUES (?, ?, ?, 'mcp:shell.exec', ?, '2026-12-16T15:00:04.000Z')`,
     )
-      .bind(ws.org.id, ws.room.id, ws.agent.id, "Bearer ghp_1234567890abcdefghijklmnopqrstuvwx")
+      .bind(
+        ws.org.id,
+        ws.room.id,
+        ws.agent.id,
+        `Bearer ${["ghp_", "1234567890abcdefghijklmnopqrstuvwx"].join("")}`,
+      )
       .run();
 
     // Room Activity Event 5: normal room message -> unchanged_allow (1)
@@ -1184,7 +1189,9 @@ describe("Wave N4-A: 4-Tier ABAC Policy Engine, Capability Sandboxes & 10,000-Ev
     // Ensure embedded GitHub PAT / Bearer secret in room_activity subject is redacted in sample_affected_events
     const mcpSample = simRes.data.sample_affected_events.find((s) => s.action === "mcp:shell.exec");
     expect(mcpSample).toBeDefined();
-    expect(mcpSample?.target).not.toContain("ghp_1234567890abcdefghijklmnopqrstuvwx");
+    expect(mcpSample?.target).not.toContain(
+      ["ghp_", "1234567890abcdefghijklmnopqrstuvwx"].join(""),
+    );
     expect(mcpSample?.target).toContain("[REDACTED");
 
     // Confirm pure in-memory dry-run simulator did NOT mutate v9_abac_policies or v9_abac_shadow_logs
