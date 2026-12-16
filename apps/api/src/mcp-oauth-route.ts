@@ -4,7 +4,7 @@ import type { Context, Hono } from "hono";
 import { checkResourceLimit, denialBody } from "./entitlements";
 import { generateGatewayToken, isGatewayRefreshToken, randomHex } from "./gateway-auth";
 import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
-import { bumped, digest } from "./platform-control";
+import { bumped, digest, limitedBody } from "./platform-control";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
@@ -23,6 +23,7 @@ const DEVICE_CODE_TTL_SEC = 600;
 const ACCESS_TOKEN_TTL_SEC = 3600;
 const REFRESH_TOKEN_TTL_SEC = 30 * 86_400;
 const DEVICE_POLL_INTERVAL_MS = 5_000;
+const MAX_OAUTH_JSON_BYTES = 32_768;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 const SUPPORTED_SCOPES = [
@@ -219,12 +220,35 @@ function originOf(c: Ctx): string {
   return `${url.protocol}//${url.host}`;
 }
 
+async function readBoundedOAuthBody(
+  c: Ctx,
+  maxBytes = MAX_OAUTH_JSON_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false; reason: "too_large" | "read_error" }> {
+  const declaredLen = c.req.header("content-length");
+  if (declaredLen !== undefined && declaredLen.trim() !== "") {
+    const parsedLen = Number(declaredLen);
+    if (!Number.isFinite(parsedLen) || parsedLen < 0 || parsedLen > maxBytes) {
+      return { ok: false, reason: "too_large" };
+    }
+  }
+  try {
+    const raw = await limitedBody(c.req.raw, maxBytes);
+    if (raw === null) {
+      return { ok: false, reason: "too_large" };
+    }
+    return { ok: true, text: raw };
+  } catch {
+    return { ok: false, reason: "read_error" };
+  }
+}
+
 async function parseTokenBody(c: Ctx): Promise<Record<string, string> | null> {
+  const rawBody = await readBoundedOAuthBody(c);
+  if (!rawBody.ok) return null;
   const ct = (c.req.header("content-type") ?? "").toLowerCase();
   if (ct.includes("application/x-www-form-urlencoded")) {
     try {
-      const text = await c.req.text();
-      const params = new URLSearchParams(text);
+      const params = new URLSearchParams(rawBody.text);
       const out: Record<string, string> = {};
       if (params.getAll("scope").length > 1) return null;
       for (const [k, v] of params.entries()) out[k] = v;
@@ -234,7 +258,7 @@ async function parseTokenBody(c: Ctx): Promise<Record<string, string> | null> {
     }
   }
   try {
-    const json: unknown = await c.req.json();
+    const json: unknown = JSON.parse(rawBody.text);
     if (!json || typeof json !== "object" || Array.isArray(json)) return null;
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(json as Record<string, unknown>)) {
@@ -405,9 +429,23 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       }
     }
 
+    const rawBody = await readBoundedOAuthBody(c);
+    if (!rawBody.ok) {
+      if (rawBody.reason === "too_large") {
+        return c.json(
+          {
+            error: "invalid_client_metadata",
+            code: "PAYLOAD_TOO_LARGE",
+            error_description: "Request body exceeds 32 KiB limit.",
+          },
+          413,
+        );
+      }
+      return c.json({ error: "invalid_client_metadata", error_description: "Invalid JSON." }, 400);
+    }
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(rawBody.text);
     } catch {
       return c.json({ error: "invalid_client_metadata", error_description: "Invalid JSON." }, 400);
     }
@@ -548,17 +586,36 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     const requested = parseScope(scope ?? DEFAULT_SCOPE);
     if (!requested || (c.req.queries("scope")?.length ?? 0) > 1) return invalidScope(c);
-    // Keep the original request server-side. Reloads can repeat the same request,
-    // but cannot overwrite its scope, redirect URI or expiry.
+    if (roomId) {
+      const roomExists = await c.env.DB.prepare(
+        `SELECT id FROM rooms WHERE id = ? AND status = 'active' LIMIT 1`,
+      )
+        .bind(roomId)
+        .first<{ id: string }>();
+      if (!roomExists) {
+        return c.json(
+          {
+            error: "invalid_request",
+            code: "INVALID_REQUEST",
+            error_description: "Invalid room_id parameter.",
+          },
+          400,
+        );
+      }
+    }
+    // Keep the original request server-side (including target_room_id). Reloads can repeat
+    // the same request, but cannot overwrite its scope, redirect URI, room binding, or expiry.
     const requestId = await pkceRequestId(clientId, codeChallenge);
     const pending = await c.env.DB.prepare(
       `INSERT INTO mcp_oauth_grants
          (id, grant_kind, client_id, code_hash, code_challenge, code_challenge_method,
-          redirect_uri, scopes_json, status, expires_at, created_at)
-       VALUES (?, 'auth_code', ?, ?, ?, 'S256', ?, ?, 'pending', ?, ?)
+          redirect_uri, scopes_json, status, expires_at, created_at, target_room_id)
+       VALUES (?, 'auth_code', ?, ?, ?, 'S256', ?, ?, 'pending', ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET id = excluded.id
        WHERE status = 'pending' AND redirect_uri = excluded.redirect_uri
-         AND scopes_json = excluded.scopes_json AND expires_at > excluded.created_at`,
+         AND scopes_json = excluded.scopes_json
+         AND COALESCE(target_room_id, '') = COALESCE(excluded.target_room_id, '')
+         AND expires_at > excluded.created_at`,
     )
       .bind(
         requestId,
@@ -569,9 +626,12 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         JSON.stringify(requested),
         new Date(Date.now() + AUTH_CODE_TTL_SEC * 1000).toISOString(),
         nowIso,
+        roomId,
       )
       .run();
-    if (pending.meta.changes !== 1) return c.json({ error: "invalid_request" }, 400);
+    if (pending.meta.changes !== 1) {
+      return c.json({ error: "invalid_request", code: "INVALID_REQUEST" }, 400);
+    }
 
     const webOrigin = (c.env.WEB_ORIGIN || originOf(c)).replace(/\/+$/, "");
     const consentUrl = new URL(`${webOrigin}/app/oauth/mcp/consent`);
@@ -586,7 +646,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
   });
 
   // M4: Consent UI client verification lookup (verifies client_id + exact redirect_uri).
-  app.get("/oauth/mcp/client-info", async (c) => {
+  const handleMcpOAuthClientInfo = async (c: Ctx): Promise<Response> => {
     const clientId = c.req.query("client_id")?.trim() ?? "";
     const redirectUri = c.req.query("redirect_uri")?.trim() ?? "";
     if (!clientId || !redirectUri) {
@@ -660,23 +720,42 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           )
             .bind(roomRow.org_id, auth.actorId)
             .first<{ status: string; role: string }>();
-          const isActiveOrgMember = membership
-            ? membership.status === "active"
-            : auth.actorId === roomRow.owner;
+          const isPrimaryCreator =
+            auth.actorId === roomRow.owner && (!membership || membership.status === "active");
+          const isActiveOrgMember = membership ? membership.status === "active" : isPrimaryCreator;
           if (isActiveOrgMember) {
-            const w7Read = await enforceW7RoomRbacIfEnabled(
-              c.env,
-              roomRow.org_id,
-              auth.actorId,
-              roomRow.id,
-              "room.read",
-            );
-            if (w7Read.allow) {
-              targetRoom = {
-                id: roomRow.id,
-                org_id: roomRow.org_id,
-                name: roomRow.name,
-              };
+            const isOrgOwnerOrAdmin =
+              isPrimaryCreator ||
+              (membership?.status === "active" &&
+                (membership.role === "owner" || membership.role === "admin"));
+            let hasAuthorizedRoomVisibility = isOrgOwnerOrAdmin;
+            if (!hasAuthorizedRoomVisibility) {
+              const roomRoleRow = await c.env.DB.prepare(
+                `SELECT role FROM room_roles
+                 WHERE org_id = ? AND room_id = ?
+                   AND actor_type = 'human' AND actor_id = ?
+                   AND role IN ('owner', 'approver', 'member')
+                 LIMIT 1`,
+              )
+                .bind(roomRow.org_id, roomRow.id, auth.actorId)
+                .first<{ role: string }>();
+              hasAuthorizedRoomVisibility = Boolean(roomRoleRow);
+            }
+            if (hasAuthorizedRoomVisibility) {
+              const w7Read = await enforceW7RoomRbacIfEnabled(
+                c.env,
+                roomRow.org_id,
+                auth.actorId,
+                roomRow.id,
+                "room.read",
+              );
+              if (w7Read.allow) {
+                targetRoom = {
+                  id: roomRow.id,
+                  org_id: roomRow.org_id,
+                  name: roomRow.name,
+                };
+              }
             }
           }
         }
@@ -690,7 +769,10 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       oneclick_connect_enabled: true,
       target_room: targetRoom,
     });
-  });
+  };
+
+  app.get("/oauth/mcp/client-info", handleMcpOAuthClientInfo);
+  app.get("/v1/oauth/client-info", handleMcpOAuthClientInfo);
 
   // OAuth 2.1 PKCE S256 Authorization Approval / Denial (authenticated by human bearer or cookie+CSRF)
   const handleMcpOAuthConsent = async (c: Ctx): Promise<Response> => {
@@ -713,9 +795,23 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
+    const rawBody = await readBoundedOAuthBody(c);
+    if (!rawBody.ok) {
+      if (rawBody.reason === "too_large") {
+        return c.json(
+          {
+            error: "invalid_request",
+            code: "PAYLOAD_TOO_LARGE",
+            error_description: "Request body exceeds 32 KiB limit.",
+          },
+          413,
+        );
+      }
+      return c.json({ error: "invalid_request", error_description: "Invalid JSON." }, 400);
+    }
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(rawBody.text);
     } catch {
       return c.json({ error: "invalid_request", error_description: "Invalid JSON." }, 400);
     }
@@ -860,10 +956,18 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     }
 
     const pending = await c.env.DB.prepare(
-      `SELECT status, redirect_uri, scopes_json, expires_at FROM mcp_oauth_grants WHERE id = ? AND grant_kind = 'auth_code'`,
+      `SELECT status, redirect_uri, scopes_json, expires_at, target_room_id
+       FROM mcp_oauth_grants
+       WHERE id = ? AND grant_kind = 'auth_code'`,
     )
       .bind(requestId)
-      .first<{ status: string; redirect_uri: string; scopes_json: string; expires_at: string }>();
+      .first<{
+        status: string;
+        redirect_uri: string;
+        scopes_json: string;
+        expires_at: string;
+        target_room_id: string | null;
+      }>();
     if (
       pending &&
       (pending.status !== "pending" ||
@@ -871,6 +975,20 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         pending.expires_at <= nowIso)
     ) {
       return c.json({ error: "invalid_grant" }, 400);
+    }
+    if (
+      pending &&
+      ((pending.target_room_id !== null && targetRoomId !== pending.target_room_id) ||
+        (oneClickEnabled && pending.target_room_id === null && targetRoomId !== null))
+    ) {
+      return c.json(
+        {
+          error: "invalid_request",
+          code: "INVALID_REQUEST",
+          error_description: "room_id does not match the original authorization request.",
+        },
+        400,
+      );
     }
     const original = pending ? storedScopes(pending.scopes_json) : undefined;
     if (original === null) return c.json({ error: "invalid_grant" }, 400);
@@ -1370,9 +1488,23 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         401,
       );
     }
+    const rawDeviceBody = await readBoundedOAuthBody(c);
+    if (!rawDeviceBody.ok) {
+      if (rawDeviceBody.reason === "too_large") {
+        return c.json(
+          {
+            error: "invalid_request",
+            code: "PAYLOAD_TOO_LARGE",
+            error_description: "Request body exceeds 32 KiB limit.",
+          },
+          413,
+        );
+      }
+      return c.json({ error: "invalid_request", error_description: "Invalid JSON." }, 400);
+    }
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(rawDeviceBody.text);
     } catch {
       return c.json({ error: "invalid_request", error_description: "Invalid JSON." }, 400);
     }

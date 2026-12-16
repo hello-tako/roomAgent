@@ -362,6 +362,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private readonly waitersById = new Map<string, () => void>();
   private readonly cancelledWaiters = new Map<string, number>();
   private readonly waiterCountByActor = new Map<string, number>();
+  private readonly activityRateWindows = new Map<string, number[]>();
 
   constructor(ctx: DurableObjectState, env: RoomEnv) {
     super(ctx, env);
@@ -1029,6 +1030,33 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (!bound || input.orgId !== bound.orgId || input.roomId !== bound.roomId) {
       return { ...deny("TENANT_BOUNDARY", this.seq()), event: null, duplicate: false };
     }
+    if (input.type === "agent.elicitation.requested") {
+      const employeeId = typeof input.data.employee_id === "string" ? input.data.employee_id : "";
+      if (!isId(employeeId, "emp")) {
+        return { ...deny("INVALID_INPUT", this.seq()), event: null, duplicate: false };
+      }
+      if (this.currentRoomState() === "paused") {
+        return { ...deny("ROOM_PAUSED", this.seq()), event: null, duplicate: false };
+      }
+      if (this.isAgentMuted(employeeId)) {
+        return { ...deny("AGENT_MUTED", this.seq()), event: null, duplicate: false };
+      }
+      const nowMs = Date.now();
+      const rateLimit = this.checkAgentRateLimit(employeeId, nowMs);
+      if (rateLimit.limited) {
+        return {
+          ...deny("RATE_LIMITED", this.seq()),
+          event: null,
+          duplicate: false,
+          retryAfterMs: rateLimit.retryAfterMs,
+        };
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO agent_rate_events (employee_id, created_at_ms) VALUES (?, ?)`,
+        employeeId,
+        nowMs,
+      );
+    }
     const applied = this.append({
       type: input.type,
       actorType: "system",
@@ -1041,7 +1069,9 @@ export class RoomDO extends DurableObject<RoomEnv> {
     }
     await this.project(input.orgId, input.roomId, applied);
     this.broadcast(applied.envelope);
+    const roomPaused = this.currentRoomState() === "paused";
     if (
+      !roomPaused &&
       input.type === "task.updated" &&
       input.data.dag_update === true &&
       !input.data.assignee_id
@@ -1052,7 +1082,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         ),
       );
     }
-    if (Array.isArray(input.wakeEmployeeIds) && input.wakeEmployeeIds.length > 0) {
+    if (!roomPaused && Array.isArray(input.wakeEmployeeIds) && input.wakeEmployeeIds.length > 0) {
       this.resetTurnCap();
       const uniqueTargets = [...new Set(input.wakeEmployeeIds.filter((id) => isId(id, "emp")))];
       const activeTargets: string[] = [];
@@ -4277,6 +4307,26 @@ export class RoomDO extends DurableObject<RoomEnv> {
     return { ok: true };
   }
 
+  private checkActivityStreamRateLimit(employeeId: string, nowMs: number): boolean {
+    const cutoff = nowMs - 60_000;
+    if (this.activityRateWindows.size > 256) {
+      for (const [empId, timestamps] of this.activityRateWindows) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) {
+          this.activityRateWindows.delete(empId);
+        }
+      }
+    }
+    const prev = this.activityRateWindows.get(employeeId);
+    const active = prev ? prev.filter((ts) => ts > cutoff) : [];
+    if (active.length >= 120) {
+      this.activityRateWindows.set(employeeId, active);
+      return false;
+    }
+    active.push(nowMs);
+    this.activityRateWindows.set(employeeId, active);
+    return true;
+  }
+
   async streamAgentActivity(input: {
     orgId: string;
     roomId: string;
@@ -4288,20 +4338,20 @@ export class RoomDO extends DurableObject<RoomEnv> {
     status: AgentActivityStatus;
     durationMs?: number;
     taskId?: string;
-  }): Promise<{ ok: boolean }> {
+  }): Promise<{ ok: boolean; reason?: string }> {
     const bound = this.bound();
     if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
-      return { ok: false };
+      return { ok: false, reason: "TENANT_BOUNDARY" };
     }
     if (!isId(input.employeeId, "emp")) {
-      return { ok: false };
+      return { ok: false, reason: "INVALID_INPUT" };
     }
     if (
       typeof input.summary !== "string" ||
       input.summary.length < 1 ||
       input.summary.length > 4_096
     ) {
-      return { ok: false };
+      return { ok: false, reason: "INVALID_INPUT" };
     }
     if (
       input.toolName !== undefined &&
@@ -4309,7 +4359,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
         input.toolName.length < 1 ||
         input.toolName.length > 128)
     ) {
-      return { ok: false };
+      return { ok: false, reason: "INVALID_INPUT" };
     }
 
     const localMember = this.ctx.storage.sql
@@ -4320,14 +4370,14 @@ export class RoomDO extends DurableObject<RoomEnv> {
       .toArray()[0];
     if (localMember) {
       if (localMember.status !== "active") {
-        return { ok: false };
+        return { ok: false, reason: "FORBIDDEN" };
       }
     } else {
       const synced = this.ctx.storage.sql
         .exec<{ hydrated: number }>(`SELECT hydrated FROM member_sync WHERE id = 1`)
         .toArray()[0];
       if (synced?.hydrated === 1) {
-        return { ok: false };
+        return { ok: false, reason: "FORBIDDEN" };
       }
       const d1Member = await this.env.DB.prepare(
         `SELECT 1 AS ok
@@ -4338,8 +4388,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
         .bind(input.orgId, input.roomId, input.employeeId)
         .first<{ ok: number }>();
       if (!d1Member?.ok) {
-        return { ok: false };
+        return { ok: false, reason: "FORBIDDEN" };
       }
+    }
+
+    if (this.currentRoomState() === "paused") {
+      return { ok: false, reason: "ROOM_PAUSED" };
+    }
+    if (this.isAgentMuted(input.employeeId)) {
+      return { ok: false, reason: "AGENT_MUTED" };
     }
 
     const cleanSummary = redactSecrets(input.summary);
@@ -4358,7 +4415,11 @@ export class RoomDO extends DurableObject<RoomEnv> {
       ...(input.taskId !== undefined ? { task_id: input.taskId } : {}),
     };
     if (!isValidAgentActivityData(data)) {
-      return { ok: false };
+      return { ok: false, reason: "INVALID_INPUT" };
+    }
+
+    if (!this.checkActivityStreamRateLimit(input.employeeId, Date.now())) {
+      return { ok: false, reason: "RATE_LIMITED" };
     }
 
     this.broadcastRaw({

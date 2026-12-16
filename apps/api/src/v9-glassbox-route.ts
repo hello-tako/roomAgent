@@ -10,6 +10,7 @@ import {
 } from "../../../packages/domain/src/agent-protocol";
 import { applyD1BookmarkHeader, openReadDbSession } from "./d1-session";
 import { resolveHttpPrincipal } from "./http-principal";
+import { limitedBody } from "./platform-control";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
@@ -24,6 +25,7 @@ const ACTIVITY_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
 const ELICITATION_ID_RE = /^elc_[0-9a-f]{32}$/;
 const READONLY_SCOPES = new Set(["room.read", "task.read", "artifact.read"]);
 const MAX_JSON_BODY_BYTES = 32_768;
+const MAX_PENDING_ELICITATIONS_PER_AGENT = 10;
 
 export interface V9AgentElicitationRow {
   id: string;
@@ -149,14 +151,15 @@ function serializeElicitation(
 
 async function readBoundedJson(
   c: Ctx,
+  maxBytes = MAX_JSON_BODY_BYTES,
 ): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
-  let raw: string;
+  let raw: string | null;
   try {
-    raw = await c.req.text();
+    raw = await limitedBody(c.req.raw, maxBytes);
   } catch {
     return { ok: false, response: jsonErr(c, 400, "INVALID_INPUT", "Invalid request body.") };
   }
-  if (new TextEncoder().encode(raw).byteLength > MAX_JSON_BODY_BYTES) {
+  if (raw === null) {
     return {
       ok: false,
       response: jsonErr(c, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds size limit."),
@@ -223,7 +226,11 @@ async function authorizeGlassBoxRoom(
     .prepare(
       `SELECT o.created_by_user_id AS owner,
               rr.role AS room_role,
-              EXISTS(SELECT 1 FROM room_memberships m WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active') AS emp_joined,
+              EXISTS(
+                SELECT 1 FROM room_memberships m
+                JOIN employees e ON e.org_id=m.org_id AND e.id=m.employee_id AND e.status='active'
+                WHERE m.org_id=r.org_id AND m.room_id=r.id AND m.employee_id=? AND m.status='active'
+              ) AS emp_joined,
               EXISTS(SELECT 1 FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active') AS hum_active,
               (SELECT h.role FROM organization_human_memberships h WHERE h.org_id=r.org_id AND h.user_id=? AND h.status='active' LIMIT 1) AS org_role
        FROM rooms r
@@ -304,6 +311,7 @@ export async function verifyMcpGlassBoxEmployeeRoom(
     `SELECT rr.role AS room_role,
             EXISTS(
               SELECT 1 FROM room_memberships m
+              JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id AND e.status = 'active'
               WHERE m.org_id = r.org_id AND m.room_id = r.id AND m.employee_id = ? AND m.status = 'active'
             ) AS emp_joined
      FROM rooms r
@@ -346,7 +354,7 @@ export async function emitGlassBoxAgentActivity(
         task_id?: string;
       };
     }
-  | { ok: false; status: 400 | 403; code: string; message: string }
+  | { ok: false; status: 400 | 403 | 404 | 409 | 429; code: string; message: string }
 > {
   const kind = body.kind;
   if (kind !== "thought" && kind !== "tool_call") {
@@ -440,6 +448,19 @@ export async function emitGlassBoxAgentActivity(
         message: "task_id is not a valid task identifier.",
       };
     }
+    const taskRow = await env.DB.prepare(
+      `SELECT 1 AS ok FROM tasks WHERE org_id = ? AND room_id = ? AND id = ? LIMIT 1`,
+    )
+      .bind(actor.orgId, actor.roomId, body.task_id)
+      .first<{ ok: number }>();
+    if (!taskRow?.ok) {
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Task was not found in this room.",
+      };
+    }
     taskId = body.task_id;
   }
 
@@ -464,7 +485,7 @@ export async function emitGlassBoxAgentActivity(
     };
   }
 
-  const streamed = await env.ROOM.getByName(
+  const streamed = (await env.ROOM.getByName(
     `room:${actor.orgId}:${actor.roomId}`,
   ).streamAgentActivity({
     orgId: actor.orgId,
@@ -477,8 +498,32 @@ export async function emitGlassBoxAgentActivity(
     status: rawStatus,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(taskId !== undefined ? { taskId } : {}),
-  });
+  })) as { ok: boolean; reason?: string };
   if (!streamed.ok) {
+    if (streamed.reason === "ROOM_PAUSED") {
+      return {
+        ok: false,
+        status: 409,
+        code: "ROOM_PAUSED",
+        message: "Room is paused.",
+      };
+    }
+    if (streamed.reason === "AGENT_MUTED") {
+      return {
+        ok: false,
+        status: 403,
+        code: "AGENT_MUTED",
+        message: "Agent is muted in this room.",
+      };
+    }
+    if (streamed.reason === "RATE_LIMITED") {
+      return {
+        ok: false,
+        status: 429,
+        code: "RATE_LIMITED",
+        message: "Agent activity stream rate limit exceeded.",
+      };
+    }
     return {
       ok: false,
       status: 403,
@@ -509,7 +554,7 @@ export async function createGlassBoxElicitation(
   body: Record<string, unknown>,
 ): Promise<
   | { ok: true; elicitation: SerializedAgentElicitation }
-  | { ok: false; status: 400 | 403 | 500; code: string; message: string }
+  | { ok: false; status: 400 | 403 | 404 | 409 | 429 | 500; code: string; message: string }
 > {
   const rawQuestion = body.question;
   if (
@@ -556,6 +601,19 @@ export async function createGlassBoxElicitation(
         message: "task_id is not a valid task identifier.",
       };
     }
+    const taskRow = await env.DB.prepare(
+      `SELECT 1 AS ok FROM tasks WHERE org_id = ? AND room_id = ? AND id = ? LIMIT 1`,
+    )
+      .bind(actor.orgId, actor.roomId, body.task_id)
+      .first<{ ok: number }>();
+    if (!taskRow?.ok) {
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Task was not found in this room.",
+      };
+    }
     taskId = body.task_id;
   }
 
@@ -588,6 +646,23 @@ export async function createGlassBoxElicitation(
   const nowIso = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + ttlSecondsRaw * 1_000).toISOString();
 
+  const pendingCountRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt
+     FROM v9_agent_elicitations
+     WHERE org_id = ? AND room_id = ? AND employee_id = ?
+       AND status = 'pending' AND expires_at > ?`,
+  )
+    .bind(actor.orgId, actor.roomId, actor.employeeId, nowIso)
+    .first<{ cnt: number }>();
+  if ((pendingCountRow?.cnt ?? 0) >= MAX_PENDING_ELICITATIONS_PER_AGENT) {
+    return {
+      ok: false,
+      status: 429,
+      code: "ELICITATION_LIMIT_EXCEEDED",
+      message: `Maximum of ${MAX_PENDING_ELICITATIONS_PER_AGENT} concurrent pending elicitations per agent in a room exceeded.`,
+    };
+  }
+
   const roomStub = env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`);
   const emitted = await roomStub.emitSystemEvent({
     orgId: actor.orgId,
@@ -609,6 +684,30 @@ export async function createGlassBoxElicitation(
   });
 
   if (emitted.decision !== "ALLOW" || !emitted.event) {
+    if (emitted.reason === "ROOM_PAUSED") {
+      return {
+        ok: false,
+        status: 409,
+        code: "ROOM_PAUSED",
+        message: "Room is paused.",
+      };
+    }
+    if (emitted.reason === "AGENT_MUTED") {
+      return {
+        ok: false,
+        status: 403,
+        code: "AGENT_MUTED",
+        message: "Agent is muted in this room.",
+      };
+    }
+    if (emitted.reason === "RATE_LIMITED") {
+      return {
+        ok: false,
+        status: 429,
+        code: "RATE_LIMITED",
+        message: "Rate limit exceeded for this room.",
+      };
+    }
     return {
       ok: false,
       status: 403,

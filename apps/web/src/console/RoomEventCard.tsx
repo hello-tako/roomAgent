@@ -247,6 +247,8 @@ export function RoomEventCard({
               },
             },
           );
+        } else {
+          throw new Error("Missing room context for elicitation response.");
         }
         const matchedOpt = options.find((o) => o.id === input.selectedOptionId);
         setLocalAnswer({

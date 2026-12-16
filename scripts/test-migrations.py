@@ -861,5 +861,167 @@ class W8PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class V9PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_v9_migrations_preserve_prior_data_and_enforce_constraints(self):
+        v9 = [m for m in MIGRATIONS if 116 <= int(m.name[:4]) <= 120]
+        self.assertEqual(len(v9), 5)
+        for migration in v9:
+            first_line = migration.read_text().splitlines()[0].strip()
+            self.assertTrue(
+                first_line.startswith("-- Rollback:"),
+                f"{migration.name} must begin with a '-- Rollback:' header",
+            )
+
+        with database() as db:
+            pre_v9 = [m for m in MIGRATIONS if int(m.name[:4]) <= 115]
+            historical = [m for m in pre_v9 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_v9 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+
+            db.execute(
+                "INSERT INTO organizations VALUES "
+                "('org_second', 'Second organization', 'active', 'usr_existing', '2026-10-08', '2026-10-08')"
+            )
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_v9', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w3_collab_documents VALUES "
+                "('doc_v9_pre', 'org_existing', 'room_existing', 'Pre-V9 Spec', 'AQ==', 'AA==', 'hello', 1, 'human', 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO mcp_oauth_clients "
+                "(client_id, client_name, client_type, redirect_uris_json, grant_types_json, is_dcr, created_at) "
+                "VALUES ('cli_v9_1', 'IDE Client', 'public', '[\"cursor://callback\"]', '[\"authorization_code\"]', 0, 'now')"
+            )
+            db.execute(
+                "INSERT INTO mcp_oauth_grants "
+                "(id, grant_kind, client_id, org_id, actor_type, actor_id, code_hash, scopes_json, status, expires_at, created_at) "
+                "VALUES ('grt_v9_1', 'auth_code', 'cli_v9_1', 'org_existing', 'human', 'usr_existing', 'hash_code_v9_1', '[\"room.read\"]', 'pending', '2027-01-01T00:00:00Z', 'now')"
+            )
+            db.execute(
+                "INSERT INTO risky_action_approvals "
+                "(id, org_id, room_id, action_kind, target, requested_by_type, requested_by_id, status, expires_at, created_at) "
+                "VALUES ('rap_v9_1', 'org_existing', 'room_existing', 'external_send', 'webhook/1', 'employee', 'emp_existing', 'approved', '2027-01-01T00:00:00Z', 'now')"
+            )
+
+            apply(db, v9)
+
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            self.assertEqual(
+                db.execute(
+                    "SELECT r2_snapshot_key, yjs_byte_length, yjs_sha256 FROM w3_collab_documents WHERE id = 'doc_v9_pre'"
+                ).fetchone(),
+                (None, 0, None),
+            )
+
+            # 0118: mcp_oauth_grants.target_room_id + v9_agent_elicitations
+            self.assertEqual(
+                db.execute("SELECT target_room_id FROM mcp_oauth_grants WHERE id = 'grt_v9_1'").fetchone(),
+                (None,),
+            )
+            db.execute("UPDATE mcp_oauth_grants SET target_room_id = 'room_existing' WHERE id = 'grt_v9_1'")
+            self.assertEqual(
+                db.execute("SELECT target_room_id FROM mcp_oauth_grants WHERE id = 'grt_v9_1'").fetchone(),
+                ("room_existing",),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE mcp_oauth_grants SET target_room_id = 'room_missing' WHERE id = 'grt_v9_1'")
+
+            db.execute(
+                "INSERT INTO v9_agent_elicitations "
+                "(id, org_id, room_id, employee_id, task_id, question, options_json, allow_free_text, status, request_seq, created_at, expires_at) "
+                "VALUES ('elc_v9_1', 'org_existing', 'room_existing', 'emp_existing', ?, 'Proceed with deploy?', '[]', 1, 'pending', 10, 'now', '2027-01-01T00:00:00Z')",
+                (TASK_ID,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_agent_elicitations "
+                    "(id, org_id, room_id, employee_id, task_id, question, options_json, allow_free_text, status, request_seq, created_at, expires_at) "
+                    "VALUES ('elc_v9_bad', 'org_existing', 'room_existing', 'emp_existing', NULL, 'Q?', '[]', 1, 'invalid_status', 11, 'now', '2027-01-01T00:00:00Z')"
+                )
+
+            # 0119: v9_webauthn_credentials per-org UNIQUE (org_id, credential_id_b64url)
+            shared_cred_b64url = "cred_shared_b64url_123456"
+            db.execute(
+                "INSERT INTO v9_webauthn_credentials "
+                "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                "VALUES ('wcred_org1', 'org_existing', 'usr_existing', ?, 'MFkwEw==', -7, 1, '[]', 'Key 1', 'active', 'now')",
+                (shared_cred_b64url,),
+            )
+            db.execute(
+                "INSERT INTO v9_webauthn_credentials "
+                "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                "VALUES ('wcred_org2', 'org_second', 'usr_existing', ?, 'MFkwEw==', -7, 1, '[]', 'Key 1 Org 2', 'active', 'now')",
+                (shared_cred_b64url,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_webauthn_credentials "
+                    "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                    "VALUES ('wcred_dup', 'org_existing', 'usr_existing', ?, 'MFkwEw==', -7, 2, '[]', 'Dup', 'active', 'now')",
+                    (shared_cred_b64url,),
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_webauthn_credentials "
+                    "(id, org_id, user_id, credential_id_b64url, public_key_spki_b64, alg, sign_count, transports_json, label, status, created_at) "
+                    "VALUES ('wcred_bad_alg', 'org_existing', 'usr_existing', 'cred_rsa_unsupported_01', 'MFkwEw==', -257, 0, '[]', 'RSA', 'active', 'now')"
+                )
+
+            # 0119: v9_taint_approval_redemptions & v9_mcp_tool_pins
+            db.execute(
+                "INSERT INTO v9_taint_approval_redemptions "
+                "(approval_id, org_id, room_id, redeemed_kind, target_ref, redeemed_by, redeemed_at) "
+                "VALUES ('rap_v9_1', 'org_existing', 'room_existing', 'taint_clear', 'tmk_1', 'usr_existing', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_taint_approval_redemptions "
+                    "(approval_id, org_id, room_id, redeemed_kind, target_ref, redeemed_by, redeemed_at) "
+                    "VALUES ('rap_v9_1', 'org_existing', 'room_existing', 'outbound_sync', 'wh_1', 'usr_existing', 'now')"
+                )
+
+            db.execute(
+                "INSERT INTO v9_mcp_tool_pins "
+                "(id, org_id, room_id, source_kind, source_id, tool_name, schema_jcs_sha256, pinned_schema_json, pinned_by, status, last_verified_at, created_at, updated_at) "
+                "VALUES ('pin_v9_1', 'org_existing', 'room_existing', 'remote_mcp', 'srv_1', 'exec_sql', 'a1b2', '{}', 'usr_existing', 'active', 'now', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_mcp_tool_pins "
+                    "(id, org_id, room_id, source_kind, source_id, tool_name, schema_jcs_sha256, pinned_schema_json, pinned_by, status, last_verified_at, created_at, updated_at) "
+                    "VALUES ('pin_v9_dup', 'org_existing', 'room_existing', 'remote_mcp', 'srv_1', 'exec_sql', 'c3d4', '{}', 'usr_existing', 'active', 'now', 'now', 'now')"
+                )
+
+            # 0120: v9_cloud_worktrees constraints
+            db.execute(
+                "INSERT INTO v9_cloud_worktrees "
+                "(id, org_id, room_id, task_id, artifact_id, employee_id, repo_slug, branch_name, command, network_policy, adapter, plan_tier, lease_status, status, exit_code, duration_ms, triggered_by_type, triggered_by_id, created_at) "
+                "VALUES ('cwt_v9_1', 'org_existing', 'room_existing', ?, 'art_existing', 'emp_existing', 'hello-tako/roomagent', 'feat/v9', 'pnpm test', 'isolated_no_internet', 'mock', 'pro', 'verified', 'completed', 0, 120, 'employee', 'emp_existing', 'now')",
+                (TASK_ID,),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_cloud_worktrees "
+                    "(id, org_id, room_id, task_id, artifact_id, employee_id, repo_slug, branch_name, command, network_policy, adapter, plan_tier, lease_status, status, exit_code, duration_ms, triggered_by_type, triggered_by_id, created_at) "
+                    "VALUES ('cwt_v9_bad_net', 'org_existing', 'room_existing', NULL, NULL, 'emp_existing', 'hello-tako/roomagent', 'feat/v9', 'curl evil', 'open_internet', 'mock', 'pro', 'not_required', 'denied', 1, 0, 'employee', 'emp_existing', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v9_cloud_worktrees "
+                    "(id, org_id, room_id, task_id, artifact_id, employee_id, repo_slug, branch_name, command, network_policy, adapter, plan_tier, lease_status, status, exit_code, duration_ms, triggered_by_type, triggered_by_id, created_at) "
+                    "VALUES ('cwt_v9_bad_tier', 'org_existing', 'room_existing', NULL, NULL, 'emp_existing', 'hello-tako/roomagent', 'feat/v9', 'pnpm test', 'isolated_no_internet', 'mock', 'free', 'not_required', 'denied', 1, 0, 'human', 'usr_existing', 'now')"
+                )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

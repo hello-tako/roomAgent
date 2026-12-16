@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { registerV9CloudWorktreeRoutes } from "./v9-cloud-worktrees";
 import { evaluateCloudWorktreeEntitlement } from "./v9-starter-agent";
 import { w2RoomAccess } from "./w2-room-access";
 
@@ -121,9 +122,9 @@ function hasUnsafeTestArg(args: string[]): boolean {
 }
 
 /** Redacts secret tokens and env-style secrets from sandbox command output. */
-export function sanitizeSandboxExcerpt(raw: string): string {
+export function sanitizeSandboxExcerpt(raw: string, maxChars = MAX_STDOUT_EXCERPT_CHARS): string {
   const redacted = redactSecrets(raw).replace(ENV_ASSIGN_SECRET_RE, "$1=[REDACTED]");
-  return redacted.slice(0, MAX_STDOUT_EXCERPT_CHARS);
+  return redacted.slice(0, maxChars);
 }
 
 /**
@@ -494,4 +495,6 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
     const { results } = await stmt.all<SandboxRunRow>();
     return c.json({ runs: results ?? [] });
   });
+
+  registerV9CloudWorktreeRoutes(app);
 }

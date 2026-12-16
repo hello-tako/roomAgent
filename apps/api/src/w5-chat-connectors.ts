@@ -10,6 +10,7 @@ import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
+import { markRoomTaintedFromExternalInboundIfEnabled } from "./v9-agent-firewall";
 import {
   fetchWithTimeout,
   hmacSha256Hex,
@@ -1718,6 +1719,13 @@ export function registerW5ChatConnectorRoutes(
           `${connector.id}:${eventData.externalEventId}`,
         )
         .run();
+
+      await markRoomTaintedFromExternalInboundIfEnabled(c.env, {
+        orgId: connector.org_id,
+        roomId: connector.room_id,
+        sourceKind: "external_chat",
+        sourceRef: `${channel}:${connector.id}:${eventData.externalEventId}`,
+      });
 
       eventResults.push({
         ok: true,

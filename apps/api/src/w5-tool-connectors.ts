@@ -2,7 +2,7 @@ import { sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { randomHex } from "./gateway-auth";
-import { controls } from "./platform-control";
+import { controls, limitedBody } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -11,6 +11,15 @@ import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import {
+  enforceAgentEgressPolicyIfEnabled,
+  enforceContextTaintGuardIfEnabled,
+  enforcePinnedToolSchemaIfEnabled,
+  markRoomTaintedFromExternalInboundIfEnabled,
+  registerV9AgentFirewallRoutes,
+} from "./v9-agent-firewall";
+import {
+  createIpPinnedFetch,
+  EgressDnsRebindError,
   fetchWithTimeout,
   hmacSha256Hex,
   protectSigningSecret,
@@ -114,12 +123,21 @@ const upsertToolConnectorSchema = z.object({
   status: z.enum(["active", "paused"]).optional().default("active"),
 });
 
+const syncLiveToolSchema = z.object({
+  name: z.string().trim().min(1).max(128).optional(),
+  description: z.string().max(8192).optional(),
+  input_schema: z.record(z.unknown()).optional(),
+  inputSchema: z.record(z.unknown()).optional(),
+});
+
 const syncToolSchema = z.object({
   direction: z.enum(["inbound", "outbound"]).optional(),
   operation: z.enum(["read", "write"]).optional(),
   event_type: z.string().trim().min(1).max(128).optional(),
   external_delivery_id: z.string().trim().min(1).max(256).optional(),
   outbound_url: z.string().trim().min(1).max(2048).optional(),
+  approval_id: z.string().trim().min(1).max(128).optional(),
+  tool_schema: syncLiveToolSchema.optional(),
   payload: z.record(z.unknown()).optional().default({}),
 });
 
@@ -864,7 +882,22 @@ export function registerW5ToolConnectorRoutes(
       return jsonError(c, 409, "CONNECTOR_PAUSED", "Tool connector is paused.");
     }
 
-    const rawText = await c.req.text();
+    const declaredLen = c.req.header("content-length");
+    if (declaredLen !== undefined && declaredLen.trim() !== "") {
+      const parsedLen = Number(declaredLen);
+      if (!Number.isFinite(parsedLen) || parsedLen < 0 || parsedLen > MAX_INBOUND_BYTES) {
+        return jsonError(c, 413, "PAYLOAD_TOO_LARGE", "Sync request body exceeds 64 KiB limit.");
+      }
+    }
+    let rawText: string | null;
+    try {
+      rawText = await limitedBody(c.req.raw, MAX_INBOUND_BYTES);
+    } catch {
+      return jsonError(c, 400, "INVALID_INPUT", "Invalid JSON body.");
+    }
+    if (rawText === null) {
+      return jsonError(c, 413, "PAYLOAD_TOO_LARGE", "Sync request body exceeds 64 KiB limit.");
+    }
     let bodyObj: Record<string, unknown> = {};
     if (rawText.trim().length > 0) {
       try {
@@ -943,6 +976,63 @@ export function registerW5ToolConnectorRoutes(
       if (mgr instanceof Response) return mgr;
     }
 
+    const pinCheck = await enforcePinnedToolSchemaIfEnabled(c.env, {
+      orgId: actor.orgId,
+      roomId: actor.roomId,
+      sourceKind: "tool_connector",
+      sourceId: connector.id,
+      toolName: input.tool_schema?.name ?? input.event_type ?? connector.provider,
+      toolNameExplicit: Boolean(input.tool_schema?.name),
+      liveSchema: input.tool_schema
+        ? {
+            description: input.tool_schema.description,
+            inputSchema: input.tool_schema.input_schema ?? input.tool_schema.inputSchema ?? {},
+          }
+        : null,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+    });
+    if (!pinCheck.ok) {
+      return c.json(
+        {
+          pin_id: pinCheck.pinId,
+          expected_sha256: pinCheck.expectedSha256,
+          ...(pinCheck.actualSha256 ? { actual_sha256: pinCheck.actualSha256 } : {}),
+          error: {
+            code: pinCheck.code,
+            message: pinCheck.message,
+            request_id: c.get("requestId"),
+          },
+        },
+        409,
+      );
+    }
+
+    if (direction === "outbound") {
+      const taintCheck = await enforceContextTaintGuardIfEnabled(c.env, {
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        approvalId: input.approval_id ?? null,
+        connectorId: connector.id,
+        provider: connector.provider,
+      });
+      if (!taintCheck.ok) {
+        return c.json(
+          {
+            taint_ids: taintCheck.taintIds,
+            error: {
+              code: taintCheck.code,
+              message: taintCheck.message,
+              request_id: c.get("requestId"),
+            },
+          },
+          403,
+        );
+      }
+    }
+
     let plainSecret: string;
     try {
       plainSecret = await decryptSecretStrict(c.env, connector.secret_enc);
@@ -969,14 +1059,39 @@ export function registerW5ToolConnectorRoutes(
       );
     }
 
-    const urlCheck = await resolveAndAssertSafeWebhookUrl(targetUrl, getDnsFetcher());
-    if (!urlCheck.ok) {
-      return jsonError(
-        c,
-        400,
-        urlCheck.reason,
-        "Sync target URL was rejected by SSRF security policy.",
-      );
+    let verifiedTargetUrl: URL;
+    let outboundFetcher: typeof fetch = getFetcher();
+    const egressCheck = await enforceAgentEgressPolicyIfEnabled(c.env, {
+      orgId: actor.orgId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      targetUrl,
+      dnsFetcher: getDnsFetcher(),
+    });
+    if (!egressCheck.ok) {
+      return jsonError(c, egressCheck.status, egressCheck.code, egressCheck.message);
+    }
+    if (egressCheck.enforced && egressCheck.url && egressCheck.hostname) {
+      verifiedTargetUrl = egressCheck.url;
+      if (egressCheck.ipPinningEnabled) {
+        outboundFetcher = createIpPinnedFetch(
+          getFetcher(),
+          egressCheck.hostname,
+          egressCheck.pinnedIps,
+          getDnsFetcher(),
+        );
+      }
+    } else {
+      const urlCheck = await resolveAndAssertSafeWebhookUrl(targetUrl, getDnsFetcher());
+      if (!urlCheck.ok) {
+        return jsonError(
+          c,
+          400,
+          urlCheck.reason,
+          "Sync target URL was rejected by SSRF security policy.",
+        );
+      }
+      verifiedTargetUrl = urlCheck.url;
     }
 
     // Never forward provider API credentials to ANY caller-supplied outbound_url override.
@@ -1005,7 +1120,7 @@ export function registerW5ToolConnectorRoutes(
     const sigHex =
       requestBody !== undefined
         ? await hmacSha256Hex(plainSecret, `outbound:${tsSec}:${requestBody}`)
-        : await hmacSha256Hex(plainSecret, `outbound:${tsSec}:GET:${urlCheck.url.pathname}`);
+        : await hmacSha256Hex(plainSecret, `outbound:${tsSec}:GET:${verifiedTargetUrl.pathname}`);
 
     let httpStatus: number | null = null;
     let ok: boolean;
@@ -1017,8 +1132,8 @@ export function registerW5ToolConnectorRoutes(
 
     try {
       const res = await fetchWithTimeout(
-        getFetcher(),
-        urlCheck.url.toString(),
+        outboundFetcher,
+        verifiedTargetUrl.toString(),
         {
           method: plan.method,
           redirect: "manual",
@@ -1042,7 +1157,10 @@ export function registerW5ToolConnectorRoutes(
           remote_keys: Object.keys(responseObj as Record<string, unknown>).slice(0, 15),
         };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof EgressDnsRebindError) {
+        return jsonError(c, 400, err.code, err.message);
+      }
       ok = false;
     }
 
@@ -1317,6 +1435,13 @@ export function registerW5ToolConnectorRoutes(
       )
       .run();
 
+    await markRoomTaintedFromExternalInboundIfEnabled(c.env, {
+      orgId: connector.org_id,
+      roomId: connector.room_id,
+      sourceKind: "inbound_webhook",
+      sourceRef: `${provider}:${connector.id}:${deliveryHeader}`,
+    });
+
     return c.json({
       ok: true,
       duplicate: false,
@@ -1330,4 +1455,6 @@ export function registerW5ToolConnectorRoutes(
       payload_summary: summary,
     });
   });
+
+  registerV9AgentFirewallRoutes(app);
 }

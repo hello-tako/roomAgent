@@ -4,29 +4,40 @@ import {
   CheckCircle2,
   GitFork,
   Info,
+  Play,
   Plus,
+  RotateCcw,
   Search,
+  Terminal,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { errorText } from "../api/kumiro";
 import {
   approveAndMaterializeDagPlan,
   createRoomSchedule,
   decideRiskyApproval,
   generateDagPlan,
+  getCloudWorktreeLogs,
   getCostGuardSummary,
   installAgentFromDirectory,
   isFeatureDisabledError,
+  isPlanUpgradeRequiredError,
   listAgentDirectory,
+  listCloudWorktrees,
   listDagPlans,
   listRiskyApprovals,
   listRoomSchedules,
+  rerunCloudWorktree,
+  runCloudWorktree,
   toggleRoomSchedule,
   upsertCostBudget,
   type AgentDirectoryProfile,
+  type CloudWorktreeLogsResult,
+  type CloudWorktreeRecord,
   type CostGuardSummary,
   type DagPlanNode,
   type DagPlanRecord,
@@ -39,6 +50,8 @@ import {
 } from "../api/w2";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
 import {
+  CloudWorktreeIcon,
+  DeterministicLeaseIcon,
   FinOpsBreakerIcon,
   OrchestratorNodeIcon,
   ProtocolA2aIcon,
@@ -62,13 +75,14 @@ function TransportProtocolIcon({ mode }: { mode: string }) {
   return <ProtocolMcpIcon size={13} className="text-[var(--k-accent)]" />;
 }
 
-export type W2TabId = "directory" | "dag" | "cost" | "schedules";
+export type W2TabId = "directory" | "dag" | "cost" | "schedules" | "worktrees";
 
 const TAB_OPTIONS: ReadonlyArray<{ id: W2TabId; label: string }> = [
   { id: "directory", label: "Agent Directory" },
   { id: "dag", label: "DAG Planner" },
   { id: "cost", label: "Cost Guard & Approvals" },
   { id: "schedules", label: "Schedules" },
+  { id: "worktrees", label: "Cloud Worktrees" },
 ];
 
 const INTEGER_CENTS_RE = /^\d+$/;
@@ -161,12 +175,23 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
     tabFromParam === "directory" ||
     tabFromParam === "dag" ||
     tabFromParam === "cost" ||
-    tabFromParam === "schedules"
+    tabFromParam === "schedules" ||
+    tabFromParam === "worktrees"
       ? tabFromParam
       : initialTab;
 
   const [activeTab, setActiveTab] = useState<W2TabId>(resolvedInitialTab);
-  const [selectedRoomId, setSelectedRoomId] = useState<string>(rooms[0]?.id ?? "");
+  const roomIdParam = searchParams.get("room_id");
+  const [selectedRoomId, setSelectedRoomId] = useState<string>(() => {
+    if (roomIdParam && rooms.some((room) => room.id === roomIdParam)) {
+      return roomIdParam;
+    }
+    return rooms[0]?.id ?? "";
+  });
+  const lastHydratedRoomParamRef = useRef<string | null>(
+    roomIdParam && rooms.some((room) => room.id === roomIdParam) ? roomIdParam : null,
+  );
+  const drawerLogReqIdRef = useRef(0);
 
   // Module 1: Agent Directory
   const [dirLoading, setDirLoading] = useState(true);
@@ -218,16 +243,67 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
   const [schedPrompt, setSchedPrompt] = useState("");
   const [creatingSched, setCreatingSched] = useState(false);
 
+  // Module 5: Cloud Worktrees & Sandbox Output Drawer
+  const [worktreesLoading, setWorktreesLoading] = useState(false);
+  const [worktreesDisabled, setWorktreesDisabled] = useState(false);
+  const [worktreesUpgradeRequired, setWorktreesUpgradeRequired] = useState(false);
+  const [worktreesError, setWorktreesError] = useState<string | null>(null);
+  const [worktrees, setWorktrees] = useState<CloudWorktreeRecord[]>([]);
+  const [wtRepoSlug, setWtRepoSlug] = useState("acme-org/web-platform");
+  const [wtBranchName, setWtBranchName] = useState("feat/isolated-verify");
+  const [wtCommand, setWtCommand] = useState("pnpm test");
+  const [wtTargetPaths, setWtTargetPaths] = useState("");
+  const [runningWorktree, setRunningWorktree] = useState(false);
+  const [rerunningId, setRerunningId] = useState<string | null>(null);
+  const [drawerWorktree, setDrawerWorktree] = useState<CloudWorktreeRecord | null>(null);
+  const [drawerLogs, setDrawerLogs] = useState<CloudWorktreeLogsResult | null>(null);
+  const [drawerLoadingLogs, setDrawerLoadingLogs] = useState(false);
+
   useEffect(() => {
     const firstRoom = rooms[0];
     if (!firstRoom) {
       if (selectedRoomId) setSelectedRoomId("");
       return;
     }
-    if (!selectedRoomId || !rooms.some((room) => room.id === selectedRoomId)) {
-      setSelectedRoomId(firstRoom.id);
+    if (
+      roomIdParam &&
+      roomIdParam !== lastHydratedRoomParamRef.current &&
+      rooms.some((room) => room.id === roomIdParam)
+    ) {
+      lastHydratedRoomParamRef.current = roomIdParam;
+      if (selectedRoomId !== roomIdParam) {
+        setSelectedRoomId(roomIdParam);
+      }
+      return;
     }
-  }, [rooms, selectedRoomId]);
+    if (!selectedRoomId || !rooms.some((room) => room.id === selectedRoomId)) {
+      const fallbackRoomId =
+        roomIdParam && rooms.some((room) => room.id === roomIdParam) ? roomIdParam : firstRoom.id;
+      setSelectedRoomId(fallbackRoomId);
+    }
+  }, [roomIdParam, rooms, selectedRoomId]);
+
+  const closeWorktreeDrawer = useCallback(() => {
+    drawerLogReqIdRef.current += 1;
+    setDrawerWorktree(null);
+    setDrawerLoadingLogs(false);
+  }, []);
+
+  useEffect(() => {
+    if (!drawerWorktree) return;
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeWorktreeDrawer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [closeWorktreeDrawer, drawerWorktree]);
 
   useEffect(() => {
     document.title = "Agent Runtime · Kumiro Console";
@@ -290,6 +366,15 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
     setScheduleRuns([]);
     setSchedDisabled(false);
     setSchedError(null);
+    setWorktrees([]);
+    setWorktreesDisabled(false);
+    setWorktreesUpgradeRequired(false);
+    setWorktreesError(null);
+    setRerunningId(null);
+    drawerLogReqIdRef.current += 1;
+    setDrawerWorktree(null);
+    setDrawerLogs(null);
+    setDrawerLoadingLogs(false);
 
     if (!orgId || !selectedRoomId) {
       setDagLoading(false);
@@ -379,6 +464,46 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
       cancelled = true;
     };
   }, [orgId, selectedRoomId]);
+
+  // Lazily load Cloud Worktrees when the Cloud Worktrees tab is active
+  useEffect(() => {
+    if (activeTab !== "worktrees" || !orgId || !selectedRoomId) {
+      return;
+    }
+
+    let cancelled = false;
+    setWorktreesLoading(true);
+    setWorktreesError(null);
+
+    const loadWorktrees = async () => {
+      try {
+        const res = await listCloudWorktrees(orgId, selectedRoomId);
+        if (cancelled) return;
+        setWorktreesDisabled(false);
+        setWorktreesUpgradeRequired(false);
+        setWorktrees(res.items);
+      } catch (err) {
+        if (cancelled) return;
+        if (isFeatureDisabledError(err)) {
+          setWorktreesDisabled(true);
+          setWorktrees([]);
+        } else if (isPlanUpgradeRequiredError(err)) {
+          setWorktreesUpgradeRequired(true);
+          setWorktrees([]);
+        } else {
+          setWorktreesError(errorText(err, "Unable to load Cloud Worktrees."));
+        }
+      } finally {
+        if (!cancelled) setWorktreesLoading(false);
+      }
+    };
+
+    void loadWorktrees();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, orgId, selectedRoomId]);
 
   const providers = useMemo(() => {
     const set = new Set<string>();
@@ -650,6 +775,135 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
     }
   };
 
+  const handleOpenWorktreeDrawer = async (worktree: CloudWorktreeRecord) => {
+    const reqId = ++drawerLogReqIdRef.current;
+    setDrawerWorktree(worktree);
+    setDrawerLogs(null);
+    if (!orgId || !selectedRoomId) {
+      setDrawerLoadingLogs(false);
+      return;
+    }
+    setDrawerLoadingLogs(true);
+    try {
+      const logs = await getCloudWorktreeLogs(orgId, selectedRoomId, worktree.id);
+      if (drawerLogReqIdRef.current !== reqId) return;
+      setDrawerLogs(logs);
+    } catch (err) {
+      if (drawerLogReqIdRef.current !== reqId) return;
+      if (isFeatureDisabledError(err)) {
+        setWorktreesDisabled(true);
+        setDrawerWorktree(null);
+      } else if (isPlanUpgradeRequiredError(err)) {
+        setWorktreesUpgradeRequired(true);
+      }
+    } finally {
+      if (drawerLogReqIdRef.current === reqId) {
+        setDrawerLoadingLogs(false);
+      }
+    }
+  };
+
+  const handleRunWorktree = async (e: FormEvent) => {
+    e.preventDefault();
+    if (
+      !orgId ||
+      !selectedRoomId ||
+      !wtRepoSlug.trim() ||
+      !wtBranchName.trim() ||
+      !wtCommand.trim() ||
+      runningWorktree
+    ) {
+      return;
+    }
+
+    const parsedPaths = wtTargetPaths
+      .split(/[\n,]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    setRunningWorktree(true);
+    setWorktreesError(null);
+    try {
+      const res = await runCloudWorktree(orgId, selectedRoomId, {
+        repo_slug: wtRepoSlug.trim(),
+        branch_name: wtBranchName.trim(),
+        command: wtCommand.trim(),
+        ...(parsedPaths.length > 0 ? { target_paths: parsedPaths } : {}),
+      });
+      setWorktreesUpgradeRequired(false);
+      setWorktrees((prev) => [res.worktree, ...prev.filter((item) => item.id !== res.worktree.id)]);
+      drawerLogReqIdRef.current += 1;
+      setDrawerLoadingLogs(false);
+      setDrawerWorktree(res.worktree);
+      setDrawerLogs({
+        worktree_id: res.worktree.id,
+        status: res.worktree.status,
+        exit_code: res.worktree.exit_code,
+        network_policy: res.worktree.network_policy,
+        adapter: res.worktree.adapter,
+        stdout_log: res.worktree.stdout_log,
+        verified_receipt_sha256: res.worktree.verified_receipt_sha256,
+        sandbox_verified: res.sandbox_verified,
+        created_at: res.worktree.created_at,
+      });
+      pushToast({
+        tone: res.sandbox_verified ? "success" : "warning",
+        title: res.sandbox_verified
+          ? "Isolated worktree verified"
+          : "Isolated worktree run finished",
+      });
+    } catch (err) {
+      if (isFeatureDisabledError(err)) {
+        setWorktreesDisabled(true);
+      } else if (isPlanUpgradeRequiredError(err)) {
+        setWorktreesUpgradeRequired(true);
+      } else {
+        setWorktreesError(errorText(err, "Failed to run Cloud Worktree."));
+      }
+    } finally {
+      setRunningWorktree(false);
+    }
+  };
+
+  const handleRerunWorktree = async (target: CloudWorktreeRecord) => {
+    if (!orgId || !selectedRoomId || rerunningId) return;
+    setRerunningId(target.id);
+    setWorktreesError(null);
+    try {
+      const res = await rerunCloudWorktree(orgId, selectedRoomId, target.id);
+      setWorktreesUpgradeRequired(false);
+      setWorktrees((prev) => [res.worktree, ...prev.filter((item) => item.id !== res.worktree.id)]);
+      drawerLogReqIdRef.current += 1;
+      setDrawerLoadingLogs(false);
+      setDrawerWorktree(res.worktree);
+      setDrawerLogs({
+        worktree_id: res.worktree.id,
+        status: res.worktree.status,
+        exit_code: res.worktree.exit_code,
+        network_policy: res.worktree.network_policy,
+        adapter: res.worktree.adapter,
+        stdout_log: res.worktree.stdout_log,
+        verified_receipt_sha256: res.worktree.verified_receipt_sha256,
+        sandbox_verified: res.sandbox_verified,
+        created_at: res.worktree.created_at,
+      });
+      pushToast({
+        tone: res.sandbox_verified ? "success" : "info",
+        title: "Re-ran in fresh isolated worktree",
+      });
+    } catch (err) {
+      if (isFeatureDisabledError(err)) {
+        setWorktreesDisabled(true);
+      } else if (isPlanUpgradeRequiredError(err)) {
+        setWorktreesUpgradeRequired(true);
+      } else {
+        setWorktreesError(errorText(err, "Failed to re-run Cloud Worktree."));
+      }
+    } finally {
+      setRerunningId(null);
+    }
+  };
+
   const primaryBudget =
     costSummary.budgets.find((b) => b.employee_id === "*") ?? costSummary.budgets[0] ?? null;
 
@@ -682,7 +936,18 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
           <select
             id="w2-room-select"
             value={selectedRoomId}
-            onChange={(e) => setSelectedRoomId(e.target.value)}
+            onChange={(e) => {
+              const nextRoomId = e.target.value;
+              setSelectedRoomId(nextRoomId);
+              if (searchParams.has("room_id")) {
+                lastHydratedRoomParamRef.current = nextRoomId;
+                setSearchParams((prev) => {
+                  const updated = new URLSearchParams(prev);
+                  updated.set("room_id", nextRoomId);
+                  return updated;
+                });
+              }
+            }}
             disabled={rooms.length === 0}
             className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] font-medium text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
           >
@@ -726,6 +991,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {tab.id === "dag" && <SequenceStreamIcon size={16} />}
               {tab.id === "cost" && <FinOpsBreakerIcon size={16} />}
               {tab.id === "schedules" && <CalendarClock className="h-4 w-4" aria-hidden="true" />}
+              {tab.id === "worktrees" && <CloudWorktreeIcon size={16} />}
               <span>{tab.label}</span>
             </button>
           );
@@ -1744,6 +2010,474 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                   </div>
                 </form>
               </div>
+            </>
+          )}
+        </section>
+      )}
+
+      {/* Panel 5: Cloud Worktrees & Sandbox Output Drawer */}
+      {activeTab === "worktrees" && (
+        <section
+          id="w2-panel-worktrees"
+          role="tabpanel"
+          aria-labelledby="w2-tab-worktrees"
+          className="space-y-4"
+        >
+          {worktreesDisabled ? (
+            <FeatureDisabledBanner moduleLabel="Cloud Worktrees" />
+          ) : (
+            <>
+              {worktreesUpgradeRequired && (
+                <div
+                  role="region"
+                  aria-label="Cloud Worktrees plan upgrade required"
+                  className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4 text-[var(--k-text)] shadow-[var(--k-shadow-xs)] sm:p-5"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-surface)] text-[var(--k-accent)]">
+                      <CloudWorktreeIcon size={20} />
+                    </div>
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-[15.5px] font-bold tracking-[-0.015em] text-[var(--k-text)]">
+                          Upgrade to Pro ($8/mo) or Team ($20/seat/mo) for Cloud Worktrees
+                        </h2>
+                        <Badge tone="accent">Pro / Team</Badge>
+                      </div>
+                      <p className="mb-0 text-[13px] text-[var(--k-text-secondary)]">
+                        Free workspaces include the built-in Cloud Starter Agent (50 runs/mo).
+                        Network-isolated Cloud Worktree Containers with deterministic file lease
+                        verification and cryptographic SHA-256 receipts require{" "}
+                        <strong className="font-semibold text-[var(--k-text)]">Pro ($8/mo)</strong>{" "}
+                        or{" "}
+                        <strong className="font-semibold text-[var(--k-text)]">
+                          Team ($20/seat/mo)
+                        </strong>
+                        .
+                      </p>
+                    </div>
+                  </div>
+                  <Link
+                    to="/app/commercial"
+                    className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2.5 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
+                  >
+                    View Pro & Team Plans
+                  </Link>
+                </div>
+              )}
+
+              {worktreesError && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{worktreesError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+                {/* Primary Data Canvas: Isolated Worktree Runs */}
+                <div className="min-w-0 space-y-4 xl:col-span-7">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CloudWorktreeIcon size={18} className="text-[var(--k-accent)]" />
+                      <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                        Isolated Cloud Worktrees ({worktrees.length})
+                      </h2>
+                    </div>
+                    <Badge tone="cyan">
+                      <span translate="no" className="notranslate">
+                        isolated_no_internet
+                      </span>
+                    </Badge>
+                  </div>
+
+                  {worktreesLoading ? (
+                    <SkeletonRows rows={3} />
+                  ) : worktrees.length === 0 ? (
+                    <EmptyState
+                      title="No Cloud Worktree runs in this room"
+                      description="Launch a network-isolated branch verification run in the side panel to mint a Sandbox Verified SHA-256 receipt."
+                    />
+                  ) : (
+                    <div className="space-y-3">
+                      {worktrees.map((wt) => (
+                        <article
+                          key={wt.id}
+                          className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] transition-all hover:border-[var(--k-accent-border)]"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1 space-y-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  translate="no"
+                                  className="notranslate font-mono text-[13.5px] font-bold text-[var(--k-text)]"
+                                >
+                                  {wt.repo_slug}@{wt.branch_name}
+                                </span>
+                                {wt.sandbox_verified && wt.verified_receipt_sha256 ? (
+                                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-2.5 py-0.5 text-[11.5px] font-semibold text-[var(--k-success)] shadow-[var(--k-shadow-xs)]">
+                                    <CloudWorktreeIcon size={13} />
+                                    <span>Sandbox Verified</span>
+                                    <span
+                                      translate="no"
+                                      className="notranslate font-mono text-[11px]"
+                                    >
+                                      {wt.verified_receipt_sha256.slice(0, 12)}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <Badge tone={wt.status === "denied" ? "danger" : "warning"}>
+                                    {wt.status} (exit {wt.exit_code})
+                                  </Badge>
+                                )}
+                                <Badge tone="cyan">
+                                  <span translate="no" className="notranslate">
+                                    {wt.network_policy}
+                                  </span>
+                                </Badge>
+                                {wt.lease_status === "verified" && (
+                                  <Badge tone="violet">
+                                    <DeterministicLeaseIcon size={12} />
+                                    <span>lease verified</span>
+                                  </Badge>
+                                )}
+                                {wt.lease_status === "conflict" && (
+                                  <Badge tone="danger">lease conflict</Badge>
+                                )}
+                              </div>
+
+                              <div className="rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg-elevated)] px-3 py-2">
+                                <code
+                                  translate="no"
+                                  className="notranslate block truncate font-mono text-[12.5px] text-[var(--k-text)]"
+                                >
+                                  $ {wt.command}
+                                </code>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--k-text-muted)]">
+                                <span translate="no" className="notranslate">
+                                  adapter: {wt.adapter}
+                                </span>
+                                <span>{wt.duration_ms}ms</span>
+                                {wt.base_sha && (
+                                  <span translate="no" className="notranslate">
+                                    base: {wt.base_sha.slice(0, 10)}
+                                  </span>
+                                )}
+                                {wt.parent_worktree_id && (
+                                  <span translate="no" className="notranslate">
+                                    rerun of {wt.parent_worktree_id.slice(0, 14)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenWorktreeDrawer(wt)}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+                              >
+                                <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                                Sandbox Output
+                              </button>
+                              <button
+                                type="button"
+                                disabled={rerunningId === wt.id}
+                                onClick={() => void handleRerunWorktree(wt)}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                {rerunningId === wt.id ? "Re-running…" : "Re-run"}
+                              </button>
+                            </div>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Right Launch Rail */}
+                <form
+                  noValidate
+                  onSubmit={(e) => void handleRunWorktree(e)}
+                  className="min-w-0 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5 xl:sticky xl:top-4 xl:col-span-5"
+                >
+                  <div className="flex items-center gap-2">
+                    <CloudWorktreeIcon size={18} className="text-[var(--k-accent)]" />
+                    <h2 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                      Launch Isolated Cloud Worktree
+                    </h2>
+                  </div>
+                  <p className="mt-1 mb-0 text-[12.5px] text-[var(--k-text-muted)]">
+                    Executes with zero outbound internet access and mints a deterministic SHA-256
+                    verification receipt on exit 0.
+                  </p>
+
+                  <div className="mt-3.5 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="w2-wt-repo"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Repository Slug
+                      </label>
+                      <input
+                        id="w2-wt-repo"
+                        type="text"
+                        translate="no"
+                        value={wtRepoSlug}
+                        onChange={(e) => setWtRepoSlug(e.target.value)}
+                        placeholder="owner/repo"
+                        className="notranslate w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="w2-wt-branch"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Branch Name
+                      </label>
+                      <input
+                        id="w2-wt-branch"
+                        type="text"
+                        translate="no"
+                        value={wtBranchName}
+                        onChange={(e) => setWtBranchName(e.target.value)}
+                        placeholder="feat/isolated-verify"
+                        className="notranslate w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="w2-wt-command"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Allowlisted Verification Command
+                      </label>
+                      <input
+                        id="w2-wt-command"
+                        type="text"
+                        translate="no"
+                        value={wtCommand}
+                        onChange={(e) => setWtCommand(e.target.value)}
+                        placeholder="pnpm test"
+                        className="notranslate w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="w2-wt-paths"
+                        className="mb-1 block font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase"
+                      >
+                        Target Paths (optional, comma-separated)
+                      </label>
+                      <input
+                        id="w2-wt-paths"
+                        type="text"
+                        translate="no"
+                        value={wtTargetPaths}
+                        onChange={(e) => setWtTargetPaths(e.target.value)}
+                        placeholder="src/auth/login.ts, src/auth/session.ts"
+                        className="notranslate w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={
+                        !selectedRoomId ||
+                        !wtRepoSlug.trim() ||
+                        !wtBranchName.trim() ||
+                        !wtCommand.trim() ||
+                        runningWorktree
+                      }
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2.5 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50 sm:w-auto"
+                    >
+                      <Play className="h-4 w-4" aria-hidden="true" />
+                      {runningWorktree ? "Running…" : "Run Isolated Worktree"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Sandbox Output & 1-Click Re-run Slide-Over Drawer */}
+              {drawerWorktree && (
+                <div
+                  className="fixed inset-0 z-50 flex justify-end bg-[var(--k-backdrop)]"
+                  onClick={closeWorktreeDrawer}
+                >
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Sandbox Output & 1-Click Re-run Drawer"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        closeWorktreeDrawer();
+                      }
+                    }}
+                    className="flex h-full w-full max-w-2xl flex-col border-l border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]"
+                  >
+                    <div className="flex items-start justify-between gap-3 border-b border-[var(--k-border)] px-5 py-4">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <CloudWorktreeIcon size={18} className="text-[var(--k-accent)]" />
+                          <h3 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
+                            Sandbox Output & Verification Receipt
+                          </h3>
+                        </div>
+                        <div
+                          translate="no"
+                          className="notranslate truncate font-mono text-[12px] text-[var(--k-text-secondary)]"
+                        >
+                          {drawerWorktree.repo_slug} · {drawerWorktree.branch_name}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Close Sandbox Output Drawer"
+                        onClick={closeWorktreeDrawer}
+                        className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5 text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                      >
+                        <X className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(drawerLogs?.sandbox_verified ?? drawerWorktree.sandbox_verified) &&
+                        (drawerLogs?.verified_receipt_sha256 ??
+                          drawerWorktree.verified_receipt_sha256) ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-3 py-1 text-[12px] font-semibold text-[var(--k-success)]">
+                            <CloudWorktreeIcon size={14} />
+                            <span>Sandbox Verified</span>
+                            <span translate="no" className="notranslate font-mono text-[11.5px]">
+                              {(
+                                drawerLogs?.verified_receipt_sha256 ??
+                                drawerWorktree.verified_receipt_sha256 ??
+                                ""
+                              ).slice(0, 12)}
+                            </span>
+                          </span>
+                        ) : (
+                          <Badge
+                            tone={
+                              (drawerLogs?.status ?? drawerWorktree.status) === "denied"
+                                ? "danger"
+                                : "warning"
+                            }
+                          >
+                            {drawerLogs?.status ?? drawerWorktree.status} (exit{" "}
+                            {drawerLogs?.exit_code ?? drawerWorktree.exit_code})
+                          </Badge>
+                        )}
+                        <Badge tone="cyan">
+                          <span translate="no" className="notranslate">
+                            {drawerLogs?.network_policy ?? drawerWorktree.network_policy}
+                          </span>
+                        </Badge>
+                        <Badge tone="neutral">
+                          <span translate="no" className="notranslate">
+                            {drawerLogs?.adapter ?? drawerWorktree.adapter}
+                          </span>
+                        </Badge>
+                      </div>
+
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <div className="mb-1 font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
+                          Command
+                        </div>
+                        <code
+                          translate="no"
+                          className="notranslate block break-all font-mono text-[12.5px] text-[var(--k-text)]"
+                        >
+                          $ {drawerWorktree.command}
+                        </code>
+                      </div>
+
+                      {(drawerLogs?.verified_receipt_sha256 ??
+                        drawerWorktree.verified_receipt_sha256) && (
+                        <div className="rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] p-3">
+                          <div className="mb-1 font-mono text-[10.5px] font-semibold text-[var(--k-success)] uppercase">
+                            SHA-256 Receipt Digest
+                          </div>
+                          <code
+                            translate="no"
+                            className="notranslate block break-all font-mono text-[11.5px] text-[var(--k-success)]"
+                          >
+                            {drawerLogs?.verified_receipt_sha256 ??
+                              drawerWorktree.verified_receipt_sha256}
+                          </code>
+                        </div>
+                      )}
+
+                      {drawerWorktree.target_paths.length > 0 && (
+                        <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                          <div className="mb-1.5 font-mono text-[10.5px] font-semibold text-[var(--k-text-muted)] uppercase">
+                            Target Paths ({drawerWorktree.lease_status})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {drawerWorktree.target_paths.map((p) => (
+                              <span
+                                key={p}
+                                translate="no"
+                                className="notranslate rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--k-text-secondary)]"
+                              >
+                                {p}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between font-mono text-[11px] font-semibold text-[var(--k-text-muted)] uppercase">
+                          <span>Sanitized Container Output (stdout / stderr)</span>
+                          {drawerLoadingLogs && <span>Refreshing…</span>}
+                        </div>
+                        <pre
+                          translate="no"
+                          className="notranslate max-h-[360px] overflow-auto rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-[var(--k-text)]"
+                        >
+                          {(drawerLogs?.stdout_log ?? drawerWorktree.stdout_log) || "(no output)"}
+                        </pre>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-5 py-3.5">
+                      <button
+                        type="button"
+                        onClick={closeWorktreeDrawer}
+                        className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                      >
+                        Close
+                      </button>
+                      <button
+                        type="button"
+                        disabled={rerunningId === drawerWorktree.id}
+                        onClick={() => void handleRerunWorktree(drawerWorktree)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                        {rerunningId === drawerWorktree.id
+                          ? "Re-running…"
+                          : "Re-run in Isolated Worktree"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </>
           )}
         </section>

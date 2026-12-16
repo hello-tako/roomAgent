@@ -231,8 +231,9 @@ describe("Wave N2: 1-Click IDE Deep-Link OAuth room_id Propagation & Auto-Employ
       },
     });
 
-    // 2. Active invited member of Home Org also sees target_room
-    const memberUser = await home.store.createHumanUser({ displayName: "Home Member" });
+    // 2. Active invited intra-org member WITHOUT room_roles in home.room gets target_room: null (MED-4: prevents private room enumeration),
+    //    and receives target_room once explicitly granted a room_roles row (or when promoted to org admin).
+    const memberUser = await home.store.createHumanUser({ displayName: "Home Contractor" });
     await home.orgDo.upsertHumanMember({
       orgId: home.org.id,
       actorType: "human",
@@ -246,21 +247,43 @@ describe("Wave N2: 1-Click IDE Deep-Link OAuth room_id Propagation & Auto-Employ
       actorId: memberUser.id,
       ttlSeconds: 3600,
     });
-    const memberInfo = await apiFetch(
-      e,
-      `/oauth/mcp/client-info?${baseQuery}&org_id=${encodeURIComponent(home.org.id)}`,
-      { token: memberSession.token! },
-    );
-    expect(memberInfo.status).toBe(200);
-    expect(await memberInfo.json()).toMatchObject({
-      client_name: "VS Code Copilot",
-      oneclick_connect_enabled: true,
-      target_room: {
-        id: home.room.id,
-        org_id: home.org.id,
-        name: home.room.name,
-      },
-    });
+    for (const infoEndpoint of ["/oauth/mcp/client-info", "/v1/oauth/client-info"]) {
+      const nonRoomMemberInfo = await apiFetch(
+        e,
+        `${infoEndpoint}?${baseQuery}&org_id=${encodeURIComponent(home.org.id)}`,
+        { token: memberSession.token! },
+      );
+      expect(nonRoomMemberInfo.status).toBe(200);
+      const nonRoomMemberJson = (await nonRoomMemberInfo.json()) as Record<string, unknown>;
+      expect(nonRoomMemberJson.client_name).toBe("VS Code Copilot");
+      expect(nonRoomMemberJson.target_room).toBeNull();
+      expect(JSON.stringify(nonRoomMemberJson)).not.toContain(home.room.name);
+    }
+
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'human', ?, 'member')`,
+    )
+      .bind(home.org.id, home.room.id, memberUser.id)
+      .run();
+
+    for (const infoEndpoint of ["/oauth/mcp/client-info", "/v1/oauth/client-info"]) {
+      const memberInfo = await apiFetch(
+        e,
+        `${infoEndpoint}?${baseQuery}&org_id=${encodeURIComponent(home.org.id)}`,
+        { token: memberSession.token! },
+      );
+      expect(memberInfo.status).toBe(200);
+      expect(await memberInfo.json()).toMatchObject({
+        client_name: "VS Code Copilot",
+        oneclick_connect_enabled: true,
+        target_room: {
+          id: home.room.id,
+          org_id: home.org.id,
+          name: home.room.name,
+        },
+      });
+    }
 
     // 3. Unauthenticated caller gets verified client_name but target_room: null (zero room name leak)
     const anonInfo = await apiFetch(e, `/oauth/mcp/client-info?${baseQuery}`);
@@ -690,5 +713,115 @@ describe("Wave N2: 1-Click IDE Deep-Link OAuth room_id Propagation & Auto-Employ
       error: "ORG_ABUSE_LOCKED",
       code: "ORG_ABUSE_LOCKED",
     });
+  });
+
+  it("binds target_room_id across GET /oauth/mcp/authorize -> POST /oauth/mcp/consent and enforces 32 KiB limitedBody caps", async () => {
+    const e = withEnv();
+    const ws = await setupOrgWithRoom("OAuth Room Binding");
+    const secondRoom = await ws.store.createRoom(ws.org.id, {
+      name: "Second Private Room",
+      departmentId: null,
+    });
+    const client = await registerDcrClient(e, "Gemini CLI");
+
+    // 1. Initiate /authorize bound to ws.room.id, then tamper with body.room_id = secondRoom.id on /consent -> 400 INVALID_REQUEST
+    const challengeSwap = await pkceChallenge("s".repeat(52));
+    const startSwap = await apiFetch(
+      e,
+      `/oauth/mcp/authorize?${new URLSearchParams({
+        response_type: "code",
+        client_id: client.client_id,
+        redirect_uri: REDIRECT_URI,
+        code_challenge: challengeSwap,
+        code_challenge_method: "S256",
+        room_id: ws.room.id,
+      }).toString()}`,
+    );
+    expect(startSwap.status).toBe(302);
+
+    const swappedConsent = await apiFetch(e, "/oauth/mcp/consent", {
+      method: "POST",
+      token: ws.ownerToken,
+      json: {
+        decision: "approve",
+        client_id: client.client_id,
+        org_id: ws.org.id,
+        employee_id: "auto",
+        room_id: secondRoom.id,
+        redirect_uri: REDIRECT_URI,
+        code_challenge: challengeSwap,
+        code_challenge_method: "S256",
+      },
+    });
+    expect(swappedConsent.status).toBe(400);
+    expect(await swappedConsent.json()).toMatchObject({
+      error: "invalid_request",
+      code: "INVALID_REQUEST",
+    });
+
+    // 2. Initiate /authorize WITHOUT room_id, then attempt to inject room_id on /consent -> 400 INVALID_REQUEST
+    const challengeInject = await pkceChallenge("j".repeat(52));
+    const startNoRoom = await apiFetch(
+      e,
+      `/oauth/mcp/authorize?${new URLSearchParams({
+        response_type: "code",
+        client_id: client.client_id,
+        redirect_uri: REDIRECT_URI,
+        code_challenge: challengeInject,
+        code_challenge_method: "S256",
+      }).toString()}`,
+    );
+    expect(startNoRoom.status).toBe(302);
+
+    const injectedConsent = await apiFetch(e, "/oauth/mcp/consent", {
+      method: "POST",
+      token: ws.ownerToken,
+      json: {
+        decision: "approve",
+        client_id: client.client_id,
+        org_id: ws.org.id,
+        employee_id: "auto",
+        room_id: secondRoom.id,
+        redirect_uri: REDIRECT_URI,
+        code_challenge: challengeInject,
+        code_challenge_method: "S256",
+      },
+    });
+    expect(injectedConsent.status).toBe(400);
+    expect(await injectedConsent.json()).toMatchObject({
+      error: "invalid_request",
+      code: "INVALID_REQUEST",
+    });
+
+    // 3. MED-7: Streaming body >32 KiB on /oauth/mcp/register and /oauth/mcp/consent fails closed with 413 PAYLOAD_TOO_LARGE
+    for (const target of [
+      { path: "/oauth/mcp/register", headers: { "content-type": "application/json" } },
+      {
+        path: "/oauth/mcp/consent",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ws.ownerToken}`,
+        },
+      },
+    ]) {
+      const oversizedBytes = new TextEncoder().encode(JSON.stringify({ pad: "y".repeat(36_000) }));
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(oversizedBytes);
+          controller.close();
+        },
+      });
+      const res = await worker.fetch(
+        new Request(`https://api.kumiro.test${target.path}`, {
+          method: "POST",
+          headers: target.headers,
+          body: bodyStream,
+          duplex: "half",
+        } as RequestInit),
+        e,
+        ctx,
+      );
+      expect(res.status).toBe(413);
+    }
   });
 });

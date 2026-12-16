@@ -251,7 +251,7 @@ export function McpOAuthConsentPage() {
           org_id: session.orgId,
           employee_id: employeeId,
           auto_create_employee: employeeId === "auto",
-          ...(roomId ? { room_id: roomId } : {}),
+          ...(targetRoom ? { room_id: targetRoom.id } : {}),
           redirect_uri: redirectUri,
           code_challenge: codeChallenge,
           code_challenge_method: codeChallengeMethod || "S256",

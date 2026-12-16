@@ -4,6 +4,12 @@ import { limitedBody } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import {
+  buildSignedPasskeyDeepLink,
+  computeRiskyApprovalPayloadDigest,
+  registerV9WebAuthnStepUpRoutes,
+  verifyAndRedeemWebAuthnStepUpIfRequired,
+} from "./v9-webauthn-stepup";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
 import { hmacSha256Hex, timingSafeEqualHex } from "./webhooks-route";
@@ -320,6 +326,49 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
       );
     }
 
+    if (nextStatus === "approved") {
+      const payloadDigest = await computeRiskyApprovalPayloadDigest(
+        existing.action_kind,
+        existing.target,
+        existing.payload_json,
+        nextStatus,
+      );
+      const receiptToken =
+        (typeof body?.step_up_receipt === "string" && body.step_up_receipt.trim().length > 0
+          ? body.step_up_receipt.trim()
+          : null) ??
+        c.req.header("x-kumiro-stepup-receipt") ??
+        null;
+      const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+        orgId: actor.orgId,
+        userId: actor.actorId,
+        actionScope: "risky_approval",
+        targetId: approvalId,
+        payloadDigest,
+        receiptToken,
+        estimatedCostCents: existing.estimated_cost_cents,
+        actionKind: existing.action_kind,
+      });
+      if (!stepUp.ok) {
+        return c.json(
+          {
+            error: {
+              code: stepUp.code,
+              message: stepUp.message,
+              request_id: c.get("requestId"),
+            },
+            step_up: {
+              action_scope: "risky_approval",
+              target_id: approvalId,
+              payload_digest: payloadDigest,
+              tx_digest_sha256: stepUp.tx_digest_sha256,
+            },
+          },
+          403,
+        );
+      }
+    }
+
     const updated = await c.env.DB.prepare(
       `UPDATE risky_action_approvals
        SET status = ?,
@@ -540,6 +589,69 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
       );
     }
 
+    if (nextStatus === "approved") {
+      const payloadDigest = await computeRiskyApprovalPayloadDigest(
+        existing.action_kind,
+        existing.target,
+        existing.payload_json,
+        nextStatus,
+      );
+      const rawReceipt =
+        typeof body.step_up_receipt === "string"
+          ? body.step_up_receipt.trim()
+          : (c.req.header("x-kumiro-stepup-receipt")?.trim() ?? "");
+      const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+        orgId,
+        userId: deciderUserId,
+        actionScope: "risky_approval",
+        targetId: approvalId,
+        payloadDigest,
+        receiptToken: rawReceipt.length > 0 ? rawReceipt : null,
+        estimatedCostCents: existing.estimated_cost_cents,
+        actionKind: existing.action_kind,
+      });
+      if (!stepUp.ok) {
+        const signedConsoleDeepLink = await buildSignedPasskeyDeepLink(secret, {
+          orgId,
+          roomId: existing.room_id,
+          approvalId,
+          deciderUserId,
+        });
+        if (rawReceipt.length === 0) {
+          return c.json(
+            {
+              ok: false,
+              step_up_required: true,
+              code: "STEP_UP_WEBAUTHN_REQUIRED",
+              approval_id: approvalId,
+              payload_digest: payloadDigest,
+              tx_digest_sha256: stepUp.tx_digest_sha256,
+              passkey_deeplink_url: signedConsoleDeepLink,
+            },
+            202,
+          );
+        }
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: stepUp.code,
+              message: stepUp.message,
+              request_id: c.get("requestId"),
+            },
+            step_up: {
+              action_scope: "risky_approval",
+              target_id: approvalId,
+              payload_digest: payloadDigest,
+              tx_digest_sha256: stepUp.tx_digest_sha256,
+            },
+            passkey_deeplink_url: signedConsoleDeepLink,
+          },
+          403,
+        );
+      }
+    }
+
     const updated = await c.env.DB.prepare(
       `UPDATE risky_action_approvals
        SET status = ?,
@@ -588,4 +700,6 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
 
     return c.json({ ok: true, approval: serializeApproval(updated) });
   });
+
+  registerV9WebAuthnStepUpRoutes(app);
 }

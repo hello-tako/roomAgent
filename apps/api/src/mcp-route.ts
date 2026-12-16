@@ -3403,6 +3403,17 @@ function buildMcpServer(
   }
 
   if (isUltraFlagEnabled(env, "V9_GLASSBOX_STREAM_ENABLED")) {
+    const mapGlassBoxErrorCode = (code: string, status: number): McpErrorCode => {
+      if (code === "ROOM_PAUSED") return "ROOM_PAUSED";
+      if (code === "AGENT_MUTED") return "AGENT_MUTED";
+      if (code === "RATE_LIMITED" || code === "ELICITATION_LIMIT_EXCEEDED" || status === 429) {
+        return "RATE_LIMITED";
+      }
+      if (code === "NOT_FOUND" || status === 404) return "NOT_FOUND";
+      if (status === 400) return "VALIDATION";
+      return "FORBIDDEN";
+    };
+
     server.registerTool(
       "room_emit_activity",
       {
@@ -3460,7 +3471,7 @@ function buildMcpServer(
           },
         );
         if (!emitted.ok) {
-          return toolErr(emitted.status === 400 ? "VALIDATION" : "FORBIDDEN", emitted.message);
+          return toolErr(mapGlassBoxErrorCode(emitted.code, emitted.status), emitted.message);
         }
         return toolOk(emitted.result);
       },
@@ -3528,7 +3539,7 @@ function buildMcpServer(
           },
         );
         if (!created.ok) {
-          return toolErr(created.status === 400 ? "VALIDATION" : "FORBIDDEN", created.message);
+          return toolErr(mapGlassBoxErrorCode(created.code, created.status), created.message);
         }
         return toolOk({
           elicitation_id: created.elicitation.id,
@@ -3760,7 +3771,10 @@ export function registerMcpRoutes(
         { orgId: employee.orgId, employeeId: employee.employeeId },
       );
 
-    if (isUltraFlagEnabled(c.env, "W2_MCP_MODERN_ENABLED")) {
+    if (
+      isUltraFlagEnabled(c.env, "W2_MCP_MODERN_ENABLED") ||
+      isUltraFlagEnabled(c.env, "V9_AGENT_FIREWALL_V2_ENABLED")
+    ) {
       const w2Modern = await tryHandleW2ModernMcpRpc({
         env: c.env,
         rpc,

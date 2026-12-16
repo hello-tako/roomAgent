@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, parse, relative, resolve, sep } from "node:path";
 
 export const DEFAULT_MCP_URL = "https://api.kumiro.dev/mcp";
 export const DEFAULT_SERVER_NAME = "kumiro";
@@ -267,29 +268,54 @@ function isErrnoCode(err: unknown, code: string): boolean {
   );
 }
 
-function pathSegmentsFromBase(targetPath: string, baseDir?: string): string[] {
+function pathSegmentsFromCanonicalSystemRoot(targetPath: string): {
+  chain: string[];
+  canonicalTarget: string;
+} {
   const absTarget = resolve(targetPath);
-  if (!baseDir) {
-    return [dirname(absTarget), absTarget];
+  const sysTmp = resolve(tmpdir());
+  let canonRoot: string;
+  let remainingParts: string[];
+
+  if (absTarget === sysTmp || absTarget.startsWith(sysTmp + sep)) {
+    try {
+      canonRoot = realpathSync(sysTmp);
+    } catch {
+      canonRoot = sysTmp;
+    }
+    const rel = relative(sysTmp, absTarget);
+    remainingParts = rel ? rel.split(sep).filter((p) => p.length > 0) : [];
+  } else {
+    const parsed = parse(absTarget);
+    const afterRoot = absTarget.slice(parsed.root.length);
+    const allParts = afterRoot.split(sep).filter((p) => p.length > 0);
+    const firstPart = allParts[0];
+    if (firstPart) {
+      const topMount = join(parsed.root, firstPart);
+      try {
+        canonRoot = realpathSync(topMount);
+        remainingParts = allParts.slice(1);
+      } catch {
+        canonRoot = parsed.root;
+        remainingParts = allParts;
+      }
+    } else {
+      canonRoot = parsed.root;
+      remainingParts = [];
+    }
   }
-  const absBase = resolve(baseDir);
-  const rel = relative(absBase, absTarget);
-  if (rel.startsWith("..") || rel === "") {
-    return [dirname(absTarget), absTarget];
-  }
-  const parts = rel.split(sep).filter((p) => p.length > 0);
-  const chain: string[] = [absBase];
-  let current = absBase;
-  for (const part of parts) {
+
+  const chain: string[] = [];
+  let current = canonRoot;
+  for (const part of remainingParts) {
     current = join(current, part);
     chain.push(current);
   }
-  return chain;
+  return { chain, canonicalTarget: current };
 }
 
-export async function assertNoSymlinkChain(targetPath: string, baseDir?: string): Promise<void> {
-  const absTarget = resolve(targetPath);
-  const chain = pathSegmentsFromBase(absTarget, baseDir);
+export async function assertNoSymlinkChain(targetPath: string): Promise<void> {
+  const { chain, canonicalTarget } = pathSegmentsFromCanonicalSystemRoot(targetPath);
 
   for (const segment of chain) {
     let stat;
@@ -306,16 +332,18 @@ export async function assertNoSymlinkChain(targetPath: string, baseDir?: string)
       throw new ConnectSecurityError(`Refusing to access symlinked configuration path: ${segment}`);
     }
 
-    if (segment === absTarget) {
+    if (segment === canonicalTarget) {
       if (!stat.isFile()) {
-        throw new ConnectSecurityError(`Refusing to overwrite non-regular file: ${absTarget}`);
+        throw new ConnectSecurityError(
+          `Refusing to overwrite non-regular file: ${resolve(targetPath)}`,
+        );
       }
     } else if (!stat.isDirectory()) {
       throw new ConnectSecurityError(`Configuration parent path is not a directory: ${segment}`);
     }
   }
 
-  const backupPath = `${absTarget}.bak`;
+  const backupPath = `${canonicalTarget}.bak`;
   try {
     const bakStat = await lstat(backupPath);
     if (bakStat.isSymbolicLink()) {
@@ -333,9 +361,8 @@ export async function assertNoSymlinkChain(targetPath: string, baseDir?: string)
   }
 }
 
-async function ensureSecureParentDirs(parentDir: string, baseDir?: string): Promise<void> {
-  const absParent = resolve(parentDir);
-  const chain = pathSegmentsFromBase(absParent, baseDir);
+async function ensureSecureParentDirs(parentDir: string): Promise<void> {
+  const { chain } = pathSegmentsFromCanonicalSystemRoot(parentDir);
 
   for (const dirPath of chain) {
     try {
@@ -353,6 +380,115 @@ async function ensureSecureParentDirs(parentDir: string, baseDir?: string): Prom
       await mkdir(dirPath, { mode: 0o700 });
       await chmod(dirPath, 0o700);
     }
+  }
+}
+
+function hasBearerOrSecretHeader(headers?: Record<string, string>): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    const lowerKey = k.trim().toLowerCase();
+    if (
+      (lowerKey === "authorization" && /\bBearer\s+\S+/i.test(v)) ||
+      lowerKey.includes("token") ||
+      lowerKey.includes("api-key") ||
+      lowerKey.includes("apikey")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesVscodeMcpIgnorePattern(rawPattern: string): boolean {
+  const normalized = rawPattern.replace(/\\/g, "/").trim();
+  if (!normalized) return false;
+  const stripped = normalized.replace(/^\/+/, "").replace(/\/+$/, "");
+  return (
+    stripped === "*" ||
+    stripped === "**" ||
+    stripped === ".vscode" ||
+    stripped === ".vscode/*" ||
+    stripped === ".vscode/**" ||
+    stripped === "**/.vscode" ||
+    stripped === "**/.vscode/*" ||
+    stripped === "**/.vscode/**" ||
+    stripped === ".vscode/mcp.json" ||
+    stripped === "**/.vscode/mcp.json" ||
+    stripped === ".vscode/*.json" ||
+    stripped === "**/.vscode/*.json" ||
+    stripped === "mcp.json" ||
+    stripped === "**/mcp.json" ||
+    stripped === "*.json" ||
+    stripped === "**/*.json"
+  );
+}
+
+function gitignoreCoversVscodeMcpJson(rawGitignore: string): boolean {
+  let covered = false;
+  for (const rawLine of rawGitignore.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("!")) {
+      const negPattern = trimmed.slice(1).trim();
+      if (matchesVscodeMcpIgnorePattern(negPattern)) {
+        covered = false;
+      }
+      continue;
+    }
+    if (matchesVscodeMcpIgnorePattern(trimmed)) {
+      covered = true;
+    }
+  }
+  return covered;
+}
+
+async function assertWorkspaceVscodeSecretAllowed(
+  configPath: string,
+  baseDir: string,
+  allowWorkspaceSecret?: boolean,
+): Promise<void> {
+  if (allowWorkspaceSecret === true) {
+    return;
+  }
+  const workspaceDir =
+    basename(dirname(configPath)) === ".vscode" ? dirname(dirname(configPath)) : baseDir;
+  const gitEntry = join(workspaceDir, ".git");
+  let hasGit = false;
+  try {
+    await lstat(gitEntry);
+    hasGit = true;
+  } catch (err) {
+    if (!isErrnoCode(err, "ENOENT")) {
+      throw err;
+    }
+  }
+  if (!hasGit) {
+    return;
+  }
+
+  const gitignorePath = join(workspaceDir, ".gitignore");
+  let gitignoreRaw = "";
+  try {
+    const giStat = await lstat(gitignorePath);
+    if (giStat.isSymbolicLink()) {
+      throw new ConnectSecurityError(`Refusing to trust symlinked .gitignore at ${gitignorePath}`);
+    }
+    if (giStat.isFile()) {
+      gitignoreRaw = await readFile(gitignorePath, "utf8");
+    }
+  } catch (err) {
+    if (err instanceof ConnectSecurityError) {
+      throw err;
+    }
+    if (!isErrnoCode(err, "ENOENT")) {
+      throw err;
+    }
+  }
+
+  if (!gitignoreCoversVscodeMcpJson(gitignoreRaw)) {
+    throw new ConnectSecurityError(
+      `Refusing to write Authorization Bearer secret into git workspace file ${configPath}: add '.vscode/mcp.json' (or '.vscode/') to ${gitignorePath} or pass --allow-workspace-secret.`,
+    );
   }
 }
 
@@ -754,6 +890,7 @@ export interface InstallClientOptions extends ClientPathOptions {
   mcpUrl?: string;
   roomId?: string;
   allowLocalhost?: boolean;
+  allowWorkspaceSecret?: boolean;
   serverName?: string;
   headers?: Record<string, string>;
   bearerTokenEnvVar?: string;
@@ -784,7 +921,10 @@ export async function installClientConfig(
   const serverName = assertValidServerName(options.serverName ?? DEFAULT_SERVER_NAME);
   const { configPath, baseDir } = resolveClientConfigPath(options.client, options);
 
-  await assertNoSymlinkChain(configPath, baseDir);
+  await assertNoSymlinkChain(configPath);
+  if (options.client === "vscode" && hasBearerOrSecretHeader(headers)) {
+    await assertWorkspaceVscodeSecretAllowed(configPath, baseDir, options.allowWorkspaceSecret);
+  }
 
   let existingContent = "";
   let existed = false;
@@ -833,8 +973,8 @@ export async function installClientConfig(
   }
 
   const parentDir = dirname(configPath);
-  await ensureSecureParentDirs(parentDir, baseDir);
-  await assertNoSymlinkChain(configPath, baseDir);
+  await ensureSecureParentDirs(parentDir);
+  await assertNoSymlinkChain(configPath);
 
   let backupPath: string | null = null;
   if (existed) {
@@ -1094,6 +1234,7 @@ export interface ConnectClientsOptions extends ClientPathOptions {
   mcpUrl?: string;
   roomId?: string;
   allowLocalhost?: boolean;
+  allowWorkspaceSecret?: boolean;
   serverName?: string;
   token?: string;
   employeeId?: string;
@@ -1136,6 +1277,21 @@ export async function connectClients(options: ConnectClientsOptions): Promise<Co
     allowLocalhost: options.allowLocalhost,
     roomId: effectiveRoomId,
   });
+
+  if (options.clients.includes("vscode") && Boolean(options.joinCode || options.token)) {
+    const vsResolved = resolveClientConfigPath("vscode", {
+      homeDir: options.homeDir,
+      configDir: options.configDir,
+      cwd: options.cwd,
+      configPath: options.clients.length === 1 ? options.configPath : undefined,
+    });
+    await assertNoSymlinkChain(vsResolved.configPath);
+    await assertWorkspaceVscodeSecretAllowed(
+      vsResolved.configPath,
+      vsResolved.baseDir,
+      options.allowWorkspaceSecret,
+    );
+  }
 
   let headers: Record<string, string> | undefined;
   let handshake: ConnectRunResult["handshake"] = null;
@@ -1206,6 +1362,7 @@ export async function connectClients(options: ConnectClientsOptions): Promise<Co
       mcpUrl: options.mcpUrl,
       roomId: effectiveRoomId,
       allowLocalhost: options.allowLocalhost,
+      allowWorkspaceSecret: options.allowWorkspaceSecret,
       serverName: options.serverName,
       headers,
       bearerTokenEnvVar: options.bearerTokenEnvVar,
@@ -1276,7 +1433,7 @@ export async function inspectClientsStatus(
     const { configPath, baseDir } = resolveClientConfigPath(client, options);
     let symlinkWarning = false;
     try {
-      await assertNoSymlinkChain(configPath, baseDir);
+      await assertNoSymlinkChain(configPath);
     } catch (err) {
       if (err instanceof ConnectSecurityError) {
         symlinkWarning = true;

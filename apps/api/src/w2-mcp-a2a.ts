@@ -4,9 +4,10 @@ import type { Context } from "hono";
 import { checkFeature, meterToolCall } from "./entitlements";
 import { isGatewayBearerToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
-import { controls } from "./platform-control";
+import { controls, limitedBody } from "./platform-control";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import { authorizeFirewallRoom, enforcePinnedToolSchemaIfEnabled } from "./v9-agent-firewall";
 import { w2RoomAccess } from "./w2-room-access";
 import { protectSigningSecret, resolveAndAssertSafeWebhookUrl } from "./webhooks-route";
 
@@ -90,19 +91,19 @@ async function readBoundedJsonBody(
   | { ok: false; reason: "too_large" | "parse_error" | "not_object" }
 > {
   const declaredLength = c.req.header("content-length");
-  if (declaredLength !== undefined) {
+  if (declaredLength !== undefined && declaredLength.trim() !== "") {
     const parsedLen = Number(declaredLength);
-    if (!Number.isFinite(parsedLen) || parsedLen > maxBytes) {
+    if (!Number.isFinite(parsedLen) || parsedLen < 0 || parsedLen > maxBytes) {
       return { ok: false, reason: "too_large" };
     }
   }
-  let rawText: string;
+  let rawText: string | null;
   try {
-    rawText = await c.req.text();
+    rawText = await limitedBody(c.req.raw, maxBytes);
   } catch {
     return { ok: false, reason: "parse_error" };
   }
-  if (new TextEncoder().encode(rawText).byteLength > maxBytes) {
+  if (rawText === null) {
     return { ok: false, reason: "too_large" };
   }
   let parsed: unknown;
@@ -136,7 +137,7 @@ async function hasActiveRoomMembership(
   return Boolean(row?.ok);
 }
 
-/** Handles W2 modern MCP JSON-RPC methods when W2_MCP_MODERN_ENABLED === "1", or returns null. */
+/** Handles W2 modern MCP JSON-RPC methods when W2_MCP_MODERN_ENABLED === "1" (and always enforces V9_AGENT_FIREWALL_V2_ENABLED pins on tools/call), or returns null. */
 export async function tryHandleW2ModernMcpRpc(input: {
   env: Env;
   rpc: Record<string, unknown>;
@@ -145,10 +146,91 @@ export async function tryHandleW2ModernMcpRpc(input: {
   employee: W2ModernMcpEmployee | null;
   verifyScope: (employee: W2ModernMcpEmployee, scope: string) => Promise<W2ModernMcpScopeResult>;
 }): Promise<Response | null> {
+  const method = input.method;
+  if (
+    method === "tools/call" &&
+    isUltraFlagEnabled(input.env, "V9_AGENT_FIREWALL_V2_ENABLED") &&
+    input.employee
+  ) {
+    const callParams =
+      input.rpc.params && typeof input.rpc.params === "object" && !Array.isArray(input.rpc.params)
+        ? (input.rpc.params as Record<string, unknown>)
+        : {};
+    const toolName = typeof callParams.name === "string" ? callParams.name.trim() : "";
+    if (toolName) {
+      const meta =
+        callParams._meta && typeof callParams._meta === "object" && !Array.isArray(callParams._meta)
+          ? (callParams._meta as Record<string, unknown>)
+          : null;
+      const callArgs =
+        callParams.arguments &&
+        typeof callParams.arguments === "object" &&
+        !Array.isArray(callParams.arguments)
+          ? (callParams.arguments as Record<string, unknown>)
+          : null;
+      const sourceIdsToCheck: string[] = ["kumiro-mcp"];
+      for (const candidate of [
+        callParams.source_id,
+        callParams.remote_mcp_id,
+        meta?.source_id,
+        meta?.remote_mcp_id,
+      ]) {
+        if (typeof candidate === "string") {
+          const trimmed = candidate.trim();
+          if (trimmed && !sourceIdsToCheck.includes(trimmed)) {
+            sourceIdsToCheck.push(trimmed);
+          }
+        }
+      }
+      const roomId =
+        typeof callParams.room_id === "string" && isId(callParams.room_id, "room")
+          ? callParams.room_id
+          : typeof callArgs?.room_id === "string" && isId(callArgs.room_id, "room")
+            ? callArgs.room_id
+            : null;
+      const rawToolSchema =
+        callParams.tool_schema &&
+        typeof callParams.tool_schema === "object" &&
+        !Array.isArray(callParams.tool_schema)
+          ? (callParams.tool_schema as Record<string, unknown>)
+          : meta?.tool_schema &&
+              typeof meta.tool_schema === "object" &&
+              !Array.isArray(meta.tool_schema)
+            ? (meta.tool_schema as Record<string, unknown>)
+            : null;
+      const liveSchema = rawToolSchema
+        ? {
+            description:
+              typeof rawToolSchema.description === "string" ? rawToolSchema.description : "",
+            inputSchema: rawToolSchema.input_schema ?? rawToolSchema.inputSchema ?? {},
+          }
+        : null;
+      for (const sourceId of sourceIdsToCheck) {
+        const pinCheck = await enforcePinnedToolSchemaIfEnabled(input.env, {
+          orgId: input.employee.orgId,
+          roomId,
+          sourceKind: "remote_mcp",
+          sourceId,
+          toolName,
+          liveSchema,
+          actorType: "employee",
+          actorId: input.employee.employeeId,
+        });
+        if (!pinCheck.ok) {
+          return rpcErr(input.rpcId, -32009, pinCheck.message, 409, {
+            code: pinCheck.code,
+            pin_id: pinCheck.pinId,
+            expected_sha256: pinCheck.expectedSha256,
+            ...(pinCheck.actualSha256 ? { actual_sha256: pinCheck.actualSha256 } : {}),
+          });
+        }
+      }
+    }
+    return null;
+  }
   if (!isUltraFlagEnabled(input.env, "W2_MCP_MODERN_ENABLED")) {
     return null;
   }
-  const method = input.method;
   if (
     method !== "resources/list" &&
     method !== "resources/read" &&
@@ -719,6 +801,154 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
     requireUltraFlag("W2_MCP_MODERN_ENABLED"),
   );
   app.use("/v1/rooms/:roomId/a2a", requireUltraFlag("W2_MCP_MODERN_ENABLED"));
+  app.use(
+    "/orgs/:orgId/rooms/:roomId/mcp/remote-verify",
+    requireUltraFlag("V9_AGENT_FIREWALL_V2_ENABLED"),
+  );
+
+  app.post("/orgs/:orgId/rooms/:roomId/mcp/remote-verify", async (c) => {
+    const actor = await authorizeFirewallRoom(c, "room.message.send");
+    if (actor instanceof Response) return actor;
+    const requestId = c.get("requestId");
+
+    const parsedBody = await readBoundedJsonBody(c);
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === "too_large") {
+        return c.json(
+          {
+            error: {
+              code: "PAYLOAD_TOO_LARGE",
+              message: "Request body exceeds 64 KiB limit.",
+              request_id: requestId,
+            },
+          },
+          413,
+        );
+      }
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "JSON object body is required.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    const body = parsedBody.value;
+    const sourceId =
+      typeof body.source_id === "string" && body.source_id.trim()
+        ? body.source_id.trim()
+        : typeof body.server_id === "string" && body.server_id.trim()
+          ? body.server_id.trim()
+          : "";
+    const toolName =
+      typeof body.tool_name === "string" && body.tool_name.trim()
+        ? body.tool_name.trim()
+        : typeof body.name === "string" && body.name.trim()
+          ? body.name.trim()
+          : "";
+    if (!sourceId || !toolName) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "source_id (or server_id) and tool_name (or name) are required.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    const hasDescription = body.description !== undefined;
+    const hasInputSchema = body.input_schema !== undefined || body.inputSchema !== undefined;
+    if (!hasDescription && !hasInputSchema) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "description or input_schema is required for live tool schema verification.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+    if (
+      hasDescription &&
+      (typeof body.description !== "string" || body.description.length > 8192)
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "description must be a string of at most 8192 characters.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+    const rawInputSchema =
+      body.input_schema !== undefined
+        ? body.input_schema
+        : body.inputSchema !== undefined
+          ? body.inputSchema
+          : {};
+    if (!rawInputSchema || typeof rawInputSchema !== "object" || Array.isArray(rawInputSchema)) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "input_schema must be a JSON object.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    const pinCheck = await enforcePinnedToolSchemaIfEnabled(c.env, {
+      orgId: actor.orgId,
+      roomId: actor.roomId,
+      sourceKind: "remote_mcp",
+      sourceId,
+      toolName,
+      liveSchema: {
+        description: typeof body.description === "string" ? body.description : "",
+        inputSchema: rawInputSchema,
+      },
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+    });
+
+    if (!pinCheck.ok) {
+      return c.json(
+        {
+          pin_id: pinCheck.pinId,
+          expected_sha256: pinCheck.expectedSha256,
+          ...(pinCheck.actualSha256 ? { actual_sha256: pinCheck.actualSha256 } : {}),
+          error: {
+            code: pinCheck.code,
+            message: pinCheck.message,
+            request_id: requestId,
+          },
+        },
+        409,
+      );
+    }
+
+    return c.json({
+      ok: true,
+      verified: true,
+      pinned: pinCheck.pinned,
+      pin_id: pinCheck.pinId ?? null,
+      schema_jcs_sha256: pinCheck.schemaJcsSha256 ?? null,
+    });
+  });
 
   app.get("/orgs/:orgId/rooms/:roomId/elicitations", async (c) => {
     const actor = await w2RoomAccess(c, "room.read");
@@ -1181,6 +1411,63 @@ export function registerW2McpA2ARoutes(app: ApiApp): void {
         .first<{ id: string }>();
       if (!memberEmp) {
         return rpcErr(rpcId, -32004, "Target employee is not an active member of this room.", 404);
+      }
+
+      if (isUltraFlagEnabled(c.env, "V9_AGENT_FIREWALL_V2_ENABLED")) {
+        const rawRemoteTool =
+          params.remote_mcp_tool &&
+          typeof params.remote_mcp_tool === "object" &&
+          !Array.isArray(params.remote_mcp_tool)
+            ? (params.remote_mcp_tool as Record<string, unknown>)
+            : params.tool_schema &&
+                typeof params.tool_schema === "object" &&
+                !Array.isArray(params.tool_schema)
+              ? (params.tool_schema as Record<string, unknown>)
+              : null;
+        if (rawRemoteTool) {
+          const remoteToolName =
+            typeof rawRemoteTool.tool_name === "string" && rawRemoteTool.tool_name.trim()
+              ? rawRemoteTool.tool_name.trim()
+              : typeof rawRemoteTool.name === "string" && rawRemoteTool.name.trim()
+                ? rawRemoteTool.name.trim()
+                : "";
+          const remoteSourceId =
+            typeof rawRemoteTool.source_id === "string" && rawRemoteTool.source_id.trim()
+              ? rawRemoteTool.source_id.trim()
+              : employeeId;
+          if (remoteToolName) {
+            const hasLiveFields =
+              rawRemoteTool.description !== undefined ||
+              rawRemoteTool.input_schema !== undefined ||
+              rawRemoteTool.inputSchema !== undefined;
+            const pinCheck = await enforcePinnedToolSchemaIfEnabled(c.env, {
+              orgId: principal.orgId,
+              roomId,
+              sourceKind: "remote_mcp",
+              sourceId: remoteSourceId,
+              toolName: remoteToolName,
+              liveSchema: hasLiveFields
+                ? {
+                    description:
+                      typeof rawRemoteTool.description === "string"
+                        ? rawRemoteTool.description
+                        : "",
+                    inputSchema: rawRemoteTool.input_schema ?? rawRemoteTool.inputSchema ?? {},
+                  }
+                : null,
+              actorType: principal.actorType,
+              actorId: principal.actorId,
+            });
+            if (!pinCheck.ok) {
+              return rpcErr(rpcId, -32009, pinCheck.message, 409, {
+                code: pinCheck.code,
+                pin_id: pinCheck.pinId,
+                expected_sha256: pinCheck.expectedSha256,
+                ...(pinCheck.actualSha256 ? { actual_sha256: pinCheck.actualSha256 } : {}),
+              });
+            }
+          }
+        }
       }
 
       const contextId =

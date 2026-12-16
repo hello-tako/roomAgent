@@ -4,6 +4,7 @@ import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principa
 import { MAX_PUSH_ATTEMPTS } from "./push-queue";
 import { roomAccess, type ApiApp, type RoomActor } from "./room-access";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { verifyAndRedeemWebAuthnStepUpIfRequired } from "./v9-webauthn-stepup";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
 interface RoomAction {
@@ -39,9 +40,14 @@ const SEND_LEASE_MS = 15_000;
 const policyJoin = `LEFT JOIN room_approval_policy p ON p.org_id=r.org_id AND p.room_id=r.id`;
 
 // Internal callers supply the concrete action. There is no client-created grant or job.
-export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<boolean> {
+async function authorizeRoomActionDetailed(
+  env: Env,
+  input: RoomAction,
+): Promise<{ consumed: boolean; decidedBy: string | null }> {
   const { orgId, roomId, actorId, action, target, job } = input;
-  if (!isV7GatewayEnabled(env) || !actorId || !target || target.length > 1024) return false;
+  if (!isV7GatewayEnabled(env) || !actorId || !target || target.length > 1024) {
+    return { consumed: false, decidedBy: null };
+  }
   const json = job == null ? null : JSON.stringify(job);
   if (json && new TextEncoder().encode(json).length > 65536) throw new Error("JOB_TOO_LARGE");
   const hash = json ? await sha256Hex(canonicalJob(json)) : "";
@@ -63,7 +69,7 @@ export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<
          SELECT 1 FROM room_roles a JOIN organization_human_memberships m
            ON m.org_id=a.org_id AND m.user_id=a.actor_id AND m.status='active'
          WHERE a.org_id=o.id AND a.room_id=room_approvals.room_id AND a.role='approver'
-           AND a.actor_id=room_approvals.decided_by))) RETURNING status`,
+           AND a.actor_id=room_approvals.decided_by))) RETURNING status,decided_by`,
   ).bind(
     crypto.randomUUID(),
     actorId,
@@ -83,14 +89,22 @@ export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<
     cutoff(),
   );
   // Free the open-key constraint on expiry. Activity retains the old request and decisions.
-  const [, result] = await env.DB.batch<{ status: string }>([
+  const [, result] = await env.DB.batch<{ status: string; decided_by: string | null }>([
     env.DB.prepare(
       `DELETE FROM room_approvals WHERE org_id=? AND room_id=? AND actor_id=?
       AND action=? AND target=? AND job_hash=? AND status IN ('pending','approved') AND created_at<=?`,
     ).bind(orgId, roomId, actorId, action, target, hash, cutoff()),
     insert,
   ]);
-  return result?.results[0]?.status === "consumed";
+  const consumedRow = result?.results[0];
+  if (consumedRow?.status === "consumed") {
+    return { consumed: true, decidedBy: consumedRow.decided_by ?? null };
+  }
+  return { consumed: false, decidedBy: null };
+}
+
+export async function authorizeRoomAction(env: Env, input: RoomAction): Promise<boolean> {
+  return (await authorizeRoomActionDetailed(env, input)).consumed;
 }
 
 // Human merges use this gate. Agent merges always require an approval.
@@ -111,8 +125,12 @@ export async function ownerNeedsApprover(env: Env, orgId: string, roomId: string
 }
 
 // Interactive merge callers have already passed the V6 artifact.approve checks.
-export async function managedRoomAction(env: Env, input: RoomAction, interactive = false) {
-  if (!isV7GatewayEnabled(env)) return true;
+export async function managedRoomActionDetailed(
+  env: Env,
+  input: RoomAction,
+  interactive = false,
+): Promise<{ allowed: boolean | null; consumedDecidedBy: string | null }> {
+  if (!isV7GatewayEnabled(env)) return { allowed: true, consumedDecidedBy: null };
   const { orgId, roomId, actorId } = input;
   const room = await env.DB.prepare(
     `SELECT ${mergeGate} AS managed,
@@ -130,9 +148,17 @@ export async function managedRoomAction(env: Env, input: RoomAction, interactive
   )
     .bind(actorId, actorId, actorId, orgId, roomId)
     .first<{ managed: number | null; allowed: number }>();
-  if (!room) return null;
-  if (interactive && input.action === "merge" && !room.managed) return true;
-  return room.allowed ? authorizeRoomAction(env, input) : null;
+  if (!room) return { allowed: null, consumedDecidedBy: null };
+  if (interactive && input.action === "merge" && !room.managed) {
+    return { allowed: true, consumedDecidedBy: null };
+  }
+  if (!room.allowed) return { allowed: null, consumedDecidedBy: null };
+  const auth = await authorizeRoomActionDetailed(env, input);
+  return { allowed: auth.consumed, consumedDecidedBy: auth.decidedBy };
+}
+
+export async function managedRoomAction(env: Env, input: RoomAction, interactive = false) {
+  return (await managedRoomActionDetailed(env, input, interactive)).allowed;
 }
 
 export async function requiresOutboundApproval(env: Env, orgId: string, roomId: string) {
@@ -285,6 +311,24 @@ async function cookieAwareRoomAccess(
   return { orgId, roomId, actorType: "human", actorId: auth.actorId, role };
 }
 
+function parseMergeApprovalTarget(target: string): { artifactId: string; headSha: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(target);
+    if (
+      Array.isArray(parsed) &&
+      typeof parsed[0] === "string" &&
+      parsed[0].length > 0 &&
+      typeof parsed[5] === "string" &&
+      parsed[5].length > 0
+    ) {
+      return { artifactId: parsed[0], headSha: parsed[5].toLowerCase() };
+    }
+  } catch {
+    // Fallback handled by caller.
+  }
+  return null;
+}
+
 const base = "/orgs/:orgId/rooms/:roomId/ops";
 export function registerRoomApprovals(app: ApiApp) {
   app.get(`${base}/approval-policy`, async (c) => {
@@ -394,22 +438,73 @@ export function registerRoomApprovals(app: ApiApp) {
       !isInteractiveHumanAuth(c)
     )
       return denied();
-    const body = await c.req.json<{ decision?: unknown }>().catch(() => null);
+    const body = await c.req
+      .json<{ decision?: unknown; step_up_receipt?: unknown }>()
+      .catch(() => null);
     if (body?.decision !== "approve" && body?.decision !== "reject")
+      return c.json({ error: { code: "INVALID_INPUT" } }, 400);
+    if (
+      body.step_up_receipt !== undefined &&
+      body.step_up_receipt !== null &&
+      typeof body.step_up_receipt !== "string"
+    )
       return c.json({ error: { code: "INVALID_INPUT" } }, 400);
     const status = body.decision === "approve" ? "approved" : "rejected";
     const key = [orgId, roomId, c.req.param("id")];
     const db = c.env.DB;
     const where = "org_id=? AND room_id=? AND id=?";
     const request = await db
-      .prepare(`SELECT action,actor_id,created_at FROM room_approvals WHERE ${where}`)
+      .prepare(`SELECT action,actor_id,target,status,created_at FROM room_approvals WHERE ${where}`)
       .bind(...key)
-      .first<{ action: string; actor_id: string; created_at: string }>();
+      .first<{
+        action: string;
+        actor_id: string;
+        target: string;
+        status: string;
+        created_at: string;
+      }>();
     if (!request) return c.json({ error: { code: "NOT_FOUND" } }, 404);
     if (request.action === "delete" && role !== "owner") return denied();
     if (request.action === "merge" && status === "approved" && request.actor_id === actorId)
       return denied();
     if (request.created_at <= cutoff()) return c.json({ error: { code: "APPROVAL_EXPIRED" } }, 409);
+    if (request.action === "merge" && status === "approved") {
+      if (request.status !== "pending") return c.json({ error: { code: "ALREADY_DECIDED" } }, 409);
+      const parsedTarget = parseMergeApprovalTarget(request.target);
+      const artifactId = parsedTarget?.artifactId ?? request.target;
+      const headSha = parsedTarget?.headSha ?? request.target.toLowerCase();
+      const bodyReceipt =
+        typeof body.step_up_receipt === "string" && body.step_up_receipt.trim().length > 0
+          ? body.step_up_receipt.trim()
+          : null;
+      const receiptToken = bodyReceipt ?? c.req.header("x-kumiro-stepup-receipt") ?? null;
+      const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+        orgId,
+        userId: actorId,
+        actionScope: "approve_merge",
+        targetId: artifactId,
+        payloadDigest: headSha,
+        receiptToken,
+      });
+      if (!stepUp.ok) {
+        return c.json(
+          {
+            error: {
+              code: stepUp.code,
+              message: stepUp.message,
+              request_id: c.get("requestId"),
+            },
+            step_up: {
+              action_scope: "approve_merge",
+              target_id: artifactId,
+              payload_digest: headSha,
+              tx_digest_sha256: stepUp.tx_digest_sha256,
+            },
+          },
+          403,
+        );
+      }
+    }
     // Claim dispatch in the decision write. Release on failure or after a crashed worker's lease.
     const now = new Date().toISOString();
     const stale = new Date(Date.now() - 60000).toISOString();

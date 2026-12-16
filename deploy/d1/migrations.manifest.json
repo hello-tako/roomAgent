@@ -472,6 +472,14 @@
     {
       "name": "0118_v9_n2_oauth_room_and_elicitations.sql",
       "sha256": "ee054799535b535ccf468bbd6b195bd99a005c4e85b573e2bb2c5a55c12f7eed"
+    },
+    {
+      "name": "0119_v9_n3_webauthn_and_firewall.sql",
+      "sha256": "6bc33c7f27f1030e9e0986cb6945d4dc3eaf8edc81e067864e914e8c5fe376f6"
+    },
+    {
+      "name": "0120_v9_n3_cloud_worktrees.sql",
+      "sha256": "7a2d2cd0a31be89ed93ef2ac4a7df06f3739647d03c93bb49b4fb08421ff0a49"
     }
   ]
 }

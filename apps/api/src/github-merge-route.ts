@@ -10,8 +10,16 @@ import {
 } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
 import { checkFeature, denialBody } from "./entitlements";
-import { resolveHttpPrincipal } from "./http-principal";
-import { managedRoomAction, ownerNeedsApprover } from "./room-approvals";
+import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
+import { limitedBody } from "./platform-control";
+import { managedRoomActionDetailed, ownerNeedsApprover } from "./room-approvals";
+import { isV7GatewayEnabled } from "./v7-flag";
+import {
+  hasRedeemedWebAuthnMergeReceipt,
+  isWebAuthnMergePolicyEnabled,
+  precheckWebAuthnStepUpIfRequired,
+  verifyAndRedeemWebAuthnStepUpIfRequired,
+} from "./v9-webauthn-stepup";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<EnvVars>;
@@ -68,6 +76,13 @@ async function approveAndMerge(
     c.req.header("authorization"),
     c.req.header("x-employee-id"),
     "artifact.approve",
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: c.req.method,
+      csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
+    },
+    c.req.raw,
   );
   if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {
     return error(
@@ -113,6 +128,47 @@ async function approveAndMerge(
   });
   if (!("actor" in actorResult)) return actorResult.response;
   const actor = actorResult.actor;
+
+  const bodyReceipt =
+    typeof body.step_up_receipt === "string" && body.step_up_receipt.trim().length > 0
+      ? body.step_up_receipt.trim()
+      : null;
+  const receiptToken = bodyReceipt ?? c.req.header("x-kumiro-stepup-receipt") ?? null;
+  const hasReceiptToken = typeof receiptToken === "string" && receiptToken.trim().length > 0;
+
+  if (
+    actor.actorType === "employee" &&
+    !isV7GatewayEnabled(c.env) &&
+    (await isWebAuthnMergePolicyEnabled(c.env, orgId))
+  ) {
+    return error(
+      c,
+      403,
+      "STEP_UP_WEBAUTHN_REQUIRED",
+      "Hardware-backed WebAuthn passkey step-up verification by a human approver is required for merge.",
+    );
+  }
+
+  if (actor.actorType === "human" && hasReceiptToken) {
+    const precheck = await precheckWebAuthnStepUpIfRequired(c.env, {
+      orgId,
+      userId: actor.actorId,
+      actionScope: "approve_merge",
+      targetId: artifactId,
+      payloadDigest: body.head_sha.toLowerCase(),
+      receiptToken,
+    });
+    if (!precheck.ok) {
+      return stepUpDenied(
+        c,
+        artifactId,
+        body.head_sha.toLowerCase(),
+        precheck.code,
+        precheck.message,
+        precheck.tx_digest_sha256,
+      );
+    }
+  }
 
   if (!isGitHubConfigured(c.env)) {
     return error(c, 503, "GITHUB_NOT_CONFIGURED", "GitHub App integration is not configured.");
@@ -246,7 +302,7 @@ async function approveAndMerge(
   }
   if (reasons.length > 0) return blocked(c, [...new Set(reasons)]);
 
-  const grant = await managedRoomAction(
+  const grantResult = await managedRoomActionDetailed(
     c.env,
     {
       orgId,
@@ -263,10 +319,13 @@ async function approveAndMerge(
         "squash",
       ]),
     },
-    actor.actorType === "human" && c.req.header("authorization")?.startsWith("Bearer hum_"),
+    actor.actorType === "human" &&
+      (Boolean(c.req.header("authorization")?.startsWith("Bearer hum_")) ||
+        (!c.req.header("authorization") &&
+          Boolean(extractCookieSessionToken(c.req.header("cookie"))))),
   );
-  if (grant === null) return error(c, 403, "FORBIDDEN", "Room membership required.");
-  if (!grant) {
+  if (grantResult.allowed === null) return error(c, 403, "FORBIDDEN", "Room membership required.");
+  if (!grantResult.allowed) {
     if (
       actor.actorType === "human" &&
       (await ownerNeedsApprover(c.env, orgId, artifact.room_id, actor.actorId))
@@ -283,6 +342,73 @@ async function approveAndMerge(
         409,
       );
     return blocked(c, ["APPROVAL_REQUIRED"]);
+  }
+
+  const normalizedHeadSha = diff.headSha.toLowerCase();
+  if (grantResult.consumedDecidedBy !== null) {
+    if (actor.actorType === "human" && hasReceiptToken) {
+      const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+        orgId,
+        userId: actor.actorId,
+        actionScope: "approve_merge",
+        targetId: artifactId,
+        payloadDigest: normalizedHeadSha,
+        receiptToken,
+      });
+      if (!stepUp.ok) {
+        return stepUpDenied(
+          c,
+          artifactId,
+          normalizedHeadSha,
+          stepUp.code,
+          stepUp.message,
+          stepUp.tx_digest_sha256,
+        );
+      }
+    } else if (await isWebAuthnMergePolicyEnabled(c.env, orgId)) {
+      const approverSteppedUp = await hasRedeemedWebAuthnMergeReceipt(c.env, {
+        orgId,
+        userId: grantResult.consumedDecidedBy,
+        targetId: artifactId,
+        payloadDigest: normalizedHeadSha,
+      });
+      if (!approverSteppedUp) {
+        return error(
+          c,
+          403,
+          "STEP_UP_WEBAUTHN_REQUIRED",
+          "Hardware-backed WebAuthn passkey step-up verification by a human approver is required for merge.",
+        );
+      }
+    }
+  } else if (actor.actorType === "employee") {
+    if (await isWebAuthnMergePolicyEnabled(c.env, orgId)) {
+      return error(
+        c,
+        403,
+        "STEP_UP_WEBAUTHN_REQUIRED",
+        "Hardware-backed WebAuthn passkey step-up verification by a human approver is required for merge.",
+      );
+    }
+  } else {
+    const stepUp = await verifyAndRedeemWebAuthnStepUpIfRequired(c.env, {
+      orgId,
+      userId: actor.actorId,
+      actionScope: "approve_merge",
+      targetId: artifactId,
+      payloadDigest: normalizedHeadSha,
+      receiptToken,
+    });
+    if (!stepUp.ok) {
+      return stepUpDenied(
+        c,
+        artifactId,
+        normalizedHeadSha,
+        stepUp.code,
+        stepUp.message,
+        stepUp.tx_digest_sha256,
+      );
+    }
   }
 
   const now = new Date().toISOString();
@@ -606,16 +732,59 @@ function blocked(c: Ctx, reasons: string[]): Response {
   return c.json({ error: { code: "MERGE_BLOCKED", reasons } }, 409);
 }
 
-async function readBody(c: Ctx): Promise<{ head_sha: string } | null> {
-  const length = Number(c.req.header("content-length") ?? 0);
-  if (!Number.isFinite(length) || length > MAX_BODY) return null;
+function stepUpDenied(
+  c: Ctx,
+  artifactId: string,
+  payloadDigest: string,
+  code: string,
+  message: string,
+  txDigestSha256: string,
+): Response {
+  return c.json(
+    {
+      error: {
+        code,
+        message,
+        request_id: c.get("requestId"),
+      },
+      step_up: {
+        action_scope: "approve_merge",
+        target_id: artifactId,
+        payload_digest: payloadDigest,
+        tx_digest_sha256: txDigestSha256,
+      },
+    },
+    403,
+  );
+}
+
+async function readBody(
+  c: Ctx,
+): Promise<{ head_sha: string; step_up_receipt?: string | null } | null> {
+  const text = await limitedBody(c.req.raw, MAX_BODY);
+  if (text === null) return null;
   try {
-    const text = await c.req.text();
-    if (new TextEncoder().encode(text).byteLength > MAX_BODY) return null;
     const value: unknown = JSON.parse(text);
-    if (!isRecord(value) || Object.keys(value).length !== 1 || typeof value.head_sha !== "string")
+    if (!isRecord(value) || typeof value.head_sha !== "string") return null;
+    const keys = Object.keys(value);
+    if (
+      keys.length < 1 ||
+      keys.length > 2 ||
+      !keys.every((k) => k === "head_sha" || k === "step_up_receipt")
+    ) {
       return null;
-    return { head_sha: value.head_sha };
+    }
+    if (
+      value.step_up_receipt !== undefined &&
+      value.step_up_receipt !== null &&
+      typeof value.step_up_receipt !== "string"
+    ) {
+      return null;
+    }
+    return {
+      head_sha: value.head_sha,
+      step_up_receipt: typeof value.step_up_receipt === "string" ? value.step_up_receipt : null,
+    };
   } catch {
     return null;
   }

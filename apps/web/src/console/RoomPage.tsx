@@ -347,12 +347,13 @@ export function RoomPage() {
             typeof act.payload?.activity_id === "string" && act.payload.activity_id.length > 0
               ? act.payload.activity_id
               : act.id;
+          const dedupeKey = `${act.actor_id ?? ""}:${actId}`;
           const existingIdx = next.findIndex((item) => {
             const existingActId =
               typeof item.payload?.activity_id === "string" && item.payload.activity_id.length > 0
                 ? item.payload.activity_id
                 : item.id;
-            return existingActId === actId;
+            return `${item.actor_id ?? ""}:${existingActId}` === dedupeKey;
           });
           if (existingIdx >= 0) {
             next[existingIdx] = act;
@@ -1438,9 +1439,14 @@ export function RoomPage() {
                           !act.actor_name && act.actor_id && memberNameMap.has(act.actor_id)
                             ? { ...act, actor_name: memberNameMap.get(act.actor_id) }
                             : act;
+                        const actId =
+                          typeof act.payload?.activity_id === "string" &&
+                          act.payload.activity_id.length > 0
+                            ? act.payload.activity_id
+                            : act.id;
                         return (
                           <RoomEventCard
-                            key={act.id}
+                            key={`${act.actor_id ?? ""}:${actId}`}
                             event={decoratedAct}
                             orgId={orgId}
                             operatorMode={operatorMode}

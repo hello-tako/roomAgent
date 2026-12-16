@@ -8,8 +8,16 @@ import {
   isValidElicitationOptions,
   type RoomAgentActivityData,
 } from "../../../packages/domain/src/agent-protocol";
+import { verifyMcpGlassBoxEmployeeRoom } from "../src/v9-glassbox-route";
 import worker from "../src/index";
-import { createStudio, hire, openBrowserSession, organizationStub, roomStub } from "./helpers";
+import {
+  createStudio,
+  hire,
+  openBrowserSession,
+  organizationStub,
+  roomStub,
+  taskStub,
+} from "./helpers";
 
 const ctx = {
   waitUntil: () => {},
@@ -347,7 +355,21 @@ describe("Wave N2: Glass-Box Agent Thought, Tool-Call & 1-Tap Human Elicitation 
     const beforeD1Seq = beforeSeqRow?.seq ?? 0;
 
     const leakedKey = "sk-proj-1234567890abcdef1234567890abcdef";
-    const taskId = createId("task");
+    const createdTask = await taskStub(ws.org.id).execute({
+      orgId: ws.org.id,
+      actorType: "human",
+      actorId: ws.org.createdByUserId,
+      idempotencyKey: "n2_ephemeral_task_1",
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Rotate auth token",
+      objective: "Evaluate token rotation plan",
+      roomId: ws.room.id,
+      dependsOn: [],
+    });
+    expect(createdTask.decision).toBe("ALLOW");
+    const taskId = createdTask.taskId!;
 
     // 1. Emit thought via REST
     const thoughtRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
@@ -838,5 +860,421 @@ describe("Wave N2: Glass-Box Agent Thought, Tool-Call & 1-Tap Human Elicitation 
     expect(lockedRes.status).toBe(403);
     const lockedBody = (await lockedRes.json()) as { error?: { code?: string } };
     expect(lockedBody.error?.code).toBe("ORG_ABUSE_LOCKED");
+  });
+
+  it("enforces MED-6 & MED-7 hardening: ROOM_PAUSED & AGENT_MUTED block activity + elicitations, answering while ROOM_PAUSED does not wake paused agents, cross-room task_id returns 404, pending elicitation cap (10 -> 429), inactive employee rejection, and limitedBody 413", async () => {
+    const ws = await seedGlassBoxWorkspace("N2 Hardening");
+    const gbEnv = withEnv({
+      V7_GATEWAY_ENABLED: "1",
+      W1_SECURITY_HARDENING_ENABLED: "1",
+      V9_GLASSBOX_STREAM_ENABLED: "1",
+    });
+
+    // 1. Cross-room task_id and nonexistent task_id rejected with 404 NOT_FOUND (REST + MCP)
+    const otherRoom = await ws.store.createRoom(ws.org.id, {
+      name: "Other Room",
+      departmentId: null,
+    });
+    const crossRoomTask = await taskStub(ws.org.id).execute({
+      orgId: ws.org.id,
+      actorType: "human",
+      actorId: ws.org.createdByUserId,
+      idempotencyKey: "n2_cross_room_task_1",
+      command: "create",
+      taskId: null,
+      assigneeId: null,
+      title: "Other room task",
+      objective: "Task scoped to otherRoom",
+      roomId: otherRoom.id,
+      dependsOn: [],
+    });
+    expect(crossRoomTask.decision).toBe("ALLOW");
+    const crossRoomTaskId = crossRoomTask.taskId!;
+
+    const crossActRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: { kind: "thought", summary: "Cross-room task probe", task_id: crossRoomTaskId },
+    });
+    expect(crossActRes.status).toBe(404);
+    expect(((await crossActRes.json()) as { error: { code: string } }).error.code).toBe(
+      "NOT_FOUND",
+    );
+
+    const crossElicRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: {
+        question: "Cross-room task elicitation?",
+        options: [{ id: "ok", label: "OK" }],
+        task_id: crossRoomTaskId,
+      },
+    });
+    expect(crossElicRes.status).toBe(404);
+    expect(((await crossElicRes.json()) as { error: { code: string } }).error.code).toBe(
+      "NOT_FOUND",
+    );
+
+    const mcpCrossTask = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "room_emit_activity",
+          arguments: {
+            room_id: ws.room.id,
+            kind: "thought",
+            summary: "MCP cross-room task probe",
+            task_id: crossRoomTaskId,
+          },
+        },
+      },
+      { token: ws.agentSession.token, employeeId: ws.agent.id },
+    );
+    expect(mcpCrossTask.json.result?.isError).toBe(true);
+    expect(mcpCrossTask.json.result?.structuredContent?.code).toBe("NOT_FOUND");
+
+    // 2. Oversized JSON payload (> 32 KiB) rejected with 413 PAYLOAD_TOO_LARGE via limitedBody
+    const oversizedBody = JSON.stringify({
+      kind: "thought",
+      summary: "ok",
+      padding: "x".repeat(40_000),
+    });
+    const oversizedRes = await worker.fetch(
+      new Request(`https://api.kumiro.test/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ws.agentSession.token}`,
+          "x-employee-id": ws.agent.id,
+          "content-type": "application/json",
+        },
+        body: oversizedBody,
+      }),
+      gbEnv,
+      ctx,
+    );
+    expect(oversizedRes.status).toBe(413);
+    expect(((await oversizedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "PAYLOAD_TOO_LARGE",
+    );
+
+    // 3. AGENT_MUTED blocks both activity and elicitations across REST (403 AGENT_MUTED) and MCP (AGENT_MUTED)
+    await ws.stub.applyControl({
+      ...ws.owner,
+      roomId: ws.room.id,
+      action: "mute_agent",
+      employeeId: ws.agent.id,
+      reason: "Noisy agent test",
+    });
+
+    const mutedActRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: { kind: "thought", summary: "Muted thought" },
+    });
+    expect(mutedActRes.status).toBe(403);
+    expect(((await mutedActRes.json()) as { error: { code: string } }).error.code).toBe(
+      "AGENT_MUTED",
+    );
+
+    const mutedElicRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: { question: "Muted prompt?", options: [{ id: "yes", label: "Yes" }] },
+    });
+    expect(mutedElicRes.status).toBe(403);
+    expect(((await mutedElicRes.json()) as { error: { code: string } }).error.code).toBe(
+      "AGENT_MUTED",
+    );
+
+    const mutedMcpAct = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: {
+          name: "room_emit_activity",
+          arguments: { room_id: ws.room.id, kind: "thought", summary: "Muted MCP thought" },
+        },
+      },
+      { token: ws.agentSession.token, employeeId: ws.agent.id },
+    );
+    expect(mutedMcpAct.json.result?.isError).toBe(true);
+    expect(mutedMcpAct.json.result?.structuredContent?.code).toBe("AGENT_MUTED");
+
+    const mutedMcpElic = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: {
+          name: "room_request_input",
+          arguments: {
+            room_id: ws.room.id,
+            question: "Muted MCP elicitation?",
+            options: [{ id: "yes", label: "Yes" }],
+          },
+        },
+      },
+      { token: ws.agentSession.token, employeeId: ws.agent.id },
+    );
+    expect(mutedMcpElic.json.result?.isError).toBe(true);
+    expect(mutedMcpElic.json.result?.structuredContent?.code).toBe("AGENT_MUTED");
+
+    await ws.stub.applyControl({
+      ...ws.owner,
+      roomId: ws.room.id,
+      action: "unmute_agent",
+      employeeId: ws.agent.id,
+    });
+
+    // 4. Create a pending elicitation & record an agent turn while active, then PAUSE room (Emergency Stop)
+    const prePauseMsg = await ws.stub.postMessage({
+      orgId: ws.org.id,
+      roomId: ws.room.id,
+      actorType: "employee",
+      actorId: ws.agent.id,
+      body: "Requesting operator input before deploy.",
+      idempotencyKey: "n2_pre_pause_msg_01",
+    });
+    expect(prePauseMsg.decision).toBe("ALLOW");
+    const turnsBeforePause = await ws.stub.turnStatus({ ...ws.owner, roomId: ws.room.id });
+    expect(turnsBeforePause?.turns).toBe(1);
+
+    const prePauseElicRes = await api(
+      gbEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`,
+      {
+        token: ws.agentSession.token,
+        employeeId: ws.agent.id,
+        method: "POST",
+        json: {
+          question: "Approve emergency rollback plan?",
+          options: [
+            { id: "rollback_now", label: "Rollback Now" },
+            { id: "hold", label: "Hold" },
+          ],
+        },
+      },
+    );
+    expect(prePauseElicRes.status).toBe(201);
+    const prePauseElicId = ((await prePauseElicRes.json()) as { elicitation_id: string })
+      .elicitation_id;
+
+    // Trigger Emergency Stop (ROOM_PAUSED)
+    await ws.stub.applyControl({
+      ...ws.owner,
+      roomId: ws.room.id,
+      action: "pause",
+      reason: "Emergency Stop test",
+    });
+
+    // ROOM_PAUSED blocks new activity + elicitations across REST (409 ROOM_PAUSED) and MCP (ROOM_PAUSED)
+    const pausedActRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: { kind: "thought", summary: "Paused thought" },
+    });
+    expect(pausedActRes.status).toBe(409);
+    expect(((await pausedActRes.json()) as { error: { code: string } }).error.code).toBe(
+      "ROOM_PAUSED",
+    );
+
+    const pausedElicRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: { question: "Paused prompt?", options: [{ id: "yes", label: "Yes" }] },
+    });
+    expect(pausedElicRes.status).toBe(409);
+    expect(((await pausedElicRes.json()) as { error: { code: string } }).error.code).toBe(
+      "ROOM_PAUSED",
+    );
+
+    const pausedMcpAct = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 24,
+        method: "tools/call",
+        params: {
+          name: "room_emit_activity",
+          arguments: { room_id: ws.room.id, kind: "thought", summary: "Paused MCP thought" },
+        },
+      },
+      { token: ws.agentSession.token, employeeId: ws.agent.id },
+    );
+    expect(pausedMcpAct.json.result?.isError).toBe(true);
+    expect(pausedMcpAct.json.result?.structuredContent?.code).toBe("ROOM_PAUSED");
+
+    const pausedMcpElic = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 25,
+        method: "tools/call",
+        params: {
+          name: "room_request_input",
+          arguments: {
+            room_id: ws.room.id,
+            question: "Paused MCP elicitation?",
+            options: [{ id: "yes", label: "Yes" }],
+          },
+        },
+      },
+      { token: ws.agentSession.token, employeeId: ws.agent.id },
+    );
+    expect(pausedMcpElic.json.result?.isError).toBe(true);
+    expect(pausedMcpElic.json.result?.structuredContent?.code).toBe("ROOM_PAUSED");
+
+    // Answering an existing elicitation while ROOM_PAUSED records the human answer WITHOUT waking the paused agent or resetting turn cap
+    const answerWhilePausedRes = await api(
+      gbEnv,
+      `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations/${prePauseElicId}/respond`,
+      {
+        token: ws.humanToken,
+        method: "POST",
+        json: { selected_option_id: "rollback_now" },
+      },
+    );
+    expect(answerWhilePausedRes.status).toBe(200);
+    const pausedAnswerBody = (await answerWhilePausedRes.json()) as {
+      elicitation: { status: string; selected_option_id: string; response_seq: number };
+    };
+    expect(pausedAnswerBody.elicitation.status).toBe("answered");
+    expect(pausedAnswerBody.elicitation.selected_option_id).toBe("rollback_now");
+    expect(pausedAnswerBody.elicitation.response_seq).toBeGreaterThan(0);
+
+    // Confirm zero wake deliveries for response_seq and consecutive_agent_turns was NOT reset while paused
+    const deliveriesWhilePaused = await ws.stub.listDeliveries({
+      ...ws.owner,
+      roomId: ws.room.id,
+      seq: pausedAnswerBody.elicitation.response_seq,
+    });
+    expect(deliveriesWhilePaused.deliveries).toHaveLength(0);
+    const turnsWhilePaused = await ws.stub.turnStatus({ ...ws.owner, roomId: ws.room.id });
+    expect(turnsWhilePaused?.turns).toBe(1);
+
+    // Resume room
+    await ws.stub.applyControl({
+      ...ws.owner,
+      roomId: ws.room.id,
+      action: "resume",
+    });
+
+    // 5. Concurrent pending elicitations capped at 10 per (org_id, room_id, employee_id) -> 429 ELICITATION_LIMIT_EXCEEDED
+    for (let i = 1; i <= 10; i += 1) {
+      const okElic = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`, {
+        token: ws.agentSession.token,
+        employeeId: ws.agent.id,
+        method: "POST",
+        json: {
+          question: `Pending cap check #${i}?`,
+          options: [{ id: "ack", label: "Ack" }],
+        },
+      });
+      expect(okElic.status).toBe(201);
+    }
+    const eleventhElic = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: {
+        question: "Pending cap overflow #11?",
+        options: [{ id: "ack", label: "Ack" }],
+      },
+    });
+    expect(eleventhElic.status).toBe(429);
+    expect(((await eleventhElic.json()) as { error: { code: string } }).error.code).toBe(
+      "ELICITATION_LIMIT_EXCEEDED",
+    );
+
+    // 6. In-memory 120 frames / 60_000ms sliding window activity cap -> 429 RATE_LIMITED (REST + MCP)
+    for (let i = 1; i <= 120; i += 1) {
+      const frameRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
+        token: ws.agentSession.token,
+        employeeId: ws.agent.id,
+        method: "POST",
+        json: { activity_id: `cap_frame_${i}`, kind: "thought", summary: `Frame ${i}` },
+      });
+      expect(frameRes.status).toBe(200);
+    }
+    const rateLimitedAct = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/activity`, {
+      token: ws.agentSession.token,
+      employeeId: ws.agent.id,
+      method: "POST",
+      json: { activity_id: "cap_frame_121", kind: "thought", summary: "Overflow frame 121" },
+    });
+    expect(rateLimitedAct.status).toBe(429);
+    expect(((await rateLimitedAct.json()) as { error: { code: string } }).error.code).toBe(
+      "RATE_LIMITED",
+    );
+
+    const rateLimitedMcpAct = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 27,
+        method: "tools/call",
+        params: {
+          name: "room_emit_activity",
+          arguments: { room_id: ws.room.id, kind: "thought", summary: "Overflow MCP frame 122" },
+        },
+      },
+      { token: ws.agentSession.token, employeeId: ws.agent.id },
+    );
+    expect(rateLimitedMcpAct.json.result?.isError).toBe(true);
+    expect(rateLimitedMcpAct.json.result?.structuredContent?.code).toBe("RATE_LIMITED");
+
+    // 7. Inactive/suspended employee in D1 is rejected by verifyMcpGlassBoxEmployeeRoom and MCP auth
+    const activeCheck = await verifyMcpGlassBoxEmployeeRoom(
+      gbEnv,
+      ws.org.id,
+      ws.room.id,
+      ws.observer.id,
+    );
+    expect(activeCheck).toEqual({ ok: true });
+
+    await env.DB.prepare(`UPDATE employees SET status = 'suspended' WHERE org_id = ? AND id = ?`)
+      .bind(ws.org.id, ws.observer.id)
+      .run();
+
+    const suspendedDirectCheck = await verifyMcpGlassBoxEmployeeRoom(
+      gbEnv,
+      ws.org.id,
+      ws.room.id,
+      ws.observer.id,
+    );
+    expect(suspendedDirectCheck).toEqual({
+      ok: false,
+      code: "FORBIDDEN",
+      message: "Access to this room is forbidden.",
+    });
+
+    const suspendedMcpCheck = await mcpRpc(
+      gbEnv,
+      {
+        jsonrpc: "2.0",
+        id: 26,
+        method: "tools/call",
+        params: {
+          name: "room_emit_activity",
+          arguments: { room_id: ws.room.id, kind: "thought", summary: "Suspended employee probe" },
+        },
+      },
+      { token: ws.observerSession.token, employeeId: ws.observer.id },
+    );
+    expect(
+      suspendedMcpCheck.status === 401 || suspendedMcpCheck.json.result?.isError === true,
+    ).toBe(true);
   });
 });

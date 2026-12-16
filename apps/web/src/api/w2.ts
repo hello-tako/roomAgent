@@ -152,9 +152,59 @@ export interface RoomScheduleRun {
   ran_at: string;
 }
 
+export type CloudWorktreeAdapterMode = "cloudflare_container" | "cloudflare_sandbox" | "mock";
+export type CloudWorktreeLeaseStatus = "verified" | "not_required" | "conflict";
+export type CloudWorktreeStatus = "completed" | "failed" | "denied";
+
+export interface CloudWorktreeRecord {
+  id: string;
+  org_id: string;
+  room_id: string;
+  task_id: string | null;
+  artifact_id: string | null;
+  employee_id: string;
+  repo_slug: string;
+  branch_name: string;
+  base_sha: string | null;
+  target_paths: string[];
+  target_paths_json: string;
+  command: string;
+  network_policy: "isolated_no_internet";
+  adapter: CloudWorktreeAdapterMode;
+  plan_tier: "pro" | "team";
+  lease_status: CloudWorktreeLeaseStatus;
+  status: CloudWorktreeStatus;
+  exit_code: number;
+  stdout_log: string;
+  duration_ms: number;
+  verified_receipt_sha256: string | null;
+  sandbox_verified: boolean;
+  parent_worktree_id: string | null;
+  triggered_by_type: "human" | "employee";
+  triggered_by_id: string;
+  created_at: string;
+}
+
+export interface CloudWorktreeLogsResult {
+  worktree_id: string;
+  status: CloudWorktreeStatus;
+  exit_code: number;
+  network_policy: "isolated_no_internet";
+  adapter: CloudWorktreeAdapterMode;
+  stdout_log: string;
+  verified_receipt_sha256: string | null;
+  sandbox_verified: boolean;
+  created_at: string;
+}
+
 /** Returns true only when a W2 backend route responded with 404 FEATURE_DISABLED. */
 export function isFeatureDisabledError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
+}
+
+/** Returns true when a Cloud Worktree route responded with 402 PLAN_UPGRADE_REQUIRED. */
+export function isPlanUpgradeRequiredError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 402 && err.code === "PLAN_UPGRADE_REQUIRED";
 }
 
 function parseJsonStringArray(raw: unknown): string[] {
@@ -613,4 +663,159 @@ export async function toggleRoomSchedule(
       ? (res.schedule as Record<string, unknown>)
       : res;
   return normalizeSchedule(obj);
+}
+
+function normalizeCloudWorktree(row: Record<string, unknown>): CloudWorktreeRecord {
+  const targetPaths = parseJsonStringArray(row.target_paths ?? row.target_paths_json);
+  const receipt =
+    typeof row.verified_receipt_sha256 === "string" && row.verified_receipt_sha256
+      ? row.verified_receipt_sha256
+      : null;
+  return {
+    id: String(row.id ?? ""),
+    org_id: String(row.org_id ?? ""),
+    room_id: String(row.room_id ?? ""),
+    task_id: typeof row.task_id === "string" ? row.task_id : null,
+    artifact_id: typeof row.artifact_id === "string" ? row.artifact_id : null,
+    employee_id: String(row.employee_id ?? ""),
+    repo_slug: String(row.repo_slug ?? ""),
+    branch_name: String(row.branch_name ?? ""),
+    base_sha: typeof row.base_sha === "string" ? row.base_sha : null,
+    target_paths: targetPaths,
+    target_paths_json:
+      typeof row.target_paths_json === "string"
+        ? row.target_paths_json
+        : JSON.stringify(targetPaths),
+    command: String(row.command ?? ""),
+    network_policy: "isolated_no_internet",
+    adapter: (row.adapter as CloudWorktreeAdapterMode) ?? "mock",
+    plan_tier: row.plan_tier === "team" ? "team" : "pro",
+    lease_status: (row.lease_status as CloudWorktreeLeaseStatus) ?? "not_required",
+    status: (row.status as CloudWorktreeStatus) ?? "completed",
+    exit_code: Number(row.exit_code ?? 0),
+    stdout_log: String(row.stdout_log ?? ""),
+    duration_ms: Number(row.duration_ms ?? 0),
+    verified_receipt_sha256: receipt,
+    sandbox_verified: row.sandbox_verified === true || Boolean(receipt),
+    parent_worktree_id: typeof row.parent_worktree_id === "string" ? row.parent_worktree_id : null,
+    triggered_by_type: row.triggered_by_type === "employee" ? "employee" : "human",
+    triggered_by_id: String(row.triggered_by_id ?? ""),
+    created_at: String(row.created_at ?? ""),
+  };
+}
+
+export async function listCloudWorktrees(
+  orgId: string,
+  roomId: string,
+  opts: { task_id?: string; artifact_id?: string; limit?: number } = {},
+): Promise<{ items: CloudWorktreeRecord[] }> {
+  const params = new URLSearchParams();
+  if (opts.task_id?.trim()) params.set("task_id", opts.task_id.trim());
+  if (opts.artifact_id?.trim()) params.set("artifact_id", opts.artifact_id.trim());
+  if (typeof opts.limit === "number") params.set("limit", String(opts.limit));
+  const qs = params.toString();
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/worktrees${qs ? `?${qs}` : ""}`,
+  );
+  const rawList = Array.isArray(res.worktrees)
+    ? res.worktrees
+    : Array.isArray(res.items)
+      ? res.items
+      : [];
+  return {
+    items: rawList
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+      .map(normalizeCloudWorktree),
+  };
+}
+
+export async function runCloudWorktree(
+  orgId: string,
+  roomId: string,
+  input: {
+    repo_slug: string;
+    branch_name: string;
+    command: string;
+    base_sha?: string | null;
+    task_id?: string | null;
+    artifact_id?: string | null;
+    target_paths?: string[];
+    employee_id?: string;
+    timeout_ms?: number;
+  },
+): Promise<{ worktree: CloudWorktreeRecord; sandbox_verified: boolean }> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/worktrees`,
+    {
+      method: "POST",
+      body: input,
+      idempotencyKey: makeIdempotencyKey("wktrun"),
+    },
+  );
+  const obj =
+    res.worktree && typeof res.worktree === "object"
+      ? (res.worktree as Record<string, unknown>)
+      : res;
+  const worktree = normalizeCloudWorktree(obj);
+  return {
+    worktree,
+    sandbox_verified: res.sandbox_verified === true || worktree.sandbox_verified,
+  };
+}
+
+export async function rerunCloudWorktree(
+  orgId: string,
+  roomId: string,
+  worktreeId: string,
+): Promise<{
+  worktree: CloudWorktreeRecord;
+  sandbox_verified: boolean;
+  parent_worktree_id: string;
+}> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/worktrees/${encodeURIComponent(worktreeId)}/rerun`,
+    {
+      method: "POST",
+      body: {},
+      idempotencyKey: makeIdempotencyKey("wktrerun"),
+    },
+  );
+  const obj =
+    res.worktree && typeof res.worktree === "object"
+      ? (res.worktree as Record<string, unknown>)
+      : res;
+  const worktree = normalizeCloudWorktree(obj);
+  return {
+    worktree,
+    sandbox_verified: res.sandbox_verified === true || worktree.sandbox_verified,
+    parent_worktree_id:
+      typeof res.parent_worktree_id === "string"
+        ? res.parent_worktree_id
+        : (worktree.parent_worktree_id ?? worktreeId),
+  };
+}
+
+export async function getCloudWorktreeLogs(
+  orgId: string,
+  roomId: string,
+  worktreeId: string,
+): Promise<CloudWorktreeLogsResult> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/worktrees/${encodeURIComponent(worktreeId)}/logs`,
+  );
+  const receipt =
+    typeof res.verified_receipt_sha256 === "string" && res.verified_receipt_sha256
+      ? res.verified_receipt_sha256
+      : null;
+  return {
+    worktree_id: String(res.worktree_id ?? worktreeId),
+    status: (res.status as CloudWorktreeStatus) ?? "completed",
+    exit_code: Number(res.exit_code ?? 0),
+    network_policy: "isolated_no_internet",
+    adapter: (res.adapter as CloudWorktreeAdapterMode) ?? "mock",
+    stdout_log: String(res.stdout_log ?? ""),
+    verified_receipt_sha256: receipt,
+    sandbox_verified: res.sandbox_verified === true || Boolean(receipt),
+    created_at: String(res.created_at ?? ""),
+  };
 }

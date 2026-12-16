@@ -4,6 +4,7 @@
   "type": "module",
   "description": "Universal 1-command MCP installer for Kumiro across Claude Code, Cursor, VS Code, Windsurf, Codex, and Gemini CLI.",
   "bin": {
+    "connect": "./bin/kumiro-connect.mjs",
     "kumiro-connect": "./bin/kumiro-connect.mjs"
   },
   "exports": {

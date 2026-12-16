@@ -4,6 +4,7 @@ import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { gateDirectPush } from "./push-queue";
 import { bumped } from "./platform-control";
+import { markRoomTaintedFromExternalInboundIfEnabled } from "./v9-agent-firewall";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -47,12 +48,14 @@ export async function fetchWithTimeout(
 }
 
 function isPrivateIpv4(octets: number[]): boolean {
-  const [a, b] = octets;
-  if (a === undefined || b === undefined) return true;
+  const [a, b, c] = octets;
+  if (a === undefined || b === undefined || c === undefined) return true;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.169.254
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking RFC 2544
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT RFC 6598
   if (a >= 224) return true; // multicast / reserved
   return false;
@@ -114,7 +117,17 @@ function parseIpv6Groups(raw: string): number[] | null {
 
 function isPrivateIpv6(groups: number[]): boolean {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
-  if (groups.length !== 8 || g0 === undefined || g6 === undefined || g7 === undefined) return true;
+  if (
+    groups.length !== 8 ||
+    g0 === undefined ||
+    g1 === undefined ||
+    g2 === undefined ||
+    g3 === undefined ||
+    g6 === undefined ||
+    g7 === undefined
+  ) {
+    return true;
+  }
   const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
   if (allZeroPrefix && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
   if (allZeroPrefix && (g5 === 0xffff || g5 === 0)) {
@@ -125,6 +138,11 @@ function isPrivateIpv6(groups: number[]): boolean {
     const mapped = [(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff];
     if (isPrivateIpv4(mapped)) return true;
   }
+  if (g0 === 0x2002) return true; // 2002::/16 6to4 RFC 3056
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true; // 64:ff9b:1::/48 local NAT64
+  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+  if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // 100::/64 discard
   if ((g0 & 0xfe00) === 0xfc00) return true;
   if ((g0 & 0xffc0) === 0xfe80) return true;
   if ((g0 & 0xff00) === 0xff00) return true;
@@ -230,6 +248,212 @@ export async function resolveAndAssertSafeWebhookUrl(
     }
   }
   return basic;
+}
+
+function canonicalizeIpForPin(ip: string): string | null {
+  const trimmed = ip
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase();
+  const v4 = parseStrictIpv4(trimmed);
+  if (v4) {
+    return `v4:${v4.join(".")}`;
+  }
+  const v6 = parseIpv6Groups(trimmed);
+  if (v6) {
+    return `v6:${v6.map((g) => g.toString(16)).join(":")}`;
+  }
+  return null;
+}
+
+export class EgressDnsRebindError extends Error {
+  readonly code: string;
+
+  constructor(
+    code = "SSRF_DNS_REBIND_DETECTED",
+    message = "DNS rebinding or target host drift detected before outbound egress.",
+  ) {
+    super(message);
+    this.name = "EgressDnsRebindError";
+    this.code = code;
+  }
+}
+
+/**
+ * Layer 4 Zero-Trust Egress: Resolves A + AAAA records via DoH, rejects any private/loopback/
+ * link-local/CGNAT/metadata/ULA/IPv4-mapped IP, and returns the pinned public IP set.
+ */
+export async function resolveAndPinSafeEgressTarget(
+  rawUrl: string,
+  dnsFetcher: typeof fetch = fetch,
+  options?: { requireDnsAnswer?: boolean },
+): Promise<
+  { ok: true; url: URL; hostname: string; pinnedIps: string[] } | { ok: false; reason: string }
+> {
+  const basic = assertSafeWebhookUrl(rawUrl);
+  if (!basic.ok) return basic;
+  const host = basic.url.hostname.toLowerCase().replace(/\.$/, "");
+  const literalV4 = parseStrictIpv4(host);
+  if (literalV4) {
+    return {
+      ok: true,
+      url: basic.url,
+      hostname: host,
+      pinnedIps: [literalV4.join(".")],
+    };
+  }
+  if (host.startsWith("[") || host.includes(":")) {
+    return {
+      ok: true,
+      url: basic.url,
+      hostname: host,
+      pinnedIps: [host.replace(/^\[|\]$/g, "")],
+    };
+  }
+
+  const pinnedIps: string[] = [];
+  const seenCanonicalIps = new Set<string>();
+  for (const rrType of ["A", "AAAA"] as const) {
+    try {
+      const res = await fetchWithTimeout(
+        dnsFetcher,
+        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${rrType}`,
+        { headers: { accept: "application/dns-json" }, redirect: "manual" },
+        DOH_TIMEOUT_MS,
+      );
+      if (!res.ok) continue;
+      const json = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
+      for (const ans of json.Answer ?? []) {
+        const ip = ans.data?.trim() ?? "";
+        if (!ip) continue;
+        if (ans.type === 1 || (ans.type === undefined && rrType === "A")) {
+          const v4 = parseStrictIpv4(ip);
+          if (v4) {
+            if (isPrivateIpv4(v4)) {
+              return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IP" };
+            }
+            const normalized = v4.join(".");
+            const key = `v4:${normalized}`;
+            if (!seenCanonicalIps.has(key)) {
+              seenCanonicalIps.add(key);
+              pinnedIps.push(normalized);
+            }
+          }
+        } else if (ans.type === 28 || (ans.type === undefined && rrType === "AAAA")) {
+          const v6 = parseIpv6Groups(ip);
+          if (v6) {
+            if (isPrivateIpv6(v6)) {
+              return { ok: false, reason: "SSRF_BLOCKED_RESOLVED_PRIVATE_IPV6" };
+            }
+            const key = `v6:${v6.map((g) => g.toString(16)).join(":")}`;
+            if (!seenCanonicalIps.has(key)) {
+              seenCanonicalIps.add(key);
+              pinnedIps.push(ip.replace(/^\[|\]$/g, "").toLowerCase());
+            }
+          }
+        }
+      }
+    } catch {
+      // Static checks enforced; requireDnsAnswer fails closed below when set.
+    }
+  }
+
+  if (options?.requireDnsAnswer === true && pinnedIps.length === 0) {
+    return { ok: false, reason: "SSRF_DNS_UNRESOLVED" };
+  }
+
+  return {
+    ok: true,
+    url: basic.url,
+    hostname: host,
+    pinnedIps,
+  };
+}
+
+/** Verifies immediately before outbound send that DNS has not rebound to a private or non-pinned IP. */
+export async function verifyNoDnsRebindBeforeSend(
+  rawUrl: string,
+  pinnedIps: readonly string[],
+  dnsFetcher: typeof fetch = fetch,
+  options?: { requireDnsAnswer?: boolean },
+): Promise<{ ok: true; pinnedIps: string[] } | { ok: false; reason: string }> {
+  const second = await resolveAndPinSafeEgressTarget(rawUrl, dnsFetcher, options);
+  if (!second.ok) {
+    if (
+      pinnedIps.length > 0 &&
+      (second.reason === "SSRF_BLOCKED_RESOLVED_PRIVATE_IP" ||
+        second.reason === "SSRF_BLOCKED_RESOLVED_PRIVATE_IPV6" ||
+        second.reason === "SSRF_DNS_UNRESOLVED")
+    ) {
+      return { ok: false, reason: "SSRF_DNS_REBIND_DETECTED" };
+    }
+    return second;
+  }
+
+  if (pinnedIps.length > 0) {
+    if (second.pinnedIps.length === 0) {
+      return { ok: false, reason: "SSRF_DNS_REBIND_DETECTED" };
+    }
+    const allowed = new Set(
+      pinnedIps.map((ip) => canonicalizeIpForPin(ip)).filter((key): key is string => key !== null),
+    );
+    for (const candidate of second.pinnedIps) {
+      const key = canonicalizeIpForPin(candidate);
+      if (!key || !allowed.has(key)) {
+        return { ok: false, reason: "SSRF_DNS_REBIND_DETECTED" };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    pinnedIps: second.pinnedIps.length > 0 ? second.pinnedIps : [...pinnedIps],
+  };
+}
+
+/**
+ * Wraps an outbound fetcher with pre-send DNS-rebinding verification and strict hostname + IP pinning
+ * without leaking internal metadata headers to external endpoints.
+ */
+export function createIpPinnedFetch(
+  fetcher: typeof fetch,
+  expectedHost: string,
+  pinnedIps: readonly string[],
+  dnsReverifier?: typeof fetch,
+): typeof fetch {
+  const normalizedExpectedHost = expectedHost.trim().toLowerCase().replace(/\.$/, "");
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawTargetUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawTargetUrl);
+    } catch {
+      throw new EgressDnsRebindError("INVALID_URL", "Invalid outbound URL.");
+    }
+    const actualHost = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (actualHost !== normalizedExpectedHost) {
+      throw new EgressDnsRebindError(
+        "SSRF_DNS_REBIND_DETECTED",
+        "Outbound request hostname drifted from pinned host.",
+      );
+    }
+    if (pinnedIps.length === 0) {
+      throw new EgressDnsRebindError(
+        "SSRF_DNS_UNRESOLVED",
+        "Outbound IP pinning requires at least one resolved public IP address.",
+      );
+    }
+    if (dnsReverifier) {
+      const recheck = await verifyNoDnsRebindBeforeSend(rawTargetUrl, pinnedIps, dnsReverifier, {
+        requireDnsAnswer: true,
+      });
+      if (!recheck.ok) {
+        throw new EgressDnsRebindError(recheck.reason);
+      }
+    }
+    return fetcher(input, init);
+  };
 }
 
 // L3: Optional AES-GCM encryption at rest for webhook signing_secret using WEBHOOK_ENCRYPTION_KEY.
@@ -1140,6 +1364,19 @@ export function registerWebhookRoutes(app: ApiApp): void {
           403,
         );
       }
+      const activeRoom = await c.env.DB.prepare(
+        `SELECT 1 AS ok FROM rooms WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
+      )
+        .bind(hook.org_id, hook.room_id)
+        .first<{ ok: number }>();
+      if (activeRoom?.ok) {
+        await markRoomTaintedFromExternalInboundIfEnabled(c.env, {
+          orgId: hook.org_id,
+          roomId: hook.room_id,
+          sourceKind: "inbound_webhook",
+          sourceRef: `inbound_hook:${hook.id}:${idempotencyKey}`,
+        });
+      }
       return c.json(
         { ok: true, action: "task.create", task_id: res.taskId, state: res.state },
         201,
@@ -1184,6 +1421,19 @@ export function registerWebhookRoutes(app: ApiApp): void {
         },
         403,
       );
+    }
+    const activeRoom = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM rooms WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(hook.org_id, hook.room_id)
+      .first<{ ok: number }>();
+    if (activeRoom?.ok) {
+      await markRoomTaintedFromExternalInboundIfEnabled(c.env, {
+        orgId: hook.org_id,
+        roomId: hook.room_id,
+        sourceKind: "inbound_webhook",
+        sourceRef: `inbound_hook:${hook.id}:${idempotencyKey}`,
+      });
     }
     return c.json(
       { ok: true, action: "room.message", seq: posted.event.seq, event_id: posted.event.event_id },

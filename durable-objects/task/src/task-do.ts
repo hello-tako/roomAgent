@@ -95,6 +95,24 @@ export interface LeaseCoverageResult {
   holders: LeaseHolder[];
 }
 
+export interface ActiveWorktreeLeaseCheckInput {
+  orgId: string;
+  actorType: "human" | "employee";
+  actorId: string;
+  employeeId: string;
+  taskId: string | null;
+  repo: string;
+  targetPaths: string[];
+}
+
+export interface ActiveWorktreeLeaseCheckResult {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+  leaseStatus: "verified" | "not_required" | "conflict";
+  uncoveredPaths: string[];
+  holders: LeaseHolder[];
+}
+
 type LeaseRow = {
   id: string;
   room_id: string | null;
@@ -2406,6 +2424,152 @@ export class TaskDO extends DurableObject<TaskEnv> {
       reason: "LEASE_CONFLICT",
       uncoveredPaths: uncovered,
       holders,
+    };
+  }
+
+  async checkActiveWorktreeLease(
+    input: ActiveWorktreeLeaseCheckInput,
+  ): Promise<ActiveWorktreeLeaseCheckResult> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) {
+      return {
+        decision: "DENY",
+        reason: "TENANT_BOUNDARY",
+        leaseStatus: "conflict",
+        uncoveredPaths: [],
+        holders: [],
+      };
+    }
+    const repo = normalizeRepoSlug(input.repo);
+    if (
+      !isRepoSlug(repo) ||
+      (input.actorType !== "human" && input.actorType !== "employee") ||
+      typeof input.actorId !== "string" ||
+      !input.actorId.trim() ||
+      typeof input.employeeId !== "string" ||
+      !input.employeeId.trim() ||
+      (input.taskId !== null && !isId(input.taskId, "task")) ||
+      !Array.isArray(input.targetPaths) ||
+      !input.targetPaths.every((p) => typeof p === "string" && isChangedPath(p))
+    ) {
+      return {
+        decision: "DENY",
+        reason: "INVALID_INPUT",
+        leaseStatus: "conflict",
+        uncoveredPaths: [],
+        holders: [],
+      };
+    }
+
+    const nowMs = Date.now();
+    // Query strictly currently active org-wide leases across ALL rooms (no PR_LEASE_GRACE_MS window).
+    const activeRows = this.ctx.storage.sql
+      .exec<LeaseRow>(
+        `SELECT id, room_id, task_id, employee_id, repo, paths_json, status,
+                acquired_at_ms, expires_at_ms, released_at_ms
+         FROM leases
+         WHERE LOWER(repo) = ? AND status = 'active' AND expires_at_ms > ?`,
+        repo,
+        nowMs,
+      )
+      .toArray();
+
+    const toHolder = (row: LeaseRow): LeaseHolder => ({
+      employee_id: row.employee_id,
+      task_id: row.task_id,
+      paths: parseStringArray(row.paths_json),
+      expires_at: new Date(row.expires_at_ms).toISOString(),
+    });
+
+    const isEmployeeTarget = isId(input.employeeId, "emp");
+
+    if (input.targetPaths.length === 0) {
+      const otherActiveRows = activeRows.filter((row) => row.employee_id !== input.employeeId);
+      if (otherActiveRows.length > 0) {
+        return {
+          decision: "DENY",
+          reason: "LEASE_CONFLICT",
+          leaseStatus: "conflict",
+          uncoveredPaths: ["*"],
+          holders: otherActiveRows.map(toHolder),
+        };
+      }
+      if (isEmployeeTarget && input.taskId !== null) {
+        return {
+          decision: "DENY",
+          reason: "TARGET_PATHS_REQUIRED",
+          leaseStatus: "conflict",
+          uncoveredPaths: ["*"],
+          holders: [],
+        };
+      }
+      return {
+        decision: "ALLOW",
+        reason: "ALLOWED",
+        leaseStatus: "not_required",
+        uncoveredPaths: [],
+        holders: [],
+      };
+    }
+
+    // 1. Any active org-wide lease held by a different employee_id blocks both human and agent runs.
+    const conflictingOtherRows = activeRows.filter(
+      (row) =>
+        row.employee_id !== input.employeeId &&
+        globListsOverlap(input.targetPaths, parseStringArray(row.paths_json)),
+    );
+    if (conflictingOtherRows.length > 0) {
+      const conflictingPaths = input.targetPaths.filter((p) =>
+        conflictingOtherRows.some((row) => globListsOverlap([p], parseStringArray(row.paths_json))),
+      );
+      return {
+        decision: "DENY",
+        reason: "LEASE_CONFLICT",
+        leaseStatus: "conflict",
+        uncoveredPaths: conflictingPaths.length > 0 ? conflictingPaths : [...input.targetPaths],
+        holders: conflictingOtherRows.map(toHolder),
+      };
+    }
+
+    // 2. Employee runs require every target path to be covered by a currently active lease.
+    if (isEmployeeTarget) {
+      const ownActiveRows = activeRows.filter(
+        (row) =>
+          row.employee_id === input.employeeId &&
+          (input.taskId === null || row.task_id === input.taskId),
+      );
+      const coveredGlobs: string[] = [];
+      for (const row of ownActiveRows) {
+        coveredGlobs.push(...parseStringArray(row.paths_json));
+      }
+      const uncovered = input.targetPaths.filter((p) => !pathCoveredByGlobs(p, coveredGlobs));
+      if (uncovered.length > 0) {
+        const overlappingHolders = activeRows
+          .filter((row) => globListsOverlap(uncovered, parseStringArray(row.paths_json)))
+          .map(toHolder);
+        return {
+          decision: "DENY",
+          reason: "LEASE_REQUIRED",
+          leaseStatus: "conflict",
+          uncoveredPaths: uncovered,
+          holders: overlappingHolders,
+        };
+      }
+      return {
+        decision: "ALLOW",
+        reason: "ALLOWED",
+        leaseStatus: "verified",
+        uncoveredPaths: [],
+        holders: [],
+      };
+    }
+
+    return {
+      decision: "ALLOW",
+      reason: "ALLOWED",
+      leaseStatus: "not_required",
+      uncoveredPaths: [],
+      holders: [],
     };
   }
 

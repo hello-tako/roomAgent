@@ -524,4 +524,88 @@ describe("@kumiro/connect universal installer", () => {
     );
     expect(windsurfJson.mcpServers.kumiro.headers.Authorization).toBe(`Bearer ${issuedToken}`);
   });
+
+  it("rejects symlinked intermediate ancestor directories in --config and --cwd below canonicalized system root", async () => {
+    const realRoot = join(sandboxDir, "real-config-store");
+    await mkdir(realRoot, { mode: 0o700 });
+    const symlinkedAncestor = join(sandboxDir, "linked-ancestor");
+    await symlink(realRoot, symlinkedAncestor);
+
+    // 1. Explicit --config whose parent sits underneath a symlinked ancestor directory
+    const nestedConfigPath = join(symlinkedAncestor, "nested", "subdir", "custom-mcp.json");
+    await expect(
+      installClientConfig({
+        client: "cursor",
+        configPath: nestedConfigPath,
+      }),
+    ).rejects.toBeInstanceOf(ConnectSecurityError);
+
+    const { io, err } = createCaptureIo();
+    const cliCode = await runCli(["--client", "cursor", "--config", nestedConfigPath], { io });
+    expect(cliCode).toBe(1);
+    expect(err.join("\n")).toContain("symlink");
+
+    // 2. VS Code workspace --cwd situated underneath a symlinked ancestor directory
+    const linkedWorkspaceCwd = join(symlinkedAncestor, "workspace-app");
+    await expect(
+      connectClients({
+        clients: ["vscode"],
+        cwd: linkedWorkspaceCwd,
+        roomId: VALID_ROOM_ID,
+      }),
+    ).rejects.toBeInstanceOf(ConnectSecurityError);
+  });
+
+  it("blocks writing static Bearer secrets to <cwd>/.vscode/mcp.json in git repos unless gitignored or --allow-workspace-secret is enabled, and exposes bin.connect", async () => {
+    const gitProjectDir = join(sandboxDir, "git-repo");
+    await mkdir(join(gitProjectDir, ".git"), { recursive: true, mode: 0o700 });
+
+    // 1. Git repo without .gitignore covering .vscode/mcp.json blocks static token writes
+    await expect(
+      connectClients({
+        clients: ["vscode"],
+        cwd: gitProjectDir,
+        token: "pat_git_unignored_secret_123",
+      }),
+    ).rejects.toThrow(/\.gitignore|--allow-workspace-secret/);
+    await expect(lstat(join(gitProjectDir, ".vscode", "mcp.json"))).rejects.toThrow();
+
+    // URL-only OAuth config (no static secret header) in the same git repo is allowed seamlessly
+    const oauthOnly = await connectClients({
+      clients: ["vscode"],
+      cwd: gitProjectDir,
+      roomId: VALID_ROOM_ID,
+    });
+    expect(oauthOnly.results[0]?.wrote).toBe(true);
+
+    // 2. Explicit allowWorkspaceSecret override permits writing static token when intentionally requested
+    const allowedOverride = await connectClients({
+      clients: ["vscode"],
+      cwd: gitProjectDir,
+      token: "pat_git_override_secret_456",
+      allowWorkspaceSecret: true,
+    });
+    expect(allowedOverride.results[0]?.wrote).toBe(true);
+
+    // 3. Adding .vscode/mcp.json to .gitignore permits static token writes without override flag
+    const gitIgnoredDir = join(sandboxDir, "git-ignored-repo");
+    await mkdir(join(gitIgnoredDir, ".git"), { recursive: true, mode: 0o700 });
+    await writeFile(join(gitIgnoredDir, ".gitignore"), "node_modules/\n.vscode/mcp.json\n", "utf8");
+
+    const ignoredOk = await connectClients({
+      clients: ["vscode"],
+      cwd: gitIgnoredDir,
+      token: "pat_git_ignored_secret_789",
+    });
+    expect(ignoredOk.results[0]?.wrote).toBe(true);
+
+    // 4. Verify package.json exports both "connect" and "kumiro-connect" bin entries
+    const pkgJson = JSON.parse(
+      await readFile(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { bin?: Record<string, string> };
+    expect(pkgJson.bin).toEqual({
+      connect: "./bin/kumiro-connect.mjs",
+      "kumiro-connect": "./bin/kumiro-connect.mjs",
+    });
+  });
 });
