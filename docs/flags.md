@@ -45,3 +45,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W2_RISKY_APPROVALS_ENABLED`     | W2  | API Worker / Console | `"0"`         | Bật hàng đợi duyệt hành động rủi ro (`merge`/`external_send`/`delete`/`spend`) qua Console, PWA, Slack, TG.   |
 | `W2_SCHEDULES_ENABLED`           | W2  | API Worker / Cron    | `"0"`         | Bật lịch cron chạy định kỳ trong phòng kèm giới hạn chi phí mỗi lần chạy.                                     |
 | `W2_CF_SANDBOX_ENABLED`          | W2  | API Worker           | `"0"`         | Bật adapter thực thi code an toàn qua Cloudflare Sandbox/Containers (không sửa `wrangler.jsonc`).             |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |

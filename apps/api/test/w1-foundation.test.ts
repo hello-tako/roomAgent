@@ -2,6 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
+import { setTestOtpDeliveryHook } from "../src/email-otp-route";
 import { buildSurfaceCsp, strictSurfaceSecurityHeaders } from "../src/http-guard";
 import { appendImmutableAuditEvent, computeImmutableAuditHash } from "../src/w1-audit-log";
 import { evaluateAndDispatchW1Alerts } from "../src/w1-observability";
@@ -59,10 +60,23 @@ async function signAdminJwt(actorEmail = ADMIN_EMAIL, aud = ADMIN_AUD): Promise<
   return `${msg}.${b64u(new Uint8Array(sig))}`;
 }
 
+function extractSetCookieVal(res: Response, name: string): string {
+  const cookies = res.headers.getSetCookie?.() ?? [res.headers.get("set-cookie") ?? ""];
+  for (const header of cookies) {
+    const firstPart = header.split(";")[0]?.trim() ?? "";
+    const eq = firstPart.indexOf("=");
+    if (eq > 0 && firstPart.slice(0, eq) === name) {
+      return firstPart.slice(eq + 1);
+    }
+  }
+  return "";
+}
+
 function w1Env(overrides: Record<string, string> = {}): Env {
   return {
     ...env,
     WEBHOOK_ENCRYPTION_KEY: "placeholder-w1-test-encryption-key-32",
+    TOTP_ENCRYPTION_KEY: "placeholder-w1-test-totp-encryption-key-32",
     ACCESS_TEAM_DOMAIN: ADMIN_ISSUER,
     ACCESS_AUD: CONSOLE_AUD,
     ADMIN_ACCESS_AUD: ADMIN_AUD,
@@ -739,11 +753,13 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ctx,
     );
     expect(cookieIssue.status).toBe(200);
-    const cookieJson = (await cookieIssue.json()) as { session_id: string; csrf_token: string };
+    const cookieJson = (await cookieIssue.json()) as { csrf_token: string };
+    const issuedSessionCookie = extractSetCookieVal(cookieIssue, "__Host-kumiro_session");
+    expect(issuedSessionCookie.startsWith("cses_")).toBe(true);
 
     const cookieWhoami = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie`, {
-        headers: { cookie: `kumiro_session=${cookieJson.session_id}` },
+        headers: { cookie: `__Host-kumiro_session=${issuedSessionCookie}` },
       }),
       onEnv,
       ctx,
@@ -754,7 +770,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie/logout`, {
         method: "POST",
         headers: {
-          cookie: `kumiro_session=${cookieJson.session_id}; kumiro_csrf=${cookieJson.csrf_token}`,
+          cookie: `__Host-kumiro_session=${issuedSessionCookie}; __Host-kumiro_csrf=${cookieJson.csrf_token}`,
         },
       }),
       onEnv,
@@ -766,7 +782,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie/logout`, {
         method: "POST",
         headers: {
-          cookie: `kumiro_session=${cookieJson.session_id}; kumiro_csrf=${cookieJson.csrf_token}`,
+          cookie: `__Host-kumiro_session=${issuedSessionCookie}; __Host-kumiro_csrf=${cookieJson.csrf_token}`,
           "x-csrf-token": cookieJson.csrf_token,
         },
       }),
@@ -786,8 +802,12 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     );
     expect(corsPre.headers.get("access-control-allow-headers")).toContain("x-csrf-token");
 
-    // HIGH-2: TOTP setup & admin alert webhook fail closed (503) without WEBHOOK_ENCRYPTION_KEY.
-    const noKeyEnv = w1Env({ WEBHOOK_ENCRYPTION_KEY: "", W1_RATE_LIMIT_ENABLED: "0" });
+    // HIGH-2: TOTP setup & admin alert webhook fail closed (503) without encryption keys.
+    const noKeyEnv = w1Env({
+      WEBHOOK_ENCRYPTION_KEY: "",
+      TOTP_ENCRYPTION_KEY: "",
+      W1_RATE_LIMIT_ENABLED: "0",
+    });
     const totpNoKey = await worker.fetch(
       new Request("https://placeholder-api.test/me/2fa/totp/setup", {
         method: "POST",
@@ -1328,10 +1348,53 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       cookieLogin1.headers.get("set-cookie") ?? "",
     ];
     expect(
-      loginSetCookies.some((c) => c.startsWith("kumiro_csrf=") && c.includes("Max-Age=86400")),
+      loginSetCookies.some(
+        (c) => c.startsWith("__Host-kumiro_csrf=") && c.includes("Max-Age=86400"),
+      ),
     ).toBe(true);
-    const c1 = (await cookieLogin1.json()) as { session_id: string; csrf_token: string };
-    const cookieHeader1 = `kumiro_session=${c1.session_id}; kumiro_csrf=${c1.csrf_token}`;
+    const c1 = (await cookieLogin1.json()) as { csrf_token: string };
+    const c1SessionVal = extractSetCookieVal(cookieLogin1, "__Host-kumiro_session");
+    const cookieHeader1 = `__Host-kumiro_session=${c1SessionVal}; __Host-kumiro_csrf=${c1.csrf_token}`;
+
+    // Prepare PAT before TOTP is activated via cookie so secSession remains unverified for TOTP challenge test below.
+    const secEmp = await hire(secStudio.store, secOrg.id, "placeholder-cookie-rot-agent");
+    const secRole = await env.DB.prepare(
+      `SELECT id FROM roles WHERE org_id = ? AND code = 'employee'`,
+    )
+      .bind(secOrg.id)
+      .first<{ id: string }>();
+    await secStub.adoptEmployee({
+      orgId: secOrg.id,
+      actorType: "human",
+      actorId: secOrg.createdByUserId,
+      employeeId: secEmp.id,
+    });
+    await secStub.assignRole({
+      orgId: secOrg.id,
+      actorType: "human",
+      actorId: secOrg.createdByUserId,
+      employeeId: secEmp.id,
+      roleId: secRole!.id,
+    });
+    const patIssue = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secSession.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          employee_id: secEmp.id,
+          name: "placeholder-cookie-rot-pat",
+          scopes: ["room.read"],
+          expires_in_days: 7,
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(patIssue.status).toBe(201);
+    const patIssued = (await patIssue.json()) as { id: string };
 
     // Cookie-only fallback on /me/2fa/totp/* (setup + verify) and /orgs/:orgId/tokens/:tokenId/rotate!
     const cookieTotpStatus = await worker.fetch(
@@ -1376,46 +1439,6 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ctx,
     );
     expect(cookieTotpVerify.status).toBe(200);
-
-    // Cookie-authenticated PAT token rotation (without Authorization header).
-    const secEmp = await hire(secStudio.store, secOrg.id, "placeholder-cookie-rot-agent");
-    const secRole = await env.DB.prepare(
-      `SELECT id FROM roles WHERE org_id = ? AND code = 'employee'`,
-    )
-      .bind(secOrg.id)
-      .first<{ id: string }>();
-    await secStub.adoptEmployee({
-      orgId: secOrg.id,
-      actorType: "human",
-      actorId: secOrg.createdByUserId,
-      employeeId: secEmp.id,
-    });
-    await secStub.assignRole({
-      orgId: secOrg.id,
-      actorType: "human",
-      actorId: secOrg.createdByUserId,
-      employeeId: secEmp.id,
-      roleId: secRole!.id,
-    });
-    const patIssue = await worker.fetch(
-      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${secSession.token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          employee_id: secEmp.id,
-          name: "placeholder-cookie-rot-pat",
-          scopes: ["room.read"],
-          expires_in_days: 7,
-        }),
-      }),
-      onEnv,
-      ctx,
-    );
-    expect(patIssue.status).toBe(201);
-    const patIssued = (await patIssue.json()) as { id: string };
 
     const cookieRotateNoCsrf = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/tokens/${patIssued.id}/rotate`, {
@@ -1497,7 +1520,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ctx,
     );
     expect(cookieRecoveryOk.status).toBe(200);
-    const c2 = (await cookieRecoveryOk.json()) as { session_id: string; csrf_token: string };
+    const c2SessionVal = extractSetCookieVal(cookieRecoveryOk, "__Host-kumiro_session");
 
     // Reusing the same recovery code fails 401 TOTP_INVALID.
     const cookieRecoveryReuse = await worker.fetch(
@@ -1518,7 +1541,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     const trappedLogout = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie/logout`, {
         method: "POST",
-        headers: { cookie: `kumiro_session=${c2.session_id}` },
+        headers: { cookie: `__Host-kumiro_session=${c2SessionVal}` },
       }),
       onEnv,
       ctx,
@@ -1528,9 +1551,9 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       trappedLogout.headers.getSetCookie?.() ?? [trappedLogout.headers.get("set-cookie") ?? ""]
     ).join("; ");
     expect(clearCookies).toContain(
-      "kumiro_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+      "__Host-kumiro_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
     );
-    expect(clearCookies).toContain("kumiro_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0");
+    expect(clearCookies).toContain("__Host-kumiro_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0");
 
     // Suspended org immediately denies cookie session even when membership row is active.
     await env.DB.prepare(`UPDATE organizations SET status = 'suspended' WHERE id = ?`)
@@ -1538,7 +1561,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       .run();
     const suspendedWhoami = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
-        headers: { cookie: `kumiro_session=${c2.session_id}` },
+        headers: { cookie: `__Host-kumiro_session=${c2SessionVal}` },
       }),
       onEnv,
       ctx,
@@ -1739,5 +1762,633 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     );
     expect(burstReq2.status).toBe(429);
     expect(burstReq2.headers.get("x-ratelimit-remaining")).toBe("0");
+  });
+
+  it("R14-7 blocks Bearer hum_ sessions (Email OTP, OAuth, RPC) from accessing org resources until TOTP is verified", async () => {
+    const { store, org } = await createStudio("R14-7 TOTP Gate Org");
+    await store.createRoom(org.id, { name: "R14-7 Protected Room", departmentId: null });
+    const ownerStub = organizationStub(org.id);
+    const bootstrap = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const onEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      TOTP_ENCRYPTION_KEY: "placeholder-w1-totp-encryption-key-32",
+      AUDIT_CHAIN_KEY: "placeholder-w1-audit-chain-key-32",
+      EMAIL_OTP_ENABLED: "1",
+      EMAIL_OTP_HMAC_SECRET: "placeholder-w1-email-otp-hmac-secret-32chars",
+    });
+
+    const setupRes = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/setup", {
+        method: "POST",
+        headers: { authorization: `Bearer ${bootstrap.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(setupRes.status).toBe(200);
+    const setup = (await setupRes.json()) as { secret_base32: string };
+    const baseSec = Math.floor(Date.now() / 1000);
+    const stepMinus1Code = await generateTotpCode(base32Decode(setup.secret_base32), baseSec - 30);
+
+    const enableRes = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${bootstrap.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ code: stepMinus1Code }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(enableRes.status).toBe(200);
+
+    // Link an email identity and mint a fresh Email OTP hum_ bearer session.
+    const otpEmail = "placeholder-r14-7@example.invalid";
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO email_verified_identities (email, user_id, verified_at, last_login_at)
+       VALUES (?, ?, ?, ?)`,
+    )
+      .bind(otpEmail, org.createdByUserId, nowIso, nowIso)
+      .run();
+
+    let otpCode = "";
+    setTestOtpDeliveryHook((payload) => {
+      otpCode = payload.code;
+    });
+    try {
+      const otpReq = await worker.fetch(
+        new Request("https://placeholder-api.test/auth/email-otp/request", {
+          method: "POST",
+          headers: {
+            "cf-connecting-ip": "203.0.113.147",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ email: otpEmail }),
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(otpReq.status).toBe(201);
+      const { challenge_id: challengeId } = (await otpReq.json()) as { challenge_id: string };
+
+      const otpVerify = await worker.fetch(
+        new Request("https://placeholder-api.test/auth/email-otp/verify", {
+          method: "POST",
+          headers: {
+            "cf-connecting-ip": "203.0.113.147",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            challenge_id: challengeId,
+            email: otpEmail,
+            code: otpCode,
+            workspace_id: org.id,
+          }),
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(otpVerify.status).toBe(200);
+      const otpJson = (await otpVerify.json()) as {
+        totp_required?: boolean;
+        session: { token: string };
+      };
+      expect(otpJson.totp_required).toBe(true);
+
+      // Also mint an OAuth hum_ bearer session and an RPC hum_ bearer session for the same user.
+      const oauthId = `oauth_${crypto.randomUUID().replaceAll("-", "")}`;
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO oauth_identities (id, user_id, provider, provider_subject, email, profile_name, created_at, last_login_at)
+           VALUES (?, ?, 'github', ?, ?, 'R14-7 Owner', ?, ?)`,
+        ).bind(oauthId, org.createdByUserId, `sub_${oauthId}`, otpEmail, nowIso, nowIso),
+        env.DB.prepare(
+          `INSERT INTO oauth_workspace_links (oauth_identity_id, linked_by_user_id, org_id, created_at)
+           VALUES (?, ?, ?, ?)`,
+        ).bind(oauthId, org.createdByUserId, org.id, nowIso),
+      ]);
+      const oauthIssued = await ownerStub.issueOAuthHumanSession({
+        orgId: org.id,
+        userId: org.createdByUserId,
+        oauthIdentityId: oauthId,
+        ttlSeconds: 3600,
+      });
+      const rpcIssued = await ownerStub.issueHumanSession({
+        orgId: org.id,
+        actorType: "human",
+        actorId: org.createdByUserId,
+        ttlSeconds: 3600,
+      });
+
+      // Every unverified hum_ bearer token MUST be rejected (401/403) before TOTP step completes.
+      for (const candidateBearer of [otpJson.session.token, oauthIssued.token!, rpcIssued.token!]) {
+        const bypassRooms = await worker.fetch(
+          new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+            headers: { authorization: `Bearer ${candidateBearer}` },
+          }),
+          onEnv,
+          ctx,
+        );
+        expect([401, 403]).toContain(bypassRooms.status);
+      }
+
+      // Completing TOTP verification with the Email OTP bearer unlocks access for that session.
+      const currentCode = await generateTotpCode(base32Decode(setup.secret_base32), baseSec);
+      const unlockRes = await worker.fetch(
+        new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${otpJson.session.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ code: currentCode }),
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(unlockRes.status).toBe(200);
+
+      const allowedRooms = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/rooms`, {
+          headers: { authorization: `Bearer ${otpJson.session.token}` },
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(allowedRooms.status).toBe(200);
+    } finally {
+      setTestOtpDeliveryHook(null);
+    }
+  });
+
+  it("R14-8 locks TOTP and recovery verification for 15 minutes after 5 failed attempts, blocks same-window replay, and records audit events", async () => {
+    const { org } = await createStudio("R14-8 TOTP Lockout Org");
+    const ownerStub = organizationStub(org.id);
+    const session = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const onEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      TOTP_ENCRYPTION_KEY: "placeholder-w1-totp-encryption-key-32",
+      AUDIT_CHAIN_KEY: "placeholder-w1-audit-chain-key-32",
+    });
+
+    const setupRes = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/setup", {
+        method: "POST",
+        headers: { authorization: `Bearer ${session.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(setupRes.status).toBe(200);
+    const setup = (await setupRes.json()) as {
+      secret_base32: string;
+      recovery_codes: string[];
+    };
+    const baseSec = Math.floor(Date.now() / 1000);
+    const stepMinus1Code = await generateTotpCode(base32Decode(setup.secret_base32), baseSec - 30);
+
+    const activateRes = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ code: stepMinus1Code }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(activateRes.status).toBe(200);
+
+    // Same-window replay fails and writes an audit record.
+    const replayRes = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ code: stepMinus1Code }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(replayRes.status).toBe(409);
+
+    // 5 failed attempts across TOTP + recovery codes trigger 15-minute user lockout (429).
+    const currentValidCode = await generateTotpCode(base32Decode(setup.secret_base32), baseSec);
+    const wrongDigitCode =
+      currentValidCode === "000000" || stepMinus1Code === "000000" ? "999999" : "000000";
+
+    for (let i = 0; i < 3; i += 1) {
+      const badTotp = await worker.fetch(
+        new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${session.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ code: wrongDigitCode }),
+        }),
+        onEnv,
+        ctx,
+      );
+      expect(badTotp.status).toBe(401);
+    }
+
+    const badRec4 = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ recovery_code: "ZZZZ-ZZZZ" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(badRec4.status).toBe(401);
+
+    const fifthAttempt = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/disable", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ recovery_code: "YYYY-YYYY" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(fifthAttempt.status).toBe(429);
+    expect(Number(fifthAttempt.headers.get("retry-after") ?? "0")).toBeGreaterThanOrEqual(800);
+
+    // Even valid TOTP or valid recovery code is rejected with 429 during 15-minute lockout.
+    const blockedValidTotp = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/verify", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ code: currentValidCode }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(blockedValidTotp.status).toBe(429);
+
+    const blockedValidRecovery = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/disable", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ recovery_code: setup.recovery_codes[0] }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(blockedValidRecovery.status).toBe(429);
+
+    const auditRows = await env.DB.prepare(
+      `SELECT action FROM org_immutable_audit_logs WHERE org_id = ? ORDER BY seq ASC`,
+    )
+      .bind(org.id)
+      .all<{ action: string }>();
+    const actions = (auditRows.results ?? []).map((r) => r.action);
+    expect(actions).toContain("totp.failure");
+    expect(actions).toContain("totp.lockout");
+  });
+
+  it("R14-9 stores only SHA-256 hash in human_cookie_sessions, omits session token from JSON body, and resolves by hash", async () => {
+    const { org } = await createStudio("R14-9 Hashed Cookie Org");
+    const ownerStub = organizationStub(org.id);
+    const session = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const onEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      TOTP_ENCRYPTION_KEY: "placeholder-w1-totp-encryption-key-32",
+    });
+
+    const issueRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${session.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(issueRes.status).toBe(200);
+    const body = (await issueRes.json()) as Record<string, unknown>;
+    expect(body.ok).toBe(true);
+    expect(typeof body.csrf_token).toBe("string");
+    expect("session_id" in body).toBe(false);
+    expect("token" in body).toBe(false);
+
+    const setCookies = issueRes.headers.getSetCookie?.() ?? [
+      issueRes.headers.get("set-cookie") ?? "",
+    ];
+    const match = setCookies.join("; ").match(/kumiro_session=([^;]+)/);
+    expect(match).not.toBeNull();
+    const rawCookieVal = match![1]!;
+    expect(JSON.stringify(body)).not.toContain(rawCookieVal);
+
+    const stored = await env.DB.prepare(
+      `SELECT session_id FROM human_cookie_sessions WHERE org_id = ? LIMIT 1`,
+    )
+      .bind(org.id)
+      .first<{ session_id: string }>();
+    expect(stored?.session_id).toBe(await sha256Hex(rawCookieVal));
+    expect(stored?.session_id.startsWith("cses_")).toBe(false);
+  });
+
+  it("R14-14 signs immutable audit hash chain with HMAC AUDIT_CHAIN_KEY (warning fallback when unset) and enforces audit_retention_days", async () => {
+    const { org } = await createStudio("R14-14 HMAC Audit Org");
+    const ownerStub = organizationStub(org.id);
+    const session = await ownerStub.issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const keyedEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      AUDIT_CHAIN_KEY: "placeholder-r14-audit-hmac-key-0123456789",
+    });
+
+    // Configure 30-day audit retention policy.
+    const retRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/retention`, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${session.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ message_retention_days: 30, audit_retention_days: 30 }),
+      }),
+      keyedEnv,
+      ctx,
+    );
+    expect(retRes.status).toBe(200);
+
+    // Emit an audited event under keyedEnv -> entry_hash must be HMAC-SHA256 (not plain SHA-256).
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const verifyKeyedEmpty = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/immutable-audit/verify`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${session.token}` },
+        }),
+        keyedEnv,
+        ctx,
+      );
+      expect(verifyKeyedEmpty.status).toBe(200);
+
+      // Trigger an audited privacy export under keyedEnv.
+      const expRes = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/exports`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${session.token}` },
+        }),
+        keyedEnv,
+        ctx,
+      );
+      expect(expRes.status).toBe(201);
+
+      const row = await env.DB.prepare(
+        `SELECT org_id, seq, prev_hash, entry_hash, category, action, actor_type, actor_id,
+                target_type, target_id, metadata_json, ip_hash, created_at
+         FROM org_immutable_audit_logs
+         WHERE org_id = ?
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+        .bind(org.id)
+        .first<{
+          org_id: string;
+          seq: number;
+          prev_hash: string;
+          entry_hash: string;
+          category: string;
+          action: string;
+          actor_type: string;
+          actor_id: string;
+          target_type: string | null;
+          target_id: string | null;
+          metadata_json: string;
+          ip_hash: string | null;
+          created_at: string;
+        }>();
+      expect(row).not.toBeNull();
+      const unkeyedSha = await sha256Hex(
+        JSON.stringify({
+          org_id: row!.org_id,
+          seq: row!.seq,
+          prev_hash: row!.prev_hash,
+          category: row!.category,
+          action: row!.action,
+          actor_type: row!.actor_type,
+          actor_id: row!.actor_id,
+          target_type: row!.target_type ?? null,
+          target_id: row!.target_id ?? null,
+          metadata_json: row!.metadata_json,
+          ip_hash: row!.ip_hash ?? null,
+          created_at: row!.created_at,
+        }),
+      );
+      expect(row!.entry_hash).not.toBe(unkeyedSha);
+
+      // Verifying with wrong AUDIT_CHAIN_KEY must detect mismatch (valid: false).
+      const wrongKeyVerify = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${org.id}/immutable-audit/verify`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${session.token}` },
+        }),
+        w1Env({
+          W1_RATE_LIMIT_ENABLED: "0",
+          AUDIT_CHAIN_KEY: "placeholder-wrong-audit-hmac-key-9999999",
+        }),
+        ctx,
+      );
+      expect(((await wrongKeyVerify.json()) as { valid: boolean }).valid).toBe(false);
+
+      // Missing AUDIT_CHAIN_KEY logs warning and falls back to SHA-256 on a separate org.
+      const { org: fallbackOrg } = await createStudio("R14-14 Fallback Org");
+      const fbSession = await organizationStub(fallbackOrg.id).issueHumanSession({
+        orgId: fallbackOrg.id,
+        actorType: "human",
+        actorId: fallbackOrg.createdByUserId,
+        ttlSeconds: 3600,
+      });
+      const noKeyEnv = w1Env({ W1_RATE_LIMIT_ENABLED: "0", AUDIT_CHAIN_KEY: "" });
+      warnSpy.mockClear();
+      await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${fallbackOrg.id}/privacy/exports`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${fbSession.token}` },
+        }),
+        noKeyEnv,
+        ctx,
+      );
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Retention enforcement: advance evaluation 45 days past audit_retention_days (30d) -> audit query withholds expired entries.
+      const { org: retOrg } = await createStudio("R14-14 Retention Enforce Org");
+      const retOwnerSession = await organizationStub(retOrg.id).issueHumanSession({
+        orgId: retOrg.id,
+        actorType: "human",
+        actorId: retOrg.createdByUserId,
+        ttlSeconds: 3600,
+      });
+      await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${retOrg.id}/privacy/retention`, {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${retOwnerSession.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ message_retention_days: 30, audit_retention_days: 30 }),
+        }),
+        keyedEnv,
+        ctx,
+      );
+      const oldIso = new Date(Date.now() - 45 * 86_400_000).toISOString();
+      const oldHash = await computeImmutableAuditHash(
+        {
+          org_id: retOrg.id,
+          seq: 1,
+          prev_hash: "0".repeat(64),
+          category: "auth.login",
+          action: "legacy.expired",
+          actor_type: "human",
+          actor_id: retOrg.createdByUserId,
+          target_type: null,
+          target_id: null,
+          metadata_json: "{}",
+          ip_hash: null,
+          created_at: oldIso,
+        },
+        "placeholder-r14-audit-hmac-key-0123456789",
+      );
+      await env.DB.prepare(
+        `INSERT INTO org_immutable_audit_logs (
+           id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id,
+           category, action, target_type, target_id, metadata_json, ip_hash, created_at
+         ) VALUES (?, ?, 1, ?, ?, 'human', ?, 'auth.login', 'legacy.expired', NULL, NULL, '{}', NULL, ?)`,
+      )
+        .bind(createId("evt"), retOrg.id, "0".repeat(64), oldHash, retOrg.createdByUserId, oldIso)
+        .run();
+
+      const auditListRes = await worker.fetch(
+        new Request(`https://placeholder-api.test/orgs/${retOrg.id}/immutable-audit`, {
+          headers: { authorization: `Bearer ${retOwnerSession.token}` },
+        }),
+        keyedEnv,
+        ctx,
+      );
+      expect(auditListRes.status).toBe(200);
+      const listed = (await auditListRes.json()) as {
+        events: Array<{ action: string }>;
+        chain_valid: boolean;
+      };
+      expect(listed.events.some((e) => e.action === "legacy.expired")).toBe(false);
+      expect(listed.chain_valid).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("R14-15 requires dedicated TOTP_ENCRYPTION_KEY and refuses TOTP setup when only WEBHOOK_ENCRYPTION_KEY is present", async () => {
+    const { org } = await createStudio("R14-15 Dedicated TOTP Key Org");
+    const session = await organizationStub(org.id).issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+
+    const webhookOnlyEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      WEBHOOK_ENCRYPTION_KEY: "placeholder-webhook-only-key-0123456789",
+      TOTP_ENCRYPTION_KEY: "",
+    });
+    const refused = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/setup", {
+        method: "POST",
+        headers: { authorization: `Bearer ${session.token}` },
+      }),
+      webhookOnlyEnv,
+      ctx,
+    );
+    expect(refused.status).toBe(503);
+    expect(((await refused.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "TOTP_ENCRYPTION_KEY_MISSING",
+    );
+
+    const dedicatedTotpEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      WEBHOOK_ENCRYPTION_KEY: "",
+      TOTP_ENCRYPTION_KEY: "placeholder-dedicated-totp-key-0123456789",
+    });
+    const accepted = await worker.fetch(
+      new Request("https://placeholder-api.test/me/2fa/totp/setup", {
+        method: "POST",
+        headers: { authorization: `Bearer ${session.token}` },
+      }),
+      dedicatedTotpEnv,
+      ctx,
+    );
+    expect(accepted.status).toBe(200);
+  });
+
+  it("R14-17 issues and clears cookie sessions with __Host- prefix", async () => {
+    const { org } = await createStudio("R14-17 Host Prefix Cookie Org");
+    const session = await organizationStub(org.id).issueHumanSession({
+      orgId: org.id,
+      actorType: "human",
+      actorId: org.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const onEnv = w1Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      TOTP_ENCRYPTION_KEY: "placeholder-w1-totp-encryption-key-32",
+    });
+
+    const issueRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${session.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(issueRes.status).toBe(200);
+    const setCookies = issueRes.headers.getSetCookie?.() ?? [
+      issueRes.headers.get("set-cookie") ?? "",
+    ];
+    expect(setCookies.some((c) => c.startsWith("__Host-kumiro_session="))).toBe(true);
+    expect(setCookies.some((c) => c.startsWith("__Host-kumiro_csrf="))).toBe(true);
   });
 });

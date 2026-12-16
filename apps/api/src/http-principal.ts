@@ -1,8 +1,10 @@
 import { isId, sameSecret, sha256Hex } from "@ai-company/domain";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
 
-export const COOKIE_SESSION_NAME = "kumiro_session";
-export const CSRF_COOKIE_NAME = "kumiro_csrf";
+export const COOKIE_SESSION_NAME = "__Host-kumiro_session";
+export const CSRF_COOKIE_NAME = "__Host-kumiro_csrf";
+const LEGACY_COOKIE_SESSION_NAME = "kumiro_session";
+const LEGACY_CSRF_COOKIE_NAME = "kumiro_csrf";
 export const COOKIE_SESSION_MAX_AGE_MS = 86_400 * 1000;
 
 function extractCookieValue(cookieHeader: string | null | undefined, name: string): string | null {
@@ -23,22 +25,28 @@ function extractCookieValue(cookieHeader: string | null | undefined, name: strin
   return null;
 }
 
-/** Extracts the kumiro_session value from a Cookie header. */
+/** Extracts the __Host-kumiro_session (or legacy kumiro_session) value from a Cookie header. */
 export function extractCookieSessionToken(cookieHeader: string | null | undefined): string | null {
-  return extractCookieValue(cookieHeader, COOKIE_SESSION_NAME);
+  return (
+    extractCookieValue(cookieHeader, COOKIE_SESSION_NAME) ??
+    extractCookieValue(cookieHeader, LEGACY_COOKIE_SESSION_NAME)
+  );
 }
 
-/** Extracts the kumiro_csrf value from a Cookie header. */
+/** Extracts the __Host-kumiro_csrf (or legacy kumiro_csrf) value from a Cookie header. */
 export function extractCsrfCookieToken(cookieHeader: string | null | undefined): string | null {
-  return extractCookieValue(cookieHeader, CSRF_COOKIE_NAME);
+  return (
+    extractCookieValue(cookieHeader, CSRF_COOKIE_NAME) ??
+    extractCookieValue(cookieHeader, LEGACY_CSRF_COOKIE_NAME)
+  );
 }
 
-/** Performs constant-time double-submit CSRF verification comparing kumiro_csrf cookie and header. */
+/** Performs constant-time double-submit CSRF verification comparing CSRF cookie and header. */
 export function verifyDoubleSubmitCsrf(
   cookieHeader: string | null | undefined,
   headerToken: string | null | undefined,
 ): boolean {
-  const cookieCsrf = extractCookieValue(cookieHeader, CSRF_COOKIE_NAME);
+  const cookieCsrf = extractCsrfCookieToken(cookieHeader);
   const supplied = typeof headerToken === "string" ? headerToken.trim() : "";
   if (!cookieCsrf || !supplied) {
     return false;
@@ -50,6 +58,7 @@ export interface HttpCookieContext {
   cookieHeader?: string;
   method?: string;
   csrfHeader?: string;
+  allowTotpPending?: boolean;
 }
 
 /** Verifies an HttpOnly kumiro_session cookie and (on mutating methods) double-submit CSRF + csrf_token_hash. */
@@ -70,13 +79,14 @@ export async function resolveHumanCookieSession(
   if (!sessionToken || !env?.DB) {
     return { decision: "DENY", reason: "SESSION_INVALID", actorType: null, actorId: null };
   }
+  const sessionTokenHash = await sha256Hex(sessionToken);
   const row = await env.DB.prepare(
     `SELECT session_id, org_id, user_id, csrf_token_hash, created_at, revoked_at
      FROM human_cookie_sessions
      WHERE session_id = ? AND org_id = ?
      LIMIT 1`,
   )
-    .bind(sessionToken, orgId)
+    .bind(sessionTokenHash, orgId)
     .first<{
       session_id: string;
       org_id: string;
@@ -166,6 +176,7 @@ export async function resolveHttpPrincipal(
     const verified = await env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
       orgId,
       token,
+      allowTotpPending: cookieCtx?.allowTotpPending === true,
     });
     return {
       decision: verified.decision,
