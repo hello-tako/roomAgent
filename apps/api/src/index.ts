@@ -690,18 +690,36 @@ registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
 // W2/W3/W5 own specific `/v1/*` routes outside V7_GATEWAY_ENABLED.
+function isW5PublicApiV1Path(path: string): boolean {
+  return (
+    path === "/v1/openapi.json" ||
+    path === "/v1/status" ||
+    path === "/v1/me" ||
+    path === "/v1/rooms" ||
+    /^\/v1\/rooms\/[^/]+\/messages$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
+    path === "/v1/webhooks" ||
+    path.startsWith("/v1/webhooks/")
+  );
+}
+
 function isUltraOwnedV1Path(path: string, env: Env): boolean {
   return (
     path.startsWith("/v1/approvals/callbacks/") ||
     path.startsWith("/v1/shares/") ||
     /^\/v1\/rooms\/[^/]+\/a2a$/.test(path) ||
     path.startsWith("/v1/connectors/") ||
-    path === "/v1/status" ||
-    path === "/v1/webhooks" ||
-    path.startsWith("/v1/webhooks/") ||
-    /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
-    (path === "/v1/openapi.json" && isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED"))
+    (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") && isW5PublicApiV1Path(path))
   );
+}
+
+for (const tokenPattern of ["/orgs/:orgId/tokens", "/orgs/:orgId/tokens/*"]) {
+  app.use(tokenPattern, async (c, next) => {
+    if (isV7GatewayEnabled(c.env) || isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      return next();
+    }
+    return requireV7Gateway(c, next);
+  });
 }
 
 for (const pattern of [
@@ -709,8 +727,6 @@ for (const pattern of [
   "/.well-known/oauth-authorization-server",
   "/oauth/mcp/*",
   "/acp/*",
-  "/orgs/:orgId/tokens",
-  "/orgs/:orgId/tokens/*",
   "/orgs/:orgId/webhooks",
   "/orgs/:orgId/webhooks/*",
   "/orgs/:orgId/inbound-hooks",

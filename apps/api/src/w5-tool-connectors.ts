@@ -2,6 +2,7 @@ import { sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { randomHex } from "./gateway-auth";
+import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
@@ -88,8 +89,8 @@ const upsertToolConnectorSchema = z.object({
   provider: z.enum(W5_TOOL_PROVIDERS),
   mode: z.enum(W5_TOOL_MODES).optional(),
   target_ref: z.string().trim().min(1).max(2048),
-  secret: z.string().trim().min(8).max(4096).optional(),
-  signing_secret: z.string().trim().min(8).max(4096).optional(),
+  secret: z.string().trim().max(4096).optional(),
+  signing_secret: z.string().trim().max(4096).optional(),
   config: z.record(z.unknown()).optional().default({}),
   status: z.enum(["active", "paused"]).optional().default("active"),
 });
@@ -144,6 +145,41 @@ async function decryptSecretStrict(env: Env, stored: string): Promise<string> {
   return revealSigningSecret(env, stored);
 }
 
+async function readBoundedUtf8Body(req: Request, maxBytes: number): Promise<string | null> {
+  const rawCl = req.headers.get("content-length");
+  if (rawCl !== null && rawCl.trim() !== "") {
+    const declared = Number(rawCl);
+    if (!Number.isFinite(declared) || declared < 0 || declared > maxBytes) {
+      return null;
+    }
+  }
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const decoded = new TextDecoder().decode(merged);
+  if (new TextEncoder().encode(decoded).byteLength > maxBytes) {
+    return null;
+  }
+  return decoded;
+}
+
 function maskSecretHint(secret: string): string {
   const trimmed = secret.trim();
   return trimmed.length >= 8 ? `****${trimmed.slice(-4)}` : "****";
@@ -188,14 +224,29 @@ function serializeToolConnector(row: ToolConnectorRow, reqUrl: string) {
   };
 }
 
-function looksLikeUrl(value: string): boolean {
-  const trimmed = value.trim().toLowerCase();
-  return (
-    trimmed.includes("://") ||
-    trimmed.startsWith("localhost") ||
-    /^\d{1,3}(\.\d{1,3}){3}([:/]|$)/.test(trimmed) ||
-    trimmed.startsWith("[")
-  );
+const GITHUB_REPO_REF_RE = /^(?!\.\.?(?:\/|$))[A-Za-z0-9_.-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/;
+const SAAS_SAFE_REF_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
+
+function isValidSaasTargetRef(provider: W5ToolProvider, rawRef: string): boolean {
+  const ref = rawRef.trim();
+  if (!ref || ref.length > 128) return false;
+  if (
+    ref.includes("://") ||
+    ref.includes("?") ||
+    ref.includes("#") ||
+    ref.includes("@") ||
+    ref.includes("\\")
+  ) {
+    return false;
+  }
+  const segments = ref.split("/");
+  if (segments.some((s) => s.length === 0 || s === "." || s === "..")) {
+    return false;
+  }
+  if (provider === "github") {
+    return segments.length === 2 && GITHUB_REPO_REF_RE.test(ref);
+  }
+  return SAAS_SAFE_REF_RE.test(ref);
 }
 
 async function validateToolUrls(
@@ -204,15 +255,29 @@ async function validateToolUrls(
   config: Record<string, unknown>,
   dnsFetcher: typeof fetch,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (WEBHOOK_PROVIDERS.has(provider) || looksLikeUrl(targetRef)) {
+  if (WEBHOOK_PROVIDERS.has(provider)) {
     const check = await resolveAndAssertSafeWebhookUrl(targetRef, dnsFetcher);
     if (!check.ok) return { ok: false, reason: check.reason };
-  } else if (provider === "github") {
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetRef.trim())) {
+    for (const key of ["outbound_url", "callback_url", "webhook_url", "api_url"] as const) {
+      const val = config[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        const cfgCheck = await resolveAndAssertSafeWebhookUrl(val.trim(), dnsFetcher);
+        if (!cfgCheck.ok) return { ok: false, reason: cfgCheck.reason };
+      }
+    }
+    return { ok: true };
+  }
+
+  if (!isValidSaasTargetRef(provider, targetRef)) {
+    return { ok: false, reason: "INVALID_TARGET_REF" };
+  }
+  for (const forbiddenKey of ["outbound_url", "api_url"] as const) {
+    const val = config[forbiddenKey];
+    if (typeof val === "string" && val.trim().length > 0) {
       return { ok: false, reason: "INVALID_TARGET_REF" };
     }
   }
-  for (const key of ["outbound_url", "callback_url", "webhook_url", "api_url"] as const) {
+  for (const key of ["callback_url", "webhook_url"] as const) {
     const val = config[key];
     if (typeof val === "string" && val.trim().length > 0) {
       const check = await resolveAndAssertSafeWebhookUrl(val.trim(), dnsFetcher);
@@ -226,45 +291,49 @@ function defaultProviderSyncTarget(
   connector: ToolConnectorRow,
   secret: string,
   direction: "inbound" | "outbound",
-): { url: string; method: "GET" | "POST"; headers: Record<string, string> } {
-  const cfg = parseJsonObject(connector.config_json);
-  const configuredUrl =
-    typeof cfg.outbound_url === "string" && cfg.outbound_url.trim()
-      ? cfg.outbound_url.trim()
-      : typeof cfg.api_url === "string" && cfg.api_url.trim()
-        ? cfg.api_url.trim()
-        : null;
-
+): { url: string | null; method: "GET" | "POST"; headers: Record<string, string> } {
   const ref = connector.target_ref.trim();
-  const isRefUrl = /^https?:\/\//i.test(ref);
-  let url = configuredUrl ?? (isRefUrl ? ref : "");
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const method: "GET" | "POST" =
+    direction === "inbound" && connector.provider !== "linear" ? "GET" : "POST";
 
-  if (!url) {
-    const encoded = encodeURIComponent(ref);
-    if (connector.provider === "github") {
-      const parts = ref.split("/");
-      url =
-        parts.length === 2
-          ? `https://api.github.com/repos/${encodeURIComponent(parts[0]!)}/${encodeURIComponent(parts[1]!)}`
-          : `https://api.github.com/repos/${encoded}`;
-    } else if (connector.provider === "gitlab") {
-      url = `https://gitlab.com/api/v4/projects/${encoded}`;
-    } else if (connector.provider === "linear") {
-      url = "https://api.linear.app/graphql";
-    } else if (connector.provider === "jira") {
-      url = `https://api.atlassian.com/ex/jira/${encoded}/rest/api/3/issue`;
-    } else if (connector.provider === "notion") {
-      url = `https://api.notion.com/v1/pages/${encoded}`;
-    } else if (connector.provider === "gdrive") {
-      url = `https://www.googleapis.com/drive/v3/files/${encoded}`;
-    } else if (connector.provider === "figma") {
-      url = `https://api.figma.com/v1/files/${encoded}`;
-    } else {
-      url = ref;
-    }
+  if (WEBHOOK_PROVIDERS.has(connector.provider)) {
+    const cfg = parseJsonObject(connector.config_json);
+    const configuredUrl =
+      typeof cfg.outbound_url === "string" && cfg.outbound_url.trim()
+        ? cfg.outbound_url.trim()
+        : null;
+    return {
+      url: configuredUrl ?? ref,
+      method,
+      headers,
+    };
   }
 
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (!isValidSaasTargetRef(connector.provider, ref)) {
+    return { url: null, method, headers };
+  }
+
+  const encoded = encodeURIComponent(ref);
+  let url: string;
+  if (connector.provider === "github") {
+    const [owner, repo] = ref.split("/");
+    url = `https://api.github.com/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(repo!)}`;
+  } else if (connector.provider === "gitlab") {
+    url = `https://gitlab.com/api/v4/projects/${encoded}`;
+  } else if (connector.provider === "linear") {
+    url = "https://api.linear.app/graphql";
+  } else if (connector.provider === "jira") {
+    url = `https://api.atlassian.com/ex/jira/${encoded}/rest/api/3/issue`;
+  } else if (connector.provider === "notion") {
+    url = `https://api.notion.com/v1/pages/${encoded}`;
+  } else if (connector.provider === "gdrive") {
+    url = `https://www.googleapis.com/drive/v3/files/${encoded}`;
+  } else {
+    // figma
+    url = `https://api.figma.com/v1/files/${encoded}`;
+  }
+
   if (connector.provider === "figma") {
     headers["x-figma-token"] = secret;
   } else if (connector.provider === "gitlab") {
@@ -272,12 +341,10 @@ function defaultProviderSyncTarget(
   } else if (connector.provider === "notion") {
     headers.authorization = `Bearer ${secret}`;
     headers["notion-version"] = "2022-06-28";
-  } else if (!WEBHOOK_PROVIDERS.has(connector.provider)) {
+  } else {
     headers.authorization = `Bearer ${secret}`;
   }
 
-  const method: "GET" | "POST" =
-    direction === "inbound" && connector.provider !== "linear" ? "GET" : "POST";
   return { url, method, headers };
 }
 
@@ -325,47 +392,151 @@ async function verifySha256Sig(
   return timingSafeEqualHex(expected, digest);
 }
 
+async function verifyStructuredV1Sig(
+  secret: string,
+  sigHeader: string | undefined,
+  rawBody: string,
+): Promise<boolean> {
+  const raw = (sigHeader ?? "").trim();
+  if (!raw.includes("t=") || !raw.includes("v1=")) return false;
+  let tsVal = "";
+  const v1Candidates: string[] = [];
+  for (const part of raw.split(",")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const k = part.slice(0, eqIdx).trim().toLowerCase();
+    const v = part.slice(eqIdx + 1).trim();
+    if (k === "t" && !tsVal) {
+      tsVal = v;
+    } else if (k === "v1" && /^[0-9a-f]{64}$/i.test(v)) {
+      v1Candidates.push(v.toLowerCase());
+    }
+  }
+  if (!isFreshUnixSeconds(tsVal) || v1Candidates.length === 0) return false;
+  const expectedDot = await hmacSha256Hex(secret, `${tsVal}.${rawBody}`);
+  for (const candidate of v1Candidates) {
+    if (timingSafeEqualHex(expectedDot, candidate)) return true;
+  }
+  return false;
+}
+
+async function verifyRawOrPrefixedHexSig(
+  secret: string,
+  sigHeader: string | undefined,
+  message: string,
+  allowedPrefixes: readonly string[],
+  allowBareHex: boolean,
+): Promise<boolean> {
+  const sig = (sigHeader ?? "").trim().toLowerCase();
+  if (!sig) return false;
+  let digest = "";
+  for (const prefix of allowedPrefixes) {
+    if (sig.startsWith(prefix)) {
+      digest = sig.slice(prefix.length);
+      break;
+    }
+  }
+  if (!digest && allowBareHex) {
+    digest = sig;
+  }
+  if (!/^[0-9a-f]{64}$/.test(digest)) return false;
+  const expected = await hmacSha256Hex(secret, message);
+  return timingSafeEqualHex(expected, digest);
+}
+
 async function verifyInboundToolSignature(
   provider: W5ToolProvider,
   secret: string,
   c: Ctx,
   rawBody: string,
 ): Promise<{ valid: boolean; replayScope: "timestamped" | "body_bound" }> {
-  const kumiroSig = c.req.header("x-kumiro-signature");
-  const kumiroTs = c.req.header("x-kumiro-timestamp");
+  const kumiroSig = c.req.header("x-kumiro-signature")?.trim() || undefined;
+  const kumiroTs =
+    c.req.header("x-kumiro-timestamp")?.trim() ||
+    c.req.header("x-webhook-timestamp")?.trim() ||
+    undefined;
+
+  const verifyKumiroFallback = async (): Promise<{
+    valid: boolean;
+    replayScope: "timestamped";
+  }> => {
+    if (kumiroSig && kumiroSig.includes("t=") && kumiroSig.includes("v1=")) {
+      return {
+        valid: await verifyStructuredV1Sig(secret, kumiroSig, rawBody),
+        replayScope: "timestamped",
+      };
+    }
+    return {
+      valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
+      replayScope: "timestamped",
+    };
+  };
 
   if (provider === "github") {
-    const ghSig = c.req.header("x-hub-signature-256");
+    const ghSig = c.req.header("x-hub-signature-256")?.trim() || "";
     if (ghSig) {
       return {
         valid: await verifySha256Sig(secret, ghSig, rawBody, undefined, false),
         replayScope: "body_bound",
       };
     }
-    return {
-      valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
-      replayScope: "timestamped",
-    };
+    return verifyKumiroFallback();
   }
 
   if (provider === "gitlab") {
-    const glToken = (c.req.header("x-gitlab-token") ?? "").trim();
+    const glToken = c.req.header("x-gitlab-token")?.trim() || "";
     if (glToken) {
       return {
         valid: await constantTimeEqualUtf8(glToken, secret),
         replayScope: "body_bound",
       };
     }
-    return {
-      valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
-      replayScope: "timestamped",
-    };
+    return verifyKumiroFallback();
   }
 
-  return {
-    valid: await verifySha256Sig(secret, kumiroSig, rawBody, kumiroTs, true),
-    replayScope: "timestamped",
-  };
+  if (provider === "linear") {
+    const linearSig = c.req.header("linear-signature")?.trim() || "";
+    if (linearSig) {
+      return {
+        valid: await verifyRawOrPrefixedHexSig(secret, linearSig, rawBody, ["sha256="], true),
+        replayScope: "body_bound",
+      };
+    }
+    return verifyKumiroFallback();
+  }
+
+  if (provider === "notion") {
+    const notionSig = c.req.header("x-notion-signature")?.trim() || "";
+    if (notionSig) {
+      const notionTs = c.req.header("x-notion-request-timestamp")?.trim() || "";
+      if (notionTs) {
+        if (!isFreshUnixSeconds(notionTs)) {
+          return { valid: false, replayScope: "timestamped" };
+        }
+        const okTs = await verifyRawOrPrefixedHexSig(
+          secret,
+          notionSig,
+          `v0:${notionTs}:${rawBody}`,
+          ["v0=", "sha256="],
+          true,
+        );
+        if (okTs) return { valid: true, replayScope: "timestamped" };
+      }
+      return {
+        valid: await verifyRawOrPrefixedHexSig(
+          secret,
+          notionSig,
+          rawBody,
+          ["v0=", "sha256="],
+          true,
+        ),
+        replayScope: "body_bound",
+      };
+    }
+    return verifyKumiroFallback();
+  }
+
+  return verifyKumiroFallback();
 }
 
 function summarizePayload(
@@ -478,15 +649,28 @@ export function registerW5ToolConnectorRoutes(
       );
     }
 
-    const rawSecret = input.secret ?? input.signing_secret ?? "";
-    if (rawSecret.length < 8) {
+    if (
+      (input.secret !== undefined && input.secret.length > 0 && input.secret.length < 8) ||
+      (input.signing_secret !== undefined &&
+        input.signing_secret.length > 0 &&
+        input.signing_secret.length < 8)
+    ) {
       return jsonError(
         c,
         400,
         "INVALID_INPUT",
-        "secret (or signing_secret) of at least 8 characters is required.",
+        "secret (or signing_secret) must be at least 8 characters when provided.",
       );
     }
+
+    const providedSecret =
+      input.secret && input.secret.length > 0
+        ? input.secret
+        : input.signing_secret && input.signing_secret.length > 0
+          ? input.signing_secret
+          : "";
+    const autoGenerated = providedSecret.length === 0 ? `whsec_${randomHex(24)}` : undefined;
+    const rawSecret = autoGenerated ?? providedSecret;
 
     const urlCheck = await validateToolUrls(
       input.provider,
@@ -495,7 +679,14 @@ export function registerW5ToolConnectorRoutes(
       getDnsFetcher(),
     );
     if (!urlCheck.ok) {
-      return jsonError(c, 400, urlCheck.reason, "Target URL was rejected by SSRF security policy.");
+      return jsonError(
+        c,
+        400,
+        urlCheck.reason,
+        urlCheck.reason === "INVALID_TARGET_REF"
+          ? "Invalid target_ref or forbidden URL override for provider."
+          : "Target URL was rejected by SSRF security policy.",
+      );
     }
 
     let secretEnc: string;
@@ -564,7 +755,13 @@ export function registerW5ToolConnectorRoutes(
     });
 
     c.header("cache-control", "no-store");
-    return c.json({ connector: serializeToolConnector(connector, c.req.url) }, 201);
+    return c.json(
+      {
+        connector: serializeToolConnector(connector, c.req.url),
+        ...(autoGenerated ? { generated_secret: autoGenerated } : {}),
+      },
+      201,
+    );
   });
 
   app.delete("/orgs/:orgId/rooms/:roomId/tool-connectors/:connectorId", async (c) => {
@@ -690,6 +887,13 @@ export function registerW5ToolConnectorRoutes(
       }
     }
 
+    const hasCustomOutbound =
+      typeof input.outbound_url === "string" && input.outbound_url.trim().length > 0;
+    if (hasCustomOutbound) {
+      const mgr = await requireHumanRoomManager(c);
+      if (mgr instanceof Response) return mgr;
+    }
+
     let plainSecret: string;
     try {
       plainSecret = await decryptSecretStrict(c.env, connector.secret_enc);
@@ -705,21 +909,16 @@ export function registerW5ToolConnectorRoutes(
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
 
-    if (input.outbound_url && actor.actorType !== "human") {
+    const plan = defaultProviderSyncTarget(connector, plainSecret, direction);
+    const targetUrl = hasCustomOutbound ? input.outbound_url! : plan.url;
+    if (!targetUrl) {
       return jsonError(
         c,
-        403,
-        "FORBIDDEN",
-        "Only human room members can override outbound_url on sync.",
+        400,
+        "INVALID_TARGET_REF",
+        "Connector target_ref is invalid for this provider.",
       );
     }
-
-    const plan = defaultProviderSyncTarget(connector, plainSecret, direction);
-    const hasCustomOutbound =
-      typeof input.outbound_url === "string" &&
-      input.outbound_url.trim().length > 0 &&
-      input.outbound_url !== plan.url;
-    const targetUrl = input.outbound_url ?? plan.url;
 
     const urlCheck = await resolveAndAssertSafeWebhookUrl(targetUrl, getDnsFetcher());
     if (!urlCheck.ok) {
@@ -731,18 +930,10 @@ export function registerW5ToolConnectorRoutes(
       );
     }
 
-    // Never forward provider API credentials to a caller-supplied outbound_url override.
-    const sameOriginAsCanonical = (() => {
-      try {
-        return new URL(urlCheck.url.toString()).origin === new URL(plan.url).origin;
-      } catch {
-        return false;
-      }
-    })();
-    const syncHeaders: Record<string, string> =
-      hasCustomOutbound && !sameOriginAsCanonical
-        ? { "content-type": "application/json" }
-        : { ...plan.headers };
+    // Never forward provider API credentials to ANY caller-supplied outbound_url override.
+    const syncHeaders: Record<string, string> = hasCustomOutbound
+      ? { "content-type": "application/json" }
+      : { ...plan.headers };
 
     const eventType =
       input.event_type ?? (direction === "inbound" ? "tool.read_sync" : "tool.outbound_sync");
@@ -764,8 +955,8 @@ export function registerW5ToolConnectorRoutes(
 
     const sigHex =
       requestBody !== undefined
-        ? await hmacSha256Hex(plainSecret, `${tsSec}:${requestBody}`)
-        : await hmacSha256Hex(plainSecret, `${tsSec}:GET:${urlCheck.url.pathname}`);
+        ? await hmacSha256Hex(plainSecret, `outbound:${tsSec}:${requestBody}`)
+        : await hmacSha256Hex(plainSecret, `outbound:${tsSec}:GET:${urlCheck.url.pathname}`);
 
     let httpStatus: number | null = null;
     let ok: boolean;
@@ -786,6 +977,7 @@ export function registerW5ToolConnectorRoutes(
             ...syncHeaders,
             "x-kumiro-timestamp": String(tsSec),
             "x-kumiro-delivery-id": externalDeliveryId,
+            "x-kumiro-outbound-signature": `sha256=${sigHex}`,
             "x-kumiro-signature": `sha256=${sigHex}`,
           },
           ...(requestBody !== undefined ? { body: requestBody } : {}),
@@ -942,20 +1134,31 @@ export function registerW5ToolConnectorRoutes(
     const provider = providerParam as W5ToolProvider;
 
     const connector = await c.env.DB.prepare(
-      `SELECT * FROM w5_tool_connectors WHERE id = ? AND provider = ? LIMIT 1`,
+      `SELECT tc.*, o.status AS org_status, r.status AS room_status
+       FROM w5_tool_connectors tc
+       JOIN organizations o ON o.id = tc.org_id
+       JOIN rooms r ON r.org_id = tc.org_id AND r.id = tc.room_id
+       WHERE tc.id = ? AND tc.provider = ?
+       LIMIT 1`,
     )
       .bind(connectorId, provider)
-      .first<ToolConnectorRow>();
+      .first<ToolConnectorRow & { org_status: string; room_status: string }>();
 
-    if (!connector) {
+    if (!connector || connector.org_status !== "active" || connector.room_status !== "active") {
       return jsonError(c, 404, "NOT_FOUND", "Tool connector was not found.");
     }
+
+    const orgControls = await controls(c.env.DB, connector.org_id);
+    if (orgControls.locked) {
+      return jsonError(c, 403, "ORG_LOCKED", "Organization is locked.");
+    }
+
     if (connector.status !== "active") {
       return jsonError(c, 409, "CONNECTOR_PAUSED", "Tool connector is paused.");
     }
 
-    const rawBody = await c.req.text();
-    if (rawBody.length > MAX_INBOUND_BYTES) {
+    const rawBody = await readBoundedUtf8Body(c.req.raw, MAX_INBOUND_BYTES);
+    if (rawBody === null) {
       return jsonError(c, 413, "PAYLOAD_TOO_LARGE", "Inbound payload exceeds 64 KiB limit.");
     }
 

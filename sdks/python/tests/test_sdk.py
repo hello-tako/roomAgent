@@ -18,6 +18,7 @@ from kumiro_sdk import (  # noqa: E402
     TransportResponse,
     verify_webhook_signature,
 )
+from kumiro_sdk.client import verify_connector_signature  # noqa: E402
 
 TEST_BASE_URL = "https://api.kumiro.example"
 TEST_TOKEN = "placeholder-kmr-bot-token"
@@ -53,7 +54,13 @@ class KumiroPythonSdkTests(unittest.TestCase):
                     {"content-type": "application/json"},
                     json.dumps({"rooms": [{"id": "room_1", "name": "General"}]}).encode(),
                 )
-            if url.endswith("/v1/rooms/room_1/messages"):
+            if url.endswith("/v1/rooms/room_1/messages?limit=15&after_seq=3") and method == "GET":
+                return TransportResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps({"room_id": "room_1", "events": [{"seq": 4, "event_id": "evt_4"}]}).encode(),
+                )
+            if url.endswith("/v1/rooms/room_1/messages") and method == "POST":
                 return TransportResponse(
                     201,
                     {"content-type": "application/json"},
@@ -83,6 +90,8 @@ class KumiroPythonSdkTests(unittest.TestCase):
                     {"content-type": "application/json"},
                     json.dumps({"webhook": {"id": "whk_1"}, "signing_secret": "placeholder-secret"}).encode(),
                 )
+            if url.endswith("/v1/webhooks/whk_204") and method == "DELETE":
+                return TransportResponse(204, {}, b"   ")
             return TransportResponse(404, {"content-type": "application/json"}, b'{"error":{"code":"NOT_FOUND"}}')
 
         client = KumiroClient(
@@ -95,7 +104,8 @@ class KumiroPythonSdkTests(unittest.TestCase):
         self.assertTrue(client.get_status()["ok"])
         self.assertEqual(client.get_me()["actor_id"], "emp_1")
         self.assertEqual(len(client.list_rooms()["rooms"]), 1)
-        self.assertEqual(client.create_message("room_1", "Hi team", idempotency_key="idem-1")["seq"], 7)
+        self.assertEqual(client.list_room_messages("room_1", limit=15, after_seq=3)["events"][0]["seq"], 4)
+        self.assertEqual(client.create_message("room_1", "Hi team", idempotency_key="placeholder-idem-1")["seq"], 7)
         self.assertEqual(client.list_tasks("room_1", state="OPEN")["tasks"][0]["id"], "task_1")
         self.assertEqual(client.create_task("room_1", "Build", "Ship Python SDK")["task_id"], "task_2")
         self.assertEqual(client.list_webhooks()["webhooks"], [])
@@ -103,11 +113,15 @@ class KumiroPythonSdkTests(unittest.TestCase):
             client.create_webhook("Hook", "https://hooks.kumiro.example/in")["webhook"]["id"],
             "whk_1",
         )
+        self.assertEqual(client.delete_webhook("whk_204"), {})
 
         for _method, _url, headers, _body in recorded:
             self.assertEqual(headers.get("Authorization"), f"Bearer {TEST_TOKEN}")
 
-    def test_retry_on_429_and_503_and_typed_error(self) -> None:
+        task_post = next(item for item in recorded if item[0] == "POST" and item[1].endswith("/tasks"))
+        self.assertTrue(bool(task_post[2].get("X-Idempotency-Key")))
+
+    def test_retry_on_429_and_503_idempotency_and_typed_error(self) -> None:
         attempts = 0
         sleeps: List[float] = []
 
@@ -139,13 +153,69 @@ class KumiroPythonSdkTests(unittest.TestCase):
         self.assertEqual(attempts, 3)
         self.assertEqual(sleeps, [0.1])
 
+        # Auto-generated X-Idempotency-Key on create_message is preserved across retries
+        seen_idem: List[str] = []
+        msg_attempts = 0
+
+        def msg_transport(
+            _method: str,
+            _url: str,
+            headers: Dict[str, str],
+            _body: Optional[bytes],
+            _timeout: float,
+        ) -> TransportResponse:
+            nonlocal msg_attempts
+            msg_attempts += 1
+            seen_idem.append(headers.get("X-Idempotency-Key", ""))
+            if msg_attempts == 1:
+                return TransportResponse(503, {}, b'{"error":{"code":"BUSY","message":"Retry"}}')
+            return TransportResponse(201, {}, b'{"room_id":"room_1","seq":11,"event_id":"evt_11","duplicate":false}')
+
+        msg_client = KumiroClient(
+            TEST_BASE_URL,
+            TEST_TOKEN,
+            max_retries=2,
+            retry_base_delay=0.0,
+            transport=msg_transport,
+            sleep=lambda _s: None,
+        )
+        self.assertEqual(msg_client.create_message("room_1", "Idempotent retry")["seq"], 11)
+        self.assertEqual(len(seen_idem), 2)
+        self.assertTrue(bool(seen_idem[0]))
+        self.assertEqual(seen_idem[0], seen_idem[1])
+
+        # Non-idempotent POSTs (create_webhook, test_webhook) must never retry on 503/429
+        non_idem_calls = 0
+
+        def non_idem_transport(*_args) -> TransportResponse:
+            nonlocal non_idem_calls
+            non_idem_calls += 1
+            return TransportResponse(503, {"content-type": "text/plain"}, b'{"error":{"code":"BUSY","message":"Down"}}')
+
+        no_retry_post_client = KumiroClient(
+            TEST_BASE_URL,
+            TEST_TOKEN,
+            max_retries=3,
+            transport=non_idem_transport,
+            sleep=lambda _s: None,
+        )
+        with self.assertRaises(KumiroApiError) as hook_err:
+            no_retry_post_client.create_webhook("H", "https://hooks.kumiro.example/a")
+        self.assertEqual(hook_err.exception.status, 503)
+        self.assertEqual(hook_err.exception.code, "BUSY")
+        self.assertEqual(non_idem_calls, 1)
+
+        with self.assertRaises(KumiroApiError):
+            no_retry_post_client.test_webhook("whk_1")
+        self.assertEqual(non_idem_calls, 2)
+
         failing_client = KumiroClient(
             TEST_BASE_URL,
             TEST_TOKEN,
             max_retries=2,
             transport=lambda *_args: TransportResponse(
                 403,
-                {"content-type": "application/json"},
+                {"content-type": "text/plain"},
                 json.dumps(
                     {
                         "error": {
@@ -164,7 +234,7 @@ class KumiroPythonSdkTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "insufficient_scope")
         self.assertEqual(ctx.exception.request_id, "req_py_1")
 
-    def test_verify_webhook_signature(self) -> None:
+    def test_verify_webhook_and_connector_signatures(self) -> None:
         secret = "placeholder-python-webhook-secret"
         raw_body = '{"id":"evt_1","type":"webhook.test"}'
         now = 1_765_000_000
@@ -184,6 +254,80 @@ class KumiroPythonSdkTests(unittest.TestCase):
         # Non-ASCII Unicode digits (like superscript ²) must fail cleanly with False, not ValueError.
         self.assertFalse(
             verify_webhook_signature(secret, f"t={'²' * 10},v1={mac}", raw_body, now_seconds=now)
+        )
+        # NaN, Infinity, and negative replay windows must fail closed.
+        self.assertFalse(
+            verify_webhook_signature(secret, header, raw_body, now_seconds=float("nan"))  # type: ignore[arg-type]
+        )
+        self.assertFalse(
+            verify_webhook_signature(secret, header, raw_body, now_seconds=now, tolerance_seconds=float("nan"))  # type: ignore[arg-type]
+        )
+        self.assertFalse(
+            verify_webhook_signature(secret, header, raw_body, now_seconds=now, tolerance_seconds=float("inf"))  # type: ignore[arg-type]
+        )
+        self.assertFalse(
+            verify_webhook_signature(secret, header, raw_body, now_seconds=now, tolerance_seconds=-1)
+        )
+
+        # Connector outbound signatures (sha256=<hex> + X-Kumiro-Timestamp)
+        connector_secret = "placeholder-python-connector-secret"
+        connector_body = '{"connector_id":"w5td_1","text":"outbound"}'
+        colon_mac = hmac.new(
+            connector_secret.encode("utf-8"),
+            f"{now}:{connector_body}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        prefixed_mac = hmac.new(
+            connector_secret.encode("utf-8"),
+            f"outbound:{now}:{connector_body}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        self.assertTrue(
+            verify_connector_signature(
+                connector_secret,
+                f"sha256={colon_mac}",
+                str(now),
+                connector_body,
+                now_seconds=now,
+            )
+        )
+        self.assertTrue(
+            verify_connector_signature(
+                connector_secret,
+                f"sha256={prefixed_mac}",
+                str(now),
+                connector_body,
+                now_seconds=now,
+            )
+        )
+        self.assertTrue(
+            verify_webhook_signature(
+                connector_secret,
+                f"sha256={colon_mac}",
+                connector_body,
+                timestamp_header=str(now),
+                now_seconds=now,
+            )
+        )
+        self.assertFalse(
+            verify_connector_signature(
+                connector_secret,
+                f"sha256={colon_mac}",
+                str(now),
+                connector_body,
+                now_seconds=now + 301,
+                tolerance_seconds=300,
+            )
+        )
+        self.assertFalse(
+            verify_connector_signature(
+                connector_secret,
+                header,
+                str(now),
+                raw_body,
+                now_seconds=now,
+            )
         )
 
     def test_case_insensitive_header_dedup(self) -> None:

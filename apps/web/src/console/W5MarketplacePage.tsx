@@ -9,7 +9,7 @@ import {
   Store,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { errorText } from "../api/kumiro";
 import {
   createMarketplaceListing,
@@ -29,13 +29,71 @@ import { useConsole } from "./ConsoleLayout";
 type KindFilter = "all" | MarketplaceListingKind;
 type StatusFilter = "all" | ModerationStatus;
 
-const SAMPLE_MANIFEST_JSON = JSON.stringify(
+export const SAMPLE_AGENT_MANIFEST_JSON = JSON.stringify(
   {
     id: "community-triage-agent",
     version: "1.0.0",
     name: "Community Triage Agent",
     instructions: "Triage incoming room updates, summarize blockers, and propose next tasks.",
     tools: ["room_post", "task_create"],
+  },
+  null,
+  2,
+);
+
+export const SAMPLE_PACK_MANIFEST_JSON = JSON.stringify(
+  {
+    schema_version: "1.0",
+    id: "community-triage-pack",
+    name: "Community Triage Pack",
+    tagline: "Structured multi-agent incident triage and approval workflow.",
+    version: "1.0.0",
+    category: "itops",
+    summary:
+      "Declarative incident triage workflow with structured roles and human release approval.",
+    room_template: {
+      slug: "community-triage-room",
+      default_name: "Community Triage Room",
+      brief:
+        "Coordinate inbound triage, root-cause summaries, and human approval before external escalation.",
+      default_view: "board",
+    },
+    suggested_roles: [
+      {
+        role_id: "triage_lead",
+        label: "Triage Lead",
+        instructions:
+          "Classify incoming items by severity, summarize blockers, and propose next steps.",
+        recommended_clients: ["claude-code", "gemini-cli"],
+      },
+    ],
+    tools: ["room_post", "task_create"],
+    workflow_steps: [
+      {
+        id: "triage_intake",
+        title: "Classify & Summarize Intake",
+        owner_role: "triage_lead",
+        output_kind: "triage_summary",
+        sample_output: "P1 incident triaged with reproducible checklist and proposed owner.",
+      },
+    ],
+    approval_gates: [
+      {
+        step_id: "triage_intake",
+        action_kind: "publish_triage_plan",
+        requires_human_approval: true,
+      },
+    ],
+    artifact_templates: [
+      {
+        id: "triage_report",
+        title: "Incident Triage Report",
+        media_type: "text/markdown",
+      },
+    ],
+    docs_md:
+      "# Community Triage Pack\n\nCoordinates structured room triage with explicit human approval gates.",
+    starter_prompts: ["Triage the latest room updates and prepare an action plan for review."],
   },
   null,
   2,
@@ -64,13 +122,18 @@ export function W5MarketplacePage() {
   const [listings, setListings] = useState<MarketplaceListingRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [featureDisabled, setFeatureDisabled] = useState(false);
+  const [canModerate, setCanModerate] = useState<boolean | undefined>(undefined);
 
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selectedRoomId, setSelectedRoomId] = useState("");
-  const [installedIds, setInstalledIds] = useState<Record<string, boolean>>({});
+  const [installedByScope, setInstalledByScope] = useState<Record<string, boolean>>({});
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [moderatingId, setModeratingId] = useState<string | null>(null);
+
+  const didAutoSelectRoomRef = useRef(false);
+  const lastOrgIdRef = useRef(orgId);
+  const loadSeqRef = useRef(0);
 
   // Submit modal
   const [submitOpen, setSubmitOpen] = useState(false);
@@ -80,7 +143,7 @@ export function W5MarketplacePage() {
   const [submitSlug, setSubmitSlug] = useState("");
   const [submitVersion, setSubmitVersion] = useState("1.0.0");
   const [submitSummary, setSubmitSummary] = useState("");
-  const [submitManifest, setSubmitManifest] = useState(SAMPLE_MANIFEST_JSON);
+  const [submitManifest, setSubmitManifest] = useState(SAMPLE_AGENT_MANIFEST_JSON);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Inline review drawer per listing
@@ -94,20 +157,65 @@ export function W5MarketplacePage() {
   }, [t.w5.marketplaceTitle]);
 
   useEffect(() => {
+    if (lastOrgIdRef.current !== orgId) {
+      lastOrgIdRef.current = orgId;
+      didAutoSelectRoomRef.current = false;
+    }
     if (rooms.length === 0) return;
-    if (!selectedRoomId || !rooms.some((r) => r.id === selectedRoomId)) {
+    if (!didAutoSelectRoomRef.current && !selectedRoomId) {
+      didAutoSelectRoomRef.current = true;
+      setSelectedRoomId(rooms[0]?.id ?? "");
+      return;
+    }
+    if (selectedRoomId && !rooms.some((r) => r.id === selectedRoomId)) {
       setSelectedRoomId(rooms[0]?.id ?? "");
     }
-  }, [rooms, selectedRoomId]);
+  }, [orgId, rooms, selectedRoomId]);
 
   const loadListings = useCallback(async () => {
     if (!orgId) return;
+    const seq = ++loadSeqRef.current;
+    const scopeKey = selectedRoomId || "__org__";
     setLoading(true);
     setFeatureDisabled(false);
     try {
-      const res = await listMarketplaceListings(orgId);
+      const res = await listMarketplaceListings(orgId, {
+        kind: kindFilter !== "all" ? kindFilter : undefined,
+        status: statusFilter !== "all" ? statusFilter : undefined,
+        room_id: selectedRoomId || undefined,
+      });
+      if (seq !== loadSeqRef.current) return;
       setListings(res.listings);
+      setCanModerate(res.can_moderate);
+      setInstalledByScope((prev) => {
+        const hasServerList = Array.isArray(res.installed_listing_ids);
+        const hasPerItemFlag = res.listings.some((item) => typeof item.installed === "boolean");
+        if (!hasServerList && !hasPerItemFlag) {
+          return prev;
+        }
+        const next = { ...prev };
+        const serverSet = new Set(res.installed_listing_ids ?? []);
+        if (hasServerList) {
+          for (const key of Object.keys(next)) {
+            if (key.startsWith(`${scopeKey}:`)) {
+              delete next[key];
+            }
+          }
+          for (const id of serverSet) {
+            next[`${scopeKey}:${id}`] = true;
+          }
+        }
+        for (const item of res.listings) {
+          if (item.installed === true) {
+            next[`${scopeKey}:${item.id}`] = true;
+          } else if (item.installed === false && !serverSet.has(item.id)) {
+            delete next[`${scopeKey}:${item.id}`];
+          }
+        }
+        return next;
+      });
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       if (isW5FeatureDisabledError(err)) {
         setFeatureDisabled(true);
         setListings([]);
@@ -115,9 +223,11 @@ export function W5MarketplacePage() {
         pushToast({ tone: "error", title: errorText(err, "Failed to load marketplace") });
       }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [orgId, pushToast]);
+  }, [kindFilter, orgId, pushToast, selectedRoomId, statusFilter]);
 
   useEffect(() => {
     void loadListings();
@@ -130,6 +240,21 @@ export function W5MarketplacePage() {
       return true;
     });
   }, [kindFilter, listings, statusFilter]);
+
+  const handleSubmitKindChange = (nextKind: MarketplaceListingKind) => {
+    setSubmitKind(nextKind);
+    setSubmitManifest((prev) => {
+      const trimmed = prev.trim();
+      if (
+        trimmed === "" ||
+        trimmed === SAMPLE_AGENT_MANIFEST_JSON.trim() ||
+        trimmed === SAMPLE_PACK_MANIFEST_JSON.trim()
+      ) {
+        return nextKind === "pack" ? SAMPLE_PACK_MANIFEST_JSON : SAMPLE_AGENT_MANIFEST_JSON;
+      }
+      return prev;
+    });
+  };
 
   const handleSubmitListing = async (e: FormEvent) => {
     e.preventDefault();
@@ -171,11 +296,13 @@ export function W5MarketplacePage() {
         version,
         manifest: parsedManifest,
       });
-      setListings((prev) => [res.listing, ...prev]);
+      setListings((prev) => [res.listing, ...prev.filter((item) => item.id !== res.listing.id)]);
       setSubmitOpen(false);
       setSubmitName("");
       setSubmitSlug("");
       setSubmitSummary("");
+      setSubmitKind("agent");
+      setSubmitManifest(SAMPLE_AGENT_MANIFEST_JSON);
       pushToast({ tone: "success", title: "Listing submitted for moderation" });
     } catch (err) {
       setSubmitError(errorText(err, "Submission failed"));
@@ -189,7 +316,9 @@ export function W5MarketplacePage() {
     setModeratingId(listingId);
     try {
       const res = await moderateMarketplaceListing(orgId, listingId, { decision });
-      setListings((prev) => prev.map((item) => (item.id === listingId ? res.listing : item)));
+      setListings((prev) =>
+        prev.map((item) => (item.id === listingId ? { ...item, ...res.listing } : item)),
+      );
       pushToast({ tone: "success", title: `Listing ${decision}` });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Moderation update failed") });
@@ -200,18 +329,22 @@ export function W5MarketplacePage() {
 
   const handleInstall = async (listing: MarketplaceListingRecord) => {
     if (!orgId) return;
+    const targetRoomId = selectedRoomId;
+    const targetScope = targetRoomId || "__org__";
     setInstallingId(listing.id);
     try {
       const res = await installMarketplaceListing(
         orgId,
         listing.id,
-        selectedRoomId ? { room_id: selectedRoomId } : undefined,
+        targetRoomId ? { room_id: targetRoomId } : undefined,
       );
-      setInstalledIds((prev) => ({ ...prev, [listing.id]: true }));
+      setInstalledByScope((prev) => ({ ...prev, [`${targetScope}:${listing.id}`]: true }));
       setListings((prev) =>
         prev.map((item) =>
           item.id === listing.id
-            ? (res.listing ?? { ...item, install_count: item.install_count + 1 })
+            ? res.listing
+              ? { ...item, ...res.listing }
+              : { ...item, install_count: item.install_count + 1 }
             : item,
         ),
       );
@@ -384,7 +517,8 @@ export function W5MarketplacePage() {
       ) : (
         <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {filteredListings.map((listing) => {
-            const isInstalled = !!installedIds[listing.id];
+            const currentScope = selectedRoomId || "__org__";
+            const isInstalled = !!installedByScope[`${currentScope}:${listing.id}`];
             const isInstalling = installingId === listing.id;
             const isModerating = moderatingId === listing.id;
             const reviewOpen = reviewListingId === listing.id;
@@ -450,7 +584,7 @@ export function W5MarketplacePage() {
                       </button>
                     )}
 
-                    {listing.moderation_status === "pending" && (
+                    {listing.moderation_status === "pending" && canModerate !== false && (
                       <>
                         <button
                           type="button"
@@ -568,7 +702,7 @@ export function W5MarketplacePage() {
               <select
                 id="w5-mkt-kind"
                 value={submitKind}
-                onChange={(e) => setSubmitKind(e.target.value as MarketplaceListingKind)}
+                onChange={(e) => handleSubmitKindChange(e.target.value as MarketplaceListingKind)}
                 className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)]"
               >
                 <option value="agent">agent</option>

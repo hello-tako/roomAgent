@@ -39,11 +39,30 @@ export interface ListRoomsResponse {
   rooms: ApiRoom[];
 }
 
+export interface ListRoomMessagesOptions {
+  limit?: number;
+  afterSeq?: number;
+}
+
+export interface ApiRoomEvent {
+  type: string;
+  event_id: string;
+  seq: number;
+  data: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface ListRoomMessagesResponse {
+  room_id: string;
+  events: ApiRoomEvent[];
+}
+
 export interface CreateMessageInput {
   text: string;
   reply_to_seq?: number;
   task_id?: string;
   idempotency_key?: string;
+  idempotencyKey?: string;
 }
 
 export interface CreateMessageResponse {
@@ -77,6 +96,7 @@ export interface CreateTaskInput {
   objective: string;
   depends_on?: string[];
   idempotency_key?: string;
+  idempotencyKey?: string;
 }
 
 export interface CreateTaskResponse {
@@ -132,6 +152,7 @@ export interface TestWebhookResponse {
 export interface VerifySignatureOptions {
   toleranceSeconds?: number;
   nowSeconds?: number;
+  timestampHeader?: string | null;
 }
 
 export interface KumiroApiErrorInit {
@@ -168,6 +189,18 @@ function defaultSleep(ms: number): Promise<void> {
   });
 }
 
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 function clampRetries(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) return 2;
   return Math.max(0, Math.min(MAX_RETRY_CAP, Math.trunc(value)));
@@ -193,10 +226,17 @@ async function parseErrorResponse(res: Response): Promise<KumiroApiError> {
   let requestId: string | undefined;
   let details: unknown;
 
-  const contentType = res.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
+  let rawText: string;
+  try {
+    rawText = await res.text();
+  } catch {
+    rawText = "";
+  }
+
+  const trimmed = rawText.trim();
+  if (trimmed) {
     try {
-      const payload = (await res.json()) as {
+      const payload = JSON.parse(trimmed) as {
         error?: { code?: unknown; message?: unknown; request_id?: unknown; details?: unknown };
       };
       if (payload?.error && typeof payload.error === "object") {
@@ -214,7 +254,9 @@ async function parseErrorResponse(res: Response): Promise<KumiroApiError> {
         }
       }
     } catch {
-      // Keep fallback status error if body is invalid JSON.
+      if (!res.statusText) {
+        message = trimmed.slice(0, 300);
+      }
     }
   }
 
@@ -235,7 +277,73 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/** Verifies a Kumiro `X-Kumiro-Signature` header (`t=<ts>,v1=<hmac-sha256>`) using WebCrypto. */
+async function computeHmacSha256Hex(secret: string, message: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuffer = await crypto.subtle.sign("HMAC", key, encoder.encode(message));
+  return Array.from(new Uint8Array(sigBuffer), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isWithinReplayWindow(ts: number, nowSeconds: number, toleranceSeconds: number): boolean {
+  if (
+    !Number.isFinite(ts) ||
+    !Number.isFinite(nowSeconds) ||
+    !Number.isFinite(toleranceSeconds) ||
+    toleranceSeconds < 0
+  ) {
+    return false;
+  }
+  return Math.abs(nowSeconds - ts) <= toleranceSeconds;
+}
+
+/**
+ * Verifies a Kumiro connector outbound signature (`X-Kumiro-Signature: sha256=<hex>`
+ * paired with `X-Kumiro-Timestamp: <unix-seconds>`).
+ */
+export async function verifyKumiroConnectorSignature(
+  secret: string,
+  signatureHeader: string | undefined | null,
+  timestampHeader: string | undefined | null,
+  rawBody: string,
+  options: Omit<VerifySignatureOptions, "timestampHeader"> = {},
+): Promise<boolean> {
+  if (!secret || !signatureHeader || !timestampHeader) return false;
+  const sigTrimmed = signatureHeader.trim();
+  if (!/^sha256=[0-9a-f]{64}$/i.test(sigTrimmed)) {
+    return false;
+  }
+  const tsTrimmed = timestampHeader.trim();
+  if (!/^\d{10,12}$/.test(tsTrimmed)) {
+    return false;
+  }
+
+  const ts = Number(tsTrimmed);
+  const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const toleranceSeconds = options.toleranceSeconds ?? DEFAULT_REPLAY_TOLERANCE_SECONDS;
+  if (!isWithinReplayWindow(ts, nowSeconds, toleranceSeconds)) {
+    return false;
+  }
+
+  const digestHex = sigTrimmed.slice(7).toLowerCase();
+  const [expectedColon, expectedPrefixed] = await Promise.all([
+    computeHmacSha256Hex(secret, `${ts}:${rawBody}`),
+    computeHmacSha256Hex(secret, `outbound:${ts}:${rawBody}`),
+  ]);
+  const matchColon = timingSafeEqualHex(expectedColon, digestHex);
+  const matchPrefixed = timingSafeEqualHex(expectedPrefixed, digestHex);
+  return matchColon || matchPrefixed;
+}
+
+/**
+ * Verifies a Kumiro `X-Kumiro-Signature` header (`t=<ts>,v1=<hmac-sha256>`, or
+ * connector `sha256=<hmac-sha256>` when `options.timestampHeader` is provided) using WebCrypto.
+ */
 export async function verifyKumiroWebhookSignature(
   secret: string,
   signatureHeader: string | undefined | null,
@@ -243,6 +351,21 @@ export async function verifyKumiroWebhookSignature(
   options: VerifySignatureOptions = {},
 ): Promise<boolean> {
   if (!secret || !signatureHeader) return false;
+
+  const trimmedSig = signatureHeader.trim();
+  if (
+    options.timestampHeader !== undefined &&
+    options.timestampHeader !== null &&
+    /^sha256=[0-9a-f]{64}$/i.test(trimmedSig)
+  ) {
+    return verifyKumiroConnectorSignature(
+      secret,
+      trimmedSig,
+      options.timestampHeader,
+      rawBody,
+      options,
+    );
+  }
 
   let timestampPart: string | null = null;
   let v1Part: string | null = null;
@@ -267,23 +390,11 @@ export async function verifyKumiroWebhookSignature(
   const ts = Number(timestampPart);
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   const toleranceSeconds = options.toleranceSeconds ?? DEFAULT_REPLAY_TOLERANCE_SECONDS;
-  if (!Number.isFinite(ts) || Math.abs(nowSeconds - ts) > toleranceSeconds) {
+  if (!isWithinReplayWindow(ts, nowSeconds, toleranceSeconds)) {
     return false;
   }
 
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sigBuffer = await crypto.subtle.sign("HMAC", key, encoder.encode(`${ts}.${rawBody}`));
-  const expectedHex = Array.from(new Uint8Array(sigBuffer), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-
+  const expectedHex = await computeHmacSha256Hex(secret, `${ts}.${rawBody}`);
   return timingSafeEqualHex(expectedHex, v1Part.toLowerCase());
 }
 
@@ -339,7 +450,10 @@ export class KumiroClient {
       headers[key] = value;
     });
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+    const hasIdempotencyKey = Boolean(hdr.get("x-idempotency-key")?.trim());
+    const effectiveMaxRetries = method !== "POST" || hasIdempotencyKey ? this.maxRetries : 0;
+
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt += 1) {
       const response = await this.fetcher(url, {
         method,
         headers,
@@ -347,10 +461,17 @@ export class KumiroClient {
       });
 
       if (response.ok) {
-        return (await response.json()) as T;
+        if (response.status === 204) {
+          return {} as T;
+        }
+        const rawText = await response.text();
+        if (!rawText.trim()) {
+          return {} as T;
+        }
+        return JSON.parse(rawText) as T;
       }
 
-      if (RETRYABLE_STATUS_CODES.has(response.status) && attempt < this.maxRetries) {
+      if (RETRYABLE_STATUS_CODES.has(response.status) && attempt < effectiveMaxRetries) {
         const delayMs = computeRetryDelayMs(
           response.headers.get("retry-after"),
           attempt,
@@ -383,14 +504,33 @@ export class KumiroClient {
     return this.request<ListRoomsResponse>("GET", "/v1/rooms");
   }
 
+  listRoomMessages(
+    roomId: string,
+    options: ListRoomMessagesOptions = {},
+  ): Promise<ListRoomMessagesResponse> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    if (options.afterSeq !== undefined) {
+      params.set("after_seq", String(options.afterSeq));
+    }
+    const qs = params.toString();
+    return this.request<ListRoomMessagesResponse>(
+      "GET",
+      `/v1/rooms/${encodeURIComponent(roomId)}/messages${qs ? `?${qs}` : ""}`,
+    );
+  }
+
   createMessage(roomId: string, body: CreateMessageInput): Promise<CreateMessageResponse> {
-    const { idempotency_key, ...payload } = body;
+    const { idempotency_key, idempotencyKey, ...payload } = body;
+    const resolvedKey = (idempotencyKey ?? idempotency_key)?.trim() || generateIdempotencyKey();
     return this.request<CreateMessageResponse>(
       "POST",
       `/v1/rooms/${encodeURIComponent(roomId)}/messages`,
       {
         body: payload,
-        idempotencyKey: idempotency_key,
+        idempotencyKey: resolvedKey,
       },
     );
   }
@@ -404,13 +544,14 @@ export class KumiroClient {
   }
 
   createTask(roomId: string, task: CreateTaskInput): Promise<CreateTaskResponse> {
-    const { idempotency_key, ...payload } = task;
+    const { idempotency_key, idempotencyKey, ...payload } = task;
+    const resolvedKey = (idempotencyKey ?? idempotency_key)?.trim() || generateIdempotencyKey();
     return this.request<CreateTaskResponse>(
       "POST",
       `/v1/rooms/${encodeURIComponent(roomId)}/tasks`,
       {
         body: payload,
-        idempotencyKey: idempotency_key,
+        idempotencyKey: resolvedKey,
       },
     );
   }

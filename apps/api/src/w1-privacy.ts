@@ -324,6 +324,34 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM w4_custom_pack_manifests WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM w5_chat_connector_events WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w5_chat_connectors WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w5_tool_sync_deliveries WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w5_tool_connectors WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w5_public_api_webhooks WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w5_marketplace_installs WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w5_marketplace_reviews WHERE reviewer_org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w5_marketplace_listings
+         SET moderation_status = 'rejected', moderation_note = '[org deleted]', updated_at = ?
+         WHERE publisher_org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
       .prepare(
         `UPDATE org_data_exports SET status = 'expired', manifest_json = '{}'
          WHERE org_id = ? ${guardSql}`,
