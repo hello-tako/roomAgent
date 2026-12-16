@@ -1,5 +1,6 @@
 import { redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
+import { themes } from "../../../packages/brand/src/tokens";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp, type RoomActor } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
@@ -523,7 +524,7 @@ export function registerW3CrdtCollabRoutes(app: ApiApp): void {
 
     const color =
       body.color === undefined
-        ? "#3b82f6"
+        ? themes.light.info
         : typeof body.color === "string"
           ? body.color.trim()
           : "";

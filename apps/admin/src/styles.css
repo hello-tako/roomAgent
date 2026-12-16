@@ -1,29 +1,17 @@
 @import "../../../packages/brand/src/tokens.css";
 :root {
   color-scheme: light;
-  --canvas: #faf8f4;
-  --surface: #fffdfa;
-  --rail: #f6f3ee;
-  --muted: #625e70;
-  --line: #e1ddd9;
-  --tint: #ece9fa;
-  --accent: var(--k-indigo-700);
-  --iconbg: #f2eff8;
-  --tonal: #f4f1ec;
-  --bar: var(--k-indigo-500);
-}
-[data-theme="dark"] {
-  color-scheme: dark;
-  --canvas: #191827;
-  --surface: #211f30;
-  --rail: #1c1b2a;
-  --muted: #bab5c8;
-  --line: #3a374a;
-  --tint: #34304d;
-  --accent: var(--k-indigo-300);
-  --iconbg: #302d44;
-  --tonal: #2b293a;
-  --bar: var(--k-indigo-400);
+  --canvas: var(--k-bg);
+  --surface: var(--k-surface);
+  --rail: var(--k-bg-rail);
+  --muted: var(--k-text-muted);
+  --line: var(--k-border);
+  --line-strong: var(--k-border-strong);
+  --tint: var(--k-accent-soft);
+  --accent: var(--k-accent);
+  --iconbg: var(--k-violet-soft);
+  --tonal: var(--k-bg-tonal);
+  --bar: var(--k-accent);
 }
 * {
   box-sizing: border-box;
@@ -47,7 +35,7 @@ button {
   justify-content: center;
   align-items: center;
   gap: 7px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--k-border-strong);
   background: var(--surface);
   border-radius: 8px;
   padding: 8px 12px;
@@ -67,6 +55,8 @@ button:disabled {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
 .tableWrap:focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
@@ -536,13 +526,17 @@ progress::-moz-progress-bar {
   flex: 1;
   min-width: 110px;
 }
-.filters input {
+.filters input,
+.buttonRow input {
   min-width: 0;
   width: 100%;
-  border: 1px solid var(--line);
+  border: 1px solid var(--k-border-strong);
   border-radius: 6px;
   padding: 6px;
   background: var(--canvas);
+}
+.buttonRow input {
+  width: auto;
 }
 .message,
 .notice {
@@ -586,7 +580,7 @@ progress::-moz-progress-bar {
   background: var(--surface);
 }
 .confirm::backdrop {
-  background: #100d28a8;
+  background: var(--k-backdrop);
 }
 .confirm .buttonRow {
   justify-content: flex-end;
@@ -597,12 +591,12 @@ progress::-moz-progress-bar {
   overflow-wrap: anywhere;
 }
 .primary {
-  background: var(--k-indigo);
-  color: #fff;
-  border-color: var(--k-indigo);
+  background: var(--k-accent);
+  color: var(--k-accent-fg);
+  border-color: var(--k-accent);
 }
 .primary:hover {
-  background: var(--k-indigo-700);
+  background: var(--k-accent-hover);
 }
 .skip {
   position: fixed;

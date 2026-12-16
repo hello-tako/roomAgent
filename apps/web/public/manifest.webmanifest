@@ -5,8 +5,8 @@
   "start_url": "/app/hub",
   "scope": "/",
   "display": "standalone",
-  "theme_color": "#07080c",
-  "background_color": "#07080c",
+  "theme_color": "#faf8f4",
+  "background_color": "#faf8f4",
   "icons": [
     {
       "src": "/favicon.svg",

@@ -186,13 +186,13 @@ function CodeBlock({ language, content }: { language: string; content: string })
   };
 
   return (
-    <div className="my-2 overflow-hidden rounded-xl border border-[var(--k-border-strong)] bg-[#06080f]">
-      <div className="flex items-center justify-between border-b border-[var(--k-border)] px-3 py-1.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+    <div className="my-2 overflow-hidden rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
+      <div className="flex items-center justify-between border-b border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
         <span>{language || "code"}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--k-text-secondary)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
         >
           {copied ? (
             <Check className="h-3 w-3 text-[var(--k-success)]" />
@@ -202,7 +202,7 @@ function CodeBlock({ language, content }: { language: string; content: string })
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-5 text-[#e2e8f0]">
+      <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-5 text-[var(--k-text)]">
         <code>{content}</code>
       </pre>
     </div>

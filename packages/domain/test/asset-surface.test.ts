@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { themes } from "../../brand/src/tokens";
 import { assetSurface } from "../src/asset-surface";
 import { origins } from "../src/brand";
 const urls = origins["prod-kumiro"];
@@ -141,14 +142,36 @@ describe("native asset Workers", () => {
       expect(await res.text()).toContain("Kumiro");
     }
 
-    for (const unknownRoute of [
-      "/unknown-404",
-      "/for/unknown",
-      "/legal/unknown",
-      "/docs/missing.js",
-    ]) {
+    for (const unknownRoute of ["/unknown-404", "/for/unknown", "/legal/unknown"]) {
       const res = await landing.fetch(new Request(urls.SITE_URL + unknownRoute), spaAssets);
       expect(res.status, `expected 404 for ${unknownRoute}`).toBe(404);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      const html = await res.text();
+      expect(html).toContain('<meta name="color-scheme" content="light">');
+      expect(html).toContain(`<meta name="theme-color" content="${themes.light.bg}">`);
+      expect(html).toContain("404");
     }
+
+    const headUnknown = await landing.fetch(
+      new Request(urls.SITE_URL + "/unknown-404", { method: "HEAD" }),
+      spaAssets,
+    );
+    expect(headUnknown.status).toBe(404);
+    expect(headUnknown.headers.get("content-type")).toContain("text/html");
+    expect(await headUnknown.text()).toBe("");
+
+    const missingScript = await landing.fetch(
+      new Request(urls.SITE_URL + "/docs/missing.js"),
+      spaAssets,
+    );
+    expect(missingScript.status).toBe(404);
+    expect(missingScript.headers.get("content-type")).not.toContain("text/html");
+
+    const foreignRes = await landing.fetch(new Request("https://unknown.example.test/"), spaAssets);
+    expect(foreignRes.status).toBe(404);
+    expect(foreignRes.headers.get("content-type")).toContain("text/html");
+    const foreignHtml = await foreignRes.text();
+    expect(foreignHtml).toContain('<meta name="color-scheme" content="light">');
+    expect(foreignHtml).toContain(`<meta name="theme-color" content="${themes.light.bg}">`);
   });
 });

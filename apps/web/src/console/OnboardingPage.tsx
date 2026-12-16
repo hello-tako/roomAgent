@@ -37,9 +37,17 @@ import {
 import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
+import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
 import { Badge, useToast } from "../shared/ui";
 
-const CONFETTI_COLORS = ["#2de2c4", "#8b7bff", "#34d399", "#fbbf24", "#60a5fa", "#d97757"];
+const CONFETTI_COLORS = [
+  tokens.indigo,
+  tokens.coral,
+  themes.light.success,
+  themes.light.warning,
+  agentPalette.gemini.accent,
+  agentPalette.claude.accent,
+];
 
 function ConfettiBurst() {
   return (
@@ -341,7 +349,7 @@ export function OnboardingPage() {
         {error && (
           <div
             role="alert"
-            className="mb-4 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+            className="mb-4 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
           >
             {error}
           </div>
@@ -485,7 +493,7 @@ export function OnboardingPage() {
                 })}
               </div>
 
-              <div className="mt-4 rounded-2xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
+              <div className="mt-4 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] p-4">
                 <div className="mb-2 flex items-start justify-between gap-2">
                   <span className="flex min-w-0 flex-1 items-start gap-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
                     <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--k-accent)]" />
@@ -496,7 +504,7 @@ export function OnboardingPage() {
                   <button
                     type="button"
                     onClick={copyCommand}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
                   >
                     {copied ? (
                       <Check className="h-3 w-3 text-[var(--k-success)]" />
@@ -596,7 +604,7 @@ export function OnboardingPage() {
                 </p>
                 <label className="block text-[12.5px] font-medium text-[var(--k-text-secondary)]">
                   Repository (owner/name)
-                  <span className="mt-1.5 flex items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5">
+                  <span className="mt-1.5 flex items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 focus-within:border-[var(--k-focus-ring)] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--k-focus-ring)]">
                     <GitBranch className="h-4 w-4 text-[var(--k-accent)]" />
                     <input
                       type="text"
@@ -622,7 +630,7 @@ export function OnboardingPage() {
 
               <div className="mt-5">
                 {githubConnected ? (
-                  <div className="flex items-center gap-2.5 rounded-xl border border-[#34d39944] bg-[var(--k-success-soft)] px-4 py-3 text-[13.5px] text-[var(--k-success)]">
+                  <div className="flex items-center gap-2.5 rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-4 py-3 text-[13.5px] text-[var(--k-success)]">
                     <CheckCircle2 className="h-4 w-4" />
                     {t.onboarding.githubConnected}:{" "}
                     <span className="font-mono">{selectedRepo}</span>

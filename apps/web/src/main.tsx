@@ -1,5 +1,3 @@
-import "@fontsource-variable/geist";
-import "@fontsource-variable/geist-mono";
 import "./shared/tokens.css";
 
 import { StrictMode, type ComponentType } from "react";

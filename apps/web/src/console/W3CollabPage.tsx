@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
+import { agentPalette, themes } from "../../../../packages/brand/src/tokens";
 import { errorText } from "../api/kumiro";
 import { apiHref } from "../api/origin";
 import {
@@ -74,6 +75,44 @@ import {
 } from "../api/w3";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
+
+const COLLAB_CURSOR_PALETTE = [
+  themes.light.accent,
+  agentPalette.claude.accent,
+  agentPalette.codex.accent,
+  agentPalette.gemini.accent,
+  agentPalette.kimi.accent,
+  agentPalette.custom.accent,
+  themes.light.coralText,
+] as const;
+
+const LIGHT_SAFE_CURSOR_COLORS = new Set<string>([
+  ...COLLAB_CURSOR_PALETTE,
+  themes.light.violet,
+  themes.light.success,
+  themes.light.warning,
+  themes.light.danger,
+  themes.light.info,
+  agentPalette.grok.accent,
+]);
+
+function resolveCollabCursorColor(
+  cursor: { actor_type: string; actor_id: string; display_name: string; color: string },
+  index: number,
+): string {
+  const normalized = cursor.color.trim().toUpperCase();
+  if (LIGHT_SAFE_CURSOR_COLORS.has(normalized)) {
+    return cursor.color;
+  }
+  const haystack = `${cursor.display_name} ${cursor.actor_id}`.toLowerCase();
+  if (haystack.includes("claude")) return agentPalette.claude.accent;
+  if (haystack.includes("codex") || haystack.includes("openai")) return agentPalette.codex.accent;
+  if (haystack.includes("gemini")) return agentPalette.gemini.accent;
+  if (haystack.includes("cursor")) return agentPalette.cursor.accent;
+  if (haystack.includes("grok")) return agentPalette.grok.accent;
+  if (haystack.includes("kimi")) return agentPalette.kimi.accent;
+  return COLLAB_CURSOR_PALETTE[index % COLLAB_CURSOR_PALETTE.length] ?? themes.light.accent;
+}
 
 export type W3TabId = "doc" | "artifacts" | "threads" | "share";
 
@@ -1443,7 +1482,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       const res = await updateCollabCursor(orgId, selectedRoomId, activeDoc.id, {
         anchor: editorText.length,
         head: editorText.length,
-        color: "#2de2c4",
+        color: themes.light.accent,
         status: "editing",
         display_name: user.display_name,
       });
@@ -2011,7 +2050,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               {docsError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{docsError}</span>
@@ -2075,14 +2114,16 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                             No active collaborator cursors.
                           </span>
                         ) : (
-                          activeDoc.cursors.map((cursor) => (
+                          activeDoc.cursors.map((cursor, idx) => (
                             <div
                               key={`${cursor.actor_type}-${cursor.actor_id}`}
                               className="inline-flex items-center gap-2 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-1 text-[12px]"
                             >
                               <span
                                 className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                style={{ backgroundColor: cursor.color }}
+                                style={{
+                                  backgroundColor: resolveCollabCursorColor(cursor, idx),
+                                }}
                                 aria-hidden="true"
                               />
                               {cursor.actor_type === "employee" ? (
@@ -2375,7 +2416,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               {artError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{artError}</span>
@@ -2543,7 +2584,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                               )
                             }
                             onClick={() => void handleReviewAction("request_changes")}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-warning)] hover:opacity-90 disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--k-warning)] hover:opacity-90 disabled:opacity-50"
                           >
                             <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                             Request Changes
@@ -2802,7 +2843,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               {threadsError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{threadsError}</span>
@@ -3145,7 +3186,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
               {shareError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{shareError}</span>
@@ -3212,7 +3253,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
                             <button
                               type="button"
                               onClick={() => void handleRevokeShare(shr.id)}
-                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)] hover:opacity-90"
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--k-danger)] hover:opacity-90"
                             >
                               <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
                               Revoke

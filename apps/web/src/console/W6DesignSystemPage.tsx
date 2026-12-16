@@ -1,4 +1,4 @@
-import { ArrowRight, Moon, Palette, Sparkles, Sun } from "lucide-react";
+import { ArrowRight, Palette, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { readW6Text } from "../api/w6";
@@ -6,7 +6,6 @@ import { CONSOLE_URL, isW6PackOnboardingEnabled } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { AgentState, type ConsoleMotionState } from "../shared/motion/AgentState";
 import { duration, useReducedMotion } from "../shared/motion/tokens";
-import { useTheme } from "../shared/theme";
 import { Badge, EmptyState } from "../shared/ui";
 
 const COLOR_TOKENS = [
@@ -53,16 +52,10 @@ const RADIUS_SCALE = [
 export function W6DesignSystemPage() {
   const { t } = useI18n();
   const w6 = readW6Text(t);
-  const { theme, toggleTheme } = useTheme();
   const systemReducedMotion = useReducedMotion();
 
-  const [previewTheme, setPreviewTheme] = useState<"dark" | "light">(theme);
   const [selectedState, setSelectedState] = useState<ConsoleMotionState>("working");
   const [simulateReduced, setSimulateReduced] = useState(false);
-
-  useEffect(() => {
-    setPreviewTheme(theme);
-  }, [theme]);
 
   useEffect(() => {
     document.title = `${w6.designSystem.title} · Kumiro Console`;
@@ -81,7 +74,7 @@ export function W6DesignSystemPage() {
       translate="no"
       className="notranslate min-w-0 max-w-full space-y-6 overflow-x-hidden p-4 sm:p-6"
     >
-      {/* Header + Theme Toggle Preview */}
+      {/* Header */}
       <header className="flex min-w-0 flex-col justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:flex-row sm:items-center sm:p-6">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--k-accent)]">
@@ -97,31 +90,14 @@ export function W6DesignSystemPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setPreviewTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
-          >
-            {previewTheme === "dark" ? (
-              <Sun className="h-4 w-4 text-[var(--k-warning)]" />
-            ) : (
-              <Moon className="h-4 w-4 text-[var(--k-violet)]" />
-            )}
-            <span>Preview: {previewTheme === "dark" ? "Dark" : "Light"}</span>
-          </button>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
-          >
-            <span>Toggle Global Theme ({theme})</span>
-          </button>
+          <Badge tone="accent">Unified Light Theme</Badge>
+          <Badge tone="success">WCAG 2.1 AA</Badge>
         </div>
       </header>
 
-      {/* Scoped Theme Preview Surface */}
+      {/* Canonical Light Theme Tokens Surface */}
       <section
-        data-theme={previewTheme}
+        data-theme="light"
         aria-label={w6.designSystem.tokensSection}
         className="min-w-0 space-y-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-bg)] p-4 text-[var(--k-text)] sm:p-6"
       >
@@ -129,7 +105,7 @@ export function W6DesignSystemPage() {
           <h2 className="text-[16px] font-semibold tracking-tight text-[var(--k-text)]">
             {w6.designSystem.tokensSection}
           </h2>
-          <Badge tone="accent">data-theme=&quot;{previewTheme}&quot;</Badge>
+          <Badge tone="accent">data-theme=&quot;light&quot;</Badge>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -163,16 +139,22 @@ export function W6DesignSystemPage() {
               Typography Specimens
             </div>
             <div className="space-y-2.5">
-              <div className="text-[24px] font-semibold tracking-[-0.03em] text-[var(--k-text)]">
-                Display Heading · Geist Variable
+              <div
+                style={{ fontFamily: "var(--k-font-display)" }}
+                className="text-[24px] font-bold tracking-[-0.03em] text-[var(--k-text)]"
+              >
+                Display Heading · Space Grotesk
               </div>
               <div className="text-[16px] font-semibold text-[var(--k-text)]">
-                Section Title · Multi-agent room clarity
+                Section Title · Geist Variable
               </div>
               <p className="text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
-                Body copy stays crisp across dark and light surfaces with high contrast and
-                predictable spacing.
+                Body copy stays crisp across warm light surfaces with high contrast and predictable
+                spacing.
               </p>
+              <div className="font-mono text-[11.5px] font-medium text-[var(--k-text-muted)]">
+                Code &amp; Telemetry · Geist Mono Variable
+              </div>
               <pre
                 translate="no"
                 className="notranslate overflow-x-auto rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12px] text-[var(--k-accent)]"

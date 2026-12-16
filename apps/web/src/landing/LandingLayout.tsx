@@ -116,7 +116,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
 
   return (
     <div className="v8-landing min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
-      <header className="sticky top-0 z-[80] isolate border-b border-[var(--k-border)] bg-[var(--k-header-bg)] shadow-[0_6px_24px_rgba(0,0,0,0.22)] backdrop-blur-xl">
+      <header className="sticky top-0 z-[80] isolate border-b border-[var(--k-border)] bg-[var(--k-header-bg)] shadow-[var(--k-shadow-xs)] backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between px-4 sm:px-6">
           <button
             type="button"
@@ -182,7 +182,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             type="button"
             aria-label="Toggle navigation menu"
             onClick={() => setMobileOpen((v) => !v)}
-            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--k-border)] text-[var(--k-text)] md:hidden"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] md:hidden"
           >
             {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
           </button>

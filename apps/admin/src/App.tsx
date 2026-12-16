@@ -5,10 +5,8 @@ import {
   ChevronRight,
   LockKeyhole,
   Menu,
-  Moon,
   RefreshCw,
   ShieldCheck,
-  Sun,
   X,
 } from "lucide-react";
 import { api, ApiError, isRow, overviewData, rowList, type Row } from "./api";
@@ -25,42 +23,14 @@ import {
 import { BrandMark } from "@ai-company/ui/BrandMark";
 
 type Gate = "checking" | "denied" | "unavailable" | "allowed";
-function useTheme() {
-  const preference = () => {
-    try {
-      const v = localStorage.getItem("kumiro-admin-theme");
-      return v === "light" || v === "dark" ? v : null;
-    } catch {
-      return null;
-    }
-  };
-  const media = window.matchMedia("(prefers-color-scheme: dark)");
-  const [theme, setTheme] = useState<"light" | "dark">(
-    () => preference() ?? (media.matches ? "dark" : "light"),
-  );
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-  useEffect(() => {
-    const m = window.matchMedia("(prefers-color-scheme: dark)");
-    const apply = () => {
-      if (!preference()) setTheme(m.matches ? "dark" : "light");
-    };
-    m.addEventListener("change", apply);
-    return () => m.removeEventListener("change", apply);
-  }, []);
-  return {
-    theme,
-    change: () => {
-      const v = theme === "light" ? "dark" : "light";
-      try {
-        localStorage.setItem("kumiro-admin-theme", v);
-      } catch {
-        /* Only the appearance preference is optional. */
-      }
-      setTheme(v);
-    },
-  };
+function enforceLightTheme() {
+  if (typeof document === "undefined") return;
+  if (document.documentElement?.dataset) {
+    document.documentElement.dataset.theme = "light";
+  } else {
+    document.documentElement?.setAttribute?.("data-theme", "light");
+  }
+  document.documentElement?.classList?.remove?.("dark");
 }
 function Identity() {
   return (
@@ -108,7 +78,9 @@ export function AccessGate({ gate, retry }: { gate: Exclude<Gate, "allowed">; re
 export function App() {
   const [gate, setGate] = useState<Gate>("checking"),
     [attempt, setAttempt] = useState(0);
-  const { theme, change } = useTheme();
+  useEffect(() => {
+    enforceLightTheme();
+  }, []);
   const revoke = useCallback(() => setGate("denied"), []);
   const verify = useCallback(() => {
     setGate("checking");
@@ -142,7 +114,7 @@ export function App() {
     };
   }, [verify]);
   return gate === "allowed" ? (
-    <Workspace revoke={revoke} theme={theme} changeTheme={change} />
+    <Workspace revoke={revoke} />
   ) : (
     <AccessGate gate={gate} retry={verify} />
   );
@@ -154,15 +126,7 @@ type Resource =
   | { kind: "overview"; data: ReturnType<typeof overviewData> }
   | { kind: "list"; data: Row[] }
   | { kind: "detail"; data: Row };
-function Workspace({
-  revoke,
-  theme,
-  changeTheme,
-}: {
-  revoke: () => void;
-  theme: string;
-  changeTheme: () => void;
-}) {
+function Workspace({ revoke }: { revoke: () => void }) {
   const [path, setPath] = useState(location.pathname),
     [open, setOpen] = useState(false),
     [version, refresh] = useState(0);
@@ -315,13 +279,6 @@ function Workspace({
               <span />
               Access verified
             </span>
-            <button
-              className="iconButton"
-              aria-label={"Switch to " + (theme === "dark" ? "light" : "dark") + " theme"}
-              onClick={changeTheme}
-            >
-              {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
-            </button>
           </span>
         </header>
         <main id="content" className="main">

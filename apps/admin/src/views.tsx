@@ -375,7 +375,7 @@ function extractSigningSecret(raw: unknown): string {
 const selectStyle = {
   minWidth: 0,
   width: "100%",
-  border: "1px solid var(--line)",
+  border: "1px solid var(--k-border-strong)",
   borderRadius: "6px",
   padding: "6px",
   background: "var(--canvas)",

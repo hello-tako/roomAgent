@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { themes, tokens } from "../../../packages/brand/src/tokens";
 import { bumped, digest, limitedBody } from "./platform-control";
 type App = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 export function registerWaitlist(app: App) {
@@ -46,7 +47,7 @@ export function registerWaitlist(app: App) {
     const accepted = () =>
       form
         ? c.html(
-            "<!doctype html><html lang='en'><title>Request received</title><main><h1>Request received</h1><p>Thank you for your interest in Kumiro.</p></main></html>",
+            `<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light'><meta name='theme-color' content='${themes.light.bg}'><title>Request received</title></head><body style='margin:0;padding:24px;background:${themes.light.bg};color:${themes.light.text};font-family:${tokens.body};'><main style='max-width:520px;margin:40px auto;padding:24px;background:${themes.light.surface};border:1px solid ${themes.light.border};border-radius:${tokens.radius};'><h1 style='margin:0 0 8px;font-family:${tokens.display};color:${themes.light.text};'>Request received</h1><p style='margin:0;color:${themes.light.textSecondary};'>Thank you for your interest in Kumiro.</p></main></body></html>`,
             202,
           )
         : c.json({ accepted: true }, 202);

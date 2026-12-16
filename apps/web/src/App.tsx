@@ -11,11 +11,11 @@ export function AppShell({ children }: { children: ReactNode }) {
     <ErrorBoundary>
       <ThemeProvider>
         <I18nProvider>
-          <ToastProvider>
-            <MotionProvider>
+          <MotionProvider>
+            <ToastProvider>
               <BrowserRouter>{children}</BrowserRouter>
-            </MotionProvider>
-          </ToastProvider>
+            </ToastProvider>
+          </MotionProvider>
         </I18nProvider>
       </ThemeProvider>
     </ErrorBoundary>

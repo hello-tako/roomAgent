@@ -1,3 +1,4 @@
+import { themes } from "../../../../packages/brand/src/tokens";
 import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
 import { getHuman } from "./session";
@@ -297,7 +298,7 @@ function normalizeCursor(row: Record<string, unknown>): CollabCursor {
     actor_type: row.actor_type === "employee" ? "employee" : "human",
     actor_id: String(row.actor_id ?? ""),
     display_name: String(row.display_name ?? row.actor_id ?? "Collaborator"),
-    color: String(row.color ?? "#2de2c4"),
+    color: String(row.color ?? themes.light.accent),
     anchor: Number(row.anchor ?? 0),
     head: Number(row.head ?? 0),
     status:

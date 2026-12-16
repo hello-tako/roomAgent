@@ -220,7 +220,7 @@ export function BillingPage() {
       {loadError && (
         <div
           role="alert"
-          className="rounded-2xl border border-[#f8717144] bg-[var(--k-danger-soft)] p-4 text-[13px] text-[var(--k-danger)]"
+          className="rounded-2xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-4 text-[13px] text-[var(--k-danger)]"
         >
           {loadError}
         </div>
@@ -241,7 +241,7 @@ export function BillingPage() {
       )}
 
       {celebrating && (
-        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[#34d39955] bg-[var(--k-success-soft)] p-4">
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] p-4">
           <div className="flex items-center gap-3">
             <Sparkles className="h-5 w-5 text-[var(--k-success)]" />
             <div>
@@ -926,7 +926,7 @@ export function SettingsPage() {
       {loadError && (
         <div
           role="alert"
-          className="rounded-2xl border border-[#f8717144] bg-[var(--k-danger-soft)] p-4 text-[13px] text-[var(--k-danger)]"
+          className="rounded-2xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-4 text-[13px] text-[var(--k-danger)]"
         >
           {loadError}
         </div>
@@ -1072,7 +1072,7 @@ export function SettingsPage() {
             {privacyError && (
               <div
                 role="alert"
-                className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+                className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
               >
                 {privacyError}
               </div>
@@ -1207,7 +1207,7 @@ export function SettingsPage() {
               )}
             </div>
 
-            <div className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] p-4">
+            <div className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-4">
               {deletionScheduled ? (
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -1224,7 +1224,7 @@ export function SettingsPage() {
                         type="button"
                         disabled={privacyBusy}
                         onClick={() => void handleExecuteDeletion()}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-white disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         Execute permanent deletion
@@ -1280,7 +1280,7 @@ export function SettingsPage() {
                       type="button"
                       disabled={privacyBusy || deleteConfirmText.trim() !== "DELETE"}
                       onClick={() => void handleRequestDeletion()}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-white disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       Request workspace deletion
@@ -1335,7 +1335,7 @@ export function SettingsPage() {
             {totpError && (
               <div
                 role="alert"
-                className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
+                className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--k-danger)]"
               >
                 {totpError}
               </div>
@@ -1357,7 +1357,7 @@ export function SettingsPage() {
                   <div
                     role="img"
                     aria-label="Authenticator QR code"
-                    className="inline-block shrink-0 rounded-xl bg-white p-2.5"
+                    className="inline-block shrink-0 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5"
                   >
                     <QRCodeSVG value={totpSetup.otpauth_uri} size={136} />
                   </div>
@@ -1484,7 +1484,7 @@ export function SettingsPage() {
                 <button
                   type="submit"
                   disabled={totpBusy || totpDisableCode.trim().length < 6}
-                  className="rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
+                  className="rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
                 >
                   Disable 2FA
                 </button>

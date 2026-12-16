@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { readFile, writeFile, mkdir, cp } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { themes, tokens } from "../packages/brand/src/tokens.ts";
 const root = fileURLToPath(new URL("../", import.meta.url)),
   src = path.join(root, "packages/brand/assets");
 const require = createRequire(new URL("../apps/web/package.json", import.meta.url));
@@ -14,7 +15,7 @@ try {
   const page = await browser.newPage({ deviceScaleFactor: 1 });
   const svg = await readFile(path.join(src, "icon.svg"), "utf8");
   const data = "data:image/svg+xml;base64," + Buffer.from(svg).toString("base64");
-  const output = path.join(root, "apps/landing/public/brand");
+  const output = path.join(root, "apps/web/public/brand");
   await mkdir(output, { recursive: true });
   for (const icon of ["icon", "lockup", "wordmark", "monochrome"])
     await cp(path.join(src, icon + ".svg"), path.join(output, icon + ".svg"));
@@ -56,7 +57,7 @@ try {
     await raster(
       512,
       512,
-      `<body style="background:#3b2be0;display:grid;place-items:center"><img width="280" src="${data}">`,
+      `<body style="background:${tokens.indigo};display:grid;place-items:center"><img width="280" src="${data}">`,
     ),
   );
   const font = (
@@ -67,10 +68,9 @@ try {
     await raster(
       1200,
       630,
-      `<style>@font-face{font-family:K;src:url(data:font/woff2;base64,${font})}body{background:#fff4e6;color:#12112a;display:flex;align-items:center;justify-content:center;gap:48px;font:700 128px K,sans-serif}small{display:block;font-size:34px}</style><img width="210" src="${data}"><div>Kumiro<small>One room. Many agents. One rhythm.</small></div>`,
+      `<style>@font-face{font-family:K;src:url(data:font/woff2;base64,${font})}body{background:${themes.light.bgWarm};color:${themes.light.text};display:flex;align-items:center;justify-content:center;gap:48px;font:700 128px K,sans-serif}small{display:block;font-size:34px}</style><img width="210" src="${data}"><div>Kumiro<small>One room. Many agents. One rhythm.</small></div>`,
     ),
   );
-  await cp(output, path.join(root, "apps/web/public/brand"), { recursive: true });
 } finally {
   await browser.close();
 }

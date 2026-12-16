@@ -1,10 +1,20 @@
 import { ArrowRight, CheckCircle2, Layers } from "lucide-react";
 import { useEffect } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
-import { AGENT_BRAND_LIST, AgentLogo } from "../shared/agent-logos";
+import { AGENT_BRAND_LIST, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
 import { BRAND_URLS, CONSOLE_URL } from "../shared/constants";
 import { useI18n, type Locale } from "../shared/i18n";
 import { Badge, navigateWithTransition } from "../shared/ui";
+
+const PERSONA_AGENT_STYLE: Record<AgentBrandId, { fg: string; soft: string }> = {
+  claude: { fg: "var(--k-agent-claude)", soft: "var(--k-agent-claude-soft)" },
+  codex: { fg: "var(--k-agent-codex)", soft: "var(--k-agent-codex-soft)" },
+  gemini: { fg: "var(--k-agent-gemini)", soft: "var(--k-agent-gemini-soft)" },
+  cursor: { fg: "var(--k-agent-cursor)", soft: "var(--k-agent-cursor-soft)" },
+  copilot: { fg: "var(--k-agent-grok)", soft: "var(--k-agent-grok-soft)" },
+  windsurf: { fg: "var(--k-agent-kimi)", soft: "var(--k-agent-kimi-soft)" },
+  mcp: { fg: "var(--k-agent-custom)", soft: "var(--k-agent-custom-soft)" },
+};
 
 export const PERSONA_IDS = ["dev", "creator", "commerce", "research", "support", "agency"] as const;
 
@@ -257,11 +267,10 @@ export function W6PersonaRoute() {
               >
                 <span
                   style={{
-                    backgroundColor: brand.accentSoft,
-                    borderColor: `${brand.accent}44`,
-                    color: brand.accent,
+                    backgroundColor: PERSONA_AGENT_STYLE[brand.id].soft,
+                    color: PERSONA_AGENT_STYLE[brand.id].fg,
                   }}
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--k-border)]"
                 >
                   <AgentLogo id={brand.id} size={18} />
                 </span>

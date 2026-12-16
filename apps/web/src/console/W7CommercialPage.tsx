@@ -900,12 +900,12 @@ export function W7CommercialPage() {
   const cardCls =
     "min-w-0 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 sm:p-5";
   const inputCls =
-    "min-h-[44px] w-full min-w-0 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]";
+    "min-h-[44px] w-full min-w-0 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]";
   const labelCls = "mb-1 block text-[12px] font-medium text-[var(--k-text-secondary)]";
   const primaryBtnCls =
     "inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50";
   const secondaryBtnCls =
-    "inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-border-strong)] disabled:opacity-50";
+    "inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50";
 
   return (
     <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-6 p-4 sm:p-6">
@@ -1672,7 +1672,7 @@ export function W7CommercialPage() {
                                 setAcceptTokens((prev) => ({ ...prev, [tr.id]: e.target.value }))
                               }
                               placeholder="Transfer token (required)"
-                              className="min-h-[44px] w-44 max-w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--k-text)]"
+                              className="min-h-[44px] w-44 max-w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--k-text)] focus:border-[var(--k-focus-ring)]"
                             />
                             <button
                               type="button"
@@ -1786,7 +1786,7 @@ export function W7CommercialPage() {
                             type="checkbox"
                             checked={ssoEnabled}
                             onChange={(e) => setSsoEnabled(e.target.checked)}
-                            className="h-5 w-5 rounded border-[var(--k-border)]"
+                            className="h-5 w-5 rounded border-[var(--k-border-strong)] accent-[var(--k-accent)]"
                           />
                           <label
                             htmlFor="w7-sso-enabled"

@@ -253,7 +253,7 @@ export function McpOAuthConsentPage() {
             <select
               value={employeeId}
               onChange={(e) => setEmployeeId(e.target.value)}
-              className="mt-1.5 w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] px-3 py-2 text-[13px] text-[var(--k-text)]"
+              className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]"
             >
               {V7_UI && (
                 <option value="" disabled>
@@ -384,7 +384,7 @@ export function McpDeviceApprovePage() {
             value={userCode}
             onChange={(e) => setUserCode(e.target.value)}
             placeholder="ABCD-1234"
-            className="mt-1.5 w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] px-3 py-2 font-mono text-[14px] text-[var(--k-text)]"
+            className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[14px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]"
           />
         </label>
 
@@ -394,7 +394,7 @@ export function McpDeviceApprovePage() {
             value={employeeId}
             onChange={(e) => setEmployeeId(e.target.value)}
             placeholder="emp_..."
-            className="mt-1.5 w-full rounded-xl border border-[var(--k-border)] bg-[var(--k-bg)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)]"
+            className="mt-1.5 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-focus-ring)]"
           />
         </label>
 

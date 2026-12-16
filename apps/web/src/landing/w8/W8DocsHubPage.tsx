@@ -221,7 +221,7 @@ export function W8DocsHubPage() {
                     )}
 
                     {sec.callout && (
-                      <div className="flex items-start gap-3 rounded-2xl border border-[#fbbf2444] bg-[var(--k-warning-soft)] p-4">
+                      <div className="flex items-start gap-3 rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-4">
                         <AlertTriangle
                           className="mt-0.5 h-5 w-5 shrink-0 text-[var(--k-warning)]"
                           aria-hidden="true"
@@ -266,7 +266,7 @@ export function W8DocsHubPage() {
                             </ul>
                           )}
                           {item.code && (
-                            <div className="mt-4 min-w-0 rounded-xl border border-[var(--k-border-strong)] bg-[#05060a] p-4">
+                            <div className="mt-4 min-w-0 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 text-[var(--k-text)]">
                               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                                 <span
                                   translate="no"
@@ -281,7 +281,7 @@ export function W8DocsHubPage() {
                                 <button
                                   type="button"
                                   onClick={() => handleCopy(item.code!.id, item.code!.code)}
-                                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[var(--k-border)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
+                                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
                                 >
                                   {copiedId === item.code.id ? (
                                     <Check
@@ -298,7 +298,7 @@ export function W8DocsHubPage() {
                               </div>
                               <pre
                                 translate="no"
-                                className="notranslate m-0 max-w-full overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-accent)]"
+                                className="notranslate m-0 max-w-full overflow-x-auto font-mono text-[12px] leading-relaxed text-[var(--k-text)]"
                               >
                                 <code>{item.code.code}</code>
                               </pre>

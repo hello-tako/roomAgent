@@ -1,33 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
   <defs>
-    <radialGradient id="og-glow-1" cx="28%" cy="25%" r="55%">
-      <stop offset="0%" stop-color="#2de2c4" stop-opacity="0.28" />
-      <stop offset="100%" stop-color="#07080c" stop-opacity="0" />
+    <radialGradient id="og-glow-1" cx="28%" cy="25%" r="58%">
+      <stop offset="0%" stop-color="#3B2BE0" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="#FAF8F4" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="og-glow-2" cx="76%" cy="74%" r="50%">
-      <stop offset="0%" stop-color="#8b7bff" stop-opacity="0.24" />
-      <stop offset="100%" stop-color="#07080c" stop-opacity="0" />
+    <radialGradient id="og-glow-2" cx="80%" cy="74%" r="52%">
+      <stop offset="0%" stop-color="#FF6B4A" stop-opacity="0.13" />
+      <stop offset="100%" stop-color="#FFF4E6" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="og-k" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2de2c4" />
-      <stop offset="100%" stop-color="#8b7bff" />
-    </linearGradient>
   </defs>
-  <rect width="1200" height="630" fill="#07080c" />
+  <rect width="1200" height="630" fill="#FAF8F4" />
   <rect width="1200" height="630" fill="url(#og-glow-1)" />
   <rect width="1200" height="630" fill="url(#og-glow-2)" />
+  <rect x="44" y="40" width="1112" height="550" rx="28" fill="#FFFFFF" fill-opacity="0.76" stroke="#DFD9CE" stroke-width="1.5" />
   <g transform="translate(88 88)">
-    <rect width="64" height="64" rx="16" fill="#10131d" stroke="rgba(255,255,255,0.14)" stroke-width="1.5" />
-    <rect x="16" y="14" width="9" height="36" rx="4.5" fill="url(#og-k)" />
-    <path d="M46 15L28 32L47 49" stroke="url(#og-k)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
-    <text x="84" y="44" fill="#f3f5f8" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.03em">Kumiro Security</text>
+    <rect width="64" height="64" rx="16" fill="#3B2BE0" />
+    <path d="M19 46V18m25 0L27 32l17 14" fill="none" stroke="#FFF4E6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="49" cy="15" r="5" fill="#FF6B4A" />
+    <text x="84" y="44" fill="#12112A" font-family="'Space Grotesk', system-ui, -apple-system, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.03em">Kumiro Security</text>
   </g>
-  <text x="88" y="282" fill="#f3f5f8" font-family="system-ui, -apple-system, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.04em">Defense-in-depth</text>
-  <text x="88" y="356" fill="url(#og-k)" font-family="system-ui, -apple-system, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.04em">for AI coding fleets.</text>
-  <text x="88" y="432" fill="#9ba3b4" font-family="system-ui, -apple-system, sans-serif" font-size="25">Immutable hash-chain audit logs · Zero self-approval · 2FA/TOTP</text>
-  <text x="88" y="470" fill="#9ba3b4" font-family="system-ui, -apple-system, sans-serif" font-size="25">Deterministic file leases · RBAC · Automatic secret redaction</text>
-  <g transform="translate(88 524)">
-    <rect width="340" height="44" rx="22" fill="rgba(45,226,196,0.12)" stroke="rgba(45,226,196,0.4)" />
-    <text x="24" y="28" fill="#2de2c4" font-family="monospace" font-size="16" font-weight="600">kumiro.dev/security · Zero Trust</text>
+  <text x="88" y="280" fill="#12112A" font-family="'Space Grotesk', system-ui, -apple-system, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.04em">Defense-in-depth</text>
+  <text x="88" y="354" fill="#3B2BE0" font-family="'Space Grotesk', system-ui, -apple-system, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.04em">for AI coding fleets.</text>
+  <text x="88" y="430" fill="#5C5975" font-family="system-ui, -apple-system, sans-serif" font-size="25">Immutable hash-chain audit logs · Zero self-approval · 2FA/TOTP</text>
+  <text x="88" y="468" fill="#5C5975" font-family="system-ui, -apple-system, sans-serif" font-size="25">Deterministic file leases · RBAC · Automatic secret redaction</text>
+  <g transform="translate(88 518)">
+    <rect width="356" height="44" rx="22" fill="#FFFFFF" stroke="#DFD9CE" stroke-width="1.5" />
+    <circle cx="24" cy="22" r="5" fill="#FF6B4A" />
+    <text x="40" y="28" fill="#3B2BE0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600">kumiro.dev/security · Zero Trust</text>
   </g>
 </svg>

@@ -1,8 +1,38 @@
+import { themes, tokens } from "../../brand/src/tokens";
 import { brandUrls, type BrandEnvironment } from "./brand";
 type Surface = "landing" | "console" | "admin";
 /** Same-origin console path that returns the Access application token for this request. */
 export const ACCESS_ASSERTION_PATH = "/__access/assertion";
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const STATIC_FILE_EXT_RE = /\/[^/]+\.[a-z0-9]{1,8}$/i;
+
+export function renderLightNotFoundHtml(homeHref = "/"): string {
+  const safeHref = homeHref
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+  return [
+    "<!doctype html>",
+    '<html lang="en" data-theme="light">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<meta name="color-scheme" content="light">',
+    `<meta name="theme-color" content="${themes.light.bg}">`,
+    "<title>404 — Page not found · Kumiro</title>",
+    "</head>",
+    `<body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:${themes.light.bg};color:${themes.light.text};font-family:${tokens.body};'>`,
+    `<main style='max-width:440px;width:100%;background:${themes.light.surface};border:1px solid ${themes.light.border};border-radius:${tokens.radiusLg};padding:32px;box-shadow:${tokens.shadowCard};'>`,
+    `<p style='margin:0 0 8px;font-family:${tokens.mono};font-size:12px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:${themes.light.accent};'>404 · Kumiro</p>`,
+    `<h1 style='margin:0 0 10px;font-family:${tokens.display};font-size:24px;line-height:1.25;color:${themes.light.text};'>Page not found</h1>`,
+    `<p style='margin:0 0 20px;font-size:14px;line-height:1.6;color:${themes.light.textMuted};'>The requested page could not be found.</p>`,
+    `<a href="${safeHref}" style="display:inline-block;padding:10px 16px;border-radius:${tokens.radius};background:${themes.light.accent};color:${themes.light.accentFg};font-size:14px;font-weight:600;text-decoration:none;">Return to Kumiro</a>`,
+    "</main>",
+    "</body>",
+    "</html>",
+  ].join("");
+}
 const KNOWN_LANDING_ROUTES = new Set([
   "/",
   "/pricing",
@@ -73,7 +103,17 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
           status: 301,
           headers: { ...base, location: site.origin + url.pathname + url.search },
         });
-      if (url.origin !== expected) return new Response("Not found", { status: 404, headers: base });
+      if (url.origin !== expected) {
+        return new Response(request.method === "HEAD" ? null : renderLightNotFoundHtml(expected), {
+          status: 404,
+          headers: {
+            ...base,
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": csp,
+            ...(surface !== "landing" ? { "cache-control": "private, no-store" } : {}),
+          },
+        });
+      }
       // The console sits behind a Cloudflare Access application; the API host does not, so the
       // edge-injected application token is handed to same-origin script, which forwards it to
       // the API (which verifies signature, audience and the invited identity). No CORS headers:
@@ -113,12 +153,22 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       if (surface !== "landing") headers.set("cache-control", "private, no-store");
       let status = asset.status;
       if (surface === "landing" && /^\/(?:vi\/|ja\/)?404\/?$/.test(url.pathname)) status = 404;
+      const isStaticFile = STATIC_FILE_EXT_RE.test(url.pathname);
       if (
         surface !== "landing" &&
-        /\/[^/]+\.[a-z0-9]{1,8}$/i.test(url.pathname) &&
+        isStaticFile &&
         headers.get("content-type")?.includes("text/html")
       )
         return new Response(null, { status: 404, headers });
+      if (status === 404 && !isStaticFile && !headers.get("content-type")?.includes("text/html")) {
+        headers.set("content-type", "text/html; charset=utf-8");
+        headers.set("content-security-policy", csp);
+        const homeHref = surface === "console" ? "/app/hub" : "/";
+        return new Response(request.method === "HEAD" ? null : renderLightNotFoundHtml(homeHref), {
+          status: 404,
+          headers,
+        });
+      }
       return new Response(request.method === "HEAD" ? null : asset.body, { status, headers });
     },
   };

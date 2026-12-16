@@ -169,7 +169,7 @@ export function W8ChangelogPage() {
                   className={`inline-flex min-h-[44px] items-center rounded-xl border px-3.5 py-2 text-[13px] font-medium transition-colors ${
                     active
                       ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                      : "border-[var(--k-border)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-border-strong)] hover:text-[var(--k-text)]"
+                      : "border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
                   }`}
                 >
                   {filter.label}

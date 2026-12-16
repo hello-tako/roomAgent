@@ -793,7 +793,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {dirError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{dirError}</span>
@@ -957,7 +957,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {dagError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{dagError}</span>
@@ -1201,7 +1201,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {costError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{costError}</span>
@@ -1394,7 +1394,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {approvalsError && (
                 <div
                   role="alert"
-                  className="mb-3 flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="mb-3 flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{approvalsError}</span>
@@ -1454,7 +1454,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
                             type="button"
                             disabled={decidingId === item.id}
                             onClick={() => void handleRiskyDecision(item, "rejected")}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-danger)] hover:opacity-90 disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-danger)] hover:opacity-90 disabled:opacity-50"
                           >
                             <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                             Reject
@@ -1596,7 +1596,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
               {schedError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl border border-[#f8717144] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--k-danger)]"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{schedError}</span>
