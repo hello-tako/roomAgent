@@ -27,6 +27,7 @@ export default defineConfig({
         "v8-console-evidence.spec.ts",
         "v8-gate5-ux-journey.spec.ts",
         "w1-governance-privacy.spec.ts",
+        "w2-agent-runtime.spec.ts",
       ],
       use: {
         baseURL: CONSOLE_URL,

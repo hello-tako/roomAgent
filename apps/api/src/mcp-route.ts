@@ -37,6 +37,9 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { GitHubClient, GitHubClientError, isGitHubConfigured } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { tryHandleW2ModernMcpRpc } from "./w2-mcp-a2a";
+import { normalizeMemoryTag, searchRoomMemoryWithFilters } from "./w2-memory-search";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 type GitHubClientFactory = (env: Env) => GitHubClient;
@@ -90,8 +93,16 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
 
 const ALL_MCP_TOOLS = new Set(Object.keys(MCP_TOOL_PERMISSION_REQUIREMENTS));
 
+export const W2_MCP_TOOL_REQUIREMENTS: Record<string, ToolPermissionRequirement> = {
+  room_memory_search: { kind: "all", permissions: ["room.read"] },
+};
+
+function toolPermissionRequirement(toolName: string): ToolPermissionRequirement | undefined {
+  return MCP_TOOL_PERMISSION_REQUIREMENTS[toolName] ?? W2_MCP_TOOL_REQUIREMENTS[toolName];
+}
+
 function permissionRequirementDescription(toolName: string): string {
-  const requirement = MCP_TOOL_PERMISSION_REQUIREMENTS[toolName];
+  const requirement = toolPermissionRequirement(toolName);
   if (!requirement || requirement.kind === "none") {
     return "No additional permission is required.";
   }
@@ -116,7 +127,7 @@ function forbiddenToolCallError(toolName: string) {
       permission_rule: "unjoined-only",
     });
   }
-  const requirement = MCP_TOOL_PERMISSION_REQUIREMENTS[toolName];
+  const requirement = toolPermissionRequirement(toolName);
   if (!requirement || requirement.kind === "none") {
     return toolErr(
       "FORBIDDEN",
@@ -706,6 +717,10 @@ function isRelevantEvent(
   if (type === "room.paused" || type === "room.resumed") {
     return true;
   }
+  if (type.startsWith("elicitation.")) {
+    const targetEmployee = event.data.employee_id;
+    return targetEmployee === undefined || targetEmployee === employeeId;
+  }
   if (type === "agent.muted" || type.startsWith("lease.") || type.startsWith("review.")) {
     const targetEmployee = event.data.employee_id;
     return targetEmployee === undefined || targetEmployee === employeeId;
@@ -839,7 +854,12 @@ function buildMcpServer(
   const employee = isAuthenticatedEmployee(employeeContext) ? employeeContext : null;
   const server = new McpServer(
     { name: "roomagent", version: "1.0.0" },
-    { instructions: MCP_INSTRUCTIONS },
+    {
+      instructions: MCP_INSTRUCTIONS,
+      ...(isUltraFlagEnabled(env, "W2_MCP_MODERN_ENABLED")
+        ? { capabilities: { resources: { subscribe: true } } }
+        : {}),
+    },
   );
   if (ALL_MCP_TOOLS.has("room_join")) {
     server.registerTool(
@@ -3274,6 +3294,76 @@ function buildMcpServer(
     );
   }
 
+  if (isUltraFlagEnabled(env, "W2_MEMORY_SEARCH_ENABLED")) {
+    server.registerTool(
+      "room_memory_search",
+      {
+        description: describeToolAccess(
+          "room_memory_search",
+          "Search active room memory notes by text query, tag, and kind.",
+        ),
+        inputSchema: {
+          ...sessionArgSchema,
+          room_id: z.string().min(1),
+          q: z.string().max(120).optional(),
+          tag: z.string().max(32).optional(),
+          kind: z.enum(["summary", "decision", "fact"]).optional(),
+          limit: z.number().int().min(1).max(100).optional().default(50),
+        },
+      },
+      async (args) => {
+        if (!isAuthenticatedEmployee(employee)) {
+          return toolErr("NOT_AUTHENTICATED", "A valid session is required.");
+        }
+        if (!isId(args.room_id, "room")) {
+          return toolErr("VALIDATION", "room_id is not valid.");
+        }
+        if (args.q !== undefined && args.q.includes("\0")) {
+          return toolErr("VALIDATION", "q must not contain null bytes.");
+        }
+        let normalizedTag: string | undefined;
+        if (args.tag !== undefined && args.tag.trim().length > 0) {
+          const parsedTag = normalizeMemoryTag(args.tag);
+          if (!parsedTag) {
+            return toolErr("VALIDATION", "tag must match ^[a-z0-9_-]{1,32}$.");
+          }
+          normalizedTag = parsedTag;
+        }
+        const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
+        if (!scopeCheck.ok) {
+          return toolErr(scopeCheck.code, scopeCheck.message);
+        }
+        const member = await env.DB.prepare(
+          `SELECT 1 AS ok
+           FROM room_memberships m
+           JOIN rooms r ON r.org_id = m.org_id AND r.id = m.room_id
+           WHERE m.org_id = ? AND m.room_id = ? AND m.employee_id = ?
+             AND m.status = 'active' AND r.status = 'active'`,
+        )
+          .bind(employee.orgId, args.room_id, employee.employeeId)
+          .first<{ ok: number }>();
+        if (!member?.ok) {
+          return toolErr("FORBIDDEN", "Access to this room is forbidden.");
+        }
+        if (!(await controls(env.DB, employee.orgId)).memory) {
+          return toolErr("FORBIDDEN", "Room memory is unavailable.");
+        }
+        if (await checkFeature(env, employee.orgId, "room_memory")) {
+          return toolErr("FORBIDDEN", "Room memory is not included in the workspace plan.");
+        }
+        const notes = await searchRoomMemoryWithFilters(env.DB, {
+          orgId: employee.orgId,
+          roomId: args.room_id,
+          q: args.q,
+          tag: normalizedTag,
+          kind: args.kind,
+          limit: args.limit,
+        });
+        return toolOk({ room_id: args.room_id, notes, count: notes.length });
+      },
+    );
+  }
+
   return server;
 }
 
@@ -3493,20 +3583,43 @@ export function registerMcpRoutes(
         { orgId: employee.orgId, employeeId: employee.employeeId },
       );
 
+    if (isUltraFlagEnabled(c.env, "W2_MCP_MODERN_ENABLED")) {
+      const w2Modern = await tryHandleW2ModernMcpRpc({
+        env: c.env,
+        rpc,
+        rpcId,
+        method: rpcMethod,
+        employee,
+        verifyScope: (emp, scope) => verifyEmployeeScope(c.env, emp, scope),
+      });
+      if (w2Modern) {
+        return w2Modern;
+      }
+    }
+
     if (rpcMethod === "tools/call") {
       const params =
         rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params)
           ? (rpc.params as Record<string, unknown>)
           : null;
       const toolName = typeof params?.name === "string" ? params.name : null;
+      const w2MemorySearchTool =
+        toolName === "room_memory_search" && isUltraFlagEnabled(c.env, "W2_MEMORY_SEARCH_ENABLED");
       const allowed = permittedToolsFor(employee);
+      const w2Allowed =
+        w2MemorySearchTool &&
+        employee !== null &&
+        W2_MCP_TOOL_REQUIREMENTS.room_memory_search!.permissions.every((p) =>
+          employee.permissions.has(p),
+        );
       if (
         employee?.authKind === "gateway_token" &&
         toolName &&
-        ALL_MCP_TOOLS.has(toolName) &&
-        toolName !== "room_join" &&
-        (!allowed.has(toolName) ||
-          !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))
+        ((ALL_MCP_TOOLS.has(toolName) &&
+          toolName !== "room_join" &&
+          (!allowed.has(toolName) ||
+            !(await gatewayActionAllowed(c.env, employee, toolName, params?.arguments)))) ||
+          (w2MemorySearchTool && !w2Allowed))
       ) {
         const response = jsonRpcError(rpcId, -32003, "insufficient_scope", 403, {
           code: "insufficient_scope",
@@ -3518,7 +3631,12 @@ export function registerMcpRoutes(
         const flags = await controls(c.env.DB, employee.orgId);
         if (
           flags.locked ||
-          (!flags.memory && ["room_note", "room_context"].includes(toolName ?? "")) ||
+          (!flags.memory &&
+            [
+              "room_note",
+              "room_context",
+              ...(w2MemorySearchTool ? ["room_memory_search"] : []),
+            ].includes(toolName ?? "")) ||
           (!flags.dag && toolName === "task_plan")
         ) {
           return new Response(
@@ -3531,17 +3649,20 @@ export function registerMcpRoutes(
           );
         }
       }
-      if (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) {
+      if (
+        (toolName && ALL_MCP_TOOLS.has(toolName) && !allowed.has(toolName)) ||
+        (w2MemorySearchTool && !w2Allowed)
+      ) {
         const denial = employee
-          ? forbiddenToolCallError(toolName)
+          ? forbiddenToolCallError(toolName!)
           : toolErr("NOT_AUTHENTICATED", `A valid session is required to call ${toolName}.`);
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: denial }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       }
-      if (employee && toolName && ALL_MCP_TOOLS.has(toolName)) {
-        if (["room_note", "room_context"].includes(toolName)) {
+      if (employee && toolName && (ALL_MCP_TOOLS.has(toolName) || w2MemorySearchTool)) {
+        if (["room_note", "room_context", "room_memory_search"].includes(toolName)) {
           const locked = await checkFeature(c.env, employee.orgId, "room_memory");
           if (locked) {
             return new Response(

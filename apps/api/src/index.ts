@@ -63,6 +63,14 @@ import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit"
 import { registerW1AuditRoutes } from "./w1-audit-log";
 import { registerW1PrivacyRoutes, runW1PrivacyLifecycleSweep } from "./w1-privacy";
 import { registerW1SecurityRoutes } from "./w1-security";
+import { registerW2AgentDirectoryRoutes } from "./w2-agent-directory";
+import { registerW2McpA2ARoutes } from "./w2-mcp-a2a";
+import { registerW2MemorySearchRoutes } from "./w2-memory-search";
+import { registerW2DagPlannerRoutes } from "./w2-dag-planner";
+import { registerW2CostGuardRoutes } from "./w2-cost-guard";
+import { registerW2RiskyApprovalRoutes } from "./w2-risky-approvals";
+import { registerW2ScheduleRoutes, runDueRoomSchedules } from "./w2-schedules";
+import { registerW2SandboxRoutes } from "./w2-sandbox-adapter";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -671,11 +679,15 @@ registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
+// W2 owns `/v1/rooms/:roomId/a2a` (W2_MCP_MODERN_ENABLED) and `/v1/approvals/callbacks/*` (W2_RISKY_APPROVALS_ENABLED).
+function isW2OwnedV1Path(path: string): boolean {
+  return path.startsWith("/v1/approvals/callbacks/") || /^\/v1\/rooms\/[^/]+\/a2a$/.test(path);
+}
+
 for (const pattern of [
   "/.well-known/oauth-protected-resource",
   "/.well-known/oauth-authorization-server",
   "/oauth/mcp/*",
-  "/v1/*",
   "/acp/*",
   "/orgs/:orgId/tokens",
   "/orgs/:orgId/tokens/*",
@@ -699,6 +711,10 @@ for (const pattern of [
 ]) {
   app.use(pattern, requireV7Gateway);
 }
+app.use("/v1/*", async (c, next) => {
+  if (isW2OwnedV1Path(c.req.path)) return next();
+  return requireV7Gateway(c, next);
+});
 
 registerGatewayTokenRoutes(app);
 registerW1AuditRoutes(app);
@@ -725,6 +741,14 @@ registerRoomNotifications(app);
 registerRoomLifecycle(app);
 registerRoomBoard(app);
 registerRoomTemplates(app);
+registerW2AgentDirectoryRoutes(app);
+registerW2McpA2ARoutes(app);
+registerW2MemorySearchRoutes(app);
+registerW2DagPlannerRoutes(app);
+registerW2CostGuardRoutes(app);
+registerW2RiskyApprovalRoutes(app);
+registerW2ScheduleRoutes(app);
+registerW2SandboxRoutes(app);
 
 app.notFound((c) =>
   c.json(
@@ -881,6 +905,9 @@ export default {
     }
     if (isUltraFlagEnabled(env, "W1_PRIVACY_LIFECYCLE_ENABLED")) {
       ctx.waitUntil(runW1PrivacyLifecycleSweep(env, event.scheduledTime));
+    }
+    if (isUltraFlagEnabled(env, "W2_SCHEDULES_ENABLED")) {
+      ctx.waitUntil(runDueRoomSchedules(env, event.scheduledTime));
     }
   },
   fetch: app.fetch.bind(app),

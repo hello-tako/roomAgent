@@ -756,6 +756,407 @@ export class TaskDO extends DurableObject<TaskEnv> {
     }
   }
 
+  private async withTaskLocks<T>(taskIds: string[], fn: () => Promise<T>): Promise<T> {
+    const uniqueSorted = [...new Set(taskIds.filter(Boolean))].sort();
+    const acquireAt = (index: number): Promise<T> => {
+      if (index >= uniqueSorted.length) {
+        return fn();
+      }
+      return this.withTaskLock(uniqueSorted[index], () => acquireAt(index + 1));
+    };
+    return acquireAt(0);
+  }
+
+  async replaceDependency(input: {
+    orgId: string;
+    roomId: string;
+    oldParentTaskId: string;
+    newParentTaskId: string;
+    additionalParentDeps?: string[];
+  }): Promise<{
+    decision: "ALLOW" | "DENY";
+    reason: string;
+    rewiredTaskIds: string[];
+  }> {
+    const bound = this.bound();
+    if (!bound || input.orgId !== bound.orgId) {
+      return { decision: "DENY", reason: "TENANT_BOUNDARY", rewiredTaskIds: [] };
+    }
+    if (
+      !isId(input.roomId, "room") ||
+      !isId(input.oldParentTaskId, "task") ||
+      !isId(input.newParentTaskId, "task") ||
+      input.oldParentTaskId === input.newParentTaskId
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT", rewiredTaskIds: [] };
+    }
+    const extraDepsRaw = input.additionalParentDeps ?? [];
+    if (
+      !Array.isArray(extraDepsRaw) ||
+      extraDepsRaw.length > 64 ||
+      extraDepsRaw.some((dep) => typeof dep !== "string" || !isId(dep, "task"))
+    ) {
+      return { decision: "DENY", reason: "INVALID_INPUT", rewiredTaskIds: [] };
+    }
+    const extraDeps = [...new Set(extraDepsRaw)].filter(
+      (dep) => dep !== input.newParentTaskId && dep !== input.oldParentTaskId,
+    );
+
+    const candidateChildren = this.ctx.storage.sql
+      .exec<{ task_id: string }>(
+        "SELECT task_id FROM task_dependencies WHERE depends_on = ? ORDER BY task_id",
+        input.oldParentTaskId,
+      )
+      .toArray()
+      .map((r) => r.task_id);
+
+    const lockTargets = [
+      input.oldParentTaskId,
+      input.newParentTaskId,
+      ...extraDeps,
+      ...candidateChildren,
+    ];
+
+    return this.withTaskLocks(lockTargets, async () => {
+      const oldParent = this.taskById(input.oldParentTaskId);
+      const newParent = this.taskById(input.newParentTaskId);
+      if (
+        !oldParent ||
+        !newParent ||
+        oldParent.room_id !== input.roomId ||
+        newParent.room_id !== input.roomId
+      ) {
+        return { decision: "DENY", reason: "TENANT_BOUNDARY", rewiredTaskIds: [] };
+      }
+
+      for (const dep of extraDeps) {
+        const parentTask = this.taskById(dep);
+        if (!parentTask || parentTask.room_id !== input.roomId) {
+          return { decision: "DENY", reason: "TENANT_BOUNDARY", rewiredTaskIds: [] };
+        }
+      }
+
+      const lockedSet = new Set(candidateChildren);
+      const currentChildIds = this.ctx.storage.sql
+        .exec<{ task_id: string }>(
+          "SELECT task_id FROM task_dependencies WHERE depends_on = ? ORDER BY task_id",
+          input.oldParentTaskId,
+        )
+        .toArray()
+        .map((r) => r.task_id)
+        .filter((id) => id !== input.newParentTaskId && lockedSet.has(id));
+
+      const eligibleChildren: TaskRow[] = [];
+      for (const childId of currentChildIds) {
+        const child = this.taskById(childId);
+        if (
+          child &&
+          child.room_id === input.roomId &&
+          ["BLOCKED", "PAUSED", "CREATED", "QUEUED"].includes(child.state)
+        ) {
+          eligibleChildren.push(child);
+        }
+      }
+
+      const baseMap = this.dependencyMap();
+      const proposedMap = new Map<string, string[]>();
+      for (const [k, v] of baseMap.entries()) {
+        proposedMap.set(k, [...v]);
+      }
+      if (extraDeps.length > 0) {
+        const curNewDeps = new Set(proposedMap.get(input.newParentTaskId) ?? []);
+        for (const dep of extraDeps) curNewDeps.add(dep);
+        proposedMap.set(input.newParentTaskId, [...curNewDeps]);
+      }
+      for (const child of eligibleChildren) {
+        const curDeps = (proposedMap.get(child.id) ?? []).filter(
+          (d) => d !== input.oldParentTaskId,
+        );
+        if (!curDeps.includes(input.newParentTaskId)) {
+          curDeps.push(input.newParentTaskId);
+        }
+        proposedMap.set(child.id, curDeps);
+      }
+      if (
+        dependencyCycle(
+          proposedMap,
+          input.newParentTaskId,
+          proposedMap.get(input.newParentTaskId) ?? [],
+        ) ||
+        eligibleChildren.some((child) =>
+          dependencyCycle(proposedMap, child.id, proposedMap.get(child.id) ?? []),
+        )
+      ) {
+        return { decision: "DENY", reason: "DEPENDENCY_CYCLE", rewiredTaskIds: [] };
+      }
+
+      const sql = this.ctx.storage.sql;
+      const at = new Date().toISOString();
+      const addedExtraDeps: string[] = [];
+      const updatedTasksForD1: TaskRow[] = [];
+      const rewiredIds: string[] = [];
+      let undo: (() => void) | null = null;
+
+      this.ctx.storage.transactionSync(() => {
+        const prevTaskSnapshots = new Map<string, TaskRow>();
+        let insertedDagNode = false;
+        const hadNewDepSet = new Set<string>();
+        const hadWaiverSet = new Set<string>();
+
+        const oldDagNode = sql
+          .exec<{ plan_id: string; node_key: string }>(
+            "SELECT plan_id, node_key FROM dag_nodes WHERE task_id = ?",
+            input.oldParentTaskId,
+          )
+          .toArray()[0];
+        if (oldDagNode && !this.isDagNode(input.newParentTaskId)) {
+          sql.exec(
+            "INSERT INTO dag_nodes (task_id, plan_id, node_key, work_kind) VALUES (?, ?, ?, NULL)",
+            input.newParentTaskId,
+            oldDagNode.plan_id,
+            oldDagNode.node_key,
+          );
+          insertedDagNode = true;
+        }
+
+        if (extraDeps.length > 0) {
+          const existingNewDeps = new Set(
+            sql
+              .exec<{ depends_on: string }>(
+                "SELECT depends_on FROM task_dependencies WHERE task_id = ?",
+                input.newParentTaskId,
+              )
+              .toArray()
+              .map((r) => r.depends_on),
+          );
+          for (const dep of extraDeps) {
+            if (!existingNewDeps.has(dep)) {
+              sql.exec(
+                "INSERT INTO task_dependencies (task_id, depends_on) VALUES (?, ?)",
+                input.newParentTaskId,
+                dep,
+              );
+              addedExtraDeps.push(dep);
+            }
+          }
+          const freshNewParent = this.taskById(input.newParentTaskId)!;
+          const pendingNew = this.pendingParents(input.newParentTaskId);
+          if (
+            pendingNew.length > 0 &&
+            (freshNewParent.state === "CREATED" || freshNewParent.state === "QUEUED")
+          ) {
+            const anyFailed = pendingNew.some((pid) =>
+              ["FAILED", "CANCELLED"].includes(this.taskById(pid)?.state ?? ""),
+            );
+            const nextPause = freshNewParent.human_review_required
+              ? freshNewParent.pause_reason
+              : anyFailed
+                ? "UPSTREAM_FAILED"
+                : "DEPENDENCY_PENDING";
+            prevTaskSnapshots.set(freshNewParent.id, freshNewParent);
+            const nextNewParent: TaskRow = {
+              ...freshNewParent,
+              state: "BLOCKED",
+              pause_reason: nextPause,
+              version: freshNewParent.version + 1,
+              updated_at: at,
+            };
+            this.writeRow(nextNewParent);
+            updatedTasksForD1.push(nextNewParent);
+          }
+        }
+
+        for (const child of eligibleChildren) {
+          const freshChild = this.taskById(child.id);
+          if (!freshChild) continue;
+          const alreadyHadNewDep =
+            sql
+              .exec(
+                "SELECT 1 FROM task_dependencies WHERE task_id = ? AND depends_on = ?",
+                freshChild.id,
+                input.newParentTaskId,
+              )
+              .toArray().length > 0;
+          if (alreadyHadNewDep) hadNewDepSet.add(freshChild.id);
+
+          const hadWaiver =
+            sql
+              .exec(
+                "SELECT 1 FROM dag_waivers WHERE task_id = ? AND parent_id = ?",
+                freshChild.id,
+                input.oldParentTaskId,
+              )
+              .toArray().length > 0;
+          if (hadWaiver) hadWaiverSet.add(freshChild.id);
+
+          sql.exec(
+            "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on = ?",
+            freshChild.id,
+            input.oldParentTaskId,
+          );
+          sql.exec(
+            "DELETE FROM dag_waivers WHERE task_id = ? AND parent_id = ?",
+            freshChild.id,
+            input.oldParentTaskId,
+          );
+          if (!alreadyHadNewDep) {
+            sql.exec(
+              "INSERT INTO task_dependencies (task_id, depends_on) VALUES (?, ?)",
+              freshChild.id,
+              input.newParentTaskId,
+            );
+          }
+          rewiredIds.push(freshChild.id);
+
+          const pending = this.pendingParents(freshChild.id);
+          let nextState: TaskState = freshChild.state;
+          let nextPauseReason: string | null = freshChild.pause_reason;
+
+          if (pending.length > 0) {
+            const anyFailed = pending.some((pid) =>
+              ["FAILED", "CANCELLED"].includes(this.taskById(pid)?.state ?? ""),
+            );
+            nextState = "BLOCKED";
+            nextPauseReason = freshChild.human_review_required
+              ? freshChild.pause_reason
+              : anyFailed
+                ? "UPSTREAM_FAILED"
+                : "DEPENDENCY_PENDING";
+          } else if (freshChild.state === "BLOCKED") {
+            nextState = freshChild.human_review_required ? "PAUSED" : "QUEUED";
+            nextPauseReason = freshChild.human_review_required ? freshChild.pause_reason : null;
+          }
+
+          if (freshChild.state !== nextState || freshChild.pause_reason !== nextPauseReason) {
+            prevTaskSnapshots.set(freshChild.id, freshChild);
+            const updatedChild: TaskRow = {
+              ...freshChild,
+              state: nextState,
+              pause_reason: nextPauseReason,
+              version: freshChild.version + 1,
+              updated_at: at,
+            };
+            this.writeRow(updatedChild);
+            updatedTasksForD1.push(updatedChild);
+          }
+        }
+
+        undo = () => {
+          for (const prev of prevTaskSnapshots.values()) {
+            this.writeRow(prev);
+          }
+          for (const childId of rewiredIds) {
+            if (!hadNewDepSet.has(childId)) {
+              sql.exec(
+                "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on = ?",
+                childId,
+                input.newParentTaskId,
+              );
+            }
+            sql.exec(
+              "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on) VALUES (?, ?)",
+              childId,
+              input.oldParentTaskId,
+            );
+            if (hadWaiverSet.has(childId)) {
+              sql.exec(
+                "INSERT OR IGNORE INTO dag_waivers (task_id, parent_id) VALUES (?, ?)",
+                childId,
+                input.oldParentTaskId,
+              );
+            }
+          }
+          for (const dep of addedExtraDeps) {
+            sql.exec(
+              "DELETE FROM task_dependencies WHERE task_id = ? AND depends_on = ?",
+              input.newParentTaskId,
+              dep,
+            );
+          }
+          if (insertedDagNode) {
+            sql.exec("DELETE FROM dag_nodes WHERE task_id = ?", input.newParentTaskId);
+          }
+        };
+      });
+
+      const d1Statements: D1PreparedStatement[] = [];
+      if (addedExtraDeps.length > 0) {
+        d1Statements.push(
+          this.env.DB.prepare(
+            "INSERT OR IGNORE INTO task_dependencies (org_id, task_id, depends_on) SELECT ?, ?, value FROM json_each(?)",
+          ).bind(input.orgId, input.newParentTaskId, JSON.stringify(addedExtraDeps)),
+        );
+      }
+      if (rewiredIds.length > 0) {
+        const rewiredJson = JSON.stringify(rewiredIds);
+        d1Statements.push(
+          this.env.DB.prepare(
+            "DELETE FROM task_dependencies WHERE org_id = ? AND depends_on = ? AND task_id IN (SELECT value FROM json_each(?))",
+          ).bind(input.orgId, input.oldParentTaskId, rewiredJson),
+          this.env.DB.prepare(
+            "DELETE FROM task_dependency_waivers WHERE org_id = ? AND parent_id = ? AND task_id IN (SELECT value FROM json_each(?))",
+          ).bind(input.orgId, input.oldParentTaskId, rewiredJson),
+          this.env.DB.prepare(
+            "INSERT OR IGNORE INTO task_dependencies (org_id, task_id, depends_on) SELECT ?, value, ? FROM json_each(?)",
+          ).bind(input.orgId, input.newParentTaskId, rewiredJson),
+        );
+      }
+      for (const row of updatedTasksForD1) {
+        d1Statements.push(
+          this.env.DB.prepare(
+            `UPDATE tasks
+             SET state = ?, assignee_id = ?, handoff_count = ?, human_review_required = ?,
+                 pause_reason = ?, completion_policy = ?, correlation_id = ?, version = ?, updated_at = ?
+             WHERE org_id = ? AND id = ?`,
+          ).bind(
+            row.state,
+            row.assignee_id,
+            row.handoff_count,
+            row.human_review_required,
+            row.pause_reason,
+            row.completion_policy,
+            row.correlation_id,
+            row.version,
+            row.updated_at,
+            input.orgId,
+            row.id,
+          ),
+        );
+      }
+
+      if (d1Statements.length > 0) {
+        try {
+          await this.env.DB.batch(d1Statements);
+        } catch (error) {
+          this.ctx.storage.transactionSync(() => {
+            undo?.();
+          });
+          throw error;
+        }
+      }
+
+      for (const row of updatedTasksForD1) {
+        if (row.room_id) {
+          await this.notifyRoomTaskEvent(input.orgId, row.room_id, "task.updated", {
+            task_id: row.id,
+            room_id: row.room_id,
+            assignee_id: row.assignee_id,
+            title: row.title,
+            state: row.state,
+            reason: row.pause_reason,
+            dag_update: true,
+          });
+        }
+      }
+
+      return {
+        decision: "ALLOW",
+        reason: "ALLOWED",
+        rewiredTaskIds: rewiredIds,
+      };
+    });
+  }
+
   async manageDag(input: {
     orgId: string;
     userId: string;

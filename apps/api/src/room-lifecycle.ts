@@ -270,12 +270,37 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
           .run();
         continue;
       }
-      const result = await env.DB.prepare(
-        "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
-      )
-        .bind(orgId, roomId, cutoff)
-        .run();
-      if (result.meta.changes) count++;
+      const purgeGuard =
+        "AND EXISTS (SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=?) AND EXISTS (SELECT 1 FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?)";
+      const w2ChildTables = [
+        "mcp_resource_subscriptions",
+        "mcp_elicitations",
+        "room_dag_plans",
+        "task_cost_ledger",
+        "room_cost_budgets",
+        "risky_action_approvals",
+        "room_schedule_runs",
+        "room_schedules",
+        "sandbox_execution_runs",
+      ] as const;
+      const batchResults = await env.DB.batch([
+        ...w2ChildTables.map((table) =>
+          env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
+            orgId,
+            roomId,
+            orgId,
+            roomId,
+            orgId,
+            roomId,
+            cutoff,
+          ),
+        ),
+        env.DB.prepare(
+          "DELETE FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?",
+        ).bind(orgId, roomId, cutoff),
+      ]);
+      const result = batchResults[batchResults.length - 1];
+      if (result?.meta.changes) count++;
     } catch {
       console.error(JSON.stringify({ event: "room_purge_failed", orgId, roomId }));
     }

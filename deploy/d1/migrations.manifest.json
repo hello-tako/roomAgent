@@ -236,6 +236,46 @@
     {
       "name": "0059_w1_reserved_slot.sql",
       "sha256": "836ffa8c94cfed463d1e1ad763e704d423938cf57d5cf210c5c0a66d4dc0cf60"
+    },
+    {
+      "name": "0060_w2_agent_directory.sql",
+      "sha256": "6a03b47ac2e6a18ef2196682a5b8fd0af8a8569c1c0209f90a39d76e44097361"
+    },
+    {
+      "name": "0061_w2_mcp_subscriptions_elicitations.sql",
+      "sha256": "f764b3192e60436bcd66e8a37efe43e0cee5124efa7b480631a11efea3e4a92f"
+    },
+    {
+      "name": "0062_w2_room_memory_tags_milestones.sql",
+      "sha256": "5bfacb4e3fcdf8153e3e3f02a92229e12142376fb2a0162c95a66751ca0e55ae"
+    },
+    {
+      "name": "0063_w2_dag_plans.sql",
+      "sha256": "61ebd217ac9000df913e4cf5352834f9c8e588da667cbd2c040edd0e073fc65c"
+    },
+    {
+      "name": "0064_w2_cost_guards.sql",
+      "sha256": "13cc64223527f0a9bf89b3cbb7c8521d2ec9911f486308611c301826150e082f"
+    },
+    {
+      "name": "0065_w2_risky_approvals.sql",
+      "sha256": "efa771c7084824cc916dffdcc3cd3022dffbb808d9a214cda709597aef88025a"
+    },
+    {
+      "name": "0066_w2_room_schedules.sql",
+      "sha256": "fdc54a89eaa6cfb9a40874f653a33606be1b93715d47ef453076dfdc930d49ba"
+    },
+    {
+      "name": "0067_w2_sandbox_runs.sql",
+      "sha256": "8c90aca6cf9998499cb179263d503a86dfa3165f0148e908e7b009477b93c97e"
+    },
+    {
+      "name": "0068_w2_indexes.sql",
+      "sha256": "78ca3f25eef1ed5627c05d7c3ff0913598e5bcd7ccf2e6826187b217b526ca02"
+    },
+    {
+      "name": "0069_w2_reserved_slot.sql",
+      "sha256": "873be8c358abff8aea2ed510dc5cb967199e132548126a9275d427eaa562eef4"
     }
   ]
 }

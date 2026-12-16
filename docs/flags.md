@@ -37,6 +37,14 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W1_IMMUTABLE_AUDIT_ENABLED`     | W1  | API Worker / Console | `"0"`         | Ghi và truy vấn `org_immutable_audit_logs` bất biến dạng hash-chain + xuất CSV.                               |
 | `W1_PRIVACY_LIFECYCLE_ENABLED`   | W1  | API Worker / Console | `"0"`         | Mở xuất dữ liệu org (JSON+manifest), xoá org có hàng chờ 7 ngày, và cấu hình retention (APPI/GDPR).           |
 | `W1_SECURITY_HARDENING_ENABLED`  | W1  | API Worker           | `"0"`         | Bật xoay vòng token, phiên HttpOnly cookie kèm CSRF check, và 2FA TOTP RFC 6238 cho tài khoản người.          |
+| `W2_AGENT_DIRECTORY_ENABLED`     | W2  | API Worker / Console | `"0"`         | Mở danh bạ agent đa nhà cung cấp, hồ sơ năng lực/giá ước tính và cài nhanh vào phòng.                         |
+| `W2_MCP_MODERN_ENABLED`          | W2  | API Worker (`/mcp`)  | `"0"`         | Bật MCP resources/subscriptions/elicitation và A2A v1 (`tasks/send                                            | get | cancel`, Agent Card). |
+| `W2_MEMORY_SEARCH_ENABLED`       | W2  | API Worker / MCP     | `"0"`         | Bật gắn tag, milestone cho `room_memory`, tìm kiếm FTS5 + tag filter và tool `room_memory_search`.            |
+| `W2_DAG_PLANNER_ENABLED`         | W2  | API Worker / Console | `"0"`         | Cho phép agent lead lập kế hoạch DAG việc, người sửa/duyệt trước khi materialize vào `tasks`.                 |
+| `W2_COST_GUARD_ENABLED`          | W2  | API Worker / Console | `"0"`         | Bật ước tính chi phí trước khi chạy, giới hạn trần tháng/ngày/task theo phòng/agent và sổ cái chi phí.        |
+| `W2_RISKY_APPROVALS_ENABLED`     | W2  | API Worker / Console | `"0"`         | Bật hàng đợi duyệt hành động rủi ro (`merge`/`external_send`/`delete`/`spend`) qua Console, PWA, Slack, TG.   |
+| `W2_SCHEDULES_ENABLED`           | W2  | API Worker / Cron    | `"0"`         | Bật lịch cron chạy định kỳ trong phòng kèm giới hạn chi phí mỗi lần chạy.                                     |
+| `W2_CF_SANDBOX_ENABLED`          | W2  | API Worker           | `"0"`         | Bật adapter thực thi code an toàn qua Cloudflare Sandbox/Containers (không sửa `wrangler.jsonc`).             |
 
 ## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
 
