@@ -265,10 +265,11 @@ async function resolveAuthenticatedTokenAndOrg(
 
   const cookieSession = extractCookieSessionToken(c.req.header("cookie"));
   if (cookieSession && c.env?.DB) {
+    const cookieSessionHash = await sha256Hex(cookieSession);
     const row = await c.env.DB.prepare(
       `SELECT session_id, org_id FROM human_cookie_sessions WHERE session_id = ? AND revoked_at IS NULL LIMIT 1`,
     )
-      .bind(cookieSession)
+      .bind(cookieSessionHash)
       .first<{ session_id: string; org_id: string }>();
     if (row) {
       return {
