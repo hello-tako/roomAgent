@@ -359,6 +359,43 @@ export async function executeOrgDeletion(
       .bind(orgId, orgId, nowIso),
     db
       .prepare(
+        `UPDATE w7_scim_tokens SET status = 'revoked'
+         WHERE org_id = ? AND status != 'revoked' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w7_scheduled_audit_exports WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_sso_configs SET enabled = 0, metadata_json = '{}', updated_at = ?
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_ownership_transfers SET status = 'cancelled'
+         WHERE org_id = ? AND status = 'pending' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db.prepare(`DELETE FROM w7_org_groups WHERE org_id = ? ${guardSql}`).bind(orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ?
+         WHERE org_id = ? AND status != 'revoked' ${guardSql}`,
+      )
+      .bind(nowIso, orgId, orgId, nowIso),
+    db
+      .prepare(
+        `UPDATE w7_referral_codes SET status = 'paused'
+         WHERE owner_org_id = ? AND status != 'paused' ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
         `UPDATE org_privacy_policies
          SET deletion_scheduled_for = NULL, updated_at = ?
          WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,

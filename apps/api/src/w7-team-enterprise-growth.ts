@@ -1,5 +1,5 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
-import type { Context, Hono } from "hono";
+import type { Context, Hono, MiddlewareHandler } from "hono";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
@@ -7,7 +7,14 @@ import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { escapeCsvCell, recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { consumeRateLimit } from "./w1-rate-limit";
-import { assertSafeWebhookUrl } from "./webhooks-route";
+import {
+  WebhookKeyMissingError,
+  fetchWithTimeout,
+  hmacSha256Hex,
+  protectSigningSecret,
+  resolveAndAssertSafeWebhookUrl,
+  revealSigningSecret,
+} from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 export type ApiApp = Hono<EnvVars>;
@@ -15,6 +22,7 @@ type Ctx = Context<EnvVars>;
 
 export const W7_HUMAN_ROLES = ["owner", "admin", "member", "guest", "billing"] as const;
 export type W7HumanRole = (typeof W7_HUMAN_ROLES)[number];
+export type W7OrgRole = W7HumanRole | null;
 
 export const W7_RESIDENCY_REGIONS = ["auto", "apac", "eu", "us_east", "us_west"] as const;
 export type W7ResidencyRegion = (typeof W7_RESIDENCY_REGIONS)[number];
@@ -71,6 +79,15 @@ const RESIDENCY_DO_HINT: Record<W7ResidencyRegion, string> = {
 
 const BILLING_ACTIONS = new Set(["billing.read", "billing.invoices.read", "billing.manage"]);
 
+const GUEST_ALLOWED_ROOM_SCOPES = [
+  "room.read",
+  "room.message.send",
+  "task.read",
+  "task.create",
+  "artifact.read",
+  "artifact.comment",
+] as const;
+
 const MEMBER_ACTIONS = new Set([
   "room.read",
   "room.message.send",
@@ -79,6 +96,7 @@ const MEMBER_ACTIONS = new Set([
   "task.assign",
   "task.cancel",
   "artifact.read",
+  "artifact.comment",
   "artifact.create",
   "artifact.modify",
   "artifact.review",
@@ -86,12 +104,7 @@ const MEMBER_ACTIONS = new Set([
   "workflow.approve",
 ]);
 
-const GUEST_ROOM_SCOPED_ACTIONS = new Set([
-  "room.read",
-  "room.message.send",
-  "task.read",
-  "artifact.read",
-]);
+const GUEST_ROOM_SCOPED_ACTIONS = new Set<string>(GUEST_ALLOWED_ROOM_SCOPES);
 
 const ADMIN_ALLOWED_ACTIONS = new Set([
   ...MEMBER_ACTIONS,
@@ -104,11 +117,31 @@ const ADMIN_ALLOWED_ACTIONS = new Set([
   "agent.role.assign",
   "security.audit",
   "sso.manage",
+  "enterprise.sso.manage",
   "scim.manage",
   "audit_export.manage",
   "residency.manage",
   "referral.manage",
 ]);
+
+const SSO_SECRET_KEY_RE = /(?:secret|private[_-]?key|signing[_-]?key|token|password|cert)/i;
+const SSO_URL_METADATA_KEYS = new Set([
+  "metadata_url",
+  "jwks_uri",
+  "sso_url",
+  "acs_url",
+  "token_endpoint",
+  "authorization_endpoint",
+]);
+const AUDIT_EXPORT_R2_RE = /^r2:\/\/[A-Za-z0-9._/-]{1,200}$/;
+const FUNNEL_ALLOWED_KEYS = new Set(["org_id", "stage", "locale", "day_bucket"]);
+const W7_CONTACT_EMAIL_PEPPER = "w7-contact-sales-email-v1";
+const W7_FUNNEL_ORG_PEPPER = "w7-funnel-org-id-v1";
+const REFERRAL_STAGE_RANK: Record<"signed_up" | "activated" | "paid", number> = {
+  signed_up: 0,
+  activated: 1,
+  paid: 2,
+};
 
 export interface ResolvedW7HumanRole {
   active: boolean;
@@ -158,15 +191,46 @@ function adminDenied(): Response {
   );
 }
 
-function scimError(c: Ctx, status: 400 | 401 | 403 | 404 | 409, detail: string): Response {
+function scimError(
+  c: Ctx,
+  status: 400 | 401 | 403 | 404 | 409 | 502,
+  detail: string,
+  scimType?: string,
+): Response {
   return c.json(
     {
       schemas: [SCIM_ERROR_SCHEMA],
       status: String(status),
+      ...(scimType ? { scimType } : {}),
       detail,
     },
     status,
   );
+}
+
+function isValidCalendarDayBucket(dayBucket: string): boolean {
+  if (!DAY_BUCKET_RE.test(dayBucket)) return false;
+  const parsed = new Date(`${dayBucket}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return parsed.toISOString().slice(0, 10) === dayBucket;
+}
+
+function resolveHmacPepper(env: Env, domainLabel: string, fallbackPepper: string): string {
+  const configured = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string }).WEBHOOK_ENCRYPTION_KEY;
+  if (configured && configured.trim().length >= 16) {
+    return `${domainLabel}:${configured.trim()}`;
+  }
+  return `${domainLabel}:${fallbackPepper}`;
+}
+
+export async function hashW7ContactEmail(env: Env, email: string): Promise<string> {
+  const material = resolveHmacPepper(env, "w7_contact_email", W7_CONTACT_EMAIL_PEPPER);
+  return hmacSha256Hex(material, email.trim().toLowerCase());
+}
+
+export async function hashW7FunnelOrgId(env: Env, orgId: string): Promise<string> {
+  const material = resolveHmacPepper(env, "w7_funnel_org", W7_FUNNEL_ORG_PEPPER);
+  return hmacSha256Hex(material, orgId.trim());
 }
 
 function safeParseStringArray(raw: string | null | undefined): string[] {
@@ -368,14 +432,107 @@ export async function authorizeW7Action(
   return { allowed: false, decision: "DENY", reason: "NO_PERMISSION", role, roomScope };
 }
 
-const GUEST_ROOM_SCOPED_SCOPES = new Set([
-  "room.read",
-  "task.read",
-  "artifact.read",
-  "room.message.send",
-  "task.create",
-  "artifact.comment",
-]);
+const GUEST_ROOM_SCOPED_SCOPES = new Set<string>(GUEST_ALLOWED_ROOM_SCOPES);
+
+/** Resolves room list filtering scope for W7 5-role RBAC when W7_TEAM_RBAC_V2_ENABLED="1". */
+export async function resolveW7RoomScopeFilter(
+  env: Env,
+  orgId: string,
+  userId: string,
+): Promise<
+  | { restricted: false }
+  | { restricted: true; denyAll: boolean; allowedRoomIds: Set<string>; role: W7OrgRole }
+> {
+  if (!isUltraFlagEnabled(env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    return { restricted: false };
+  }
+  const resolved = await resolveW7HumanRole(env, orgId, userId);
+  if (!resolved.active || !resolved.role || resolved.role === "billing") {
+    return {
+      restricted: true,
+      denyAll: true,
+      allowedRoomIds: new Set<string>(),
+      role: resolved.role,
+    };
+  }
+  if (resolved.role === "guest") {
+    return {
+      restricted: true,
+      denyAll: false,
+      allowedRoomIds: new Set<string>(resolved.roomScope),
+      role: "guest",
+    };
+  }
+  return { restricted: false };
+}
+
+/** Synchronizes active w7_org_role_bindings and room_roles when legacy human membership changes or is removed. */
+export async function syncW7RoleBindingFromMembership(
+  db: D1Database,
+  orgId: string,
+  userId: string,
+  role: "owner" | "admin" | "member" | "viewer" | "removed" | null,
+  grantedBy: string,
+  nowIso: string,
+): Promise<void> {
+  if (role === "removed" || role === null) {
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE w7_org_role_bindings
+           SET status = 'revoked', updated_at = ?
+           WHERE org_id = ? AND user_id = ?`,
+        )
+        .bind(nowIso, orgId, userId),
+      db
+        .prepare(
+          `DELETE FROM room_roles
+           WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+        )
+        .bind(orgId, userId),
+    ]);
+    return;
+  }
+
+  const existing = await db
+    .prepare(
+      `SELECT role, status FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+    )
+    .bind(orgId, userId)
+    .first<{ role: string; status: string }>();
+  if (!existing || existing.status !== "active") {
+    return;
+  }
+
+  if (W7_ROLE_SET.has(existing.role)) {
+    const mappedCurrent = mapMembershipRoleFromW7(existing.role as W7HumanRole);
+    if (mappedCurrent === role) {
+      return;
+    }
+  }
+
+  const nextW7Role = mapW7RoleFromMembership(role);
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE w7_org_role_bindings
+         SET role = ?, room_scope_json = '[]', granted_by = ?, updated_at = ?
+         WHERE org_id = ? AND user_id = ?`,
+      )
+      .bind(nextW7Role, grantedBy, nowIso, orgId, userId),
+  ];
+  if (nextW7Role === "guest") {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM room_roles
+           WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+        )
+        .bind(orgId, userId),
+    );
+  }
+  await db.batch(stmts);
+}
 
 /** Enforces W7 billing isolation and guest room_scope isolation on existing room routes when W7_TEAM_RBAC_V2_ENABLED="1". */
 export async function enforceW7RoomRbacIfEnabled(
@@ -515,8 +672,8 @@ function formatScimUser(row: {
   status: string;
   created_at: string;
   updated_at: string;
-  user_name?: string;
-  external_id?: string;
+  user_name?: string | null;
+  external_id?: string | null;
 }): Record<string, unknown> {
   return {
     schemas: [SCIM_USER_SCHEMA],
@@ -531,6 +688,412 @@ function formatScimUser(row: {
       lastModified: row.updated_at,
     },
   };
+}
+
+function parseScimFilter(
+  rawFilter: string,
+): { ok: true; attr: "userName" | "externalId"; value: string } | { ok: false } {
+  const trimmed = rawFilter.trim();
+  if (!trimmed) return { ok: false };
+  const match = trimmed.match(
+    /^(?:urn:ietf:params:scim:schemas:core:2\.0:User:)?(userName|externalId)\s+eq\s+"((?:\\.|[^"\\])*)"$/i,
+  );
+  if (!match || !match[1] || match[2] === undefined) {
+    return { ok: false };
+  }
+  let parsedValue: unknown;
+  try {
+    parsedValue = JSON.parse(`"${match[2]}"`);
+  } catch {
+    return { ok: false };
+  }
+  if (typeof parsedValue !== "string") {
+    return { ok: false };
+  }
+  const attr = match[1].toLowerCase() === "username" ? "userName" : "externalId";
+  return { ok: true, attr, value: parsedValue };
+}
+
+async function encryptSsoSecretFailClosed(env: Env, plaintext: string): Promise<string> {
+  if (plaintext.startsWith("enc:v1:")) return plaintext;
+  const encryptionMaterial = (env as Env & { WEBHOOK_ENCRYPTION_KEY?: string })
+    .WEBHOOK_ENCRYPTION_KEY;
+  if (!encryptionMaterial || encryptionMaterial.trim().length < 16) {
+    throw new WebhookKeyMissingError();
+  }
+  const encrypted = await protectSigningSecret(env, plaintext);
+  if (!encrypted.startsWith("enc:v1:")) {
+    throw new WebhookKeyMissingError();
+  }
+  return encrypted;
+}
+
+function redactSsoMetadata(meta: Record<string, unknown>): {
+  redacted: Record<string, unknown>;
+  hasSecrets: boolean;
+} {
+  let hasSecrets = false;
+  const redactValue = (key: string, val: unknown): unknown => {
+    const isEncryptedStr = typeof val === "string" && val.startsWith("enc:v1:");
+    if (SSO_SECRET_KEY_RE.test(key) || isEncryptedStr) {
+      if (val !== null && val !== undefined && val !== "") {
+        hasSecrets = true;
+        return "[REDACTED]";
+      }
+      return val;
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) =>
+        typeof item === "string" && item.startsWith("enc:v1:")
+          ? ((hasSecrets = true), "[REDACTED]")
+          : item && typeof item === "object" && !Array.isArray(item)
+            ? redactObj(item as Record<string, unknown>)
+            : item,
+      );
+    }
+    if (val && typeof val === "object") {
+      return redactObj(val as Record<string, unknown>);
+    }
+    return val;
+  };
+  const redactObj = (obj: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = redactValue(k, v);
+    }
+    return out;
+  };
+  return { redacted: redactObj(meta), hasSecrets };
+}
+
+function decodeBase64UrlBytes(input: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  const padLen = (4 - (input.length % 4)) % 4;
+  const b64 = input.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat(padLen);
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function decodeJwtJsonPart(input: string): Record<string, unknown> | null {
+  const bytes = decodeBase64UrlBytes(input);
+  if (!bytes) return null;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Invalid JSON segment.
+  }
+  return null;
+}
+
+async function validateAuditExportDestination(
+  destinationRef: string,
+  dnsFetcher: typeof fetch = fetch,
+): Promise<{ ok: true; kind: "r2" | "webhook"; normalized: string } | { ok: false }> {
+  const trimmed = destinationRef.trim();
+  if (trimmed.startsWith("r2://")) {
+    if (!AUDIT_EXPORT_R2_RE.test(trimmed)) {
+      return { ok: false };
+    }
+    const keyPath = trimmed.slice("r2://".length);
+    const segments = keyPath.split("/");
+    if (
+      !keyPath ||
+      keyPath.startsWith("/") ||
+      keyPath.endsWith("/") ||
+      segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, kind: "r2", normalized: trimmed };
+  }
+  if (trimmed.startsWith("https://")) {
+    const check = await resolveAndAssertSafeWebhookUrl(trimmed, dnsFetcher);
+    if (!check.ok) {
+      return { ok: false };
+    }
+    return { ok: true, kind: "webhook", normalized: check.url.toString() };
+  }
+  return { ok: false };
+}
+
+interface ScheduledExportRecord {
+  id: string;
+  org_id: string;
+  cadence: "daily" | "weekly" | "monthly";
+  format: "csv" | "jsonl";
+  destination_ref: string;
+  status: string;
+  last_exported_at: string | null;
+}
+
+interface AuditLogExportRow {
+  id: string;
+  org_id: string;
+  seq: number;
+  prev_hash: string;
+  entry_hash: string;
+  actor_type: string;
+  actor_id: string;
+  category: string;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  metadata_json: string;
+  ip_hash: string | null;
+  created_at: string;
+}
+
+async function executeScheduledAuditExport(
+  env: Env,
+  schedule: ScheduledExportRecord,
+  options: {
+    nowIso?: string;
+    dnsFetcher?: typeof fetch;
+    webhookFetcher?: typeof fetch;
+    actorType?: "human" | "system";
+    actorId?: string;
+  } = {},
+): Promise<{
+  rowCount: number;
+  lastExportedAt: string;
+  content: string;
+  r2Key: string | null;
+  lastSeq: number;
+}> {
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const dnsFetcher = options.dnsFetcher ?? ((input, init) => globalThis.fetch(input, init));
+  const webhookFetcher = options.webhookFetcher ?? ((input, init) => globalThis.fetch(input, init));
+  const orgStub = env.ORGANIZATION.getByName(`org:${schedule.org_id}`);
+
+  const cursorSeq =
+    schedule.last_exported_at !== null
+      ? await orgStub.getAuditExportCursor(schedule.org_id, schedule.id)
+      : 0;
+
+  let rows: AuditLogExportRow[];
+  if (cursorSeq !== null) {
+    const res = await env.DB.prepare(
+      `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id, category, action,
+              target_type, target_id, metadata_json, ip_hash, created_at
+       FROM org_immutable_audit_logs
+       WHERE org_id = ? AND seq > ?
+       ORDER BY seq ASC
+       LIMIT 5000`,
+    )
+      .bind(schedule.org_id, cursorSeq)
+      .all<AuditLogExportRow>();
+    rows = res.results ?? [];
+  } else {
+    const res = await env.DB.prepare(
+      `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id, category, action,
+              target_type, target_id, metadata_json, ip_hash, created_at
+       FROM org_immutable_audit_logs
+       WHERE org_id = ? AND created_at > ?
+       ORDER BY seq ASC
+       LIMIT 5000`,
+    )
+      .bind(schedule.org_id, schedule.last_exported_at ?? "1970-01-01T00:00:00.000Z")
+      .all<AuditLogExportRow>();
+    rows = res.results ?? [];
+  }
+
+  let content: string;
+  if (schedule.format === "csv") {
+    const cols = [
+      "seq",
+      "id",
+      "created_at",
+      "category",
+      "action",
+      "actor_type",
+      "actor_id",
+      "target_type",
+      "target_id",
+      "prev_hash",
+      "entry_hash",
+      "ip_hash",
+      "metadata_json",
+    ] as const;
+    content =
+      [cols.join(","), ...rows.map((r) => cols.map((col) => escapeCsvCell(r[col])).join(","))].join(
+        "\r\n",
+      ) + "\r\n";
+  } else {
+    content = rows.map((r) => JSON.stringify(r)).join("\n");
+  }
+
+  const prevSeq = cursorSeq ?? 0;
+  const nextSeq = rows.length > 0 ? rows[rows.length - 1]!.seq : prevSeq;
+  let r2Key: string | null = null;
+
+  if (schedule.destination_ref.startsWith("r2://")) {
+    const destValidation = await validateAuditExportDestination(
+      schedule.destination_ref,
+      dnsFetcher,
+    );
+    if (!destValidation.ok) {
+      throw new Error("INVALID_DESTINATION");
+    }
+    let basePrefix = `org-${schedule.org_id}/`;
+    if (isUltraFlagEnabled(env, "DATA_RESIDENCY_ENABLED")) {
+      const resRow = await env.DB.prepare(
+        `SELECT r2_prefix FROM w7_org_residency WHERE org_id = ? LIMIT 1`,
+      )
+        .bind(schedule.org_id)
+        .first<{ r2_prefix: string }>();
+      basePrefix = resRow?.r2_prefix ?? mapResidencyToCloudflare(schedule.org_id, "auto").r2_prefix;
+    }
+    if (!basePrefix.endsWith("/")) basePrefix += "/";
+    const destSubpath = schedule.destination_ref.slice("r2://".length);
+    const firstSeq = rows.length > 0 ? rows[0]!.seq : nextSeq;
+    const ext = schedule.format === "csv" ? "csv" : "jsonl";
+    const safeStamp = nowIso.replaceAll(":", "-").replaceAll(".", "-");
+    r2Key = `${basePrefix}audit-exports/${destSubpath}/${schedule.id}/${safeStamp}_seq_${firstSeq}_${nextSeq}.${ext}`;
+
+    const r2Bucket = (env as Env & { ARTIFACTS?: R2Bucket }).ARTIFACTS;
+    if (r2Bucket && typeof r2Bucket.put === "function") {
+      await r2Bucket.put(r2Key, content, {
+        httpMetadata: {
+          contentType:
+            schedule.format === "csv"
+              ? "text/csv; charset=utf-8"
+              : "application/x-ndjson; charset=utf-8",
+        },
+        customMetadata: {
+          org_id: schedule.org_id,
+          export_id: schedule.id,
+          row_count: String(rows.length),
+          last_seq: String(nextSeq),
+        },
+      });
+    }
+  } else if (schedule.destination_ref.startsWith("https://")) {
+    const safeUrl = await resolveAndAssertSafeWebhookUrl(schedule.destination_ref, dnsFetcher);
+    if (!safeUrl.ok) {
+      throw new Error(`INVALID_DESTINATION:${safeUrl.reason}`);
+    }
+    const resp = await fetchWithTimeout(
+      webhookFetcher,
+      safeUrl.url.toString(),
+      {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "content-type":
+            schedule.format === "csv"
+              ? "text/csv; charset=utf-8"
+              : "application/x-ndjson; charset=utf-8",
+          "x-kumiro-org-id": schedule.org_id,
+          "x-kumiro-export-id": schedule.id,
+        },
+        body: content,
+      },
+      5_000,
+    );
+    if (!resp.ok) {
+      throw new Error(`EXPORT_DELIVERY_FAILED:${resp.status}`);
+    }
+  } else {
+    throw new Error("INVALID_DESTINATION");
+  }
+
+  await orgStub.setAuditExportCursor(schedule.org_id, schedule.id, nextSeq);
+  await env.DB.prepare(
+    `UPDATE w7_scheduled_audit_exports
+     SET last_exported_at = ?, last_row_count = ?, updated_at = ?
+     WHERE id = ? AND org_id = ?`,
+  )
+    .bind(nowIso, rows.length, nowIso, schedule.id, schedule.org_id)
+    .run();
+
+  await recordSensitiveAuditIfEnabled(env, {
+    orgId: schedule.org_id,
+    actorType: options.actorType ?? "system",
+    actorId: options.actorId ?? `audit_export:${schedule.id}`,
+    category: "data.export",
+    action: "w7.audit_export.run",
+    targetType: "audit_export_schedule",
+    targetId: schedule.id,
+    metadata: {
+      format: schedule.format,
+      row_count: rows.length,
+      last_seq: nextSeq,
+      ...(r2Key ? { r2_key: r2Key } : {}),
+    },
+  });
+
+  return {
+    rowCount: rows.length,
+    lastExportedAt: nowIso,
+    content,
+    r2Key,
+    lastSeq: nextSeq,
+  };
+}
+
+function cadenceWindowMs(cadence: string): number {
+  switch (cadence) {
+    case "weekly":
+      return 7 * 24 * 3600_000;
+    case "monthly":
+      return 30 * 24 * 3600_000;
+    case "daily":
+    default:
+      return 24 * 3600_000;
+  }
+}
+
+/** Runs all due active W7 scheduled audit exports across active organizations when W7_ENTERPRISE_ENABLED="1". */
+export async function runDueW7ScheduledAuditExports(
+  env: Env,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  if (!isUltraFlagEnabled(env, "W7_ENTERPRISE_ENABLED")) {
+    return 0;
+  }
+  const activeSchedules = await env.DB.prepare(
+    `SELECT s.id, s.org_id, s.cadence, s.format, s.destination_ref, s.status, s.last_exported_at
+     FROM w7_scheduled_audit_exports s
+     JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+     WHERE s.status = 'active'
+     ORDER BY s.created_at ASC
+     LIMIT 200`,
+  ).all<ScheduledExportRecord>();
+
+  const nowIso = new Date(nowMs).toISOString();
+  let executed = 0;
+
+  for (const schedule of activeSchedules.results ?? []) {
+    if (schedule.last_exported_at !== null) {
+      const lastMs = Date.parse(schedule.last_exported_at);
+      if (Number.isFinite(lastMs) && nowMs - lastMs < cadenceWindowMs(schedule.cadence)) {
+        continue;
+      }
+    }
+    try {
+      await executeScheduledAuditExport(env, schedule, {
+        nowIso,
+        actorType: "system",
+        actorId: "w7_cron_scheduler",
+      });
+      executed += 1;
+    } catch {
+      // Isolate per-schedule delivery failures so remaining due schedules still execute.
+    }
+  }
+
+  return executed;
 }
 
 async function authenticateScimBearer(
@@ -626,6 +1189,13 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
   app.use("/v1/scim/*", requireUltraFlag("W7_ENTERPRISE_ENABLED"));
   app.use("/v1/enterprise/contact-sales", requireUltraFlag("W7_ENTERPRISE_ENABLED"));
 
+  const requirePlatformAdminGuard: MiddlewareHandler<EnvVars> = async (c, next) => {
+    const admin = await verifyPlatformAdmin(c);
+    if (!admin) return adminDenied();
+    await next();
+  };
+
+  app.use("/admin/w7/*", requirePlatformAdminGuard);
   app.use("/admin/w7/orgs/*", requireUltraFlag("W7_ADMIN_OPS_ENABLED"));
   app.use("/v1/analytics/funnel", requireUltraFlag("W7_PRIVACY_ANALYTICS_ENABLED"));
   app.use("/admin/w7/analytics/*", requireUltraFlag("W7_PRIVACY_ANALYTICS_ENABLED"));
@@ -943,12 +1513,16 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         if (!isId(roomId, "room")) {
           return w7Err(c, 400, "INVALID_INPUT", "Invalid room ID in room_scope.");
         }
-        const roomRow = await c.env.DB.prepare(
-          `SELECT 1 AS ok FROM rooms WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
+      }
+      if (uniqueRooms.length > 0) {
+        const placeholders = uniqueRooms.map(() => "?").join(", ");
+        const validRooms = await c.env.DB.prepare(
+          `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' AND id IN (${placeholders})`,
         )
-          .bind(auth.actor.orgId, roomId)
-          .first<{ ok: number }>();
-        if (!roomRow) {
+          .bind(auth.actor.orgId, ...uniqueRooms)
+          .all<{ id: string }>();
+        const foundRoomIds = new Set((validRooms.results ?? []).map((r) => r.id));
+        if (foundRoomIds.size !== uniqueRooms.length) {
           return w7Err(
             c,
             400,
@@ -1027,18 +1601,18 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       );
     }
 
-    await c.env.DB.prepare(
-      `INSERT INTO w7_org_role_bindings (
-         id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
-       ON CONFLICT(org_id, user_id) DO UPDATE SET
-         role = excluded.role,
-         room_scope_json = excluded.room_scope_json,
-         granted_by = excluded.granted_by,
-         status = 'active',
-         updated_at = excluded.updated_at`,
-    )
-      .bind(
+    const roleSyncStmts: D1PreparedStatement[] = [
+      c.env.DB.prepare(
+        `INSERT INTO w7_org_role_bindings (
+           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+         ON CONFLICT(org_id, user_id) DO UPDATE SET
+           role = excluded.role,
+           room_scope_json = excluded.room_scope_json,
+           granted_by = excluded.granted_by,
+           status = 'active',
+           updated_at = excluded.updated_at`,
+      ).bind(
         makeId("w7rb"),
         auth.actor.orgId,
         targetUserId,
@@ -1047,8 +1621,45 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         auth.actor.userId,
         nowIso,
         nowIso,
-      )
-      .run();
+      ),
+    ];
+
+    if (newRole === "guest") {
+      for (const scopedRoomId of roomScope) {
+        roleSyncStmts.push(
+          c.env.DB.prepare(
+            `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+             VALUES (?, ?, 'human', ?, 'member')
+             ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = 'member'`,
+          ).bind(auth.actor.orgId, scopedRoomId, targetUserId),
+        );
+      }
+      if (roomScope.length === 0) {
+        roleSyncStmts.push(
+          c.env.DB.prepare(
+            `DELETE FROM room_roles
+             WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+          ).bind(auth.actor.orgId, targetUserId),
+        );
+      } else {
+        const placeholders = roomScope.map(() => "?").join(", ");
+        roleSyncStmts.push(
+          c.env.DB.prepare(
+            `DELETE FROM room_roles
+             WHERE org_id = ? AND actor_type = 'human' AND actor_id = ? AND room_id NOT IN (${placeholders})`,
+          ).bind(auth.actor.orgId, targetUserId, ...roomScope),
+        );
+      }
+    } else if (newRole === "billing") {
+      roleSyncStmts.push(
+        c.env.DB.prepare(
+          `DELETE FROM room_roles
+           WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+        ).bind(auth.actor.orgId, targetUserId),
+      );
+    }
+
+    await c.env.DB.batch(roleSyncStmts);
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.actor.orgId,
@@ -1312,27 +1923,105 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     );
   });
 
-  app.post("/orgs/:orgId/team/v2/ownership-transfer/accept", async (c) => {
+  app.post("/orgs/:orgId/team/v2/ownership-transfer/:transferId/cancel", async (c) => {
     const auth = await requireHumanOrgMember(c);
     if (!auth.ok) return auth.response;
 
+    const transferId = c.req.param("transferId");
+    const transfer = await c.env.DB.prepare(
+      `SELECT id, org_id, from_user_id, to_user_id, status
+       FROM w7_ownership_transfers
+       WHERE id = ? AND org_id = ?
+       LIMIT 1`,
+    )
+      .bind(transferId, auth.actor.orgId)
+      .first<{
+        id: string;
+        org_id: string;
+        from_user_id: string;
+        to_user_id: string;
+        status: string;
+      }>();
+
+    if (!transfer) {
+      return w7Err(c, 404, "NOT_FOUND", "Ownership transfer was not found.");
+    }
+    if (
+      auth.actor.role !== "owner" &&
+      !auth.actor.isPrimaryOwner &&
+      transfer.from_user_id !== auth.actor.userId
+    ) {
+      return w7Err(
+        c,
+        403,
+        "NO_PERMISSION",
+        "Only an organization owner or the initiating user can cancel an ownership transfer.",
+      );
+    }
+    if (transfer.status !== "pending") {
+      return w7Err(c, 409, "TRANSFER_NOT_PENDING", "Ownership transfer is no longer pending.");
+    }
+
+    const cancelRes = await c.env.DB.prepare(
+      `UPDATE w7_ownership_transfers
+       SET status = 'cancelled'
+       WHERE id = ? AND org_id = ? AND status = 'pending'`,
+    )
+      .bind(transfer.id, auth.actor.orgId)
+      .run();
+    if ((cancelRes.meta?.changes ?? 0) !== 1) {
+      return w7Err(c, 409, "TRANSFER_NOT_PENDING", "Ownership transfer is no longer pending.");
+    }
+
+    const nowIso = new Date().toISOString();
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.actor.orgId,
+      actorType: "human",
+      actorId: auth.actor.userId,
+      category: "role.change",
+      action: "w7.ownership_transfer.cancel",
+      targetType: "organization",
+      targetId: auth.actor.orgId,
+      metadata: {
+        transfer_id: transfer.id,
+        from_user_id: transfer.from_user_id,
+        to_user_id: transfer.to_user_id,
+      },
+    });
+
+    return c.json({
+      ok: true,
+      transfer_id: transfer.id,
+      org_id: auth.actor.orgId,
+      from_user_id: transfer.from_user_id,
+      to_user_id: transfer.to_user_id,
+      status: "cancelled",
+      cancelled_at: nowIso,
+    });
+  });
+
+  const handleOwnershipTransferAccept = async (c: Ctx): Promise<Response> => {
+    const auth = await requireHumanOrgMember(c);
+    if (!auth.ok) return auth.response;
+
+    const paramTransferId = c.req.param("transferId")?.trim();
     const body = await readJsonObj(c);
     if (!body) {
       return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
     }
-    const rawToken = typeof body.transfer_token === "string" ? body.transfer_token.trim() : "";
-    if (!/^kmr_xfer_[0-9a-f]{48}$/.test(rawToken)) {
+    const rawXferBearer = typeof body.transfer_token === "string" ? body.transfer_token.trim() : "";
+    if (!/^kmr_xfer_[0-9a-f]{48}$/.test(rawXferBearer)) {
       return w7Err(c, 400, "INVALID_INPUT", "Valid transfer_token is required.");
     }
 
-    const tokenHash = await sha256Hex(rawToken);
+    const xferDigest = await sha256Hex(rawXferBearer);
     const transfer = await c.env.DB.prepare(
       `SELECT id, org_id, from_user_id, to_user_id, status, expires_at
        FROM w7_ownership_transfers
        WHERE org_id = ? AND token_hash = ?
        LIMIT 1`,
     )
-      .bind(auth.actor.orgId, tokenHash)
+      .bind(auth.actor.orgId, xferDigest)
       .first<{
         id: string;
         org_id: string;
@@ -1342,7 +2031,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         expires_at: string;
       }>();
 
-    if (!transfer) {
+    if (!transfer || (paramTransferId && transfer.id !== paramTransferId)) {
       return w7Err(c, 404, "TRANSFER_INVALID", "Ownership transfer token was not found.");
     }
     if (transfer.to_user_id !== auth.actor.userId) {
@@ -1351,6 +2040,21 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         403,
         "NO_PERMISSION",
         "Only the designated target user can accept this ownership transfer.",
+      );
+    }
+    const targetMemberRow = await c.env.DB.prepare(
+      `SELECT status FROM organization_human_memberships
+       WHERE org_id = ? AND user_id = ?
+       LIMIT 1`,
+    )
+      .bind(auth.actor.orgId, transfer.to_user_id)
+      .first<{ status: string }>();
+    if (!targetMemberRow || targetMemberRow.status !== "active") {
+      return w7Err(
+        c,
+        403,
+        "MEMBER_INACTIVE",
+        "Target user must remain an active member of this organization to accept ownership transfer.",
       );
     }
     if (transfer.status !== "pending") {
@@ -1391,8 +2095,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         `UPDATE w7_ownership_transfers SET status = 'pending', completed_at = NULL WHERE id = ? AND org_id = ?`,
       )
         .bind(transfer.id, auth.actor.orgId)
-        .run()
-        .catch(() => {});
+        .run();
       return w7Err(
         c,
         doXfer.reason === "TENANT_BOUNDARY" ? 404 : 409,
@@ -1400,45 +2103,6 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         "Organization authority rejected ownership transfer.",
       );
     }
-
-    await c.env.DB.batch([
-      c.env.DB.prepare(
-        `INSERT INTO w7_org_role_bindings (
-           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
-         ) VALUES (?, ?, ?, 'owner', '[]', ?, 'active', ?, ?)
-         ON CONFLICT(org_id, user_id) DO UPDATE SET
-           role = 'owner',
-           room_scope_json = '[]',
-           granted_by = excluded.granted_by,
-           status = 'active',
-           updated_at = excluded.updated_at`,
-      ).bind(
-        makeId("w7rb"),
-        auth.actor.orgId,
-        transfer.to_user_id,
-        transfer.from_user_id,
-        nowIso,
-        nowIso,
-      ),
-      c.env.DB.prepare(
-        `INSERT INTO w7_org_role_bindings (
-           id, org_id, user_id, role, room_scope_json, granted_by, status, created_at, updated_at
-         ) VALUES (?, ?, ?, 'admin', '[]', ?, 'active', ?, ?)
-         ON CONFLICT(org_id, user_id) DO UPDATE SET
-           role = 'admin',
-           room_scope_json = '[]',
-           granted_by = excluded.granted_by,
-           status = 'active',
-           updated_at = excluded.updated_at`,
-      ).bind(
-        makeId("w7rb"),
-        auth.actor.orgId,
-        transfer.from_user_id,
-        transfer.to_user_id,
-        nowIso,
-        nowIso,
-      ),
-    ]);
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.actor.orgId,
@@ -1464,7 +2128,13 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       status: "completed",
       completed_at: nowIso,
     });
-  });
+  };
+
+  app.post("/orgs/:orgId/team/v2/ownership-transfer/accept", handleOwnershipTransferAccept);
+  app.post(
+    "/orgs/:orgId/team/v2/ownership-transfer/:transferId/accept",
+    handleOwnershipTransferAccept,
+  );
 
   // =========================================================================
   // W7-5: Enterprise SSO, SCIM v2, Scheduled Audit Exports, Residency, Contact Sales
@@ -1498,6 +2168,9 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return c.json({ org_id: auth.actor.orgId, sso: null });
     }
 
+    const parsedMeta = safeParseObject(row.metadata_json);
+    const { redacted, hasSecrets } = redactSsoMetadata(parsedMeta);
+
     return c.json({
       org_id: auth.actor.orgId,
       sso: {
@@ -1505,7 +2178,8 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         org_id: row.org_id,
         protocol: row.protocol,
         issuer: row.issuer,
-        metadata: safeParseObject(row.metadata_json),
+        metadata: redacted,
+        has_secrets: hasSecrets,
         domain_allowlist: safeParseStringArray(row.domain_allowlist_json),
         enabled: row.enabled === 1,
         updated_by: row.updated_by,
@@ -1529,8 +2203,9 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 400, "INVALID_INPUT", "protocol must be 'oidc' or 'saml'.");
     }
 
+    const dnsFetcher: typeof fetch = (input, init) => globalThis.fetch(input, init);
     const rawIssuer = typeof body.issuer === "string" ? body.issuer.trim() : "";
-    const issuerCheck = assertSafeWebhookUrl(rawIssuer);
+    const issuerCheck = await resolveAndAssertSafeWebhookUrl(rawIssuer, dnsFetcher);
     if (!issuerCheck.ok) {
       return w7Err(
         c,
@@ -1541,7 +2216,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
     const issuer = normalizeIssuer(issuerCheck.url.toString());
 
-    const metadata =
+    const rawMetadata =
       body.metadata !== undefined &&
       body.metadata !== null &&
       typeof body.metadata === "object" &&
@@ -1565,6 +2240,125 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
 
     const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
+    if (enabled && domainAllowlist.length === 0) {
+      return w7Err(
+        c,
+        400,
+        "INVALID_INPUT",
+        "domain_allowlist must contain at least one verified domain when SSO is enabled.",
+      );
+    }
+
+    const existingSsoRow = await c.env.DB.prepare(
+      `SELECT metadata_json FROM w7_sso_configs WHERE org_id = ? LIMIT 1`,
+    )
+      .bind(auth.actor.orgId)
+      .first<{ metadata_json: string }>();
+    const existingMeta = safeParseObject(existingSsoRow?.metadata_json);
+
+    const processMetadataObject = async (
+      inputObj: Record<string, unknown>,
+      priorObj: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(inputObj)) {
+        const keyLower = key.toLowerCase();
+        if (SSO_SECRET_KEY_RE.test(key)) {
+          if (val === null || val === undefined || val === "") {
+            out[key] = val;
+            continue;
+          }
+          const strVal = String(val);
+          if (strVal === "[REDACTED]") {
+            const priorVal = priorObj[key];
+            if (typeof priorVal === "string" && priorVal.startsWith("enc:v1:")) {
+              out[key] = priorVal;
+              continue;
+            }
+            throw new Error("INVALID_REDACTED_PLACEHOLDER");
+          }
+          out[key] = await encryptSsoSecretFailClosed(c.env, strVal);
+          continue;
+        }
+
+        if (SSO_URL_METADATA_KEYS.has(keyLower)) {
+          if (typeof val !== "string" || !val.trim()) {
+            throw new Error(`INVALID_METADATA_URL:${key}`);
+          }
+          const urlCheck = await resolveAndAssertSafeWebhookUrl(val.trim(), dnsFetcher);
+          if (!urlCheck.ok) {
+            throw new Error(`INVALID_METADATA_URL:${key}:${urlCheck.reason}`);
+          }
+          out[key] = urlCheck.url.toString();
+          continue;
+        }
+
+        if (typeof val === "string" && /^\s*https?:\/\//i.test(val)) {
+          const urlCheck = await resolveAndAssertSafeWebhookUrl(val.trim(), dnsFetcher);
+          if (!urlCheck.ok) {
+            throw new Error(`INVALID_METADATA_URL:${key}:${urlCheck.reason}`);
+          }
+          out[key] = urlCheck.url.toString();
+          continue;
+        }
+
+        if (Array.isArray(val)) {
+          const arrOut: unknown[] = [];
+          for (const elem of val) {
+            if (typeof elem === "string" && /^\s*https?:\/\//i.test(elem)) {
+              const urlCheck = await resolveAndAssertSafeWebhookUrl(elem.trim(), dnsFetcher);
+              if (!urlCheck.ok) {
+                throw new Error(`INVALID_METADATA_URL:${key}:${urlCheck.reason}`);
+              }
+              arrOut.push(urlCheck.url.toString());
+            } else if (elem && typeof elem === "object" && !Array.isArray(elem)) {
+              arrOut.push(await processMetadataObject(elem as Record<string, unknown>, {}));
+            } else {
+              arrOut.push(elem);
+            }
+          }
+          out[key] = arrOut;
+          continue;
+        }
+
+        if (val && typeof val === "object") {
+          const priorNested =
+            priorObj[key] && typeof priorObj[key] === "object" && !Array.isArray(priorObj[key])
+              ? (priorObj[key] as Record<string, unknown>)
+              : {};
+          out[key] = await processMetadataObject(val as Record<string, unknown>, priorNested);
+          continue;
+        }
+
+        out[key] = val;
+      }
+      return out;
+    };
+
+    let storedMetadata: Record<string, unknown>;
+    try {
+      storedMetadata = await processMetadataObject(rawMetadata, existingMeta);
+    } catch (error) {
+      if (error instanceof WebhookKeyMissingError) {
+        return w7Err(
+          c,
+          503,
+          "WEBHOOK_ENCRYPTION_KEY_MISSING",
+          "WEBHOOK_ENCRYPTION_KEY must be configured to store SSO secrets.",
+        );
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.startsWith("INVALID_METADATA_URL:")) {
+        return w7Err(
+          c,
+          400,
+          "INVALID_METADATA_URL",
+          `Unsafe or invalid URL in SSO metadata (${msg}).`,
+        );
+      }
+      return w7Err(c, 400, "INVALID_INPUT", "Invalid SSO metadata.");
+    }
+
     const nowIso = new Date().toISOString();
     const ssoId = makeId("sso");
 
@@ -1586,7 +2380,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         auth.actor.orgId,
         protocol,
         issuer,
-        JSON.stringify(metadata),
+        JSON.stringify(storedMetadata),
         JSON.stringify(domainAllowlist),
         enabled ? 1 : 0,
         auth.actor.userId,
@@ -1599,19 +2393,22 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       orgId: auth.actor.orgId,
       actorType: "human",
       actorId: auth.actor.userId,
-      category: "auth.login",
+      category: "role.change",
       action: "w7.sso.configure",
       targetType: "organization",
       targetId: auth.actor.orgId,
       metadata: { protocol, issuer, domain_allowlist: domainAllowlist, enabled },
     });
 
+    const { redacted, hasSecrets } = redactSsoMetadata(storedMetadata);
+
     return c.json({
       org_id: auth.actor.orgId,
       sso: {
         protocol,
         issuer,
-        metadata,
+        metadata: redacted,
+        has_secrets: hasSecrets,
         domain_allowlist: domainAllowlist,
         enabled,
         updated_by: auth.actor.userId,
@@ -1621,22 +2418,31 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
   });
 
   app.post("/orgs/:orgId/enterprise/sso/verify", async (c) => {
-    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin", "member"] });
+    const auth = await requireHumanOrgMember(c);
     if (!auth.ok) return auth.response;
+
+    const authz = await authorizeW7Action(
+      c.env,
+      auth.actor.orgId,
+      auth.actor.userId,
+      "enterprise.sso.manage",
+    );
+    if (!authz.allowed) {
+      return w7Err(
+        c,
+        403,
+        authz.reason,
+        "Only organization owner or admin can verify SSO configuration.",
+      );
+    }
 
     const body = await readJsonObj(c);
     if (!body) {
       return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
     }
 
-    const assertedIssuer = typeof body.issuer === "string" ? normalizeIssuer(body.issuer) : "";
-    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-    if (!assertedIssuer || !EMAIL_RE.test(email)) {
-      return w7Err(c, 400, "INVALID_INPUT", "Valid issuer and email are required.");
-    }
-
     const config = await c.env.DB.prepare(
-      `SELECT id, protocol, issuer, domain_allowlist_json, enabled
+      `SELECT id, protocol, issuer, metadata_json, domain_allowlist_json, enabled
        FROM w7_sso_configs
        WHERE org_id = ?
        LIMIT 1`,
@@ -1646,6 +2452,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         id: string;
         protocol: "oidc" | "saml";
         issuer: string;
+        metadata_json: string;
         domain_allowlist_json: string;
         enabled: number;
       }>();
@@ -1659,6 +2466,192 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       );
     }
 
+    const storedMeta = safeParseObject(config.metadata_json);
+    const allowlist = safeParseStringArray(config.domain_allowlist_json);
+    const rawIdAssertion = typeof body.id_token === "string" ? body.id_token.trim() : "";
+    const hasClientSecret =
+      typeof storedMeta.client_secret === "string" && storedMeta.client_secret.length > 0;
+    const hasPublicJwk =
+      storedMeta.public_key_jwk !== null &&
+      typeof storedMeta.public_key_jwk === "object" &&
+      !Array.isArray(storedMeta.public_key_jwk);
+
+    if (rawIdAssertion && (hasClientSecret || hasPublicJwk)) {
+      const parts = rawIdAssertion.split(".");
+      if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+        return w7Err(c, 403, "SSO_TOKEN_INVALID", "Malformed id_token JWT.");
+      }
+      const header = decodeJwtJsonPart(parts[0]);
+      const payload = decodeJwtJsonPart(parts[1]);
+      const sigBytes = decodeBase64UrlBytes(parts[2]);
+      if (!header || !payload || !sigBytes) {
+        return w7Err(c, 403, "SSO_TOKEN_INVALID", "Invalid id_token encoding.");
+      }
+
+      const alg = typeof header.alg === "string" ? header.alg : "";
+      const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+      let signatureValid = false;
+
+      if (alg === "HS256" && hasClientSecret) {
+        let revealedClientMaterial: string;
+        try {
+          revealedClientMaterial = await revealSigningSecret(
+            c.env,
+            storedMeta.client_secret as string,
+          );
+        } catch (error) {
+          if (error instanceof WebhookKeyMissingError) {
+            return w7Err(
+              c,
+              503,
+              "WEBHOOK_ENCRYPTION_KEY_MISSING",
+              "WEBHOOK_ENCRYPTION_KEY is required to decrypt SSO secret metadata.",
+            );
+          }
+          return w7Err(c, 500, "SSO_SECRET_CORRUPT", "Stored SSO secret could not be decrypted.");
+        }
+        const hmacKey = await crypto.subtle.importKey(
+          "raw",
+          new TextEncoder().encode(revealedClientMaterial),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["verify"],
+        );
+        signatureValid = await crypto.subtle.verify(
+          "HMAC",
+          hmacKey,
+          sigBytes as BufferSource,
+          signingInput,
+        );
+      } else if ((alg === "RS256" || alg === "ES256") && hasPublicJwk) {
+        const jwk = storedMeta.public_key_jwk as JsonWebKey;
+        try {
+          if (alg === "RS256" && jwk.kty === "RSA") {
+            const rsaKey = await crypto.subtle.importKey(
+              "jwk",
+              jwk,
+              { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+              false,
+              ["verify"],
+            );
+            signatureValid = await crypto.subtle.verify(
+              "RSASSA-PKCS1-v1_5",
+              rsaKey,
+              sigBytes as BufferSource,
+              signingInput,
+            );
+          } else if (alg === "ES256" && jwk.kty === "EC" && jwk.crv === "P-256") {
+            const ecKey = await crypto.subtle.importKey(
+              "jwk",
+              jwk,
+              { name: "ECDSA", namedCurve: "P-256" },
+              false,
+              ["verify"],
+            );
+            signatureValid = await crypto.subtle.verify(
+              { name: "ECDSA", hash: "SHA-256" },
+              ecKey,
+              sigBytes as BufferSource,
+              signingInput,
+            );
+          }
+        } catch {
+          signatureValid = false;
+        }
+      }
+
+      if (!signatureValid) {
+        return w7Err(c, 403, "SSO_SIGNATURE_INVALID", "id_token signature verification failed.");
+      }
+
+      const tokenIssuer = typeof payload.iss === "string" ? normalizeIssuer(payload.iss) : "";
+      const bodyIssuer = typeof body.issuer === "string" ? normalizeIssuer(body.issuer) : "";
+      const expectedIssuer = normalizeIssuer(config.issuer);
+      if (tokenIssuer !== expectedIssuer || (bodyIssuer && bodyIssuer !== expectedIssuer)) {
+        return w7Err(
+          c,
+          403,
+          "SSO_ISSUER_MISMATCH",
+          "id_token issuer does not match configured SSO issuer.",
+        );
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (
+        typeof payload.exp !== "number" ||
+        !Number.isFinite(payload.exp) ||
+        payload.exp <= nowSec
+      ) {
+        return w7Err(c, 403, "SSO_TOKEN_EXPIRED", "id_token has expired.");
+      }
+      if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) {
+        return w7Err(c, 403, "SSO_TOKEN_INVALID", "id_token is not yet valid.");
+      }
+
+      const claimEmail =
+        typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+      const bodyEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      if (claimEmail && bodyEmail && claimEmail !== bodyEmail) {
+        return w7Err(c, 403, "SSO_EMAIL_MISMATCH", "Asserted email does not match id_token claim.");
+      }
+      const email = claimEmail || bodyEmail;
+      if (!EMAIL_RE.test(email)) {
+        return w7Err(c, 400, "INVALID_INPUT", "Valid email claim is required.");
+      }
+
+      const emailDomain = email.split("@")[1] ?? "";
+      if (!emailDomain || !allowlist.includes(emailDomain)) {
+        return w7Err(
+          c,
+          403,
+          "SSO_DOMAIN_NOT_ALLOWED",
+          "Email domain is not in the organization SSO domain allowlist.",
+        );
+      }
+
+      const emailHash = await hashW7ContactEmail(c.env, email);
+      const subject =
+        typeof payload.sub === "string"
+          ? payload.sub.trim().slice(0, 128)
+          : typeof body.subject === "string"
+            ? body.subject.trim().slice(0, 128)
+            : null;
+
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: auth.actor.orgId,
+        actorType: "human",
+        actorId: auth.actor.userId,
+        category: "auth.login",
+        action: "w7.sso.verify",
+        targetType: "sso_config",
+        targetId: config.id,
+        metadata: {
+          protocol: config.protocol,
+          email_domain: emailDomain,
+          email_hash: emailHash,
+          verified_cryptographically: true,
+        },
+      });
+
+      return c.json({
+        verified: true,
+        dry_run: false,
+        verified_cryptographically: true,
+        org_id: auth.actor.orgId,
+        protocol: config.protocol,
+        issuer: config.issuer,
+        email_domain: emailDomain,
+        email_hash: emailHash,
+        subject,
+      });
+    }
+
+    const assertedIssuer = typeof body.issuer === "string" ? normalizeIssuer(body.issuer) : "";
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!assertedIssuer || !EMAIL_RE.test(email)) {
+      return w7Err(c, 400, "INVALID_INPUT", "Valid issuer and email are required.");
+    }
+
     if (normalizeIssuer(config.issuer) !== assertedIssuer) {
       return w7Err(
         c,
@@ -1669,7 +2662,6 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
 
     const emailDomain = email.split("@")[1] ?? "";
-    const allowlist = safeParseStringArray(config.domain_allowlist_json);
     if (!emailDomain || !allowlist.includes(emailDomain)) {
       return w7Err(
         c,
@@ -1679,22 +2671,30 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       );
     }
 
-    const emailHash = await sha256Hex(email);
+    const emailHash = await hashW7ContactEmail(c.env, email);
     const subject = typeof body.subject === "string" ? body.subject.trim().slice(0, 128) : null;
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: auth.actor.orgId,
       actorType: "human",
       actorId: auth.actor.userId,
-      category: "auth.login",
-      action: "w7.sso.verify",
+      category: "role.change",
+      action: "w7.sso.config_test",
       targetType: "sso_config",
       targetId: config.id,
-      metadata: { protocol: config.protocol, email_domain: emailDomain, email_hash: emailHash },
+      metadata: {
+        protocol: config.protocol,
+        email_domain: emailDomain,
+        email_hash: emailHash,
+        dry_run: true,
+        verified_cryptographically: false,
+      },
     });
 
     return c.json({
       verified: true,
+      dry_run: true,
+      verified_cryptographically: false,
       org_id: auth.actor.orgId,
       protocol: config.protocol,
       issuer: config.issuer,
@@ -1819,29 +2819,96 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     const scim = await authenticateScimBearer(c);
     if (!scim.ok) return scim.response;
 
-    const rows = await c.env.DB.prepare(
-      `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
-       FROM organization_human_memberships m
-       JOIN human_users u ON u.id = m.user_id
-       WHERE m.org_id = ?
-       ORDER BY m.created_at ASC, m.user_id ASC`,
-    )
-      .bind(scim.orgId)
-      .all<{
-        user_id: string;
-        display_name: string;
-        status: string;
-        created_at: string;
-        updated_at: string;
-      }>();
+    const rawFilter = c.req.query("filter");
+    let parsedFilter: { attr: "userName" | "externalId"; value: string } | null = null;
+    if (rawFilter !== undefined) {
+      const f = parseScimFilter(rawFilter);
+      if (!f.ok) {
+        return scimError(
+          c,
+          400,
+          "Unsupported or malformed SCIM filter expression.",
+          "invalidFilter",
+        );
+      }
+      parsedFilter = { attr: f.attr, value: f.value };
+    }
 
-    const resources = (rows.results ?? []).map((row) => formatScimUser(row));
+    const rawStartIndex = c.req.query("startIndex");
+    let startIndex = 1;
+    if (rawStartIndex !== undefined) {
+      if (!/^-?\d+$/.test(rawStartIndex.trim())) {
+        return scimError(c, 400, "startIndex must be an integer.", "invalidValue");
+      }
+      startIndex = Math.max(1, Number.parseInt(rawStartIndex.trim(), 10));
+    }
+
+    const rawCount = c.req.query("count");
+    let count = 100;
+    if (rawCount !== undefined) {
+      if (!/^-?\d+$/.test(rawCount.trim())) {
+        return scimError(c, 400, "count must be an integer.", "invalidValue");
+      }
+      count = Math.min(200, Math.max(0, Number.parseInt(rawCount.trim(), 10)));
+    }
+
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${scim.orgId}`);
+    const [rows, scimProfiles] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
+         FROM organization_human_memberships m
+         JOIN human_users u ON u.id = m.user_id
+         WHERE m.org_id = ? AND m.status != 'removed'
+         ORDER BY m.created_at ASC, m.user_id ASC`,
+      )
+        .bind(scim.orgId)
+        .all<{
+          user_id: string;
+          display_name: string;
+          status: string;
+          created_at: string;
+          updated_at: string;
+        }>(),
+      orgStub.listScimProfiles(scim.orgId),
+    ]);
+
+    const profileMap = new Map(scimProfiles.map((p) => [p.userId, p]));
+    const matchedResources: Array<Record<string, unknown>> = [];
+
+    for (const row of rows.results ?? []) {
+      const profile = profileMap.get(row.user_id);
+      const effectiveUserName = profile?.userName ?? row.display_name;
+      const effectiveExternalId = profile?.externalId ?? row.user_id;
+
+      if (parsedFilter) {
+        if (parsedFilter.attr === "userName") {
+          if (effectiveUserName.toLowerCase() !== parsedFilter.value.toLowerCase()) {
+            continue;
+          }
+        } else if (effectiveExternalId !== parsedFilter.value) {
+          continue;
+        }
+      }
+
+      matchedResources.push(
+        formatScimUser({
+          ...row,
+          user_name: effectiveUserName,
+          external_id: effectiveExternalId,
+        }),
+      );
+    }
+
+    const totalResults = matchedResources.length;
+    const offset = startIndex - 1;
+    const page = count === 0 ? [] : matchedResources.slice(offset, offset + count);
+
     return c.json({
       schemas: [SCIM_LIST_SCHEMA],
-      totalResults: resources.length,
-      startIndex: 1,
-      itemsPerPage: resources.length,
-      Resources: resources,
+      totalResults,
+      startIndex,
+      itemsPerPage: page.length,
+      Resources: page,
     });
   });
 
@@ -1871,7 +2938,10 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
 
     const active = body.active === undefined ? true : Boolean(body.active);
     const membershipStatus = active ? "active" : "suspended";
-    const externalId = typeof body.externalId === "string" ? body.externalId.trim() : undefined;
+    const externalId =
+      typeof body.externalId === "string" && body.externalId.trim().length > 0
+        ? body.externalId.trim()
+        : null;
 
     const orgRow = await c.env.DB.prepare(
       `SELECT created_by_user_id FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
@@ -1884,6 +2954,27 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
 
     const userId = createId("usr");
     const nowIso = new Date().toISOString();
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${scim.orgId}`);
+
+    let profileSaved: { ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" };
+    try {
+      profileSaved = await orgStub.upsertScimProfile({
+        orgId: scim.orgId,
+        userId,
+        userName,
+        externalId,
+      });
+    } catch {
+      return scimError(c, 502, "Organization authority unavailable.");
+    }
+    if (!profileSaved.ok) {
+      return scimError(
+        c,
+        409,
+        "A user with this userName already exists in this organization.",
+        "uniqueness",
+      );
+    }
 
     await c.env.DB.batch([
       c.env.DB.prepare(
@@ -1918,15 +3009,41 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     ]);
 
     if (active) {
-      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`)
-        .upsertHumanMember({
+      let doDecision: { decision: "ALLOW" | "DENY"; reason: string };
+      try {
+        doDecision = await orgStub.upsertHumanMember({
           orgId: scim.orgId,
           actorType: "human",
           actorId: orgRow.created_by_user_id,
           targetUserId: userId,
           role: "member",
-        })
-        .catch(() => {});
+        });
+      } catch {
+        await orgStub.deleteScimProfile(scim.orgId, userId);
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(
+            `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId),
+        ]);
+        return scimError(c, 502, "Organization authority failed during SCIM provisioning.");
+      }
+      if (doDecision.decision !== "ALLOW") {
+        await orgStub.deleteScimProfile(scim.orgId, userId);
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `DELETE FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(
+            `DELETE FROM organization_human_memberships WHERE org_id = ? AND user_id = ?`,
+          ).bind(scim.orgId, userId),
+          c.env.DB.prepare(`DELETE FROM human_users WHERE id = ?`).bind(userId),
+        ]);
+        return scimError(c, 409, "Organization authority rejected SCIM user provisioning.");
+      }
     }
 
     await recordSensitiveAuditIfEnabled(c.env, {
@@ -1963,27 +3080,39 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return scimError(c, 404, "SCIM user not found.");
     }
 
-    const row = await c.env.DB.prepare(
-      `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
-       FROM organization_human_memberships m
-       JOIN human_users u ON u.id = m.user_id
-       WHERE m.org_id = ? AND m.user_id = ?
-       LIMIT 1`,
-    )
-      .bind(scim.orgId, userId)
-      .first<{
-        user_id: string;
-        display_name: string;
-        status: string;
-        created_at: string;
-        updated_at: string;
-      }>();
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${scim.orgId}`);
+    const [row, scimProfiles] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
+         FROM organization_human_memberships m
+         JOIN human_users u ON u.id = m.user_id
+         WHERE m.org_id = ? AND m.user_id = ?
+         LIMIT 1`,
+      )
+        .bind(scim.orgId, userId)
+        .first<{
+          user_id: string;
+          display_name: string;
+          status: string;
+          created_at: string;
+          updated_at: string;
+        }>(),
+      orgStub.listScimProfiles(scim.orgId),
+    ]);
 
-    if (!row) {
+    if (!row || row.status === "removed") {
       return scimError(c, 404, "SCIM user not found in this organization.");
     }
 
-    return c.json(formatScimUser(row));
+    const profile = scimProfiles.find((p) => p.userId === userId);
+
+    return c.json(
+      formatScimUser({
+        ...row,
+        user_name: profile?.userName ?? row.display_name,
+        external_id: profile?.externalId ?? row.user_id,
+      }),
+    );
   });
 
   const handleScimUserUpdate = async (c: Ctx): Promise<Response> => {
@@ -2000,9 +3129,10 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return scimError(c, 400, "Expected SCIM JSON body.");
     }
 
-    const [existing, orgRow] = await Promise.all([
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${scim.orgId}`);
+    const [existing, orgRow, scimProfiles] = await Promise.all([
       c.env.DB.prepare(
-        `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
+        `SELECT m.user_id, u.display_name, m.role, m.status, m.created_at, m.updated_at
          FROM organization_human_memberships m
          JOIN human_users u ON u.id = m.user_id
          WHERE m.org_id = ? AND m.user_id = ?
@@ -2012,6 +3142,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         .first<{
           user_id: string;
           display_name: string;
+          role: string;
           status: string;
           created_at: string;
           updated_at: string;
@@ -2019,20 +3150,33 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ? LIMIT 1`)
         .bind(scim.orgId)
         .first<{ created_by_user_id: string }>(),
+      orgStub.listScimProfiles(scim.orgId),
     ]);
 
-    if (!existing) {
+    if (!existing || existing.status === "removed") {
       return scimError(c, 404, "SCIM user not found in this organization.");
     }
 
+    const existingProfile = scimProfiles.find((p) => p.userId === userId);
+
     let nextActive: boolean | undefined;
     let nextDisplayName: string | undefined;
+    let nextUserName: string | undefined;
+    let nextExternalId: string | null | undefined;
 
     if (typeof body.active === "boolean") {
       nextActive = body.active;
     }
     if (typeof body.displayName === "string" && body.displayName.trim().length > 0) {
       nextDisplayName = body.displayName.trim().slice(0, 120);
+    }
+    if (typeof body.userName === "string" && body.userName.trim().length > 0) {
+      nextUserName = body.userName.trim();
+    }
+    if (typeof body.externalId === "string") {
+      nextExternalId = body.externalId.trim() || null;
+    } else if (body.externalId === null) {
+      nextExternalId = null;
     }
 
     // Support SCIM 2.0 PatchOp Operations array
@@ -2046,22 +3190,35 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         const opObj = rawOp as Record<string, unknown>;
         const opType = typeof opObj.op === "string" ? opObj.op.trim().toLowerCase() : "replace";
         const path = typeof opObj.path === "string" ? opObj.path.trim() : "";
+        const pathLower = path.toLowerCase();
         const val = opObj.value;
         if (opType === "remove") {
-          if (path === "active" || (!path && val === "active")) {
+          if (pathLower === "active" || (!path && val === "active")) {
             nextActive = false;
+          } else if (pathLower === "externalid") {
+            nextExternalId = null;
           }
           continue;
         }
-        if (path === "active" && typeof val === "boolean") {
+        if (pathLower === "active" && typeof val === "boolean") {
           nextActive = val;
-        } else if (path === "displayName" && typeof val === "string" && val.trim()) {
+        } else if (pathLower === "displayname" && typeof val === "string" && val.trim()) {
           nextDisplayName = val.trim().slice(0, 120);
+        } else if (pathLower === "username" && typeof val === "string" && val.trim()) {
+          nextUserName = val.trim();
+        } else if (pathLower === "externalid" && typeof val === "string") {
+          nextExternalId = val.trim() || null;
         } else if (!path && val && typeof val === "object" && !Array.isArray(val)) {
           const valRec = val as Record<string, unknown>;
           if (typeof valRec.active === "boolean") nextActive = valRec.active;
           if (typeof valRec.displayName === "string" && valRec.displayName.trim()) {
             nextDisplayName = valRec.displayName.trim().slice(0, 120);
+          }
+          if (typeof valRec.userName === "string" && valRec.userName.trim()) {
+            nextUserName = valRec.userName.trim();
+          }
+          if (typeof valRec.externalId === "string") {
+            nextExternalId = valRec.externalId.trim() || null;
           }
         }
       }
@@ -2076,13 +3233,51 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       nextActive === undefined ? existing.status : nextActive ? "active" : "suspended";
     const finalDisplayName = nextDisplayName ?? existing.display_name;
 
+    const finalUserName = nextUserName ?? existingProfile?.userName ?? finalDisplayName;
+    const finalExternalId =
+      nextExternalId !== undefined ? nextExternalId : (existingProfile?.externalId ?? null);
+
+    if (
+      nextUserName !== undefined ||
+      nextExternalId !== undefined ||
+      existingProfile !== undefined
+    ) {
+      let profileRes: { ok: true } | { ok: false; reason: "USER_NAME_CONFLICT" };
+      try {
+        profileRes = await orgStub.upsertScimProfile({
+          orgId: scim.orgId,
+          userId,
+          userName: finalUserName,
+          externalId: finalExternalId,
+        });
+      } catch {
+        return scimError(c, 502, "Organization authority unavailable.");
+      }
+      if (!profileRes.ok) {
+        return scimError(
+          c,
+          409,
+          "A user with this userName already exists in this organization.",
+          "uniqueness",
+        );
+      }
+    }
+
     if (nextActive === false && orgRow?.created_by_user_id) {
-      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`).removeHumanMember({
-        orgId: scim.orgId,
-        actorType: "human",
-        actorId: orgRow.created_by_user_id,
-        targetUserId: userId,
-      });
+      let doRes: { decision: "ALLOW" | "DENY"; reason: string };
+      try {
+        doRes = await orgStub.removeHumanMember({
+          orgId: scim.orgId,
+          actorType: "human",
+          actorId: orgRow.created_by_user_id,
+          targetUserId: userId,
+        });
+      } catch {
+        return scimError(c, 502, "Organization authority unavailable.");
+      }
+      if (doRes.decision !== "ALLOW") {
+        return scimError(c, 409, "Organization authority rejected SCIM user deactivation.");
+      }
     } else if (nextActive === true && orgRow?.created_by_user_id) {
       const roleRow = await c.env.DB.prepare(
         `SELECT role FROM organization_human_memberships WHERE org_id = ? AND user_id = ? LIMIT 1`,
@@ -2090,14 +3285,24 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         .bind(scim.orgId, userId)
         .first<{ role: string }>();
       const restoreRole =
-        roleRow?.role === "admin" || roleRow?.role === "viewer" ? roleRow.role : "member";
-      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`).upsertHumanMember({
-        orgId: scim.orgId,
-        actorType: "human",
-        actorId: orgRow.created_by_user_id,
-        targetUserId: userId,
-        role: restoreRole,
-      });
+        roleRow?.role === "owner" || roleRow?.role === "admin" || roleRow?.role === "viewer"
+          ? roleRow.role
+          : "member";
+      let doRes: { decision: "ALLOW" | "DENY"; reason: string };
+      try {
+        doRes = await orgStub.upsertHumanMember({
+          orgId: scim.orgId,
+          actorType: "human",
+          actorId: orgRow.created_by_user_id,
+          targetUserId: userId,
+          role: restoreRole,
+        });
+      } catch {
+        return scimError(c, 502, "Organization authority unavailable.");
+      }
+      if (doRes.decision !== "ALLOW") {
+        return scimError(c, 409, "Organization authority rejected SCIM user reactivation.");
+      }
     }
 
     const stmts: D1PreparedStatement[] = [
@@ -2127,6 +3332,16 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         c.env.DB.prepare(
           `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
         ).bind(nowIso, scim.orgId, userId),
+        c.env.DB.prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`).bind(
+          scim.orgId,
+          userId,
+        ),
+        c.env.DB.prepare(
+          `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+        ).bind(scim.orgId, userId, userId),
+        c.env.DB.prepare(
+          `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+        ).bind(scim.orgId, userId),
         c.env.DB.prepare(
           `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
         ).bind(nowIso, scim.orgId, userId),
@@ -2146,6 +3361,22 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
           `UPDATE w7_org_role_bindings SET status = 'active', updated_at = ? WHERE org_id = ? AND user_id = ?`,
         ).bind(nowIso, scim.orgId, userId),
       );
+      const bindingRow = await c.env.DB.prepare(
+        `SELECT role, room_scope_json FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(scim.orgId, userId)
+        .first<{ role: string; room_scope_json: string }>();
+      if (bindingRow?.role === "guest") {
+        for (const scopedRoomId of safeParseStringArray(bindingRow.room_scope_json)) {
+          stmts.push(
+            c.env.DB.prepare(
+              `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+               VALUES (?, ?, 'human', ?, 'member')
+               ON CONFLICT(org_id, room_id, actor_type, actor_id) DO UPDATE SET role = 'member'`,
+            ).bind(scim.orgId, scopedRoomId, userId),
+          );
+        }
+      }
     }
 
     await c.env.DB.batch(stmts);
@@ -2168,6 +3399,8 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         status: finalStatus,
         created_at: existing.created_at,
         updated_at: nowIso,
+        user_name: finalUserName,
+        external_id: finalExternalId ?? userId,
       }),
     );
   };
@@ -2184,7 +3417,8 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return scimError(c, 404, "SCIM user not found.");
     }
 
-    const [existing, orgRow] = await Promise.all([
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${scim.orgId}`);
+    const [existing, orgRow, scimProfiles] = await Promise.all([
       c.env.DB.prepare(
         `SELECT m.user_id, u.display_name, m.status, m.created_at, m.updated_at
          FROM organization_human_memberships m
@@ -2203,24 +3437,38 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ? LIMIT 1`)
         .bind(scim.orgId)
         .first<{ created_by_user_id: string }>(),
+      orgStub.listScimProfiles(scim.orgId),
     ]);
 
-    if (!existing) {
+    if (!existing || existing.status === "removed") {
       return scimError(c, 404, "SCIM user not found in this organization.");
     }
     if (orgRow?.created_by_user_id === userId) {
       return scimError(c, 403, "Cannot remove primary organization owner via SCIM.");
     }
 
+    const existingProfile = scimProfiles.find((p) => p.userId === userId);
     const nowIso = new Date().toISOString();
+
     if (orgRow?.created_by_user_id) {
-      await c.env.ORGANIZATION.getByName(`org:${scim.orgId}`).removeHumanMember({
-        orgId: scim.orgId,
-        actorType: "human",
-        actorId: orgRow.created_by_user_id,
-        targetUserId: userId,
-      });
+      let doRes: { decision: "ALLOW" | "DENY"; reason: string };
+      try {
+        doRes = await orgStub.removeHumanMember({
+          orgId: scim.orgId,
+          actorType: "human",
+          actorId: orgRow.created_by_user_id,
+          targetUserId: userId,
+        });
+      } catch {
+        return scimError(c, 502, "Organization authority unavailable.");
+      }
+      if (doRes.decision !== "ALLOW") {
+        return scimError(c, 409, "Organization authority rejected SCIM user removal.");
+      }
     }
+
+    await orgStub.deleteScimProfile(scim.orgId, userId);
+
     await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE organization_human_memberships SET status = 'removed', updated_at = ? WHERE org_id = ? AND user_id = ?`,
@@ -2228,6 +3476,16 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       c.env.DB.prepare(
         `UPDATE w7_org_role_bindings SET status = 'revoked', updated_at = ? WHERE org_id = ? AND user_id = ?`,
       ).bind(nowIso, scim.orgId, userId),
+      c.env.DB.prepare(`DELETE FROM w7_org_group_members WHERE org_id = ? AND user_id = ?`).bind(
+        scim.orgId,
+        userId,
+      ),
+      c.env.DB.prepare(
+        `UPDATE w7_ownership_transfers SET status = 'cancelled' WHERE org_id = ? AND status = 'pending' AND (from_user_id = ? OR to_user_id = ?)`,
+      ).bind(scim.orgId, userId, userId),
+      c.env.DB.prepare(
+        `DELETE FROM room_roles WHERE org_id = ? AND actor_type = 'human' AND actor_id = ?`,
+      ).bind(scim.orgId, userId),
       c.env.DB.prepare(
         `UPDATE human_sessions SET revoked_at = ? WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       ).bind(nowIso, scim.orgId, userId),
@@ -2259,6 +3517,8 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         status: "removed",
         created_at: existing.created_at,
         updated_at: nowIso,
+        user_name: existingProfile?.userName ?? existing.display_name,
+        external_id: existingProfile?.externalId ?? userId,
       }),
     );
   });
@@ -2297,11 +3557,28 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (format !== "csv" && format !== "jsonl") {
       return w7Err(c, 400, "INVALID_INPUT", "format must be csv or jsonl.");
     }
-    const destinationRef =
-      typeof body.destination_ref === "string" ? body.destination_ref.trim() : "";
-    if (destinationRef.length < 3 || destinationRef.length > 256) {
-      return w7Err(c, 400, "INVALID_INPUT", "destination_ref must be 3-256 characters.");
+    const rawStatus =
+      body.status === undefined
+        ? "active"
+        : typeof body.status === "string"
+          ? body.status.trim().toLowerCase()
+          : "";
+    if (rawStatus !== "active" && rawStatus !== "paused") {
+      return w7Err(c, 400, "INVALID_INPUT", "status must be active or paused.");
     }
+
+    const rawDest = typeof body.destination_ref === "string" ? body.destination_ref.trim() : "";
+    const dnsFetcher: typeof fetch = (input, init) => globalThis.fetch(input, init);
+    const destCheck = await validateAuditExportDestination(rawDest, dnsFetcher);
+    if (!destCheck.ok) {
+      return w7Err(
+        c,
+        400,
+        "INVALID_DESTINATION",
+        "destination_ref must be a safe r2:// key prefix or public https:// webhook URL.",
+      );
+    }
+    const destinationRef = destCheck.normalized;
 
     const scheduleId = makeId("exp");
     const nowIso = new Date().toISOString();
@@ -2309,7 +3586,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     await c.env.DB.prepare(
       `INSERT INTO w7_scheduled_audit_exports (
          id, org_id, cadence, format, destination_ref, status, last_exported_at, last_row_count, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 'active', NULL, 0, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)`,
     )
       .bind(
         scheduleId,
@@ -2317,6 +3594,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         cadence,
         format,
         destinationRef,
+        rawStatus,
         auth.actor.userId,
         nowIso,
         nowIso,
@@ -2331,7 +3609,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
           cadence,
           format,
           destination_ref: destinationRef,
-          status: "active",
+          status: rawStatus,
           last_exported_at: null,
           last_row_count: 0,
           created_by: auth.actor.userId,
@@ -2343,13 +3621,13 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     );
   });
 
-  app.post("/orgs/:orgId/enterprise/audit-exports/:exportId/run", async (c) => {
+  app.patch("/orgs/:orgId/enterprise/audit-exports/:exportId", async (c) => {
     const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin"] });
     if (!auth.ok) return auth.response;
 
     const exportId = c.req.param("exportId");
-    const schedule = await c.env.DB.prepare(
-      `SELECT id, org_id, cadence, format, destination_ref, status
+    const existing = await c.env.DB.prepare(
+      `SELECT id, org_id, cadence, format, destination_ref, status, last_exported_at, last_row_count, created_by, created_at, updated_at
        FROM w7_scheduled_audit_exports
        WHERE id = ? AND org_id = ?
        LIMIT 1`,
@@ -2359,10 +3637,137 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         id: string;
         org_id: string;
         cadence: string;
-        format: "csv" | "jsonl";
+        format: string;
         destination_ref: string;
         status: string;
+        last_exported_at: string | null;
+        last_row_count: number;
+        created_by: string;
+        created_at: string;
+        updated_at: string;
       }>();
+
+    if (!existing) {
+      return w7Err(c, 404, "NOT_FOUND", "Audit export schedule was not found.");
+    }
+
+    const body = await readJsonObj(c);
+    if (!body) {
+      return w7Err(c, 400, "INVALID_INPUT", "Expected JSON object.");
+    }
+
+    let nextStatus = existing.status;
+    if (body.status !== undefined) {
+      const candidate = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
+      if (candidate !== "active" && candidate !== "paused") {
+        return w7Err(c, 400, "INVALID_INPUT", "status must be active or paused.");
+      }
+      nextStatus = candidate;
+    }
+
+    let nextCadence = existing.cadence;
+    if (body.cadence !== undefined) {
+      const candidate = typeof body.cadence === "string" ? body.cadence.trim().toLowerCase() : "";
+      if (candidate !== "daily" && candidate !== "weekly" && candidate !== "monthly") {
+        return w7Err(c, 400, "INVALID_INPUT", "cadence must be daily, weekly, or monthly.");
+      }
+      nextCadence = candidate;
+    }
+
+    let nextDestinationRef = existing.destination_ref;
+    if (body.destination_ref !== undefined) {
+      const rawDest = typeof body.destination_ref === "string" ? body.destination_ref.trim() : "";
+      const dnsFetcher: typeof fetch = (input, init) => globalThis.fetch(input, init);
+      const destCheck = await validateAuditExportDestination(rawDest, dnsFetcher);
+      if (!destCheck.ok) {
+        return w7Err(
+          c,
+          400,
+          "INVALID_DESTINATION",
+          "destination_ref must be a safe r2:// key prefix or public https:// webhook URL.",
+        );
+      }
+      nextDestinationRef = destCheck.normalized;
+    }
+
+    const nowIso = new Date().toISOString();
+    await c.env.DB.prepare(
+      `UPDATE w7_scheduled_audit_exports
+       SET status = ?, cadence = ?, destination_ref = ?, updated_at = ?
+       WHERE id = ? AND org_id = ?`,
+    )
+      .bind(nextStatus, nextCadence, nextDestinationRef, nowIso, exportId, auth.actor.orgId)
+      .run();
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.actor.orgId,
+      actorType: "human",
+      actorId: auth.actor.userId,
+      category: "data.export",
+      action: "w7.audit_export.update",
+      targetType: "audit_export_schedule",
+      targetId: exportId,
+      metadata: { status: nextStatus, cadence: nextCadence },
+    });
+
+    return c.json({
+      ok: true,
+      schedule: {
+        ...existing,
+        status: nextStatus,
+        cadence: nextCadence,
+        destination_ref: nextDestinationRef,
+        updated_at: nowIso,
+      },
+    });
+  });
+
+  app.delete("/orgs/:orgId/enterprise/audit-exports/:exportId", async (c) => {
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin"] });
+    if (!auth.ok) return auth.response;
+
+    const exportId = c.req.param("exportId");
+    const delRes = await c.env.DB.prepare(
+      `DELETE FROM w7_scheduled_audit_exports WHERE id = ? AND org_id = ?`,
+    )
+      .bind(exportId, auth.actor.orgId)
+      .run();
+
+    if ((delRes.meta?.changes ?? 0) === 0) {
+      return w7Err(c, 404, "NOT_FOUND", "Audit export schedule was not found.");
+    }
+
+    await c.env.ORGANIZATION.getByName(`org:${auth.actor.orgId}`).deleteAuditExportCursor(
+      auth.actor.orgId,
+      exportId,
+    );
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: auth.actor.orgId,
+      actorType: "human",
+      actorId: auth.actor.userId,
+      category: "data.export",
+      action: "w7.audit_export.delete",
+      targetType: "audit_export_schedule",
+      targetId: exportId,
+    });
+
+    return c.json({ ok: true, deleted: true, id: exportId });
+  });
+
+  app.post("/orgs/:orgId/enterprise/audit-exports/:exportId/run", async (c) => {
+    const auth = await requireHumanOrgMember(c, { allowedRoles: ["owner", "admin"] });
+    if (!auth.ok) return auth.response;
+
+    const exportId = c.req.param("exportId");
+    const schedule = await c.env.DB.prepare(
+      `SELECT id, org_id, cadence, format, destination_ref, status, last_exported_at
+       FROM w7_scheduled_audit_exports
+       WHERE id = ? AND org_id = ?
+       LIMIT 1`,
+    )
+      .bind(exportId, auth.actor.orgId)
+      .first<ScheduledExportRecord>();
 
     if (!schedule) {
       return w7Err(c, 404, "NOT_FOUND", "Audit export schedule was not found.");
@@ -2371,79 +3776,24 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 409, "SCHEDULE_PAUSED", "Paused audit export schedules cannot be run.");
     }
 
-    const auditRowsRes = await c.env.DB.prepare(
-      `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id, category, action,
-              target_type, target_id, metadata_json, ip_hash, created_at
-       FROM org_immutable_audit_logs
-       WHERE org_id = ?
-       ORDER BY seq ASC
-       LIMIT 5000`,
-    )
-      .bind(auth.actor.orgId)
-      .all<{
-        id: string;
-        org_id: string;
-        seq: number;
-        prev_hash: string;
-        entry_hash: string;
-        actor_type: string;
-        actor_id: string;
-        category: string;
-        action: string;
-        target_type: string | null;
-        target_id: string | null;
-        metadata_json: string;
-        ip_hash: string | null;
-        created_at: string;
-      }>();
-
-    const rows = auditRowsRes.results ?? [];
-    const nowIso = new Date().toISOString();
-
-    let content: string;
-    if (schedule.format === "csv") {
-      const cols = [
-        "seq",
-        "id",
-        "created_at",
-        "category",
-        "action",
-        "actor_type",
-        "actor_id",
-        "target_type",
-        "target_id",
-        "prev_hash",
-        "entry_hash",
-        "ip_hash",
-        "metadata_json",
-      ] as const;
-      content =
-        [
-          cols.join(","),
-          ...rows.map((r) => cols.map((col) => escapeCsvCell(r[col])).join(",")),
-        ].join("\r\n") + "\r\n";
-    } else {
-      content = rows.map((r) => JSON.stringify(r)).join("\n");
+    let result: Awaited<ReturnType<typeof executeScheduledAuditExport>>;
+    try {
+      result = await executeScheduledAuditExport(c.env, schedule, {
+        actorType: "human",
+        actorId: auth.actor.userId,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.startsWith("INVALID_DESTINATION")) {
+        return w7Err(
+          c,
+          400,
+          "INVALID_DESTINATION",
+          "Audit export destination_ref is invalid or blocked.",
+        );
+      }
+      return w7Err(c, 502, "EXPORT_DELIVERY_FAILED", "Audit export delivery failed.");
     }
-
-    await c.env.DB.prepare(
-      `UPDATE w7_scheduled_audit_exports
-       SET last_exported_at = ?, last_row_count = ?, updated_at = ?
-       WHERE id = ? AND org_id = ?`,
-    )
-      .bind(nowIso, rows.length, nowIso, exportId, auth.actor.orgId)
-      .run();
-
-    await recordSensitiveAuditIfEnabled(c.env, {
-      orgId: auth.actor.orgId,
-      actorType: "human",
-      actorId: auth.actor.userId,
-      category: "data.export",
-      action: "w7.audit_export.run",
-      targetType: "audit_export_schedule",
-      targetId: exportId,
-      metadata: { format: schedule.format, row_count: rows.length },
-    });
 
     return c.json({
       ok: true,
@@ -2451,9 +3801,11 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       org_id: auth.actor.orgId,
       format: schedule.format,
       destination_ref: schedule.destination_ref,
-      row_count: rows.length,
-      last_exported_at: nowIso,
-      content,
+      row_count: result.rowCount,
+      last_seq: result.lastSeq,
+      last_exported_at: result.lastExportedAt,
+      ...(result.r2Key ? { r2_key: result.r2Key } : {}),
+      content: result.content,
     });
   });
 
@@ -2637,7 +3989,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
 
     const leadId = makeId("lead");
-    const contactEmailHash = await sha256Hex(email);
+    const contactEmailHash = await hashW7ContactEmail(c.env, email);
     const createdAt = new Date().toISOString();
 
     await c.env.DB.prepare(
@@ -2694,33 +4046,149 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 404, "NOT_FOUND", "Organization was not found.");
     }
 
-    const [subscription, usageMeters, invoices, refundNotes, abuseLock, platformControls] =
-      await Promise.all([
-        c.env.DB.prepare(`SELECT * FROM w7_billing_subscriptions_v2 WHERE org_id = ? LIMIT 1`)
-          .bind(orgId)
-          .first(),
-        c.env.DB.prepare(
-          `SELECT * FROM w7_usage_meters WHERE org_id = ? ORDER BY period_ym DESC LIMIT 6`,
-        )
-          .bind(orgId)
-          .all(),
-        c.env.DB.prepare(
-          `SELECT * FROM w7_billing_invoices WHERE org_id = ? ORDER BY created_at DESC LIMIT 20`,
-        )
-          .bind(orgId)
-          .all(),
-        c.env.DB.prepare(
-          `SELECT * FROM w7_admin_manual_refund_notes WHERE org_id = ? ORDER BY created_at DESC LIMIT 20`,
-        )
-          .bind(orgId)
-          .all(),
-        c.env.DB.prepare(`SELECT * FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
-          .bind(orgId)
-          .first(),
-        c.env.DB.prepare(`SELECT * FROM platform_org_controls WHERE org_id = ? LIMIT 1`)
-          .bind(orgId)
-          .first(),
-      ]);
+    const nowIso = new Date().toISOString();
+    const currentPeriodYm = nowIso.slice(0, 7);
+
+    const [
+      subscription,
+      usageMeters,
+      invoices,
+      refundNotes,
+      abuseLock,
+      platformControls,
+      liveTasksRow,
+      artifactBytesRow,
+      richArtifactBytesRow,
+      packsRow,
+      chatConnectorsRow,
+      toolConnectorsRow,
+    ] = await Promise.all([
+      c.env.DB.prepare(`SELECT * FROM w7_billing_subscriptions_v2 WHERE org_id = ? LIMIT 1`)
+        .bind(orgId)
+        .first(),
+      c.env.DB.prepare(
+        `SELECT * FROM w7_usage_meters WHERE org_id = ? ORDER BY period_ym DESC LIMIT 6`,
+      )
+        .bind(orgId)
+        .all<{
+          org_id: string;
+          period_ym: string;
+          agent_messages: number;
+          tasks_completed: number;
+          runner_minutes: number;
+          storage_bytes: number;
+          packs_installed: number;
+          integrations_active: number;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT * FROM w7_billing_invoices WHERE org_id = ? ORDER BY created_at DESC LIMIT 20`,
+      )
+        .bind(orgId)
+        .all(),
+      c.env.DB.prepare(
+        `SELECT * FROM w7_admin_manual_refund_notes WHERE org_id = ? ORDER BY created_at DESC LIMIT 20`,
+      )
+        .bind(orgId)
+        .all(),
+      c.env.DB.prepare(`SELECT * FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+        .bind(orgId)
+        .first(),
+      c.env.DB.prepare(`SELECT * FROM platform_org_controls WHERE org_id = ? LIMIT 1`)
+        .bind(orgId)
+        .first(),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM tasks WHERE org_id = ? AND state = 'COMPLETED' AND substr(updated_at, 1, 7) = ?`,
+      )
+        .bind(orgId, currentPeriodYm)
+        .first<{ n: number }>(),
+      c.env.DB.prepare(
+        `SELECT COALESCE(SUM(size), 0) AS bytes FROM artifact_versions WHERE org_id = ?`,
+      )
+        .bind(orgId)
+        .first<{ bytes: number }>(),
+      c.env.DB.prepare(
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN byte_size IS NOT NULL THEN byte_size
+             WHEN content_json IS NOT NULL AND content_json != '{}' THEN length(CAST(content_json AS BLOB))
+             ELSE 0
+           END
+         ), 0) AS bytes
+         FROM w3_rich_artifacts
+         WHERE org_id = ?`,
+      )
+        .bind(orgId)
+        .first<{ bytes: number }>(),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM w4_pack_installations WHERE org_id = ? AND status = 'active'`,
+      )
+        .bind(orgId)
+        .first<{ n: number }>(),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM w5_chat_connectors WHERE org_id = ? AND status = 'active'`,
+      )
+        .bind(orgId)
+        .first<{ n: number }>(),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM w5_tool_connectors WHERE org_id = ? AND status = 'active'`,
+      )
+        .bind(orgId)
+        .first<{ n: number }>(),
+    ]);
+
+    const liveTasksCompleted = Number(liveTasksRow?.n ?? 0);
+    const liveStorageBytes =
+      Number(artifactBytesRow?.bytes ?? 0) + Number(richArtifactBytesRow?.bytes ?? 0);
+    const livePacksInstalled = Number(packsRow?.n ?? 0);
+    const liveIntegrationsActive =
+      Number(chatConnectorsRow?.n ?? 0) + Number(toolConnectorsRow?.n ?? 0);
+    const hasNonZeroLiveUsage =
+      liveTasksCompleted > 0 ||
+      liveStorageBytes > 0 ||
+      livePacksInstalled > 0 ||
+      liveIntegrationsActive > 0;
+
+    const storedMeters = usageMeters.results ?? [];
+    let hasCurrentPeriodRow = false;
+    const mergedMeters = storedMeters.map((row, idx) => {
+      const isCurrent = row.period_ym === currentPeriodYm;
+      if (isCurrent) hasCurrentPeriodRow = true;
+      const isLatest = idx === 0;
+      return {
+        ...row,
+        tasks_completed: isCurrent
+          ? Math.max(Number(row.tasks_completed ?? 0), liveTasksCompleted)
+          : Number(row.tasks_completed ?? 0),
+        storage_bytes:
+          isCurrent || isLatest
+            ? Math.max(Number(row.storage_bytes ?? 0), liveStorageBytes)
+            : Number(row.storage_bytes ?? 0),
+        packs_installed:
+          isCurrent || isLatest
+            ? Math.max(Number(row.packs_installed ?? 0), livePacksInstalled)
+            : Number(row.packs_installed ?? 0),
+        integrations_active:
+          isCurrent || isLatest
+            ? Math.max(Number(row.integrations_active ?? 0), liveIntegrationsActive)
+            : Number(row.integrations_active ?? 0),
+      };
+    });
+
+    if (!hasCurrentPeriodRow && (mergedMeters.length === 0 || hasNonZeroLiveUsage)) {
+      mergedMeters.push({
+        org_id: orgId,
+        period_ym: currentPeriodYm,
+        agent_messages: 0,
+        tasks_completed: liveTasksCompleted,
+        runner_minutes: 0,
+        storage_bytes: liveStorageBytes,
+        packs_installed: livePacksInstalled,
+        integrations_active: liveIntegrationsActive,
+        updated_at: nowIso,
+      });
+      mergedMeters.sort((a, b) => b.period_ym.localeCompare(a.period_ym));
+    }
 
     await safePlatformAudit(c.env.DB, orgId, admin.email, "view.w7_org", orgId, "", { orgId });
 
@@ -2728,7 +4196,14 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     return c.json({
       org,
       subscription: subscription ?? null,
-      usage_meters: usageMeters.results ?? [],
+      usage_meters: mergedMeters.slice(0, 6),
+      live_usage: {
+        period_ym: currentPeriodYm,
+        tasks_completed: liveTasksCompleted,
+        storage_bytes: liveStorageBytes,
+        packs_installed: livePacksInstalled,
+        integrations_active: liveIntegrationsActive,
+      },
       invoices: invoices.results ?? [],
       refund_notes: refundNotes.results ?? [],
       abuse_lock: abuseLock ?? null,
@@ -2771,27 +4246,29 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (!dodoRef || dodoRef.length > 128) {
       return w7Err(c, 400, "INVALID_INPUT", "dodo_reference is required.");
     }
-    if (!Number.isInteger(amountCents) || amountCents < 0) {
-      return w7Err(c, 400, "INVALID_INPUT", "amount_cents must be a non-negative integer.");
+    if (!Number.isInteger(amountCents) || amountCents < 1) {
+      return w7Err(c, 400, "INVALID_REFUND_AMOUNT", "amount_cents must be an integer >= 1.");
     }
-    if (!/^[A-Z]{3}$/.test(currency)) {
-      return w7Err(c, 400, "INVALID_INPUT", "currency must be a 3-letter ISO code.");
+    if (currency !== "USD") {
+      return w7Err(c, 400, "INVALID_INPUT", "currency must be USD.");
     }
     if (reason.length < 3 || reason.length > 500) {
       return w7Err(c, 400, "INVALID_INPUT", "reason must be 3-500 characters.");
     }
 
     const invoiceMatch = await c.env.DB.prepare(
-      `SELECT id FROM w7_billing_invoices
+      `SELECT id, amount_cents, refunded_cents
+       FROM w7_billing_invoices
        WHERE org_id = ? AND (id = ? OR dodo_invoice_id = ?)
        LIMIT 1`,
     )
       .bind(orgId, invoiceId, invoiceId)
-      .first<{ id: string }>();
+      .first<{ id: string; amount_cents: number; refunded_cents: number }>();
     if (!invoiceMatch) {
       return w7Err(c, 404, "INVOICE_NOT_FOUND", "Invoice was not found in this organization.");
     }
 
+    const canonicalInvoiceId = invoiceMatch.id;
     const idemKey = c.req.header("x-idempotency-key")?.trim();
     const noteId = idemKey
       ? `rfn_${(await sha256Hex(`${orgId}:${idemKey}`)).slice(0, 24)}`
@@ -2824,6 +4301,29 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         });
       }
     }
+
+    const priorNotesRow = await c.env.DB.prepare(
+      `SELECT COALESCE(SUM(amount_cents), 0) AS total
+       FROM w7_admin_manual_refund_notes
+       WHERE org_id = ? AND invoice_id = ?`,
+    )
+      .bind(orgId, canonicalInvoiceId)
+      .first<{ total: number }>();
+
+    const alreadyRefunded = Math.max(
+      Number(invoiceMatch.refunded_cents ?? 0),
+      Number(priorNotesRow?.total ?? 0),
+    );
+    const maxRefundableCents = Math.max(0, Number(invoiceMatch.amount_cents) - alreadyRefunded);
+    if (amountCents > maxRefundableCents) {
+      return w7Err(
+        c,
+        400,
+        "INVALID_REFUND_AMOUNT",
+        "amount_cents exceeds the remaining refundable invoice balance.",
+      );
+    }
+
     const createdAt = new Date().toISOString();
 
     await c.env.DB.prepare(
@@ -2834,7 +4334,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       .bind(
         noteId,
         orgId,
-        invoiceId,
+        canonicalInvoiceId,
         dodoRef,
         amountCents,
         currency,
@@ -2845,11 +4345,19 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       .run();
 
     await Promise.all([
-      safePlatformAudit(c.env.DB, orgId, admin.email, "w7.manual_refund_note", invoiceId, reason, {
-        noteId,
-        dodoRef,
-        amountCents,
-      }),
+      safePlatformAudit(
+        c.env.DB,
+        orgId,
+        admin.email,
+        "w7.manual_refund_note",
+        canonicalInvoiceId,
+        reason,
+        {
+          noteId,
+          dodoRef,
+          amountCents,
+        },
+      ),
       recordSensitiveAuditIfEnabled(c.env, {
         orgId,
         actorType: "system",
@@ -2857,7 +4365,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         category: "billing.event",
         action: "w7.admin.manual_refund_note",
         targetType: "invoice",
-        targetId: invoiceId,
+        targetId: canonicalInvoiceId,
         metadata: {
           note_id: noteId,
           dodo_reference: dodoRef,
@@ -2875,7 +4383,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         refund_note: {
           id: noteId,
           org_id: orgId,
-          invoice_id: invoiceId,
+          invoice_id: canonicalInvoiceId,
           dodo_reference: dodoRef,
           amount_cents: amountCents,
           currency,
@@ -3003,36 +4511,19 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
           `PII field '${key}' is not permitted in privacy analytics.`,
         );
       }
+      if (!FUNNEL_ALLOWED_KEYS.has(key)) {
+        return w7Err(
+          c,
+          400,
+          "INVALID_INPUT",
+          `Unexpected field '${key}' in privacy analytics payload.`,
+        );
+      }
     }
 
     const orgId = typeof body.org_id === "string" ? body.org_id.trim() : "";
     if (!isId(orgId, "org")) {
       return w7Err(c, 400, "INVALID_INPUT", "Valid org_id is required.");
-    }
-    const orgRow = await c.env.DB.prepare(
-      `SELECT 1 AS ok FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
-    )
-      .bind(orgId)
-      .first<{ ok: number }>();
-    if (!orgRow) {
-      return w7Err(c, 400, "INVALID_INPUT", "Organization is not active.");
-    }
-    if (c.req.header("authorization") || c.req.header("cookie")) {
-      const principal = await resolveHttpPrincipal(
-        c.env,
-        orgId,
-        c.req.header("authorization"),
-        c.req.header("x-employee-id"),
-        "room.read",
-        {
-          cookieHeader: c.req.header("cookie"),
-          method: c.req.method,
-          csrfHeader: c.req.header("x-csrf-token"),
-        },
-      );
-      if (principal.decision !== "ALLOW") {
-        return w7Err(c, 403, "FORBIDDEN", "Not authorized to emit analytics for this org.");
-      }
     }
     const stage = typeof body.stage === "string" ? body.stage.trim() : "";
     if (!W7_FUNNEL_STAGE_SET.has(stage)) {
@@ -3049,20 +4540,56 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       typeof body.day_bucket === "string" && body.day_bucket.trim()
         ? body.day_bucket.trim()
         : new Date().toISOString().slice(0, 10);
-    if (!DAY_BUCKET_RE.test(dayBucket)) {
-      return w7Err(c, 400, "INVALID_INPUT", "day_bucket must be YYYY-MM-DD.");
+    if (!isValidCalendarDayBucket(dayBucket)) {
+      return w7Err(c, 400, "INVALID_INPUT", "day_bucket must be a valid calendar YYYY-MM-DD date.");
+    }
+
+    const hasCallerAuth = Boolean(c.req.header("authorization") || c.req.header("cookie"));
+    if (hasCallerAuth) {
+      const principal = await resolveHttpPrincipal(
+        c.env,
+        orgId,
+        c.req.header("authorization"),
+        c.req.header("x-employee-id"),
+        "room.read",
+        {
+          cookieHeader: c.req.header("cookie"),
+          method: c.req.method,
+          csrfHeader: c.req.header("x-csrf-token"),
+        },
+      );
+      if (principal.decision !== "ALLOW") {
+        if (principal.reason === "TENANT_BOUNDARY") {
+          return w7Err(c, 404, "NOT_FOUND", "Organization was not found.");
+        }
+        if (principal.reason === "SESSION_INVALID" || principal.reason === "SESSION_EXPIRED") {
+          return w7Err(c, 401, "SESSION_INVALID", "Valid authentication is required.");
+        }
+        return w7Err(c, 403, "FORBIDDEN", "Not authorized to emit analytics for this org.");
+      }
+    }
+
+    const orgRow = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(orgId)
+      .first<{ ok: number }>();
+    if (!orgRow && hasCallerAuth) {
+      return w7Err(c, 404, "NOT_FOUND", "Organization was not found.");
     }
 
     const id = makeId("fun");
-    const orgIdHash = await sha256Hex(orgId);
+    const orgIdHash = await hashW7FunnelOrgId(c.env, orgId);
     const createdAt = new Date().toISOString();
 
-    await c.env.DB.prepare(
-      `INSERT INTO w7_product_funnel_events (id, org_id_hash, stage, locale, day_bucket, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(id, orgIdHash, stage, locale, dayBucket, createdAt)
-      .run();
+    if (orgRow) {
+      await c.env.DB.prepare(
+        `INSERT INTO w7_product_funnel_events (id, org_id_hash, stage, locale, day_bucket, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(id, orgIdHash, stage, locale, dayBucket, createdAt)
+        .run();
+    }
 
     return c.json(
       {
@@ -3089,11 +4616,11 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (localeFilter && !W7_FUNNEL_LOCALES.has(localeFilter)) {
       return w7Err(c, 400, "INVALID_INPUT", "Invalid locale filter.");
     }
-    if (fromDay && !DAY_BUCKET_RE.test(fromDay)) {
-      return w7Err(c, 400, "INVALID_INPUT", "from_day must be YYYY-MM-DD.");
+    if (fromDay && !isValidCalendarDayBucket(fromDay)) {
+      return w7Err(c, 400, "INVALID_INPUT", "from_day must be a valid calendar YYYY-MM-DD date.");
     }
-    if (toDay && !DAY_BUCKET_RE.test(toDay)) {
-      return w7Err(c, 400, "INVALID_INPUT", "to_day must be YYYY-MM-DD.");
+    if (toDay && !isValidCalendarDayBucket(toDay)) {
+      return w7Err(c, 400, "INVALID_INPUT", "to_day must be a valid calendar YYYY-MM-DD date.");
     }
 
     const conditions: string[] = [];
@@ -3324,12 +4851,32 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       return w7Err(c, 404, "REFERRAL_CODE_NOT_FOUND", "Active referral code was not found.");
     }
 
-    if (codeRow.owner_org_id === auth.actor.orgId || codeRow.owner_user_id === auth.actor.userId) {
+    const [codeOwnerMembership, codeOrgRow] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT 1 AS ok FROM organization_human_memberships
+         WHERE org_id = ? AND user_id = ? AND status != 'removed'
+         LIMIT 1`,
+      )
+        .bind(auth.actor.orgId, codeRow.owner_user_id)
+        .first<{ ok: number }>(),
+      c.env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ? LIMIT 1`)
+        .bind(codeRow.owner_org_id)
+        .first<{ created_by_user_id: string }>(),
+    ]);
+
+    if (
+      codeRow.owner_org_id === auth.actor.orgId ||
+      codeRow.owner_user_id === auth.actor.userId ||
+      codeRow.owner_user_id === auth.actor.orgOwnerId ||
+      Boolean(codeOwnerMembership) ||
+      codeOrgRow?.created_by_user_id === auth.actor.userId ||
+      codeOrgRow?.created_by_user_id === auth.actor.orgOwnerId
+    ) {
       return w7Err(
         c,
         409,
         "SELF_REFERRAL_FORBIDDEN",
-        "Organizations and owners cannot attribute their own referral code.",
+        "Organizations and members cannot attribute their own referral code.",
       );
     }
 
@@ -3361,8 +4908,93 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       if (Number(activeSignal?.n ?? 0) > 0) stage = "activated";
     }
 
-    const attrId = makeId("ref");
     const nowIso = new Date().toISOString();
+    const existingAttr = await c.env.DB.prepare(
+      `SELECT id, code, referred_org_id, stage, reward_note, payout_status, created_at, updated_at
+       FROM w7_referral_attributions
+       WHERE referred_org_id = ?
+       LIMIT 1`,
+    )
+      .bind(auth.actor.orgId)
+      .first<{
+        id: string;
+        code: string;
+        referred_org_id: string;
+        stage: "signed_up" | "activated" | "paid";
+        reward_note: string;
+        payout_status: string;
+        created_at: string;
+        updated_at: string;
+      }>();
+
+    if (existingAttr) {
+      if (existingAttr.code !== code) {
+        return w7Err(
+          c,
+          409,
+          "ALREADY_ATTRIBUTED",
+          "Organization already has a referral attribution.",
+        );
+      }
+
+      const nextStage =
+        REFERRAL_STAGE_RANK[stage] > REFERRAL_STAGE_RANK[existingAttr.stage]
+          ? stage
+          : existingAttr.stage;
+      const stageAdvanced = nextStage !== existingAttr.stage;
+      const nextRewardNote = rewardNote || existingAttr.reward_note;
+      const updatedAt =
+        stageAdvanced || nextRewardNote !== existingAttr.reward_note
+          ? nowIso
+          : existingAttr.updated_at;
+
+      if (stageAdvanced || nextRewardNote !== existingAttr.reward_note) {
+        await c.env.DB.prepare(
+          `UPDATE w7_referral_attributions
+           SET stage = ?, reward_note = ?, updated_at = ?
+           WHERE id = ? AND referred_org_id = ?`,
+        )
+          .bind(nextStage, nextRewardNote, updatedAt, existingAttr.id, auth.actor.orgId)
+          .run();
+
+        if (stageAdvanced) {
+          await recordSensitiveAuditIfEnabled(c.env, {
+            orgId: auth.actor.orgId,
+            actorType: "human",
+            actorId: auth.actor.userId,
+            category: "billing.event",
+            action: "w7.referral.stage_advance",
+            targetType: "referral_code",
+            targetId: code,
+            metadata: {
+              attribution_id: existingAttr.id,
+              owner_org_id: codeRow.owner_org_id,
+              previous_stage: existingAttr.stage,
+              stage: nextStage,
+              payout_status: "recorded_only",
+            },
+          });
+        }
+      }
+
+      return c.json({
+        ok: true,
+        stage_advanced: stageAdvanced,
+        attribution: {
+          id: existingAttr.id,
+          code: existingAttr.code,
+          owner_org_id: codeRow.owner_org_id,
+          referred_org_id: existingAttr.referred_org_id,
+          stage: nextStage,
+          reward_note: nextRewardNote,
+          payout_status: "recorded_only",
+          created_at: existingAttr.created_at,
+          updated_at: updatedAt,
+        },
+      });
+    }
+
+    const attrId = makeId("ref");
 
     try {
       await c.env.DB.prepare(

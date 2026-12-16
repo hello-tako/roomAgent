@@ -294,7 +294,8 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
       !c.env?.DB ||
       c.req.path === "/health" ||
       c.req.path === "/healthz" ||
-      c.req.path.startsWith("/admin/w1/")
+      c.req.path === "/admin" ||
+      c.req.path.startsWith("/admin/")
     ) {
       await next();
       return;

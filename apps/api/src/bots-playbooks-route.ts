@@ -14,6 +14,9 @@ import {
 import type { Context, Hono } from "hono";
 import { checkResourceLimit, denialBody } from "./entitlements";
 import { generateGatewayToken, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
@@ -60,6 +63,24 @@ async function requireHumanOwnerOrManager(
         401,
       ),
     };
+  }
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, orgId, verified.userId);
+    if (!w7Role.active || !w7Role.role || w7Role.role === "billing" || w7Role.role === "guest") {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: {
+              code: w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+              message: "Permission denied.",
+              request_id: requestId,
+            },
+          },
+          403,
+        ),
+      };
+    }
   }
   for (const perm of requiredPermissions) {
     const decision = await c.env.ORGANIZATION.getByName(`org:${orgId}`).authorize({
@@ -251,9 +272,29 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
       );
     }
 
-    const agentLimit = await checkResourceLimit(c.env, orgId, "agents");
-    if (agentLimit) {
-      return c.json(denialBody(requestId, agentLimit), 402);
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, orgId, "agents");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for agents. Upgrade required.",
+              request_id: requestId,
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
+    } else {
+      const agentLimit = await checkResourceLimit(c.env, orgId, "agents");
+      if (agentLimit) {
+        return c.json(denialBody(requestId, agentLimit), 402);
+      }
     }
 
     const store = new FoundationStore(c.env.DB);
@@ -549,6 +590,46 @@ export function registerBotAndPlaybookRoutes(app: ApiApp): void {
 
     const principal = await resolvePlaybookPrincipal(c, orgId);
     if (!principal.ok) return principal.response;
+    if (principal.actorType === "human") {
+      const w7Rbac = await enforceW7RoomRbacIfEnabled(
+        c.env,
+        orgId,
+        principal.actorId,
+        roomId,
+        "task.create",
+      );
+      if (!w7Rbac.allow) {
+        return c.json(
+          {
+            error: {
+              code: w7Rbac.reason,
+              message: "W7 role policy forbids running playbooks in this room.",
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
+    }
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      const w7Eval = await evaluateW7ResourceCreation(c.env, orgId, "tasks");
+      if (!w7Eval.allow) {
+        return c.json(
+          {
+            ...w7Eval,
+            error: {
+              code: w7Eval.code,
+              message:
+                w7Eval.code === "ORG_ABUSE_LOCKED"
+                  ? "Organization billing is locked for abuse."
+                  : "Plan limit reached for tasks. Upgrade required.",
+              request_id: requestId,
+            },
+          },
+          w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+        );
+      }
+    }
 
     let contextNote = "";
     try {

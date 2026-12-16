@@ -17,12 +17,15 @@ import {
   acceptOwnershipTransfer,
   addOrgGroupMember,
   assignRbacRole,
+  attributeReferralCode,
   cancelBillingV2,
+  cancelOwnershipTransfer,
   changeBillingV2Plan,
   createAuditExport,
   createOrgGroup,
   createReferralCode,
   DATA_RESIDENCY_REGIONS,
+  deleteAuditExport,
   getBillingV2Summary,
   getDataResidency,
   getSsoConfig,
@@ -36,10 +39,13 @@ import {
   listScimTokens,
   RBAC_ROLES,
   refundBillingV2,
+  removeGroupMember,
+  revokeScimToken,
   runAuditExport,
   saveSsoConfig,
   startBillingV2Trial,
   submitEnterpriseContactSales,
+  updateAuditExport,
   USAGE_METRIC_KEYS,
   updateDataResidency,
   type AuditExportCadence,
@@ -153,6 +159,8 @@ export function W7CommercialPage() {
   // Billing & Usage state
   const [billingLoading, setBillingLoading] = useState(false);
   const [billingDisabled, setBillingDisabled] = useState(false);
+  const [meteringDisabled, setMeteringDisabled] = useState(false);
+  const [billingV2Disabled, setBillingV2Disabled] = useState(false);
   const [usage, setUsage] = useState<UsageMeterSnapshot | null>(null);
   const [billing, setBilling] = useState<BillingV2Summary | null>(null);
   const [selectedPlan, setSelectedPlan] = useState<BillingV2PlanCode>("pro");
@@ -180,6 +188,8 @@ export function W7CommercialPage() {
   // Enterprise state
   const [enterpriseLoading, setEnterpriseLoading] = useState(false);
   const [enterpriseDisabled, setEnterpriseDisabled] = useState(false);
+  const [enterpriseSuiteDisabled, setEnterpriseSuiteDisabled] = useState(false);
+  const [residencyDisabled, setResidencyDisabled] = useState(false);
   const [ssoProtocol, setSsoProtocol] = useState<SsoProtocol>("oidc");
   const [ssoIssuer, setSsoIssuer] = useState("");
   const [ssoDomains, setSsoDomains] = useState("");
@@ -206,6 +216,8 @@ export function W7CommercialPage() {
   const [referralsDisabled, setReferralsDisabled] = useState(false);
   const [referralCodes, setReferralCodes] = useState<ReferralCodeRecord[]>([]);
   const [attributions, setAttributions] = useState<ReferralAttributionRecord[]>([]);
+  const [referredBy, setReferredBy] = useState<ReferralAttributionRecord | null>(null);
+  const [redeemCode, setRedeemCode] = useState("");
   const [referralKind, setReferralKind] = useState<"referral" | "affiliate">("referral");
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [referralBusy, setReferralBusy] = useState(false);
@@ -222,10 +234,14 @@ export function W7CommercialPage() {
   const loadBillingTab = useCallback(async () => {
     if (!orgId || !billingFlag) {
       setBillingDisabled(!billingFlag);
+      setMeteringDisabled(!billingFlag);
+      setBillingV2Disabled(!billingFlag);
       return;
     }
     setBillingLoading(true);
     setBillingDisabled(false);
+    setMeteringDisabled(false);
+    setBillingV2Disabled(false);
     try {
       const [usageRes, billRes] = await Promise.allSettled([
         getUsageMeters(orgId),
@@ -233,6 +249,8 @@ export function W7CommercialPage() {
       ]);
       const usageOff = usageRes.status === "rejected" && isW7FeatureDisabledError(usageRes.reason);
       const billOff = billRes.status === "rejected" && isW7FeatureDisabledError(billRes.reason);
+      setMeteringDisabled(usageOff);
+      setBillingV2Disabled(billOff);
       if (usageOff && billOff) {
         setBillingDisabled(true);
         setUsage(null);
@@ -241,7 +259,9 @@ export function W7CommercialPage() {
       }
       if (usageRes.status === "fulfilled") {
         setUsage(usageRes.value);
-      } else if (!usageOff) {
+      } else if (usageOff) {
+        setUsage(null);
+      } else {
         pushToast({ tone: "error", title: errorText(usageRes.reason, "Failed to load usage") });
       }
       if (billRes.status === "fulfilled") {
@@ -249,7 +269,9 @@ export function W7CommercialPage() {
         setSelectedPlan(billRes.value.subscription.plan_code);
         setSelectedInterval(billRes.value.subscription.billing_interval);
         setSeatQuantity(String(billRes.value.subscription.seat_quantity));
-      } else if (!billOff) {
+      } else if (billOff) {
+        setBilling(null);
+      } else {
         pushToast({ tone: "error", title: errorText(billRes.reason, "Failed to load billing") });
       }
     } finally {
@@ -257,36 +279,43 @@ export function W7CommercialPage() {
     }
   }, [billingFlag, orgId, pushToast]);
 
-  const loadRbacTab = useCallback(async () => {
-    if (!orgId || !rbacFlag) {
-      setRbacDisabled(!rbacFlag);
-      return;
-    }
-    setRbacLoading(true);
-    setRbacDisabled(false);
-    try {
-      const snap = await getTeamV2Snapshot(orgId);
-      setBindings(snap.bindings);
-      setGroups(snap.groups);
-      setTransfers(snap.transfers);
-    } catch (err) {
-      if (isW7FeatureDisabledError(err)) {
-        setRbacDisabled(true);
-      } else {
-        pushToast({ tone: "error", title: errorText(err, "Failed to load RBAC data") });
+  const loadRbacTab = useCallback(
+    async (opts?: { background?: boolean }) => {
+      if (!orgId || !rbacFlag) {
+        setRbacDisabled(!rbacFlag);
+        return;
       }
-    } finally {
-      setRbacLoading(false);
-    }
-  }, [orgId, pushToast, rbacFlag]);
+      if (!opts?.background) setRbacLoading(true);
+      setRbacDisabled(false);
+      try {
+        const snap = await getTeamV2Snapshot(orgId);
+        setBindings(snap.bindings);
+        setGroups(snap.groups);
+        setTransfers(snap.transfers);
+      } catch (err) {
+        if (isW7FeatureDisabledError(err)) {
+          setRbacDisabled(true);
+        } else {
+          pushToast({ tone: "error", title: errorText(err, "Failed to load RBAC data") });
+        }
+      } finally {
+        if (!opts?.background) setRbacLoading(false);
+      }
+    },
+    [orgId, pushToast, rbacFlag],
+  );
 
   const loadEnterpriseTab = useCallback(async () => {
     if (!orgId || !enterpriseFlag) {
       setEnterpriseDisabled(!enterpriseFlag);
+      setEnterpriseSuiteDisabled(!enterpriseFlag);
+      setResidencyDisabled(!enterpriseFlag);
       return;
     }
     setEnterpriseLoading(true);
     setEnterpriseDisabled(false);
+    setEnterpriseSuiteDisabled(false);
+    setResidencyDisabled(false);
     try {
       const [ssoRes, scimRes, exportsRes, resRes] = await Promise.allSettled([
         getSsoConfig(orgId),
@@ -294,10 +323,13 @@ export function W7CommercialPage() {
         listAuditExports(orgId),
         getDataResidency(orgId),
       ]);
-      const allDisabled = [ssoRes, scimRes, exportsRes, resRes].every(
+      const suiteOff = [ssoRes, scimRes, exportsRes].every(
         (r) => r.status === "rejected" && isW7FeatureDisabledError(r.reason),
       );
-      if (allDisabled) {
+      const resOff = resRes.status === "rejected" && isW7FeatureDisabledError(resRes.reason);
+      setEnterpriseSuiteDisabled(suiteOff);
+      setResidencyDisabled(resOff);
+      if (suiteOff && resOff) {
         setEnterpriseDisabled(true);
         return;
       }
@@ -307,17 +339,40 @@ export function W7CommercialPage() {
         setSsoIssuer(cfg.issuer);
         setSsoDomains(cfg.domain_allowlist.join(", "));
         setSsoEnabled(cfg.enabled);
+      } else if (ssoRes.status === "rejected" && !isW7FeatureDisabledError(ssoRes.reason)) {
+        pushToast({ tone: "error", title: errorText(ssoRes.reason, "Failed to load SSO config") });
       }
-      if (scimRes.status === "fulfilled") setScimTokens(scimRes.value);
-      if (exportsRes.status === "fulfilled") setAuditExports(exportsRes.value);
+      if (scimRes.status === "fulfilled") {
+        setScimTokens(scimRes.value);
+      } else if (scimRes.status === "rejected" && !isW7FeatureDisabledError(scimRes.reason)) {
+        pushToast({
+          tone: "error",
+          title: errorText(scimRes.reason, "Failed to load SCIM tokens"),
+        });
+      }
+      if (exportsRes.status === "fulfilled") {
+        setAuditExports(exportsRes.value);
+      } else if (exportsRes.status === "rejected" && !isW7FeatureDisabledError(exportsRes.reason)) {
+        pushToast({
+          tone: "error",
+          title: errorText(exportsRes.reason, "Failed to load audit exports"),
+        });
+      }
       if (resRes.status === "fulfilled") {
         setResidency(resRes.value);
         setResidencyRegion(resRes.value.region);
+      } else if (resOff) {
+        setResidency(null);
+      } else if (resRes.status === "rejected") {
+        pushToast({
+          tone: "error",
+          title: errorText(resRes.reason, "Failed to load data residency"),
+        });
       }
     } finally {
       setEnterpriseLoading(false);
     }
-  }, [enterpriseFlag, orgId]);
+  }, [enterpriseFlag, orgId, pushToast]);
 
   const loadReferralsTab = useCallback(async () => {
     if (!orgId || !referralsFlag) {
@@ -330,6 +385,7 @@ export function W7CommercialPage() {
       const data = await listReferrals(orgId);
       setReferralCodes(data.codes);
       setAttributions(data.attributions);
+      setReferredBy(data.referred_by ?? null);
     } catch (err) {
       if (isW7FeatureDisabledError(err)) {
         setReferralsDisabled(true);
@@ -349,7 +405,7 @@ export function W7CommercialPage() {
   }, [activeTab, loadBillingTab, loadEnterpriseTab, loadRbacTab, loadReferralsTab]);
 
   // Billing handlers
-  const parsedSeats = Math.max(1, Number.parseInt(seatQuantity, 10) || 1);
+  const parsedSeats = Math.min(1000, Math.max(1, Number.parseInt(seatQuantity, 10) || 1));
 
   const handleStartTrial = async () => {
     if (!orgId) return;
@@ -383,10 +439,16 @@ export function W7CommercialPage() {
     if (!orgId) return;
     setBillingBusy(true);
     try {
+      const currentStatus = billing?.subscription.status ?? "free";
+      const action: "activate" | "change_plan" =
+        currentStatus === "active" || currentStatus === "dunning" || currentStatus === "past_due"
+          ? "change_plan"
+          : "activate";
       const next = await changeBillingV2Plan(orgId, {
         plan_code: selectedPlan,
         billing_interval: selectedInterval,
         seat_quantity: parsedSeats,
+        action,
       });
       setBilling((prev) => ({
         ...next,
@@ -519,18 +581,56 @@ export function W7CommercialPage() {
     }
   };
 
+  const handleRemoveGroupMember = async (groupId: string, userId: string) => {
+    if (!orgId || !userId) return;
+    setRbacBusy(true);
+    try {
+      await removeGroupMember(orgId, groupId, userId);
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.id === groupId ? { ...g, members: g.members.filter((m) => m !== userId) } : g,
+        ),
+      );
+      pushToast({ tone: "success", title: "Member removed from group" });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to remove group member") });
+    } finally {
+      setRbacBusy(false);
+    }
+  };
+
   const handleInitiateTransfer = async (e: FormEvent) => {
     e.preventDefault();
     if (!orgId || !transferToUser.trim()) return;
     setRbacBusy(true);
     try {
       const res = await initiateOwnershipTransfer(orgId, transferToUser.trim());
-      setTransfers((prev) => [res.transfer, ...prev]);
+      setTransfers((prev) => [res.transfer, ...prev.filter((tr) => tr.id !== res.transfer.id)]);
       setIssuedTransferToken(res.token ?? null);
       setTransferToUser("");
+      await loadRbacTab({ background: true });
       pushToast({ tone: "success", title: "Ownership transfer initiated" });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Failed to initiate transfer") });
+    } finally {
+      setRbacBusy(false);
+    }
+  };
+
+  const handleCancelTransfer = async (transferId: string) => {
+    if (!orgId) return;
+    setRbacBusy(true);
+    try {
+      await cancelOwnershipTransfer(orgId, transferId);
+      setAcceptTokens((prev) => {
+        const next = { ...prev };
+        delete next[transferId];
+        return next;
+      });
+      await loadRbacTab({ background: true });
+      pushToast({ tone: "info", title: "Ownership transfer cancelled" });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to cancel transfer") });
     } finally {
       setRbacBusy(false);
     }
@@ -549,6 +649,12 @@ export function W7CommercialPage() {
       setTransfers((prev) =>
         prev.map((tr) => (tr.id === transferId ? { ...tr, status: "completed" } : tr)),
       );
+      setAcceptTokens((prev) => {
+        const next = { ...prev };
+        delete next[transferId];
+        return next;
+      });
+      await loadRbacTab({ background: true });
       pushToast({ tone: "success", title: "Ownership transfer accepted" });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Failed to accept transfer") });
@@ -602,6 +708,22 @@ export function W7CommercialPage() {
     }
   };
 
+  const handleRevokeScimToken = async (tokenId: string) => {
+    if (!orgId) return;
+    setEnterpriseBusy(true);
+    try {
+      await revokeScimToken(orgId, tokenId);
+      setScimTokens((prev) =>
+        prev.map((tok) => (tok.id === tokenId ? { ...tok, status: "revoked" } : tok)),
+      );
+      pushToast({ tone: "info", title: "SCIM token revoked" });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to revoke SCIM token") });
+    } finally {
+      setEnterpriseBusy(false);
+    }
+  };
+
   const handleCreateAuditExport = async (e: FormEvent) => {
     e.preventDefault();
     if (!orgId || !auditDest.trim()) return;
@@ -641,6 +763,42 @@ export function W7CommercialPage() {
       pushToast({ tone: "success", title: "Audit export executed" });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Failed to run audit export") });
+    } finally {
+      setEnterpriseBusy(false);
+    }
+  };
+
+  const handleToggleAuditExport = async (exp: ScheduledAuditExportRecord) => {
+    if (!orgId) return;
+    const nextStatus: "active" | "paused" = exp.status === "paused" ? "active" : "paused";
+    setEnterpriseBusy(true);
+    try {
+      const res = await updateAuditExport(orgId, exp.id, { status: nextStatus });
+      setAuditExports((prev) =>
+        prev.map((item) =>
+          item.id === exp.id ? (res.schedule ?? { ...item, status: res.status }) : item,
+        ),
+      );
+      pushToast({
+        tone: "info",
+        title: nextStatus === "paused" ? "Audit export paused" : "Audit export resumed",
+      });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to update audit export") });
+    } finally {
+      setEnterpriseBusy(false);
+    }
+  };
+
+  const handleDeleteAuditExport = async (exportId: string) => {
+    if (!orgId) return;
+    setEnterpriseBusy(true);
+    try {
+      await deleteAuditExport(orgId, exportId);
+      setAuditExports((prev) => prev.filter((item) => item.id !== exportId));
+      pushToast({ tone: "info", title: "Audit export schedule deleted" });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to delete audit export") });
     } finally {
       setEnterpriseBusy(false);
     }
@@ -696,6 +854,22 @@ export function W7CommercialPage() {
       pushToast({ tone: "success", title: `Created ${created.code}` });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Failed to create referral code") });
+    } finally {
+      setReferralBusy(false);
+    }
+  };
+
+  const handleRedeemReferralCode = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!orgId || !redeemCode.trim()) return;
+    setReferralBusy(true);
+    try {
+      const attributed = await attributeReferralCode(orgId, redeemCode.trim());
+      setReferredBy(attributed);
+      setRedeemCode("");
+      pushToast({ tone: "success", title: `Attributed code ${attributed.code}` });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, "Failed to redeem referral code") });
     } finally {
       setReferralBusy(false);
     }
@@ -810,297 +984,333 @@ export function W7CommercialPage() {
           ) : (
             <>
               {/* Usage Meters */}
-              <section className={cardCls} aria-labelledby="w7-usage-heading">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2
-                      id="w7-usage-heading"
-                      className="text-[16px] font-semibold text-[var(--k-text)]"
-                    >
-                      Usage Meters
-                    </h2>
-                    <p className="text-[12.5px] text-[var(--k-text-muted)]">
-                      Active period: {usage?.period_ym || "current"}
-                    </p>
-                  </div>
-                  <Badge tone="neutral">{usage?.overage_status ?? "disabled_off"}</Badge>
+              {meteringDisabled ? (
+                <div data-testid="w7-metering-gated" className={cardCls}>
+                  <EmptyState
+                    title="Usage metering is disabled"
+                    description="Enable W7_METERING_V2_ENABLED to view organization usage meters and quotas."
+                  />
                 </div>
-
-                {(!usage || usage.overage_status === "disabled_off") && (
-                  <div
-                    data-testid="w7-overage-notice"
-                    className="mt-3 flex items-start gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[12.5px] text-[var(--k-text-secondary)]"
-                  >
-                    <AlertTriangle
-                      className="mt-0.5 h-4 w-4 shrink-0 text-[var(--k-warning)]"
-                      aria-hidden="true"
-                    />
-                    <span>{t.w7.overageOff}</span>
-                  </div>
-                )}
-
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {USAGE_METRIC_KEYS.map((metricKey) => {
-                    const used = usage?.meters[metricKey] ?? 0;
-                    const quota = usage?.quotas[metricKey] ?? null;
-                    const pct =
-                      typeof quota === "number" && quota > 0
-                        ? Math.min(100, Math.round((used / quota) * 100))
-                        : 0;
-                    return (
-                      <div
-                        key={metricKey}
-                        data-testid={`w7-meter-${metricKey}`}
-                        className="min-w-0 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5"
+              ) : (
+                <section className={cardCls} aria-labelledby="w7-usage-heading">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2
+                        id="w7-usage-heading"
+                        className="text-[16px] font-semibold text-[var(--k-text)]"
                       >
-                        <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--k-text-muted)]">
-                          <span className="truncate font-medium">{METER_LABELS[metricKey]}</span>
-                          <span className="font-mono text-[11px]">
-                            {quota !== null && quota !== undefined
-                              ? `/ ${formatMeterValue(metricKey, quota)}`
-                              : "Unlimited"}
-                          </span>
+                        Usage Meters
+                      </h2>
+                      <p className="text-[12.5px] text-[var(--k-text-muted)]">
+                        Active period: {usage?.period_ym || "current"}
+                      </p>
+                    </div>
+                    <Badge tone="neutral">{usage?.overage_status ?? "disabled_off"}</Badge>
+                  </div>
+
+                  {(!usage || usage.overage_status === "disabled_off") && (
+                    <div
+                      data-testid="w7-overage-notice"
+                      className="mt-3 flex items-start gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[12.5px] text-[var(--k-text-secondary)]"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--k-warning)]"
+                        aria-hidden="true"
+                      />
+                      <span>{t.w7.overageOff}</span>
+                    </div>
+                  )}
+
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {USAGE_METRIC_KEYS.map((metricKey) => {
+                      const used = usage?.meters[metricKey] ?? 0;
+                      const quota = usage?.quotas[metricKey] ?? null;
+                      const pct =
+                        typeof quota === "number" && quota > 0
+                          ? Math.min(100, Math.round((used / quota) * 100))
+                          : 0;
+                      return (
+                        <div
+                          key={metricKey}
+                          data-testid={`w7-meter-${metricKey}`}
+                          className="min-w-0 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--k-text-muted)]">
+                            <span className="truncate font-medium">{METER_LABELS[metricKey]}</span>
+                            <span className="font-mono text-[11px]">
+                              {quota !== null && quota !== undefined
+                                ? `/ ${formatMeterValue(metricKey, quota)}`
+                                : "Unlimited"}
+                            </span>
+                          </div>
+                          <div className="mt-1 font-mono text-[18px] font-semibold text-[var(--k-text)]">
+                            {formatMeterValue(metricKey, used)}
+                          </div>
+                          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--k-border)]">
+                            <div
+                              className="h-full rounded-full bg-[var(--k-accent)]"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
                         </div>
-                        <div className="mt-1 font-mono text-[18px] font-semibold text-[var(--k-text)]">
-                          {formatMeterValue(metricKey, used)}
-                        </div>
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--k-border)]">
-                          <div
-                            className="h-full rounded-full bg-[var(--k-accent)]"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
 
               {/* Dodo Billing V2 Status & Controls */}
-              <section
-                data-testid="w7-billing-status-card"
-                className={cardCls}
-                aria-labelledby="w7-dodo-heading"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
+              {billingV2Disabled ? (
+                <div data-testid="w7-dodo-billing-gated" className={cardCls}>
+                  <EmptyState
+                    title="Dodo Billing V2 lifecycle is disabled"
+                    description="Enable W7_DODO_LIFECYCLE_ENABLED to manage plans, trials, refunds, and invoices."
+                  />
+                </div>
+              ) : (
+                <>
+                  <section
+                    data-testid="w7-billing-status-card"
+                    className={cardCls}
+                    aria-labelledby="w7-dodo-heading"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h2
+                          id="w7-dodo-heading"
+                          className="text-[16px] font-semibold text-[var(--k-text)]"
+                        >
+                          Dodo Billing V2 Subscription
+                        </h2>
+                        <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+                          Pro ${PRICING_NUMBERS.proMonthlyUsd}/mo or ${PRICING_NUMBERS.proYearlyUsd}
+                          /yr
+                          {" · "}Team ${PRICING_NUMBERS.teamMonthlyUsd}/seat/mo or $
+                          {PRICING_NUMBERS.teamYearlyUsd}/seat/yr · {PRICING_NUMBERS.trialDays}d
+                          trial · 100% {PRICING_NUMBERS.refundDays}d refund
+                        </p>
+                      </div>
+                      <Badge tone={billingStatusTone(billing?.subscription.status ?? "free")}>
+                        {billing?.subscription.status ?? "free"}
+                      </Badge>
+                    </div>
+
+                    <div className="mt-4 grid grid-cols-1 gap-3 text-[13px] sm:grid-cols-3">
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <div className="text-[11.5px] text-[var(--k-text-muted)]">Current Plan</div>
+                        <div className="mt-0.5 font-semibold uppercase text-[var(--k-text)]">
+                          {billing?.subscription.plan_code ?? "free"} ·{" "}
+                          {billing?.subscription.billing_interval ?? "monthly"}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <div className="text-[11.5px] text-[var(--k-text-muted)]">Seats</div>
+                        <div className="mt-0.5 font-mono font-semibold text-[var(--k-text)]">
+                          {billing?.subscription.seat_quantity ?? 1}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <div className="text-[11.5px] text-[var(--k-text-muted)]">
+                          Trial / Refund Window
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[12px] text-[var(--k-text)]">
+                          {billing?.subscription.status === "trialing" &&
+                          billing.subscription.trial_ends_at
+                            ? `Trial ends ${billing.subscription.trial_ends_at.slice(0, 10)}`
+                            : billing?.subscription.cancel_at_period_end
+                              ? "Cancels at period end"
+                              : billing?.subscription.refundable_until &&
+                                  billing.subscription.status !== "cancelled" &&
+                                  billing.subscription.status !== "refunded"
+                                ? `Refundable until ${billing.subscription.refundable_until.slice(0, 10)}`
+                                : "Standard"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <form
+                      onSubmit={(e) => void handleChangePlan(e)}
+                      className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3"
+                    >
+                      <div>
+                        <label htmlFor="w7-plan-select" className={labelCls}>
+                          Plan
+                        </label>
+                        <select
+                          id="w7-plan-select"
+                          value={selectedPlan}
+                          onChange={(e) => setSelectedPlan(e.target.value as BillingV2PlanCode)}
+                          className={inputCls}
+                        >
+                          <option value="free">Free ($0)</option>
+                          <option value="pro">
+                            Pro (${PRICING_NUMBERS.proMonthlyUsd}/mo · $
+                            {PRICING_NUMBERS.proYearlyUsd}
+                            /yr)
+                          </option>
+                          <option value="team">
+                            Team (${PRICING_NUMBERS.teamMonthlyUsd}/seat/mo · $
+                            {PRICING_NUMBERS.teamYearlyUsd}/seat/yr)
+                          </option>
+                          {(billing?.extended_plans ?? []).map((ext) => {
+                            const yearlyLabel =
+                              typeof ext.yearly_usd === "number" &&
+                              ext.yearly_usd > 0 &&
+                              ext.price_label &&
+                              !ext.price_label.includes("/yr") &&
+                              ext.price_label !== "Custom"
+                                ? ` · $${Number.isInteger(ext.yearly_usd) ? ext.yearly_usd : ext.yearly_usd.toFixed(2)}/seat/yr`
+                                : "";
+                            return (
+                              <option key={ext.code} value={ext.code}>
+                                {ext.name}
+                                {ext.price_label ? ` (${ext.price_label}${yearlyLabel})` : ""}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label htmlFor="w7-interval-select" className={labelCls}>
+                          Billing Interval
+                        </label>
+                        <select
+                          id="w7-interval-select"
+                          value={selectedInterval}
+                          onChange={(e) => setSelectedInterval(e.target.value as BillingV2Interval)}
+                          className={inputCls}
+                        >
+                          <option value="monthly">Monthly</option>
+                          <option value="yearly">Yearly</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label htmlFor="w7-seats-input" className={labelCls}>
+                          Seats
+                        </label>
+                        <input
+                          id="w7-seats-input"
+                          type="number"
+                          min={1}
+                          max={1000}
+                          value={seatQuantity}
+                          onChange={(e) => setSeatQuantity(e.target.value)}
+                          className={inputCls}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 sm:col-span-3">
+                        <button
+                          type="button"
+                          data-testid="w7-start-trial-btn"
+                          disabled={billingBusy}
+                          onClick={() => void handleStartTrial()}
+                          className={secondaryBtnCls}
+                        >
+                          Start 14-day Trial
+                        </button>
+                        <button
+                          type="submit"
+                          data-testid="w7-change-plan-btn"
+                          disabled={billingBusy}
+                          className={primaryBtnCls}
+                        >
+                          Update Plan / Seats
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="w7-cancel-btn"
+                          disabled={billingBusy}
+                          onClick={() => void handleCancelBilling()}
+                          className={secondaryBtnCls}
+                        >
+                          Cancel Subscription
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="w7-refund-btn"
+                          disabled={billingBusy}
+                          onClick={() => void handleRefundBilling()}
+                          className={secondaryBtnCls}
+                        >
+                          Request 14d 100% Refund
+                        </button>
+                      </div>
+                    </form>
+                  </section>
+
+                  {/* Invoices Table */}
+                  <section className={cardCls} aria-labelledby="w7-invoices-heading">
                     <h2
-                      id="w7-dodo-heading"
+                      id="w7-invoices-heading"
                       className="text-[16px] font-semibold text-[var(--k-text)]"
                     >
-                      Dodo Billing V2 Subscription
+                      Invoices
                     </h2>
-                    <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
-                      Pro ${PRICING_NUMBERS.proMonthlyUsd}/mo or ${PRICING_NUMBERS.proYearlyUsd}/yr
-                      {" · "}Team ${PRICING_NUMBERS.teamMonthlyUsd}/seat/mo or $
-                      {PRICING_NUMBERS.teamYearlyUsd}/seat/yr · {PRICING_NUMBERS.trialDays}d trial ·
-                      100% {PRICING_NUMBERS.refundDays}d refund
-                    </p>
-                  </div>
-                  <Badge tone={billingStatusTone(billing?.subscription.status ?? "free")}>
-                    {billing?.subscription.status ?? "free"}
-                  </Badge>
-                </div>
-
-                <div className="mt-4 grid grid-cols-1 gap-3 text-[13px] sm:grid-cols-3">
-                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
-                    <div className="text-[11.5px] text-[var(--k-text-muted)]">Current Plan</div>
-                    <div className="mt-0.5 font-semibold uppercase text-[var(--k-text)]">
-                      {billing?.subscription.plan_code ?? "free"} ·{" "}
-                      {billing?.subscription.billing_interval ?? "monthly"}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
-                    <div className="text-[11.5px] text-[var(--k-text-muted)]">Seats</div>
-                    <div className="mt-0.5 font-mono font-semibold text-[var(--k-text)]">
-                      {billing?.subscription.seat_quantity ?? 1}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
-                    <div className="text-[11.5px] text-[var(--k-text-muted)]">
-                      Trial / Refund Window
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[12px] text-[var(--k-text)]">
-                      {billing?.subscription.trial_ends_at
-                        ? `Trial ends ${billing.subscription.trial_ends_at.slice(0, 10)}`
-                        : billing?.subscription.refundable_until
-                          ? `Refundable until ${billing.subscription.refundable_until.slice(0, 10)}`
-                          : billing?.subscription.cancel_at_period_end
-                            ? "Cancels at period end"
-                            : "Standard"}
-                    </div>
-                  </div>
-                </div>
-
-                <form
-                  onSubmit={(e) => void handleChangePlan(e)}
-                  className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3"
-                >
-                  <div>
-                    <label htmlFor="w7-plan-select" className={labelCls}>
-                      Plan
-                    </label>
-                    <select
-                      id="w7-plan-select"
-                      value={selectedPlan}
-                      onChange={(e) => setSelectedPlan(e.target.value as BillingV2PlanCode)}
-                      className={inputCls}
-                    >
-                      <option value="free">Free ($0)</option>
-                      <option value="pro">
-                        Pro (${PRICING_NUMBERS.proMonthlyUsd}/mo · ${PRICING_NUMBERS.proYearlyUsd}
-                        /yr)
-                      </option>
-                      <option value="team">
-                        Team (${PRICING_NUMBERS.teamMonthlyUsd}/seat/mo · $
-                        {PRICING_NUMBERS.teamYearlyUsd}/seat/yr)
-                      </option>
-                      {(billing?.extended_plans ?? []).map((ext) => (
-                        <option key={ext.code} value={ext.code}>
-                          {ext.name}
-                          {ext.price_label ? ` (${ext.price_label})` : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="w7-interval-select" className={labelCls}>
-                      Billing Interval
-                    </label>
-                    <select
-                      id="w7-interval-select"
-                      value={selectedInterval}
-                      onChange={(e) => setSelectedInterval(e.target.value as BillingV2Interval)}
-                      className={inputCls}
-                    >
-                      <option value="monthly">Monthly</option>
-                      <option value="yearly">Yearly</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="w7-seats-input" className={labelCls}>
-                      Seats
-                    </label>
-                    <input
-                      id="w7-seats-input"
-                      type="number"
-                      min={1}
-                      max={500}
-                      value={seatQuantity}
-                      onChange={(e) => setSeatQuantity(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap gap-2 sm:col-span-3">
-                    <button
-                      type="button"
-                      data-testid="w7-start-trial-btn"
-                      disabled={billingBusy}
-                      onClick={() => void handleStartTrial()}
-                      className={secondaryBtnCls}
-                    >
-                      Start 14-day Trial
-                    </button>
-                    <button
-                      type="submit"
-                      data-testid="w7-change-plan-btn"
-                      disabled={billingBusy}
-                      className={primaryBtnCls}
-                    >
-                      Update Plan / Seats
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="w7-cancel-btn"
-                      disabled={billingBusy}
-                      onClick={() => void handleCancelBilling()}
-                      className={secondaryBtnCls}
-                    >
-                      Cancel Subscription
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="w7-refund-btn"
-                      disabled={billingBusy}
-                      onClick={() => void handleRefundBilling()}
-                      className={secondaryBtnCls}
-                    >
-                      Request 14d 100% Refund
-                    </button>
-                  </div>
-                </form>
-              </section>
-
-              {/* Invoices Table */}
-              <section className={cardCls} aria-labelledby="w7-invoices-heading">
-                <h2
-                  id="w7-invoices-heading"
-                  className="text-[16px] font-semibold text-[var(--k-text)]"
-                >
-                  Invoices
-                </h2>
-                {!billing || billing.invoices.length === 0 ? (
-                  <p className="mt-3 text-[13px] text-[var(--k-text-muted)]">
-                    No billing v2 invoices recorded yet.
-                  </p>
-                ) : (
-                  <div className="mt-3 w-full overflow-x-auto">
-                    <table
-                      data-testid="w7-invoices-table"
-                      className="w-full min-w-[540px] border-collapse text-left text-[13px]"
-                    >
-                      <thead>
-                        <tr className="border-b border-[var(--k-border)] text-[11.5px] text-[var(--k-text-muted)]">
-                          <th className="py-2 pr-3 font-medium">Invoice</th>
-                          <th className="py-2 pr-3 font-medium">Plan</th>
-                          <th className="py-2 pr-3 font-medium">Seats</th>
-                          <th className="py-2 pr-3 font-medium">Amount</th>
-                          <th className="py-2 pr-3 font-medium">Status</th>
-                          <th className="py-2 font-medium">Date</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {billing.invoices.map((inv) => (
-                          <tr
-                            key={inv.id}
-                            className="border-b border-[var(--k-border)]/60 text-[var(--k-text)]"
-                          >
-                            <td className="py-2.5 pr-3 font-mono text-[12px]">
-                              {inv.dodo_invoice_id}
-                            </td>
-                            <td className="py-2.5 pr-3">
-                              {inv.plan_code} · {inv.billing_interval}
-                            </td>
-                            <td className="py-2.5 pr-3 font-mono">{inv.seat_quantity}</td>
-                            <td className="py-2.5 pr-3 font-mono">
-                              {formatCentsUsd(inv.amount_cents)}
-                            </td>
-                            <td className="py-2.5 pr-3">
-                              <Badge
-                                tone={
-                                  inv.status === "paid"
-                                    ? "success"
-                                    : inv.status === "refunded" || inv.status === "payment_failed"
-                                      ? "danger"
-                                      : "neutral"
-                                }
+                    {!billing || billing.invoices.length === 0 ? (
+                      <p className="mt-3 text-[13px] text-[var(--k-text-muted)]">
+                        No billing v2 invoices recorded yet.
+                      </p>
+                    ) : (
+                      <div className="mt-3 w-full overflow-x-auto">
+                        <table
+                          data-testid="w7-invoices-table"
+                          className="w-full min-w-[540px] border-collapse text-left text-[13px]"
+                        >
+                          <thead>
+                            <tr className="border-b border-[var(--k-border)] text-[11.5px] text-[var(--k-text-muted)]">
+                              <th className="py-2 pr-3 font-medium">Invoice</th>
+                              <th className="py-2 pr-3 font-medium">Plan</th>
+                              <th className="py-2 pr-3 font-medium">Seats</th>
+                              <th className="py-2 pr-3 font-medium">Amount</th>
+                              <th className="py-2 pr-3 font-medium">Status</th>
+                              <th className="py-2 font-medium">Date</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {billing.invoices.map((inv) => (
+                              <tr
+                                key={inv.id}
+                                className="border-b border-[var(--k-border)]/60 text-[var(--k-text)]"
                               >
-                                {inv.status}
-                              </Badge>
-                            </td>
-                            <td className="py-2.5 font-mono text-[12px] text-[var(--k-text-muted)]">
-                              {inv.created_at.slice(0, 10)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
+                                <td className="py-2.5 pr-3 font-mono text-[12px]">
+                                  {inv.dodo_invoice_id}
+                                </td>
+                                <td className="py-2.5 pr-3">
+                                  {inv.plan_code} · {inv.billing_interval}
+                                </td>
+                                <td className="py-2.5 pr-3 font-mono">{inv.seat_quantity}</td>
+                                <td className="py-2.5 pr-3 font-mono">
+                                  {formatCentsUsd(inv.amount_cents)}
+                                </td>
+                                <td className="py-2.5 pr-3">
+                                  <Badge
+                                    tone={
+                                      inv.status === "paid"
+                                        ? "success"
+                                        : inv.status === "refunded" ||
+                                            inv.status === "payment_failed"
+                                          ? "danger"
+                                          : "neutral"
+                                    }
+                                  >
+                                    {inv.status}
+                                  </Badge>
+                                </td>
+                                <td className="py-2.5 font-mono text-[12px] text-[var(--k-text-muted)]">
+                                  {inv.created_at.slice(0, 10)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
             </>
           )}
         </div>
@@ -1218,7 +1428,15 @@ export function W7CommercialPage() {
                         </div>
                         <div className="flex items-center gap-2">
                           <Badge tone={b.role === "owner" ? "accent" : "neutral"}>{b.role}</Badge>
-                          <Badge tone={b.status === "active" ? "success" : "danger"}>
+                          <Badge
+                            tone={
+                              b.status === "active"
+                                ? "success"
+                                : b.status === "suspended"
+                                  ? "warning"
+                                  : "danger"
+                            }
+                          >
                             {b.status}
                           </Badge>
                         </div>
@@ -1306,10 +1524,23 @@ export function W7CommercialPage() {
 
                         {grp.members.length > 0 && (
                           <div className="mt-2 flex flex-wrap gap-1.5">
-                            {grp.members.map((m) => (
-                              <Badge key={m} tone="accent">
-                                {m}
-                              </Badge>
+                            {grp.members.map((uid) => (
+                              <span
+                                key={uid}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1 text-[12px]"
+                              >
+                                <Badge tone="accent">{uid}</Badge>
+                                <button
+                                  type="button"
+                                  data-testid={`w7-remove-group-member-${grp.id}-${uid}`}
+                                  aria-label={`Remove ${uid} from ${grp.name}`}
+                                  disabled={rbacBusy}
+                                  onClick={() => void handleRemoveGroupMember(grp.id, uid)}
+                                  className="rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-text)] disabled:opacity-50"
+                                >
+                                  Remove
+                                </button>
+                              </span>
                             ))}
                           </div>
                         )}
@@ -1452,6 +1683,15 @@ export function W7CommercialPage() {
                             >
                               Accept Transfer
                             </button>
+                            <button
+                              type="button"
+                              data-testid={`w7-cancel-transfer-${tr.id}`}
+                              disabled={rbacBusy}
+                              onClick={() => void handleCancelTransfer(tr.id)}
+                              className={secondaryBtnCls}
+                            >
+                              Cancel
+                            </button>
                           </>
                         )}
                       </div>
@@ -1467,7 +1707,7 @@ export function W7CommercialPage() {
       {/* TAB 3: ENTERPRISE */}
       {activeTab === "enterprise" && (
         <div role="tabpanel" aria-label={t.w7.enterpriseTab} className="space-y-6">
-          {enterpriseDisabled && (
+          {(enterpriseDisabled || enterpriseSuiteDisabled) && (
             <div
               data-testid="w7-enterprise-gated-notice"
               className="flex items-start gap-2.5 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 text-[13px] text-[var(--k-text-secondary)]"
@@ -1485,313 +1725,371 @@ export function W7CommercialPage() {
           ) : (
             !enterpriseDisabled && (
               <>
-                {/* OIDC / SAML SSO Config */}
-                <section className={cardCls} aria-labelledby="w7-sso-heading">
-                  <h2
-                    id="w7-sso-heading"
-                    className="text-[16px] font-semibold text-[var(--k-text)]"
-                  >
-                    SSO Configuration (OIDC / SAML)
-                  </h2>
-                  <form
-                    onSubmit={(e) => void handleSaveSso(e)}
-                    className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
-                  >
-                    <div>
-                      <label htmlFor="w7-sso-protocol" className={labelCls}>
-                        Protocol
-                      </label>
-                      <select
-                        id="w7-sso-protocol"
-                        value={ssoProtocol}
-                        onChange={(e) => setSsoProtocol(e.target.value as SsoProtocol)}
-                        className={inputCls}
+                {!enterpriseSuiteDisabled && (
+                  <>
+                    {/* OIDC / SAML SSO Config */}
+                    <section className={cardCls} aria-labelledby="w7-sso-heading">
+                      <h2
+                        id="w7-sso-heading"
+                        className="text-[16px] font-semibold text-[var(--k-text)]"
                       >
-                        <option value="oidc">OIDC</option>
-                        <option value="saml">SAML</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label htmlFor="w7-sso-issuer" className={labelCls}>
-                        Issuer URL
-                      </label>
-                      <input
-                        id="w7-sso-issuer"
-                        type="url"
-                        required
-                        value={ssoIssuer}
-                        onChange={(e) => setSsoIssuer(e.target.value)}
-                        placeholder="https://sso.kumiro.example"
-                        className={inputCls}
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <label htmlFor="w7-sso-domains" className={labelCls}>
-                        Verified Domains (comma-separated)
-                      </label>
-                      <input
-                        id="w7-sso-domains"
-                        type="text"
-                        value={ssoDomains}
-                        onChange={(e) => setSsoDomains(e.target.value)}
-                        placeholder="kumiro.example, corp.kumiro.example"
-                        className={inputCls}
-                      />
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="w7-sso-enabled"
-                        type="checkbox"
-                        checked={ssoEnabled}
-                        onChange={(e) => setSsoEnabled(e.target.checked)}
-                        className="h-5 w-5 rounded border-[var(--k-border)]"
-                      />
-                      <label
-                        htmlFor="w7-sso-enabled"
-                        className="text-[13px] font-medium text-[var(--k-text)]"
-                      >
-                        Enforce SSO for allowed domains
-                      </label>
-                    </div>
-                    <div className="flex justify-end">
-                      <button
-                        type="submit"
-                        data-testid="w7-save-sso-btn"
-                        disabled={enterpriseBusy || !ssoIssuer.trim()}
-                        className={primaryBtnCls}
-                      >
-                        Save SSO Config
-                      </button>
-                    </div>
-                  </form>
-                </section>
-
-                {/* SCIM Token Issuer */}
-                <section className={cardCls} aria-labelledby="w7-scim-heading">
-                  <h2
-                    id="w7-scim-heading"
-                    className="flex items-center gap-2 text-[16px] font-semibold text-[var(--k-text)]"
-                  >
-                    <KeyRound className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
-                    SCIM v2 Provisioning Tokens
-                  </h2>
-                  <form
-                    onSubmit={(e) => void handleIssueScimToken(e)}
-                    className="mt-3 flex flex-wrap items-end gap-3"
-                  >
-                    <div className="min-w-[200px] flex-1">
-                      <label htmlFor="w7-scim-name" className={labelCls}>
-                        Token Name
-                      </label>
-                      <input
-                        id="w7-scim-name"
-                        type="text"
-                        required
-                        value={scimName}
-                        onChange={(e) => setScimName(e.target.value)}
-                        placeholder="Okta SCIM"
-                        className={inputCls}
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      data-testid="w7-issue-scim-btn"
-                      disabled={enterpriseBusy || !scimName.trim()}
-                      className={primaryBtnCls}
-                    >
-                      Issue SCIM Token
-                    </button>
-                  </form>
-
-                  {issuedScimToken && (
-                    <div
-                      data-testid="w7-scim-once-token"
-                      className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-3 text-[12.5px] text-[var(--k-text)]"
-                    >
-                      <div className="min-w-0 break-all">
-                        <strong>Shown once:</strong>{" "}
-                        <code className="font-mono">{issuedScimToken}</code>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyText("scim", issuedScimToken)}
-                        className={secondaryBtnCls}
-                      >
-                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{copiedCode === "scim" ? "Copied" : "Copy"}</span>
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="mt-3 space-y-2">
-                    {scimTokens.map((tok) => (
-                      <div
-                        key={tok.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                        SSO Configuration (OIDC / SAML)
+                      </h2>
+                      <form
+                        onSubmit={(e) => void handleSaveSso(e)}
+                        className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
                       >
                         <div>
-                          <span className="font-medium text-[var(--k-text)]">{tok.name}</span>{" "}
-                          <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
-                            ({tok.token_hint})
-                          </span>
+                          <label htmlFor="w7-sso-protocol" className={labelCls}>
+                            Protocol
+                          </label>
+                          <select
+                            id="w7-sso-protocol"
+                            value={ssoProtocol}
+                            onChange={(e) => setSsoProtocol(e.target.value as SsoProtocol)}
+                            className={inputCls}
+                          >
+                            <option value="oidc">OIDC</option>
+                            <option value="saml">SAML</option>
+                          </select>
                         </div>
-                        <Badge tone={tok.status === "active" ? "success" : "danger"}>
-                          {tok.status}
-                        </Badge>
-                      </div>
-                    ))}
-                  </div>
-                </section>
+                        <div>
+                          <label htmlFor="w7-sso-issuer" className={labelCls}>
+                            Issuer URL
+                          </label>
+                          <input
+                            id="w7-sso-issuer"
+                            type="url"
+                            required
+                            value={ssoIssuer}
+                            onChange={(e) => setSsoIssuer(e.target.value)}
+                            placeholder="https://sso.kumiro.example"
+                            className={inputCls}
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label htmlFor="w7-sso-domains" className={labelCls}>
+                            Verified Domains (comma-separated)
+                          </label>
+                          <input
+                            id="w7-sso-domains"
+                            type="text"
+                            value={ssoDomains}
+                            onChange={(e) => setSsoDomains(e.target.value)}
+                            placeholder="kumiro.example, corp.kumiro.example"
+                            className={inputCls}
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            id="w7-sso-enabled"
+                            type="checkbox"
+                            checked={ssoEnabled}
+                            onChange={(e) => setSsoEnabled(e.target.checked)}
+                            className="h-5 w-5 rounded border-[var(--k-border)]"
+                          />
+                          <label
+                            htmlFor="w7-sso-enabled"
+                            className="text-[13px] font-medium text-[var(--k-text)]"
+                          >
+                            Enforce SSO for allowed domains
+                          </label>
+                        </div>
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            data-testid="w7-save-sso-btn"
+                            disabled={enterpriseBusy || !ssoIssuer.trim()}
+                            className={primaryBtnCls}
+                          >
+                            Save SSO Config
+                          </button>
+                        </div>
+                      </form>
+                    </section>
 
-                {/* Scheduled Audit Exports */}
-                <section className={cardCls} aria-labelledby="w7-audit-export-heading">
-                  <h2
-                    id="w7-audit-export-heading"
-                    className="text-[16px] font-semibold text-[var(--k-text)]"
-                  >
-                    Scheduled Audit Exports
-                  </h2>
-                  <form
-                    onSubmit={(e) => void handleCreateAuditExport(e)}
-                    className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4"
-                  >
-                    <div>
-                      <label htmlFor="w7-audit-cadence" className={labelCls}>
-                        Cadence
-                      </label>
-                      <select
-                        id="w7-audit-cadence"
-                        value={auditCadence}
-                        onChange={(e) => setAuditCadence(e.target.value as AuditExportCadence)}
-                        className={inputCls}
+                    {/* SCIM Token Issuer */}
+                    <section className={cardCls} aria-labelledby="w7-scim-heading">
+                      <h2
+                        id="w7-scim-heading"
+                        className="flex items-center gap-2 text-[16px] font-semibold text-[var(--k-text)]"
                       >
-                        <option value="daily">daily</option>
-                        <option value="weekly">weekly</option>
-                        <option value="monthly">monthly</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label htmlFor="w7-audit-format" className={labelCls}>
-                        Format
-                      </label>
-                      <select
-                        id="w7-audit-format"
-                        value={auditFormat}
-                        onChange={(e) => setAuditFormat(e.target.value as AuditExportFormat)}
-                        className={inputCls}
+                        <KeyRound className="h-4 w-4 text-[var(--k-accent)]" aria-hidden="true" />
+                        SCIM v2 Provisioning Tokens
+                      </h2>
+                      <form
+                        onSubmit={(e) => void handleIssueScimToken(e)}
+                        className="mt-3 flex flex-wrap items-end gap-3"
                       >
-                        <option value="jsonl">jsonl</option>
-                        <option value="csv">csv</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label htmlFor="w7-audit-dest" className={labelCls}>
-                        Destination Ref
-                      </label>
-                      <input
-                        id="w7-audit-dest"
-                        type="text"
-                        required
-                        value={auditDest}
-                        onChange={(e) => setAuditDest(e.target.value)}
-                        placeholder="r2://audit-exports/siem"
-                        className={inputCls}
-                      />
-                    </div>
-                    <div className="flex items-end">
-                      <button
-                        type="submit"
-                        data-testid="w7-create-audit-export-btn"
-                        disabled={enterpriseBusy || !auditDest.trim()}
-                        className={primaryBtnCls}
-                      >
-                        Schedule Export
-                      </button>
-                    </div>
-                  </form>
-
-                  <div className="mt-3 space-y-2">
-                    {auditExports.map((exp) => (
-                      <div
-                        key={exp.id}
-                        data-testid={`w7-audit-export-${exp.id}`}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-[var(--k-text)]">
-                            {exp.cadence} · {exp.format} →{" "}
-                            <span className="font-mono">{exp.destination_ref}</span>
-                          </div>
-                          <div className="text-[11.5px] text-[var(--k-text-muted)]">
-                            Last rows: {exp.last_row_count}
-                            {exp.last_exported_at ? ` · ${exp.last_exported_at.slice(0, 16)}` : ""}
-                          </div>
+                        <div className="min-w-[200px] flex-1">
+                          <label htmlFor="w7-scim-name" className={labelCls}>
+                            Token Name
+                          </label>
+                          <input
+                            id="w7-scim-name"
+                            type="text"
+                            required
+                            value={scimName}
+                            onChange={(e) => setScimName(e.target.value)}
+                            placeholder="Okta SCIM"
+                            className={inputCls}
+                          />
                         </div>
                         <button
-                          type="button"
-                          data-testid={`w7-run-export-${exp.id}`}
-                          disabled={enterpriseBusy}
-                          onClick={() => void handleRunAuditExport(exp.id)}
-                          className={secondaryBtnCls}
+                          type="submit"
+                          data-testid="w7-issue-scim-btn"
+                          disabled={enterpriseBusy || !scimName.trim()}
+                          className={primaryBtnCls}
                         >
-                          Run Export
+                          Issue SCIM Token
                         </button>
+                      </form>
+
+                      {issuedScimToken && (
+                        <div
+                          data-testid="w7-scim-once-token"
+                          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-3 text-[12.5px] text-[var(--k-text)]"
+                        >
+                          <div className="min-w-0 break-all">
+                            <strong>Shown once:</strong>{" "}
+                            <code className="font-mono">{issuedScimToken}</code>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyText("scim", issuedScimToken)}
+                            className={secondaryBtnCls}
+                          >
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{copiedCode === "scim" ? "Copied" : "Copy"}</span>
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="mt-3 space-y-2">
+                        {scimTokens.map((tok) => (
+                          <div
+                            key={tok.id}
+                            data-testid={`w7-scim-row-${tok.id}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                          >
+                            <div>
+                              <span className="font-medium text-[var(--k-text)]">{tok.name}</span>{" "}
+                              <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
+                                ({tok.token_hint})
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge tone={tok.status === "active" ? "success" : "danger"}>
+                                {tok.status}
+                              </Badge>
+                              {tok.status === "active" && (
+                                <button
+                                  type="button"
+                                  data-testid={`w7-revoke-scim-${tok.id}`}
+                                  disabled={enterpriseBusy}
+                                  onClick={() => void handleRevokeScimToken(tok.id)}
+                                  className={secondaryBtnCls}
+                                >
+                                  Revoke
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                </section>
+                    </section>
+
+                    {/* Scheduled Audit Exports */}
+                    <section className={cardCls} aria-labelledby="w7-audit-export-heading">
+                      <h2
+                        id="w7-audit-export-heading"
+                        className="text-[16px] font-semibold text-[var(--k-text)]"
+                      >
+                        Scheduled Audit Exports
+                      </h2>
+                      <form
+                        onSubmit={(e) => void handleCreateAuditExport(e)}
+                        className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4"
+                      >
+                        <div>
+                          <label htmlFor="w7-audit-cadence" className={labelCls}>
+                            Cadence
+                          </label>
+                          <select
+                            id="w7-audit-cadence"
+                            value={auditCadence}
+                            onChange={(e) => setAuditCadence(e.target.value as AuditExportCadence)}
+                            className={inputCls}
+                          >
+                            <option value="daily">daily</option>
+                            <option value="weekly">weekly</option>
+                            <option value="monthly">monthly</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label htmlFor="w7-audit-format" className={labelCls}>
+                            Format
+                          </label>
+                          <select
+                            id="w7-audit-format"
+                            value={auditFormat}
+                            onChange={(e) => setAuditFormat(e.target.value as AuditExportFormat)}
+                            className={inputCls}
+                          >
+                            <option value="jsonl">jsonl</option>
+                            <option value="csv">csv</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label htmlFor="w7-audit-dest" className={labelCls}>
+                            Destination Ref
+                          </label>
+                          <input
+                            id="w7-audit-dest"
+                            type="text"
+                            required
+                            value={auditDest}
+                            onChange={(e) => setAuditDest(e.target.value)}
+                            placeholder="r2://audit-exports/siem"
+                            className={inputCls}
+                          />
+                        </div>
+                        <div className="flex items-end">
+                          <button
+                            type="submit"
+                            data-testid="w7-create-audit-export-btn"
+                            disabled={enterpriseBusy || !auditDest.trim()}
+                            className={primaryBtnCls}
+                          >
+                            Schedule Export
+                          </button>
+                        </div>
+                      </form>
+
+                      <div className="mt-3 space-y-2">
+                        {auditExports.map((exp) => (
+                          <div
+                            key={exp.id}
+                            data-testid={`w7-audit-export-${exp.id}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 text-[13px]"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2 font-medium text-[var(--k-text)]">
+                                <span className="truncate">
+                                  {exp.cadence} · {exp.format} →{" "}
+                                  <span className="font-mono">{exp.destination_ref}</span>
+                                </span>
+                                <Badge tone={exp.status === "paused" ? "warning" : "success"}>
+                                  {exp.status}
+                                </Badge>
+                              </div>
+                              <div className="text-[11.5px] text-[var(--k-text-muted)]">
+                                Last rows: {exp.last_row_count}
+                                {exp.last_exported_at
+                                  ? ` · ${exp.last_exported_at.slice(0, 16)}`
+                                  : ""}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                data-testid={`w7-run-export-${exp.id}`}
+                                disabled={enterpriseBusy || exp.status === "paused"}
+                                onClick={() => void handleRunAuditExport(exp.id)}
+                                className={secondaryBtnCls}
+                              >
+                                Run Export
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`w7-toggle-export-${exp.id}`}
+                                disabled={enterpriseBusy}
+                                onClick={() => void handleToggleAuditExport(exp)}
+                                className={secondaryBtnCls}
+                              >
+                                {exp.status === "paused" ? "Resume" : "Pause"}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`w7-delete-export-${exp.id}`}
+                                disabled={enterpriseBusy}
+                                onClick={() => void handleDeleteAuditExport(exp.id)}
+                                className={secondaryBtnCls}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  </>
+                )}
 
                 {/* Data Residency */}
-                <section className={cardCls} aria-labelledby="w7-residency-heading">
-                  <h2
-                    id="w7-residency-heading"
-                    className="text-[16px] font-semibold text-[var(--k-text)]"
-                  >
-                    Data Residency
-                  </h2>
-                  <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
-                    DO hint:{" "}
-                    <code className="font-mono">{residency?.do_location_hint ?? "auto"}</code> · R2
-                    prefix:{" "}
-                    <code className="font-mono">{residency?.r2_prefix ?? `orgs/${orgId}/`}</code>
-                  </p>
-                  <form
-                    onSubmit={(e) => void handleSaveResidency(e)}
-                    className="mt-3 flex flex-wrap items-end gap-3"
-                  >
-                    <div className="min-w-[200px] flex-1">
-                      <label htmlFor="w7-residency-region" className={labelCls}>
-                        Region Preference
-                      </label>
-                      <select
-                        id="w7-residency-region"
-                        value={residencyRegion}
-                        onChange={(e) => setResidencyRegion(e.target.value as DataResidencyRegion)}
-                        className={inputCls}
-                      >
-                        {DATA_RESIDENCY_REGIONS.map((r) => (
-                          <option key={r} value={r}>
-                            {r}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <button
-                      type="submit"
-                      data-testid="w7-save-residency-btn"
-                      disabled={enterpriseBusy}
-                      className={primaryBtnCls}
+                {residencyDisabled ? (
+                  <div data-testid="w7-residency-gated" className={cardCls}>
+                    <EmptyState
+                      title="Data residency is disabled"
+                      description="Enable DATA_RESIDENCY_ENABLED to configure regional Durable Object hints and R2 storage prefixes."
+                    />
+                  </div>
+                ) : (
+                  <section className={cardCls} aria-labelledby="w7-residency-heading">
+                    <h2
+                      id="w7-residency-heading"
+                      className="text-[16px] font-semibold text-[var(--k-text)]"
                     >
-                      Save Residency
-                    </button>
-                  </form>
-                </section>
+                      Data Residency
+                    </h2>
+                    <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+                      DO hint:{" "}
+                      <code className="font-mono">{residency?.do_location_hint ?? "auto"}</code> ·
+                      R2 prefix:{" "}
+                      <code className="font-mono">
+                        {residency?.r2_prefix ?? `org-${orgId}/${residencyRegion || "auto"}/`}
+                      </code>
+                    </p>
+                    <form
+                      onSubmit={(e) => void handleSaveResidency(e)}
+                      className="mt-3 flex flex-wrap items-end gap-3"
+                    >
+                      <div className="min-w-[200px] flex-1">
+                        <label htmlFor="w7-residency-region" className={labelCls}>
+                          Region Preference
+                        </label>
+                        <select
+                          id="w7-residency-region"
+                          value={residencyRegion}
+                          onChange={(e) =>
+                            setResidencyRegion(e.target.value as DataResidencyRegion)
+                          }
+                          className={inputCls}
+                        >
+                          {DATA_RESIDENCY_REGIONS.map((r) => (
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="submit"
+                        data-testid="w7-save-residency-btn"
+                        disabled={enterpriseBusy}
+                        className={primaryBtnCls}
+                      >
+                        Save Residency
+                      </button>
+                    </form>
+                  </section>
+                )}
               </>
             )
           )}
 
           {/* Contact Sales Form (only rendered when enterprise controls are enabled) */}
-          {!enterpriseDisabled && (
+          {!enterpriseDisabled && !enterpriseSuiteDisabled && (
             <section className={cardCls} aria-labelledby="w7-contact-sales-heading">
               <h2
                 id="w7-contact-sales-heading"
@@ -1997,6 +2295,62 @@ export function W7CommercialPage() {
                     ))
                   )}
                 </div>
+              </section>
+
+              <section className={cardCls} aria-labelledby="w7-referral-redeem-heading">
+                <h2
+                  id="w7-referral-redeem-heading"
+                  className="text-[16px] font-semibold text-[var(--k-text)]"
+                >
+                  Redeem Referral Code
+                </h2>
+                <p className="mt-0.5 text-[12.5px] text-[var(--k-text-muted)]">
+                  Attribute your workspace to an active referral or affiliate code.
+                </p>
+
+                {referredBy && (
+                  <div
+                    data-testid="w7-referred-by-banner"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-3 text-[12.5px] text-[var(--k-text)]"
+                  >
+                    <span>
+                      Attributed code:{" "}
+                      <code className="font-mono font-semibold">{referredBy.code}</code>
+                    </span>
+                    <Badge tone={referredBy.stage === "paid" ? "success" : "accent"}>
+                      {referredBy.stage}
+                    </Badge>
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => void handleRedeemReferralCode(e)}
+                  className="mt-3 flex flex-wrap items-end gap-3"
+                >
+                  <div className="min-w-[180px] flex-1">
+                    <label htmlFor="w7-redeem-referral-code" className={labelCls}>
+                      Referral Code
+                    </label>
+                    <input
+                      id="w7-redeem-referral-code"
+                      type="text"
+                      required
+                      value={redeemCode}
+                      onChange={(e) => setRedeemCode(e.target.value)}
+                      placeholder="KMR-..."
+                      maxLength={32}
+                      className={inputCls}
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    data-testid="w7-redeem-referral-btn"
+                    disabled={referralBusy || !redeemCode.trim()}
+                    className={primaryBtnCls}
+                  >
+                    Redeem Code
+                  </button>
+                </form>
               </section>
 
               <section className={cardCls} aria-labelledby="w7-attributions-heading">

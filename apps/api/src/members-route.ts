@@ -5,6 +5,8 @@ import type { Context, Hono } from "hono";
 import { isId, sha256Hex } from "@ai-company/domain";
 import { isHumanWorkspaceRole, type HumanWorkspaceRole } from "@ai-company/policy";
 import { randomHex } from "./gateway-auth";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { resolveW7HumanRole, syncW7RoleBindingFromMembership } from "./w7-team-enterprise-growth";
 
 type Vars = { Bindings: Env; Variables: { requestId: string } };
 type App = Hono<Vars>;
@@ -103,6 +105,24 @@ async function requireMemberManager(
       ),
     };
   }
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Role = await resolveW7HumanRole(c.env, orgId, callerUserId);
+    if (!w7Role.active || (w7Role.role !== "owner" && w7Role.role !== "admin")) {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: {
+              code: w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+              message: "Owner or admin role required.",
+              request_id: requestId,
+            },
+          },
+          403,
+        ),
+      };
+    }
+  }
   return {
     ok: true,
     callerRole,
@@ -123,7 +143,21 @@ export function registerHumanMemberRoutes(app: App): void {
     }
     const caller = await verifyHumanCaller(c, orgId);
     if (!caller.ok) return caller.response;
-
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const w7Role = await resolveW7HumanRole(c.env, orgId, caller.userId);
+      if (!w7Role.active || !w7Role.role || w7Role.role === "billing" || w7Role.role === "guest") {
+        return c.json(
+          {
+            error: {
+              code: w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+              message: "Role is not permitted to list organization members.",
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
+    }
     const [orgRow, memberRows] = await Promise.all([
       c.env.DB.prepare(
         `SELECT o.created_by_user_id AS user_id, u.display_name, o.created_at
@@ -480,6 +514,15 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
+    await syncW7RoleBindingFromMembership(
+      c.env.DB,
+      invite.org_id,
+      userId,
+      invite.role,
+      invite.invited_by_user_id,
+      nowIso,
+    ).catch(() => {});
+
     return c.json(
       {
         org_id: invite.org_id,
@@ -653,6 +696,26 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
+    const syncNow = new Date().toISOString();
+    await syncW7RoleBindingFromMembership(
+      c.env.DB,
+      orgId,
+      targetUserId,
+      role,
+      caller.userId,
+      syncNow,
+    ).catch(() => {});
+    if (role === "viewer") {
+      await c.env.DB.prepare(
+        `UPDATE w7_org_role_bindings
+         SET role = 'guest', room_scope_json = '[]', granted_by = ?, updated_at = ?
+         WHERE org_id = ? AND user_id = ? AND status = 'active' AND role != 'guest'`,
+      )
+        .bind(caller.userId, syncNow, orgId, targetUserId)
+        .run()
+        .catch(() => {});
+    }
+
     return c.json(
       {
         org_id: orgId,
@@ -703,6 +766,15 @@ export function registerHumanMemberRoutes(app: App): void {
         res.reason === "TENANT_BOUNDARY" ? 404 : 403,
       );
     }
+
+    await syncW7RoleBindingFromMembership(
+      c.env.DB,
+      orgId,
+      targetUserId,
+      "removed",
+      caller.userId,
+      new Date().toISOString(),
+    ).catch(() => {});
 
     return c.json(
       {

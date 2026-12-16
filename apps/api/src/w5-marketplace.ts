@@ -12,6 +12,13 @@ import { verifyPlatformAdmin } from "./platform-admin";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
+import * as w7MeteringBilling from "./w7-metering-billing";
+import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import {
+  enforceW7RoomRbacIfEnabled,
+  resolveW7HumanRole,
+  type W7HumanRole,
+} from "./w7-team-enterprise-growth";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 export type ApiApp = Hono<EnvVars>;
@@ -123,10 +130,29 @@ interface MarketplaceActor {
   actorId: string;
   roles: string[];
   isOrgOwnerOrAdmin: boolean;
+  w7Role?: W7HumanRole | null;
+  w7RoomScope?: string[];
 }
 
 function makeMktId(prefix: string): string {
   return `${prefix}_${randomHex(16)}`;
+}
+
+async function isW7OrgAbuseLocked(db: D1Database, orgId: string): Promise<boolean> {
+  const exportedFn = (
+    w7MeteringBilling as {
+      isOrgAbuseLocked?: (database: D1Database, organizationId: string) => Promise<boolean>;
+    }
+  ).isOrgAbuseLocked;
+  if (typeof exportedFn === "function") {
+    return exportedFn(db, orgId);
+  }
+  const row = await db
+    .prepare(`SELECT locked FROM w7_org_abuse_locks WHERE org_id = ? LIMIT 1`)
+    .bind(orgId)
+    .first<{ locked: number }>()
+    .catch(() => null);
+  return row?.locked === 1;
 }
 
 function mktErr(
@@ -258,6 +284,8 @@ async function resolveMarketplaceActor(
 
   let roles: string[] = [];
   let isOrgOwnerOrAdmin = false;
+  let resolvedW7Role: W7HumanRole | null = null;
+  let resolvedW7RoomScope: string[] | undefined;
 
   if (auth.actorType === "human") {
     const isPrimaryOwner = orgRow.created_by_user_id === auth.actorId;
@@ -279,6 +307,28 @@ async function resolveMarketplaceActor(
     }
     roles = described.roles;
     isOrgOwnerOrAdmin = isPrimaryOwner || roles.includes("owner") || roles.includes("admin");
+    if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+      const w7Role = await resolveW7HumanRole(c.env, orgId, auth.actorId);
+      if (!w7Role.active || !w7Role.role || w7Role.role === "billing") {
+        return mktErr(
+          c,
+          403,
+          w7Role.role === "billing" ? "BILLING_ROLE_RESTRICTED" : "NO_PERMISSION",
+          "W7 role policy forbids marketplace access.",
+        );
+      }
+      if (w7Role.role === "guest" && requiredPermission !== "room.read") {
+        return mktErr(
+          c,
+          403,
+          "NO_PERMISSION",
+          "Guest role cannot publish, moderate, review, or install marketplace listings.",
+        );
+      }
+      resolvedW7Role = w7Role.role;
+      resolvedW7RoomScope = w7Role.roomScope;
+      isOrgOwnerOrAdmin = w7Role.role === "owner" || w7Role.role === "admin";
+    }
   } else {
     const emp = await c.env.DB.prepare(
       `SELECT status FROM employees WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
@@ -311,6 +361,7 @@ async function resolveMarketplaceActor(
     actorId: auth.actorId,
     roles,
     isOrgOwnerOrAdmin,
+    ...(resolvedW7Role ? { w7Role: resolvedW7Role, w7RoomScope: resolvedW7RoomScope } : {}),
   };
 }
 
@@ -403,6 +454,22 @@ async function verifyMarketplaceRoomAccess(
       return mktErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
     }
     return row.id;
+  }
+
+  if (actor.actorId !== "platform_moderator") {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      actor.orgId,
+      actor.actorId,
+      roomId,
+      mode === "install" ? "room.admin" : "room.read",
+    );
+    if (!w7Rbac.allow) {
+      return mktErr(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
+    }
+    if (mode === "read" && actor.w7Role === "guest" && (actor.w7RoomScope ?? []).includes(roomId)) {
+      return row.id;
+    }
   }
 
   const isOrgOwner =
@@ -580,6 +647,22 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       )
         .bind(actor.orgId, verifiedRoom)
         .all<InstallRow>();
+    } else if (actor.w7Role === "guest") {
+      const scopedRooms = [...new Set(actor.w7RoomScope ?? [])];
+      if (scopedRooms.length === 0) {
+        rows = { results: [] };
+      } else {
+        const placeholders = scopedRooms.map(() => "?").join(", ");
+        rows = await c.env.DB.prepare(
+          `SELECT id, listing_id, org_id, room_id, installed_by, charged_cents, revshare_ledger_json, status, installed_at
+           FROM w5_marketplace_installs
+           WHERE org_id = ? AND room_id IN (${placeholders}) AND status = 'active'
+           ORDER BY installed_at DESC
+           LIMIT 100`,
+        )
+          .bind(actor.orgId, ...scopedRooms)
+          .all<InstallRow>();
+      }
     } else if (actor.isOrgOwnerOrAdmin) {
       rows = await c.env.DB.prepare(
         `SELECT id, listing_id, org_id, room_id, installed_by, charged_cents, revshare_ledger_json, status, installed_at
@@ -1121,6 +1204,30 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
 
     if (existingInstall?.status === "active") {
       return mktErr(c, 409, "ALREADY_INSTALLED", "Listing is already installed for this target.");
+    }
+
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+      if (listing.kind === "pack") {
+        const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "packs");
+        if (!w7Eval.allow) {
+          return c.json(
+            {
+              ...w7Eval,
+              error: {
+                code: w7Eval.code,
+                message:
+                  w7Eval.code === "ORG_ABUSE_LOCKED"
+                    ? "Organization billing is locked for abuse."
+                    : "Plan limit reached for packs. Upgrade required.",
+                request_id: c.get("requestId"),
+              },
+            },
+            w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402,
+          );
+        }
+      } else if (await isW7OrgAbuseLocked(c.env.DB, actor.orgId)) {
+        return mktErr(c, 403, "ORG_ABUSE_LOCKED", "Organization billing is locked for abuse.");
+      }
     }
 
     const revshareBps = revshareEnabled ? listing.revshare_bps : 0;

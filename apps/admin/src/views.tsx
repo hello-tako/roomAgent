@@ -1245,6 +1245,12 @@ export type W7FunnelStageRow = {
   count: number;
 };
 
+export type W7FunnelDetailedStageRow = {
+  stage: string;
+  count: number;
+  unique_orgs: number | null;
+};
+
 export type W7OrgSnapshot = {
   org_id: string;
   plan_code: string;
@@ -1287,16 +1293,56 @@ export function normalizeW7Funnel(raw: unknown): W7FunnelStageRow[] {
   return [];
 }
 
+export function normalizeW7FunnelDetailed(raw: unknown): W7FunnelDetailedStageRow[] {
+  const root = isRow(raw) ? raw : {};
+  const list = rowListProp(root, ["stages", "items", "funnel"]);
+  if (list.length > 0) {
+    return list.map((r) => ({
+      stage: str(r, "stage") || "unknown",
+      count: numOr(r.count ?? r.events ?? r.total, 0),
+      unique_orgs:
+        typeof r.unique_orgs === "number" && Number.isFinite(r.unique_orgs)
+          ? Math.max(0, Math.trunc(r.unique_orgs))
+          : null,
+    }));
+  }
+  const counts = isRow(root.counts_by_stage)
+    ? root.counts_by_stage
+    : isRow(root.counts)
+      ? root.counts
+      : null;
+  if (counts) {
+    return Object.entries(counts).map(([stage, n]) => ({
+      stage,
+      count: isRow(n) ? numOr(n.events ?? n.count ?? n.unique_orgs, 0) : numOr(n, 0),
+      unique_orgs:
+        isRow(n) && typeof n.unique_orgs === "number" && Number.isFinite(n.unique_orgs)
+          ? Math.max(0, Math.trunc(n.unique_orgs))
+          : null,
+    }));
+  }
+  return [];
+}
+
+function isW7AdminFeatureDisabled(err: ApiError): boolean {
+  return err.status === 404 && (!err.code || err.code === "FEATURE_DISABLED");
+}
+
 export function normalizeW7OrgSnapshot(raw: unknown, fallbackOrgId = ""): W7OrgSnapshot {
   const root = isRow(raw) ? raw : {};
   const org = isRow(root.org) ? root.org : {};
   const sub = isRow(root.subscription) ? root.subscription : root;
   const usageArr = rowListProp(root, ["usage_meters"]);
-  const rawMeters = isRow(root.meters)
+  const liveRow = isRow(root.live_usage)
+    ? root.live_usage
+    : isRow(root.live_aggregates)
+      ? root.live_aggregates
+      : (rowListProp(root, ["live_usage", "live_aggregates"])[0] ?? {});
+  const primaryMeters = isRow(root.meters)
     ? root.meters
     : isRow(root.usage)
       ? root.usage
-      : (usageArr[0] ?? {});
+      : (usageArr[0] ?? null);
   const meterKeys = [
     "agent_messages",
     "tasks_completed",
@@ -1306,8 +1352,20 @@ export function normalizeW7OrgSnapshot(raw: unknown, fallbackOrgId = ""): W7OrgS
     "integrations_active",
   ];
   const meters = meterKeys
-    .filter((k) => typeof rawMeters[k] === "number")
-    .map((k) => ({ metric: k, value: numOr(rawMeters[k], 0) }));
+    .filter((k) =>
+      primaryMeters
+        ? typeof primaryMeters[k] === "number" || typeof liveRow[k] === "number"
+        : typeof liveRow[k] === "number",
+    )
+    .map((k) => ({
+      metric: k,
+      value: primaryMeters
+        ? Math.max(
+            typeof primaryMeters[k] === "number" ? numOr(primaryMeters[k], 0) : 0,
+            typeof liveRow[k] === "number" ? numOr(liveRow[k], 0) : 0,
+          )
+        : numOr(liveRow[k], 0),
+    }));
   const invoices = rowListProp(root, ["invoices"]).map((inv) => ({
     id: str(inv, "dodo_invoice_id") || str(inv, "id"),
     amount_cents: numOr(inv.amount_cents, 0),
@@ -1355,7 +1413,7 @@ export function W7CommercialOpsPanel({
     | { kind: "ready"; data: W7OrgSnapshot }
   >({ kind: "idle" });
 
-  const [funnelState, setFunnelState] = useState<PanelState<W7FunnelStageRow[]>>({
+  const [funnelState, setFunnelState] = useState<PanelState<W7FunnelDetailedStageRow[]>>({
     kind: "loading",
   });
   const [invoiceId, setInvoiceId] = useState("");
@@ -1373,14 +1431,14 @@ export function W7CommercialOpsPanel({
         .get("w7/analytics/funnel", signal)
         .then((res) => {
           if (signal?.aborted) return;
-          setFunnelState({ kind: "ready", data: normalizeW7Funnel(res) });
+          setFunnelState({ kind: "ready", data: normalizeW7FunnelDetailed(res) });
         })
         .catch((err: unknown) => {
           if (signal?.aborted) return;
           if (err instanceof ApiError && err.denied) {
             if (revoke) revoke();
             else setFunnelState({ kind: "disabled" });
-          } else if (err instanceof ApiError && err.status === 404) {
+          } else if (err instanceof ApiError && isW7AdminFeatureDisabled(err)) {
             setFunnelState({ kind: "disabled" });
           } else {
             setFunnelState({ kind: "unavailable" });
@@ -1409,10 +1467,20 @@ export function W7CommercialOpsPanel({
       if (err instanceof ApiError && err.denied) {
         if (revoke) revoke();
         else setOrgState({ kind: "disabled" });
-      } else if (err instanceof ApiError && err.status === 404) {
+      } else if (err instanceof ApiError && isW7AdminFeatureDisabled(err)) {
         setOrgState({ kind: "disabled" });
+      } else if (err instanceof ApiError && err.status === 404 && err.code === "NOT_FOUND") {
+        setOrgState({
+          kind: "error",
+          message: err.serverMessage || "Organization was not found.",
+        });
       } else {
-        setOrgState({ kind: "error", message: "Could not load organization commercial record." });
+        setOrgState({
+          kind: "error",
+          message:
+            (err instanceof ApiError && err.serverMessage) ||
+            "Could not load organization commercial record.",
+        });
       }
     }
   };
@@ -1691,7 +1759,7 @@ export function W7CommercialOpsPanel({
             className="primary"
             disabled={
               busy ||
-              !orgIdInput.trim() ||
+              !(refundOrgId.trim() || (orgState.kind === "ready" && orgState.data.org_id)) ||
               !invoiceId.trim() ||
               !dodoRef.trim() ||
               !refundReason.trim()
@@ -1718,24 +1786,38 @@ export function W7CommercialOpsPanel({
           (funnelState.data.length === 0 ? (
             <p className="emptyText">No funnel events recorded yet.</p>
           ) : (
-            <div role="region" aria-label="Product funnel table" className="tableWrap" tabIndex={0}>
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Stage</th>
-                    <th scope="col">Count</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {funnelState.data.map((row) => (
-                    <tr key={row.stage}>
-                      <td>{humanize(row.stage)}</td>
-                      <td>{number(row.count)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            (() => {
+              const showUniqueOrgs = funnelState.data.some((row) => row.unique_orgs !== null);
+              return (
+                <div
+                  role="region"
+                  aria-label="Product funnel table"
+                  className="tableWrap"
+                  tabIndex={0}
+                >
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Stage</th>
+                        {showUniqueOrgs && <th scope="col">Unique orgs</th>}
+                        <th scope="col">{showUniqueOrgs ? "Events" : "Count"}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {funnelState.data.map((row) => (
+                        <tr key={row.stage}>
+                          <td>{humanize(row.stage)}</td>
+                          {showUniqueOrgs && (
+                            <td>{row.unique_orgs !== null ? number(row.unique_orgs) : "—"}</td>
+                          )}
+                          <td>{number(row.count)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()
           ))}
       </section>
     </div>

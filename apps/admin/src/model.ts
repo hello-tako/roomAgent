@@ -10,7 +10,16 @@ import {
   LayoutDashboard,
   Radio,
 } from "lucide-react";
-export const sections = [
+export function isW7AdminOpsEnabled(...args: [raw?: unknown]): boolean {
+  const raw = args.length > 0 ? args[0] : import.meta.env.VITE_W7_ADMIN_OPS_ENABLED;
+  return ["1", "true"].includes(
+    String(raw ?? "")
+      .trim()
+      .toLowerCase(),
+  );
+}
+
+const allSections = [
   {
     id: "overview",
     label: "Overview",
@@ -92,13 +101,16 @@ export const sections = [
     icon: CreditCard,
   },
 ] as const;
-export type Section = (typeof sections)[number]["id"];
+export type Section = (typeof allSections)[number]["id"];
+export const sections: ReadonlyArray<(typeof allSections)[number]> = allSections.filter(
+  (s) => s.id !== "commercial" || isW7AdminOpsEnabled(),
+);
 export type Route = { section: Section; org?: string } | null;
 export function parseRoute(path: string): Route {
   const parts = path.replace(/^\/+|\/+$/g, "").split("/");
   if (!parts[0]) return { section: "overview" };
   const section = sections.find((s) => s.id === parts[0])?.id;
-  if (!section) return null;
+  if (!section || (section === "commercial" && !isW7AdminOpsEnabled())) return null;
   if (section === "orgs" && parts.length === 2 && parts[1]) {
     try {
       const org = decodeURIComponent(parts[1]);

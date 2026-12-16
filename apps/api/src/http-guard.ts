@@ -28,6 +28,20 @@ export function originDecision(c: GuardContext): OriginDecision {
   const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
   const path = c.req.path;
   if (path === "/billing/plans" && origin === vars.LANDING_ORIGIN && origin) return "match";
+  if (path === "/v1/enterprise/contact-sales" || path === "/v1/analytics/funnel") {
+    const webOrigin = configuredOrigin(c.env);
+    const isPostOrOptions = c.req.method === "POST" || c.req.method === "OPTIONS";
+    if (
+      (isPostOrOptions &&
+        typeof vars.LANDING_ORIGIN === "string" &&
+        vars.LANDING_ORIGIN.length > 0 &&
+        origin === vars.LANDING_ORIGIN) ||
+      (webOrigin !== null && origin === webOrigin)
+    ) {
+      return "match";
+    }
+    return "reject";
+  }
   if (path.startsWith("/v1/shares/")) {
     const webOrigin = configuredOrigin(c.env);
     if (
@@ -76,9 +90,19 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
     return c.body(null, 403);
   }
   const origin = c.req.header("origin") ?? "";
+  const vars = c.env as Env & { LANDING_ORIGIN?: string };
+  const isLandingPublicW7 =
+    (c.req.path === "/v1/enterprise/contact-sales" || c.req.path === "/v1/analytics/funnel") &&
+    typeof vars.LANDING_ORIGIN === "string" &&
+    vars.LANDING_ORIGIN.length > 0 &&
+    origin === vars.LANDING_ORIGIN;
   c.header("access-control-allow-origin", origin);
   c.header("vary", "origin");
-  if (c.req.path !== "/public/waitlist" && !c.req.path.startsWith("/v1/shares/")) {
+  if (
+    c.req.path !== "/public/waitlist" &&
+    !c.req.path.startsWith("/v1/shares/") &&
+    !isLandingPublicW7
+  ) {
     c.header("access-control-allow-credentials", "true");
   }
   c.header(
