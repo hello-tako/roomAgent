@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { agentPalette, themes, tokens } from "../../../../packages/brand/src/tokens";
 import {
   addRoomMember,
   ApiError,
@@ -49,14 +48,15 @@ import {
   ZeroTrustHitlIcon,
 } from "../shared/kumiro-icons";
 import { Badge, useToast } from "../shared/ui";
+import { ThemeToggle } from "../shared/theme";
 
 const CONFETTI_COLORS = [
-  tokens.cobalt,
-  tokens.cyanPrism,
-  themes.light.success,
-  themes.light.violet,
-  agentPalette.gemini.accent,
-  agentPalette.claude.accent,
+  "var(--k-accent)",
+  "var(--k-cyan-prism)",
+  "var(--k-success)",
+  "var(--k-violet)",
+  "var(--k-agent-gemini)",
+  "var(--k-agent-claude)",
 ];
 
 const ROOM_PRESETS = [
@@ -356,11 +356,12 @@ export function OnboardingPage() {
 
       <header className="relative z-10 mx-auto flex w-full max-w-[960px] items-center justify-between gap-3">
         <KumiroWordmark size={26} />
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <Badge tone="accent">
             {t.onboarding.stepOf} {step} / 4
           </Badge>
           <LanguageSwitcher compact />
+          <ThemeToggle compact />
         </div>
       </header>
 

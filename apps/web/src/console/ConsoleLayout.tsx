@@ -11,6 +11,7 @@ import {
   LayoutList,
   LogOut,
   Menu,
+  Moon,
   Package,
   Palette,
   PanelLeftClose,
@@ -21,6 +22,7 @@ import {
   Settings,
   ShieldCheck,
   Store,
+  Sun,
   X,
 } from "lucide-react";
 import {
@@ -82,6 +84,7 @@ import {
 import { PageTransition } from "../shared/motion/PageTransition";
 import { registerKumiroServiceWorker } from "../shared/pwa";
 import "../shared/task-board.css";
+import { ThemeToggle, useSafeTheme } from "../shared/theme";
 import { Badge, KeyboardShortcutsModal, Modal, SkeletonRows, useToast } from "../shared/ui";
 
 export interface ConsoleContextValue {
@@ -134,6 +137,7 @@ interface NavHubDef {
 
 export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const { t, locale } = useI18n();
+  const { theme, toggleTheme } = useSafeTheme();
   const w6 = readW6Text(t);
   const { pushToast } = useToast();
   const location = useLocation();
@@ -689,6 +693,18 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         action: () => setNewRoomOpen(true),
       },
       {
+        id: "toggle-theme",
+        label:
+          theme === "dark"
+            ? `Toggle Dark / Light Theme (${t.console.themeLight})`
+            : `Toggle Dark / Light Theme (${t.console.themeDark})`,
+        keywords: "theme dark light appearance mode obsidian alabaster color scheme",
+        group: "Action",
+        to: "",
+        icon: (theme === "dark" ? Sun : Moon) as NavIconComponent,
+        action: () => toggleTheme(),
+      },
+      {
         id: "landing",
         label: "View Landing Page",
         keywords: "marketing home landing",
@@ -707,7 +723,15 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             Boolean(b.keywords && b.keywords.toLowerCase().includes(q)),
         )
       : base;
-  }, [flatNavItems, paletteQuery, rooms]);
+  }, [
+    flatNavItems,
+    paletteQuery,
+    rooms,
+    t.console.themeDark,
+    t.console.themeLight,
+    theme,
+    toggleTheme,
+  ]);
 
   const activatePaletteItem = useCallback(
     (item: (typeof paletteItems)[number] | undefined) => {
@@ -891,8 +915,13 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
           ))}
         </nav>
 
-        {!isNarrow && (
-          <div className="border-t border-[var(--k-border)] p-2.5">
+        {isNarrow ? (
+          <div className="flex justify-center border-t border-[var(--k-border)] p-2">
+            <ThemeToggle variant="icon" />
+          </div>
+        ) : (
+          <div className="space-y-1.5 border-t border-[var(--k-border)] p-2.5">
+            <ThemeToggle variant="row" />
             <button
               type="button"
               onClick={() => setShortcutsOpen(true)}
@@ -1031,6 +1060,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                 <Search className="h-4 w-4" />
               </button>
 
+              <ThemeToggle compact />
+
               {/* Notifications Bell */}
               <div className="relative">
                 <button
@@ -1128,6 +1159,13 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                     <div className="my-2.5 flex items-center justify-between">
                       <span className="text-[12px] text-[var(--k-text-muted)]">Language</span>
                       <LanguageSwitcher compact />
+                    </div>
+
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <span className="text-[12px] text-[var(--k-text-muted)]">
+                        {theme === "dark" ? t.console.themeDark : t.console.themeLight}
+                      </span>
+                      <ThemeToggle compact />
                     </div>
 
                     <button

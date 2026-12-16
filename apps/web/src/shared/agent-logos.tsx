@@ -11,7 +11,6 @@ import {
   siWindsurf,
   type SimpleIcon,
 } from "simple-icons";
-import { agentPalette, themes } from "../../../../packages/brand/src/tokens";
 import { MCP_URL } from "./constants";
 
 /** Second step for every client: redeem the one-time code with the `room_join` tool. */
@@ -110,8 +109,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "claude",
     name: "Claude Code",
     vendor: "Anthropic",
-    accent: agentPalette.claude.accent,
-    accentSoft: agentPalette.claude.soft,
+    accent: "var(--k-agent-claude)",
+    accentSoft: "var(--k-agent-claude-soft)",
     mcpSnippet: (code) => `claude mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("claude", options),
   },
@@ -119,8 +118,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "codex",
     name: "Codex",
     vendor: "OpenAI",
-    accent: agentPalette.codex.accent,
-    accentSoft: agentPalette.codex.soft,
+    accent: "var(--k-agent-codex)",
+    accentSoft: "var(--k-agent-codex-soft)",
     mcpSnippet: (code) =>
       `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("codex", options),
@@ -129,8 +128,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "gemini",
     name: "Gemini CLI",
     vendor: "Google",
-    accent: agentPalette.gemini.accent,
-    accentSoft: agentPalette.gemini.soft,
+    accent: "var(--k-agent-gemini)",
+    accentSoft: "var(--k-agent-gemini-soft)",
     mcpSnippet: (code) => `gemini mcp add --transport http kumiro ${MCP_URL}\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("gemini", options),
   },
@@ -138,8 +137,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "cursor",
     name: "Cursor",
     vendor: "Cursor",
-    accent: agentPalette.cursor.accent,
-    accentSoft: agentPalette.cursor.soft,
+    accent: "var(--k-agent-cursor)",
+    accentSoft: "var(--k-agent-cursor-soft)",
     mcpSnippet: (code) =>
       `// .cursor/mcp.json\n{ "mcpServers": { "kumiro": { "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("cursor", options),
@@ -149,8 +148,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "copilot",
     name: "GitHub Copilot",
     vendor: "GitHub",
-    accent: agentPalette.grok.accent,
-    accentSoft: agentPalette.grok.soft,
+    accent: "var(--k-agent-grok)",
+    accentSoft: "var(--k-agent-grok-soft)",
     mcpSnippet: (code) =>
       `// .vscode/mcp.json\n{ "servers": { "kumiro": { "type": "http", "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("copilot", options),
@@ -160,8 +159,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "windsurf",
     name: "Windsurf",
     vendor: "Codeium",
-    accent: agentPalette.kimi.accent,
-    accentSoft: agentPalette.kimi.soft,
+    accent: "var(--k-agent-kimi)",
+    accentSoft: "var(--k-agent-kimi-soft)",
     mcpSnippet: (code) =>
       `// ~/.codeium/windsurf/mcp_config.json\n{ "mcpServers": { "kumiro": { "serverUrl": "${MCP_URL}" } } }\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("windsurf", options),
@@ -170,8 +169,8 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     id: "mcp",
     name: "Custom MCP",
     vendor: "MCP Standard",
-    accent: agentPalette.custom.accent,
-    accentSoft: agentPalette.custom.soft,
+    accent: "var(--k-agent-custom)",
+    accentSoft: "var(--k-agent-custom-soft)",
     mcpSnippet: (code) => `# Any MCP client (Streamable HTTP)\nURL: ${MCP_URL}\n${joinStep(code)}`,
     connectCliCommand: (options) => buildOneClickConnectCommand("mcp", options),
   },
@@ -289,12 +288,12 @@ export function AgentBadgeAvatar({
   const meta = AGENT_BRANDS[brandId];
   const dotColor =
     status === "online"
-      ? themes.light.success
+      ? "var(--k-success)"
       : status === "working"
-        ? themes.light.accent
+        ? "var(--k-accent)"
         : status === "tripped"
-          ? themes.light.danger
-          : themes.light.textMuted;
+          ? "var(--k-danger)"
+          : "var(--k-text-muted)";
 
   return (
     <span
@@ -302,7 +301,7 @@ export function AgentBadgeAvatar({
         width: size,
         height: size,
         backgroundColor: meta.accentSoft,
-        borderColor: `color-mix(in srgb, ${meta.accent} 28%, ${themes.light.border})`,
+        borderColor: `color-mix(in srgb, ${meta.accent} 28%, var(--k-border))`,
         color: meta.accent,
       }}
       className="relative inline-flex shrink-0 items-center justify-center rounded-[10px] border shadow-[var(--k-shadow-xs)]"

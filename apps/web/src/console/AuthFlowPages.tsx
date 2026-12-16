@@ -35,6 +35,7 @@ import {
   ZeroTrustHitlIcon,
 } from "../shared/kumiro-icons";
 import { Badge, useToast } from "../shared/ui";
+import { ThemeToggle } from "../shared/theme";
 
 const SECURITY_PILLARS = [
   { icon: ZeroTrustHitlIcon, label: "Zero-Trust PKCE" },
@@ -192,12 +193,13 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
         >
           <KumiroWordmark size={28} />
         </a>
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <span className="hidden items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-surface-glass)] px-3 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)] backdrop-blur-sm sm:inline-flex">
             <ConvergenceRoomIcon size={13} className="text-[var(--k-accent)]" />
             Control Room
           </span>
           <LanguageSwitcher compact />
+          <ThemeToggle compact />
         </div>
       </header>
 
@@ -629,6 +631,9 @@ export function AuthCallbackPage() {
         aria-hidden="true"
         className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
       />
+      <div className="fixed top-4 right-4 z-20">
+        <ThemeToggle compact />
+      </div>
 
       <div className="relative z-10 w-full max-w-md overflow-hidden rounded-[24px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-float)]">
         <div

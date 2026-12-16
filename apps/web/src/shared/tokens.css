@@ -11,6 +11,9 @@
     font-family: var(--k-font-sans);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+    transition:
+      background-color var(--k-motion) var(--k-ease-out),
+      color var(--k-motion) var(--k-ease-out);
   }
 
   h1,

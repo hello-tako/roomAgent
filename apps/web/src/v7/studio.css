@@ -13,7 +13,6 @@
     radial-gradient(56% 42% at 14% 0%, var(--k-mesh-primary), transparent 68%),
     radial-gradient(48% 38% at 88% 8%, var(--k-mesh-secondary), transparent 70%);
   color: var(--ink);
-  color-scheme: light;
   overflow-x: clip;
   overflow-wrap: anywhere;
   font: 15px/1.5 var(--k-font-sans);
@@ -31,7 +30,8 @@
   & button:disabled { opacity: .55; cursor: default; }
   & :focus-visible { outline: 2px solid var(--k-focus-ring); outline-offset: 2px; }
   & .brand { display: inline-flex; align-items: center; gap: 10px; font: 700 22px var(--k-font-display); letter-spacing: -0.04em; text-decoration: none; color: var(--ink); }
-  & .exit { margin-left: auto; color: var(--muted); font-size: 13px; min-height: 44px; padding: 0 10px; border-radius: 10px; background: transparent; border: 1px solid transparent; transition: color var(--k-motion-fast), background var(--k-motion-fast); }
+  & .header-controls { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex: none; }
+  & .exit { color: var(--muted); font-size: 13px; min-height: 44px; padding: 0 10px; border-radius: 10px; background: transparent; border: 1px solid transparent; transition: color var(--k-motion-fast), background var(--k-motion-fast); }
   & .exit:hover { color: var(--ink); background: var(--k-hover); text-decoration: none; }
   & .language { display: flex; flex: none; background: var(--k-bg-elevated); border: var(--rule); border-radius: 12px; padding: 3px; gap: 2px; }
   & .language button { color: var(--k-text-secondary); font: 600 12px var(--k-font-mono); padding: 8px 11px; border-radius: 9px; border: 0; background: transparent; min-height: 36px; transition: background var(--k-motion-fast), color var(--k-motion-fast); }
@@ -66,7 +66,7 @@
   & #login, & .sheet { max-width: 536px; margin-inline: auto; position: relative; }
   & #login { display: grid; gap: 16px; }
   & .print { border-radius: 20px; border: var(--rule); padding: 14px; display: grid; place-items: center; background-color: var(--k-bg-warm); background-image: linear-gradient(to right, var(--k-grid-line) 1px, transparent 1px), linear-gradient(to bottom, var(--k-grid-line) 1px, transparent 1px); background-size: 24px 24px; }
-  & .print img { width: 100%; height: clamp(160px, 28svh, 280px); object-fit: contain; }
+  & .print img, & .print .print-svg { width: 100%; height: clamp(160px, 28svh, 280px); object-fit: contain; }
   & .welcome, & .sheet { padding: 20px 4px 0; }
   & .welcome h1 { font-size: clamp(38px, 11vw, 54px); line-height: 1.04; letter-spacing: -.05em; }
   & .welcome h1 span { color: var(--k-cyan-text); }
@@ -119,7 +119,7 @@
   & [role=log] { max-height: 50svh; overflow-y: auto; padding-right: 4px; }
   & .empty-log { display: flex; align-items: center; justify-content: center; gap: 10px; text-align: center; padding: 28px 12px; color: var(--k-text-secondary); }
   & .message { align-items: flex-start; margin: 14px 0; padding: 12px 14px; border-radius: 16px; border: var(--rule); background: var(--k-surface-warm); }
-  & .message[data-actor="human"] { background: var(--k-accent-soft); border-color: var(--k-indigo-200); }
+  & .message[data-actor="human"] { background: var(--k-accent-soft); border-color: var(--k-accent-border); }
   & .message-body { min-width: 0; flex: 1; }
   & .message-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
   & .message strong { color: inherit; text-transform: none; font-size: inherit; letter-spacing: normal; font-family: inherit; }
@@ -174,7 +174,7 @@
 @media (min-width: 900px) {
   .v7 #login { grid-template-columns: 1.12fr 1fr; max-width: 1020px; margin-top: 6vh; padding: 18px; align-items: stretch; }
   .v7 .print { padding: 24px; }
-  .v7 .print img { height: auto; max-height: 360px; }
+  .v7 .print img, .v7 .print .print-svg { height: auto; max-height: 360px; }
   .v7 .welcome { padding: 48px 36px; display: flex; flex-direction: column; justify-content: center; }
   .v7 .tabs { display: none; }
   .v7 .studio { display: grid; grid-template-columns: 1.15fr 1.15fr; gap: 16px; margin-top: 16px; grid-template-rows: auto 1fr; }
@@ -185,4 +185,8 @@
   .v7 #chat [role=log] { flex: 1; max-height: 58svh; }
   .v7 #chat > small { align-self: flex-start; }
   .v7 .message { margin-block: 16px; font-size: 14.5px; }
+}
+
+:root[data-theme="dark"] .v7 .app-badge img[src*="openai-black"] {
+  filter: invert(1) brightness(1.1);
 }
