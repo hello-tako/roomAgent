@@ -587,6 +587,18 @@ export function registerEmailOtpRoutes(app: App): void {
       );
     }
 
+    let totpRequired: boolean;
+    try {
+      const factor = await c.env.DB.prepare(
+        `SELECT 1 AS active FROM human_totp_factors WHERE user_id = ? AND status = 'active' LIMIT 1`,
+      )
+        .bind(userId)
+        .first<{ active: number }>();
+      totpRequired = Boolean(factor?.active);
+    } catch {
+      totpRequired = false;
+    }
+
     c.header("cache-control", "no-store");
     return c.json(
       {
@@ -594,6 +606,7 @@ export function registerEmailOtpRoutes(app: App): void {
         email: rawEmail,
         workspaces,
         session: sessionPayload,
+        totp_required: totpRequired,
       },
       200,
     );
