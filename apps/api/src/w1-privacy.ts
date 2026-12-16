@@ -350,6 +350,7 @@ export interface W1PrivacyLifecycleSweepResult {
   expired_exports: number;
   pruned_room_activity: number;
   pruned_rate_limit_events: number;
+  pruned_audit_logs?: number;
 }
 
 /**
@@ -439,11 +440,36 @@ export async function runW1PrivacyLifecycleSweep(
     .bind(rateLimitCutoffIso)
     .run();
 
+  let prunedAuditLogs: number;
+  try {
+    const auditRes = await env.DB.prepare(
+      `DELETE FROM org_immutable_audit_logs
+       WHERE id IN (
+         SELECT a.id
+         FROM org_immutable_audit_logs a
+         LEFT JOIN org_privacy_policies p ON p.org_id = a.org_id
+         WHERE a.created_at <= strftime(
+           '%Y-%m-%dT%H:%M:%fZ',
+           ?,
+           '-' || MAX(30, COALESCE(p.audit_retention_days, ?)) || ' days'
+         )
+         LIMIT 500
+       )`,
+    )
+      .bind(nowIso, RETENTION_DEFAULT_DAYS)
+      .run();
+    prunedAuditLogs = auditRes.meta?.changes ?? 0;
+  } catch {
+    // Pre-0115 databases retain strict BEFORE DELETE trigger; query-layer retention filter still enforces cutoff.
+    prunedAuditLogs = 0;
+  }
+
   return {
     deleted_orgs: deletedOrgs,
     expired_exports: expiredRes.meta?.changes ?? 0,
     pruned_room_activity: activityRes.meta?.changes ?? 0,
     pruned_rate_limit_events: rateLimitRes.meta?.changes ?? 0,
+    pruned_audit_logs: prunedAuditLogs,
   };
 }
 

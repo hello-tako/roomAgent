@@ -54,3 +54,10 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W6_PACK_ONBOARDING_ENABLED`     | W6  | Web Console          | `"0"`         | Bật luồng onboarding 4 bước theo Industry Pack (`/app/onboarding-v2`) với 1-line CLI copy (FE: `VITE_W6_PACK_ONBOARDING_ENABLED`).             |
 | `W6_PWA_PUSH_ENABLED`            | W6  | API & Web PWA        | `"0"`         | Bật Web Push (`/orgs/:orgId/pwa/*`, `/orgs/:orgId/rooms/:roomId/push/*`) và PWA manifest/SW (FE: `VITE_W6_PWA_PUSH_ENABLED`).                  |
 | `W6_PERSONA_LANDING_ENABLED`     | W6  | Web Landing          | `"0"`         | Bật 6 trang landing theo ngành (`/for/dev`..`/for/agency`) và sitemap tương ứng (FE: `VITE_W6_PERSONA_LANDING_ENABLED`).                       |
+
+## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
+
+| Secret                | Đợt | Phạm vi    | Ghi chú cấu hình                                                                                                   |
+| --------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TOTP_ENCRYPTION_KEY` | W1  | API Worker | Khóa mã hóa riêng (`>= 16` ký tự) cho bí mật TOTP 2FA; thiếu khóa này API sẽ từ chối bật/đọc TOTP (`503`).         |
+| `AUDIT_CHAIN_KEY`     | W1  | API Worker | Khóa HMAC-SHA256 riêng cho chuỗi băm `org_immutable_audit_logs` (thiếu thì cảnh báo log và fallback sang SHA-256). |
