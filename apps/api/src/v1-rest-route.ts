@@ -10,7 +10,7 @@ import {
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { buildPublicOpenApiDocument, dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
-import { evaluateW7ResourceCreation } from "./w7-metering-billing";
+import { evaluateW7ResourceCreation, recordServerUsageMeters } from "./w7-metering-billing";
 import {
   enforceW7RoomRbacIfEnabled,
   resolveW7HumanRole,
@@ -700,6 +700,13 @@ export function registerV1RestRoutes(app: ApiApp): void {
         { error: { code: posted.reason, message: "Message was rejected.", request_id: requestId } },
         posted.reason === "TENANT_BOUNDARY" ? 404 : 403,
       );
+    }
+    if (
+      !posted.duplicate &&
+      principal.actorType === "employee" &&
+      isUltraFlagEnabled(c.env, "W7_METERING_V2_ENABLED")
+    ) {
+      await recordServerUsageMeters(c.env, principal.orgId, { agent_messages: 1 }).catch(() => {});
     }
     if (!posted.duplicate && isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
       const fanout = dispatchW5PublicApiWebhooks(c.env, principal.orgId, "room.message", {

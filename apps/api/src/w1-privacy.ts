@@ -671,7 +671,7 @@ async function requireOrgOwner(
   }
 
   const ownerRow = await c.env.DB.prepare(
-    `SELECT o.id
+    `SELECT o.id, o.created_by_user_id
      FROM organizations o
      WHERE o.id = ?
        AND o.status = 'active'
@@ -687,7 +687,7 @@ async function requireOrgOwner(
        )`,
   )
     .bind(orgId, actorId, actorId)
-    .first<{ id: string }>();
+    .first<{ id: string; created_by_user_id: string }>();
 
   if (!ownerRow) {
     return {
@@ -699,6 +699,29 @@ async function requireOrgOwner(
         "Organization owner role is required for privacy lifecycle operations.",
       ),
     };
+  }
+
+  if (ownerRow.created_by_user_id !== actorId) {
+    try {
+      const w7Binding = await c.env.DB.prepare(
+        `SELECT role, status FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? LIMIT 1`,
+      )
+        .bind(orgId, actorId)
+        .first<{ role: string; status: string }>();
+      if (w7Binding && (w7Binding.status !== "active" || w7Binding.role !== "owner")) {
+        return {
+          ok: false,
+          response: errorJson(
+            c,
+            403,
+            "NO_PERMISSION",
+            "Organization owner role is required for privacy lifecycle operations.",
+          ),
+        };
+      }
+    } catch {
+      // w7_org_role_bindings absent on pre-W7 migration subsets.
+    }
   }
 
   return { ok: true, orgId, userId: actorId };

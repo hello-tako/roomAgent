@@ -40,6 +40,7 @@ import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pul
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { tryHandleW2ModernMcpRpc } from "./w2-mcp-a2a";
 import { normalizeMemoryTag, searchRoomMemoryWithFilters } from "./w2-memory-search";
+import { recordServerUsageMeters } from "./w7-metering-billing";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
 type GitHubClientFactory = (env: Env) => GitHubClient;
@@ -1081,6 +1082,9 @@ function buildMcpServer(
         if (posted.decision !== "ALLOW" || !posted.event) {
           const mapped = mapRoomDeny(posted.reason);
           return toolErr(mapped.code, mapped.message, posted.retryAfterMs);
+        }
+        if (!posted.duplicate && isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
+          await recordServerUsageMeters(env, employee.orgId, { agent_messages: 1 }).catch(() => {});
         }
         return toolOk({
           seq: posted.event.seq,

@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { registerControlPlaneRoutes } from "../src/control-plane";
+import { registerW1PrivacyRoutes } from "../src/w1-privacy";
 import { w2RoomAccess } from "../src/w2-room-access";
 import {
   authorizeW7Action,
@@ -1095,6 +1096,12 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     );
 
     // Record funnel events across 2 orgs
+    const funnelOrg1Bearer = await issueHumanToken(org1.id, org1.createdByUserId);
+    const funnelOrg2Bearer = await issueHumanToken(org2.id, org2.createdByUserId);
+    const bearerByOrg: Record<string, string> = {
+      [org1.id]: funnelOrg1Bearer,
+      [org2.id]: funnelOrg2Bearer,
+    };
     const events: Array<[string, string, string]> = [
       [org1.id, "signup", "en"],
       [org1.id, "activated", "en"],
@@ -1110,7 +1117,10 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
       const evRes = await app.fetch(
         new Request(`https://placeholder-api.test/v1/analytics/funnel`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            authorization: `Bearer ${bearerByOrg[orgId]!}`,
+            "content-type": "application/json",
+          },
           body: JSON.stringify({
             org_id: orgId,
             stage,
@@ -3051,7 +3061,7 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     );
     expect(extraKeyRes.status).toBe(400);
 
-    // Unauthenticated unknown org_id returns 201 (no existence oracle) without polluting D1 funnel metrics
+    // Unauthenticated unknown org_id is rejected 401 AUTH_REQUIRED without polluting D1 funnel metrics
     const unknownOrgId = `org_${"f".repeat(32)}`;
     const unknownHash = await hashW7FunnelOrgId(activeEnv, unknownOrgId);
     const unauthUnknownOrg = await app.fetch(
@@ -3068,7 +3078,7 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
       activeEnv,
       ctx,
     );
-    expect(unauthUnknownOrg.status).toBe(201);
+    expect(unauthUnknownOrg.status).toBe(401);
     const storedFakeCount = await env.DB.prepare(
       `SELECT COUNT(*) AS n FROM w7_product_funnel_events WHERE org_id_hash = ?`,
     )
@@ -3226,5 +3236,156 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
       stage_advanced: false,
       attribution: { stage: "paid" },
     });
+  });
+
+  it("R14-12 POST /v1/analytics/funnel rejects unauthenticated requests without token or valid HMAC signature", async () => {
+    const { org: orgA } = await createStudio("R14-12 Funnel Auth Org A");
+    const { org: orgB } = await createStudio("R14-12 Funnel Auth Org B");
+    const ownerAToken = await issueHumanToken(orgA.id, orgA.createdByUserId);
+    const app = createW7TestApp();
+    const activeEnv = w7Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      WEBHOOK_ENCRYPTION_KEY: "placeholder-r14-12-analytics-hmac-key-0123456789",
+    });
+
+    const unauthed = await app.fetch(
+      new Request("https://placeholder-api.test/v1/analytics/funnel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ org_id: orgA.id, stage: "signup", locale: "en" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(unauthed.status).toBe(401);
+
+    const crossOrg = await app.fetch(
+      new Request("https://placeholder-api.test/v1/analytics/funnel", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ org_id: orgB.id, stage: "signup", locale: "en" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect([401, 403, 404]).toContain(crossOrg.status);
+
+    const authedOk = await app.fetch(
+      new Request("https://placeholder-api.test/v1/analytics/funnel", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerAToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ org_id: orgA.id, stage: "signup", locale: "en" }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect([201, 202]).toContain(authedOk.status);
+  });
+
+  it("R14-16 ownership transfer updates organizations.created_by_user_id (including D1-hydrated members) and blocks former owner from privacy export and deletion", async () => {
+    const { org } = await createStudio("R14-16 Ownership Privacy Org");
+    const oldOwnerId = org.createdByUserId;
+    const oldOwnerToken = await issueHumanToken(org.id, oldOwnerId);
+
+    const app = createW7TestApp();
+    registerW1PrivacyRoutes(app);
+    const activeEnv = w7Env({
+      W1_PRIVACY_LIFECYCLE_ENABLED: "1",
+      W7_TEAM_RBAC_V2_ENABLED: "1",
+      W7_ENTERPRISE_ENABLED: "1",
+    });
+
+    // Member added in D1 organization_human_memberships after OrganizationDO already hydrated for oldOwnerToken.
+    const nowIso = new Date().toISOString();
+    const newOwnerId = `usr_${crypto.randomUUID().replaceAll("-", "")}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO human_users (id, display_name, created_at) VALUES (?, 'R14-16 New Owner', ?)`,
+      ).bind(newOwnerId, nowIso),
+      env.DB.prepare(
+        `INSERT INTO organization_human_memberships (id, org_id, user_id, role, status, invited_by_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'admin', 'active', ?, ?, ?)`,
+      ).bind(
+        `hmem_${crypto.randomUUID().replaceAll("-", "")}`,
+        org.id,
+        newOwnerId,
+        oldOwnerId,
+        nowIso,
+        nowIso,
+      ),
+    ]);
+    const newOwnerToken = await issueHumanToken(org.id, newOwnerId);
+
+    const xferInit = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/ownership-transfer`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${oldOwnerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ to_user_id: newOwnerId }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(xferInit.status).toBe(201);
+    const { transfer_token: xferBearer } = (await xferInit.json()) as { transfer_token: string };
+
+    const xferAccept = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/team/v2/ownership-transfer/accept`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${newOwnerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ transfer_token: xferBearer }),
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(xferAccept.status).toBe(200);
+
+    const orgRow = await env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+      .bind(org.id)
+      .first<{ created_by_user_id: string }>();
+    expect(orgRow?.created_by_user_id).toBe(newOwnerId);
+
+    // Former owner MUST NOT be able to export or request deletion of org data.
+    const oldOwnerExport = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/exports`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${oldOwnerToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(oldOwnerExport.status).toBe(403);
+
+    const oldOwnerDelete = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/deletion-request`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${oldOwnerToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(oldOwnerDelete.status).toBe(403);
+
+    // New owner CAN export and request deletion.
+    const newOwnerExport = await app.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/privacy/exports`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${newOwnerToken}` },
+      }),
+      activeEnv,
+      ctx,
+    );
+    expect(newOwnerExport.status).toBe(201);
   });
 });

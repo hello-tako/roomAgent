@@ -1,10 +1,12 @@
 import { isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { isPaidPlan, planForProduct, productForPlan } from "./billing-plans";
+import { TEAM_MAX_SEATS, isPaidPlan, planForProduct, productForPlan } from "./billing-plans";
 import { DODO_API_BASES, dodoApiBase, verifyStandardWebhook } from "./billing-route";
+import { graceUntil, resolveEntitlement } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
+import { verifyPlatformAdmin } from "./platform-admin";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { resolveW7HumanRole } from "./w7-team-enterprise-growth";
@@ -48,7 +50,11 @@ export interface W7DodoClient {
     amountCents: number;
     action: string;
     dodoSubscriptionId?: string | null;
-  }): Promise<{ dodo_subscription_id?: string; dodo_invoice_id?: string }>;
+  }): Promise<{
+    dodo_subscription_id?: string;
+    dodo_invoice_id?: string;
+    checkout_url?: string;
+  }>;
   refundPayment?(input: {
     orgId: string;
     dodoSubscriptionId: string | null;
@@ -114,7 +120,7 @@ interface SubscriptionV2Row {
 interface InvoiceRow {
   id: string;
   org_id: string;
-  dodo_invoice_id: string;
+  dodo_invoice_id: string | null;
   plan_code: string;
   billing_interval: W7BillingInterval;
   seat_quantity: number;
@@ -242,13 +248,13 @@ const recordMeterSchema = z
 const trialSchema = z.object({
   plan_code: z.enum(["pro", "team", "business", "enterprise"]).optional().default("pro"),
   billing_interval: z.enum(["monthly", "yearly"]).optional().default("monthly"),
-  seat_quantity: z.number().int().min(1).max(1000).optional(),
+  seat_quantity: z.number().int().min(1).max(TEAM_MAX_SEATS).optional(),
 });
 
 const subscriptionSchema = z.object({
   plan_code: z.enum(["free", "pro", "team", "business", "enterprise"]),
   billing_interval: z.enum(["monthly", "yearly"]).optional(),
-  seat_quantity: z.number().int().min(1).max(1000).optional(),
+  seat_quantity: z.number().int().min(1).max(TEAM_MAX_SEATS).optional(),
   action: z
     .enum(["activate", "change_plan", "change_interval", "update_seats"])
     .optional()
@@ -389,12 +395,22 @@ function createHttpDodoClient(env: W7Env, fetcher: typeof fetch): W7DodoClient |
         throw new DodoUpstreamError(502, "Dodo response omitted subscription_id.");
       }
       const invId =
-        typeof payload?.invoice_id === "string" && payload.invoice_id.trim()
-          ? payload.invoice_id.trim()
-          : typeof payload?.payment_id === "string" && payload.payment_id.trim()
-            ? payload.payment_id.trim()
+        typeof payload?.payment_id === "string" && payload.payment_id.trim()
+          ? payload.payment_id.trim()
+          : typeof payload?.invoice_id === "string" && payload.invoice_id.trim()
+            ? payload.invoice_id.trim()
             : undefined;
-      return { dodo_subscription_id: subId, dodo_invoice_id: invId };
+      const checkoutUrl =
+        typeof payload?.checkout_url === "string" && payload.checkout_url.trim()
+          ? payload.checkout_url.trim()
+          : typeof payload?.payment_link === "string" && payload.payment_link.trim()
+            ? payload.payment_link.trim()
+            : undefined;
+      return {
+        dodo_subscription_id: subId,
+        dodo_invoice_id: invId,
+        ...(checkoutUrl ? { checkout_url: checkoutUrl } : {}),
+      };
     },
     async refundPayment({ orgId, dodoSubscriptionId, dodoInvoiceId, amountCents }) {
       const res = await dodoFetch(fetcher, `${base}/refunds`, {
@@ -555,7 +571,7 @@ function getPlanSpec(env: W7Env, plan: W7PlanCode): W7PlanSpec {
         currency: "USD",
         seat_based: true,
         min_seats: 1,
-        max_seats: 1000,
+        max_seats: TEAM_MAX_SEATS,
         trial_days: TRIAL_DAYS,
         refund_days: REFUND_DAYS,
         extended: false,
@@ -588,7 +604,7 @@ function getPlanSpec(env: W7Env, plan: W7PlanCode): W7PlanSpec {
         currency: "USD",
         seat_based: true,
         min_seats: 1,
-        max_seats: 1000,
+        max_seats: TEAM_MAX_SEATS,
         trial_days: TRIAL_DAYS,
         refund_days: REFUND_DAYS,
         extended: true,
@@ -621,7 +637,7 @@ function getPlanSpec(env: W7Env, plan: W7PlanCode): W7PlanSpec {
         currency: "USD",
         seat_based: true,
         min_seats: 1,
-        max_seats: 1000,
+        max_seats: TEAM_MAX_SEATS,
         trial_days: TRIAL_DAYS,
         refund_days: REFUND_DAYS,
         extended: true,
@@ -856,7 +872,233 @@ async function resolveW7Actor(
   return { orgId, actorType: "human", actorId: auth.actorId, role };
 }
 
-async function getSubscriptionRow(
+const W7_PLAN_RANK: Record<W7PlanCode, number> = {
+  free: 0,
+  pro: 1,
+  team: 2,
+  business: 3,
+  enterprise: 4,
+};
+
+const NULL_PROVIDER_INVOICE_PREFIX = "__null_provider_payment__:";
+
+function normalizeInvoiceRow(row: InvoiceRow): InvoiceRow {
+  if (!row.dodo_invoice_id || row.dodo_invoice_id.startsWith(NULL_PROVIDER_INVOICE_PREFIX)) {
+    return { ...row, dodo_invoice_id: null };
+  }
+  return row;
+}
+
+function extractUpstreamPaymentOrInvoiceId(data: Record<string, unknown>): string | null {
+  if (typeof data.payment_id === "string" && data.payment_id.trim()) {
+    return data.payment_id.trim();
+  }
+  if (typeof data.invoice_id === "string" && data.invoice_id.trim()) {
+    return data.invoice_id.trim();
+  }
+  return null;
+}
+
+async function insertW7BillingInvoice(
+  db: D1Database,
+  row: {
+    id: string;
+    org_id: string;
+    dodo_invoice_id: string | null;
+    plan_code: string;
+    billing_interval: W7BillingInterval;
+    seat_quantity: number;
+    amount_cents: number;
+    status: InvoiceRow["status"];
+    reason: string;
+    trial_ends_at: string | null;
+    refundable_until: string | null;
+    created_at: string;
+    updated_at: string;
+  },
+  conflictMode: "none" | "do_nothing" | "update_status" = "none",
+): Promise<void> {
+  const conflictSql =
+    conflictMode === "do_nothing"
+      ? " ON CONFLICT(dodo_invoice_id) DO NOTHING"
+      : conflictMode === "update_status"
+        ? " ON CONFLICT(dodo_invoice_id) DO UPDATE SET status = excluded.status, reason = excluded.reason, updated_at = excluded.updated_at"
+        : "";
+  const sql = `INSERT INTO w7_billing_invoices (
+      id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
+      amount_cents, currency, status, reason, trial_ends_at, refundable_until,
+      refunded_cents, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, 0, ?, ?)${conflictSql}`;
+
+  try {
+    await db
+      .prepare(sql)
+      .bind(
+        row.id,
+        row.org_id,
+        row.dodo_invoice_id,
+        row.plan_code,
+        row.billing_interval,
+        row.seat_quantity,
+        row.amount_cents,
+        row.status,
+        row.reason,
+        row.trial_ends_at,
+        row.refundable_until,
+        row.created_at,
+        row.updated_at,
+      )
+      .run();
+  } catch (err) {
+    if (row.dodo_invoice_id === null && String(err).includes("NOT NULL")) {
+      await db
+        .prepare(sql)
+        .bind(
+          row.id,
+          row.org_id,
+          `${NULL_PROVIDER_INVOICE_PREFIX}${row.id}`,
+          row.plan_code,
+          row.billing_interval,
+          row.seat_quantity,
+          row.amount_cents,
+          row.status,
+          row.reason,
+          row.trial_ends_at,
+          row.refundable_until,
+          row.created_at,
+          row.updated_at,
+        )
+        .run();
+      return;
+    }
+    throw err;
+  }
+}
+
+async function syncV1BillingSubscriptionFromV2(
+  db: D1Database,
+  input: {
+    orgId: string;
+    dodoSubscriptionId: string | null;
+    planCode: W7PlanCode;
+    interval: W7BillingInterval;
+    seatQuantity: number;
+    v2Status: W7SubscriptionStatus;
+    currentPeriodEnd: string | null;
+    cancelAtPeriodEnd: number;
+    productId?: string | null;
+    metadataUserId?: string | null;
+    eventAt: string;
+    now: Date;
+  },
+): Promise<void> {
+  const nowIso = input.now.toISOString();
+  const entitlementStatus: "active" | "grace" | "revoked" =
+    input.v2Status === "active" || input.v2Status === "trialing"
+      ? "active"
+      : input.v2Status === "dunning" || input.v2Status === "past_due"
+        ? "grace"
+        : "revoked";
+  const providerStatus =
+    input.v2Status === "dunning"
+      ? "past_due"
+      : input.v2Status === "free"
+        ? "cancelled"
+        : input.v2Status;
+
+  const computedGraceUntil =
+    entitlementStatus === "grace"
+      ? input.currentPeriodEnd && Number.isFinite(Date.parse(input.currentPeriodEnd))
+        ? new Date(Date.parse(input.currentPeriodEnd) + GRACE_DAYS * DAY_MS).toISOString()
+        : graceUntil(input.now)
+      : null;
+
+  if (!input.dodoSubscriptionId || input.planCode === "free") {
+    await db
+      .prepare(
+        `UPDATE billing_subscriptions
+         SET provider_status = ?, entitlement_status = ?, cancel_at_period_end = ?,
+             grace_until = ?, updated_at = ?
+         WHERE org_id = ?`,
+      )
+      .bind(
+        providerStatus,
+        entitlementStatus,
+        input.cancelAtPeriodEnd,
+        computedGraceUntil,
+        nowIso,
+        input.orgId,
+      )
+      .run()
+      .catch(() => {});
+    return;
+  }
+
+  let userId: string | null = null;
+  if (input.metadataUserId && isId(input.metadataUserId, "usr")) {
+    const u = await db
+      .prepare(`SELECT id FROM human_users WHERE id = ? LIMIT 1`)
+      .bind(input.metadataUserId)
+      .first<{ id: string }>();
+    userId = u?.id ?? null;
+  }
+  if (!userId) {
+    const orgRow = await db
+      .prepare(`SELECT created_by_user_id FROM organizations WHERE id = ? LIMIT 1`)
+      .bind(input.orgId)
+      .first<{ created_by_user_id: string }>();
+    userId = orgRow?.created_by_user_id ?? null;
+  }
+  if (!userId) return;
+
+  const v1Tier = input.planCode === "pro" ? "pro" : "team";
+  const v1PlanCode = `${v1Tier}_${input.interval}`;
+  const seatCount =
+    v1Tier === "team" ? Math.min(Math.max(1, input.seatQuantity), TEAM_MAX_SEATS) : 1;
+
+  await db
+    .prepare(
+      `INSERT INTO billing_subscriptions (
+         dodo_subscription_id, user_id, org_id, plan_code, provider_status,
+         entitlement_status, current_period_end, created_at, updated_at,
+         seats, product_id, last_event_at, grace_until, cancel_at_period_end
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(dodo_subscription_id) DO UPDATE SET
+         user_id = excluded.user_id,
+         org_id = excluded.org_id,
+         plan_code = excluded.plan_code,
+         provider_status = excluded.provider_status,
+         entitlement_status = excluded.entitlement_status,
+         current_period_end = COALESCE(excluded.current_period_end, billing_subscriptions.current_period_end),
+         updated_at = excluded.updated_at,
+         seats = excluded.seats,
+         product_id = COALESCE(excluded.product_id, billing_subscriptions.product_id),
+         last_event_at = excluded.last_event_at,
+         grace_until = CASE WHEN excluded.entitlement_status = 'grace'
+           THEN COALESCE(excluded.grace_until, billing_subscriptions.grace_until) ELSE NULL END,
+         cancel_at_period_end = excluded.cancel_at_period_end`,
+    )
+    .bind(
+      input.dodoSubscriptionId,
+      userId,
+      input.orgId,
+      v1PlanCode,
+      providerStatus,
+      entitlementStatus,
+      input.currentPeriodEnd,
+      nowIso,
+      nowIso,
+      seatCount,
+      input.productId ?? null,
+      input.eventAt,
+      computedGraceUntil,
+      input.cancelAtPeriodEnd,
+    )
+    .run()
+    .catch(() => {});
+}
+
+async function getRawV2SubscriptionRow(
   db: D1Database,
   orgId: string,
 ): Promise<SubscriptionV2Row | null> {
@@ -864,6 +1106,60 @@ async function getSubscriptionRow(
     .prepare(`SELECT * FROM w7_billing_subscriptions_v2 WHERE org_id = ? LIMIT 1`)
     .bind(orgId)
     .first<SubscriptionV2Row>();
+}
+
+async function getSubscriptionRow(
+  db: D1Database,
+  orgId: string,
+  now = new Date(),
+): Promise<SubscriptionV2Row | null> {
+  const [v2Row, v1Ent] = await Promise.all([
+    getRawV2SubscriptionRow(db, orgId),
+    resolveEntitlement({ DB: db }, orgId, now).catch(() => null),
+  ]);
+  if (!v1Ent || v1Ent.tier === "free" || v1Ent.status === "free") {
+    return v2Row;
+  }
+  if (v2Row && v2Row.dodo_subscription_id && v1Ent.subscription_id === v2Row.dodo_subscription_id) {
+    return v2Row;
+  }
+  const v2Eff = resolveEffectivePlanState(v2Row, now);
+  const v1PlanCode: W7PlanCode = v1Ent.tier;
+  const v1Rank = W7_PLAN_RANK[v1PlanCode];
+  const v2Rank = W7_PLAN_RANK[v2Eff.planCode];
+
+  if (
+    v1Rank > v2Rank ||
+    (v1Rank === v2Rank &&
+      (v1Ent.seats > v2Eff.seatQuantity || (v2Eff.graceActive && v1Ent.status === "active")))
+  ) {
+    const v1Interval: W7BillingInterval = v1Ent.plan_code.endsWith("_yearly")
+      ? "yearly"
+      : "monthly";
+    const graceAnchorPeriodEnd =
+      v1Ent.status === "grace" && v1Ent.grace_until
+        ? new Date(Date.parse(v1Ent.grace_until) - GRACE_DAYS * DAY_MS).toISOString()
+        : (v1Ent.current_period_end ?? v2Row?.current_period_end ?? null);
+    return {
+      org_id: orgId,
+      dodo_subscription_id: v1Ent.subscription_id ?? v2Row?.dodo_subscription_id ?? null,
+      plan_code: v1PlanCode,
+      billing_interval: v1Interval,
+      seat_quantity: v1Ent.seats,
+      status: v1Ent.status === "grace" ? "past_due" : "active",
+      trial_started_at: v2Row?.trial_started_at ?? null,
+      trial_ends_at: v2Row?.trial_ends_at ?? null,
+      paid_started_at: v2Row?.paid_started_at ?? null,
+      refundable_until: v2Row?.refundable_until ?? null,
+      current_period_start: v2Row?.current_period_start ?? null,
+      current_period_end: graceAnchorPeriodEnd,
+      dunning_attempt: v1Ent.status === "grace" ? Math.max(1, v2Row?.dunning_attempt ?? 1) : 0,
+      next_retry_at: v2Row?.next_retry_at ?? null,
+      cancel_at_period_end: v2Row?.cancel_at_period_end ?? 0,
+      updated_at: v2Row?.updated_at ?? now.toISOString(),
+    };
+  }
+  return v2Row;
 }
 
 function defaultFreeSubscription(orgId: string, nowIso: string): SubscriptionV2Row {
@@ -1201,16 +1497,20 @@ export async function evaluateW7ResourceCreation(
 ): Promise<W7EntitlementEvaluation> {
   const normalized = normalizeResource(resource);
   const w7Env = env as W7Env;
-  const sub = await getSubscriptionRow(env.DB, orgId);
-  const effective = resolveEffectivePlanState(sub, options.now ?? new Date());
+  const evalNow = options.now ?? new Date();
+  const flagEnabled = isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED");
 
   if (options.in_flight && normalized === "task" && options.task_id) {
     const flight = await allowInFlightWorkCompletion(env, orgId, options.task_id);
     if (flight.allow) {
+      const currentPlan: W7PlanCode = flagEnabled
+        ? resolveEffectivePlanState(await getSubscriptionRow(env.DB, orgId, evalNow), evalNow)
+            .planCode
+        : (await resolveEntitlement(env, orgId, evalNow)).tier;
       return {
         allow: true,
-        enforced: isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED"),
-        current_plan: effective.planCode,
+        enforced: flagEnabled,
+        current_plan: currentPlan,
         resource: normalized,
         limit: null,
         current_usage: 0,
@@ -1219,16 +1519,20 @@ export async function evaluateW7ResourceCreation(
     }
   }
 
-  if (!isUltraFlagEnabled(env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+  if (!flagEnabled) {
+    const v1 = await resolveEntitlement(env, orgId, evalNow);
     return {
       allow: true,
       enforced: false,
-      current_plan: effective.planCode,
+      current_plan: v1.tier,
       resource: normalized,
       limit: null,
       current_usage: 0,
     };
   }
+
+  const sub = await getSubscriptionRow(env.DB, orgId, evalNow);
+  const effective = resolveEffectivePlanState(sub, evalNow);
 
   if (await isOrgAbuseLocked(env.DB, orgId)) {
     return {
@@ -1309,6 +1613,161 @@ export async function evaluateW7ResourceCreation(
   };
 }
 
+export async function recordServerUsageMeters(
+  env: Env,
+  orgId: string,
+  rawDelta: {
+    period_ym?: string;
+    agent_messages?: number;
+    tasks_completed?: number;
+    runner_minutes?: number;
+    storage_bytes?: number;
+    packs_installed?: number;
+    integrations_active?: number;
+  },
+): Promise<{
+  org_id: string;
+  period_ym: string;
+  meters: UsageMeterRow;
+  overage_enabled: boolean;
+  estimated_cents: number;
+  billed_status: W7BilledStatus;
+  overage_items: ReturnType<typeof computeOveragePreview>["items"];
+  recorded_ledger: OverageLedgerRow[];
+} | null> {
+  if (!isId(orgId, "org")) return null;
+  const parsed = recordMeterSchema.safeParse(rawDelta);
+  if (!parsed.success) return null;
+  const input = parsed.data;
+  const nowIso = new Date().toISOString();
+  const periodYm = input.period_ym ?? nowIso.slice(0, 7);
+
+  const updated = await env.DB.prepare(
+    `INSERT INTO w7_usage_meters (
+       org_id, period_ym, agent_messages, tasks_completed, runner_minutes,
+       storage_bytes, packs_installed, integrations_active, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(org_id, period_ym) DO UPDATE SET
+       agent_messages = w7_usage_meters.agent_messages + excluded.agent_messages,
+       tasks_completed = w7_usage_meters.tasks_completed + excluded.tasks_completed,
+       runner_minutes = w7_usage_meters.runner_minutes + excluded.runner_minutes,
+       storage_bytes = w7_usage_meters.storage_bytes + excluded.storage_bytes,
+       packs_installed = w7_usage_meters.packs_installed + excluded.packs_installed,
+       integrations_active = w7_usage_meters.integrations_active + excluded.integrations_active,
+       updated_at = excluded.updated_at
+     RETURNING *`,
+  )
+    .bind(
+      orgId,
+      periodYm,
+      input.agent_messages,
+      input.tasks_completed,
+      input.runner_minutes,
+      input.storage_bytes,
+      input.packs_installed,
+      input.integrations_active,
+      nowIso,
+    )
+    .first<UsageMeterRow>();
+
+  if (!updated) return null;
+
+  const w7Env = env as W7Env;
+  const [subRow, live] = await Promise.all([
+    getSubscriptionRow(env.DB, orgId),
+    computeLiveAggregates(env.DB, orgId, periodYm),
+  ]);
+  const effective = resolveEffectivePlanState(subRow);
+  const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
+
+  const prevMeter = {
+    agent_messages: Math.max(0, Number(updated.agent_messages) - input.agent_messages),
+    tasks_completed: Math.max(0, Number(updated.tasks_completed) - input.tasks_completed),
+    runner_minutes: Math.max(0, Number(updated.runner_minutes) - input.runner_minutes),
+    storage_bytes: Math.max(0, Number(updated.storage_bytes) - input.storage_bytes),
+    packs_installed: Math.max(0, Number(updated.packs_installed) - input.packs_installed),
+    integrations_active: Math.max(
+      0,
+      Number(updated.integrations_active) - input.integrations_active,
+    ),
+  };
+
+  const prevUsage: Record<W7OverageMetric, number> = {
+    agent_messages: prevMeter.agent_messages,
+    tasks_completed: Math.max(prevMeter.tasks_completed, live.tasks_completed),
+    runner_minutes: prevMeter.runner_minutes,
+    storage_bytes: Math.max(prevMeter.storage_bytes, live.storage_bytes),
+  };
+
+  const nextUsage: Record<W7OverageMetric, number> = {
+    agent_messages: Number(updated.agent_messages),
+    tasks_completed: Math.max(Number(updated.tasks_completed), live.tasks_completed),
+    runner_minutes: Number(updated.runner_minutes),
+    storage_bytes: Math.max(Number(updated.storage_bytes), live.storage_bytes),
+  };
+
+  const overage = computeOveragePreview(w7Env, nextUsage, quotas);
+
+  const recordedLedger: OverageLedgerRow[] = [];
+  if (isOverageEnabled(w7Env)) {
+    for (const metric of OVERAGE_METRICS) {
+      const includedUnits = quotas[metric];
+      const prevTotal = prevUsage[metric];
+      const nextTotal = nextUsage[metric];
+      const deltaOverage = Math.max(0, nextTotal - Math.max(includedUnits, prevTotal));
+      if (deltaOverage > 0) {
+        const unitRateCents = overageRateCentsFor(w7Env, metric);
+        const estimatedCents = estimateOverageMetricCents(w7Env, metric, deltaOverage);
+        const ledgerRow: OverageLedgerRow = {
+          id: `ovg_${randomHex(12)}`,
+          org_id: orgId,
+          period_ym: periodYm,
+          metric,
+          included_units: includedUnits,
+          used_units: nextTotal,
+          overage_units: deltaOverage,
+          unit_rate_cents: unitRateCents,
+          estimated_cents: estimatedCents,
+          billed_status: "recorded_preview",
+          created_at: nowIso,
+        };
+        await env.DB.prepare(
+          `INSERT INTO w7_overage_ledger (
+             id, org_id, period_ym, metric, included_units, used_units,
+             overage_units, unit_rate_cents, estimated_cents, billed_status, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+          .bind(
+            ledgerRow.id,
+            ledgerRow.org_id,
+            ledgerRow.period_ym,
+            ledgerRow.metric,
+            ledgerRow.included_units,
+            ledgerRow.used_units,
+            ledgerRow.overage_units,
+            ledgerRow.unit_rate_cents,
+            ledgerRow.estimated_cents,
+            ledgerRow.billed_status,
+            ledgerRow.created_at,
+          )
+          .run();
+        recordedLedger.push(ledgerRow);
+      }
+    }
+  }
+
+  return {
+    org_id: orgId,
+    period_ym: periodYm,
+    meters: updated,
+    overage_enabled: overage.overage_enabled,
+    estimated_cents: overage.estimated_cents,
+    billed_status: overage.billed_status,
+    overage_items: overage.items,
+    recorded_ledger: recordedLedger,
+  };
+}
+
 export function registerW7MeteringBillingRoutes(
   app: ApiApp,
   options: W7MeteringBillingOptions = {},
@@ -1320,7 +1779,7 @@ export function registerW7MeteringBillingRoutes(
   app.get("/orgs/:orgId/metering", async (c) => {
     const actor = await resolveW7Actor(c, {
       requireHuman: true,
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "guest", "viewer"],
+      allowedHumanRoles: ["owner", "admin", "billing"],
     });
     if (actor instanceof Response) return actor;
 
@@ -1403,11 +1862,27 @@ export function registerW7MeteringBillingRoutes(
   });
 
   app.post("/orgs/:orgId/metering/record", async (c) => {
-    const actor = await resolveW7Actor(c, {
-      allowedHumanRoles: ["owner", "admin"],
-      employeeScopes: ["room.message.send", "task.create"],
-    });
-    if (actor instanceof Response) return actor;
+    const admin = await verifyPlatformAdmin(c);
+    if (!admin) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Metering writes are restricted to internal platform administrators.",
+      );
+    }
+    const orgId = c.req.param("orgId");
+    if (!isId(orgId, "org")) {
+      return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
+    const orgRow = await c.env.DB.prepare(
+      `SELECT id FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(orgId)
+      .first<{ id: string }>();
+    if (!orgRow) {
+      return jsonErr(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
 
     const rawBody = await readJsonBody(c);
     if (!rawBody) {
@@ -1418,136 +1893,12 @@ export function registerW7MeteringBillingRoutes(
       return jsonErr(c, 400, "INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input.");
     }
 
-    const input = parsed.data;
-    const nowIso = new Date().toISOString();
-    const periodYm = input.period_ym ?? nowIso.slice(0, 7);
-
-    const updated = await c.env.DB.prepare(
-      `INSERT INTO w7_usage_meters (
-         org_id, period_ym, agent_messages, tasks_completed, runner_minutes,
-         storage_bytes, packs_installed, integrations_active, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(org_id, period_ym) DO UPDATE SET
-         agent_messages = w7_usage_meters.agent_messages + excluded.agent_messages,
-         tasks_completed = w7_usage_meters.tasks_completed + excluded.tasks_completed,
-         runner_minutes = w7_usage_meters.runner_minutes + excluded.runner_minutes,
-         storage_bytes = w7_usage_meters.storage_bytes + excluded.storage_bytes,
-         packs_installed = w7_usage_meters.packs_installed + excluded.packs_installed,
-         integrations_active = w7_usage_meters.integrations_active + excluded.integrations_active,
-         updated_at = excluded.updated_at
-       RETURNING *`,
-    )
-      .bind(
-        actor.orgId,
-        periodYm,
-        input.agent_messages,
-        input.tasks_completed,
-        input.runner_minutes,
-        input.storage_bytes,
-        input.packs_installed,
-        input.integrations_active,
-        nowIso,
-      )
-      .first<UsageMeterRow>();
-
-    if (!updated) {
+    const recorded = await recordServerUsageMeters(c.env, orgId, parsed.data);
+    if (!recorded) {
       return jsonErr(c, 500, "METERING_WRITE_FAILED", "Could not update usage meters.");
     }
 
-    const w7Env = c.env as W7Env;
-    const [subRow, live] = await Promise.all([
-      getSubscriptionRow(c.env.DB, actor.orgId),
-      computeLiveAggregates(c.env.DB, actor.orgId, periodYm),
-    ]);
-    const effective = resolveEffectivePlanState(subRow);
-    const quotas = effectiveQuotas(w7Env, effective.planCode, effective.seatQuantity);
-
-    const prevMeter = {
-      agent_messages: Math.max(0, Number(updated.agent_messages) - input.agent_messages),
-      tasks_completed: Math.max(0, Number(updated.tasks_completed) - input.tasks_completed),
-      runner_minutes: Math.max(0, Number(updated.runner_minutes) - input.runner_minutes),
-      storage_bytes: Math.max(0, Number(updated.storage_bytes) - input.storage_bytes),
-      packs_installed: Math.max(0, Number(updated.packs_installed) - input.packs_installed),
-      integrations_active: Math.max(
-        0,
-        Number(updated.integrations_active) - input.integrations_active,
-      ),
-    };
-
-    const prevUsage: Record<W7OverageMetric, number> = {
-      agent_messages: prevMeter.agent_messages,
-      tasks_completed: Math.max(prevMeter.tasks_completed, live.tasks_completed),
-      runner_minutes: prevMeter.runner_minutes,
-      storage_bytes: Math.max(prevMeter.storage_bytes, live.storage_bytes),
-    };
-
-    const nextUsage: Record<W7OverageMetric, number> = {
-      agent_messages: Number(updated.agent_messages),
-      tasks_completed: Math.max(Number(updated.tasks_completed), live.tasks_completed),
-      runner_minutes: Number(updated.runner_minutes),
-      storage_bytes: Math.max(Number(updated.storage_bytes), live.storage_bytes),
-    };
-
-    const overage = computeOveragePreview(w7Env, nextUsage, quotas);
-
-    const recordedLedger: OverageLedgerRow[] = [];
-    if (isOverageEnabled(w7Env)) {
-      for (const metric of OVERAGE_METRICS) {
-        const includedUnits = quotas[metric];
-        const prevTotal = prevUsage[metric];
-        const nextTotal = nextUsage[metric];
-        const deltaOverage = Math.max(0, nextTotal - Math.max(includedUnits, prevTotal));
-        if (deltaOverage > 0) {
-          const unitRateCents = overageRateCentsFor(w7Env, metric);
-          const estimatedCents = estimateOverageMetricCents(w7Env, metric, deltaOverage);
-          const ledgerRow: OverageLedgerRow = {
-            id: `ovg_${randomHex(12)}`,
-            org_id: actor.orgId,
-            period_ym: periodYm,
-            metric,
-            included_units: includedUnits,
-            used_units: nextTotal,
-            overage_units: deltaOverage,
-            unit_rate_cents: unitRateCents,
-            estimated_cents: estimatedCents,
-            billed_status: "recorded_preview",
-            created_at: nowIso,
-          };
-          await c.env.DB.prepare(
-            `INSERT INTO w7_overage_ledger (
-               id, org_id, period_ym, metric, included_units, used_units,
-               overage_units, unit_rate_cents, estimated_cents, billed_status, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-            .bind(
-              ledgerRow.id,
-              ledgerRow.org_id,
-              ledgerRow.period_ym,
-              ledgerRow.metric,
-              ledgerRow.included_units,
-              ledgerRow.used_units,
-              ledgerRow.overage_units,
-              ledgerRow.unit_rate_cents,
-              ledgerRow.estimated_cents,
-              ledgerRow.billed_status,
-              ledgerRow.created_at,
-            )
-            .run();
-          recordedLedger.push(ledgerRow);
-        }
-      }
-    }
-
-    return c.json({
-      org_id: actor.orgId,
-      period_ym: periodYm,
-      meters: updated,
-      overage_enabled: overage.overage_enabled,
-      estimated_cents: overage.estimated_cents,
-      billed_status: overage.billed_status,
-      overage_items: overage.items,
-      recorded_ledger: recordedLedger,
-    });
+    return c.json(recorded);
   });
 
   // ------------------------------------------------------------------ W7-2 Billing Lifecycle v2
@@ -1581,7 +1932,7 @@ export function registerW7MeteringBillingRoutes(
     ]);
 
     const subscription = subRow ?? defaultFreeSubscription(actor.orgId, nowIso);
-    const invoices = invoicesRes.results ?? [];
+    const invoices = (invoicesRes.results ?? []).map(normalizeInvoiceRow);
     const effective = resolveEffectivePlanState(subRow, now);
     const activeSpec = getPlanSpec(w7Env, effective.planCode);
     const extendedEnabled = isExtendedPlansEnabled(c.env);
@@ -1591,7 +1942,9 @@ export function registerW7MeteringBillingRoutes(
 
     const refundDeadlineMs = effectiveRefundDeadlineMs(subscription);
     const hasUnrefundedPaidInvoice = invoices.some((inv) => {
-      if (inv.status !== "paid" || inv.amount_cents <= inv.refunded_cents) return false;
+      if (inv.status !== "paid" || inv.amount_cents <= inv.refunded_cents || !inv.dodo_invoice_id) {
+        return false;
+      }
       const invDeadlineMs = effectiveRefundDeadlineMs(subscription, inv);
       return invDeadlineMs !== null && now.getTime() <= invDeadlineMs;
     });
@@ -1664,19 +2017,25 @@ export function registerW7MeteringBillingRoutes(
       return jsonErr(c, 400, "INVALID_SEATS", "Pro plan supports 1 seat.");
     }
 
-    const existing = await getSubscriptionRow(c.env.DB, actor.orgId);
-    const priorInv = await c.env.DB.prepare(
-      `SELECT id FROM w7_billing_invoices
-       WHERE org_id = ? AND (status IN ('trialing', 'paid', 'refunded') OR refunded_cents > 0)
-       LIMIT 1`,
-    )
-      .bind(actor.orgId)
-      .first<{ id: string }>();
+    const [existing, priorInv, priorV1] = await Promise.all([
+      getRawV2SubscriptionRow(c.env.DB, actor.orgId),
+      c.env.DB.prepare(
+        `SELECT id FROM w7_billing_invoices
+         WHERE org_id = ? AND (status IN ('trialing', 'paid', 'refunded') OR refunded_cents > 0)
+         LIMIT 1`,
+      )
+        .bind(actor.orgId)
+        .first<{ id: string }>(),
+      c.env.DB.prepare(`SELECT 1 AS ok FROM billing_subscriptions WHERE org_id = ? LIMIT 1`)
+        .bind(actor.orgId)
+        .first<{ ok: number }>(),
+    ]);
     if (
       existing?.trial_started_at ||
       existing?.status === "trialing" ||
       existing?.paid_started_at ||
-      priorInv
+      priorInv ||
+      priorV1
     ) {
       return jsonErr(c, 409, "TRIAL_ALREADY_USED", "Free trial has already been used.");
     }
@@ -1762,7 +2121,9 @@ export function registerW7MeteringBillingRoutes(
       }
     };
 
-    let synced: { dodo_subscription_id?: string; dodo_invoice_id?: string } | undefined;
+    let synced:
+      | { dodo_subscription_id?: string; dodo_invoice_id?: string; checkout_url?: string }
+      | undefined;
     if (activeDodoClient?.syncSubscription) {
       try {
         synced = await activeDodoClient.syncSubscription({
@@ -1800,27 +2161,26 @@ export function registerW7MeteringBillingRoutes(
 
     const finalSubId: string | null = synced?.dodo_subscription_id ?? null;
     const invoiceId = `inv_${randomHex(12)}`;
-    const dodoInvoiceId = synced?.dodo_invoice_id ?? `dinv_${randomHex(12)}`;
+    const dodoInvoiceId =
+      synced?.dodo_invoice_id && !synced.dodo_invoice_id.startsWith("dinv_")
+        ? synced.dodo_invoice_id
+        : null;
 
-    await c.env.DB.prepare(
-      `INSERT INTO w7_billing_invoices (
-         id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
-         amount_cents, currency, status, reason, trial_ends_at, refundable_until,
-         refunded_cents, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 0, 'USD', 'trialing', 'trial_started', ?, NULL, 0, ?, ?)`,
-    )
-      .bind(
-        invoiceId,
-        actor.orgId,
-        dodoInvoiceId,
-        planCode,
-        interval,
-        seatQuantity,
-        trialEndsAt,
-        nowIso,
-        nowIso,
-      )
-      .run();
+    await insertW7BillingInvoice(c.env.DB, {
+      id: invoiceId,
+      org_id: actor.orgId,
+      dodo_invoice_id: dodoInvoiceId,
+      plan_code: planCode,
+      billing_interval: interval,
+      seat_quantity: seatQuantity,
+      amount_cents: 0,
+      status: "trialing",
+      reason: "trial_started",
+      trial_ends_at: trialEndsAt,
+      refundable_until: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: actor.orgId,
@@ -1833,14 +2193,21 @@ export function registerW7MeteringBillingRoutes(
       metadata: { plan_code: planCode, billing_interval: interval, seat_quantity: seatQuantity },
     });
 
-    const [subscription, invoice] = await Promise.all([
-      getSubscriptionRow(c.env.DB, actor.orgId),
+    const [subscription, rawInvoice] = await Promise.all([
+      getRawV2SubscriptionRow(c.env.DB, actor.orgId),
       c.env.DB.prepare(`SELECT * FROM w7_billing_invoices WHERE id = ?`)
         .bind(invoiceId)
         .first<InvoiceRow>(),
     ]);
 
-    return c.json({ subscription, invoice, trial_ends_at: trialEndsAt }, 201);
+    return c.json(
+      {
+        subscription,
+        invoice: rawInvoice ? normalizeInvoiceRow(rawInvoice) : null,
+        trial_ends_at: trialEndsAt,
+      },
+      201,
+    );
   });
 
   app.post("/orgs/:orgId/billing/v2/subscription", async (c) => {
@@ -1867,7 +2234,7 @@ export function registerW7MeteringBillingRoutes(
     }
 
     const w7Env = c.env as W7Env;
-    const existing = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const existing = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
     const interval: W7BillingInterval =
       parsed.data.billing_interval ?? existing?.billing_interval ?? "monthly";
 
@@ -1886,29 +2253,8 @@ export function registerW7MeteringBillingRoutes(
     const amountCents = computePlanAmountCents(w7Env, planCode, interval, seatQuantity);
     const now = new Date();
     const nowIso = now.toISOString();
-    const periodEnd = new Date(
-      now.getTime() + (interval === "yearly" ? 365 : 30) * DAY_MS,
-    ).toISOString();
+    const dodoHost = dodoApiBase(w7Env) ?? DODO_API_BASES.test;
 
-    const hasPriorRefund =
-      existing?.status === "refunded" || (await hasOrgPriorRefund(c.env.DB, actor.orgId));
-    const isFirstEverPaidConversion =
-      amountCents > 0 && !existing?.paid_started_at && !hasPriorRefund;
-
-    const paidStartedAt =
-      amountCents > 0 ? (existing?.paid_started_at ?? nowIso) : (existing?.paid_started_at ?? null);
-    const refundableUntil =
-      amountCents > 0
-        ? hasPriorRefund
-          ? null
-          : isFirstEverPaidConversion
-            ? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString()
-            : (existing?.refundable_until ?? null)
-        : hasPriorRefund
-          ? null
-          : (existing?.refundable_until ?? null);
-
-    const nextStatus: W7SubscriptionStatus = planCode === "free" ? "free" : "active";
     const hasActiveUpstreamSub = Boolean(
       isRealUpstreamDodoSubId(existing?.dodo_subscription_id) &&
       (existing?.status === "active" ||
@@ -1919,163 +2265,204 @@ export function registerW7MeteringBillingRoutes(
     const activeDodoClient =
       options.dodoClient ?? createHttpDodoClient(w7Env, options.fetcher ?? fetch);
 
-    let synced: { dodo_subscription_id?: string; dodo_invoice_id?: string } | undefined;
-    if (amountCents > 0) {
-      if (!activeDodoClient?.syncSubscription) {
-        return jsonErr(
-          c,
-          503,
-          "DODO_PROVIDER_UNCONFIGURED",
-          "Paid subscription provider is not configured.",
-        );
-      }
-      try {
-        synced = await activeDodoClient.syncSubscription({
-          orgId: actor.orgId,
-          planCode,
-          billingInterval: interval,
-          seatQuantity,
-          amountCents,
-          action,
-          dodoSubscriptionId: upstreamSubId,
-        });
-        if (synced?.dodo_subscription_id) {
-          const conflict = await c.env.DB.prepare(
-            `SELECT org_id FROM w7_billing_subscriptions_v2 WHERE dodo_subscription_id = ? AND org_id != ? LIMIT 1`,
-          )
-            .bind(synced.dodo_subscription_id, actor.orgId)
-            .first<{ org_id: string }>();
-          if (conflict) {
-            throw new DodoUpstreamError(502, "Dodo returned a conflicting subscription_id.");
+    if (planCode === "free") {
+      if (
+        isRealUpstreamDodoSubId(existing?.dodo_subscription_id) &&
+        existing?.status !== "cancelled" &&
+        existing?.status !== "refunded" &&
+        existing?.status !== "free" &&
+        activeDodoClient?.cancelSubscription
+      ) {
+        try {
+          await activeDodoClient.cancelSubscription({
+            orgId: actor.orgId,
+            dodoSubscriptionId: existing.dodo_subscription_id,
+            immediate: true,
+          });
+        } catch (err) {
+          if (err instanceof DodoUpstreamError) {
+            return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
           }
+          throw err;
         }
-      } catch (err) {
-        if (err instanceof DodoUpstreamError) {
-          return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
-        }
-        throw err;
       }
-    } else if (
-      isRealUpstreamDodoSubId(existing?.dodo_subscription_id) &&
-      existing?.status !== "cancelled" &&
-      existing?.status !== "refunded" &&
-      existing?.status !== "free" &&
-      activeDodoClient?.cancelSubscription
-    ) {
-      try {
-        await activeDodoClient.cancelSubscription({
-          orgId: actor.orgId,
-          dodoSubscriptionId: existing.dodo_subscription_id,
-          immediate: true,
-        });
-      } catch (err) {
-        if (err instanceof DodoUpstreamError) {
-          return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
-        }
-        throw err;
-      }
-    }
-    const finalSubId: string | null =
-      planCode === "free"
-        ? null
-        : (synced?.dodo_subscription_id ??
-          upstreamSubId ??
-          (activeDodoClient ? null : `sub_local_${randomHex(12)}`));
-    const invoiceId = `inv_${randomHex(12)}`;
-    const dodoInvoiceId = synced?.dodo_invoice_id ?? `dinv_${randomHex(12)}`;
 
-    const stmts: D1PreparedStatement[] = [
-      c.env.DB.prepare(
+      const hasPriorRefund =
+        existing?.status === "refunded" || (await hasOrgPriorRefund(c.env.DB, actor.orgId));
+      const refundableUntil = hasPriorRefund ? null : (existing?.refundable_until ?? null);
+
+      await c.env.DB.prepare(
         `INSERT INTO w7_billing_subscriptions_v2 (
            org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status,
            trial_started_at, trial_ends_at, paid_started_at, refundable_until,
            current_period_start, current_period_end, dunning_attempt, next_retry_at,
            cancel_at_period_end, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?)
+         ) VALUES (?, NULL, 'free', ?, 1, 'free', ?, ?, ?, ?, NULL, NULL, 0, NULL, 0, ?)
          ON CONFLICT(org_id) DO UPDATE SET
-           dodo_subscription_id = excluded.dodo_subscription_id,
-           plan_code = excluded.plan_code,
+           dodo_subscription_id = NULL,
+           plan_code = 'free',
            billing_interval = excluded.billing_interval,
-           seat_quantity = excluded.seat_quantity,
-           status = excluded.status,
-           paid_started_at = excluded.paid_started_at,
+           seat_quantity = 1,
+           status = 'free',
            refundable_until = excluded.refundable_until,
-           current_period_start = excluded.current_period_start,
-           current_period_end = excluded.current_period_end,
+           current_period_start = NULL,
+           current_period_end = NULL,
            dunning_attempt = 0,
            next_retry_at = NULL,
            cancel_at_period_end = 0,
            updated_at = excluded.updated_at`,
-      ).bind(
-        actor.orgId,
-        finalSubId,
-        planCode,
+      )
+        .bind(
+          actor.orgId,
+          interval,
+          existing?.trial_started_at ?? null,
+          existing?.trial_ends_at ?? null,
+          existing?.paid_started_at ?? null,
+          refundableUntil,
+          nowIso,
+        )
+        .run();
+
+      await syncV1BillingSubscriptionFromV2(c.env.DB, {
+        orgId: actor.orgId,
+        dodoSubscriptionId: null,
+        planCode: "free",
         interval,
-        seatQuantity,
-        nextStatus,
-        existing?.trial_started_at ?? null,
-        existing?.trial_ends_at ?? null,
-        paidStartedAt,
-        refundableUntil,
-        nowIso,
-        periodEnd,
-        nowIso,
-      ),
-      c.env.DB.prepare(
-        `INSERT INTO w7_billing_invoices (
-           id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
-           amount_cents, currency, status, reason, trial_ends_at, refundable_until,
-           refunded_cents, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, 0, ?, ?)`,
-      ).bind(
-        invoiceId,
-        actor.orgId,
-        dodoInvoiceId,
+        seatQuantity: 1,
+        v2Status: "free",
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: 0,
+        eventAt: nowIso,
+        now,
+      });
+
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: actor.orgId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        category: "billing.event",
+        action: `billing.v2.${action}`,
+        targetType: "subscription",
+        targetId: actor.orgId,
+        metadata: {
+          plan_code: "free",
+          billing_interval: interval,
+          seat_quantity: 1,
+          amount_cents: 0,
+        },
+      });
+
+      const subscription = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
+      return c.json({
+        status: "free",
+        checkout_url: null,
+        subscription: subscription ?? defaultFreeSubscription(actor.orgId, nowIso),
+        invoice: null,
+        amount_cents: 0,
+        currency: "USD",
+        dodo_host: dodoHost,
+      });
+    }
+
+    if (!activeDodoClient?.syncSubscription) {
+      return jsonErr(
+        c,
+        503,
+        "DODO_PROVIDER_UNCONFIGURED",
+        "Paid subscription provider is not configured.",
+      );
+    }
+
+    let synced:
+      | { dodo_subscription_id?: string; dodo_invoice_id?: string; checkout_url?: string }
+      | undefined;
+    try {
+      synced = await activeDodoClient.syncSubscription({
+        orgId: actor.orgId,
         planCode,
-        interval,
+        billingInterval: interval,
         seatQuantity,
         amountCents,
-        planCode === "free" ? "cancelled" : "paid",
         action,
-        existing?.trial_ends_at ?? null,
-        refundableUntil,
-        nowIso,
-        nowIso,
-      ),
-    ];
+        dodoSubscriptionId: upstreamSubId,
+      });
+      if (synced?.dodo_subscription_id) {
+        const [conflictV2, conflictV1] = await Promise.all([
+          c.env.DB.prepare(
+            `SELECT org_id FROM w7_billing_subscriptions_v2 WHERE dodo_subscription_id = ? AND org_id != ? LIMIT 1`,
+          )
+            .bind(synced.dodo_subscription_id, actor.orgId)
+            .first<{ org_id: string }>(),
+          c.env.DB.prepare(
+            `SELECT org_id FROM billing_subscriptions WHERE dodo_subscription_id = ? AND org_id IS NOT NULL AND org_id != ? LIMIT 1`,
+          )
+            .bind(synced.dodo_subscription_id, actor.orgId)
+            .first<{ org_id: string }>(),
+        ]);
+        if (conflictV2 || conflictV1) {
+          throw new DodoUpstreamError(502, "Dodo returned a conflicting subscription_id.");
+        }
+      }
+    } catch (err) {
+      if (err instanceof DodoUpstreamError) {
+        return jsonErr(c, 502, "DODO_UPSTREAM_ERROR", err.message);
+      }
+      throw err;
+    }
 
-    await c.env.DB.batch(stmts);
+    const pendingSubId: string | null = synced?.dodo_subscription_id ?? upstreamSubId ?? null;
+    if (!hasActiveUpstreamSub && pendingSubId) {
+      await c.env.DB.prepare(
+        `INSERT INTO w7_billing_subscriptions_v2 (
+           org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status,
+           trial_started_at, trial_ends_at, paid_started_at, refundable_until,
+           current_period_start, current_period_end, dunning_attempt, next_retry_at,
+           cancel_at_period_end, updated_at
+         ) VALUES (?, ?, 'free', ?, 1, 'free', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, ?)
+         ON CONFLICT(org_id) DO UPDATE SET
+           dodo_subscription_id = excluded.dodo_subscription_id,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(actor.orgId, pendingSubId, interval, nowIso)
+        .run();
+    }
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: actor.orgId,
       actorType: actor.actorType,
       actorId: actor.actorId,
       category: "billing.event",
-      action: `billing.v2.${action}`,
+      action: `billing.v2.${action}.pending`,
       targetType: "subscription",
-      targetId: finalSubId ?? actor.orgId,
+      targetId: pendingSubId ?? actor.orgId,
       metadata: {
-        plan_code: planCode,
-        billing_interval: interval,
-        seat_quantity: seatQuantity,
+        pending_plan_code: planCode,
+        pending_billing_interval: interval,
+        pending_seat_quantity: seatQuantity,
         amount_cents: amountCents,
       },
     });
 
-    const [subscription, invoice] = await Promise.all([
-      getSubscriptionRow(c.env.DB, actor.orgId),
-      c.env.DB.prepare(`SELECT * FROM w7_billing_invoices WHERE id = ?`)
-        .bind(invoiceId)
-        .first<InvoiceRow>(),
-    ]);
+    const subscription =
+      (await getRawV2SubscriptionRow(c.env.DB, actor.orgId)) ??
+      defaultFreeSubscription(actor.orgId, nowIso);
 
-    return c.json({
-      subscription,
-      invoice,
-      amount_cents: amountCents,
-      currency: "USD",
-      dodo_host: dodoApiBase(w7Env) ?? DODO_API_BASES.test,
-    });
+    return c.json(
+      {
+        status: "pending",
+        checkout_url: synced?.checkout_url ?? null,
+        dodo_subscription_id: pendingSubId,
+        pending_plan_code: planCode,
+        pending_billing_interval: interval,
+        pending_seat_quantity: seatQuantity,
+        subscription,
+        invoice: null,
+        amount_cents: amountCents,
+        currency: "USD",
+        dodo_host: dodoHost,
+      },
+      202,
+    );
   });
 
   app.post("/orgs/:orgId/billing/v2/cancel", async (c) => {
@@ -2092,7 +2479,7 @@ export function registerW7MeteringBillingRoutes(
       return jsonErr(c, 400, "INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input.");
     }
 
-    const existing = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const existing = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
     if (!existing || existing.status === "free") {
       return jsonErr(c, 404, "NO_SUBSCRIPTION", "No active subscription to cancel.");
     }
@@ -2141,6 +2528,19 @@ export function registerW7MeteringBillingRoutes(
       .bind(cancelAtEnd ? existing.status : "cancelled", cancelAtEnd ? 1 : 0, nowIso, actor.orgId)
       .run();
 
+    await syncV1BillingSubscriptionFromV2(c.env.DB, {
+      orgId: actor.orgId,
+      dodoSubscriptionId: null,
+      planCode: existing.plan_code,
+      interval: existing.billing_interval,
+      seatQuantity: existing.seat_quantity,
+      v2Status: cancelAtEnd ? existing.status : "cancelled",
+      currentPeriodEnd: existing.current_period_end,
+      cancelAtPeriodEnd: cancelAtEnd ? 1 : 0,
+      eventAt: nowIso,
+      now: new Date(nowIso),
+    });
+
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: actor.orgId,
       actorType: actor.actorType,
@@ -2152,7 +2552,7 @@ export function registerW7MeteringBillingRoutes(
       metadata: { reason: parsed.data.reason ?? null },
     });
 
-    const subscription = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const subscription = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
     return c.json({ ok: true, subscription });
   });
 
@@ -2170,7 +2570,7 @@ export function registerW7MeteringBillingRoutes(
       return jsonErr(c, 400, "INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input.");
     }
 
-    const subscription = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const subscription = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
     if (!subscription) {
       return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No subscription found.");
     }
@@ -2179,11 +2579,12 @@ export function registerW7MeteringBillingRoutes(
     let targetInvoices: InvoiceRow[];
 
     if (parsed.data.invoice_id) {
-      const invoice = await c.env.DB.prepare(
+      const rawInvoice = await c.env.DB.prepare(
         `SELECT * FROM w7_billing_invoices WHERE id = ? AND org_id = ? LIMIT 1`,
       )
         .bind(parsed.data.invoice_id, actor.orgId)
         .first<InvoiceRow>();
+      const invoice = rawInvoice ? normalizeInvoiceRow(rawInvoice) : null;
       if (!invoice) {
         return jsonErr(c, 404, "NO_REFUNDABLE_INVOICE", "No paid invoice eligible for refund.");
       }
@@ -2205,6 +2606,14 @@ export function registerW7MeteringBillingRoutes(
           "The 14-day 100% refund window has expired.",
         );
       }
+      if (!invoice.dodo_invoice_id) {
+        return jsonErr(
+          c,
+          409,
+          "MISSING_PROVIDER_PAYMENT_ID",
+          "Invoice cannot be refunded automatically because upstream payment ID is missing.",
+        );
+      }
       targetInvoices = [invoice];
     } else {
       const paidRes = await c.env.DB.prepare(
@@ -2214,7 +2623,7 @@ export function registerW7MeteringBillingRoutes(
       )
         .bind(actor.orgId)
         .all<InvoiceRow>();
-      const paidInvoices = paidRes.results ?? [];
+      const paidInvoices = (paidRes.results ?? []).map(normalizeInvoiceRow);
       if (paidInvoices.length === 0) {
         if (subscription.status === "refunded") {
           return jsonErr(c, 409, "ALREADY_REFUNDED", "Subscription has already been refunded.");
@@ -2231,6 +2640,14 @@ export function registerW7MeteringBillingRoutes(
           409,
           "REFUND_WINDOW_EXPIRED",
           "The 14-day 100% refund window has expired.",
+        );
+      }
+      if (withinWindow.some((inv) => !inv.dodo_invoice_id)) {
+        return jsonErr(
+          c,
+          409,
+          "MISSING_PROVIDER_PAYMENT_ID",
+          "Invoice cannot be refunded automatically because upstream payment ID is missing.",
         );
       }
       targetInvoices = withinWindow;
@@ -2272,7 +2689,7 @@ export function registerW7MeteringBillingRoutes(
         await activeDodoClient.refundPayment({
           orgId: actor.orgId,
           dodoSubscriptionId: subscription.dodo_subscription_id,
-          dodoInvoiceId: inv.dodo_invoice_id,
+          dodoInvoiceId: inv.dodo_invoice_id!,
           amountCents: amountToRefund,
         });
         completedIds.add(inv.id);
@@ -2324,6 +2741,19 @@ export function registerW7MeteringBillingRoutes(
       .bind(nowIso, actor.orgId)
       .run();
 
+    await syncV1BillingSubscriptionFromV2(c.env.DB, {
+      orgId: actor.orgId,
+      dodoSubscriptionId: null,
+      planCode: subscription.plan_code,
+      interval: subscription.billing_interval,
+      seatQuantity: subscription.seat_quantity,
+      v2Status: "refunded",
+      currentPeriodEnd: subscription.current_period_end,
+      cancelAtPeriodEnd: 0,
+      eventAt: nowIso,
+      now,
+    });
+
     const primaryInvoice = claimedInvoices[0]!;
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: actor.orgId,
@@ -2341,13 +2771,13 @@ export function registerW7MeteringBillingRoutes(
       },
     });
 
-    const updatedSub = await getSubscriptionRow(c.env.DB, actor.orgId);
+    const updatedSub = await getRawV2SubscriptionRow(c.env.DB, actor.orgId);
     const updatedInvoices: InvoiceRow[] = [];
     for (const inv of claimedInvoices) {
       const row = await c.env.DB.prepare(`SELECT * FROM w7_billing_invoices WHERE id = ?`)
         .bind(inv.id)
         .first<InvoiceRow>();
-      if (row) updatedInvoices.push(row);
+      if (row) updatedInvoices.push(normalizeInvoiceRow(row));
     }
 
     return c.json({
@@ -2419,11 +2849,19 @@ export function registerW7MeteringBillingRoutes(
           : null;
 
     if (dodoSubId) {
-      const subByDodo = await c.env.DB.prepare(
-        `SELECT org_id FROM w7_billing_subscriptions_v2 WHERE dodo_subscription_id = ? LIMIT 1`,
-      )
-        .bind(dodoSubId)
-        .first<{ org_id: string }>();
+      const [subByDodoV2, subByDodoV1] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT org_id FROM w7_billing_subscriptions_v2 WHERE dodo_subscription_id = ? LIMIT 1`,
+        )
+          .bind(dodoSubId)
+          .first<{ org_id: string }>(),
+        c.env.DB.prepare(
+          `SELECT org_id FROM billing_subscriptions WHERE dodo_subscription_id = ? AND org_id IS NOT NULL LIMIT 1`,
+        )
+          .bind(dodoSubId)
+          .first<{ org_id: string }>(),
+      ]);
+      const subByDodo = subByDodoV2 ?? subByDodoV1;
       if (subByDodo) {
         if (orgId && subByDodo.org_id !== orgId) {
           return jsonErr(
@@ -2454,16 +2892,44 @@ export function registerW7MeteringBillingRoutes(
     const nowIso = now.toISOString();
 
     const claimed = await c.env.DB.prepare(
-      `INSERT INTO w7_dodo_webhook_events (event_id, org_id, event_type, payload_hash, processed_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(event_id) DO NOTHING`,
+      `INSERT INTO billing_webhook_events (dodo_event_id, event_type, payload_sha256, received_at, status)
+       VALUES (?, ?, ?, ?, 'received')
+       ON CONFLICT(dodo_event_id) DO UPDATE SET
+         event_type = excluded.event_type,
+         payload_sha256 = excluded.payload_sha256,
+         received_at = excluded.received_at,
+         status = 'received',
+         error_code = NULL
+       WHERE billing_webhook_events.status = 'failed'`,
     )
-      .bind(eventId, orgId, eventType, payloadHash, nowIso)
+      .bind(eventId, eventType, payloadHash, nowIso)
       .run();
 
     if ((claimed.meta.changes ?? 0) === 0) {
       return c.json({ ok: true, duplicate: true });
     }
+
+    const recordSharedWebhookStatus = async (
+      status: "processed" | "failed",
+      errorCode: string | null,
+    ) => {
+      const settledAt = new Date().toISOString();
+      await c.env.DB.prepare(
+        `UPDATE billing_webhook_events
+         SET event_type = ?, payload_sha256 = ?, processed_at = ?, status = ?, error_code = ?
+         WHERE dodo_event_id = ?`,
+      )
+        .bind(
+          eventType,
+          payloadHash,
+          status === "processed" ? settledAt : null,
+          status,
+          errorCode,
+          eventId,
+        )
+        .run()
+        .catch(() => {});
+    };
 
     try {
       const outcome = await processW7WebhookEvent(
@@ -2480,12 +2946,20 @@ export function registerW7MeteringBillingRoutes(
         now,
       );
       if (outcome.rejected) {
-        await c.env.DB.prepare(`DELETE FROM w7_dodo_webhook_events WHERE event_id = ?`)
-          .bind(eventId)
-          .run()
-          .catch(() => {});
+        await recordSharedWebhookStatus("failed", outcome.code);
         return jsonErr(c, outcome.status, outcome.code, outcome.message);
       }
+      await Promise.all([
+        recordSharedWebhookStatus("processed", null),
+        c.env.DB.prepare(
+          `INSERT INTO w7_dodo_webhook_events (event_id, org_id, event_type, payload_hash, processed_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(event_id) DO NOTHING`,
+        )
+          .bind(eventId, orgId, eventType, payloadHash, nowIso)
+          .run()
+          .catch(() => {}),
+      ]);
       await recordSensitiveAuditIfEnabled(c.env, {
         orgId,
         actorType: "system",
@@ -2498,10 +2972,7 @@ export function registerW7MeteringBillingRoutes(
       });
       return c.json({ ok: true, event_type: eventType, ...outcome.body });
     } catch (error) {
-      await c.env.DB.prepare(`DELETE FROM w7_dodo_webhook_events WHERE event_id = ?`)
-        .bind(eventId)
-        .run()
-        .catch(() => {});
+      await recordSharedWebhookStatus("failed", "PROCESSING_ERROR");
       throw error;
     }
   });
@@ -2513,7 +2984,7 @@ export function registerW7MeteringBillingRoutes(
   app.get("/orgs/:orgId/entitlements/v2", async (c) => {
     const actor = await resolveW7Actor(c, {
       requireHuman: true,
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "guest", "viewer"],
+      allowedHumanRoles: ["owner", "admin", "billing"],
     });
     if (actor instanceof Response) return actor;
 
@@ -2565,8 +3036,8 @@ export function registerW7MeteringBillingRoutes(
 
   app.post("/orgs/:orgId/entitlements/v2/check", async (c) => {
     const actor = await resolveW7Actor(c, {
-      allowedHumanRoles: ["owner", "admin", "member", "billing", "guest", "viewer"],
-      employeeScopes: ["task.create", "room.message.send", "room.read"],
+      requireHuman: true,
+      allowedHumanRoles: ["owner", "admin", "billing"],
     });
     if (actor instanceof Response) return actor;
 
@@ -2764,8 +3235,15 @@ async function processW7WebhookEvent(
   | { rejected: true; status: 403 | 422; code: string; message: string }
   | { rejected: false; body: Record<string, unknown>; audit: Record<string, unknown> }
 > {
-  const existing = await getSubscriptionRow(env.DB, orgId);
+  const existing = await getRawV2SubscriptionRow(env.DB, orgId);
   const nowIso = now.toISOString();
+  const eventAt =
+    typeof event.timestamp === "string" && Number.isFinite(Date.parse(event.timestamp))
+      ? new Date(Date.parse(event.timestamp)).toISOString()
+      : /^\d{1,12}$/.test(headerTimestamp)
+        ? new Date(Number(headerTimestamp) * 1000).toISOString()
+        : nowIso;
+  const metadataUserId = typeof metadata.user_id === "string" ? metadata.user_id : null;
 
   const hasLockedUpstreamSub =
     existing?.status === "active" ||
@@ -2809,65 +3287,59 @@ async function processW7WebhookEvent(
     eventType === "subscription.renewed" ||
     eventType === "subscription.plan_changed"
   ) {
-    const rawClaimedPlan = metadata.plan_code ?? data.plan_code;
-    const rawClaimedInterval = metadata.billing_interval ?? data.billing_interval;
-    const claimedPlanCode = parsePlanCode(rawClaimedPlan);
-    const claimedInterval = parseInterval(rawClaimedPlan, rawClaimedInterval);
-
     const incomingProductId =
       typeof data.product_id === "string" && data.product_id.trim() ? data.product_id.trim() : null;
     const mappedProduct = incomingProductId
       ? w7PlanIntervalForProduct(w7Env, incomingProductId)
       : null;
 
-    let planCode: W7PlanCode;
-    let interval: W7BillingInterval;
-
-    if (mappedProduct) {
-      if (
-        (claimedPlanCode !== null && claimedPlanCode !== mappedProduct.planCode) ||
-        (claimedInterval !== null && claimedInterval !== mappedProduct.interval)
-      ) {
-        return {
-          rejected: true,
-          status: 422,
-          code: "PRODUCT_PLAN_MISMATCH",
-          message: "Webhook product_id conflicts with payload plan_code or billing_interval.",
-        };
-      }
-      planCode = mappedProduct.planCode;
-      interval = mappedProduct.interval;
-      if (mappedProduct.code !== `${planCode}_${interval}`) {
-        return {
-          rejected: true,
-          status: 422,
-          code: "PRODUCT_PLAN_MISMATCH",
-          message: "Webhook product_id does not match plan and billing interval.",
-        };
-      }
-    } else {
-      planCode = claimedPlanCode ?? existing?.plan_code ?? "pro";
-      interval = claimedInterval ?? existing?.billing_interval ?? "monthly";
-      if (incomingProductId) {
-        const expectedProd =
-          planCode !== "free" ? w7DodoProductId(w7Env, planCode, interval) : null;
-        if (expectedProd && incomingProductId !== expectedProd) {
-          return {
-            rejected: true,
-            status: 422,
-            code: "PLAN_PRODUCT_MISMATCH",
-            message: "Webhook product_id does not match the claimed plan.",
-          };
-        }
-      }
+    if (!mappedProduct) {
+      console.warn(
+        JSON.stringify({
+          event: "billing.v2.webhook_unmapped_product",
+          org_id: orgId,
+          event_id: eventId,
+          event_type: eventType,
+          product_id: incomingProductId,
+        }),
+      );
+      return {
+        rejected: false,
+        body: { ignored: true, reason: "UNMAPPED_PRODUCT" },
+        audit: { ignored: true, reason: "UNMAPPED_PRODUCT", product_id: incomingProductId },
+      };
     }
 
-    if (planCode === "free") {
+    const rawClaimedPlan = metadata.plan_code ?? data.plan_code;
+    const rawClaimedInterval = metadata.billing_interval ?? data.billing_interval;
+    const claimedPlanCode = parsePlanCode(rawClaimedPlan);
+    const claimedInterval = parseInterval(rawClaimedPlan, rawClaimedInterval);
+
+    const isExistingSubscriptionDrift = Boolean(
+      eventType === "subscription.plan_changed" ||
+      (dodoSubId && existing?.dodo_subscription_id === dodoSubId && hasLockedUpstreamSub),
+    );
+    if (
+      !isExistingSubscriptionDrift &&
+      ((claimedPlanCode !== null && claimedPlanCode !== mappedProduct.planCode) ||
+        (claimedInterval !== null && claimedInterval !== mappedProduct.interval))
+    ) {
       return {
         rejected: true,
         status: 422,
-        code: "INVALID_PAID_PLAN",
-        message: "Free plan cannot be activated as a paid subscription.",
+        code: "PRODUCT_PLAN_MISMATCH",
+        message: "Webhook product_id conflicts with payload plan_code or billing_interval.",
+      };
+    }
+
+    const planCode = mappedProduct.planCode;
+    const interval = mappedProduct.interval;
+    if (mappedProduct.code !== `${planCode}_${interval}`) {
+      return {
+        rejected: true,
+        status: 422,
+        code: "PRODUCT_PLAN_MISMATCH",
+        message: "Webhook product_id does not match plan and billing interval.",
       };
     }
 
@@ -2880,13 +3352,13 @@ async function processW7WebhookEvent(
       };
     }
 
-    const rawQty = Number(data.quantity ?? metadata.seat_quantity ?? existing?.seat_quantity ?? 1);
+    const rawQty = Number(data.quantity ?? existing?.seat_quantity ?? 1);
     const seatQuantity =
       planCode === "pro"
         ? 1
         : Number.isInteger(rawQty) && rawQty >= 1
-          ? Math.min(rawQty, 1000)
-          : (existing?.seat_quantity ?? 1);
+          ? Math.min(rawQty, TEAM_MAX_SEATS)
+          : Math.min(Math.max(1, existing?.seat_quantity ?? 1), TEAM_MAX_SEATS);
 
     const periodStart =
       typeof data.current_period_start === "string" ? data.current_period_start : nowIso;
@@ -2946,39 +3418,47 @@ async function processW7WebhookEvent(
       )
       .run();
 
-    const invoiceRef =
-      typeof data.invoice_id === "string" && data.invoice_id.trim() ? data.invoice_id.trim() : null;
-    if (invoiceRef || eventType === "subscription.renewed") {
-      const amountCents =
-        typeof data.amount_cents === "number" &&
-        Number.isInteger(data.amount_cents) &&
-        data.amount_cents >= 0
-          ? data.amount_cents
-          : computePlanAmountCents(w7Env, planCode, interval, seatQuantity);
-      await env.DB.prepare(
-        `INSERT INTO w7_billing_invoices (
-           id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
-           amount_cents, currency, status, reason, trial_ends_at, refundable_until,
-           refunded_cents, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', 'paid', ?, ?, ?, 0, ?, ?)
-         ON CONFLICT(dodo_invoice_id) DO NOTHING`,
-      )
-        .bind(
-          `inv_${randomHex(12)}`,
-          orgId,
-          invoiceRef ?? `dinv_wh_${eventId}`,
-          planCode,
-          interval,
-          seatQuantity,
-          amountCents,
-          eventType,
-          existing?.trial_ends_at ?? null,
-          refundableUntil,
-          nowIso,
-          nowIso,
-        )
-        .run();
-    }
+    await syncV1BillingSubscriptionFromV2(env.DB, {
+      orgId,
+      dodoSubscriptionId: finalSubId,
+      planCode,
+      interval,
+      seatQuantity,
+      v2Status: "active",
+      currentPeriodEnd: periodEnd,
+      cancelAtPeriodEnd: 0,
+      productId: incomingProductId,
+      metadataUserId,
+      eventAt,
+      now,
+    });
+
+    const invoiceRef = extractUpstreamPaymentOrInvoiceId(data);
+    const amountCents =
+      typeof data.amount_cents === "number" &&
+      Number.isInteger(data.amount_cents) &&
+      data.amount_cents >= 0
+        ? data.amount_cents
+        : computePlanAmountCents(w7Env, planCode, interval, seatQuantity);
+    await insertW7BillingInvoice(
+      env.DB,
+      {
+        id: `inv_${randomHex(12)}`,
+        org_id: orgId,
+        dodo_invoice_id: invoiceRef,
+        plan_code: planCode,
+        billing_interval: interval,
+        seat_quantity: seatQuantity,
+        amount_cents: amountCents,
+        status: "paid",
+        reason: eventType,
+        trial_ends_at: existing?.trial_ends_at ?? null,
+        refundable_until: refundableUntil,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      invoiceRef ? "update_status" : "none",
+    );
 
     return {
       rejected: false,
@@ -3012,10 +3492,7 @@ async function processW7WebhookEvent(
       (typeof data.current_period_end === "string" && data.current_period_end.trim()
         ? data.current_period_end.trim()
         : (existing.trial_ends_at ?? nowIso));
-    const dodoInvId =
-      typeof data.invoice_id === "string" && data.invoice_id.trim()
-        ? data.invoice_id.trim()
-        : `dinv_fail_${eventId}`;
+    const dodoInvId = extractUpstreamPaymentOrInvoiceId(data);
     const amountCents =
       typeof data.amount_cents === "number" &&
       Number.isInteger(data.amount_cents) &&
@@ -3028,37 +3505,51 @@ async function processW7WebhookEvent(
             existing.seat_quantity,
           );
 
-    await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE w7_billing_subscriptions_v2
-         SET status = 'dunning',
-             dunning_attempt = ?,
-             next_retry_at = ?,
-             current_period_end = COALESCE(current_period_end, ?),
-             updated_at = ?
-         WHERE org_id = ?`,
-      ).bind(nextAttempt, nextRetryAt, fallbackPeriodEnd, nowIso, orgId),
-      env.DB.prepare(
-        `INSERT INTO w7_billing_invoices (
-           id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
-           amount_cents, currency, status, reason, trial_ends_at, refundable_until,
-           refunded_cents, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', 'payment_failed', 'payment_failed', ?, ?, 0, ?, ?)
-         ON CONFLICT(dodo_invoice_id) DO UPDATE SET status = 'payment_failed', updated_at = excluded.updated_at`,
-      ).bind(
-        `inv_${randomHex(12)}`,
-        orgId,
-        dodoInvId,
-        existing.plan_code,
-        existing.billing_interval,
-        existing.seat_quantity,
-        amountCents,
-        existing.trial_ends_at,
-        existing.refundable_until,
-        nowIso,
-        nowIso,
-      ),
-    ]);
+    await env.DB.prepare(
+      `UPDATE w7_billing_subscriptions_v2
+       SET status = 'dunning',
+           dunning_attempt = ?,
+           next_retry_at = ?,
+           current_period_end = COALESCE(current_period_end, ?),
+           updated_at = ?
+       WHERE org_id = ?`,
+    )
+      .bind(nextAttempt, nextRetryAt, fallbackPeriodEnd, nowIso, orgId)
+      .run();
+
+    await insertW7BillingInvoice(
+      env.DB,
+      {
+        id: `inv_${randomHex(12)}`,
+        org_id: orgId,
+        dodo_invoice_id: dodoInvId,
+        plan_code: existing.plan_code,
+        billing_interval: existing.billing_interval,
+        seat_quantity: existing.seat_quantity,
+        amount_cents: amountCents,
+        status: "payment_failed",
+        reason: "payment_failed",
+        trial_ends_at: existing.trial_ends_at,
+        refundable_until: existing.refundable_until,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      dodoInvId ? "update_status" : "none",
+    );
+
+    await syncV1BillingSubscriptionFromV2(env.DB, {
+      orgId,
+      dodoSubscriptionId: dodoSubId ?? existing.dodo_subscription_id,
+      planCode: existing.plan_code,
+      interval: existing.billing_interval,
+      seatQuantity: existing.seat_quantity,
+      v2Status: "dunning",
+      currentPeriodEnd: fallbackPeriodEnd,
+      cancelAtPeriodEnd: existing.cancel_at_period_end,
+      metadataUserId,
+      eventAt,
+      now,
+    });
 
     return {
       rejected: false,
@@ -3085,10 +3576,7 @@ async function processW7WebhookEvent(
       : isFirstEverPaidConversion
         ? new Date(now.getTime() + REFUND_DAYS * DAY_MS).toISOString()
         : (existing.refundable_until ?? null);
-    const dodoInvId =
-      typeof data.invoice_id === "string" && data.invoice_id.trim()
-        ? data.invoice_id.trim()
-        : `dinv_ok_${eventId}`;
+    const dodoInvId = extractUpstreamPaymentOrInvoiceId(data);
     const amountCents =
       typeof data.amount_cents === "number" &&
       Number.isInteger(data.amount_cents) &&
@@ -3110,40 +3598,54 @@ async function processW7WebhookEvent(
               now.getTime() + (existing.billing_interval === "yearly" ? 365 : 30) * DAY_MS,
             ).toISOString());
 
-    await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE w7_billing_subscriptions_v2
-         SET dodo_subscription_id = COALESCE(?, dodo_subscription_id),
-             status = 'active',
-             dunning_attempt = 0,
-             next_retry_at = NULL,
-             paid_started_at = ?,
-             refundable_until = ?,
-             current_period_end = ?,
-             updated_at = ?
-         WHERE org_id = ?`,
-      ).bind(dodoSubId, paidStartedAt, refundableUntil, nextPeriodEnd, nowIso, orgId),
-      env.DB.prepare(
-        `INSERT INTO w7_billing_invoices (
-           id, org_id, dodo_invoice_id, plan_code, billing_interval, seat_quantity,
-           amount_cents, currency, status, reason, trial_ends_at, refundable_until,
-           refunded_cents, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', 'paid', 'payment_succeeded', ?, ?, 0, ?, ?)
-         ON CONFLICT(dodo_invoice_id) DO UPDATE SET status = 'paid', reason = 'payment_succeeded', updated_at = excluded.updated_at`,
-      ).bind(
-        `inv_${randomHex(12)}`,
-        orgId,
-        dodoInvId,
-        existing.plan_code,
-        existing.billing_interval,
-        existing.seat_quantity,
-        amountCents,
-        existing.trial_ends_at,
-        refundableUntil,
-        nowIso,
-        nowIso,
-      ),
-    ]);
+    await env.DB.prepare(
+      `UPDATE w7_billing_subscriptions_v2
+       SET dodo_subscription_id = COALESCE(?, dodo_subscription_id),
+           status = 'active',
+           dunning_attempt = 0,
+           next_retry_at = NULL,
+           paid_started_at = ?,
+           refundable_until = ?,
+           current_period_end = ?,
+           updated_at = ?
+       WHERE org_id = ?`,
+    )
+      .bind(dodoSubId, paidStartedAt, refundableUntil, nextPeriodEnd, nowIso, orgId)
+      .run();
+
+    await insertW7BillingInvoice(
+      env.DB,
+      {
+        id: `inv_${randomHex(12)}`,
+        org_id: orgId,
+        dodo_invoice_id: dodoInvId,
+        plan_code: existing.plan_code,
+        billing_interval: existing.billing_interval,
+        seat_quantity: existing.seat_quantity,
+        amount_cents: amountCents,
+        status: "paid",
+        reason: "payment_succeeded",
+        trial_ends_at: existing.trial_ends_at,
+        refundable_until: refundableUntil,
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      dodoInvId ? "update_status" : "none",
+    );
+
+    await syncV1BillingSubscriptionFromV2(env.DB, {
+      orgId,
+      dodoSubscriptionId: dodoSubId ?? existing.dodo_subscription_id,
+      planCode: existing.plan_code,
+      interval: existing.billing_interval,
+      seatQuantity: existing.seat_quantity,
+      v2Status: "active",
+      currentPeriodEnd: nextPeriodEnd,
+      cancelAtPeriodEnd: existing.cancel_at_period_end,
+      metadataUserId,
+      eventAt,
+      now,
+    });
 
     return {
       rejected: false,
@@ -3162,6 +3664,19 @@ async function processW7WebhookEvent(
         .bind(nowIso, orgId)
         .run();
     }
+    await syncV1BillingSubscriptionFromV2(env.DB, {
+      orgId,
+      dodoSubscriptionId: null,
+      planCode: existing?.plan_code ?? "free",
+      interval: existing?.billing_interval ?? "monthly",
+      seatQuantity: existing?.seat_quantity ?? 1,
+      v2Status: "cancelled",
+      currentPeriodEnd: existing?.current_period_end ?? null,
+      cancelAtPeriodEnd: 0,
+      metadataUserId,
+      eventAt,
+      now,
+    });
     return {
       rejected: false,
       body: { status: "cancelled" },
@@ -3179,6 +3694,19 @@ async function processW7WebhookEvent(
         .bind(nowIso, orgId)
         .run();
     }
+    await syncV1BillingSubscriptionFromV2(env.DB, {
+      orgId,
+      dodoSubscriptionId: null,
+      planCode: existing?.plan_code ?? "free",
+      interval: existing?.billing_interval ?? "monthly",
+      seatQuantity: existing?.seat_quantity ?? 1,
+      v2Status: "refunded",
+      currentPeriodEnd: existing?.current_period_end ?? null,
+      cancelAtPeriodEnd: 0,
+      metadataUserId,
+      eventAt,
+      now,
+    });
     const targetInvoiceId =
       typeof data.invoice_id === "string" && data.invoice_id.trim() ? data.invoice_id.trim() : null;
     if (targetInvoiceId) {
