@@ -89,13 +89,22 @@ export function renderInline(text: string): ReactNode[] {
   let key = 0;
   while ((m = re.exec(text))) {
     if (m.index > last) out.push(text.slice(last, m.index));
-    if (m[1] !== undefined) out.push(<strong key={key++}>{m[1]}</strong>);
+    if (m[1] !== undefined)
+      out.push(
+        <strong key={key++} className="font-semibold text-[var(--k-text)]">
+          {m[1]}
+        </strong>,
+      );
     else {
       const href = m[3] ?? "";
       const label = m[2] ?? href;
       if (href.startsWith("/") && !href.startsWith("//"))
         out.push(
-          <Link key={key++} to={href} className="text-[var(--k-accent)] hover:underline">
+          <Link
+            key={key++}
+            to={href}
+            className="font-medium text-[var(--k-accent)] underline decoration-[var(--k-accent-border)] underline-offset-4 transition-colors hover:text-[var(--k-accent-hover)] hover:decoration-[var(--k-accent)]"
+          >
             {label}
           </Link>,
         );
@@ -105,7 +114,7 @@ export function renderInline(text: string): ReactNode[] {
             key={key++}
             href={href}
             rel="noopener noreferrer"
-            className="text-[var(--k-accent)] hover:underline"
+            className="font-medium text-[var(--k-accent)] underline decoration-[var(--k-accent-border)] underline-offset-4 transition-colors hover:text-[var(--k-accent-hover)] hover:decoration-[var(--k-accent)]"
           >
             {label}
           </a>,
@@ -121,33 +130,50 @@ export function renderInline(text: string): ReactNode[] {
 export function LegalMarkdown({ source }: { source: string }) {
   const blocks = parseMarkdown(source);
   return (
-    <div className="space-y-4 text-[14.5px] leading-relaxed text-[var(--k-text-secondary)]">
+    <div className="min-w-0 space-y-5 text-[15px] leading-[1.78] text-[var(--k-text-secondary)]">
       {blocks.map((b, i) => {
         if (b.kind === "h") {
           if (b.level === 1) return null; // the page renders its own title
-          const cls =
-            b.level === 2
-              ? "pt-4 text-[19px] font-semibold text-[var(--k-text)]"
-              : "pt-2 text-[16px] font-semibold text-[var(--k-text)]";
-          return b.level === 2 ? (
-            <h2 key={i} className={cls}>
-              {renderInline(b.text)}
-            </h2>
-          ) : (
-            <h3 key={i} className={cls}>
+          if (b.level === 2) {
+            return (
+              <h2
+                key={i}
+                className="mt-8 border-t border-[var(--k-border-subtle)] pt-6 text-[20px] font-semibold tracking-[-0.025em] text-[var(--k-text)] first:mt-0 first:border-t-0 first:pt-0 sm:text-[22px]"
+              >
+                {renderInline(b.text)}
+              </h2>
+            );
+          }
+          return (
+            <h3
+              key={i}
+              className="pt-2 text-[16.5px] font-semibold tracking-[-0.015em] text-[var(--k-text)]"
+            >
               {renderInline(b.text)}
             </h3>
           );
         }
-        if (b.kind === "p") return <p key={i}>{renderInline(b.text)}</p>;
-        if (b.kind === "table")
+        if (b.kind === "p") {
           return (
-            <div key={i} className="overflow-x-auto rounded-2xl border border-[var(--k-border)]">
-              <table className="w-full border-collapse text-left text-[13.5px]">
+            <p key={i} className="break-words">
+              {renderInline(b.text)}
+            </p>
+          );
+        }
+        if (b.kind === "table") {
+          return (
+            <div
+              key={i}
+              className="my-6 overflow-x-auto rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)]"
+            >
+              <table className="w-full min-w-[460px] border-collapse text-left text-[13.5px] leading-relaxed">
                 <thead>
                   <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
                     {b.head.map((h, j) => (
-                      <th key={j} className="px-4 py-2.5 font-semibold text-[var(--k-text)]">
+                      <th
+                        key={j}
+                        className="px-4 py-3 font-mono text-[11.5px] font-semibold tracking-[0.06em] text-[var(--k-text)] uppercase"
+                      >
                         {renderInline(h)}
                       </th>
                     ))}
@@ -157,12 +183,16 @@ export function LegalMarkdown({ source }: { source: string }) {
                   {b.rows.map((row, j) => (
                     <tr
                       key={j}
-                      className="border-b border-[var(--k-border)] last:border-b-0 align-top"
+                      className="border-b border-[var(--k-border-subtle)] align-top transition-colors last:border-b-0 hover:bg-[var(--k-surface-warm)]"
                     >
                       {row.map((c, k) => (
                         <td
                           key={k}
-                          className={`px-4 py-2.5 ${k === 0 ? "w-[34%] text-[var(--k-text)]" : ""}`}
+                          className={`px-4 py-3.5 break-words ${
+                            k === 0
+                              ? "w-[34%] bg-[var(--k-surface-warm)] font-medium text-[var(--k-text)]"
+                              : "text-[var(--k-text-secondary)]"
+                          }`}
                         >
                           {renderInline(c)}
                         </td>
@@ -173,14 +203,19 @@ export function LegalMarkdown({ source }: { source: string }) {
               </table>
             </div>
           );
+        }
         const Tag = b.kind;
         return (
           <Tag
             key={i}
-            className={`${b.kind === "ul" ? "list-disc" : "list-decimal"} space-y-1.5 pl-5`}
+            className={`${
+              b.kind === "ul" ? "list-disc" : "list-decimal"
+            } space-y-2.5 pl-5 marker:text-[var(--k-accent)]`}
           >
             {b.items.map((item, j) => (
-              <li key={j}>{renderInline(item)}</li>
+              <li key={j} className="pl-1 break-words">
+                {renderInline(item)}
+              </li>
             ))}
           </Tag>
         );

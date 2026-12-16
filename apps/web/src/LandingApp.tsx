@@ -1,17 +1,8 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "./App";
-import {
-  ChangelogPage,
-  DocsPage,
-  HomePage,
-  LandingLayout,
-  LegalPage,
-  PricingPage,
-  SecurityPage,
-} from "./landing";
+import { HomePage, LandingLayout } from "./landing";
 import { useLandingSeo } from "./landing/seo";
-import { SupportPage } from "./landing/SupportPage";
 import {
   BRAND_URLS,
   CONSOLE_BASE,
@@ -22,6 +13,24 @@ import {
 } from "./shared/constants";
 import { useI18n } from "./shared/i18n";
 
+const PricingRoute = lazy(() =>
+  import("./landing/SatellitePages").then((m) => ({ default: m.PricingPage })),
+);
+const DocsRoute = lazy(() =>
+  import("./landing/SatellitePages").then((m) => ({ default: m.DocsPage })),
+);
+const SecurityRoute = lazy(() =>
+  import("./landing/SatellitePages").then((m) => ({ default: m.SecurityPage })),
+);
+const ChangelogRoute = lazy(() =>
+  import("./landing/SatellitePages").then((m) => ({ default: m.ChangelogPage })),
+);
+const LegalRoute = lazy(() =>
+  import("./landing/SatellitePages").then((m) => ({ default: m.LegalPage })),
+);
+const SupportRoute = lazy(() =>
+  import("./landing/SupportPage").then((m) => ({ default: m.SupportPage })),
+);
 const W6PersonaRoute = lazy(() => import("./landing/W6PersonaPages"));
 const W8DocsHubRoute = lazy(() => import("./landing/w8/W8DocsHubPage"));
 const W8StatusRoute = lazy(() => import("./landing/w8/W8StatusPage"));
@@ -87,8 +96,22 @@ export default function LandingApp() {
       <LandingSeoSync />
       <Routes>
         <Route path="/" element={page(<HomePage />)} />
-        <Route path="/support" element={page(<SupportPage />)} />
-        <Route path="/pricing" element={page(<PricingPage />)} />
+        <Route
+          path="/support"
+          element={page(
+            <Suspense fallback={null}>
+              <SupportRoute />
+            </Suspense>,
+          )}
+        />
+        <Route
+          path="/pricing"
+          element={page(
+            <Suspense fallback={null}>
+              <PricingRoute />
+            </Suspense>,
+          )}
+        />
         <Route
           path="/for/:persona"
           element={
@@ -112,10 +135,21 @@ export default function LandingApp() {
                     <W8DocsHubRoute />
                   </Suspense>,
                 )
-              : page(<DocsPage />)
+              : page(
+                  <Suspense fallback={null}>
+                    <DocsRoute />
+                  </Suspense>,
+                )
           }
         />
-        <Route path="/security" element={page(<SecurityPage />)} />
+        <Route
+          path="/security"
+          element={page(
+            <Suspense fallback={null}>
+              <SecurityRoute />
+            </Suspense>,
+          )}
+        />
         <Route
           path="/changelog"
           element={
@@ -125,7 +159,11 @@ export default function LandingApp() {
                     <W8ChangelogRoute />
                   </Suspense>,
                 )
-              : page(<ChangelogPage />)
+              : page(
+                  <Suspense fallback={null}>
+                    <ChangelogRoute />
+                  </Suspense>,
+                )
           }
         />
         <Route
@@ -142,10 +180,38 @@ export default function LandingApp() {
             )
           }
         />
-        <Route path="/privacy" element={page(<LegalPage kind="privacy" />)} />
-        <Route path="/terms" element={page(<LegalPage kind="terms" />)} />
-        <Route path="/refund" element={page(<LegalPage kind="refund" />)} />
-        <Route path="/legal/commerce" element={page(<LegalPage kind="commerce" />)} />
+        <Route
+          path="/privacy"
+          element={page(
+            <Suspense fallback={null}>
+              <LegalRoute kind="privacy" />
+            </Suspense>,
+          )}
+        />
+        <Route
+          path="/terms"
+          element={page(
+            <Suspense fallback={null}>
+              <LegalRoute kind="terms" />
+            </Suspense>,
+          )}
+        />
+        <Route
+          path="/refund"
+          element={page(
+            <Suspense fallback={null}>
+              <LegalRoute kind="refund" />
+            </Suspense>,
+          )}
+        />
+        <Route
+          path="/legal/commerce"
+          element={page(
+            <Suspense fallback={null}>
+              <LegalRoute kind="commerce" />
+            </Suspense>,
+          )}
+        />
         <Route path="/tokushoho" element={<Navigate to="/legal/commerce" replace />} />
         <Route path="/legal/privacy" element={<Navigate to="/privacy" replace />} />
         <Route path="/legal/terms" element={<Navigate to="/terms" replace />} />

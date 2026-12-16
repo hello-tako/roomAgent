@@ -10,6 +10,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BRAND_URLS } from "../../shared/constants";
 import { useI18n } from "../../shared/i18n";
+import { MerkleAuditIcon } from "../../shared/kumiro-icons";
 import { Badge } from "../../shared/ui";
 import { getW8Copy, type StatusComponentState, type StatusIncidentState } from "./w8-copy";
 
@@ -135,6 +136,85 @@ function StateIcon({ state }: { state: StatusComponentState }) {
     return <XCircle className="h-4 w-4 shrink-0 text-[var(--k-danger)]" aria-hidden="true" />;
   }
   return <HelpCircle className="h-4 w-4 shrink-0 text-[var(--k-text-muted)]" aria-hidden="true" />;
+}
+
+function stateAccentColorClass(state: StatusComponentState): string {
+  switch (state) {
+    case "operational":
+      return "bg-[var(--k-success)]";
+    case "maintenance":
+      return "bg-[var(--k-violet)]";
+    case "degraded":
+    case "partial_outage":
+      return "bg-[var(--k-warning)]";
+    case "major_outage":
+      return "bg-[var(--k-danger)]";
+    default:
+      return "bg-[var(--k-border-strong)]";
+  }
+}
+
+function stateTextColorClass(state: StatusComponentState): string {
+  switch (state) {
+    case "operational":
+      return "text-[var(--k-success)]";
+    case "maintenance":
+      return "text-[var(--k-violet)]";
+    case "degraded":
+    case "partial_outage":
+      return "text-[var(--k-warning)]";
+    case "major_outage":
+      return "text-[var(--k-danger)]";
+    default:
+      return "text-[var(--k-text-muted)]";
+  }
+}
+
+function stateSoftBgClass(state: StatusComponentState): string {
+  switch (state) {
+    case "operational":
+      return "bg-[var(--k-success-soft)] border-[var(--k-success-border)]";
+    case "maintenance":
+      return "bg-[var(--k-violet-soft)] border-[var(--k-violet-border)]";
+    case "degraded":
+    case "partial_outage":
+      return "bg-[var(--k-warning-soft)] border-[var(--k-warning-border)]";
+    case "major_outage":
+      return "bg-[var(--k-danger-soft)] border-[var(--k-danger-border)]";
+    default:
+      return "bg-[var(--k-bg-elevated)] border-[var(--k-border)]";
+  }
+}
+
+/**
+ * Optical 6-segment state indicator bar reflecting ONLY the component's
+ * current reported state (never extrapolated historical uptime or SLA claims).
+ */
+function ComponentStateBar({ state }: { state: StatusComponentState }) {
+  const filledCount =
+    state === "operational" || state === "maintenance"
+      ? 6
+      : state === "degraded"
+        ? 4
+        : state === "partial_outage"
+          ? 3
+          : state === "major_outage"
+            ? 1
+            : 0;
+  const fillClass = stateAccentColorClass(state);
+
+  return (
+    <div aria-hidden="true" className="grid grid-cols-6 gap-1.5">
+      {Array.from({ length: 6 }).map((_, idx) => (
+        <span
+          key={idx}
+          className={`h-1.5 rounded-full transition-colors ${
+            idx < filledCount ? fillClass : "bg-[var(--k-bg-tonal)]"
+          }`}
+        />
+      ))}
+    </div>
+  );
 }
 
 export function W8StatusPage() {
@@ -321,104 +401,159 @@ export function W8StatusPage() {
 
   return (
     <div className="overflow-x-clip">
-      <div className="mx-auto max-w-[960px] px-4 py-12 sm:px-6 lg:py-20">
-        <header className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <Badge tone={isLive ? "success" : "neutral"}>
-              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{copy.eyebrow}</span>
-            </Badge>
-            <button
-              type="button"
-              onClick={() => void loadStatus()}
-              disabled={loading}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent-border)] disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
-                aria-hidden="true"
-              />
-              <span>{loading ? copy.refreshingLabel : copy.refreshLabel}</span>
-            </button>
-          </div>
-
-          <h1 className="text-[32px] leading-[1.12] font-semibold tracking-[-0.03em] text-[var(--k-text)] sm:text-[42px]">
-            <span translate="no" className="notranslate">
-              Kumiro
-            </span>{" "}
-            {copy.title.replace(/^Kumiro\s*/i, "")}
-          </h1>
-          <p className="max-w-2xl text-[15px] leading-relaxed text-[var(--k-text-secondary)]">
-            {copy.subtitle}
-          </p>
-
-          <div
-            data-testid="w8-overall-status"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-5 py-4"
-          >
-            <div className="flex min-w-0 items-center gap-3">
-              <StateIcon state={overallStatus} />
-              <span className="min-w-0 text-[15.5px] font-semibold text-[var(--k-text)]">
-                {copy.overallStatusLabels[overallStatus]}
-              </span>
+      {/* Optical Telemetry Header Band */}
+      <section className="k-optical-band">
+        <div className="mx-auto max-w-[980px] px-4 py-12 sm:px-6 lg:py-16">
+          <header className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Badge tone={isLive ? "success" : "neutral"}>
+                <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{copy.eyebrow}</span>
+              </Badge>
+              <button
+                type="button"
+                onClick={() => void loadStatus()}
+                disabled={loading}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 text-[var(--k-accent)] ${loading ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                <span>{loading ? copy.refreshingLabel : copy.refreshLabel}</span>
+              </button>
             </div>
-            <Badge tone={toneForState(overallStatus)}>{copy.statusLabels[overallStatus]}</Badge>
+
+            <div>
+              <h1 className="text-[32px] leading-[1.1] font-semibold tracking-[-0.035em] text-[var(--k-text)] sm:text-[44px]">
+                <span translate="no" className="notranslate">
+                  Kumiro
+                </span>{" "}
+                {copy.title.replace(/^Kumiro\s*/i, "")}
+              </h1>
+              <p className="mt-2.5 max-w-2xl text-[15px] leading-relaxed text-[var(--k-text-secondary)]">
+                {copy.subtitle}
+              </p>
+            </div>
+
+            {/* Prominent Overall Health Banner with Live Pulse Ring */}
+            <div
+              data-testid="w8-overall-status"
+              className="k-specular-card overflow-hidden rounded-[22px]"
+            >
+              <div
+                aria-hidden="true"
+                className={`h-1.5 w-full ${stateAccentColorClass(overallStatus)}`}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-5 sm:px-6">
+                <div className="flex min-w-0 items-center gap-3.5">
+                  <span
+                    aria-hidden="true"
+                    className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border ${stateSoftBgClass(overallStatus)} ${stateTextColorClass(overallStatus)}`}
+                  >
+                    <span className={isLive ? "k-status-pulse" : "inline-flex items-center"}>
+                      <StateIcon state={overallStatus} />
+                    </span>
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--k-text)] sm:text-[19px]">
+                      {copy.overallStatusLabels[overallStatus]}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                      {components.length} {copy.componentsTitle}
+                    </div>
+                  </div>
+                </div>
+                <Badge tone={toneForState(overallStatus)}>{copy.statusLabels[overallStatus]}</Badge>
+              </div>
+            </div>
+
+            {/* Clean Source / Timestamp Telemetry Strip */}
+            <div
+              data-testid="w8-status-source"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-3 text-[13px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)]"
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 rounded-full ${
+                    isLive ? "bg-[var(--k-success)]" : "bg-[var(--k-border-strong)]"
+                  }`}
+                />
+                <Badge tone={isLive ? "accent" : "neutral"}>
+                  {isLive ? copy.sourceLiveLabel : copy.sourceFallbackLabel}
+                </Badge>
+              </div>
+              {lastChecked && (
+                <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
+                  {copy.lastCheckedLabel}: {lastChecked}
+                </span>
+              )}
+            </div>
+          </header>
+        </div>
+      </section>
+
+      <div className="mx-auto max-w-[980px] px-4 py-10 sm:px-6 lg:py-14">
+        {/* 2-Column Component Telemetry Cards */}
+        <section aria-labelledby="w8-status-components" className="space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <h2
+              id="w8-status-components"
+              className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+            >
+              {copy.componentsTitle}
+            </h2>
           </div>
 
-          <div
-            data-testid="w8-status-source"
-            className="flex flex-wrap items-center gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-3 text-[13px] text-[var(--k-text-secondary)]"
-          >
-            <Badge tone={isLive ? "accent" : "neutral"}>
-              {isLive ? copy.sourceLiveLabel : copy.sourceFallbackLabel}
-            </Badge>
-            {lastChecked && (
-              <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
-                {copy.lastCheckedLabel}: {lastChecked}
-              </span>
-            )}
-          </div>
-        </header>
-
-        <section aria-labelledby="w8-status-components" className="mt-10 space-y-4">
-          <h2
-            id="w8-status-components"
-            className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
-          >
-            {copy.componentsTitle}
-          </h2>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {components.map((comp) => (
               <div
                 key={comp.id}
                 data-testid={`status-component-${comp.id}`}
-                className="flex min-w-0 flex-col justify-between gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+                className="k-specular-card flex min-w-0 flex-col justify-between gap-4 rounded-2xl p-5"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-[15px] font-semibold text-[var(--k-text)]">
+                    <div className="text-[15.5px] font-semibold text-[var(--k-text)]">
                       {comp.name}
                     </div>
                     {comp.description && (
-                      <p className="mt-1 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
+                      <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
                         {comp.description}
                       </p>
                     )}
                   </div>
-                  <StateIcon state={comp.status} />
+                  <span
+                    aria-hidden="true"
+                    className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${stateSoftBgClass(comp.status)}`}
+                  >
+                    <StateIcon state={comp.status} />
+                  </span>
                 </div>
-                <div>
-                  <Badge tone={toneForState(comp.status)}>{copy.statusLabels[comp.status]}</Badge>
+
+                <div className="space-y-2.5 border-t border-[var(--k-border-subtle)] pt-3.5">
+                  <ComponentStateBar state={comp.status} />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone={toneForState(comp.status)}>{copy.statusLabels[comp.status]}</Badge>
+                    <span
+                      translate="no"
+                      className="notranslate font-mono text-[11px] text-[var(--k-text-muted)]"
+                    >
+                      {comp.id}
+                    </span>
+                  </div>
                 </div>
               </div>
             ))}
           </div>
         </section>
 
+        {/* Active Incidents */}
         <section
           aria-labelledby="w8-status-incidents"
           data-testid="w8-active-incidents"
-          className="mt-10 space-y-4"
+          className="mt-12 space-y-4"
         >
           <h2
             id="w8-status-incidents"
@@ -427,13 +562,21 @@ export function W8StatusPage() {
             {copy.incidentsTitle}
           </h2>
           {activeIncidents.length === 0 ? (
-            <div className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5">
-              <div className="text-[14.5px] font-semibold text-[var(--k-text)]">
-                {copy.noIncidentsTitle}
+            <div className="k-specular-card flex items-start gap-3.5 rounded-2xl p-5">
+              <span
+                aria-hidden="true"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[15px] font-semibold text-[var(--k-text)]">
+                  {copy.noIncidentsTitle}
+                </div>
+                <p className="mt-1 text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                  {copy.noIncidentsBody}
+                </p>
               </div>
-              <p className="mt-1 text-[13.5px] text-[var(--k-text-muted)]">
-                {copy.noIncidentsBody}
-              </p>
             </div>
           ) : (
             <div className="space-y-3">
@@ -441,7 +584,7 @@ export function W8StatusPage() {
                 <article
                   key={inc.id}
                   data-testid={`status-incident-${inc.id}`}
-                  className="rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-surface)] p-5"
+                  className="rounded-2xl border border-[var(--k-warning-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-[15.5px] font-semibold text-[var(--k-text)]">
@@ -455,7 +598,7 @@ export function W8StatusPage() {
                     </p>
                   )}
                   {inc.updatedAt && (
-                    <div className="mt-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                    <div className="mt-3 border-t border-[var(--k-border-subtle)] pt-2.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
                       {inc.updatedAt}
                     </div>
                   )}
@@ -465,11 +608,12 @@ export function W8StatusPage() {
           )}
         </section>
 
+        {/* Resolved Incidents */}
         {resolvedIncidents.length > 0 && (
           <section
             aria-labelledby="w8-status-resolved-incidents"
             data-testid="w8-resolved-incidents"
-            className="mt-10 space-y-4"
+            className="mt-12 space-y-4"
           >
             <h2
               id="w8-status-resolved-incidents"
@@ -482,7 +626,7 @@ export function W8StatusPage() {
                 <article
                   key={inc.id}
                   data-testid={`status-incident-${inc.id}`}
-                  className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5"
+                  className="rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-xs)]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-[15.5px] font-semibold text-[var(--k-text)]">
@@ -496,7 +640,7 @@ export function W8StatusPage() {
                     </p>
                   )}
                   {inc.updatedAt && (
-                    <div className="mt-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                    <div className="mt-3 border-t border-[var(--k-border-subtle)] pt-2.5 font-mono text-[11.5px] text-[var(--k-text-muted)]">
                       {inc.updatedAt}
                     </div>
                   )}
@@ -506,9 +650,13 @@ export function W8StatusPage() {
           </section>
         )}
 
-        <p className="mt-10 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
-          {copy.disclaimer}
-        </p>
+        {/* Transparent Disclaimer Footer */}
+        <footer className="mt-12 flex items-start gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 sm:p-5">
+          <MerkleAuditIcon size={18} className="mt-0.5 text-[var(--k-accent)]" />
+          <p className="m-0 text-[13px] leading-relaxed text-[var(--k-text-muted)]">
+            {copy.disclaimer}
+          </p>
+        </footer>
       </div>
     </div>
   );

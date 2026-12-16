@@ -214,8 +214,8 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
       <fog attach="fog" args={[themes.light.bgElevated, 9, 19]} />
       <ambientLight intensity={1.35} color={themes.light.surface} />
       <directionalLight position={[4, 6, 5]} intensity={1.4} color={themes.light.bgWarm} />
-      <pointLight position={[5, 5, 5]} intensity={1.6} color={tokens.indigo} />
-      <pointLight position={[-5, -3, 4]} intensity={1.4} color={tokens.coral} />
+      <pointLight position={[5, 5, 5]} intensity={1.6} color={tokens.cobalt} />
+      <pointLight position={[-5, -3, 4]} intensity={1.4} color={tokens.cyanPrism} />
       <pointLight position={[0, 4, -5]} intensity={1.0} color={agentPalette.gemini.accent} />
 
       <group ref={rigRef}>
@@ -232,7 +232,7 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
               ior={1.36}
               clearcoat={1}
               clearcoatRoughness={0.12}
-              emissive={tokens.indigo}
+              emissive={tokens.cobalt}
               emissiveIntensity={0.12}
             />
           </mesh>
@@ -240,15 +240,15 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
           {/* Wireframe Lattice Cage */}
           <mesh scale={1.14}>
             <icosahedronGeometry args={[1.08, 1]} />
-            <meshBasicMaterial color={tokens.indigo} wireframe transparent opacity={0.32} />
+            <meshBasicMaterial color={tokens.cobalt} wireframe transparent opacity={0.32} />
           </mesh>
 
           {/* Luminous Inner Core */}
           <mesh ref={coreInnerRef}>
             <octahedronGeometry args={[0.52, 0]} />
             <meshStandardMaterial
-              color={tokens.coral}
-              emissive={tokens.coral}
+              color={tokens.cyanPrism}
+              emissive={tokens.cyanPrism}
               emissiveIntensity={0.55}
               roughness={0.2}
               metalness={0.25}
@@ -267,7 +267,7 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
         size={1.5}
         speed={0.24}
         opacity={0.36}
-        color={tokens.indigo}
+        color={tokens.cobalt}
       />
       <Sparkles
         count={50}
@@ -275,7 +275,7 @@ function RoomCoreScene({ scrollRatio }: { scrollRatio: React.MutableRefObject<nu
         size={1.3}
         speed={0.18}
         opacity={0.32}
-        color={tokens.coral}
+        color={tokens.cyanPrism}
       />
 
       <EffectComposer multisampling={0}>
@@ -310,7 +310,7 @@ function StaticHeroPoster() {
           cy="210"
           rx="220"
           ry="86"
-          stroke={tokens.indigo}
+          stroke={tokens.cobalt}
           strokeOpacity="0.28"
           strokeWidth="1.2"
           transform="rotate(-14 300 210)"
@@ -320,7 +320,7 @@ function StaticHeroPoster() {
           cy="210"
           rx="185"
           ry="74"
-          stroke={tokens.coral}
+          stroke={tokens.cyanPrism}
           strokeOpacity="0.3"
           strokeWidth="1.2"
           transform="rotate(18 300 210)"
@@ -337,15 +337,15 @@ function StaticHeroPoster() {
         />
         <polygon
           points="300,126 368,166 368,254 300,294 232,254 232,166"
-          fill={themes.light.bgWarm}
-          stroke={tokens.indigo}
+          fill={themes.light.surface}
+          stroke={tokens.cobalt}
           strokeWidth="1.8"
         />
         <polygon
           points="300,162 338,210 300,258 262,210"
-          fill={tokens.coral}
+          fill={tokens.cyanPrism}
           fillOpacity="0.22"
-          stroke={tokens.coral}
+          stroke={tokens.cyanPrism}
           strokeWidth="1.5"
         />
         <circle cx="115" cy="186" r="10" fill={agentPalette.claude.accent} />

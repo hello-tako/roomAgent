@@ -1,14 +1,17 @@
 import { lazy, Suspense, useState } from "react";
 import { useMotionActivity } from "../shared/motion";
 import { HeroPoster } from "./HeroPoster";
+
 const Hero3D = lazy(() => import("./Hero3D"));
+
 export function HeroScene() {
   const { ref, active, reduced } = useMotionActivity();
   const [paused, setPaused] = useState(false);
+
   return (
     <div className="v8-hero-scene" ref={ref}>
       <HeroPoster />
-      {active && !paused && (
+      {active && !paused && !reduced && (
         <div className="v8-hero-canvas">
           <Suspense fallback={null}>
             <Hero3D />

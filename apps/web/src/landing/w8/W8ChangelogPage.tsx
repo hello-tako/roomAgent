@@ -2,6 +2,7 @@ import { Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { BRAND_URLS } from "../../shared/constants";
 import { useI18n } from "../../shared/i18n";
+import { SequenceStreamIcon } from "../../shared/kumiro-icons";
 import { Badge } from "../../shared/ui";
 import { getW8Copy, type ChangelogCategory, type ChangelogEntryItem } from "./w8-copy";
 
@@ -130,6 +131,20 @@ export function W8ChangelogPage() {
     return entries.filter((entry) => entry.category === activeCategory);
   }, [activeCategory, entries]);
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<ChangelogCategory, number> = {
+      all: entries.length,
+      feature: 0,
+      improvement: 0,
+      reliability: 0,
+      docs: 0,
+    };
+    for (const entry of entries) {
+      counts[entry.category] += 1;
+    }
+    return counts;
+  }, [entries]);
+
   const categoryLabelMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const f of copy.filters) map[f.id] = f.label;
@@ -138,90 +153,117 @@ export function W8ChangelogPage() {
 
   return (
     <div className="overflow-x-clip">
-      <div className="mx-auto max-w-[900px] px-4 py-12 sm:px-6 lg:py-20">
-        <header className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Badge tone="violet">
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{copy.eyebrow}</span>
-            </Badge>
-            <Badge tone={isLive ? "accent" : "neutral"}>
-              {isLive ? copy.sourceLiveLabel : copy.sourceFallbackLabel}
-            </Badge>
-          </div>
-          <h1 className="text-[32px] leading-[1.12] font-semibold tracking-[-0.03em] text-[var(--k-text)] sm:text-[42px]">
-            {copy.title}
-          </h1>
-          <p className="max-w-2xl text-[15px] leading-relaxed text-[var(--k-text-secondary)]">
-            {copy.subtitle}
-          </p>
+      {/* Optical Release Header Band */}
+      <section className="k-optical-band">
+        <div className="mx-auto max-w-[940px] px-4 py-12 sm:px-6 lg:py-16">
+          <header className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Badge tone="violet">
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{copy.eyebrow}</span>
+              </Badge>
+              <Badge tone={isLive ? "accent" : "neutral"}>
+                <SequenceStreamIcon size={13} />
+                <span>{isLive ? copy.sourceLiveLabel : copy.sourceFallbackLabel}</span>
+              </Badge>
+            </div>
 
-          <div role="group" aria-label={copy.eyebrow} className="flex flex-wrap gap-2 pt-2">
-            {copy.filters.map((filter) => {
-              const active = activeCategory === filter.id;
-              return (
-                <button
-                  key={filter.id}
-                  type="button"
-                  data-testid={`changelog-filter-${filter.id}`}
-                  aria-pressed={active}
-                  onClick={() => setActiveCategory(filter.id)}
-                  className={`inline-flex min-h-[44px] items-center rounded-xl border px-3.5 py-2 text-[13px] font-medium transition-colors ${
-                    active
-                      ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                      : "border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
-                  }`}
-                >
-                  {filter.label}
-                </button>
-              );
-            })}
-          </div>
-        </header>
+            <h1 className="text-[32px] leading-[1.1] font-semibold tracking-[-0.035em] text-[var(--k-text)] sm:text-[44px]">
+              {copy.title}
+            </h1>
+            <p className="max-w-2xl text-[15px] leading-relaxed text-[var(--k-text-secondary)]">
+              {copy.subtitle}
+            </p>
 
+            {/* Crisp Category Filter Pills */}
+            <div role="group" aria-label={copy.eyebrow} className="flex flex-wrap gap-2 pt-2">
+              {copy.filters.map((filter) => {
+                const active = activeCategory === filter.id;
+                const count = categoryCounts[filter.id];
+                return (
+                  <button
+                    key={filter.id}
+                    type="button"
+                    data-testid={`changelog-filter-${filter.id}`}
+                    aria-pressed={active}
+                    onClick={() => setActiveCategory(filter.id)}
+                    className={`inline-flex min-h-[44px] items-center gap-2 rounded-full border px-4 py-2 text-[13px] font-medium transition-colors ${
+                      active
+                        ? "border-[var(--k-accent)] bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
+                        : "border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text-secondary)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
+                    }`}
+                  >
+                    <span>{filter.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums ${
+                        active
+                          ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]"
+                          : "bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)]"
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </header>
+        </div>
+      </section>
+
+      <div className="mx-auto max-w-[940px] px-4 py-10 sm:px-6 lg:py-14">
         {filteredEntries.length === 0 ? (
-          <div className="mt-10 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-6 text-[14px] text-[var(--k-text-secondary)]">
+          <div className="k-specular-card rounded-2xl p-6 text-[14px] text-[var(--k-text-secondary)]">
             {copy.emptyFilterText}
           </div>
         ) : (
-          <div className="mt-12 space-y-8 border-l border-[var(--k-border-strong)] pl-5 sm:pl-6">
+          <div className="k-timeline-rail space-y-6 pl-6 sm:pl-8">
             {filteredEntries.map((entry) => (
-              <article key={entry.id} className="relative min-w-0">
+              <article
+                key={entry.id}
+                className="k-specular-card relative min-w-0 rounded-2xl p-5 sm:p-6"
+              >
+                {/* Cobalt Optical Timeline Node Dot */}
                 <span
                   aria-hidden="true"
-                  className="absolute top-2 -left-[25px] h-2.5 w-2.5 rounded-full bg-[var(--k-accent)] ring-4 ring-[var(--k-bg)] sm:-left-[29px]"
+                  className="absolute top-7 -left-[30px] h-3 w-3 rounded-full bg-[var(--k-accent)] ring-4 ring-[var(--k-bg)] sm:-left-[38px]"
                 />
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span
-                    translate="no"
-                    className="notranslate font-mono text-[13px] font-semibold text-[var(--k-accent)]"
-                  >
-                    {entry.version}
-                  </span>
-                  <Badge tone={categoryTone(entry.category)}>
-                    {categoryLabelMap[entry.category] ?? entry.category}
-                  </Badge>
-                  <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      translate="no"
+                      className="notranslate rounded-lg border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-2.5 py-0.5 font-mono text-[12.5px] font-semibold text-[var(--k-accent)]"
+                    >
+                      {entry.version}
+                    </span>
+                    <Badge tone={categoryTone(entry.category)}>
+                      {categoryLabelMap[entry.category] ?? entry.category}
+                    </Badge>
+                  </div>
+                  <span className="rounded-md bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--k-text-muted)]">
                     {entry.date}
                   </span>
                 </div>
-                <h2 className="mt-2 text-[19px] font-semibold text-[var(--k-text)] sm:text-[21px]">
+
+                <h2 className="mt-3 text-[19px] font-semibold tracking-[-0.02em] text-[var(--k-text)] sm:text-[21px]">
                   {entry.title}
                 </h2>
                 {entry.summary && (
-                  <p className="mt-1.5 text-[14px] leading-relaxed text-[var(--k-text-secondary)]">
+                  <p className="mt-2 text-[14px] leading-relaxed text-[var(--k-text-secondary)]">
                     {entry.summary}
                   </p>
                 )}
+
                 {entry.bullets.length > 0 && (
-                  <ul className="mt-3 space-y-2 text-[14px] text-[var(--k-text-secondary)]">
+                  <ul className="mt-4 space-y-2.5 border-t border-[var(--k-border-subtle)] pt-4 text-[13.5px] text-[var(--k-text-secondary)]">
                     {entry.bullets.map((b) => (
-                      <li key={b} className="flex items-start gap-2">
+                      <li key={b} className="flex items-start gap-2.5">
                         <span
                           aria-hidden="true"
                           className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--k-accent)]"
                         />
-                        <span className="min-w-0 break-words">{b}</span>
+                        <span className="min-w-0 leading-relaxed break-words">{b}</span>
                       </li>
                     ))}
                   </ul>

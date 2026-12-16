@@ -1,59 +1,248 @@
-.v8-support {
-  max-width: 760px;
-  margin: auto;
-  padding: 80px 20px;
-  min-height: 65vh;
+/* Kumiro V9 Satellite & Documentation Surfaces — Precision Optical Tech-SaaS */
+
+.k-optical-band {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--k-bg-warm);
+  background-image:
+    radial-gradient(64% 62% at 18% 0%, var(--k-mesh-primary), transparent 72%),
+    radial-gradient(56% 52% at 86% 12%, var(--k-mesh-secondary), transparent 74%),
+    linear-gradient(to right, var(--k-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--k-grid-line) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    100% 100%,
+    32px 32px,
+    32px 32px;
+  border-bottom: 1px solid var(--k-border);
 }
-.v8-support > .v8-eyebrow {
-  display: block;
-  margin-top: 20px;
+
+.k-optical-grid-bg {
+  background-color: var(--k-surface-warm);
+  background-image:
+    radial-gradient(58% 68% at 50% 0%, var(--k-mesh-primary), transparent 74%),
+    radial-gradient(45% 50% at 92% 95%, var(--k-mesh-secondary), transparent 76%),
+    linear-gradient(to right, var(--k-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--k-grid-line) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    100% 100%,
+    28px 28px,
+    28px 28px;
 }
-.v8-support h1 {
-  color: var(--k-text);
-  font-size: clamp(36px, 5vw, 52px);
-  margin: 16px 0;
-  letter-spacing: -0.04em;
-}
-.v8-support p {
-  color: var(--k-text-secondary);
-  line-height: 1.8;
-  margin: 20px 0;
-}
-.v8-support .v8-contact {
-  display: inline-flex;
-  overflow-wrap: anywhere;
-  padding: 16px 20px;
-  border: 1px solid var(--k-accent-border);
-  border-radius: 14px;
+
+.k-specular-card {
   background: var(--k-surface);
-  color: var(--k-accent);
-  font-weight: 500;
+  border: 1px solid var(--k-border);
+  box-shadow: var(--k-shadow-card);
+  transition:
+    border-color var(--k-motion) var(--k-ease-out),
+    box-shadow var(--k-motion) var(--k-ease-out),
+    transform var(--k-motion) var(--k-ease-out);
 }
-.v8-support nav {
+
+.k-specular-card:hover {
+  border-color: color-mix(in srgb, var(--k-accent-border) 55%, var(--k-border));
+}
+
+.k-specular-featured {
+  position: relative;
+  overflow: hidden;
+  background: var(--k-surface);
+  border: 1px solid var(--k-accent-border);
+  box-shadow:
+    var(--k-shadow),
+    0 0 0 1px color-mix(in srgb, var(--k-accent) 12%, transparent);
+}
+
+.k-specular-featured::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--k-accent), var(--k-accent-border), var(--k-cyan-prism));
+}
+
+.k-terminal-window {
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid var(--k-border);
+  background: var(--k-surface);
+  box-shadow: var(--k-shadow-xs);
+}
+
+.k-terminal-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
-  margin: 28px 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--k-bg-elevated);
+  border-bottom: 1px solid var(--k-border);
 }
-.v8-support nav a {
-  padding: 12px 0;
+
+.k-terminal-body {
+  background: var(--k-bg);
+  padding: 14px 16px;
+}
+
+.k-status-pulse {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.k-status-pulse::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 9999px;
+  border: 2px solid currentColor;
+  opacity: 0.32;
+  animation: k-pulse-ring 2.4s var(--k-ease-out) infinite;
+}
+
+@keyframes k-pulse-ring {
+  0% {
+    transform: scale(0.82);
+    opacity: 0.45;
+  }
+  70% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+.k-timeline-rail {
+  position: relative;
+}
+
+.k-timeline-rail::before {
+  content: "";
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  left: 0;
+  width: 2px;
+  border-radius: 9999px;
+  background: linear-gradient(to bottom, var(--k-accent-border), var(--k-border) 82%, transparent);
+}
+
+/* Support route surface (.v8-support preserved for satellite layout contract) */
+.v8-support {
+  max-width: 920px;
+  margin: auto;
+  padding: 56px 20px 80px;
+  min-height: 65vh;
+}
+
+.v8-support .v8-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v8-support h1 {
   color: var(--k-text);
-  text-decoration: underline;
-  text-underline-offset: 5px;
+  font-size: clamp(32px, 5vw, 48px);
+  line-height: 1.08;
+  margin: 14px 0 0;
+  letter-spacing: -0.04em;
 }
+
+.v8-support .v8-contact {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  min-height: 48px;
+  padding: 12px 20px;
+  border: 1px solid var(--k-accent);
+  border-radius: 14px;
+  background: var(--k-accent);
+  color: var(--k-accent-fg);
+  font-weight: 600;
+  font-size: 14px;
+  box-shadow: var(--k-shadow);
+  transition:
+    background-color var(--k-motion-fast) var(--k-ease-out),
+    transform var(--k-motion-fast) var(--k-ease-out);
+}
+
+.v8-support .v8-contact:hover {
+  background: var(--k-accent-hover);
+  transform: translateY(-1px);
+}
+
+.v8-support-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px;
+  border-radius: 18px;
+  border: 1px solid var(--k-border);
+  background: var(--k-surface);
+  box-shadow: var(--k-shadow-xs);
+  transition:
+    border-color var(--k-motion) var(--k-ease-out),
+    box-shadow var(--k-motion) var(--k-ease-out),
+    transform var(--k-motion) var(--k-ease-out);
+}
+
+.v8-support-tile:hover {
+  border-color: var(--k-accent-border);
+  box-shadow: var(--k-shadow-card);
+  transform: translateY(-1px);
+}
+
+.v8-support-tile:focus-within {
+  outline: 2px solid var(--k-focus-ring);
+  outline-offset: 2px;
+}
+
 .v8-page {
   min-width: 0;
 }
+
 .v8-page h1:focus {
   outline: none;
 }
+
 .v8-page :is(input, textarea, select) {
   min-height: 44px;
 }
+
 .v8-page > .min-h-screen {
   background:
     radial-gradient(ellipse at 75% 10%, var(--k-mesh-primary), transparent 55%), var(--k-bg);
 }
+
 .v8-page article {
   text-wrap: pretty;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-status-pulse::after {
+    animation: none;
+    display: none;
+  }
+
+  .k-specular-card,
+  .v8-support .v8-contact,
+  .v8-support-tile {
+    transition: none;
+  }
+
+  .v8-support .v8-contact:hover,
+  .v8-support-tile:hover {
+    transform: none;
+  }
 }
