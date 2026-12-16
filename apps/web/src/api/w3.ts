@@ -109,6 +109,8 @@ export interface RichArtifactRecord {
   updated_at: string;
   reviews?: ArtifactReviewRecord[];
   comments?: ArtifactCommentRecord[];
+  collab_plain_text?: string | null;
+  computed_cells?: Record<string, unknown> | null;
 }
 
 export interface ThreadMessageRecord {
@@ -158,9 +160,109 @@ export interface ExternalShareRecord {
   created_at: string;
 }
 
-/** Returns true when a W3 backend route responded with 404 (including FEATURE_DISABLED). */
+/** Returns true only when a W3 backend route responded with 404 FEATURE_DISABLED. */
 export function isFeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 404;
+  return err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED";
+}
+
+const EXPLICIT_CURSOR_DOCS = new WeakSet<CollabDocRecord>();
+
+/** Returns true when the normalized doc payload explicitly included a `cursors` array. */
+export function hasExplicitCursors(doc: CollabDocRecord): boolean {
+  return EXPLICIT_CURSOR_DOCS.has(doc);
+}
+
+/**
+ * Computes the minimal UTF-16 `{ index, delete_count, insert }` delta between two strings,
+ * trimming common prefix and suffix without splitting UTF-16 surrogate pairs.
+ */
+export function computeMinimalTextDelta(
+  previousText: string,
+  nextText: string,
+): { index: number; delete_count: number; insert: string } {
+  if (previousText === nextText) {
+    return { index: 0, delete_count: 0, insert: "" };
+  }
+  const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+  const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+  const prevLen = previousText.length;
+  const nextLen = nextText.length;
+  const minLen = Math.min(prevLen, nextLen);
+
+  let start = 0;
+  while (start < minLen && previousText.charCodeAt(start) === nextText.charCodeAt(start)) {
+    start += 1;
+  }
+  if (
+    start > 0 &&
+    isHighSurrogate(previousText.charCodeAt(start - 1)) &&
+    ((start < prevLen && isLowSurrogate(previousText.charCodeAt(start))) ||
+      (start < nextLen && isLowSurrogate(nextText.charCodeAt(start))))
+  ) {
+    start -= 1;
+  }
+
+  let prevEnd = prevLen;
+  let nextEnd = nextLen;
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    previousText.charCodeAt(prevEnd - 1) === nextText.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd -= 1;
+    nextEnd -= 1;
+  }
+  if (
+    (prevEnd < prevLen &&
+      isLowSurrogate(previousText.charCodeAt(prevEnd)) &&
+      prevEnd > 0 &&
+      isHighSurrogate(previousText.charCodeAt(prevEnd - 1))) ||
+    (nextEnd < nextLen &&
+      isLowSurrogate(nextText.charCodeAt(nextEnd)) &&
+      nextEnd > 0 &&
+      isHighSurrogate(nextText.charCodeAt(nextEnd - 1)))
+  ) {
+    prevEnd += 1;
+    nextEnd += 1;
+  }
+
+  return {
+    index: start,
+    delete_count: prevEnd - start,
+    insert: nextText.slice(start, nextEnd),
+  };
+}
+
+async function parseFetchError(
+  res: Response,
+  fallbackCode: string,
+  fallbackMessage: string,
+): Promise<ApiError> {
+  const errText = await res.text().catch(() => "");
+  let code = fallbackCode;
+  let message = errText || fallbackMessage;
+  if (errText.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(errText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const root = parsed as Record<string, unknown>;
+        const errObj =
+          root.error && typeof root.error === "object" && !Array.isArray(root.error)
+            ? (root.error as Record<string, unknown>)
+            : root;
+        if (typeof errObj.code === "string" && errObj.code.trim()) {
+          code = errObj.code;
+        }
+        if (typeof errObj.message === "string" && errObj.message.trim()) {
+          message = errObj.message;
+        }
+      }
+    } catch {
+      // Keep fallbackCode and raw errText || fallbackMessage
+    }
+  }
+  return new ApiError(res.status, code, message);
 }
 
 function asObject(raw: unknown): Record<string, unknown> {
@@ -207,12 +309,13 @@ function normalizeCursor(row: Record<string, unknown>): CollabCursor {
 }
 
 function normalizeCollabDoc(row: Record<string, unknown>, extraCursors?: unknown): CollabDocRecord {
+  const explicitCursors = Array.isArray(row.cursors) || Array.isArray(extraCursors);
   const cursorsRaw = Array.isArray(row.cursors)
     ? row.cursors
     : Array.isArray(extraCursors)
       ? extraCursors
       : [];
-  return {
+  const record: CollabDocRecord = {
     id: String(row.id ?? ""),
     org_id: String(row.org_id ?? ""),
     room_id: String(row.room_id ?? ""),
@@ -227,6 +330,10 @@ function normalizeCollabDoc(row: Record<string, unknown>, extraCursors?: unknown
     updated_at: String(row.updated_at ?? ""),
     cursors: asRows(cursorsRaw).map(normalizeCursor),
   };
+  if (explicitCursors) {
+    EXPLICIT_CURSOR_DOCS.add(record);
+  }
+  return record;
 }
 
 function normalizeSnapshot(row: Record<string, unknown>): CollabVersionSnapshot {
@@ -286,6 +393,7 @@ function normalizeRichArtifact(
   row: Record<string, unknown>,
   reviewsRaw?: unknown,
   commentsRaw?: unknown,
+  topLevel?: Record<string, unknown>,
 ): RichArtifactRecord {
   const contentObj =
     row.content && typeof row.content === "object" && !Array.isArray(row.content)
@@ -303,6 +411,22 @@ function normalizeRichArtifact(
     : Array.isArray(commentsRaw)
       ? commentsRaw
       : undefined;
+  const collabPlainText =
+    typeof row.collab_plain_text === "string"
+      ? row.collab_plain_text
+      : typeof topLevel?.collab_plain_text === "string"
+        ? topLevel.collab_plain_text
+        : undefined;
+  const computedCells =
+    row.computed_cells &&
+    typeof row.computed_cells === "object" &&
+    !Array.isArray(row.computed_cells)
+      ? (row.computed_cells as Record<string, unknown>)
+      : topLevel?.computed_cells &&
+          typeof topLevel.computed_cells === "object" &&
+          !Array.isArray(topLevel.computed_cells)
+        ? (topLevel.computed_cells as Record<string, unknown>)
+        : undefined;
 
   return {
     id: String(row.id ?? ""),
@@ -326,6 +450,8 @@ function normalizeRichArtifact(
     updated_at: String(row.updated_at ?? ""),
     ...(reviewsList ? { reviews: asRows(reviewsList).map(normalizeReview) } : {}),
     ...(commentsList ? { comments: asRows(commentsList).map(normalizeComment) } : {}),
+    ...(collabPlainText !== undefined ? { collab_plain_text: collabPlainText } : {}),
+    ...(computedCells !== undefined ? { computed_cells: computedCells } : {}),
   };
 }
 
@@ -465,6 +591,7 @@ export async function syncCollabDoc(
     update_b64?: string;
     text_delta?: { index: number; insert?: string; delete_count?: number };
     replace_text?: string;
+    previous_text?: string;
     previous_length?: number;
   },
 ): Promise<CollabDocRecord> {
@@ -473,13 +600,15 @@ export async function syncCollabDoc(
       ? { update_b64: input.update_b64 }
       : input.text_delta !== undefined
         ? { text_delta: input.text_delta }
-        : {
-            text_delta: {
-              index: 0,
-              delete_count: input.previous_length ?? 0,
-              insert: input.replace_text ?? "",
-            },
-          };
+        : input.previous_text !== undefined && input.replace_text !== undefined
+          ? { text_delta: computeMinimalTextDelta(input.previous_text, input.replace_text) }
+          : {
+              text_delta: {
+                index: 0,
+                delete_count: input.previous_length ?? 0,
+                insert: input.replace_text ?? "",
+              },
+            };
   const res = await requestJson<Record<string, unknown>>(
     `${roomCollabBase(orgId, roomId)}/docs/${encodeURIComponent(docId)}/sync`,
     {
@@ -548,6 +677,8 @@ export async function restoreDocVersion(
   return normalizeCollabDoc(docObj, res.cursors);
 }
 
+export const restoreCollabSnapshot = restoreDocVersion;
+
 // ---------------------------------------------------------------------------
 // 2. Rich Artifacts & Review Workflow
 // ---------------------------------------------------------------------------
@@ -594,7 +725,7 @@ export async function createRichArtifact(
     res.artifact && typeof res.artifact === "object"
       ? (res.artifact as Record<string, unknown>)
       : res;
-  return normalizeRichArtifact(obj, res.reviews, res.comments);
+  return normalizeRichArtifact(obj, res.reviews, res.comments, res);
 }
 
 export async function getRichArtifact(
@@ -613,7 +744,7 @@ export async function getRichArtifact(
     res.artifact && typeof res.artifact === "object"
       ? (res.artifact as Record<string, unknown>)
       : res;
-  const artifact = normalizeRichArtifact(obj, res.reviews, res.comments);
+  const artifact = normalizeRichArtifact(obj, res.reviews, res.comments, res);
   return {
     artifact,
     reviews: artifact.reviews ?? [],
@@ -643,7 +774,7 @@ export async function updateRichArtifact(
     res.artifact && typeof res.artifact === "object"
       ? (res.artifact as Record<string, unknown>)
       : res;
-  return normalizeRichArtifact(obj, res.reviews, res.comments);
+  return normalizeRichArtifact(obj, res.reviews, res.comments, res);
 }
 
 export async function reviewRichArtifact(
@@ -669,7 +800,7 @@ export async function reviewRichArtifact(
       ? normalizeReview(res.review as Record<string, unknown>)
       : undefined;
   return {
-    artifact: normalizeRichArtifact(obj, res.reviews, res.comments),
+    artifact: normalizeRichArtifact(obj, res.reviews, res.comments, res),
     ...(review ? { review } : {}),
   };
 }
@@ -743,8 +874,7 @@ export async function downloadArtifactExport(
     credentials: "include",
   });
   if (!res.ok) {
-    const errText = await res.text().catch(() => "Export download failed.");
-    throw new ApiError(res.status, errText || "Export download failed.", "EXPORT_FAILED");
+    throw await parseFetchError(res, "EXPORT_FAILED", "Export download failed.");
   }
   const blob = await res.blob();
   const ext = format === "md" ? "md" : format;
@@ -769,6 +899,107 @@ export async function downloadArtifactExport(
     URL.revokeObjectURL(objUrl);
   }
   return {
+    filename,
+    contentType: res.headers.get("content-type") ?? "application/octet-stream",
+    sizeBytes: blob.size,
+  };
+}
+
+export function artifactMediaUrl(orgId: string, roomId: string, artifactId: string): string {
+  return apiHref(
+    `${roomCollabBase(orgId, roomId)}/artifacts/${encodeURIComponent(artifactId)}/media`,
+  );
+}
+
+/** Uploads binary content for a `'media'` artifact using Bearer token + credentials. */
+export async function uploadArtifactMedia(
+  orgId: string,
+  roomId: string,
+  artifactId: string,
+  fileOrBytes: Blob | ArrayBuffer | ArrayBufferView,
+  mimeType?: string,
+): Promise<RichArtifactRecord> {
+  const href = artifactMediaUrl(orgId, roomId, artifactId);
+  const human = getHuman();
+  const resolvedMime =
+    (mimeType && mimeType.trim()) ||
+    (fileOrBytes instanceof Blob && fileOrBytes.type
+      ? fileOrBytes.type
+      : "application/octet-stream");
+  const headers: Record<string, string> = {
+    "content-type": resolvedMime,
+    "idempotency-key": makeIdempotencyKey("w3med"),
+  };
+  if (human?.token) {
+    headers.authorization = `Bearer ${human.token}`;
+  }
+  let body: BodyInit;
+  if (fileOrBytes instanceof Blob || fileOrBytes instanceof ArrayBuffer) {
+    body = fileOrBytes;
+  } else {
+    const copy = new Uint8Array(fileOrBytes.byteLength);
+    copy.set(new Uint8Array(fileOrBytes.buffer, fileOrBytes.byteOffset, fileOrBytes.byteLength));
+    body = copy.buffer;
+  }
+  const res = await fetch(href, {
+    method: "POST",
+    headers,
+    body,
+    credentials: "include",
+  });
+  if (!res.ok) {
+    throw await parseFetchError(res, "MEDIA_UPLOAD_FAILED", "Media upload failed.");
+  }
+  const rawText = await res.text();
+  const parsed = asObject(rawText);
+  const obj =
+    parsed.artifact && typeof parsed.artifact === "object"
+      ? (parsed.artifact as Record<string, unknown>)
+      : parsed;
+  return normalizeRichArtifact(obj, parsed.reviews, parsed.comments, parsed);
+}
+
+/** Downloads binary content for a `'media'` artifact using Bearer token + credentials. */
+export async function downloadArtifactMedia(
+  orgId: string,
+  roomId: string,
+  artifactId: string,
+  filenameFallback?: string,
+): Promise<{ blob: Blob; filename: string; contentType: string; sizeBytes: number }> {
+  const href = artifactMediaUrl(orgId, roomId, artifactId);
+  const human = getHuman();
+  const headers: Record<string, string> = {};
+  if (human?.token) {
+    headers.authorization = `Bearer ${human.token}`;
+  }
+  const res = await fetch(href, {
+    method: "GET",
+    headers,
+    credentials: "include",
+  });
+  if (!res.ok) {
+    throw await parseFetchError(res, "MEDIA_DOWNLOAD_FAILED", "Media download failed.");
+  }
+  const blob = await res.blob();
+  const filename = filenameFallback?.trim() || `${artifactId}.bin`;
+  if (
+    filenameFallback &&
+    typeof document !== "undefined" &&
+    document.body &&
+    typeof document.body.appendChild === "function" &&
+    typeof URL.createObjectURL === "function"
+  ) {
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objUrl);
+  }
+  return {
+    blob,
     filename,
     contentType: res.headers.get("content-type") ?? "application/octet-stream",
     sizeBytes: blob.size,

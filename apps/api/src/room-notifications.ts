@@ -37,7 +37,10 @@ const changes = z
   .strict();
 const bytes = (s: string) => new TextEncoder().encode(s);
 const decode = (s: string) =>
-  Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  Uint8Array.from(
+    atob(s.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (s.length % 4)) % 4)),
+    (c) => c.charCodeAt(0),
+  );
 const encode = (b: Uint8Array) =>
   btoa(String.fromCharCode(...b))
     .replaceAll("+", "-")
@@ -47,20 +50,15 @@ const ecdh = { name: "ECDH", namedCurve: "P-256" };
 const importPeer = (raw: Uint8Array<ArrayBuffer>) =>
   crypto.subtle.importKey("raw", raw, ecdh, false, []);
 
-async function vapid(env: Env) {
-  const { VAPID_PRIVATE_JWK, VAPID_SUBJECT, WEBHOOK_ENCRYPTION_KEY } = env as Env & {
+async function deriveVapidKeyPair(env: Env) {
+  const { VAPID_PRIVATE_JWK, VAPID_SUBJECT } = env as Env & {
     VAPID_PRIVATE_JWK?: string;
     VAPID_SUBJECT?: string;
-    WEBHOOK_ENCRYPTION_KEY?: string;
   };
-  if (
-    !VAPID_PRIVATE_JWK ||
-    !VAPID_SUBJECT ||
-    !/^(https:\/\/|mailto:)/.test(VAPID_SUBJECT) ||
-    (WEBHOOK_ENCRYPTION_KEY?.trim().length ?? 0) < 16
-  )
+  if (!VAPID_PRIVATE_JWK || !VAPID_SUBJECT || !/^(https:\/\/|mailto:)/.test(VAPID_SUBJECT))
     return null;
   const jwk: JsonWebKey = JSON.parse(VAPID_PRIVATE_JWK);
+  if (typeof jwk?.x !== "string" || typeof jwk?.y !== "string") return null;
   const key = await crypto.subtle.importKey(
     "jwk",
     jwk,
@@ -68,8 +66,40 @@ async function vapid(env: Env) {
     false,
     ["sign"],
   );
-  const publicKey = encode(new Uint8Array([4, ...decode(jwk.x!), ...decode(jwk.y!)]));
+  const x = decode(jwk.x);
+  const y = decode(jwk.y);
+  if (x.byteLength !== 32 || y.byteLength !== 32) return null;
+  const publicKey = encode(new Uint8Array([4, ...x, ...y]));
   return { key, publicKey, sub: VAPID_SUBJECT };
+}
+
+async function vapid(env: Env) {
+  const { WEBHOOK_ENCRYPTION_KEY } = env as Env & {
+    WEBHOOK_ENCRYPTION_KEY?: string;
+  };
+  if ((WEBHOOK_ENCRYPTION_KEY?.trim().length ?? 0) < 16) return null;
+  return deriveVapidKeyPair(env);
+}
+
+export async function isValidP256PublicKey(value: string): Promise<boolean> {
+  if (!/^[A-Za-z0-9_-]{87}$/.test(value)) return false;
+  try {
+    const raw = decode(value);
+    if (raw.byteLength !== 65 || raw[0] !== 0x04) return false;
+    return Boolean(await importPeer(raw));
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveVapidPublicKey(env: Env): Promise<string | null> {
+  const derived = await deriveVapidKeyPair(env).catch(() => null);
+  if (derived?.publicKey) return derived.publicKey;
+  const rawFallback = (env as Env & { WEB_PUSH_PUBLIC_KEY?: string }).WEB_PUSH_PUBLIC_KEY;
+  if (typeof rawFallback !== "string") return null;
+  const trimmed = rawFallback.trim();
+  if (!trimmed) return null;
+  return (await isValidP256PublicKey(trimmed)) ? trimmed : null;
 }
 
 async function telegram(db: D1Database, org: string, room: string, user: string, id: string) {
@@ -187,8 +217,15 @@ async function encryptPush(keys: z.infer<typeof subscription>["keys"], text: str
   return new Uint8Array([...salt, 0, 0, 16, 0, 65, ...sender, ...new Uint8Array(record)]);
 }
 
-async function pushRequest(env: Env, target: string, text: string) {
-  const { endpoint, keys } = subscription.parse(JSON.parse(await revealSigningSecret(env, target)));
+function allowsWebPushEvent(triggers: unknown, event: Event): boolean {
+  if (!Array.isArray(triggers)) return true;
+  if (event === "approval") return triggers.includes("approval");
+  if (event === "sla") return triggers.includes("sla_breach") || triggers.includes("sla");
+  return true;
+}
+
+async function pushRequest(env: Env, rawSubscription: unknown, text: string) {
+  const { endpoint, keys } = subscription.parse(rawSubscription);
   const config = await vapid(env);
   if (!config) throw new Error("PUSH_UNAVAILABLE");
   const claims = {
@@ -245,7 +282,19 @@ async function deliver(env: Env, job: Job) {
       await revealSigningSecret(env, b.bot_token_enc),
       text,
     );
-  } else request = await pushRequest(env, row.target, text);
+  } else {
+    const parsedTarget = JSON.parse(await revealSigningSecret(env, row.target)) as {
+      triggers?: unknown;
+    };
+    if (
+      parsedTarget &&
+      typeof parsedTarget === "object" &&
+      !allowsWebPushEvent(parsedTarget.triggers, job.event)
+    ) {
+      return "cancelled";
+    }
+    request = await pushRequest(env, parsedTarget, text);
+  }
   const { url, headers, body } = request;
   const res = await fetchWithTimeout(
     fetch,

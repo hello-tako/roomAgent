@@ -192,16 +192,19 @@ export function buildDeterministicThreadSummary(input: {
     }
   }
 
-  if (decisions.length > 0) {
+  const recentDecisions = decisions.slice(-6);
+  const recentActionItems = actionItems.slice(-6);
+
+  if (recentDecisions.length > 0) {
     lines.push("", "Decisions:");
-    for (const decision of decisions.slice(0, 6)) {
+    for (const decision of recentDecisions) {
       lines.push(`- ${decision}`);
     }
   }
 
-  if (actionItems.length > 0) {
+  if (recentActionItems.length > 0) {
     lines.push("", "Action Items:");
-    for (const action of actionItems.slice(0, 6)) {
+    for (const action of recentActionItems) {
       lines.push(`- ${action}`);
     }
   }
@@ -210,8 +213,8 @@ export function buildDeterministicThreadSummary(input: {
     summary_text: lines.join("\n"),
     participants,
     linked_task_ids: linkedTaskIds,
-    decisions: decisions.slice(0, 6),
-    action_items: actionItems.slice(0, 6),
+    decisions: recentDecisions,
+    action_items: recentActionItems,
   };
 }
 
@@ -543,6 +546,9 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
 
       let assigneeId: string | null = null;
       if (spec.assignee_id !== undefined && spec.assignee_id !== null) {
+        const assignAccess = await w2RoomAccess(c, "task.assign");
+        if (assignAccess instanceof Response) return assignAccess;
+
         if (typeof spec.assignee_id !== "string" || !isId(spec.assignee_id, "emp")) {
           return jsonErr(
             c,
@@ -551,19 +557,35 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
             "create_task.assignee_id must be a valid employee ID.",
           );
         }
-        const member = await c.env.DB.prepare(
-          `SELECT 1 FROM room_memberships
-           WHERE org_id = ? AND room_id = ? AND employee_id = ? AND status = 'active'`,
+        const eligibleAssignee = await c.env.DB.prepare(
+          `SELECT rr.role AS room_role
+           FROM room_memberships rm
+           JOIN employees e
+             ON e.org_id = rm.org_id
+            AND e.id = rm.employee_id
+            AND e.status = 'active'
+           LEFT JOIN room_roles rr
+             ON rr.org_id = rm.org_id
+            AND rr.room_id = rm.room_id
+            AND rr.actor_type = 'employee'
+            AND rr.actor_id = rm.employee_id
+           WHERE rm.org_id = ?
+             AND rm.room_id = ?
+             AND rm.employee_id = ?
+             AND rm.status = 'active'`,
         )
           .bind(actor.orgId, actor.roomId, spec.assignee_id)
-          .first();
-        if (!member) {
+          .first<{ room_role: string | null }>();
+        if (!eligibleAssignee) {
           return jsonErr(
             c,
             404,
             "NOT_FOUND",
-            "Task assignee is not an active member of this room.",
+            "Task assignee is not an active employee member of this room.",
           );
+        }
+        if (eligibleAssignee.room_role === "agent_readonly") {
+          return jsonErr(c, 403, "FORBIDDEN", "Read-only room agents cannot be assigned tasks.");
         }
         assigneeId = spec.assignee_id;
       }
@@ -600,6 +622,14 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       }
 
       resolvedTaskId = created.taskId;
+      await c.env.DB.prepare(
+        `INSERT INTO room_board (org_id, room_id, task_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT DO NOTHING`,
+      )
+        .bind(actor.orgId, actor.roomId, created.taskId)
+        .run();
+
       let finalState = created.state;
       let finalAssigneeId: string | null = null;
 
@@ -719,13 +749,13 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
     const msgRows = await c.env.DB.prepare(
       `SELECT * FROM w3_thread_messages
        WHERE org_id = ? AND room_id = ? AND thread_id = ?
-       ORDER BY created_at ASC, rowid ASC
+       ORDER BY created_at DESC, rowid DESC
        LIMIT 500`,
     )
       .bind(actor.orgId, actor.roomId, threadId)
       .all<ThreadMessageRow>();
 
-    const messages = msgRows.results ?? [];
+    const messages = [...(msgRows.results ?? [])].reverse();
     if (messages.length === 0) {
       return jsonErr(c, 400, "EMPTY_THREAD", "Cannot summarize a thread with no messages.");
     }
@@ -754,6 +784,7 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
       summary_text: summary.summary_text,
       summarized_at: summarizedAt,
       message_count: messages.length,
+      total_message_count: thread.message_count,
       participants: summary.participants,
       linked_task_ids: summary.linked_task_ids,
     });

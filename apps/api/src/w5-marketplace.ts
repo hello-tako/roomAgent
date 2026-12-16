@@ -21,19 +21,37 @@ const LISTING_ID_RE = /^[a-z]+_[0-9a-f]{32}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{2,60}$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+$/;
 
+function sanitizeText(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      continue;
+    }
+    out += raw[i];
+  }
+  return out.trim();
+}
+
+const sanitizedString = (min: number, max: number) =>
+  z.string().transform(sanitizeText).pipe(z.string().min(min).max(max));
+
+const sanitizedOptionalMax = (max: number) =>
+  z.string().transform(sanitizeText).pipe(z.string().max(max)).optional();
+
 const agentManifestSchema = z.object({
-  role: z.string().trim().min(1).max(80).optional(),
-  instructions: z.string().trim().min(5).max(4000),
-  recommended_clients: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
-  tools: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
-  capabilities: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+  role: sanitizedString(1, 80).optional(),
+  instructions: sanitizedString(5, 4000),
+  recommended_clients: z.array(sanitizedString(1, 64)).max(20).optional(),
+  tools: z.array(sanitizedString(1, 80)).max(30).optional(),
+  capabilities: z.array(sanitizedString(1, 80)).max(30).optional(),
 });
 
 const submitListingSchema = z.object({
   slug: z.string().trim().regex(SLUG_RE, "Slug must be 3-61 lowercase alphanumeric/hyphen chars."),
   kind: z.enum(["agent", "pack"]),
-  name: z.string().trim().min(2).max(80),
-  summary: z.string().trim().min(10).max(400),
+  name: sanitizedString(2, 80),
+  summary: sanitizedString(10, 400),
   version: z.string().trim().regex(SEMVER_RE, "Version must be semver (e.g. 1.0.0)."),
   manifest: z.record(z.unknown()),
   price_cents: z.number().int().min(0).max(10_000_000).optional(),
@@ -42,12 +60,12 @@ const submitListingSchema = z.object({
 
 const moderateListingSchema = z.object({
   decision: z.enum(["approved", "rejected"]),
-  note: z.string().trim().max(500).optional(),
+  note: sanitizedOptionalMax(500),
 });
 
 const reviewListingSchema = z.object({
   rating: z.number().int().min(1).max(5),
-  comment: z.string().max(2000).optional(),
+  comment: sanitizedOptionalMax(2000),
 });
 
 const installListingSchema = z.object({
@@ -129,18 +147,6 @@ function mktErr(
     },
     status,
   );
-}
-
-function sanitizeText(raw: string): string {
-  let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
-      continue;
-    }
-    out += raw[i];
-  }
-  return out.trim();
 }
 
 function escapeLikePattern(term: string): string {
@@ -328,6 +334,95 @@ function isAllowlistedModeratorUser(env: Env, userId: string): boolean {
     .includes(userId);
 }
 
+async function isModerator(c: Ctx, actor?: MarketplaceActor): Promise<boolean> {
+  if (isAllowlistedModeratorToken(c)) {
+    return true;
+  }
+  const platformAdmin = await verifyPlatformAdmin(c);
+  if (platformAdmin) {
+    return true;
+  }
+  if (actor?.actorType === "human" && isAllowlistedModeratorUser(c.env, actor.actorId)) {
+    return true;
+  }
+  return false;
+}
+
+async function verifyMarketplaceRoomAccess(
+  c: Ctx,
+  actor: MarketplaceActor,
+  roomId: string,
+  mode: "read" | "install",
+): Promise<Response | string> {
+  if (!isId(roomId, "room")) {
+    return mktErr(
+      c,
+      mode === "install" ? 404 : 400,
+      mode === "install" ? "NOT_FOUND" : "INVALID_INPUT",
+      mode === "install" ? "Room was not found." : "room_id must be a valid room identifier.",
+    );
+  }
+
+  const row = await c.env.DB.prepare(
+    `SELECT r.id,
+            o.created_by_user_id AS primary_owner_id,
+            rr.role AS room_role,
+            EXISTS(
+              SELECT 1 FROM room_memberships m
+              WHERE m.org_id = r.org_id AND m.room_id = r.id
+                AND m.employee_id = ? AND m.status = 'active'
+            ) AS employee_joined,
+            (
+              SELECT h.role FROM organization_human_memberships h
+              WHERE h.org_id = r.org_id AND h.user_id = ? AND h.status = 'active'
+              LIMIT 1
+            ) AS human_org_role
+     FROM rooms r
+     JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+     LEFT JOIN room_roles rr
+       ON rr.org_id = r.org_id AND rr.room_id = r.id
+      AND rr.actor_type = ? AND rr.actor_id = ?
+     WHERE r.org_id = ? AND r.id = ? AND r.status = 'active'
+     LIMIT 1`,
+  )
+    .bind(actor.actorId, actor.actorId, actor.actorType, actor.actorId, actor.orgId, roomId)
+    .first<{
+      id: string;
+      primary_owner_id: string;
+      room_role: string | null;
+      employee_joined: number;
+      human_org_role: string | null;
+    }>();
+
+  if (!row) {
+    return mktErr(c, 404, "NOT_FOUND", "Room was not found.");
+  }
+
+  if (actor.actorType === "employee") {
+    if (mode === "install" || !row.employee_joined) {
+      return mktErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
+    }
+    return row.id;
+  }
+
+  const isOrgOwner =
+    actor.actorId === row.primary_owner_id ||
+    row.human_org_role === "owner" ||
+    actor.roles.includes("owner");
+  if (isOrgOwner) {
+    return row.id;
+  }
+
+  const hasValidHumanRoomRole = Boolean(
+    row.human_org_role &&
+    (row.room_role === "owner" || row.room_role === "approver" || row.room_role === "member"),
+  );
+  if (!hasValidHumanRoomRole) {
+    return mktErr(c, 403, "FORBIDDEN", "Actor does not have access to this room.");
+  }
+  return row.id;
+}
+
 /** Registers Wave W5-4 Community Marketplace routes. */
 export function registerW5MarketplaceRoutes(app: ApiApp): void {
   const flag = requireUltraFlag("W5_MARKETPLACE_ENABLED");
@@ -335,8 +430,38 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
   app.use("/orgs/:orgId/marketplace/*", flag);
 
   app.get("/orgs/:orgId/marketplace/listings", async (c) => {
-    const actor = await resolveMarketplaceActor(c, "room.read");
-    if (actor instanceof Response) return actor;
+    const orgIdParam = c.req.param("orgId");
+    if (!isId(orgIdParam, "org")) {
+      return mktErr(c, 404, "NOT_FOUND", "Organization was not found.");
+    }
+
+    let actor: MarketplaceActor;
+    const hasOrgAuth = Boolean(
+      c.req.header("authorization")?.trim() || c.req.header("cookie")?.trim(),
+    );
+    if (!hasOrgAuth && (isAllowlistedModeratorToken(c) || (await verifyPlatformAdmin(c)))) {
+      const orgExists = await c.env.DB.prepare(
+        `SELECT id FROM organizations WHERE id = ? AND status = 'active' LIMIT 1`,
+      )
+        .bind(orgIdParam)
+        .first<{ id: string }>();
+      if (!orgExists) {
+        return mktErr(c, 404, "NOT_FOUND", "Organization was not found.");
+      }
+      actor = {
+        orgId: orgIdParam,
+        actorType: "human",
+        actorId: "platform_moderator",
+        roles: [],
+        isOrgOwnerOrAdmin: false,
+      };
+    } else {
+      const resolved = await resolveMarketplaceActor(c, "room.read");
+      if (resolved instanceof Response) return resolved;
+      actor = resolved;
+    }
+
+    const canModerate = await isModerator(c, actor);
 
     const kind = c.req.query("kind")?.trim();
     if (kind && kind !== "agent" && kind !== "pack") {
@@ -348,7 +473,16 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       return mktErr(c, 400, "INVALID_INPUT", "status must be pending, approved, or rejected.");
     }
 
+    const rawRoomId = c.req.query("room_id")?.trim();
+    let targetRoomId: string | null = null;
+    if (rawRoomId) {
+      const verifiedRoom = await verifyMarketplaceRoomAccess(c, actor, rawRoomId, "read");
+      if (verifiedRoom instanceof Response) return verifiedRoom;
+      targetRoomId = verifiedRoom;
+    }
+
     const q = c.req.query("q")?.trim().toLowerCase() ?? "";
+    const revshareEnabled = isUltraFlagEnabled(c.env, "MARKETPLACE_REVSHARE_ENABLED");
 
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -356,12 +490,24 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
     if (status === "approved") {
       clauses.push(`moderation_status = 'approved'`);
     } else if (status === "pending" || status === "rejected") {
-      // Private drafts (pending/rejected) are strictly scoped to the publisher organization.
-      clauses.push(`moderation_status = ? AND publisher_org_id = ?`);
-      params.push(status, actor.orgId);
+      if (canModerate) {
+        clauses.push(`moderation_status = ?`);
+        params.push(status);
+      } else {
+        // Private drafts (pending/rejected) are strictly scoped to the publisher organization.
+        clauses.push(`moderation_status = ? AND publisher_org_id = ?`);
+        params.push(status, actor.orgId);
+      }
+    } else if (canModerate) {
+      clauses.push(`(moderation_status IN ('approved', 'pending') OR publisher_org_id = ?)`);
+      params.push(actor.orgId);
     } else {
       clauses.push(`(moderation_status = 'approved' OR publisher_org_id = ?)`);
       params.push(actor.orgId);
+    }
+
+    if (!revshareEnabled) {
+      clauses.push(`price_cents = 0`);
     }
 
     if (kind) {
@@ -386,13 +532,95 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
                  ORDER BY install_count DESC, updated_at DESC
                  LIMIT 100`;
 
-    const rows = await c.env.DB.prepare(sql)
-      .bind(...params)
-      .all<ListingRow>();
-    const revshareEnabled = isUltraFlagEnabled(c.env, "MARKETPLACE_REVSHARE_ENABLED");
+    const [rows, installRows] = await Promise.all([
+      c.env.DB.prepare(sql)
+        .bind(...params)
+        .all<ListingRow>(),
+      c.env.DB.prepare(
+        `SELECT listing_id
+         FROM w5_marketplace_installs
+         WHERE org_id = ? AND COALESCE(room_id, '') = ? AND status = 'active'
+         ORDER BY installed_at DESC`,
+      )
+        .bind(actor.orgId, targetRoomId ?? "")
+        .all<{ listing_id: string }>(),
+    ]);
+
+    const installedListingIds = [...new Set(installRows.results.map((r) => r.listing_id))];
+    const installedSet = new Set(installedListingIds);
 
     return c.json({
-      listings: rows.results.map((row) => serializeListing(row, revshareEnabled)),
+      ok: true,
+      can_moderate: canModerate,
+      installed_listing_ids: installedListingIds,
+      listings: rows.results.map((row) => ({
+        ...serializeListing(row, revshareEnabled),
+        ...(targetRoomId ? { installed: installedSet.has(row.id) } : {}),
+      })),
+    });
+  });
+
+  app.get("/orgs/:orgId/marketplace/installs", async (c) => {
+    const actor = await resolveMarketplaceActor(c, "room.read");
+    if (actor instanceof Response) return actor;
+
+    const rawRoomId = c.req.query("room_id")?.trim();
+    const revshareEnabled = isUltraFlagEnabled(c.env, "MARKETPLACE_REVSHARE_ENABLED");
+
+    let rows: { results: InstallRow[] };
+    if (rawRoomId) {
+      const verifiedRoom = await verifyMarketplaceRoomAccess(c, actor, rawRoomId, "read");
+      if (verifiedRoom instanceof Response) return verifiedRoom;
+      rows = await c.env.DB.prepare(
+        `SELECT id, listing_id, org_id, room_id, installed_by, charged_cents, revshare_ledger_json, status, installed_at
+         FROM w5_marketplace_installs
+         WHERE org_id = ? AND room_id = ? AND status = 'active'
+         ORDER BY installed_at DESC
+         LIMIT 100`,
+      )
+        .bind(actor.orgId, verifiedRoom)
+        .all<InstallRow>();
+    } else if (actor.isOrgOwnerOrAdmin) {
+      rows = await c.env.DB.prepare(
+        `SELECT id, listing_id, org_id, room_id, installed_by, charged_cents, revshare_ledger_json, status, installed_at
+         FROM w5_marketplace_installs
+         WHERE org_id = ? AND status = 'active'
+         ORDER BY installed_at DESC
+         LIMIT 100`,
+      )
+        .bind(actor.orgId)
+        .all<InstallRow>();
+    } else {
+      rows = await c.env.DB.prepare(
+        `SELECT i.id, i.listing_id, i.org_id, i.room_id, i.installed_by, i.charged_cents,
+                i.revshare_ledger_json, i.status, i.installed_at
+         FROM w5_marketplace_installs i
+         WHERE i.org_id = ? AND i.status = 'active'
+           AND (
+             i.room_id IS NULL
+             OR (? = 'employee' AND EXISTS (
+               SELECT 1 FROM room_memberships m
+               WHERE m.org_id = i.org_id AND m.room_id = i.room_id
+                 AND m.employee_id = ? AND m.status = 'active'
+             ))
+             OR (? = 'human' AND EXISTS (
+               SELECT 1 FROM room_roles rr
+               WHERE rr.org_id = i.org_id AND rr.room_id = i.room_id
+                 AND rr.actor_type = 'human' AND rr.actor_id = ?
+             ))
+           )
+         ORDER BY i.installed_at DESC
+         LIMIT 100`,
+      )
+        .bind(actor.orgId, actor.actorType, actor.actorId, actor.actorType, actor.actorId)
+        .all<InstallRow>();
+    }
+
+    const installedListingIds = [...new Set(rows.results.map((r) => r.listing_id))];
+    return c.json({
+      ok: true,
+      installed_listing_ids: installedListingIds,
+      installs: rows.results.map((row) => serializeInstall(row, revshareEnabled)),
     });
   });
 
@@ -714,13 +942,18 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
     }
 
     const listing = await c.env.DB.prepare(
-      `SELECT id, publisher_org_id, moderation_status
+      `SELECT id, publisher_org_id, publisher_user_id, moderation_status
        FROM w5_marketplace_listings
        WHERE id = ?
        LIMIT 1`,
     )
       .bind(listingId)
-      .first<{ id: string; publisher_org_id: string; moderation_status: string }>();
+      .first<{
+        id: string;
+        publisher_org_id: string;
+        publisher_user_id: string;
+        moderation_status: string;
+      }>();
 
     if (!listing) {
       return mktErr(c, 404, "NOT_FOUND", "Listing was not found.");
@@ -730,6 +963,14 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
         return mktErr(c, 404, "NOT_FOUND", "Listing was not found.");
       }
       return mktErr(c, 409, "LISTING_NOT_APPROVED", "Only approved listings can be reviewed.");
+    }
+    if (listing.publisher_org_id === actor.orgId || listing.publisher_user_id === actor.actorId) {
+      return mktErr(
+        c,
+        403,
+        "SELF_REVIEW_FORBIDDEN",
+        "Publishers cannot review their own marketplace listings.",
+      );
     }
 
     const reviewId = makeMktId("mktr");
@@ -847,20 +1088,27 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       );
     }
 
+    const chargedCents = revshareEnabled ? listing.price_cents : 0;
+
     let targetRoomId: string | null = null;
     if (parsed.data.room_id) {
-      if (!isId(parsed.data.room_id, "room")) {
-        return mktErr(c, 404, "NOT_FOUND", "Room was not found.");
-      }
-      const room = await c.env.DB.prepare(
-        `SELECT id FROM rooms WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
-      )
-        .bind(actor.orgId, parsed.data.room_id)
-        .first<{ id: string }>();
-      if (!room) {
-        return mktErr(c, 404, "NOT_FOUND", "Room was not found.");
-      }
-      targetRoomId = room.id;
+      const verifiedRoom = await verifyMarketplaceRoomAccess(
+        c,
+        actor,
+        parsed.data.room_id,
+        "install",
+      );
+      if (verifiedRoom instanceof Response) return verifiedRoom;
+      targetRoomId = verifiedRoom;
+    }
+
+    if ((!targetRoomId || chargedCents > 0) && !actor.isOrgOwnerOrAdmin) {
+      return mktErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Organization owner or admin permission is required for org-wide or paid marketplace installations.",
+      );
     }
 
     const existingInstall = await c.env.DB.prepare(
@@ -875,7 +1123,6 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       return mktErr(c, 409, "ALREADY_INSTALLED", "Listing is already installed for this target.");
     }
 
-    const chargedCents = revshareEnabled ? listing.price_cents : 0;
     const revshareBps = revshareEnabled ? listing.revshare_bps : 0;
     const platformFeeCents = Math.round((chargedCents * revshareBps) / 10_000);
     const publisherNetCents = chargedCents - platformFeeCents;
@@ -953,6 +1200,50 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
       const parsedPack = industryPackSchema.safeParse(parseJsonObject(listing.manifest_json));
       if (parsedPack.success) {
         const pack: IndustryPackManifest = parsedPack.data;
+        let w4InstallationId: string | null = null;
+        if (targetRoomId && isUltraFlagEnabled(c.env, "W4_PACKS_ENGINE_ENABLED")) {
+          const existingW4 = await c.env.DB.prepare(
+            `SELECT id, status FROM w4_pack_installations
+             WHERE org_id = ? AND room_id = ? AND pack_id = ?
+             ORDER BY installed_at DESC
+             LIMIT 1`,
+          )
+            .bind(actor.orgId, targetRoomId, pack.id)
+            .first<{ id: string; status: "active" | "archived" }>();
+
+          if (!existingW4) {
+            w4InstallationId = makeMktId("pins");
+            await c.env.DB.prepare(
+              `INSERT INTO w4_pack_installations (
+                 id, org_id, room_id, pack_id, pack_version, pack_source, manifest_json,
+                 installed_by, status, installed_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'custom_file', ?, ?, 'active', ?, ?)`,
+            )
+              .bind(
+                w4InstallationId,
+                actor.orgId,
+                targetRoomId,
+                pack.id,
+                pack.version,
+                JSON.stringify(pack),
+                actor.actorId,
+                now,
+                now,
+              )
+              .run();
+          } else if (existingW4.status !== "active") {
+            w4InstallationId = existingW4.id;
+            await c.env.DB.prepare(
+              `UPDATE w4_pack_installations
+               SET pack_version = ?, manifest_json = ?, installed_by = ?, status = 'active', updated_at = ?
+               WHERE id = ?`,
+            )
+              .bind(pack.version, JSON.stringify(pack), actor.actorId, now, existingW4.id)
+              .run();
+          } else {
+            w4InstallationId = existingW4.id;
+          }
+        }
         packReadiness = {
           pack_id: pack.id,
           category: pack.category,
@@ -960,6 +1251,7 @@ export function registerW5MarketplaceRoutes(app: ApiApp): void {
           suggested_roles: pack.suggested_roles.map((r) => r.role_id),
           workflow_steps_count: pack.workflow_steps.length,
           approval_gates_count: pack.approval_gates.length,
+          ...(w4InstallationId ? { w4_installation_id: w4InstallationId } : {}),
         };
       }
     }

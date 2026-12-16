@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  KumiroApiError,
   KumiroClient,
+  verifyKumiroConnectorSignature,
   verifyKumiroWebhookSignature,
   type FetchLike,
 } from "../src/v1-sdk";
@@ -9,7 +9,7 @@ import {
 const TEST_BASE_URL = "https://api.kumiro.example";
 const TEST_TOKEN = "placeholder-kmr-bot-token";
 
-async function signPayload(secret: string, timestampSec: number, rawBody: string): Promise<string> {
+async function hmacHex(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -18,14 +18,24 @@ async function signPayload(secret: string, timestampSec: number, rawBody: string
     false,
     ["sign"],
   );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(`${timestampSec}.${rawBody}`));
-  const hex = Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function signPayload(secret: string, timestampSec: number, rawBody: string): Promise<string> {
+  const hex = await hmacHex(secret, `${timestampSec}.${rawBody}`);
   return `t=${timestampSec},v1=${hex}`;
 }
 
 describe("Kumiro TypeScript SDK (v1-sdk)", () => {
-  it("sends Bearer auth header and covers status, me, rooms, messages, tasks, and webhooks", async () => {
-    const calls: Array<{ url: string; method: string; auth: string | null; body?: string }> = [];
+  it("sends Bearer auth header and covers status, me, rooms, listRoomMessages, messages, tasks, and webhooks", async () => {
+    const calls: Array<{
+      url: string;
+      method: string;
+      auth: string | null;
+      idem: string | null;
+      body?: string;
+    }> = [];
 
     const mockFetch: FetchLike = async (input, init) => {
       const headers = new Headers(init?.headers);
@@ -33,6 +43,7 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
         url: input,
         method: init?.method ?? "GET",
         auth: headers.get("authorization"),
+        idem: headers.get("x-idempotency-key"),
         body: typeof init?.body === "string" ? init.body : undefined,
       });
 
@@ -63,7 +74,23 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
           ],
         });
       }
-      if (input.endsWith("/v1/rooms/room_1/messages")) {
+      if (
+        input.endsWith("/v1/rooms/room_1/messages?limit=20&after_seq=5") &&
+        init?.method === "GET"
+      ) {
+        return Response.json({
+          room_id: "room_1",
+          events: [
+            {
+              type: "message.created",
+              event_id: "evt_6",
+              seq: 6,
+              data: { body: "Incremental event" },
+            },
+          ],
+        });
+      }
+      if (input.endsWith("/v1/rooms/room_1/messages") && init?.method === "POST") {
         return Response.json(
           { room_id: "room_1", seq: 42, event_id: "evt_42", duplicate: false },
           { status: 201 },
@@ -137,9 +164,14 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
     const rooms = await client.listRooms();
     expect(rooms.rooms).toHaveLength(1);
 
+    const history = await client.listRoomMessages("room_1", { limit: 20, afterSeq: 5 });
+    expect(history.room_id).toBe("room_1");
+    expect(history.events).toHaveLength(1);
+    expect(history.events[0]?.seq).toBe(6);
+
     const msg = await client.createMessage("room_1", {
       text: "Hello from SDK",
-      idempotency_key: "idem-msg-1",
+      idempotency_key: "placeholder-idem-msg-1",
     });
     expect(msg.seq).toBe(42);
 
@@ -165,12 +197,17 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
     for (const call of calls) {
       expect(call.auth).toBe(`Bearer ${TEST_TOKEN}`);
     }
-    expect(calls.find((c) => c.url.endsWith("/messages"))?.body).toBe(
-      JSON.stringify({ text: "Hello from SDK" }),
+    const postMsgCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/messages"));
+    expect(postMsgCall?.body).toBe(JSON.stringify({ text: "Hello from SDK" }));
+    expect(postMsgCall?.idem).toBe("placeholder-idem-msg-1");
+
+    const postTaskCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/tasks"));
+    expect(postTaskCall?.idem).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
   });
 
-  it("retries boundedly on HTTP 429 and 503 before succeeding or throwing KumiroApiError", async () => {
+  it("retries boundedly on HTTP 429/503 for GET and idempotent POSTs, but never retries POSTs without X-Idempotency-Key", async () => {
     let attempts = 0;
     const sleeps: number[] = [];
 
@@ -210,72 +247,105 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
     expect(attempts).toBe(3);
     expect(sleeps).toEqual([50]);
 
-    let exhaustedCalls = 0;
-    const always503 = new KumiroClient({
+    // Auto-generated X-Idempotency-Key on createMessage must be identical across retries of one call
+    const seenIdemKeys: string[] = [];
+    let msgAttempts = 0;
+    const msgClient = new KumiroClient({
       baseUrl: TEST_BASE_URL,
       token: TEST_TOKEN,
-      maxRetries: 1,
-      retryBaseDelayMs: 10,
+      maxRetries: 2,
+      retryBaseDelayMs: 0,
+      sleep: async () => {},
+      fetch: async (_url, init) => {
+        msgAttempts += 1;
+        seenIdemKeys.push(new Headers(init?.headers).get("x-idempotency-key") ?? "");
+        if (msgAttempts === 1) {
+          return new Response(JSON.stringify({ error: { code: "BUSY", message: "Retry" } }), {
+            status: 503,
+          });
+        }
+        return Response.json(
+          { room_id: "room_1", seq: 9, event_id: "evt_9", duplicate: false },
+          { status: 201 },
+        );
+      },
+    });
+    const sentMsg = await msgClient.createMessage("room_1", { text: "Retry safe message" });
+    expect(sentMsg.seq).toBe(9);
+    expect(seenIdemKeys).toHaveLength(2);
+    expect(seenIdemKeys[0]).toBeTruthy();
+    expect(seenIdemKeys[0]).toBe(seenIdemKeys[1]);
+
+    // Non-idempotent POSTs (createWebhook, testWebhook) must NOT retry on 429/503
+    let nonIdemPostCalls = 0;
+    const webhookClient = new KumiroClient({
+      baseUrl: TEST_BASE_URL,
+      token: TEST_TOKEN,
+      maxRetries: 3,
+      retryBaseDelayMs: 0,
       sleep: async () => {},
       fetch: async () => {
-        exhaustedCalls += 1;
+        nonIdemPostCalls += 1;
         return new Response(
-          JSON.stringify({
-            error: {
-              code: "UPSTREAM_UNAVAILABLE",
-              message: "Try again later",
-              request_id: "req_abc12345",
-            },
-          }),
-          { status: 503, headers: { "content-type": "application/json" } },
+          JSON.stringify({ error: { code: "SERVICE_BUSY", message: "Temporary outage" } }),
+          { status: 503 },
         );
       },
     });
 
-    await expect(always503.getStatus()).rejects.toMatchObject({
-      name: "KumiroApiError",
+    await expect(
+      webhookClient.createWebhook({
+        name: "No Retry Hook",
+        target_url: "https://hooks.kumiro.example/events",
+      }),
+    ).rejects.toMatchObject({ status: 503, code: "SERVICE_BUSY" });
+    expect(nonIdemPostCalls).toBe(1);
+
+    await expect(webhookClient.testWebhook("whk_123")).rejects.toMatchObject({
       status: 503,
-      code: "UPSTREAM_UNAVAILABLE",
-      requestId: "req_abc12345",
+      code: "SERVICE_BUSY",
     });
-    expect(exhaustedCalls).toBe(2);
+    expect(nonIdemPostCalls).toBe(2);
   });
 
-  it("throws typed KumiroApiError immediately on non-retryable 4xx errors", async () => {
-    let calls = 0;
-    const client = new KumiroClient({
+  it("handles 204/empty 2xx bodies without SyntaxError and parses error JSON regardless of content-type", async () => {
+    const emptyBodyClient = new KumiroClient({
       baseUrl: TEST_BASE_URL,
       token: TEST_TOKEN,
-      maxRetries: 3,
-      fetch: async () => {
-        calls += 1;
+      maxRetries: 0,
+      fetch: async (url) => {
+        if (url.endsWith("/whk_204")) {
+          return new Response(null, { status: 204 });
+        }
+        if (url.endsWith("/whk_empty200")) {
+          return new Response("   ", { status: 200 });
+        }
         return new Response(
           JSON.stringify({
             error: {
               code: "insufficient_scope",
               message: "Token lacks required scope.",
-              request_id: "req_scope99",
+              request_id: "req_plain_err",
             },
           }),
-          { status: 403, headers: { "content-type": "application/json" } },
+          { status: 403, headers: { "content-type": "text/plain" } },
         );
       },
     });
 
-    try {
-      await client.listWebhooks();
-      expect.unreachable("Expected KumiroApiError");
-    } catch (err) {
-      expect(err).toBeInstanceOf(KumiroApiError);
-      const apiErr = err as KumiroApiError;
-      expect(apiErr.status).toBe(403);
-      expect(apiErr.code).toBe("insufficient_scope");
-      expect(apiErr.requestId).toBe("req_scope99");
-    }
-    expect(calls).toBe(1);
+    expect(await emptyBodyClient.deleteWebhook("whk_204")).toEqual({});
+    expect(await emptyBodyClient.deleteWebhook("whk_empty200")).toEqual({});
+
+    await expect(emptyBodyClient.listWebhooks()).rejects.toMatchObject({
+      name: "KumiroApiError",
+      status: 403,
+      code: "insufficient_scope",
+      message: "Token lacks required scope.",
+      requestId: "req_plain_err",
+    });
   });
 
-  it("verifies Kumiro webhook HMAC-SHA256 signatures and rejects tampering/replays", async () => {
+  it("verifies Kumiro webhook & connector HMAC-SHA256 signatures and blocks NaN/negative replay bypasses", async () => {
     const webhookSecret = "placeholder-webhook-secret-value";
     const rawBody = JSON.stringify({ id: "evt_1", type: "webhook.test", data: { ping: true } });
     const now = 1_765_000_000;
@@ -298,6 +368,74 @@ describe("Kumiro TypeScript SDK (v1-sdk)", () => {
       await verifyKumiroWebhookSignature(webhookSecret, signature, rawBody, {
         nowSeconds: now + 301,
         toleranceSeconds: 300,
+      }),
+    ).toBe(false);
+
+    // [MED-03] NaN, Infinity, and negative replay tolerance MUST fail closed (never bypass replay window)
+    expect(
+      await verifyKumiroWebhookSignature(webhookSecret, signature, rawBody, {
+        nowSeconds: Number.NaN,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyKumiroWebhookSignature(webhookSecret, signature, rawBody, {
+        nowSeconds: now + 99_999,
+        toleranceSeconds: Number.NaN,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyKumiroWebhookSignature(webhookSecret, signature, rawBody, {
+        nowSeconds: now + 99_999,
+        toleranceSeconds: Number.POSITIVE_INFINITY,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyKumiroWebhookSignature(webhookSecret, signature, rawBody, {
+        nowSeconds: now,
+        toleranceSeconds: -1,
+      }),
+    ).toBe(false);
+
+    // [MED-02] Connector outbound signature verification (sha256=<hex> + X-Kumiro-Timestamp)
+    const connectorSecret = "placeholder-connector-secret-value";
+    const connectorBody = JSON.stringify({ connector_id: "w5td_1", text: "Hello outbound" });
+    const colonSig = `sha256=${await hmacHex(connectorSecret, `${now}:${connectorBody}`)}`;
+    const prefixedSig = `sha256=${await hmacHex(connectorSecret, `outbound:${now}:${connectorBody}`)}`;
+
+    expect(
+      await verifyKumiroConnectorSignature(connectorSecret, colonSig, String(now), connectorBody, {
+        nowSeconds: now,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyKumiroConnectorSignature(
+        connectorSecret,
+        prefixedSig,
+        String(now),
+        connectorBody,
+        { nowSeconds: now },
+      ),
+    ).toBe(true);
+    expect(
+      await verifyKumiroWebhookSignature(connectorSecret, colonSig, connectorBody, {
+        timestampHeader: String(now),
+        nowSeconds: now,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyKumiroConnectorSignature(connectorSecret, colonSig, String(now), connectorBody, {
+        nowSeconds: now + 301,
+        toleranceSeconds: 300,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyKumiroConnectorSignature(connectorSecret, colonSig, String(now), connectorBody, {
+        nowSeconds: Number.NaN,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyKumiroConnectorSignature(connectorSecret, signature, String(now), rawBody, {
+        nowSeconds: now,
       }),
     ).toBe(false);
 

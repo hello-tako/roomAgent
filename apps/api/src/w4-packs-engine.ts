@@ -1,10 +1,11 @@
 import { BUILTIN_PACKS } from "../../../packs/index";
 import {
+  MAX_PACK_JSON_BYTES,
   industryPackSchema,
   parsePackJson,
   type IndustryPackManifest,
 } from "../../../packages/schemas/src/pack-schema";
-import { createId, isId } from "@ai-company/domain";
+import { createId, isId, redactSecrets } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import {
@@ -13,6 +14,7 @@ import {
   effectiveLimit,
   enforcementEnabled,
   resolveEntitlement,
+  type LimitDenial,
 } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
@@ -46,6 +48,10 @@ const runStepBodySchema = z.object({
   agent_id: z.string().trim().min(1).optional(),
   input: z.record(z.unknown()).optional(),
   output: z.record(z.unknown()).optional(),
+});
+
+const approveStepBodySchema = z.object({
+  note: z.string().max(2000).optional(),
 });
 
 interface CustomPackManifestRow {
@@ -102,6 +108,69 @@ function makePackId(prefix: string): string {
 }
 
 const MAX_STEP_PAYLOAD_BYTES = 32_768;
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
+function sanitizeApprovalNote(rawNote: string | undefined): string | null {
+  if (typeof rawNote !== "string") return null;
+  let stripped = "";
+  for (let i = 0; i < rawNote.length; i += 1) {
+    const code = rawNote.charCodeAt(i);
+    if (code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127)) {
+      stripped += rawNote[i];
+    }
+  }
+  const cleaned = redactSecrets(stripped.trim());
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+async function checkTaskPlanLimit(
+  env: Env,
+  orgId: string,
+  incomingTaskCount: number,
+): Promise<LimitDenial | null> {
+  if (!enforcementEnabled(env)) return null;
+  const ent = await resolveEntitlement(env, orgId);
+  const planRow = await env.DB.prepare(
+    `SELECT limits_json FROM billing_plans WHERE code = ? LIMIT 1`,
+  )
+    .bind(ent.plan_code)
+    .first<{ limits_json: string | null }>()
+    .catch(() => null);
+  let taskLimit: number | null = null;
+  if (typeof planRow?.limits_json === "string") {
+    try {
+      const parsed = JSON.parse(planRow.limits_json) as Record<string, unknown>;
+      const rawTasks = parsed.tasks;
+      if (typeof rawTasks === "number" && Number.isFinite(rawTasks) && rawTasks >= 0) {
+        taskLimit = parsed.tasks_per_seat === true ? rawTasks * ent.seats : rawTasks;
+      }
+    } catch {
+      taskLimit = null;
+    }
+  }
+  if (taskLimit === null) return null;
+  const countRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS n
+     FROM tasks
+     WHERE org_id = ? AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')`,
+  )
+    .bind(orgId)
+    .first<{ n: number }>();
+  const used = Number(countRow?.n ?? 0);
+  return used >= taskLimit || used + incomingTaskCount > taskLimit
+    ? {
+        code: "PLAN_LIMIT_REACHED",
+        resource: "tasks",
+        plan_code: ent.plan_code,
+        limit: taskLimit,
+        used,
+      }
+    : null;
+}
 
 function jsonErr(
   c: Ctx,
@@ -188,6 +257,11 @@ function serializeInstallation(row: PackInstallationRow) {
 }
 
 function serializeStepRun(row: PackStepRunRow) {
+  const output = parseJsonRecord(row.output_json);
+  const approvalNote =
+    typeof output.approval_note === "string" && output.approval_note.length > 0
+      ? output.approval_note
+      : null;
   return {
     id: row.id,
     org_id: row.org_id,
@@ -197,7 +271,8 @@ function serializeStepRun(row: PackStepRunRow) {
     agent_id: row.agent_id,
     status: row.status,
     input: parseJsonRecord(row.input_json),
-    output: parseJsonRecord(row.output_json),
+    output,
+    approval_note: approvalNote,
     created_at: row.created_at,
     completed_at: row.completed_at,
   };
@@ -375,7 +450,10 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
     if (!raw) {
       return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Invalid JSON body.");
     }
-    if (JSON.stringify(raw).length > 65_536) {
+    if (
+      typeof raw.manifest_json !== "string" &&
+      utf8ByteLength(JSON.stringify(raw)) > MAX_PACK_JSON_BYTES
+    ) {
       return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Pack JSON exceeds 64 KB limit.");
     }
 
@@ -384,6 +462,9 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       if (typeof raw.manifest_json === "string") {
         manifest = parsePackJson(raw.manifest_json);
       } else if (raw.manifest && typeof raw.manifest === "object" && !Array.isArray(raw.manifest)) {
+        if (utf8ByteLength(JSON.stringify(raw.manifest)) > MAX_PACK_JSON_BYTES) {
+          return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Pack JSON exceeds 64 KB limit.");
+        }
         manifest = industryPackSchema.parse(raw.manifest);
       } else {
         manifest = industryPackSchema.parse(raw);
@@ -397,6 +478,11 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       );
     }
 
+    const manifestJson = JSON.stringify(manifest);
+    if (utf8ByteLength(manifestJson) > MAX_PACK_JSON_BYTES) {
+      return jsonErr(c, 400, "INVALID_PACK_MANIFEST", "Pack JSON exceeds 64 KB limit.");
+    }
+
     if (BUILTIN_PACKS.some((b) => b.id === manifest.id)) {
       return jsonErr(
         c,
@@ -406,9 +492,55 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       );
     }
 
+    const orgRoleRow = await c.env.DB.prepare(
+      `SELECT o.created_by_user_id AS owner_id,
+              (SELECT m.role
+               FROM organization_human_memberships m
+               WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'active'
+               LIMIT 1) AS member_role
+       FROM organizations o
+       WHERE o.id = ? AND o.status = 'active'
+       LIMIT 1`,
+    )
+      .bind(actor.actorId, actor.orgId)
+      .first<{ owner_id: string; member_role: string | null }>();
+    const isOrgOwnerOrAdmin =
+      Boolean(orgRoleRow) &&
+      (orgRoleRow!.owner_id === actor.actorId ||
+        orgRoleRow!.member_role === "owner" ||
+        orgRoleRow!.member_role === "admin");
+
+    const existingCustom = await c.env.DB.prepare(
+      `SELECT id, created_by, status
+       FROM w4_custom_pack_manifests
+       WHERE org_id = ? AND pack_id = ?
+       LIMIT 1`,
+    )
+      .bind(actor.orgId, manifest.id)
+      .first<{ id: string; created_by: string; status: "active" | "disabled" }>();
+
+    if (existingCustom) {
+      if (existingCustom.status === "disabled") {
+        if (!isOrgOwnerOrAdmin) {
+          return jsonErr(
+            c,
+            403,
+            "FORBIDDEN",
+            "Only an organization owner or admin can re-enable a disabled custom pack.",
+          );
+        }
+      } else if (!isOrgOwnerOrAdmin && existingCustom.created_by !== actor.actorId) {
+        return jsonErr(
+          c,
+          403,
+          "FORBIDDEN",
+          "Only the original author or an organization owner or admin can overwrite this custom pack.",
+        );
+      }
+    }
+
     const id = makePackId("cpkm");
     const now = new Date().toISOString();
-    const manifestJson = JSON.stringify(manifest);
 
     const record = await c.env.DB.prepare(
       `INSERT INTO w4_custom_pack_manifests (
@@ -419,10 +551,31 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
          manifest_json = excluded.manifest_json,
          status = 'active',
          updated_at = excluded.updated_at
+       WHERE (? = 1 OR (w4_custom_pack_manifests.status = 'active' AND w4_custom_pack_manifests.created_by = ?))
        RETURNING *`,
     )
-      .bind(id, actor.orgId, manifest.id, manifest.version, manifestJson, actor.actorId, now, now)
+      .bind(
+        id,
+        actor.orgId,
+        manifest.id,
+        manifest.version,
+        manifestJson,
+        actor.actorId,
+        now,
+        now,
+        isOrgOwnerOrAdmin ? 1 : 0,
+        actor.actorId,
+      )
       .first<CustomPackManifestRow>();
+
+    if (!record) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Permission denied to overwrite or re-enable this custom pack.",
+      );
+    }
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId: actor.orgId,
@@ -581,6 +734,38 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         status: accessRow.status,
         created_at: accessRow.created_at,
       };
+
+      const existingInstallation = await c.env.DB.prepare(
+        `SELECT * FROM w4_pack_installations
+         WHERE org_id = ? AND room_id = ? AND pack_id = ? AND status = 'active'
+         ORDER BY installed_at DESC
+         LIMIT 1`,
+      )
+        .bind(actor.orgId, targetRoom.id, resolved.manifest.id)
+        .first<PackInstallationRow>();
+
+      if (existingInstallation) {
+        return c.json(
+          {
+            ok: true,
+            deduplicated: true,
+            installation: serializeInstallation(existingInstallation),
+            room: targetRoom,
+            seeded_tasks: 0,
+            scaffolded_tasks: [],
+          },
+          200,
+        );
+      }
+
+      const taskQuota = await checkTaskPlanLimit(
+        c.env,
+        actor.orgId,
+        resolved.manifest.workflow_steps.length,
+      );
+      if (taskQuota) {
+        return c.json(denialBody(c.get("requestId"), taskQuota), 402);
+      }
     } else {
       if (actor.actorType !== "human") {
         return jsonErr(
@@ -589,6 +774,18 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
           "FORBIDDEN",
           "Only human operators may create new rooms when installing a pack.",
         );
+      }
+      const roomQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
+      if (roomQuota) {
+        return c.json(denialBody(c.get("requestId"), roomQuota), 402);
+      }
+      const taskQuota = await checkTaskPlanLimit(
+        c.env,
+        actor.orgId,
+        resolved.manifest.workflow_steps.length,
+      );
+      if (taskQuota) {
+        return c.json(denialBody(c.get("requestId"), taskQuota), 402);
       }
       const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
       const roomLimit = plan && effectiveLimit(plan, "rooms");
@@ -795,6 +992,17 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       return jsonErr(c, 404, "NOT_FOUND", "Pack step run was not found.");
     }
 
+    const rawBody = await readJsonObj(c);
+    const parsedBody = approveStepBodySchema.safeParse(rawBody ?? {});
+    if (!parsedBody.success) {
+      return jsonErr(
+        c,
+        400,
+        "INVALID_INPUT",
+        parsedBody.error.issues[0]?.message ?? "Invalid approval payload.",
+      );
+    }
+
     const existing = await c.env.DB.prepare(
       `SELECT * FROM w4_pack_step_runs
        WHERE id = ? AND org_id = ? AND room_id = ?
@@ -816,12 +1024,18 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
     }
 
     const now = new Date().toISOString();
+    const approvalNote = sanitizeApprovalNote(parsedBody.data.note);
     const mergedOutput = {
       ...parseJsonRecord(existing.output_json),
       awaiting_human_approval: false,
       approved_by: actor.actorId,
       approved_at: now,
+      approval_note: approvalNote,
     };
+    const mergedOutputJson = JSON.stringify(mergedOutput);
+    if (utf8ByteLength(mergedOutputJson) > MAX_STEP_PAYLOAD_BYTES) {
+      return jsonErr(c, 400, "INVALID_INPUT", "Approved step output exceeds 32 KB limit.");
+    }
 
     const updated = await c.env.DB.prepare(
       `UPDATE w4_pack_step_runs
@@ -831,7 +1045,7 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
        WHERE id = ? AND org_id = ? AND room_id = ? AND status = 'pending_approval'
        RETURNING *`,
     )
-      .bind(now, JSON.stringify(mergedOutput), runId, actor.orgId, actor.roomId)
+      .bind(now, mergedOutputJson, runId, actor.orgId, actor.roomId)
       .first<PackStepRunRow>();
 
     if (!updated) {
@@ -851,6 +1065,7 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         room_id: actor.roomId,
         installation_id: updated.installation_id,
         step_id: updated.step_id,
+        approval_note: approvalNote,
       },
     });
 
@@ -886,6 +1101,37 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       return jsonErr(c, 500, "CORRUPT_MANIFEST", "Installed pack manifest is invalid.");
     }
 
+    const flagManifest =
+      installation.pack_source === "builtin"
+        ? (BUILTIN_PACKS.find((p) => p.id === installation.pack_id) ?? manifest)
+        : manifest;
+    if (!isPackEnabled(c.env, flagManifest, installation.pack_source)) {
+      return jsonErr(
+        c,
+        404,
+        "FEATURE_DISABLED",
+        `Pack '${installation.pack_id}' is disabled by feature flag.`,
+      );
+    }
+    if (installation.pack_source === "custom_file") {
+      const disabledCustom = await c.env.DB.prepare(
+        `SELECT 1 AS disabled
+         FROM w4_custom_pack_manifests
+         WHERE org_id = ? AND pack_id = ? AND status = 'disabled'
+         LIMIT 1`,
+      )
+        .bind(actor.orgId, installation.pack_id)
+        .first<{ disabled: number }>();
+      if (disabledCustom) {
+        return jsonErr(
+          c,
+          404,
+          "FEATURE_DISABLED",
+          `Custom pack '${installation.pack_id}' has been disabled.`,
+        );
+      }
+    }
+
     const step = manifest.workflow_steps.find((s) => s.id === stepId);
     if (!step) {
       return jsonErr(
@@ -913,15 +1159,36 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
         return jsonErr(c, 404, "NOT_FOUND", "Agent employee was not found.");
       }
       const emp = await c.env.DB.prepare(
-        `SELECT status FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+        `SELECT e.status,
+                m.status AS room_member_status,
+                rr.role AS room_role
+         FROM employees e
+         LEFT JOIN room_memberships m
+           ON m.org_id = e.org_id
+          AND m.employee_id = e.id
+          AND m.room_id = ?
+          AND m.status = 'active'
+         LEFT JOIN room_roles rr
+           ON rr.org_id = e.org_id
+          AND rr.room_id = ?
+          AND rr.actor_type = 'employee'
+          AND rr.actor_id = e.id
+         WHERE e.org_id = ? AND e.id = ?
+         LIMIT 1`,
       )
-        .bind(actor.orgId, parsedBody.data.agent_id)
-        .first<{ status: string }>();
+        .bind(actor.roomId, actor.roomId, actor.orgId, parsedBody.data.agent_id)
+        .first<{ status: string; room_member_status: string | null; room_role: string | null }>();
       if (!emp) {
         return jsonErr(c, 404, "NOT_FOUND", "Agent employee was not found in this organization.");
       }
       if (emp.status !== "active") {
         return jsonErr(c, 403, "FORBIDDEN", "Agent employee is not active.");
+      }
+      if (emp.room_member_status !== "active") {
+        return jsonErr(c, 403, "FORBIDDEN", "Agent employee is not an active member of this room.");
+      }
+      if (emp.room_role === "agent_readonly") {
+        return jsonErr(c, 403, "FORBIDDEN", "Read-only agents cannot execute pack workflow steps.");
       }
       effectiveAgentId = parsedBody.data.agent_id;
     }
@@ -937,15 +1204,22 @@ export function registerW4PacksRoutes(app: Hono<AppEnv>): void {
       : "completed";
     const completedAt = requiresHumanApproval ? null : now;
     const inputJson = JSON.stringify(parsedBody.data.input ?? {});
+    const callerOutput = { ...(parsedBody.data.output ?? {}) };
+    delete callerOutput.approved_by;
+    delete callerOutput.approved_at;
+    delete callerOutput.approval_note;
     const outputJson = JSON.stringify({
-      ...(parsedBody.data.output ?? {}),
+      ...callerOutput,
       step_title: step.title,
       owner_role: step.owner_role,
       output_kind: step.output_kind,
       sample_output: step.sample_output,
       awaiting_human_approval: requiresHumanApproval,
     });
-    if (inputJson.length > MAX_STEP_PAYLOAD_BYTES || outputJson.length > MAX_STEP_PAYLOAD_BYTES) {
+    if (
+      utf8ByteLength(inputJson) > MAX_STEP_PAYLOAD_BYTES ||
+      utf8ByteLength(outputJson) > MAX_STEP_PAYLOAD_BYTES
+    ) {
       return jsonErr(c, 400, "INVALID_INPUT", "Step input or output exceeds 32 KB limit.");
     }
 

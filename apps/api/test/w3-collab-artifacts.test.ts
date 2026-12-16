@@ -1,3 +1,4 @@
+import { sha256Hex } from "@ai-company/domain";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
@@ -978,5 +979,873 @@ describe("Wave W3 real-time CRDT, rich artifacts, threads & external share/expor
     );
     expect(throttled.status).toBe(429);
     expect(throttled.headers.get("retry-after")).toBe("300");
+  });
+
+  it("enforces org/room active & lock checks, CORS, PBKDF2 + legacy hashes, per-IP lockout, 4096B body bound, and share RBAC", async () => {
+    const { store, org } = await createStudio("W3 Share Isolation Org");
+    const room = await store.createRoom(org.id, { name: "Share Guard Room", departmentId: null });
+    const ownerId = org.createdByUserId;
+    const ownerToken = await issueHumanToken(org.id, ownerId);
+    const orgStub = organizationStub(org.id);
+
+    // Approver human + regular member human
+    const approverHuman = await store.createHumanUser({ displayName: "Placeholder Approver" });
+    await orgStub.upsertHumanMember({
+      orgId: org.id,
+      actorType: "human",
+      actorId: ownerId,
+      targetUserId: approverHuman.id,
+      role: "member",
+    });
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'human', ?, 'approver')`,
+    )
+      .bind(org.id, room.id, approverHuman.id)
+      .run();
+    const approverToken = await issueHumanToken(org.id, approverHuman.id);
+
+    const memberHuman = await store.createHumanUser({ displayName: "Placeholder Member" });
+    await orgStub.upsertHumanMember({
+      orgId: org.id,
+      actorType: "human",
+      actorId: ownerId,
+      targetUserId: memberHuman.id,
+      role: "member",
+    });
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'human', ?, 'member')`,
+    )
+      .bind(org.id, room.id, memberHuman.id)
+      .run();
+    const memberToken = await issueHumanToken(org.id, memberHuman.id);
+
+    // Read-only viewer human (org viewer has room.read/artifact.read, not artifact.create)
+    const viewerHuman = await store.createHumanUser({ displayName: "Placeholder Viewer" });
+    await orgStub.upsertHumanMember({
+      orgId: org.id,
+      actorType: "human",
+      actorId: ownerId,
+      targetUserId: viewerHuman.id,
+      role: "viewer",
+    });
+    const viewerToken = await issueHumanToken(org.id, viewerHuman.id);
+
+    const onEnv = w3Env({
+      W1_RATE_LIMIT_ENABLED: "0",
+      LANDING_ORIGIN: "https://kumiro.ai",
+      WEB_ORIGIN: "https://console.kumiro.ai",
+    });
+
+    const artRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "doc",
+          title: "Share Security Brief",
+          content: { markdown: "Confidential architecture summary." },
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(artRes.status).toBe(201);
+    const artId = ((await artRes.json()) as { artifact: { id: string } }).artifact.id;
+
+    // Read-only viewer denied share creation (requires artifact.create)
+    const viewerCreateShare = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${artId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${viewerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ ttl_hours: 12 }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(viewerCreateShare.status).toBe(403);
+
+    // Owner creates PBKDF2-protected share
+    const shareRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${artId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            ttl_hours: 24,
+            password: "placeholder-pbkdf2-secret",
+            allow_export: true,
+          }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(shareRes.status).toBe(201);
+    const shareData = (await shareRes.json()) as {
+      share: { id: string };
+      share_token: string;
+    };
+
+    // Verify stored hash uses pbkdf2$100000$<64-hex>
+    const storedRow = await env.DB.prepare(
+      `SELECT password_salt, password_hash FROM w3_external_shares WHERE id = ?`,
+    )
+      .bind(shareData.share.id)
+      .first<{ password_salt: string; password_hash: string }>();
+    expect(storedRow?.password_hash).toMatch(/^pbkdf2\$100000\$[0-9a-f]{64}$/);
+
+    // CORS on /v1/shares/* allows LANDING_ORIGIN & WEB_ORIGIN without credentials, rejects unknown origin
+    const corsLanding = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        method: "OPTIONS",
+        headers: { origin: "https://kumiro.ai" },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(corsLanding.status).toBe(204);
+    expect(corsLanding.headers.get("access-control-allow-origin")).toBe("https://kumiro.ai");
+    expect(corsLanding.headers.get("access-control-allow-credentials")).toBeNull();
+
+    const corsWeb = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        method: "POST",
+        headers: {
+          origin: "https://console.kumiro.ai",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ password: "placeholder-pbkdf2-secret" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(corsWeb.status).toBe(200);
+    expect(corsWeb.headers.get("access-control-allow-origin")).toBe("https://console.kumiro.ai");
+    expect(corsWeb.headers.get("access-control-allow-credentials")).toBeNull();
+
+    const corsEvil = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        headers: { origin: "https://evil.example" },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(corsEvil.status).toBe(403);
+
+    // > 4096 UTF-8 byte body rejected with 413 PAYLOAD_TOO_LARGE
+    const hugeBodyRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "placeholder-pbkdf2-secret", pad: "x".repeat(4200) }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(hugeBodyRes.status).toBe(413);
+    expect(((await hugeBodyRes.json()) as { error: { code: string } }).error.code).toBe(
+      "PAYLOAD_TOO_LARGE",
+    );
+
+    // Per-IP lockout: 8 concurrent wrong attempts from 203.0.113.1 lock out 203.0.113.1, NOT 203.0.113.2
+    const parallelGuesses = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        worker.fetch(
+          new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+            method: "POST",
+            headers: {
+              "cf-connecting-ip": "203.0.113.1",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ password: `placeholder-wrong-${idx}` }),
+          }),
+          onEnv,
+          ctx,
+        ),
+      ),
+    );
+    const count403 = parallelGuesses.filter((r) => r.status === 403).length;
+    const count429 = parallelGuesses.filter((r) => r.status === 429).length;
+    expect(count403).toBe(5);
+    expect(count429).toBe(3);
+
+    const ip1Blocked = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "203.0.113.1",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ password: "placeholder-pbkdf2-secret" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(ip1Blocked.status).toBe(429);
+    expect(ip1Blocked.headers.get("retry-after")).toBe("300");
+
+    const ip2Allowed = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "203.0.113.2",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ password: "placeholder-pbkdf2-secret" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(ip2Allowed.status).toBe(200);
+
+    // Legacy 64-hex sha256("${salt}:${password}") backwards compatibility
+    const legacyHash = await sha256Hex(`${storedRow!.password_salt}:placeholder-legacy-secret`);
+    await env.DB.prepare(`UPDATE w3_external_shares SET password_hash = ? WHERE id = ?`)
+      .bind(legacyHash, shareData.share.id)
+      .run();
+
+    const legacyOk = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "203.0.113.2",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ password: "placeholder-legacy-secret" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(legacyOk.status).toBe(200);
+
+    // Tenant/Room active & org lock guards on /v1/shares/:token -> 404 SHARE_NOT_FOUND
+    await env.DB.prepare(`UPDATE organizations SET status = 'suspended' WHERE id = ?`)
+      .bind(org.id)
+      .run();
+    const suspendedRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        headers: {
+          "cf-connecting-ip": "203.0.113.2",
+          "x-share-password": "placeholder-legacy-secret",
+        },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(suspendedRes.status).toBe(404);
+    expect(((await suspendedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "SHARE_NOT_FOUND",
+    );
+    await env.DB.prepare(`UPDATE organizations SET status = 'active' WHERE id = ?`)
+      .bind(org.id)
+      .run();
+
+    await env.DB.prepare(
+      `INSERT INTO platform_org_controls (org_id, locked) VALUES (?, 1)
+       ON CONFLICT(org_id) DO UPDATE SET locked = 1`,
+    )
+      .bind(org.id)
+      .run();
+    const lockedOrgRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        headers: {
+          "cf-connecting-ip": "203.0.113.2",
+          "x-share-password": "placeholder-legacy-secret",
+        },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(lockedOrgRes.status).toBe(404);
+    expect(((await lockedOrgRes.json()) as { error: { code: string } }).error.code).toBe(
+      "SHARE_NOT_FOUND",
+    );
+    await env.DB.prepare(`UPDATE platform_org_controls SET locked = 0 WHERE org_id = ?`)
+      .bind(org.id)
+      .run();
+
+    await env.DB.prepare(`UPDATE rooms SET status = 'archived' WHERE id = ?`).bind(room.id).run();
+    const archivedRoomRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${shareData.share_token}`, {
+        headers: {
+          "cf-connecting-ip": "203.0.113.2",
+          "x-share-password": "placeholder-legacy-secret",
+        },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(archivedRoomRes.status).toBe(404);
+    expect(((await archivedRoomRes.json()) as { error: { code: string } }).error.code).toBe(
+      "SHARE_NOT_FOUND",
+    );
+    await env.DB.prepare(`UPDATE rooms SET status = 'active' WHERE id = ?`).bind(room.id).run();
+
+    // Revoke RBAC: non-creator room member denied (403); approver allowed (200); creator allowed on own share (200)
+    const nonCreatorRevoke = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/shares/${shareData.share.id}/revoke`,
+        { method: "POST", headers: { authorization: `Bearer ${memberToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(nonCreatorRevoke.status).toBe(403);
+
+    const approverRevoke = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/shares/${shareData.share.id}/revoke`,
+        { method: "POST", headers: { authorization: `Bearer ${approverToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(approverRevoke.status).toBe(200);
+
+    const memberShareRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${artId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${memberToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ ttl_hours: 12 }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(memberShareRes.status).toBe(201);
+    const memberShareId = ((await memberShareRes.json()) as { share: { id: string } }).share.id;
+
+    const creatorSelfRevoke = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/shares/${memberShareId}/revoke`,
+        { method: "POST", headers: { authorization: `Bearer ${memberToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(creatorSelfRevoke.status).toBe(200);
+  });
+
+  it("exports computed sheet formulas, WinAnsi/Vietnamese PDF with valid xref, CRDT doc plain_text, media ZIP/share, and media re-upload reset", async () => {
+    const { store, org } = await createStudio("W3 Export & Media Audit Org");
+    const room = await store.createRoom(org.id, { name: "Export Audit Room", departmentId: null });
+    const ownerToken = await issueHumanToken(org.id, org.createdByUserId);
+    const onEnv = w3Env({ W1_RATE_LIMIT_ENABLED: "0" });
+
+    // 1. Sheet export: computed_cells (200 instead of =SUM(...)), numeric (row, col) sort, pipe/newline escaping
+    const sheetRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "sheet",
+          title: "Computed Export Sheet",
+          content: {
+            cells: {
+              A10: "Row10|Pipe\r\nNext",
+              A2: "=SUM(A1:B1)",
+              B1: 120,
+              A1: 80,
+            },
+          },
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(sheetRes.status).toBe(201);
+    const sheetId = ((await sheetRes.json()) as { artifact: { id: string } }).artifact.id;
+
+    const sheetMdRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${sheetId}/export?format=md`,
+        { headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(sheetMdRes.status).toBe(200);
+    const sheetMd = await sheetMdRes.text();
+    expect(sheetMd).toContain("| A2 | 200 |");
+    expect(sheetMd).not.toContain("=SUM(A1:B1)");
+    expect(sheetMd).toContain("| A10 | Row10\\|Pipe Next |");
+    expect(sheetMd.indexOf("| A1 |")).toBeLessThan(sheetMd.indexOf("| B1 |"));
+    expect(sheetMd.indexOf("| B1 |")).toBeLessThan(sheetMd.indexOf("| A2 |"));
+    expect(sheetMd.indexOf("| A2 |")).toBeLessThan(sheetMd.indexOf("| A10 |"));
+
+    const sheetPdfRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${sheetId}/export?format=pdf`,
+        { headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(sheetPdfRes.status).toBe(200);
+    const sheetPdfText = new TextDecoder("latin1").decode(await sheetPdfRes.arrayBuffer());
+    expect(sheetPdfText).toContain("| A2 | 200 |");
+    expect(sheetPdfText).not.toContain("=SUM");
+
+    const sheetZipRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${sheetId}/export?format=zip`,
+        { headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(sheetZipRes.status).toBe(200);
+    const sheetZipText = new TextDecoder("latin1").decode(await sheetZipRes.arrayBuffer());
+    expect(sheetZipText).toContain("| A2 | 200 |");
+
+    // 2. CRDT-linked doc + accented/Vietnamese/emoji PDF export with exact byte-offset xref verification
+    const crdtCreate = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/docs`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Báo cáo Tiến độ CRDT",
+          initial_text: "Seed: ",
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(crdtCreate.status).toBe(201);
+    const crdtCreated = (await crdtCreate.json()) as {
+      doc: { id: string; yjs_state_b64: string };
+    };
+
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, base64ToUint8(crdtCreated.doc.yjs_state_b64));
+    const ytext = ydoc.getText("content");
+    ydoc.transact(() => {
+      ytext.insert(
+        ytext.length,
+        "Café résumé — “€200 / £150 / ¥3000” | Đội ngũ Ước mơ Ăn mừng Việt Nam 🚀",
+      );
+    });
+    const syncRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/docs/${crdtCreated.doc.id}/sync`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ update_b64: uint8ToBase64(Y.encodeStateAsUpdate(ydoc)) }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(syncRes.status).toBe(200);
+
+    const crdtDocArtRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "doc",
+          title: "Báo cáo Tiến độ — Café",
+          doc_id: crdtCreated.doc.id,
+          content: {},
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(crdtDocArtRes.status).toBe(201);
+    const crdtArtId = ((await crdtDocArtRes.json()) as { artifact: { id: string } }).artifact.id;
+
+    const crdtShareRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${crdtArtId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ ttl_hours: 12, allow_export: true }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(crdtShareRes.status).toBe(201);
+    const crdtShareToken = ((await crdtShareRes.json()) as { share_token: string }).share_token;
+
+    const publicDocView = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${crdtShareToken}`),
+      onEnv,
+      ctx,
+    );
+    expect(publicDocView.status).toBe(200);
+    const publicDocJson = (await publicDocView.json()) as {
+      artifact: { plain_text: string | null; content: Record<string, unknown> };
+    };
+    expect(publicDocJson.artifact.plain_text).toContain("Đội ngũ Ước mơ Ăn mừng Việt Nam");
+    expect(Object.keys(publicDocJson.artifact.content).length).toBeGreaterThan(0);
+
+    const publicMdRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${crdtShareToken}/export?format=md`),
+      onEnv,
+      ctx,
+    );
+    expect(publicMdRes.status).toBe(200);
+    expect(await publicMdRes.text()).toContain("Café résumé — “€200 / £150 / ¥3000”");
+
+    const publicPdfRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${crdtShareToken}/export?format=pdf`),
+      onEnv,
+      ctx,
+    );
+    expect(publicPdfRes.status).toBe(200);
+    const pdfBytes = new Uint8Array(await publicPdfRes.arrayBuffer());
+    const pdfLatin1 = new TextDecoder("latin1").decode(pdfBytes);
+    expect(pdfLatin1.startsWith("%PDF-1.4\n")).toBe(true);
+    expect(pdfLatin1).toContain("/Encoding /WinAnsiEncoding");
+    expect(pdfLatin1).toContain("Caf\\351 r\\351sum\\351 \\227 \\223\\200200");
+    expect(pdfLatin1).toContain("Doi ngu Uoc mo An mung Viet Nam");
+    expect(pdfLatin1).toContain("([U+1F680]) Tj");
+    expect(pdfLatin1.trimEnd().endsWith("%%EOF")).toBe(true);
+
+    // Verify exact 20-byte xref table entries point to exact byte offsets of each PDF object
+    const startXrefMatch = /startxref\n(\d+)\n%%EOF/.exec(pdfLatin1);
+    expect(startXrefMatch).not.toBeNull();
+    const xrefPos = Number(startXrefMatch![1]);
+    expect(pdfLatin1.slice(xrefPos, xrefPos + 5)).toBe("xref\n");
+    const xrefLines = pdfLatin1.slice(xrefPos).split("\n");
+    const headerMatch = /^0 (\d+)$/.exec(xrefLines[1] ?? "");
+    expect(headerMatch).not.toBeNull();
+    const entryCount = Number(headerMatch![1]);
+    for (let objIdx = 1; objIdx < entryCount; objIdx += 1) {
+      const entryLine = `${xrefLines[2 + objIdx]!}\n`;
+      expect(entryLine.length).toBe(20);
+      const objOffset = Number.parseInt(entryLine.slice(0, 10), 10);
+      const sliceAtOffset = new TextDecoder("latin1").decode(
+        pdfBytes.slice(objOffset, objOffset + 20),
+      );
+      expect(sliceAtOffset.startsWith(`${objIdx} 0 obj\n`)).toBe(true);
+    }
+
+    // 3. Media artifact: R2 binary in ZIP + GET/POST /v1/shares/:token/media + re-upload resets approved -> draft & bumps version
+    const mediaCreate = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "media",
+          title: "Diagram Mockup",
+          content: { caption: "v1 diagram" },
+        }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(mediaCreate.status).toBe(201);
+    const mediaId = ((await mediaCreate.json()) as { artifact: { id: string } }).artifact.id;
+
+    const pngV1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const up1 = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${mediaId}/media`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "image/png" },
+          body: pngV1,
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(up1.status).toBe(201);
+    const up1Version = ((await up1.json()) as { artifact: { current_version: number } }).artifact
+      .current_version;
+
+    // Submit & approve media artifact
+    await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${mediaId}/review`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ action: "submit_review" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    const approveMedia = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${mediaId}/review`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(approveMedia.status).toBe(200);
+
+    // Re-uploading binary onto approved media artifact must reset review_status -> 'draft' and increment current_version
+    const pngV2 = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc,
+    ]);
+    const up2 = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${mediaId}/media`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "image/png" },
+          body: pngV2,
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(up2.status).toBe(201);
+    const up2Json = (await up2.json()) as {
+      artifact: { review_status: string; current_version: number };
+    };
+    expect(up2Json.artifact.review_status).toBe("draft");
+    expect(up2Json.artifact.current_version).toBeGreaterThan(up1Version);
+
+    // Media ZIP export includes binary file alongside artifact.md and metadata.json
+    const mediaZipRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${mediaId}/export?format=zip`,
+        { headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(mediaZipRes.status).toBe(200);
+    const mediaZipBytes = new Uint8Array(await mediaZipRes.arrayBuffer());
+    const mediaZipLatin1 = new TextDecoder("latin1").decode(mediaZipBytes);
+    expect(mediaZipLatin1).toContain("artifact.md");
+    expect(mediaZipLatin1).toContain("metadata.json");
+    expect(mediaZipLatin1).toContain("media/diagram-mockup.png");
+
+    // Public share /v1/shares/:token/media serves binary with Content-Disposition: attachment and nosniff
+    const mediaShareRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/collab/artifacts/${mediaId}/shares`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ ttl_hours: 12, password: "placeholder-media-pw" }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(mediaShareRes.status).toBe(201);
+    const mediaShareToken = ((await mediaShareRes.json()) as { share_token: string }).share_token;
+
+    const pubMediaRes = await worker.fetch(
+      new Request(`https://placeholder-api.test/v1/shares/${mediaShareToken}/media`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "placeholder-media-pw" }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(pubMediaRes.status).toBe(200);
+    expect(pubMediaRes.headers.get("content-disposition")).toContain("attachment;");
+    expect(pubMediaRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(new Uint8Array(await pubMediaRes.arrayBuffer())).toEqual(pngV2);
+  });
+
+  it("pre-verifies thread task.assign & eligible assignee before TaskDO, syncs room_board, and summarizes >500 messages", async () => {
+    const { store, org } = await createStudio("W3 Thread Hardening Org");
+    const room = await store.createRoom(org.id, { name: "Thread Audit Room", departmentId: null });
+    const ownerId = org.createdByUserId;
+    const ownerToken = await issueHumanToken(org.id, ownerId);
+    const orgStub = organizationStub(org.id);
+    const empRole = await store.getRoleByCode(org.id, "employee");
+
+    const setupRoomEmp = async (name: string) => {
+      const emp = await hire(store, org.id, name);
+      await orgStub.adoptEmployee({
+        orgId: org.id,
+        actorType: "human",
+        actorId: ownerId,
+        employeeId: emp.id,
+      });
+      await orgStub.assignRole({
+        orgId: org.id,
+        actorType: "human",
+        actorId: ownerId,
+        employeeId: emp.id,
+        roleId: empRole!.id,
+      });
+      await roomStub(org.id, room.id).join({
+        orgId: org.id,
+        roomId: room.id,
+        actorType: "human",
+        actorId: ownerId,
+        employeeId: emp.id,
+      });
+      return emp;
+    };
+
+    const activeEmp = await setupRoomEmp("placeholder-active-worker");
+    const activeEmpTokenNoAssign = await issueAgentToken(org.id, ownerId, activeEmp.id);
+
+    const readonlyEmp = await setupRoomEmp("placeholder-readonly-worker");
+    await env.DB.prepare(
+      `INSERT INTO room_roles (org_id, room_id, actor_type, actor_id, role)
+       VALUES (?, ?, 'employee', ?, 'agent_readonly')`,
+    )
+      .bind(org.id, room.id, readonlyEmp.id)
+      .run();
+
+    const onEnv = w3Env({ W1_RATE_LIMIT_ENABLED: "0" });
+
+    const thrCreate = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/threads`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ title: "Long Architecture Thread", body: "Message 1 opening." }),
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(thrCreate.status).toBe(201);
+    const threadId = ((await thrCreate.json()) as { thread: { id: string } }).thread.id;
+
+    // 1. Agent without task.assign scope rejected BEFORE creating orphan task
+    const noAssignRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/threads/${threadId}/replies`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${activeEmpTokenNoAssign}`,
+            "x-employee-id": activeEmp.id,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            body: "Trying to assign without task.assign scope",
+            create_task: { title: "Should Not Exist 1", assignee_id: activeEmp.id },
+          }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(noAssignRes.status).toBe(403);
+
+    // 2. agent_readonly employee rejected BEFORE creating orphan task
+    const readonlyAssignRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/threads/${threadId}/replies`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            body: "Trying to assign to agent_readonly",
+            create_task: { title: "Should Not Exist 2", assignee_id: readonlyEmp.id },
+          }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(readonlyAssignRes.status).toBe(403);
+
+    const orphanCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM tasks WHERE org_id = ? AND room_id = ?`,
+    )
+      .bind(org.id, room.id)
+      .first<{ cnt: number }>();
+    expect(orphanCount?.cnt).toBe(0);
+
+    // 3. Valid create_task inserts into room_board
+    const validReply = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/threads/${threadId}/replies`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            body: "Creating valid board task",
+            create_task: { title: "Board Synced Task", assignee_id: activeEmp.id },
+          }),
+        },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(validReply.status).toBe(201);
+    const createdTaskId = ((await validReply.json()) as { created_task: { task_id: string } })
+      .created_task.task_id;
+    const boardRow = await env.DB.prepare(
+      `SELECT task_id FROM room_board WHERE org_id = ? AND room_id = ? AND task_id = ?`,
+    )
+      .bind(org.id, room.id, createdTaskId)
+      .first<{ task_id: string }>();
+    expect(boardRow?.task_id).toBe(createdTaskId);
+
+    // 4. Summarize > 500 messages fetches latest 500 chronologically and returns total_message_count
+    // Thread currently has 2 messages; insert 503 more (total = 505), putting decision in message #505
+    const baseMs = Date.now() + 1000;
+    const insertBatch: D1PreparedStatement[] = [];
+    for (let idx = 3; idx <= 505; idx += 1) {
+      const iso = new Date(baseMs + idx * 1000).toISOString();
+      const msgBody =
+        idx === 505
+          ? "We decided to finalize late-thread tail window summarization."
+          : `Discussion update note #${idx}`;
+      insertBatch.push(
+        env.DB.prepare(
+          `INSERT INTO w3_thread_messages (
+             id, thread_id, org_id, room_id, author_type, author_id, body, linked_task_id, created_at
+           ) VALUES (?, ?, ?, ?, 'human', ?, ?, NULL, ?)`,
+        ).bind(
+          `tmsg_${String(idx).padStart(32, "0")}`,
+          threadId,
+          org.id,
+          room.id,
+          ownerId,
+          msgBody,
+          iso,
+        ),
+      );
+    }
+    insertBatch.push(
+      env.DB.prepare(
+        `UPDATE w3_message_threads SET message_count = 505 WHERE org_id = ? AND room_id = ? AND id = ?`,
+      ).bind(org.id, room.id, threadId),
+    );
+    await env.DB.batch(insertBatch);
+
+    const sumRes = await worker.fetch(
+      new Request(
+        `https://placeholder-api.test/orgs/${org.id}/rooms/${room.id}/threads/${threadId}/summarize`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      ),
+      onEnv,
+      ctx,
+    );
+    expect(sumRes.status).toBe(200);
+    const sumJson = (await sumRes.json()) as {
+      summary_text: string;
+      message_count: number;
+      total_message_count: number;
+    };
+    expect(sumJson.message_count).toBe(500);
+    expect(sumJson.total_message_count).toBe(505);
+    expect(sumJson.summary_text).toContain(
+      "We decided to finalize late-thread tail window summarization.",
+    );
   });
 });

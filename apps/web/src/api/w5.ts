@@ -28,6 +28,8 @@ export interface ChatConnectorRecord {
   channel: ChatChannel;
   external_target_id: string;
   secret_hint: string;
+  outbound_token_hint?: string | null;
+  inbound_url?: string;
   wake_policy: ChatWakePolicy;
   sender_allowlist?: string[];
   sender_allowlist_json?: string;
@@ -74,6 +76,7 @@ export interface ToolConnectorRecord {
   mode: ToolConnectorMode;
   target_ref: string;
   secret_hint: string;
+  inbound_url?: string;
   config?: Record<string, unknown>;
   config_json?: string;
   status: "active" | "paused";
@@ -129,6 +132,7 @@ export interface MarketplaceListingRecord {
   install_count: number;
   rating_avg: number;
   rating_count: number;
+  installed?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -155,12 +159,50 @@ export interface MarketplaceInstallRecord {
   installed_at: string;
 }
 
-export function isW5FeatureDisabledError(err: unknown): boolean {
-  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
+export interface RoomSnapshotMember {
+  employee_id?: string;
+  id?: string;
+  display_name?: string;
+  status?: string;
+  joined_at?: string;
 }
+
+export interface RoomSnapshotResponse {
+  room_id?: string;
+  room?: {
+    id?: string;
+    name?: string;
+    members?: RoomSnapshotMember[];
+  };
+  members?: RoomSnapshotMember[];
+}
+
+export interface PublicWebhookTestResult {
+  ok?: boolean;
+  delivered?: boolean;
+  webhook_id?: string;
+  event_id?: string;
+  status_code?: number;
+  signature_header?: string;
+}
+
+export function isW5FeatureDisabledError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status === 404) return err.code === "FEATURE_DISABLED";
+  return err.code === "FEATURE_DISABLED";
+}
+
+export const isFeatureDisabledError = isW5FeatureDisabledError;
 
 function roomIntegrationsBase(orgId: string, roomId: string): string {
   return `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}`;
+}
+
+export async function getRoomSnapshot(
+  orgId: string,
+  roomId: string,
+): Promise<RoomSnapshotResponse> {
+  return requestJson<RoomSnapshotResponse>(`${roomIntegrationsBase(orgId, roomId)}/snapshot`);
 }
 
 // ---------------------------------------------------------------------------
@@ -187,11 +229,12 @@ export async function createChatConnector(
     channel: ChatChannel;
     external_target_id: string;
     signing_secret: string;
+    outbound_token?: string;
     wake_policy: ChatWakePolicy;
     sender_allowlist?: string[];
   },
 ): Promise<{ ok: true; connector: ChatConnectorRecord }> {
-  return requestJson<{ ok: true; connector: ChatConnectorRecord }>(
+  const res = await requestJson<{ ok?: boolean; connector: ChatConnectorRecord }>(
     `${roomIntegrationsBase(orgId, roomId)}/chat-connectors`,
     {
       method: "POST",
@@ -199,6 +242,7 @@ export async function createChatConnector(
       idempotencyKey: makeIdempotencyKey("w5chat"),
     },
   );
+  return { ok: true, connector: res.connector };
 }
 
 export async function deleteChatConnector(
@@ -243,7 +287,7 @@ export async function createToolConnector(
   },
 ): Promise<{ ok: true; connector: ToolConnectorRecord }> {
   const normalizedMode: ToolConnectorMode = input.provider === "figma" ? "read_only" : input.mode;
-  return requestJson<{ ok: true; connector: ToolConnectorRecord }>(
+  const res = await requestJson<{ ok?: boolean; connector: ToolConnectorRecord }>(
     `${roomIntegrationsBase(orgId, roomId)}/tool-connectors`,
     {
       method: "POST",
@@ -251,6 +295,22 @@ export async function createToolConnector(
       idempotencyKey: makeIdempotencyKey("w5tool"),
     },
   );
+  return { ok: true, connector: res.connector };
+}
+
+export async function deleteToolConnector(
+  orgId: string,
+  roomId: string,
+  connectorId: string,
+): Promise<{ ok: true }> {
+  await requestJson<{ ok?: boolean }>(
+    `${roomIntegrationsBase(orgId, roomId)}/tool-connectors/${encodeURIComponent(connectorId)}`,
+    {
+      method: "DELETE",
+      idempotencyKey: makeIdempotencyKey("w5tooldel"),
+    },
+  );
+  return { ok: true };
 }
 
 export async function syncToolConnector(
@@ -315,24 +375,67 @@ export async function createPublicWebhook(input: {
   );
 }
 
+export async function deletePublicWebhook(orgId: string, webhookId: string): Promise<{ ok: true }> {
+  const qs = orgId ? `?org_id=${encodeURIComponent(orgId)}` : "";
+  await requestJson<{ ok?: boolean }>(`/v1/webhooks/${encodeURIComponent(webhookId)}${qs}`, {
+    method: "DELETE",
+    idempotencyKey: makeIdempotencyKey("w5whdel"),
+  });
+  return { ok: true };
+}
+
+export async function testPublicWebhook(
+  orgId: string,
+  webhookId: string,
+): Promise<PublicWebhookTestResult> {
+  const qs = orgId ? `?org_id=${encodeURIComponent(orgId)}` : "";
+  return requestJson<PublicWebhookTestResult>(
+    `/v1/webhooks/${encodeURIComponent(webhookId)}/test${qs}`,
+    {
+      method: "POST",
+      body: orgId ? { org_id: orgId } : {},
+      idempotencyKey: makeIdempotencyKey("w5whtest"),
+    },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 4. Community Marketplace
 // ---------------------------------------------------------------------------
 
 export async function listMarketplaceListings(
   orgId: string,
-  filters?: { kind?: MarketplaceListingKind | "all"; status?: ModerationStatus | "all" },
-): Promise<{ ok: true; listings: MarketplaceListingRecord[] }> {
+  filters?: {
+    kind?: MarketplaceListingKind | "all";
+    status?: ModerationStatus | "all";
+    room_id?: string;
+  },
+): Promise<{
+  ok: true;
+  listings: MarketplaceListingRecord[];
+  can_moderate?: boolean;
+  installed_listing_ids?: string[];
+}> {
   const params = new URLSearchParams();
   if (filters?.kind && filters.kind !== "all") params.set("kind", filters.kind);
   if (filters?.status && filters.status !== "all") params.set("status", filters.status);
+  if (filters?.room_id) params.set("room_id", filters.room_id);
   const qs = params.toString();
   const res = await requestJson<{
     ok?: boolean;
     listings?: MarketplaceListingRecord[];
     items?: MarketplaceListingRecord[];
+    can_moderate?: boolean;
+    installed_listing_ids?: string[];
   }>(`/orgs/${encodeURIComponent(orgId)}/marketplace/listings${qs ? `?${qs}` : ""}`);
-  return { ok: true, listings: res.listings ?? res.items ?? [] };
+  return {
+    ok: true,
+    listings: res.listings ?? res.items ?? [],
+    can_moderate: typeof res.can_moderate === "boolean" ? res.can_moderate : undefined,
+    installed_listing_ids: Array.isArray(res.installed_listing_ids)
+      ? res.installed_listing_ids.filter((id): id is string => typeof id === "string")
+      : undefined,
+  };
 }
 
 export async function createMarketplaceListing(

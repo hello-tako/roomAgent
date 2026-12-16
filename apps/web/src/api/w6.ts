@@ -1,11 +1,14 @@
 import {
   ApiError,
+  addRoomMember,
   createRoom,
   issueAgentJoinCode,
   listEmployees,
   listRooms,
   listTasks,
+  makeIdempotencyKey,
   postRoomMessage,
+  prepareOnboardingAgent,
   requestJson,
   type EmployeeSummary,
   type RoomSummary,
@@ -19,13 +22,17 @@ import {
 } from "../shared/pwa";
 
 export {
+  ApiError,
+  addRoomMember,
   createRoom,
   issueAgentJoinCode,
   listEmployees,
   listRooms,
   listTasks,
+  makeIdempotencyKey,
   postRoomMessage,
   postRoomMessage as postMessage,
+  prepareOnboardingAgent,
 };
 
 export interface W6Dictionary {
@@ -92,10 +99,10 @@ export const DEFAULT_W6_DICTIONARY: W6Dictionary = {
   onboarding: {
     title: "Starter Pack Onboarding",
     subtitle: "Set up a workspace pack, connect an MCP agent, and send your first prompt.",
-    step1Title: "Workspace Identity",
-    step2Title: "Choose Starter Pack",
-    step3Title: "Invite Agent",
-    step4Title: "Send First Room Message",
+    step1Title: "1. Workspace identity",
+    step2Title: "2. Choose starter pack",
+    step3Title: "3. Invite MCP agent",
+    step4Title: "4. Launch checklist",
     copyCommand: "Copy command",
     copied: "Copied",
     sendFirstMessage: "Send starter prompt",
@@ -274,7 +281,10 @@ export async function loadHubSummary(orgId: string): Promise<HubSummary> {
   if (tasksRes.status === "rejected") partialErrors.push("tasks");
 
   const openTaskCount = tasks.filter(
-    (task) => !["done", "cancelled", "closed"].includes(String(task.state ?? "").toLowerCase()),
+    (task) =>
+      !["approved", "completed", "cancelled", "failed", "expired", "done", "closed"].includes(
+        String(task.state ?? "").toLowerCase(),
+      ),
   ).length;
 
   const pendingApprovalsCount =

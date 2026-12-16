@@ -2,6 +2,7 @@ import { isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { randomHex } from "./gateway-auth";
+import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -75,6 +76,8 @@ const CHANNEL_SET = new Set<string>(W5_CHAT_CHANNELS);
 const MAX_INBOUND_BYTES = 65_536;
 const OUTBOUND_TIMEOUT_MS = 5_000;
 const REPLAY_WINDOW_SECONDS = 300;
+const DISCORD_TARGET_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const AT_MENTION_RE = /(?:^|[\s(])@[A-Za-z0-9_.-]+/;
 
 const upsertConnectorSchema = z.object({
   channel: z.enum(W5_CHAT_CHANNELS),
@@ -82,6 +85,8 @@ const upsertConnectorSchema = z.object({
   employee_id: z.string().trim().min(1),
   secret: z.string().trim().min(8).max(4096).optional(),
   signing_secret: z.string().trim().min(8).max(4096).optional(),
+  outbound_token: z.string().trim().min(8).max(4096).optional(),
+  bot_token: z.string().trim().min(8).max(4096).optional(),
   wake_policy: z.enum(W5_WAKE_POLICIES).optional().default("allowlist"),
   sender_allowlist: z.array(z.string().trim().min(1).max(256)).max(100).optional().default([]),
   status: z.enum(["active", "paused"]).optional().default("active"),
@@ -134,6 +139,68 @@ async function decryptSecretStrict(env: Env, stored: string): Promise<string> {
     throw new WebhookKeyMissingError();
   }
   return revealSigningSecret(env, stored);
+}
+
+interface StoredChatCredentials {
+  signing: string;
+  outbound: string;
+}
+
+async function decryptChatCredentials(env: Env, stored: string): Promise<StoredChatCredentials> {
+  const decrypted = await decryptSecretStrict(env, stored);
+  if (decrypted.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(decrypted);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.signing_secret === "string" && rec.signing_secret.length > 0) {
+          const outbound =
+            typeof rec.outbound_token === "string" && rec.outbound_token.length > 0
+              ? rec.outbound_token
+              : rec.signing_secret;
+          return { signing: rec.signing_secret, outbound };
+        }
+      }
+    } catch {
+      // Backward-compatible plain string secret.
+    }
+  }
+  return { signing: decrypted, outbound: decrypted };
+}
+
+async function readBoundedUtf8Body(req: Request, maxBytes: number): Promise<string | null> {
+  const rawCl = req.headers.get("content-length");
+  if (rawCl !== null && rawCl.trim() !== "") {
+    const declared = Number(rawCl);
+    if (!Number.isFinite(declared) || declared < 0 || declared > maxBytes) {
+      return null;
+    }
+  }
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const decoded = new TextDecoder().decode(merged);
+  if (new TextEncoder().encode(decoded).byteLength > maxBytes) {
+    return null;
+  }
+  return decoded;
 }
 
 function maskSecretHint(secret: string): string {
@@ -214,10 +281,10 @@ function hexToBytes(hex: string): Uint8Array | null {
   return out;
 }
 
-async function hmacSha256Base64(secret: string, message: string): Promise<string> {
+async function hmacSha256Base64Bytes(keyBytes: Uint8Array, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    keyBytes as BufferSource,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -227,6 +294,25 @@ async function hmacSha256Base64(secret: string, message: string): Promise<string
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin);
+}
+
+async function hmacSha256Base64(secret: string, message: string): Promise<string> {
+  return hmacSha256Base64Bytes(new TextEncoder().encode(secret), message);
+}
+
+function tryDecodeBase64Bytes(b64: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) return null;
+  try {
+    const bin = atob(b64);
+    if (bin.length === 0) return null;
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 // Constant-time string comparison using fixed-width HMAC digests so secret length never leaks.
@@ -339,25 +425,46 @@ async function verifyInboundChannelSignature(
     const sig = (c.req.header("x-line-signature") ?? "").trim();
     if (!sig) return false;
     const expectedB64 = await hmacSha256Base64(secret, rawBody);
-    return timingSafeEqualHex(sig, expectedB64);
+    return constantTimeEqualUtf8(sig, expectedB64);
   }
 
   if (channel === "teams") {
     const ts =
-      c.req.header("x-teams-timestamp")?.trim() ?? c.req.header("x-kumiro-timestamp")?.trim();
-    return verifyTimestampedSha256Signature(
-      secret,
-      ts,
-      c.req.header("x-teams-signature"),
-      rawBody,
-      false,
-    );
+      c.req.header("x-teams-timestamp")?.trim() ||
+      c.req.header("x-kumiro-timestamp")?.trim() ||
+      undefined;
+    const teamsSig = c.req.header("x-teams-signature")?.trim();
+    if (teamsSig) {
+      return verifyTimestampedSha256Signature(secret, ts, teamsSig, rawBody, false);
+    }
+    const authHdr = (c.req.header("authorization") ?? "").trim();
+    const hmacMatch = /^hmac\s+(\S+)$/i.exec(authHdr);
+    if (hmacMatch?.[1]) {
+      const providedB64 = hmacMatch[1];
+      if (ts && !isFreshUnixSeconds(ts)) return false;
+      const expectedUtf8Raw = await hmacSha256Base64(secret, rawBody);
+      if (await constantTimeEqualUtf8(providedB64, expectedUtf8Raw)) return true;
+      if (ts) {
+        const expectedUtf8Ts = await hmacSha256Base64(secret, `${ts}:${rawBody}`);
+        if (await constantTimeEqualUtf8(providedB64, expectedUtf8Ts)) return true;
+      }
+      const decodedKey = tryDecodeBase64Bytes(secret.trim());
+      if (decodedKey) {
+        const expectedKeyRaw = await hmacSha256Base64Bytes(decodedKey, rawBody);
+        if (await constantTimeEqualUtf8(providedB64, expectedKeyRaw)) return true;
+        if (ts) {
+          const expectedKeyTs = await hmacSha256Base64Bytes(decodedKey, `${ts}:${rawBody}`);
+          if (await constantTimeEqualUtf8(providedB64, expectedKeyTs)) return true;
+        }
+      }
+    }
+    return false;
   }
 
   // Email inbound relay
   return verifyTimestampedSha256Signature(
     secret,
-    c.req.header("x-kumiro-timestamp"),
+    c.req.header("x-kumiro-timestamp")?.trim() || undefined,
     c.req.header("x-kumiro-email-signature"),
     rawBody,
     true,
@@ -370,8 +477,9 @@ interface ParsedInboundChatEvent {
   externalEventId: string;
   senderId: string;
   senderAliases: string[];
+  targetIds: string[];
   text: string;
-  mentionsAgent: boolean | undefined;
+  mentionsAgent: boolean;
   displayLabel: string;
 }
 
@@ -383,17 +491,61 @@ function asNonEmptyStr(v: unknown): string {
   return typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "";
 }
 
-function parseInboundChannelPayload(
+function hasTelegramEntityMention(entities: unknown): boolean {
+  if (!Array.isArray(entities)) return false;
+  return entities.some((item) => {
+    const t = asRecord(item)?.type;
+    return t === "mention" || t === "text_mention";
+  });
+}
+
+function hasTeamsEntityMention(entities: unknown): boolean {
+  if (!Array.isArray(entities)) return false;
+  return entities.some((item) => asRecord(item)?.type === "mention");
+}
+
+function extractEmailTargets(rawTo: unknown): string[] {
+  if (typeof rawTo === "string" && rawTo.trim().length > 0) {
+    return rawTo
+      .split(",")
+      .map((part) => normalizeSenderId(part))
+      .filter(Boolean);
+  }
+  if (Array.isArray(rawTo)) {
+    return rawTo
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => normalizeSenderId(item))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function matchesConnectorTarget(
+  channel: W5ChatChannel,
+  expectedTargetId: string,
+  actualTargetIds: string[],
+): boolean {
+  if (actualTargetIds.length === 0) return true;
+  if (channel === "email") {
+    const expectedNorm = normalizeSenderId(expectedTargetId);
+    return actualTargetIds.some((candidate) => normalizeSenderId(candidate) === expectedNorm);
+  }
+  const expectedTrimmed = expectedTargetId.trim();
+  return actualTargetIds.some((candidate) => candidate.trim() === expectedTrimmed);
+}
+
+function parseInboundChannelPayloads(
   channel: W5ChatChannel,
   payload: Record<string, unknown>,
-): ParsedInboundChatEvent {
+): ParsedInboundChatEvent[] {
   const skip = (): ParsedInboundChatEvent => ({
     kind: "ignore",
     externalEventId: "",
     senderId: "",
     senderAliases: [],
+    targetIds: [],
     text: "",
-    mentionsAgent: undefined,
+    mentionsAgent: false,
     displayLabel: "",
   });
 
@@ -402,159 +554,229 @@ function parseInboundChannelPayload(
 
   if (channel === "slack") {
     if (payload.type === "url_verification" && typeof payload.challenge === "string") {
-      return {
-        kind: "challenge",
-        challengeResponse: { challenge: payload.challenge },
-        externalEventId: "",
-        senderId: "",
-        senderAliases: [],
-        text: "",
-        mentionsAgent: undefined,
-        displayLabel: "",
-      };
+      return [
+        {
+          kind: "challenge",
+          challengeResponse: { challenge: payload.challenge },
+          externalEventId: "",
+          senderId: "",
+          senderAliases: [],
+          targetIds: [],
+          text: "",
+          mentionsAgent: false,
+          displayLabel: "",
+        },
+      ];
     }
     const ev = asRecord(payload.event);
     if (ev) {
-      if (ev.bot_id || ev.subtype === "bot_message") return skip();
-      if (ev.type !== "message" && ev.type !== "app_mention") return skip();
+      if (ev.bot_id || ev.subtype === "bot_message") return [skip()];
+      if (ev.type !== "message" && ev.type !== "app_mention") return [skip()];
       const externalEventId = asNonEmptyStr(payload.event_id) || asNonEmptyStr(ev.ts);
       const senderId = asNonEmptyStr(ev.user);
       const text = asNonEmptyStr(ev.text);
-      if (!externalEventId || !senderId || !text) return skip();
+      if (!externalEventId || !senderId || !text) return [skip()];
+      const targetId = asNonEmptyStr(ev.channel);
       const mentionsAgent =
         explicitMentions !== undefined
           ? explicitMentions
-          : ev.type === "app_mention"
-            ? true
-            : ev.type === "message"
-              ? /(?:^|\s)@[a-z0-9_-]+/i.test(text) || /<@[A-Z0-9]+>/.test(text)
-              : false;
-      return {
-        kind: "message",
-        externalEventId,
-        senderId,
-        senderAliases: [senderId],
-        text,
-        mentionsAgent,
-        displayLabel: `[slack/${senderId}]: ${text}`,
-      };
+          : ev.type === "app_mention" || /<@[A-Z0-9_]+>/i.test(text) || AT_MENTION_RE.test(text);
+      return [
+        {
+          kind: "message",
+          externalEventId,
+          senderId,
+          senderAliases: [senderId],
+          targetIds: targetId ? [targetId] : [],
+          text,
+          mentionsAgent,
+          displayLabel: `[slack/${senderId}]: ${text}`,
+        },
+      ];
     }
   }
 
   if (channel === "discord") {
     if (payload.type === 1) {
-      return {
-        kind: "challenge",
-        challengeResponse: { type: 1 },
-        externalEventId: "",
-        senderId: "",
-        senderAliases: [],
-        text: "",
-        mentionsAgent: undefined,
-        displayLabel: "",
-      };
+      return [
+        {
+          kind: "challenge",
+          challengeResponse: { type: 1 },
+          externalEventId: "",
+          senderId: "",
+          senderAliases: [],
+          targetIds: [],
+          text: "",
+          mentionsAgent: false,
+          displayLabel: "",
+        },
+      ];
     }
     const author = asRecord(payload.author);
-    if (author?.bot === true) return skip();
+    if (author?.bot === true) return [skip()];
     const memberUser = asRecord(asRecord(payload.member)?.user);
     const directUser = asRecord(payload.user);
     const dataObj = asRecord(payload.data);
     const options = Array.isArray(dataObj?.options) ? dataObj.options : [];
     const firstOpt = asRecord(options[0]);
     const externalEventId = asNonEmptyStr(payload.id) || asNonEmptyStr(payload.external_event_id);
-    const senderId =
-      asNonEmptyStr(author?.id) ||
-      asNonEmptyStr(memberUser?.id) ||
-      asNonEmptyStr(directUser?.id) ||
-      asNonEmptyStr(payload.sender_id);
-    // Match allowlist only against immutable platform user IDs (never editable usernames).
-    const aliases = [
-      asNonEmptyStr(author?.id),
-      asNonEmptyStr(memberUser?.id),
-      asNonEmptyStr(directUser?.id),
-      asNonEmptyStr(payload.sender_id),
-    ].filter(Boolean);
+    const nativeSenderId =
+      asNonEmptyStr(author?.id) || asNonEmptyStr(memberUser?.id) || asNonEmptyStr(directUser?.id);
+    const senderId = nativeSenderId || asNonEmptyStr(payload.sender_id);
+    // Match allowlist only against immutable platform user IDs; never include top-level sender_id when native ID exists.
+    const aliases = nativeSenderId
+      ? [
+          asNonEmptyStr(author?.id),
+          asNonEmptyStr(memberUser?.id),
+          asNonEmptyStr(directUser?.id),
+        ].filter(Boolean)
+      : [senderId].filter(Boolean);
     const text =
       asNonEmptyStr(payload.content) ||
       asNonEmptyStr(firstOpt?.value) ||
       asNonEmptyStr(payload.text);
-    if (!externalEventId || !senderId || !text) return skip();
-    return {
-      kind: "message",
-      externalEventId,
-      senderId,
-      senderAliases: aliases,
-      text,
-      mentionsAgent: explicitMentions,
-      displayLabel: `[discord/${senderId}]: ${text}`,
-    };
-  }
-
-  if (channel === "telegram") {
-    if (payload.edited_message !== undefined && payload.message === undefined) return skip();
-    const msg = asRecord(payload.message);
-    if (msg) {
-      const from = asRecord(msg.from);
-      if (from?.is_bot === true) return skip();
-      const externalEventId = asNonEmptyStr(msg.message_id) || asNonEmptyStr(payload.update_id);
-      const senderId = asNonEmptyStr(from?.username) || asNonEmptyStr(from?.id);
-      const aliases = [asNonEmptyStr(from?.id), asNonEmptyStr(from?.username)].filter(Boolean);
-      const text = asNonEmptyStr(msg.text) || asNonEmptyStr(msg.caption);
-      if (!externalEventId || !senderId || !text) return skip();
-      return {
+    if (!externalEventId || !senderId || !text) return [skip()];
+    const targetId =
+      asNonEmptyStr(payload.channel_id) || asNonEmptyStr(asRecord(payload.channel)?.id);
+    const mentionsAgent =
+      explicitMentions !== undefined
+        ? explicitMentions
+        : (Array.isArray(payload.mentions) && payload.mentions.length > 0) ||
+          /<@!?[A-Za-z0-9_-]+>/.test(text) ||
+          AT_MENTION_RE.test(text);
+    return [
+      {
         kind: "message",
         externalEventId,
         senderId,
         senderAliases: aliases,
+        targetIds: targetId ? [targetId] : [],
         text,
-        mentionsAgent: explicitMentions,
-        displayLabel: `[telegram/${senderId}]: ${text}`,
-      };
+        mentionsAgent,
+        displayLabel: `[discord/${senderId}]: ${text}`,
+      },
+    ];
+  }
+
+  if (channel === "telegram") {
+    if (payload.edited_message !== undefined && payload.message === undefined) return [skip()];
+    const msg = asRecord(payload.message);
+    if (msg) {
+      const from = asRecord(msg.from);
+      if (from?.is_bot === true) return [skip()];
+      const externalEventId = asNonEmptyStr(msg.message_id) || asNonEmptyStr(payload.update_id);
+      const fromId = from?.id !== undefined && from?.id !== null ? asNonEmptyStr(from.id) : "";
+      const fromUsername = asNonEmptyStr(from?.username);
+      const senderId = fromId || fromUsername;
+      const aliases = fromId ? [fromId] : [fromUsername].filter(Boolean);
+      const text = asNonEmptyStr(msg.text) || asNonEmptyStr(msg.caption);
+      if (!externalEventId || !senderId || !text) return [skip()];
+      const chat = asRecord(msg.chat);
+      const targetId = chat?.id !== undefined && chat?.id !== null ? asNonEmptyStr(chat.id) : "";
+      const mentionsAgent =
+        explicitMentions !== undefined
+          ? explicitMentions
+          : hasTelegramEntityMention(msg.entities) ||
+            hasTelegramEntityMention(msg.caption_entities) ||
+            AT_MENTION_RE.test(text);
+      return [
+        {
+          kind: "message",
+          externalEventId,
+          senderId,
+          senderAliases: aliases,
+          targetIds: targetId ? [targetId] : [],
+          text,
+          mentionsAgent,
+          displayLabel: `[telegram/${senderId}]: ${text}`,
+        },
+      ];
     }
   }
 
   if (channel === "line") {
-    const events = Array.isArray(payload.events) ? payload.events : [];
-    const first = asRecord(events[0]);
-    if (first) {
-      if (first.type !== "message") return skip();
-      const source = asRecord(first.source);
-      const msg = asRecord(first.message);
-      const externalEventId =
-        asNonEmptyStr(first.webhookEventId) ||
-        asNonEmptyStr(msg?.id) ||
-        asNonEmptyStr(payload.external_event_id);
-      const senderId = asNonEmptyStr(source?.userId) || asNonEmptyStr(payload.sender_id);
-      const text = asNonEmptyStr(msg?.text) || asNonEmptyStr(payload.text);
-      if (!externalEventId || !senderId || !text) return skip();
-      return {
-        kind: "message",
-        externalEventId,
-        senderId,
-        senderAliases: [senderId],
-        text,
-        mentionsAgent: explicitMentions,
-        displayLabel: `[line/${senderId}]: ${text}`,
-      };
+    if (Array.isArray(payload.events)) {
+      if (payload.events.length === 0) return [skip()];
+      const parsedEvents: ParsedInboundChatEvent[] = [];
+      for (const rawEv of payload.events) {
+        const ev = asRecord(rawEv);
+        if (!ev || ev.type !== "message") {
+          parsedEvents.push(skip());
+          continue;
+        }
+        const source = asRecord(ev.source);
+        const msg = asRecord(ev.message);
+        const externalEventId =
+          asNonEmptyStr(ev.webhookEventId) ||
+          asNonEmptyStr(msg?.id) ||
+          asNonEmptyStr(payload.external_event_id);
+        const nativeUserId = asNonEmptyStr(source?.userId);
+        const senderId = nativeUserId || asNonEmptyStr(payload.sender_id);
+        const text = asNonEmptyStr(msg?.text) || asNonEmptyStr(payload.text);
+        if (!externalEventId || !senderId || !text) {
+          parsedEvents.push(skip());
+          continue;
+        }
+        const targetId =
+          asNonEmptyStr(source?.groupId) ||
+          asNonEmptyStr(source?.roomId) ||
+          asNonEmptyStr(source?.userId);
+        const evExplicitMentions =
+          typeof ev.mentions_agent === "boolean" ? ev.mentions_agent : explicitMentions;
+        const mentionObj = asRecord(msg?.mention);
+        const mentionsAgent =
+          evExplicitMentions !== undefined
+            ? evExplicitMentions
+            : (Array.isArray(mentionObj?.mentionees) && mentionObj.mentionees.length > 0) ||
+              AT_MENTION_RE.test(text);
+        parsedEvents.push({
+          kind: "message",
+          externalEventId,
+          senderId,
+          senderAliases: [senderId],
+          targetIds: targetId ? [targetId] : [],
+          text,
+          mentionsAgent,
+          displayLabel: `[line/${senderId}]: ${text}`,
+        });
+      }
+      return parsedEvents;
     }
   }
 
   if (channel === "teams") {
     const from = asRecord(payload.from);
     const externalEventId = asNonEmptyStr(payload.id) || asNonEmptyStr(payload.external_event_id);
-    const senderId = asNonEmptyStr(from?.id) || asNonEmptyStr(payload.sender_id);
-    const aliases = [asNonEmptyStr(from?.id), asNonEmptyStr(payload.sender_id)].filter(Boolean);
+    const nativeFromId = asNonEmptyStr(from?.id);
+    const senderId = nativeFromId || asNonEmptyStr(payload.sender_id);
+    const aliases = nativeFromId ? [nativeFromId] : [senderId].filter(Boolean);
     const text = asNonEmptyStr(payload.text);
-    if (!externalEventId || !senderId || !text) return skip();
-    return {
-      kind: "message",
-      externalEventId,
-      senderId,
-      senderAliases: aliases,
-      text,
-      mentionsAgent: explicitMentions,
-      displayLabel: `[teams/${senderId}]: ${text}`,
-    };
+    if (!externalEventId || !senderId || !text) return [skip()];
+    const conversation = asRecord(payload.conversation);
+    const channelData = asRecord(payload.channelData);
+    const teamsChannel = asRecord(channelData?.channel);
+    const targetId =
+      asNonEmptyStr(conversation?.id) ||
+      asNonEmptyStr(teamsChannel?.id) ||
+      asNonEmptyStr(payload.target);
+    const mentionsAgent =
+      explicitMentions !== undefined
+        ? explicitMentions
+        : hasTeamsEntityMention(payload.entities) ||
+          /<at\b[^>]*>[\s\S]*?<\/at>/i.test(text) ||
+          AT_MENTION_RE.test(text);
+    return [
+      {
+        kind: "message",
+        externalEventId,
+        senderId,
+        senderAliases: aliases,
+        targetIds: targetId ? [targetId] : [],
+        text,
+        mentionsAgent,
+        displayLabel: `[teams/${senderId}]: ${text}`,
+      },
+    ];
   }
 
   if (channel === "email") {
@@ -563,34 +785,49 @@ function parseInboundChannelPayload(
     const messageId = asNonEmptyStr(payload.message_id) || asNonEmptyStr(payload.external_event_id);
     const textBody = asNonEmptyStr(payload.text_body) || asNonEmptyStr(payload.text);
     const inReplyTo = asNonEmptyStr(payload.in_reply_to);
-    if (!from || !messageId || !textBody) return skip();
+    if (!from || !messageId || !textBody) return [skip()];
     const normalizedEmail = normalizeSenderId(from);
     const replyNote = inReplyTo ? ` (in_reply_to: ${inReplyTo})` : "";
-    return {
-      kind: "message",
-      externalEventId: messageId,
-      senderId: normalizedEmail,
-      senderAliases: [normalizedEmail, from],
-      text: textBody,
-      mentionsAgent: explicitMentions,
-      displayLabel: `[email/${normalizedEmail}] Subject: ${subject}${replyNote}\n${textBody}`,
-    };
+    const targetIds = extractEmailTargets(payload.to);
+    const mentionsAgent =
+      explicitMentions !== undefined ? explicitMentions : AT_MENTION_RE.test(textBody);
+    return [
+      {
+        kind: "message",
+        externalEventId: messageId,
+        senderId: normalizedEmail,
+        senderAliases: [normalizedEmail],
+        targetIds,
+        text: textBody,
+        mentionsAgent,
+        displayLabel: `[email/${normalizedEmail}]: Subject: ${subject}${replyNote}\n${textBody}`,
+      },
+    ];
   }
 
   // Generic normalized fallback if top-level fields were provided
   const externalEventId = asNonEmptyStr(payload.external_event_id) || asNonEmptyStr(payload.id);
   const senderId = asNonEmptyStr(payload.sender_id);
   const text = asNonEmptyStr(payload.text);
-  if (!externalEventId || !senderId || !text) return skip();
-  return {
-    kind: "message",
-    externalEventId,
-    senderId,
-    senderAliases: [senderId],
-    text,
-    mentionsAgent: explicitMentions,
-    displayLabel: `[${channel}/${senderId}]: ${text}`,
-  };
+  if (!externalEventId || !senderId || !text) return [skip()];
+  const fallbackTarget =
+    asNonEmptyStr(payload.target_id) ||
+    asNonEmptyStr(payload.external_target_id) ||
+    asNonEmptyStr(payload.channel_id);
+  const mentionsAgent =
+    explicitMentions !== undefined ? explicitMentions : AT_MENTION_RE.test(text);
+  return [
+    {
+      kind: "message",
+      externalEventId,
+      senderId,
+      senderAliases: [senderId],
+      targetIds: fallbackTarget ? [fallbackTarget] : [],
+      text,
+      mentionsAgent,
+      displayLabel: `[${channel}/${senderId}]: ${text}`,
+    },
+  ];
 }
 
 export interface WakePolicyEvaluationInput {
@@ -635,7 +872,7 @@ export function evaluateWakePolicy(input: WakePolicyEvaluationInput): WakePolicy
     return { wokeAgent: false, reason: "SENDER_NOT_ROOM_MANAGER" };
   }
   // all_mentions
-  if (mentioned) {
+  if (input.mentionsAgent === true) {
     return { wokeAgent: true, reason: "MENTION_ALLOWED" };
   }
   return { wokeAgent: false, reason: "MENTION_REQUIRED" };
@@ -728,6 +965,9 @@ function buildDefaultOutboundTarget(
     };
   }
   if (channel === "discord") {
+    if (!DISCORD_TARGET_ID_RE.test(externalTargetId)) {
+      return { url: null, headers, body: JSON.stringify({ content: text }) };
+    }
     return {
       url: `https://discord.com/api/v10/channels/${encodeURIComponent(externalTargetId)}/messages`,
       headers: { ...headers, authorization: `Bot ${secret}` },
@@ -823,6 +1063,14 @@ export function registerW5ChatConnectorRoutes(
     }
 
     const input = parsed.data;
+    if (input.channel === "discord" && !DISCORD_TARGET_ID_RE.test(input.external_target_id)) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_TARGET_ID",
+        "Discord external_target_id must be a single-segment channel identifier.",
+      );
+    }
     const rawSecret = input.secret ?? input.signing_secret ?? "";
     if (rawSecret.length < 8) {
       return jsonError(
@@ -856,7 +1104,25 @@ export function registerW5ChatConnectorRoutes(
       );
     }
 
-    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED")) {
+    const existingBinding = await c.env.DB.prepare(
+      `SELECT id, room_id, status FROM w5_chat_connectors
+       WHERE org_id = ? AND channel = ? AND external_target_id = ? AND employee_id = ?
+       LIMIT 1`,
+    )
+      .bind(actor.orgId, input.channel, input.external_target_id, input.employee_id)
+      .first<{ id: string; room_id: string; status: string }>();
+    if (existingBinding && existingBinding.room_id !== actor.roomId) {
+      return jsonError(
+        c,
+        409,
+        "CONNECTOR_BOUND_TO_OTHER_ROOM",
+        "This channel target and agent binding already belongs to another room.",
+      );
+    }
+
+    const addsActiveIntegration =
+      input.status === "active" && (!existingBinding || existingBinding.status !== "active");
+    if (isUltraFlagEnabled(c.env, "W7_ENTITLEMENTS_V2_ENABLED") && addsActiveIntegration) {
       const w7Eval = await evaluateW7ResourceCreation(c.env, actor.orgId, "integrations");
       if (!w7Eval.allow) {
         const status = w7Eval.code === "ORG_ABUSE_LOCKED" ? 403 : 402;
@@ -877,9 +1143,15 @@ export function registerW5ChatConnectorRoutes(
       }
     }
 
+    const rawOutbound = input.outbound_token ?? input.bot_token;
+    const secretPayload =
+      rawOutbound && rawOutbound.length >= 8
+        ? JSON.stringify({ signing_secret: rawSecret, outbound_token: rawOutbound })
+        : rawSecret;
+
     let secretEnc: string;
     try {
-      secretEnc = await encryptSecretStrict(c.env, rawSecret);
+      secretEnc = await encryptSecretStrict(c.env, secretPayload);
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return jsonError(
@@ -898,22 +1170,6 @@ export function registerW5ChatConnectorRoutes(
     const hint = maskSecretHint(rawSecret);
     const id = `w5c_${randomHex(16)}`;
     const now = new Date().toISOString();
-
-    const existingBinding = await c.env.DB.prepare(
-      `SELECT id, room_id FROM w5_chat_connectors
-       WHERE org_id = ? AND channel = ? AND external_target_id = ? AND employee_id = ?
-       LIMIT 1`,
-    )
-      .bind(actor.orgId, input.channel, input.external_target_id, input.employee_id)
-      .first<{ id: string; room_id: string }>();
-    if (existingBinding && existingBinding.room_id !== actor.roomId) {
-      return jsonError(
-        c,
-        409,
-        "CONNECTOR_BOUND_TO_OTHER_ROOM",
-        "This channel target and agent binding already belongs to another room.",
-      );
-    }
 
     const row = await c.env.DB.prepare(
       `INSERT INTO w5_chat_connectors (
@@ -1075,9 +1331,16 @@ export function registerW5ChatConnectorRoutes(
       );
     }
 
-    let plainSecret: string;
+    const hasCustomOutbound =
+      typeof parsed.data.outbound_url === "string" && parsed.data.outbound_url.trim().length > 0;
+    if (hasCustomOutbound) {
+      const mgr = await requireHumanRoomManager(c);
+      if (mgr instanceof Response) return mgr;
+    }
+
+    let creds: StoredChatCredentials;
     try {
-      plainSecret = await decryptSecretStrict(c.env, connector.secret_enc);
+      creds = await decryptChatCredentials(c.env, connector.secret_enc);
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return jsonError(
@@ -1090,29 +1353,16 @@ export function registerW5ChatConnectorRoutes(
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
 
-    if (parsed.data.outbound_url && actor.actorType !== "human") {
-      return jsonError(
-        c,
-        403,
-        "FORBIDDEN",
-        "Only human room members can supply a custom outbound_url override.",
-      );
-    }
-
     const reqPlan = buildDefaultOutboundTarget(
       connector.channel,
       connector.external_target_id,
-      plainSecret,
+      creds.outbound,
       parsed.data.text,
       parsed.data.subject,
       parsed.data.thread_id,
     );
 
-    const hasCustomOutbound =
-      typeof parsed.data.outbound_url === "string" &&
-      parsed.data.outbound_url.trim().length > 0 &&
-      parsed.data.outbound_url !== reqPlan.url;
-    const targetUrl = parsed.data.outbound_url ?? reqPlan.url;
+    const targetUrl = hasCustomOutbound ? parsed.data.outbound_url! : reqPlan.url;
     if (!targetUrl) {
       return jsonError(
         c,
@@ -1140,7 +1390,7 @@ export function registerW5ChatConnectorRoutes(
     const externalEventId = parsed.data.external_event_id ?? `out_${randomHex(12)}`;
     const now = new Date().toISOString();
     const tsSec = Math.floor(Date.now() / 1000);
-    const sigHex = await hmacSha256Hex(plainSecret, `${tsSec}:${reqPlan.body}`);
+    const sigHex = await hmacSha256Hex(creds.signing, `outbound:${tsSec}:${reqPlan.body}`);
 
     let httpStatus: number | null = null;
     let delivered = false;
@@ -1156,6 +1406,7 @@ export function registerW5ChatConnectorRoutes(
           headers: {
             ...outboundHeaders,
             "x-kumiro-timestamp": String(tsSec),
+            "x-kumiro-outbound-signature": `sha256=${sigHex}`,
             "x-kumiro-signature": `sha256=${sigHex}`,
           },
           body: reqPlan.body,
@@ -1241,26 +1492,37 @@ export function registerW5ChatConnectorRoutes(
     const channel = channelParam as W5ChatChannel;
 
     const connector = await c.env.DB.prepare(
-      `SELECT * FROM w5_chat_connectors WHERE id = ? AND channel = ? LIMIT 1`,
+      `SELECT wc.*, o.status AS org_status, r.status AS room_status
+       FROM w5_chat_connectors wc
+       JOIN organizations o ON o.id = wc.org_id
+       JOIN rooms r ON r.org_id = wc.org_id AND r.id = wc.room_id
+       WHERE wc.id = ? AND wc.channel = ?
+       LIMIT 1`,
     )
       .bind(connectorId, channel)
-      .first<ChatConnectorRow>();
+      .first<ChatConnectorRow & { org_status: string; room_status: string }>();
 
-    if (!connector) {
+    if (!connector || connector.org_status !== "active" || connector.room_status !== "active") {
       return jsonError(c, 404, "NOT_FOUND", "Chat connector was not found.");
     }
+
+    const orgControls = await controls(c.env.DB, connector.org_id);
+    if (orgControls.locked) {
+      return jsonError(c, 403, "ORG_LOCKED", "Organization is locked.");
+    }
+
     if (connector.status !== "active") {
       return jsonError(c, 409, "CONNECTOR_PAUSED", "Chat connector is paused.");
     }
 
-    const rawBody = await c.req.text();
-    if (rawBody.length > MAX_INBOUND_BYTES) {
+    const rawBody = await readBoundedUtf8Body(c.req.raw, MAX_INBOUND_BYTES);
+    if (rawBody === null) {
       return jsonError(c, 413, "PAYLOAD_TOO_LARGE", "Inbound payload exceeds 64 KiB limit.");
     }
 
-    let plainSecret: string;
+    let creds: StoredChatCredentials;
     try {
-      plainSecret = await decryptSecretStrict(c.env, connector.secret_enc);
+      creds = await decryptChatCredentials(c.env, connector.secret_enc);
     } catch (err) {
       if (err instanceof WebhookKeyMissingError) {
         return jsonError(
@@ -1273,7 +1535,7 @@ export function registerW5ChatConnectorRoutes(
       return jsonError(c, 503, "WEBHOOK_SECRET_UNAVAILABLE", "Secret decryption failed.");
     }
 
-    const sigOk = await verifyInboundChannelSignature(channel, plainSecret, c, rawBody);
+    const sigOk = await verifyInboundChannelSignature(channel, creds.signing, c, rawBody);
     if (!sigOk) {
       return jsonError(c, 401, "SIGNATURE_INVALID", "Webhook signature verification failed.");
     }
@@ -1289,136 +1551,179 @@ export function registerW5ChatConnectorRoutes(
       return jsonError(c, 400, "INVALID_INPUT", "Expected JSON object payload.");
     }
 
-    const eventData = parseInboundChannelPayload(channel, payload);
-    if (eventData.kind === "challenge") {
-      return c.json(eventData.challengeResponse ?? { ok: true });
-    }
-    if (eventData.kind === "ignore") {
-      return c.json({ ok: true, ignored: true, reason: "EVENT_IGNORED" });
+    const parsedEvents = parseInboundChannelPayloads(channel, payload);
+    for (const ev of parsedEvents) {
+      if (ev.kind === "challenge") {
+        return c.json(ev.challengeResponse ?? { ok: true });
+      }
     }
 
     const allowlist = parseAllowlist(connector.sender_allowlist_json);
-    const isManager =
-      connector.wake_policy === "room_managers"
-        ? await isSenderOrgManager(c.env.DB, connector.org_id, [
-            eventData.senderId,
-            ...eventData.senderAliases,
-          ])
-        : false;
-
-    const wakeEval = evaluateWakePolicy({
-      wakePolicy: connector.wake_policy,
-      senderId: eventData.senderId,
-      senderAliases: eventData.senderAliases,
-      senderAllowlist: allowlist,
-      mentionsAgent: eventData.mentionsAgent,
-      isOrgManager: isManager,
-    });
-
-    const eventRowId = `w5ce_${randomHex(16)}`;
-    const now = new Date().toISOString();
-    const initialStatus = wakeEval.wokeAgent
-      ? "delivered"
-      : connector.wake_policy === "none"
-        ? "delivered"
-        : "ignored";
-
-    const claim = await c.env.DB.prepare(
-      `INSERT INTO w5_chat_connector_events (
-         id, org_id, connector_id, direction, external_event_id, sender_id,
-         woke_agent, room_seq, status, error_code, created_at
-       ) VALUES (?, ?, ?, 'inbound', ?, ?, ?, NULL, ?, NULL, ?)
-       ON CONFLICT(connector_id, direction, external_event_id) DO NOTHING`,
-    )
-      .bind(
-        eventRowId,
-        connector.org_id,
-        connector.id,
-        eventData.externalEventId,
-        eventData.senderId,
-        wakeEval.wokeAgent ? 1 : 0,
-        initialStatus,
-        now,
-      )
-      .run();
-
-    if (claim.meta.changes === 0) {
-      return c.json({
-        ok: true,
-        duplicate: true,
-        connector_id: connector.id,
-        channel,
-        external_event_id: eventData.externalEventId,
-      });
-    }
-
-    const digest = await sha256Hex(`${connector.id}:${eventData.externalEventId}`);
-    const idempotencyKey = `w5c_${digest.slice(0, 40)}`;
     const roomStub = c.env.ROOM.getByName(`room:${connector.org_id}:${connector.room_id}`);
 
-    let roomSeq: number | null;
-    try {
-      const posted = await roomStub.postExternalBridgeMessage({
-        orgId: connector.org_id,
-        roomId: connector.room_id,
-        bridgeId: connector.id,
-        // RoomDO accepts any channel string at runtime; its TS union predates W5 channels (line/teams/email).
-        platform: channel as unknown as "telegram" | "slack" | "discord" | "zalo",
-        externalSender: eventData.senderId,
-        employeeId: connector.employee_id,
-        allowAgentTrigger: wakeEval.wokeAgent,
-        body: eventData.displayLabel.slice(0, 1950),
-        idempotencyKey,
-      });
-      if (posted.decision !== "ALLOW") {
-        await c.env.DB.prepare(
-          `UPDATE w5_chat_connector_events SET status = 'rejected', error_code = ? WHERE id = ?`,
-        )
-          .bind(posted.reason.slice(0, 64), eventRowId)
-          .run();
-        return jsonError(c, 400, posted.reason, "Failed to deliver message to room.");
+    const eventResults: Array<Record<string, unknown>> = [];
+    let sawTargetMismatch = false;
+
+    for (const eventData of parsedEvents) {
+      if (eventData.kind !== "message") {
+        continue;
       }
-      roomSeq = posted.event?.seq ?? null;
-    } catch {
-      await c.env.DB.prepare(`DELETE FROM w5_chat_connector_events WHERE id = ?`)
-        .bind(eventRowId)
-        .run()
-        .catch(() => {});
-      return jsonError(c, 502, "ROOM_UNAVAILABLE", "Failed to deliver inbound chat message.");
-    }
 
-    if (roomSeq !== null) {
-      await c.env.DB.prepare(`UPDATE w5_chat_connector_events SET room_seq = ? WHERE id = ?`)
-        .bind(roomSeq, eventRowId)
-        .run()
-        .catch(() => {});
-    }
+      if (!matchesConnectorTarget(channel, connector.external_target_id, eventData.targetIds)) {
+        sawTargetMismatch = true;
+        continue;
+      }
 
-    await c.env.DB.prepare(
-      `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject) VALUES (?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        connector.org_id,
-        connector.room_id,
-        `external_chat:${channel}:${eventData.senderId}`,
-        wakeEval.wokeAgent ? "w5.chat.inbound.wake" : "w5.chat.inbound.logged",
-        `${connector.id}:${eventData.externalEventId}`,
+      const isManager =
+        connector.wake_policy === "room_managers"
+          ? await isSenderOrgManager(c.env.DB, connector.org_id, [
+              eventData.senderId,
+              ...eventData.senderAliases,
+            ])
+          : false;
+
+      const wakeEval = evaluateWakePolicy({
+        wakePolicy: connector.wake_policy,
+        senderId: eventData.senderId,
+        senderAliases: eventData.senderAliases,
+        senderAllowlist: allowlist,
+        mentionsAgent: eventData.mentionsAgent,
+        isOrgManager: isManager,
+      });
+
+      const candidateEventRowId = `w5ce_${randomHex(16)}`;
+      const now = new Date().toISOString();
+      const initialStatus = wakeEval.wokeAgent
+        ? "delivered"
+        : connector.wake_policy === "none"
+          ? "delivered"
+          : "ignored";
+
+      const claimedRow = await c.env.DB.prepare(
+        `INSERT INTO w5_chat_connector_events (
+           id, org_id, connector_id, direction, external_event_id, sender_id,
+           woke_agent, room_seq, status, error_code, created_at
+         ) VALUES (?, ?, ?, 'inbound', ?, ?, ?, NULL, ?, NULL, ?)
+         ON CONFLICT(connector_id, direction, external_event_id) DO UPDATE SET
+           sender_id = excluded.sender_id,
+           woke_agent = excluded.woke_agent,
+           room_seq = NULL,
+           status = excluded.status,
+           error_code = NULL,
+           created_at = excluded.created_at
+         WHERE w5_chat_connector_events.status = 'rejected'
+         RETURNING id`,
       )
-      .run();
+        .bind(
+          candidateEventRowId,
+          connector.org_id,
+          connector.id,
+          eventData.externalEventId,
+          eventData.senderId,
+          wakeEval.wokeAgent ? 1 : 0,
+          initialStatus,
+          now,
+        )
+        .first<{ id: string }>();
+
+      if (!claimedRow) {
+        eventResults.push({
+          ok: true,
+          duplicate: true,
+          connector_id: connector.id,
+          channel,
+          external_event_id: eventData.externalEventId,
+        });
+        continue;
+      }
+
+      const eventRowId = claimedRow.id;
+      const digest = await sha256Hex(`${connector.id}:${eventData.externalEventId}`);
+      const idempotencyKey = `w5c_${digest.slice(0, 40)}`;
+
+      let roomSeq: number | null;
+      try {
+        const posted = await roomStub.postExternalBridgeMessage({
+          orgId: connector.org_id,
+          roomId: connector.room_id,
+          bridgeId: connector.id,
+          // RoomDO accepts any channel string at runtime; its TS union predates W5 channels (line/teams/email).
+          platform: channel as unknown as "telegram" | "slack" | "discord" | "zalo",
+          externalSender: eventData.senderId,
+          employeeId: connector.employee_id,
+          allowAgentTrigger: wakeEval.wokeAgent,
+          body: eventData.displayLabel.slice(0, 1950),
+          idempotencyKey,
+          ...(wakeEval.wokeAgent ? { mentionsJson: JSON.stringify([connector.employee_id]) } : {}),
+        });
+        if (posted.decision !== "ALLOW") {
+          await c.env.DB.prepare(
+            `UPDATE w5_chat_connector_events SET status = 'rejected', error_code = ? WHERE id = ?`,
+          )
+            .bind(posted.reason.slice(0, 64), eventRowId)
+            .run();
+          return jsonError(c, 400, posted.reason, "Failed to deliver message to room.");
+        }
+        roomSeq = posted.event?.seq ?? null;
+      } catch {
+        await c.env.DB.prepare(`DELETE FROM w5_chat_connector_events WHERE id = ?`)
+          .bind(eventRowId)
+          .run()
+          .catch(() => {});
+        return jsonError(c, 502, "ROOM_UNAVAILABLE", "Failed to deliver inbound chat message.");
+      }
+
+      if (roomSeq !== null) {
+        await c.env.DB.prepare(`UPDATE w5_chat_connector_events SET room_seq = ? WHERE id = ?`)
+          .bind(roomSeq, eventRowId)
+          .run()
+          .catch(() => {});
+      }
+
+      await c.env.DB.prepare(
+        `INSERT INTO room_activity (org_id, room_id, actor_id, action, subject) VALUES (?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          connector.org_id,
+          connector.room_id,
+          `external_chat:${channel}:${eventData.senderId}`,
+          wakeEval.wokeAgent ? "w5.chat.inbound.wake" : "w5.chat.inbound.logged",
+          `${connector.id}:${eventData.externalEventId}`,
+        )
+        .run();
+
+      eventResults.push({
+        ok: true,
+        duplicate: false,
+        event_id: eventRowId,
+        connector_id: connector.id,
+        channel,
+        direction: "inbound",
+        external_event_id: eventData.externalEventId,
+        sender_id: eventData.senderId,
+        woke_agent: wakeEval.wokeAgent,
+        wake_reason: wakeEval.reason,
+        room_seq: roomSeq,
+        status: initialStatus,
+      });
+    }
+
+    if (eventResults.length === 0) {
+      return c.json({
+        ok: true,
+        ignored: true,
+        reason: sawTargetMismatch ? "TARGET_MISMATCH" : "EVENT_IGNORED",
+      });
+    }
+
+    if (eventResults.length === 1) {
+      return c.json(eventResults[0]!);
+    }
 
     return c.json({
-      ok: true,
-      duplicate: false,
-      event_id: eventRowId,
-      connector_id: connector.id,
-      channel,
-      direction: "inbound",
-      external_event_id: eventData.externalEventId,
-      sender_id: eventData.senderId,
-      woke_agent: wakeEval.wokeAgent,
-      wake_reason: wakeEval.reason,
-      room_seq: roomSeq,
-      status: initialStatus,
+      ...eventResults[0]!,
+      delivered_count: eventResults.filter((r) => r.duplicate === false).length,
+      events: eventResults,
     });
   });
 }

@@ -61,7 +61,7 @@ import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
 import { registerW1AuditRoutes } from "./w1-audit-log";
-import { registerW1PrivacyRoutes } from "./w1-privacy";
+import { registerW1PrivacyRoutes, runW1PrivacyLifecycleSweep } from "./w1-privacy";
 import { registerW1SecurityRoutes } from "./w1-security";
 import { registerW2AgentDirectoryRoutes } from "./w2-agent-directory";
 import { registerW2McpA2ARoutes } from "./w2-mcp-a2a";
@@ -693,21 +693,39 @@ registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
 // W2/W3/W5/W7 own specific `/v1/*` routes outside V7_GATEWAY_ENABLED.
+function isW5PublicApiV1Path(path: string): boolean {
+  return (
+    path === "/v1/openapi.json" ||
+    path === "/v1/status" ||
+    path === "/v1/me" ||
+    path === "/v1/rooms" ||
+    /^\/v1\/rooms\/[^/]+\/messages$/.test(path) ||
+    /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
+    path === "/v1/webhooks" ||
+    path.startsWith("/v1/webhooks/")
+  );
+}
+
 function isUltraOwnedV1Path(path: string, env: Env): boolean {
   return (
     path.startsWith("/v1/approvals/callbacks/") ||
     path.startsWith("/v1/shares/") ||
     /^\/v1\/rooms\/[^/]+\/a2a$/.test(path) ||
     path.startsWith("/v1/connectors/") ||
-    path === "/v1/status" ||
-    path === "/v1/webhooks" ||
-    path.startsWith("/v1/webhooks/") ||
-    /^\/v1\/rooms\/[^/]+\/tasks$/.test(path) ||
-    (path === "/v1/openapi.json" && isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED")) ||
+    (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") && isW5PublicApiV1Path(path)) ||
     path.startsWith("/v1/scim/") ||
     path.startsWith("/v1/enterprise/") ||
     path.startsWith("/v1/analytics/")
   );
+}
+
+for (const tokenPattern of ["/orgs/:orgId/tokens", "/orgs/:orgId/tokens/*"]) {
+  app.use(tokenPattern, async (c, next) => {
+    if (isV7GatewayEnabled(c.env) || isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+      return next();
+    }
+    return requireV7Gateway(c, next);
+  });
 }
 
 for (const pattern of [
@@ -715,8 +733,6 @@ for (const pattern of [
   "/.well-known/oauth-authorization-server",
   "/oauth/mcp/*",
   "/acp/*",
-  "/orgs/:orgId/tokens",
-  "/orgs/:orgId/tokens/*",
   "/orgs/:orgId/webhooks",
   "/orgs/:orgId/webhooks/*",
   "/orgs/:orgId/inbound-hooks",
@@ -939,6 +955,9 @@ export default {
     }
     if (isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {
       ctx.waitUntil(evaluateAndDispatchW1Alerts(env, event.scheduledTime));
+    }
+    if (isUltraFlagEnabled(env, "W1_PRIVACY_LIFECYCLE_ENABLED")) {
+      ctx.waitUntil(runW1PrivacyLifecycleSweep(env, event.scheduledTime));
     }
     if (isUltraFlagEnabled(env, "W2_SCHEDULES_ENABLED")) {
       ctx.waitUntil(runDueRoomSchedules(env, event.scheduledTime));

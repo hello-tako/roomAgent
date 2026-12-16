@@ -1429,3 +1429,98 @@ test("CLI subprocess runs natively on Node and refuses prod URL with zero secret
     },
   );
 });
+
+test("W0 audit regressions: reply_to_seq with empty mentions[], HTTP 413 push body, --ensure-members guard, and scoped revoke", async () => {
+  // 1. isAddressedRoomMessage recognizes reply_to_seq even when mentions is []
+  const ownSeqs = new Set([42]);
+  assert.equal(
+    isAddressedRoomMessage(
+      {
+        type: "message.created",
+        data: { mentions: [], reply_to_seq: 42, body: "Follow-up reply" },
+      },
+      STREAM_ID,
+      ownSeqs,
+    ),
+    true,
+  );
+  assert.equal(
+    isAddressedRoomMessage(
+      {
+        type: "message.created",
+        data: { mentions: [], reply_to_seq: 99, body: "Unrelated message" },
+      },
+      STREAM_ID,
+      ownSeqs,
+    ),
+    false,
+  );
+
+  // 2. --ensure-members is rejected on status / revoke
+  for (const cmd of ["status", "revoke"]) {
+    assert.throws(
+      () => parseConfig([cmd, "--ensure-members"], baseEnv()),
+      (err) => err?.code === "INVALID_ARGS",
+    );
+  }
+
+  // 3. Push agent returns HTTP 413 cleanly without ECONNRESET on >64 KiB body
+  const env = baseEnv({
+    G7_PUSH_PORT: "0",
+    G7_PUSH_PUBLIC_URL: "https://push-tunnel.kumiro.example",
+  });
+  const cfg = parseConfig(["up", "--modes=push"], env);
+  const mockClient = {
+    sanitize: (v) => String(v),
+    registerSecret: () => {},
+    mintBotPat: async () => ({ id: "tok_p1", token: "placeholder_pat_0001" }),
+    registerPushTarget: async () => ({
+      id: "apt_p1",
+      signing_secret: "placeholder_push_signing_secret_01",
+    }),
+    postRoomHeartbeat: async () => ({ ok: true }),
+    ackRoomDelivery: async () => ({ ok: true }),
+    postRoomMessage: async () => ({ seq: 11 }),
+    deletePushTarget: async () => ({ ok: true }),
+    revokeToken: async () => ({ revoked: true }),
+  };
+  const pushHandle = await startPushAgent({
+    config: cfg,
+    client: mockClient,
+    employeeId: PUSH_ID,
+  });
+  try {
+    const bigRes = await fetch(pushHandle.localUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "x".repeat(300_000),
+    });
+    assert.equal(bigRes.status, 413);
+  } finally {
+    await pushHandle.stop();
+  }
+
+  // 4. Scoped revoke --modes=push preserves bridge temp dirs and non-stream/non-bridge sessions
+  const bridgeTmp = mkdtempSync(join(tmpdir(), "kumiro-g7-bridge-keep-"));
+  try {
+    const scopedRevCfg = parseConfig(["revoke", "--modes=push"], env);
+    let sessionListed = false;
+    const revClient = {
+      listPushTargets: async () => [],
+      getRunner: async () => ({ runner: null }),
+      listSessions: async () => {
+        sessionListed = true;
+        return [{ id: "ses_keep" }];
+      },
+      revokeSession: async () => ({ revoked: true }),
+      listTokens: async () => [],
+      revokeToken: async () => ({ revoked: true }),
+    };
+    const revOut = await revokeAgents(scopedRevCfg, revClient, { cleanOrphans: true });
+    assert.equal(sessionListed, false);
+    assert.deepEqual(revOut.revoked.sessions, []);
+    assert.equal(existsSync(bridgeTmp), true);
+  } finally {
+    rmSync(bridgeTmp, { recursive: true, force: true });
+  }
+});

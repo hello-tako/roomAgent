@@ -1719,11 +1719,21 @@ export interface OrgPrivacyPolicy {
   org_id: string;
   message_retention_days: number;
   audit_retention_days: number;
+  deletion_status?: string | null;
   deletion_requested_at: string | null;
   deletion_scheduled_for: string | null;
   deletion_cancelled_at: string | null;
+  can_execute?: boolean;
   requested_by_user_id: string | null;
   updated_at: string;
+}
+
+export interface OrgDeletionExecuteResponse {
+  ok: boolean;
+  org_id: string;
+  status: string;
+  deletion_status: string;
+  deleted_at: string | null;
 }
 
 export interface OrgDataExportRecord {
@@ -1740,18 +1750,96 @@ export interface OrgDataExportRecord {
   data?: unknown;
 }
 
+const PRIVACY_RETENTION_PRESENCE = new WeakMap<
+  OrgPrivacyPolicy,
+  { hasMessageRetention: boolean; hasAuditRetention: boolean }
+>();
+
 function normalizePrivacyPolicy(raw: unknown, fallbackOrgId: string): OrgPrivacyPolicy {
   const root = obj(raw) ?? {};
   const r = obj(root.policy) ?? obj(root.retention) ?? root;
-  return {
+  const rawMsgDays = num(r.message_retention_days);
+  const rawAuditDays = num(r.audit_retention_days);
+  const scheduledFor = str(r.deletion_scheduled_for);
+  const cancelledAt = str(r.deletion_cancelled_at);
+  const executedAt = str(r.deletion_executed_at) ?? str(r.deleted_at);
+  const rawStatus = str(r.deletion_status) ?? str(r.status);
+  const deletionStatus =
+    rawStatus === "pending_deletion" || rawStatus === "scheduled"
+      ? "pending_deletion"
+      : rawStatus
+        ? rawStatus
+        : executedAt
+          ? "deleted"
+          : scheduledFor && !cancelledAt
+            ? "pending_deletion"
+            : null;
+  const canExecuteRaw =
+    typeof r.can_execute === "boolean"
+      ? r.can_execute
+      : typeof root.can_execute === "boolean"
+        ? root.can_execute
+        : undefined;
+  const policy: OrgPrivacyPolicy = {
     org_id: str(r.org_id) ?? fallbackOrgId,
-    message_retention_days: num(r.message_retention_days) ?? 365,
-    audit_retention_days: num(r.audit_retention_days) ?? 365,
+    message_retention_days: rawMsgDays ?? 365,
+    audit_retention_days: rawAuditDays ?? 365,
+    deletion_status: deletionStatus,
     deletion_requested_at: str(r.deletion_requested_at),
-    deletion_scheduled_for: str(r.deletion_scheduled_for),
-    deletion_cancelled_at: str(r.deletion_cancelled_at),
+    deletion_scheduled_for: scheduledFor,
+    deletion_cancelled_at: cancelledAt,
+    ...(canExecuteRaw !== undefined ? { can_execute: canExecuteRaw } : {}),
     requested_by_user_id: str(r.requested_by_user_id),
     updated_at: str(r.updated_at) ?? "",
+  };
+  PRIVACY_RETENTION_PRESENCE.set(policy, {
+    hasMessageRetention: rawMsgDays !== null,
+    hasAuditRetention: rawAuditDays !== null,
+  });
+  return policy;
+}
+
+export function mergePrivacyPolicy(
+  existing: OrgPrivacyPolicy | null,
+  incoming: Partial<OrgPrivacyPolicy> & Pick<OrgPrivacyPolicy, "org_id">,
+): OrgPrivacyPolicy {
+  const presence = PRIVACY_RETENTION_PRESENCE.get(incoming as OrgPrivacyPolicy);
+  const hasMsg = presence
+    ? presence.hasMessageRetention
+    : typeof incoming.message_retention_days === "number";
+  const hasAudit = presence
+    ? presence.hasAuditRetention
+    : typeof incoming.audit_retention_days === "number";
+  return {
+    org_id: incoming.org_id || existing?.org_id || "",
+    message_retention_days: hasMsg
+      ? incoming.message_retention_days!
+      : (existing?.message_retention_days ?? 365),
+    audit_retention_days: hasAudit
+      ? incoming.audit_retention_days!
+      : (existing?.audit_retention_days ?? 365),
+    deletion_status:
+      incoming.deletion_status !== undefined
+        ? incoming.deletion_status
+        : (existing?.deletion_status ?? null),
+    deletion_requested_at:
+      incoming.deletion_requested_at !== undefined
+        ? incoming.deletion_requested_at
+        : (existing?.deletion_requested_at ?? null),
+    deletion_scheduled_for:
+      incoming.deletion_scheduled_for !== undefined
+        ? incoming.deletion_scheduled_for
+        : (existing?.deletion_scheduled_for ?? null),
+    deletion_cancelled_at:
+      incoming.deletion_cancelled_at !== undefined
+        ? incoming.deletion_cancelled_at
+        : (existing?.deletion_cancelled_at ?? null),
+    ...(incoming.can_execute !== undefined ? { can_execute: incoming.can_execute } : {}),
+    requested_by_user_id:
+      incoming.requested_by_user_id !== undefined && incoming.requested_by_user_id !== null
+        ? incoming.requested_by_user_id
+        : (existing?.requested_by_user_id ?? null),
+    updated_at: incoming.updated_at || existing?.updated_at || "",
   };
 }
 
@@ -1877,6 +1965,25 @@ export async function cancelOrgDeletion(orgId: string): Promise<OrgPrivacyPolicy
   return normalizePrivacyPolicy(res, orgId);
 }
 
+export async function executeOrgDeletion(orgId: string): Promise<OrgDeletionExecuteResponse> {
+  const res = await requestJson<Record<string, unknown>>(
+    `/orgs/${encodeURIComponent(orgId)}/privacy/deletion-execute`,
+    {
+      method: "POST",
+      body: {},
+      idempotencyKey: makeIdempotencyKey("delexec"),
+    },
+  );
+  const status = str(res.deletion_status) ?? str(res.status) ?? "deleted";
+  return {
+    ok: res.ok !== false,
+    org_id: str(res.org_id) ?? orgId,
+    status,
+    deletion_status: status,
+    deleted_at: str(res.deleted_at) ?? str(res.deletion_executed_at),
+  };
+}
+
 export interface TotpStatus {
   enabled: boolean;
   status: "disabled" | "pending" | "active";
@@ -1964,7 +2071,7 @@ export function disableTotp(input: { code?: string; recovery_code?: string }) {
 export interface RotateTokenResponse {
   id: string;
   rotated_from_id: string | null;
-  employee_id: string;
+  employee_id?: string;
   name: string;
   token: string;
   token_prefix: string;

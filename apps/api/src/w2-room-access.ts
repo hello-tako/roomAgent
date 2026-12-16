@@ -41,8 +41,8 @@ export async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Respons
     if (auth.reason === "TENANT_BOUNDARY") {
       return fail(404, "NOT_FOUND", "Room was not found.");
     }
-    if (auth.reason === "SESSION_INVALID") {
-      return fail(401, "SESSION_INVALID", "Authentication failed.");
+    if (auth.reason === "SESSION_INVALID" || auth.reason === "SESSION_EXPIRED") {
+      return fail(401, auth.reason, "Authentication failed.");
     }
     return fail(403, "FORBIDDEN", "Permission denied.");
   }

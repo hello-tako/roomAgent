@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import {
+  getPwaStatus,
   listPushSubscriptions,
   loadHubSummary,
   readW6Text,
@@ -24,7 +25,7 @@ import {
   type HubSummary,
   type PushSubscriptionRecord,
 } from "../api/w6";
-import { CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_URL, isW6PackOnboardingEnabled } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { registerKumiroServiceWorker } from "../shared/pwa";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
@@ -49,6 +50,31 @@ function arrayBufferToBase64Url(buffer: ArrayBuffer | null): string | undefined 
     binary += String.fromCharCode(bytes[i] ?? 0);
   }
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+const SW_READY_TIMEOUT_MS = 1500;
+
+async function resolveReadyServiceWorker(
+  fallbackReg: ServiceWorkerRegistration,
+  timeoutMs = SW_READY_TIMEOUT_MS,
+): Promise<ServiceWorkerRegistration> {
+  const readyPromise = navigator.serviceWorker?.ready;
+  if (!readyPromise || typeof readyPromise.then !== "function") {
+    return fallbackReg;
+  }
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timedFallback = new Promise<ServiceWorkerRegistration>((resolve) => {
+      timerId = setTimeout(() => resolve(fallbackReg), timeoutMs);
+    });
+    return await Promise.race([readyPromise, timedFallback]);
+  } catch {
+    return fallbackReg;
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
 }
 
 export function W6WorkspaceHubPage() {
@@ -100,11 +126,18 @@ export function W6WorkspaceHubPage() {
   }, [rooms, selectedPushRoomId]);
 
   const targetRoomId = selectedPushRoomId || rooms[0]?.id || "";
-  const pushConfigured = Boolean(summary?.pwaStatus.enabled);
+  const pushConfigured = Boolean(
+    summary?.pwaStatus.push_supported && summary?.pwaStatus.vapid_public_key,
+  );
+  const packOnboardingEnabled = isW6PackOnboardingEnabled();
+  const onboardingHref = packOnboardingEnabled
+    ? `${CONSOLE_URL}/onboarding-v2`
+    : `${CONSOLE_URL}/onboarding`;
+  const onboardingLabel = packOnboardingEnabled ? w6.nav.onboardingV2 : t.onboarding.title;
 
   useEffect(() => {
+    setPushSubs([]);
     if (!orgId || !targetRoomId || !pushConfigured) {
-      setPushSubs([]);
       return;
     }
     let active = true;
@@ -120,15 +153,17 @@ export function W6WorkspaceHubPage() {
     };
   }, [orgId, pushConfigured, targetRoomId]);
 
-  const isSubscribed = pushSubs.length > 0 || Boolean(summary?.pwaStatus.subscribed);
+  const isSubscribed = targetRoomId ? pushSubs.length > 0 : Boolean(summary?.pwaStatus.subscribed);
 
   const quickActions = useMemo(
     () => [
       {
-        id: "onboarding-v2",
-        label: w6.nav.onboardingV2,
-        description: "4-step starter pack setup & MCP invite",
-        to: `${CONSOLE_URL}/onboarding-v2`,
+        id: packOnboardingEnabled ? "onboarding-v2" : "onboarding",
+        label: onboardingLabel,
+        description: packOnboardingEnabled
+          ? "4-step starter pack setup & MCP invite"
+          : t.onboarding.step1Sub,
+        to: onboardingHref,
         icon: Rocket,
       },
       {
@@ -160,7 +195,15 @@ export function W6WorkspaceHubPage() {
         icon: Palette,
       },
     ],
-    [t.console.nav.approvals, t.console.nav.tasks, w6.nav.designSystem, w6.nav.onboardingV2],
+    [
+      onboardingHref,
+      onboardingLabel,
+      packOnboardingEnabled,
+      t.console.nav.approvals,
+      t.console.nav.tasks,
+      t.onboarding.step1Sub,
+      w6.nav.designSystem,
+    ],
   );
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -208,6 +251,13 @@ export function W6WorkspaceHubPage() {
         return;
       }
 
+      if (typeof Notification !== "undefined" && Notification.permission === "denied") {
+        setPushFeedback(
+          "Browser notifications are blocked. Allow notifications in site settings and try again.",
+        );
+        return;
+      }
+
       if (typeof Notification !== "undefined" && Notification.permission === "default") {
         const perm = await Notification.requestPermission();
         if (perm !== "granted") {
@@ -216,9 +266,13 @@ export function W6WorkspaceHubPage() {
         }
       }
 
-      await registerKumiroServiceWorker();
-      const reg = await navigator.serviceWorker.ready;
-      const browserSub = await reg.pushManager.subscribe({
+      const reg = await registerKumiroServiceWorker();
+      if (!reg) {
+        setPushFeedback("Service worker registration is unavailable in this browser context.");
+        return;
+      }
+      const activeReg = await resolveReadyServiceWorker(reg);
+      const browserSub = await activeReg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(vapidKey) as BufferSource,
       });
@@ -238,8 +292,14 @@ export function W6WorkspaceHubPage() {
         createdRecord,
         ...prev.filter((item) => item.id !== createdRecord.id),
       ]);
+      const refreshedPwa = await getPwaStatus(orgId).catch(() => null);
       setSummary((prev) =>
-        prev ? { ...prev, pwaStatus: { ...prev.pwaStatus, subscribed: true } } : prev,
+        prev
+          ? {
+              ...prev,
+              pwaStatus: refreshedPwa ?? { ...prev.pwaStatus, subscribed: true },
+            }
+          : prev,
       );
       setPushFeedback("Push alerts enabled for this workspace.");
       pushToast({ tone: "success", title: "Web Push enabled" });
@@ -258,8 +318,14 @@ export function W6WorkspaceHubPage() {
     try {
       await unsubscribe(orgId, targetRoomId);
       setPushSubs([]);
+      const refreshedPwa = await getPwaStatus(orgId).catch(() => null);
       setSummary((prev) =>
-        prev ? { ...prev, pwaStatus: { ...prev.pwaStatus, subscribed: false } } : prev,
+        prev
+          ? {
+              ...prev,
+              pwaStatus: refreshedPwa ?? { ...prev.pwaStatus, subscribed: false },
+            }
+          : prev,
       );
       setPushFeedback("Push alerts disabled.");
       pushToast({ tone: "info", title: "Web Push disabled" });
@@ -277,7 +343,7 @@ export function W6WorkspaceHubPage() {
       value: rooms.length,
       icon: Hash,
       tone: "accent" as const,
-      to: rooms[0] ? `${CONSOLE_URL}/rooms/${rooms[0].id}` : `${CONSOLE_URL}/onboarding-v2`,
+      to: rooms[0] ? `${CONSOLE_URL}/rooms/${rooms[0].id}` : onboardingHref,
     },
     {
       label: w6.hub.tasksOpen,
@@ -326,11 +392,11 @@ export function W6WorkspaceHubPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <Link
-            to={`${CONSOLE_URL}/onboarding-v2`}
+            to={onboardingHref}
             className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent-border)]"
           >
             <Rocket className="h-4 w-4 text-[var(--k-accent)]" />
-            <span>{w6.nav.onboardingV2}</span>
+            <span>{onboardingLabel}</span>
           </Link>
           <button
             type="button"
@@ -415,11 +481,11 @@ export function W6WorkspaceHubPage() {
               action={
                 <div className="flex flex-wrap justify-center gap-2">
                   <Link
-                    to={`${CONSOLE_URL}/onboarding-v2`}
+                    to={onboardingHref}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)]"
                   >
                     <Rocket className="h-4 w-4" />
-                    <span>{w6.nav.onboardingV2}</span>
+                    <span>{onboardingLabel}</span>
                   </Link>
                   <button
                     type="button"
