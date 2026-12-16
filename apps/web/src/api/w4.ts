@@ -123,6 +123,10 @@ export interface InstallPackResponse {
   };
 }
 
+export type CreatorStoryboardTargetStatus = "fact_checked" | "approved" | "exported";
+
+export type CreatorAssetType = "image" | "font" | "audio" | "video";
+
 export interface CreatorStoryboardRecord {
   id: string;
   org_id: string;
@@ -137,6 +141,19 @@ export interface CreatorStoryboardRecord {
   approved_by?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface CreatorAssetRecord {
+  id: string;
+  org_id: string;
+  room_id: string;
+  asset_type: CreatorAssetType;
+  title: string;
+  license_name: string;
+  license_url?: string | null;
+  asset_uri: string;
+  created_by: string;
+  created_at: string;
 }
 
 export interface CommerceProductRecord {
@@ -248,11 +265,10 @@ export interface EducationSubmissionRecord {
 }
 
 export function isW4FeatureDisabledError(err: unknown): boolean {
-  return (
-    err instanceof ApiError &&
-    (err.status === 404 || err.status === 403 || err.code === "FEATURE_DISABLED")
-  );
+  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
 }
+
+export const isFeatureDisabledError = isW4FeatureDisabledError;
 
 async function fetchPackExportText(path: string, jsonKey: string): Promise<string> {
   const human = getHuman();
@@ -419,6 +435,62 @@ export async function createCreatorStoryboard(
       method: "POST",
       body: input,
       idempotencyKey: makeIdempotencyKey("w4scene"),
+    },
+  );
+}
+
+export async function transitionCreatorStoryboard(
+  orgId: string,
+  roomId: string,
+  storyboardId: string,
+  to_status: CreatorStoryboardTargetStatus,
+): Promise<{ ok: true; storyboard: CreatorStoryboardRecord }> {
+  return requestJson<{ ok: true; storyboard: CreatorStoryboardRecord }>(
+    `${packOpsBase(orgId, roomId)}/creator/storyboards/${encodeURIComponent(storyboardId)}/transition`,
+    {
+      method: "POST",
+      body: { to_status },
+      idempotencyKey: makeIdempotencyKey("w4sbtr"),
+    },
+  );
+}
+
+export async function listCreatorAssets(
+  orgId: string,
+  roomId: string,
+): Promise<{ ok: true; assets: CreatorAssetRecord[] }> {
+  const res = await requestJson<{
+    ok?: boolean;
+    assets?: CreatorAssetRecord[];
+    items?: CreatorAssetRecord[];
+  }>(`${packOpsBase(orgId, roomId)}/creator/assets`);
+  return { ok: true, assets: res.assets ?? res.items ?? [] };
+}
+
+export async function createCreatorAsset(
+  orgId: string,
+  roomId: string,
+  input: {
+    asset_type: CreatorAssetType;
+    title: string;
+    license_name: string;
+    license_url?: string;
+    asset_uri: string;
+  },
+): Promise<{ ok: true; asset: CreatorAssetRecord }> {
+  const trimmedUrl = input.license_url?.trim();
+  return requestJson<{ ok: true; asset: CreatorAssetRecord }>(
+    `${packOpsBase(orgId, roomId)}/creator/assets`,
+    {
+      method: "POST",
+      body: {
+        asset_type: input.asset_type,
+        title: input.title,
+        license_name: input.license_name,
+        ...(trimmedUrl ? { license_url: trimmedUrl } : {}),
+        asset_uri: input.asset_uri,
+      },
+      idempotencyKey: makeIdempotencyKey("w4asset"),
     },
   );
 }
@@ -668,6 +740,8 @@ export async function draftSupportTicketReply(
   );
 }
 
+export const saveSupportTicketDraft = draftSupportTicketReply;
+
 export async function approveSupportTicketReply(
   orgId: string,
   roomId: string,
@@ -705,18 +779,40 @@ export async function createAgencyClient(
   roomId: string,
   input: {
     client_name: string;
-    client_slug: string;
+    client_slug?: string;
     content_calendar?: Array<Record<string, unknown>>;
   },
-): Promise<{ ok: true; client: AgencyClientRecord }> {
-  return requestJson<{ ok: true; client: AgencyClientRecord }>(
-    `${packOpsBase(orgId, roomId)}/agency/clients`,
-    {
-      method: "POST",
-      body: input,
-      idempotencyKey: makeIdempotencyKey("w4client"),
+): Promise<{
+  ok: true;
+  client: AgencyClientRecord;
+  workspace_room?: {
+    id: string;
+    org_id?: string;
+    name: string;
+    status?: string;
+    created_at?: string;
+  };
+}> {
+  const trimmedSlug = input.client_slug?.trim();
+  return requestJson<{
+    ok: true;
+    client: AgencyClientRecord;
+    workspace_room?: {
+      id: string;
+      org_id?: string;
+      name: string;
+      status?: string;
+      created_at?: string;
+    };
+  }>(`${packOpsBase(orgId, roomId)}/agency/clients`, {
+    method: "POST",
+    body: {
+      client_name: input.client_name,
+      ...(trimmedSlug ? { client_slug: trimmedSlug } : {}),
+      ...(input.content_calendar ? { content_calendar: input.content_calendar } : {}),
     },
-  );
+    idempotencyKey: makeIdempotencyKey("w4client"),
+  });
 }
 
 // ---------------------------------------------------------------------------

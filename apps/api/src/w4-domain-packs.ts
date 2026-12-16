@@ -14,7 +14,11 @@ import { recordRoomActivity } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import { escapeCsvCell, recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { w2RoomAccess } from "./w2-room-access";
-import { assertSafeWebhookUrl } from "./webhooks-route";
+import {
+  assertSafeWebhookUrl,
+  resolveAndAssertSafeWebhookUrl,
+  timingSafeEqualHex,
+} from "./webhooks-route";
 
 export type AppEnv = {
   Bindings: Env;
@@ -33,7 +37,7 @@ function makePackOpId(prefix: string): string {
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 403 | 404 | 409 | 500,
+  status: 400 | 401 | 402 | 403 | 404 | 409 | 500,
   code: string,
   message: string,
 ): Response {
@@ -84,27 +88,30 @@ function formatSrtTimestamp(totalSeconds: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")},000`;
 }
 
-function escapeSrtText(raw: string): string {
+export function escapeSrtText(raw: string): string {
   return raw
-    .replaceAll("\r\n", "\n")
-    .replaceAll("\r", "\n")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replace(/\n{2,}/g, "\n")
+    .replace(/\n[ \t]*\n+/g, "\n")
+    .replace(/\n(?:[ \t]*\n)+/g, "\n")
     .trim();
 }
 
-function parseCsvRecords(csvText: string): string[][] {
+export function parseCsvRecords(csvText: string): string[][] {
+  const input = csvText.startsWith("\uFEFF") ? csvText.slice(1) : csvText;
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  let fieldQuoted = false;
 
-  for (let i = 0; i < csvText.length; i += 1) {
-    const ch = csvText[i]!;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
     if (inQuotes) {
       if (ch === '"') {
-        if (csvText[i + 1] === '"') {
+        if (input[i + 1] === '"') {
           field += '"';
           i += 1;
         } else {
@@ -116,22 +123,26 @@ function parseCsvRecords(csvText: string): string[][] {
       continue;
     }
 
-    if (ch === '"') {
+    if (ch === '"' && field.length === 0 && !fieldQuoted) {
       inQuotes = true;
+      fieldQuoted = true;
     } else if (ch === ",") {
       row.push(field);
       field = "";
+      fieldQuoted = false;
     } else if (ch === "\r") {
-      if (csvText[i + 1] === "\n") i += 1;
+      if (input[i + 1] === "\n") i += 1;
       row.push(field);
       rows.push(row);
       row = [];
       field = "";
+      fieldQuoted = false;
     } else if (ch === "\n") {
       row.push(field);
       rows.push(row);
       row = [];
       field = "";
+      fieldQuoted = false;
     } else {
       field += ch;
     }
@@ -140,36 +151,101 @@ function parseCsvRecords(csvText: string): string[][] {
   if (inQuotes) {
     throw new Error("Unterminated quoted CSV field.");
   }
-  if (field.length > 0 || row.length > 0) {
+  if (field.length > 0 || fieldQuoted || row.length > 0) {
     row.push(field);
     rows.push(row);
   }
   return rows.filter((r) => r.some((cell) => cell.trim().length > 0));
 }
 
-function validateCitationUrl(rawUrl: string): { ok: true; url: string } | { ok: false } {
-  if (typeof rawUrl !== "string" || rawUrl.length < 8 || rawUrl.length > 2048) {
+export function parseStrictCsvPriceCents(
+  rawToken: string,
+  mode: "cents" | "decimal",
+): number | null {
+  const trimmed = rawToken.trim();
+  if (!trimmed) return null;
+  if (mode === "cents") {
+    if (!/^\d{1,10}$/.test(trimmed)) return null;
+    const cents = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(cents) && cents >= 0 ? cents : null;
+  }
+  if (!/^\d{1,8}(?:\.\d{1,2})?$/.test(trimmed)) return null;
+  const [wholeStr, fracStr = ""] = trimmed.split(".");
+  const whole = Number.parseInt(wholeStr!, 10);
+  const frac = Number.parseInt((fracStr + "00").slice(0, 2), 10);
+  const totalCents = whole * 100 + frac;
+  return Number.isSafeInteger(totalCents) && totalCents >= 0 ? totalCents : null;
+}
+
+function formatCentsToDecimal(priceCents: number): string {
+  const safe = Math.max(0, Math.trunc(priceCents));
+  const whole = Math.trunc(safe / 100);
+  const frac = safe % 100;
+  return `${whole}.${String(frac).padStart(2, "0")}`;
+}
+
+export function validateCitationUrl(rawUrl: string): { ok: true; url: string } | { ok: false } {
+  if (typeof rawUrl !== "string") {
     return { ok: false };
   }
-  if (/[\s\\<>]/.test(rawUrl)) {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length < 8 || trimmed.length > 2048) {
+    return { ok: false };
+  }
+  if (/[\s\\<>]/.test(trimmed)) {
+    return { ok: false };
+  }
+  if (!/^https?:\/\//i.test(trimmed) || /^https?:\/\/\//i.test(trimmed)) {
     return { ok: false };
   }
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(trimmed);
   } catch {
     return { ok: false };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { ok: false };
   }
-  const normalizedForSsrf =
-    parsed.protocol === "http:" ? `https://${rawUrl.slice("http://".length)}` : rawUrl;
-  const safe = assertSafeWebhookUrl(normalizedForSsrf);
+  if (parsed.username || parsed.password) {
+    return { ok: false };
+  }
+  const checkUrl = new URL(parsed.toString());
+  checkUrl.protocol = "https:";
+  const safe = assertSafeWebhookUrl(checkUrl.toString());
   if (!safe.ok) {
     return { ok: false };
   }
   return { ok: true, url: parsed.toString() };
+}
+
+export async function resolveAndValidateCitationUrl(
+  rawUrl: string,
+  dnsFetcher: typeof fetch = fetch,
+): Promise<{ ok: true; url: string } | { ok: false }> {
+  const checked = validateCitationUrl(rawUrl);
+  if (!checked.ok) {
+    return { ok: false };
+  }
+  const checkUrl = new URL(checked.url);
+  checkUrl.protocol = "https:";
+  const safe = await resolveAndAssertSafeWebhookUrl(checkUrl.toString(), dnsFetcher);
+  if (!safe.ok) {
+    return { ok: false };
+  }
+  return checked;
+}
+
+async function checkCitationUrlForEnv(
+  env: Env,
+  rawUrl: string,
+): Promise<{ ok: true; url: string } | { ok: false }> {
+  const customDnsFetcher = (env as Env & { CITATION_DNS_FETCHER?: typeof fetch })
+    .CITATION_DNS_FETCHER;
+  if (typeof customDnsFetcher === "function") {
+    return resolveAndValidateCitationUrl(rawUrl, customDnsFetcher);
+  }
+  return validateCitationUrl(rawUrl);
 }
 
 function extractMarkdownToc(
@@ -251,8 +327,9 @@ const createCommerceProductSchema = z.object({
 
 const importCommerceCsvSchema = z.object({
   csv: z.string().min(1).max(200_000),
-  locale: z.enum(["en", "vi", "ja"]).optional().default("en"),
-  publish_channel: z.enum(["shopify", "tiktok_shop", "custom"]).optional().default("shopify"),
+  locale: z.enum(["en", "vi", "ja"]).optional(),
+  default_locale: z.enum(["en", "vi", "ja"]).optional(),
+  publish_channel: z.enum(["shopify", "tiktok_shop", "custom"]).optional(),
 });
 
 const createResearchSourceSchema = z.object({
@@ -639,11 +716,13 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const body = await parseBody(c, createCreatorAssetSchema);
     if (!body.ok) return body.response;
 
+    let normalizedLicenseUrl: string | null = null;
     if (body.data.license_url) {
-      const checked = validateCitationUrl(body.data.license_url);
+      const checked = await checkCitationUrlForEnv(c.env, body.data.license_url);
       if (!checked.ok) {
         return jsonErr(c, 400, "INVALID_INPUT", "Invalid license_url.");
       }
+      normalizedLicenseUrl = checked.url;
     }
 
     const id = makePackOpId("cas");
@@ -661,7 +740,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
         body.data.asset_type,
         body.data.title,
         body.data.license_name,
-        body.data.license_url ?? null,
+        normalizedLicenseUrl,
         body.data.asset_uri,
         actor.actorId,
         now,
@@ -697,8 +776,9 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const body = await parseBody(c, createCommerceProductSchema);
     if (!body.ok) return body.response;
 
+    let normalizedImageUrl: string | null = null;
     if (body.data.image_url) {
-      const checkedImg = validateCitationUrl(body.data.image_url);
+      const checkedImg = await checkCitationUrlForEnv(c.env, body.data.image_url);
       if (!checkedImg.ok) {
         return jsonErr(
           c,
@@ -707,6 +787,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
           "Product image_url must be a public HTTP/HTTPS URL.",
         );
       }
+      normalizedImageUrl = checkedImg.url;
     }
 
     const id = makePackOpId("cpr");
@@ -741,7 +822,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
         body.data.description,
         body.data.price_cents,
         body.data.currency.toUpperCase(),
-        body.data.image_url ?? null,
+        normalizedImageUrl,
         body.data.publish_channel,
         now,
         now,
@@ -783,64 +864,122 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     }
 
     const headers = parsedRows[0]!.map((h) => h.trim().toLowerCase());
-    const colIndex = (name: string) => headers.indexOf(name);
-    const skuIdx = colIndex("sku");
-    const titleIdx = colIndex("title");
-    const priceCentsIdx = colIndex("price_cents");
-    const priceIdx = colIndex("price");
-    if (skuIdx === -1 || titleIdx === -1 || (priceCentsIdx === -1 && priceIdx === -1)) {
+    const firstColIndex = (...names: string[]): number => {
+      for (const name of names) {
+        const idx = headers.indexOf(name);
+        if (idx !== -1) return idx;
+      }
+      return -1;
+    };
+    const skuPrimaryIdx = firstColIndex("sku", "variant sku");
+    const handleIdx = headers.indexOf("handle");
+    const titleIdx = firstColIndex("title", "product name");
+    const priceCentsIdx = firstColIndex("price_cents");
+    const decimalPriceIdx = firstColIndex("price", "variant price");
+    if (
+      (skuPrimaryIdx === -1 && handleIdx === -1) ||
+      titleIdx === -1 ||
+      (priceCentsIdx === -1 && decimalPriceIdx === -1)
+    ) {
       return jsonErr(
         c,
         400,
         "INVALID_CSV",
-        "CSV header must include 'sku', 'title', and 'price_cents' (or 'price').",
+        "CSV header must include SKU ('sku'/'variant sku'/'handle'), Title ('title'/'product name'), and Price ('price_cents'/'price'/'variant price').",
       );
     }
-    const descIdx = colIndex("description");
-    const currencyIdx = colIndex("currency");
-    const imageIdx = colIndex("image_url");
+    const descIdx = firstColIndex("description", "body (html)");
+    const currencyIdx = firstColIndex("currency", "variant currency");
+    const imageIdx = firstColIndex("image_url", "image src", "image url");
+    const localeIdx = firstColIndex("locale");
+    const channelIdx = firstColIndex("publish_channel", "publish channel", "channel");
+
+    const fallbackLocale: "en" | "vi" | "ja" = body.data.default_locale ?? body.data.locale ?? "en";
+    const autoDetectedChannel: "shopify" | "tiktok_shop" = headers.includes("variant sku")
+      ? "shopify"
+      : headers.includes("product name")
+        ? "tiktok_shop"
+        : "shopify";
+    const fallbackChannel: "shopify" | "tiktok_shop" | "custom" =
+      body.data.publish_channel ?? autoDetectedChannel;
 
     const now = new Date().toISOString();
     const statements: D1PreparedStatement[] = [];
     const importedSkus: string[] = [];
+    const importedLocaleSet = new Set<string>();
 
     for (let r = 1; r < parsedRows.length; r += 1) {
       const cols = parsedRows[r]!;
-      const sku = (cols[skuIdx] ?? "").trim();
+      const primarySku = skuPrimaryIdx !== -1 ? (cols[skuPrimaryIdx] ?? "").trim() : "";
+      const fallbackHandle = handleIdx !== -1 ? (cols[handleIdx] ?? "").trim() : "";
+      const sku = primarySku || fallbackHandle;
       const title = (cols[titleIdx] ?? "").trim();
-      const rawPriceToken =
-        priceCentsIdx !== -1 ? (cols[priceCentsIdx] ?? "").trim() : (cols[priceIdx] ?? "").trim();
+
+      const useCentsMode =
+        priceCentsIdx !== -1 &&
+        (decimalPriceIdx === -1 || (cols[priceCentsIdx] ?? "").trim().length > 0);
+      const rawPriceToken = useCentsMode
+        ? (cols[priceCentsIdx] ?? "").trim()
+        : (cols[decimalPriceIdx] ?? "").trim();
       if (!rawPriceToken) {
         return jsonErr(c, 400, "INVALID_CSV", `Missing price at CSV row ${r + 1}.`);
       }
-      const parsedNum = Number(rawPriceToken);
-      const rawPriceCents = priceCentsIdx !== -1 ? parsedNum : Math.round(parsedNum * 100);
+      const rawPriceCents = parseStrictCsvPriceCents(
+        rawPriceToken,
+        useCentsMode ? "cents" : "decimal",
+      );
+      if (rawPriceCents === null) {
+        return jsonErr(c, 400, "INVALID_CSV", `Invalid price at CSV row ${r + 1}.`);
+      }
+
       const description = descIdx !== -1 ? (cols[descIdx] ?? "").trim() : "";
       const currency =
         currencyIdx !== -1 && (cols[currencyIdx] ?? "").trim().length >= 3
           ? (cols[currencyIdx] ?? "").trim().toUpperCase().slice(0, 10)
           : "USD";
-      const imageUrl =
+      const rawImageUrl =
         imageIdx !== -1 && (cols[imageIdx] ?? "").trim().length > 0
           ? (cols[imageIdx] ?? "").trim()
           : null;
 
-      if (imageUrl) {
-        const checkedImg = validateCitationUrl(imageUrl);
+      let normalizedImageUrl: string | null = null;
+      if (rawImageUrl) {
+        const checkedImg = await checkCitationUrlForEnv(c.env, rawImageUrl);
         if (!checkedImg.ok) {
           return jsonErr(c, 400, "INVALID_CSV", `Invalid image_url at CSV row ${r + 1}.`);
         }
+        normalizedImageUrl = checkedImg.url;
+      }
+
+      let rowLocale: "en" | "vi" | "ja" = fallbackLocale;
+      if (localeIdx !== -1 && (cols[localeIdx] ?? "").trim().length > 0) {
+        const candidateLocale = (cols[localeIdx] ?? "").trim().toLowerCase();
+        if (candidateLocale !== "en" && candidateLocale !== "vi" && candidateLocale !== "ja") {
+          return jsonErr(c, 400, "INVALID_CSV", `Invalid locale at CSV row ${r + 1}.`);
+        }
+        rowLocale = candidateLocale;
+      }
+
+      let rowChannel: "shopify" | "tiktok_shop" | "custom" = fallbackChannel;
+      if (channelIdx !== -1 && (cols[channelIdx] ?? "").trim().length > 0) {
+        const candidateChannel = (cols[channelIdx] ?? "").trim().toLowerCase();
+        if (
+          candidateChannel !== "shopify" &&
+          candidateChannel !== "tiktok_shop" &&
+          candidateChannel !== "custom"
+        ) {
+          return jsonErr(c, 400, "INVALID_CSV", `Invalid publish_channel at CSV row ${r + 1}.`);
+        }
+        rowChannel = candidateChannel;
       }
 
       if (!sku || sku.length > 100 || !title || title.length > 200) {
         return jsonErr(c, 400, "INVALID_CSV", `Invalid sku or title at CSV row ${r + 1}.`);
       }
-      if (!Number.isSafeInteger(rawPriceCents) || rawPriceCents < 0) {
-        return jsonErr(c, 400, "INVALID_CSV", `Invalid price at CSV row ${r + 1}.`);
-      }
 
       const id = makePackOpId("cpr");
       importedSkus.push(sku);
+      importedLocaleSet.add(rowLocale);
       statements.push(
         c.env.DB.prepare(
           `INSERT INTO w4_commerce_products (
@@ -866,12 +1005,12 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
           actor.roomId,
           sku,
           title,
-          body.data.locale,
+          rowLocale,
           description,
           rawPriceCents,
           currency,
-          imageUrl,
-          body.data.publish_channel,
+          normalizedImageUrl,
+          rowChannel,
           now,
           now,
         ),
@@ -879,13 +1018,15 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     }
 
     await c.env.DB.batch(statements);
+    const importedLocales = Array.from(importedLocaleSet);
+    const localePlaceholders = importedLocales.map(() => "?").join(", ");
     const { results } = await c.env.DB.prepare(
       `SELECT * FROM w4_commerce_products
-       WHERE org_id = ? AND room_id = ? AND locale = ?
-       ORDER BY updated_at DESC
-       LIMIT 100`,
+       WHERE org_id = ? AND room_id = ? AND locale IN (${localePlaceholders})
+       ORDER BY updated_at DESC, sku ASC, locale ASC
+       LIMIT 200`,
     )
-      .bind(actor.orgId, actor.roomId, body.data.locale)
+      .bind(actor.orgId, actor.roomId, ...importedLocales)
       .all<CommerceProductRow>();
 
     return c.json(
@@ -1105,7 +1246,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const { results } = await c.env.DB.prepare(
       `SELECT * FROM w4_commerce_products
        WHERE org_id = ? AND room_id = ?
-       ORDER BY updated_at DESC
+       ORDER BY updated_at DESC, sku ASC, locale ASC
        LIMIT 500`,
     )
       .bind(actor.orgId, actor.roomId)
@@ -1124,6 +1265,8 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
           "Variant Price",
           "Variant Currency",
           "Image Src",
+          "Locale",
+          "Publish Channel",
           "Status",
         ]
           .map(escapeCsvCell)
@@ -1136,9 +1279,11 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
             p.title,
             p.description,
             p.sku,
-            (p.price_cents / 100).toFixed(2),
+            formatCentsToDecimal(p.price_cents),
             p.currency,
             p.image_url ?? "",
+            p.locale,
+            p.publish_channel,
             p.publish_status,
           ]
             .map(escapeCsvCell)
@@ -1147,7 +1292,17 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       }
     } else {
       lines.push(
-        ["SKU", "Product Name", "Description", "Price", "Currency", "Image URL", "Status"]
+        [
+          "SKU",
+          "Product Name",
+          "Description",
+          "Price",
+          "Currency",
+          "Image URL",
+          "Locale",
+          "Publish Channel",
+          "Status",
+        ]
           .map(escapeCsvCell)
           .join(","),
       );
@@ -1157,9 +1312,11 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
             p.sku,
             p.title,
             p.description,
-            (p.price_cents / 100).toFixed(2),
+            formatCentsToDecimal(p.price_cents),
             p.currency,
             p.image_url ?? "",
+            p.locale,
+            p.publish_channel,
             p.publish_status,
           ]
             .map(escapeCsvCell)
@@ -1187,7 +1344,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const body = await parseBody(c, createResearchSourceSchema);
     if (!body.ok) return body.response;
 
-    const checked = validateCitationUrl(body.data.source_url);
+    const checked = await checkCitationUrlForEnv(c.env, body.data.source_url);
     if (!checked.ok) {
       return jsonErr(
         c,
@@ -1497,7 +1654,11 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const now = new Date().toISOString();
     const updated = await c.env.DB.prepare(
       `UPDATE w4_support_tickets
-       SET draft_reply = ?, updated_at = ?
+       SET draft_reply = ?,
+           approval_status = 'pending',
+           approved_by = NULL,
+           final_reply = NULL,
+           updated_at = ?
        WHERE id = ? AND org_id = ? AND room_id = ? AND approval_status IN ('pending', 'rejected')
        RETURNING *`,
     )
@@ -1592,6 +1753,72 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     return c.json({ ok: true, ticket: updated });
   });
 
+  app.post(`${base}/support/tickets/:id/reject`, async (c) => {
+    const actor = await w2RoomAccess(c, "workflow.approve");
+    if (actor instanceof Response) return actor;
+
+    if (!isHumanApprover(actor)) {
+      return jsonErr(
+        c,
+        403,
+        "FORBIDDEN",
+        "Human owner or approver role is required to reject support replies.",
+      );
+    }
+
+    const id = c.req.param("id");
+    if (!ROW_ID_RE.test(id)) {
+      return jsonErr(c, 404, "NOT_FOUND", "Support ticket was not found.");
+    }
+
+    const existing = await c.env.DB.prepare(
+      `SELECT * FROM w4_support_tickets WHERE id = ? AND org_id = ? AND room_id = ? LIMIT 1`,
+    )
+      .bind(id, actor.orgId, actor.roomId)
+      .first<SupportTicketRow>();
+    if (!existing) {
+      return jsonErr(c, 404, "NOT_FOUND", "Support ticket was not found.");
+    }
+    if (existing.approval_status !== "pending") {
+      return jsonErr(
+        c,
+        409,
+        "INVALID_STATE",
+        `Cannot reject ticket in '${existing.approval_status}' status.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const updated = await c.env.DB.prepare(
+      `UPDATE w4_support_tickets
+       SET approval_status = 'rejected',
+           approved_by = ?,
+           final_reply = NULL,
+           updated_at = ?
+       WHERE id = ? AND org_id = ? AND room_id = ? AND approval_status = 'pending'
+       RETURNING *`,
+    )
+      .bind(actor.actorId, now, id, actor.orgId, actor.roomId)
+      .first<SupportTicketRow>();
+
+    if (!updated) {
+      return jsonErr(c, 409, "INVALID_STATE", "Support ticket state changed concurrently.");
+    }
+
+    await recordSensitiveAuditIfEnabled(c.env, {
+      orgId: actor.orgId,
+      actorType: "human",
+      actorId: actor.actorId,
+      category: "task.approval",
+      action: "w4.support.reply_rejected",
+      targetType: "w4_support_ticket",
+      targetId: id,
+      metadata: { room_id: actor.roomId, channel: updated.channel },
+    });
+
+    return c.json({ ok: true, ticket: updated });
+  });
+
   // =========================================================================
   // 5. AGENCY PACK
   // =========================================================================
@@ -1615,8 +1842,8 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const workspaceRoomId = createId("room");
     const clientId = makePackOpId("agcl");
     const roomName = `Client: ${body.data.client_name}`.slice(0, 120);
-    const rawShareToken = `shr_${randomHex(16)}`;
-    const shareTokenHash = await sha256Hex(rawShareToken);
+    const reportViewCode = `shr_${randomHex(16)}`;
+    const shareCodeHash = await sha256Hex(reportViewCode);
     const now = new Date().toISOString();
 
     const conflict = await c.env.DB.prepare(
@@ -1626,6 +1853,11 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       .first<{ id: string }>();
     if (conflict) {
       return jsonErr(c, 409, "CLIENT_SLUG_TAKEN", "A client with this slug already exists.");
+    }
+
+    const preQuota = await checkResourceLimit(c.env, actor.orgId, "rooms");
+    if (preQuota) {
+      return c.json(denialBody(c.get("requestId"), preQuota), 402);
     }
 
     const plan = enforcementEnabled(c.env) ? await resolveEntitlement(c.env, actor.orgId) : null;
@@ -1669,7 +1901,7 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
           clientSlug,
           workspaceRoomId,
           JSON.stringify(body.data.content_calendar),
-          shareTokenHash,
+          shareCodeHash,
           now,
           now,
         ),
@@ -1686,6 +1918,8 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       throw error;
     }
 
+    const reportShareUrl = `/orgs/${actor.orgId}/rooms/${actor.roomId}/pack-ops/agency/clients/${clientId}/report-preview?code=${encodeURIComponent(reportViewCode)}`;
+
     return c.json(
       {
         ok: true,
@@ -1697,11 +1931,14 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
           client_slug: clientSlug,
           workspace_room_id: workspaceRoomId,
           content_calendar: body.data.content_calendar,
-          report_share_ref: redactShareTokenRef(shareTokenHash),
+          report_share_ref: redactShareTokenRef(shareCodeHash),
+          has_report_share: true,
           status: "active",
           created_at: now,
           updated_at: now,
         },
+        report_view_code: reportViewCode,
+        report_share_url: reportShareUrl,
         workspace_room: {
           id: workspaceRoomId,
           org_id: actor.orgId,
@@ -1741,21 +1978,43 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     const { results } = await (
       isOrgAdmin
         ? c.env.DB.prepare(
-            `SELECT id, org_id, hub_room_id, client_name, client_slug, workspace_room_id, content_calendar_json,
-                  report_share_token, status, created_at, updated_at
-           FROM w4_agency_clients
-           WHERE org_id = ? AND (hub_room_id = ? OR workspace_room_id = ?)
-           ORDER BY updated_at DESC
-           LIMIT 100`,
+            `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                    c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+             FROM w4_agency_clients c
+             WHERE c.org_id = ? AND (c.hub_room_id = ? OR c.workspace_room_id = ?)
+             ORDER BY c.updated_at DESC
+             LIMIT 100`,
           ).bind(actor.orgId, actor.roomId, actor.roomId)
-        : c.env.DB.prepare(
-            `SELECT id, org_id, hub_room_id, client_name, client_slug, workspace_room_id, content_calendar_json,
-                  report_share_token, status, created_at, updated_at
-           FROM w4_agency_clients
-           WHERE org_id = ? AND workspace_room_id = ?
-           ORDER BY updated_at DESC
-           LIMIT 100`,
-          ).bind(actor.orgId, actor.roomId)
+        : actor.actorType === "human"
+          ? c.env.DB.prepare(
+              `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                      c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+               FROM w4_agency_clients c
+               WHERE c.org_id = ?
+                 AND (
+                   c.workspace_room_id = ?
+                   OR (
+                     c.hub_room_id = ?
+                     AND EXISTS (
+                       SELECT 1 FROM room_roles rr
+                       WHERE rr.org_id = c.org_id
+                         AND rr.room_id = c.workspace_room_id
+                         AND rr.actor_type = 'human'
+                         AND rr.actor_id = ?
+                     )
+                   )
+                 )
+               ORDER BY c.updated_at DESC
+               LIMIT 100`,
+            ).bind(actor.orgId, actor.roomId, actor.roomId, actor.actorId)
+          : c.env.DB.prepare(
+              `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                      c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+               FROM w4_agency_clients c
+               WHERE c.org_id = ? AND c.workspace_room_id = ?
+               ORDER BY c.updated_at DESC
+               LIMIT 100`,
+            ).bind(actor.orgId, actor.roomId)
     ).all<AgencyClientRow & { hub_room_id?: string | null }>();
 
     const clients = (results ?? []).map((row) => {
@@ -1768,11 +2027,13 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
       return {
         id: row.id,
         org_id: row.org_id,
+        hub_room_id: row.hub_room_id ?? null,
         client_name: row.client_name,
         client_slug: row.client_slug,
         workspace_room_id: row.workspace_room_id,
         content_calendar: contentCalendar,
         report_share_ref: redactShareTokenRef(row.report_share_token),
+        has_report_share: Boolean(row.report_share_token),
         status: row.status,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -1780,6 +2041,149 @@ export function registerW4DomainPackRoutes(app: Hono<AppEnv>): void {
     });
 
     return c.json({ ok: true, clients });
+  });
+
+  app.get(`${base}/agency/clients/:clientId/report-preview`, async (c) => {
+    const orgId = c.req.param("orgId");
+    const roomId = c.req.param("roomId");
+    const clientId = c.req.param("clientId");
+    if (!isId(orgId, "org") || !isId(roomId, "room") || !ROW_ID_RE.test(clientId)) {
+      return jsonErr(c, 404, "NOT_FOUND", "Agency client report was not found.");
+    }
+
+    const viewCode = (c.req.query("code") ?? c.req.header("x-report-view-code") ?? "").trim();
+    if (viewCode.length > 0) {
+      const row = await c.env.DB.prepare(
+        `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+         FROM w4_agency_clients c
+         JOIN organizations o ON o.id = c.org_id AND o.status = 'active'
+         WHERE c.id = ? AND c.org_id = ? AND (c.hub_room_id = ? OR c.workspace_room_id = ?)
+         LIMIT 1`,
+      )
+        .bind(clientId, orgId, roomId, roomId)
+        .first<AgencyClientRow & { hub_room_id?: string | null }>();
+      if (!row || !row.report_share_token) {
+        return jsonErr(c, 404, "NOT_FOUND", "Agency client report was not found.");
+      }
+      const candidateHash = await sha256Hex(viewCode);
+      if (!timingSafeEqualHex(candidateHash, row.report_share_token.toLowerCase())) {
+        return jsonErr(c, 403, "FORBIDDEN", "Invalid report view code.");
+      }
+      let contentCalendar: unknown;
+      try {
+        contentCalendar = JSON.parse(row.content_calendar_json);
+      } catch {
+        contentCalendar = [];
+      }
+      return c.json({
+        ok: true,
+        report_preview: {
+          client_id: row.id,
+          org_id: row.org_id,
+          hub_room_id: row.hub_room_id ?? null,
+          workspace_room_id: row.workspace_room_id,
+          client_name: row.client_name,
+          client_slug: row.client_slug,
+          status: row.status,
+          content_calendar: contentCalendar,
+          has_report_share: true,
+          report_share_ref: redactShareTokenRef(row.report_share_token),
+          updated_at: row.updated_at,
+        },
+      });
+    }
+
+    const actor = await w2RoomAccess(c, "room.read");
+    if (actor instanceof Response) return actor;
+
+    const orgMembership =
+      actor.actorType === "human"
+        ? await c.env.DB.prepare(
+            `SELECT o.created_by_user_id AS owner,
+                    (SELECT h.role FROM organization_human_memberships h
+                     WHERE h.org_id = o.id AND h.user_id = ? AND h.status = 'active' LIMIT 1) AS org_role
+             FROM organizations o WHERE o.id = ? LIMIT 1`,
+          )
+            .bind(actor.actorId, actor.orgId)
+            .first<{ owner: string; org_role: string | null }>()
+        : null;
+    const isOrgAdmin =
+      actor.actorType === "human" &&
+      Boolean(
+        orgMembership &&
+        (orgMembership.owner === actor.actorId ||
+          orgMembership.org_role === "owner" ||
+          orgMembership.org_role === "admin"),
+      );
+
+    const row = await (
+      isOrgAdmin
+        ? c.env.DB.prepare(
+            `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                    c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+             FROM w4_agency_clients c
+             WHERE c.id = ? AND c.org_id = ? AND (c.hub_room_id = ? OR c.workspace_room_id = ?)
+             LIMIT 1`,
+          ).bind(clientId, actor.orgId, actor.roomId, actor.roomId)
+        : actor.actorType === "human"
+          ? c.env.DB.prepare(
+              `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                      c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+               FROM w4_agency_clients c
+               WHERE c.id = ?
+                 AND c.org_id = ?
+                 AND (
+                   c.workspace_room_id = ?
+                   OR (
+                     c.hub_room_id = ?
+                     AND EXISTS (
+                       SELECT 1 FROM room_roles rr
+                       WHERE rr.org_id = c.org_id
+                         AND rr.room_id = c.workspace_room_id
+                         AND rr.actor_type = 'human'
+                         AND rr.actor_id = ?
+                     )
+                   )
+                 )
+               LIMIT 1`,
+            ).bind(clientId, actor.orgId, actor.roomId, actor.roomId, actor.actorId)
+          : c.env.DB.prepare(
+              `SELECT c.id, c.org_id, c.hub_room_id, c.client_name, c.client_slug, c.workspace_room_id,
+                      c.content_calendar_json, c.report_share_token, c.status, c.created_at, c.updated_at
+               FROM w4_agency_clients c
+               WHERE c.id = ? AND c.org_id = ? AND c.workspace_room_id = ?
+               LIMIT 1`,
+            ).bind(clientId, actor.orgId, actor.roomId)
+    ).first<AgencyClientRow & { hub_room_id?: string | null }>();
+
+    if (!row) {
+      return jsonErr(c, 404, "NOT_FOUND", "Agency client report was not found.");
+    }
+
+    let contentCalendar: unknown;
+    try {
+      contentCalendar = JSON.parse(row.content_calendar_json);
+    } catch {
+      contentCalendar = [];
+    }
+
+    return c.json({
+      ok: true,
+      report_preview: {
+        client_id: row.id,
+        org_id: row.org_id,
+        hub_room_id: row.hub_room_id ?? null,
+        workspace_room_id: row.workspace_room_id,
+        client_name: row.client_name,
+        client_slug: row.client_slug,
+        status: row.status,
+        content_calendar: contentCalendar,
+        has_report_share: Boolean(row.report_share_token),
+        report_share_ref: redactShareTokenRef(row.report_share_token),
+        updated_at: row.updated_at,
+      },
+    });
   });
 
   // =========================================================================
