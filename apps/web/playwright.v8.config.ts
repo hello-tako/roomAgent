@@ -28,6 +28,7 @@ export default defineConfig({
         "v8-gate5-ux-journey.spec.ts",
         "w1-governance-privacy.spec.ts",
         "w2-agent-runtime.spec.ts",
+        "w3-collab-artifacts.spec.ts",
       ],
       use: {
         baseURL: CONSOLE_URL,

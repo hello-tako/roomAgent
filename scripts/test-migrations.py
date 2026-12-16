@@ -611,5 +611,46 @@ class W2PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class W3PopulatedDatabaseMigrationTests(unittest.TestCase):
+    def test_w3_migrations_preserve_prior_data_and_enforce_constraints(self):
+        with database() as db:
+            pre_w3 = [m for m in MIGRATIONS if int(m.name[:4]) <= 69]
+            w3 = [m for m in MIGRATIONS if 70 <= int(m.name[:4]) <= 79]
+            self.assertEqual(len(w3), 10)
+            historical = [m for m in pre_w3 if int(m.name[:4]) <= 10]
+            upgrades = [m for m in pre_w3 if int(m.name[:4]) > 10]
+            apply(db, historical)
+            populate_0010(db)
+            apply(db, upgrades)
+            db.execute(
+                "INSERT INTO billing_subscriptions "
+                "(dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status, current_period_end, created_at, updated_at) "
+                "VALUES ('sub_test_w3', 'usr_existing', 'org_existing', 'pro_monthly', 'active', 'active', '2027-01-01', 'now', 'now')"
+            )
+            apply(db, w3)
+            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = ?", (TASK_ID,)).fetchone(), ("CREATED",))
+            self.assertEqual(db.execute("SELECT name FROM rooms WHERE id = 'room_existing'").fetchone(), ("Existing room",))
+            self.assertEqual(db.execute("SELECT plan_code FROM billing_subscriptions WHERE org_id = 'org_existing'").fetchone(), ("pro_monthly",))
+            db.execute(
+                "INSERT INTO w3_collab_documents VALUES "
+                "('doc_w3_1', 'org_existing', 'room_existing', 'Spec', 'AQ==', 'AA==', 'hello', 1, 'human', 'usr_existing', 'now', 'now')"
+            )
+            db.execute(
+                "INSERT INTO w3_rich_artifacts VALUES "
+                "('art_w3_1', 'org_existing', 'room_existing', 'doc', 'Launch Spec', 'doc_w3_1', '{}', NULL, NULL, NULL, NULL, NULL, 'draft', 1, 'human', 'usr_existing', 'now', 'now')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w3_rich_artifacts VALUES "
+                    "('art_w3_bad', 'org_existing', 'room_existing', 'invalid_kind', 'Bad', NULL, '{}', NULL, NULL, NULL, NULL, NULL, 'draft', 1, 'human', 'usr_existing', 'now', 'now')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO w3_artifact_reviews VALUES "
+                    "('rev_bad', 'art_w3_1', 'org_existing', 'room_existing', 0, 'approve', 'in_review', 'approved', 'human', 'usr_existing', NULL, 'now')"
+                )
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

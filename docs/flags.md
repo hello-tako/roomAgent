@@ -45,6 +45,11 @@ Tài liệu chuẩn liệt kê toàn bộ feature flag backend (`apps/api`, Dura
 | `W2_RISKY_APPROVALS_ENABLED`     | W2  | API Worker / Console | `"0"`         | Bật hàng đợi duyệt hành động rủi ro (`merge`/`external_send`/`delete`/`spend`) qua Console, PWA, Slack, TG.   |
 | `W2_SCHEDULES_ENABLED`           | W2  | API Worker / Cron    | `"0"`         | Bật lịch cron chạy định kỳ trong phòng kèm giới hạn chi phí mỗi lần chạy.                                     |
 | `W2_CF_SANDBOX_ENABLED`          | W2  | API Worker           | `"0"`         | Bật adapter thực thi code an toàn qua Cloudflare Sandbox/Containers (không sửa `wrangler.jsonc`).             |
+| `W3_CRDT_COLLAB_ENABLED`         | W3  | API Worker & RoomDO  | `"0"`         | Bật soạn thảo chung thời gian thực CRDT (Yjs), con trỏ người/agent và lịch sử/khôi phục phiên bản.            |
+| `W3_RICH_ARTIFACTS_ENABLED`      | W3  | API Worker & Console | `"0"`         | Bật 6 loại artifact đa ngành (`doc`, `board`, `code`, `canvas`, `media` R2, `sheet` công thức).               |
+| `W3_ARTIFACT_REVIEW_ENABLED`     | W3  | API Worker & Console | `"0"`         | Bật quy trình duyệt artifact (`Draft -> In Review -> Approved -> Published`) và bình luận neo dòng/vùng.      |
+| `W3_THREADS_ENABLED`             | W3  | API Worker & Console | `"0"`         | Bật thảo luận theo luồng (thread), gắn/tạo task từ tin nhắn và tóm tắt thread dài.                            |
+| `W3_SHARE_EXPORT_ENABLED`        | W3  | API Worker & Console | `"0"`         | Bật chia sẻ link chỉ xem có hạn/mật khẩu (`/v1/shares/:token`) và xuất PDF/Markdown/ZIP.                      |
 
 ## Biến môi trường bảo mật (Secrets — không lưu giá trị trong git)
 

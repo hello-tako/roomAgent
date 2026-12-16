@@ -71,6 +71,10 @@ import { registerW2CostGuardRoutes } from "./w2-cost-guard";
 import { registerW2RiskyApprovalRoutes } from "./w2-risky-approvals";
 import { registerW2ScheduleRoutes, runDueRoomSchedules } from "./w2-schedules";
 import { registerW2SandboxRoutes } from "./w2-sandbox-adapter";
+import { registerW3CrdtCollabRoutes } from "./w3-crdt-collab";
+import { registerW3RichArtifactRoutes } from "./w3-rich-artifacts";
+import { registerW3ShareExportRoutes } from "./w3-share-export";
+import { registerW3ThreadRoutes } from "./w3-threads";
 
 export { AgentDO } from "@ai-company/agent";
 export { ArtifactDO } from "@ai-company/artifact";
@@ -679,9 +683,13 @@ registerMcpRoutes(app);
 registerBillingRoutes(app);
 registerOAuthRoutes(app);
 // H2: Gate all V7 gateway routes behind V7_GATEWAY_ENABLED (default OFF; prod = "0", staging = "1").
-// W2 owns `/v1/rooms/:roomId/a2a` (W2_MCP_MODERN_ENABLED) and `/v1/approvals/callbacks/*` (W2_RISKY_APPROVALS_ENABLED).
-function isW2OwnedV1Path(path: string): boolean {
-  return path.startsWith("/v1/approvals/callbacks/") || /^\/v1\/rooms\/[^/]+\/a2a$/.test(path);
+// W2/W3 own `/v1/rooms/:roomId/a2a`, `/v1/approvals/callbacks/*`, and public `/v1/shares/*`.
+function isUltraOwnedV1Path(path: string): boolean {
+  return (
+    path.startsWith("/v1/approvals/callbacks/") ||
+    path.startsWith("/v1/shares/") ||
+    /^\/v1\/rooms\/[^/]+\/a2a$/.test(path)
+  );
 }
 
 for (const pattern of [
@@ -712,7 +720,7 @@ for (const pattern of [
   app.use(pattern, requireV7Gateway);
 }
 app.use("/v1/*", async (c, next) => {
-  if (isW2OwnedV1Path(c.req.path)) return next();
+  if (isUltraOwnedV1Path(c.req.path)) return next();
   return requireV7Gateway(c, next);
 });
 
@@ -749,6 +757,10 @@ registerW2CostGuardRoutes(app);
 registerW2RiskyApprovalRoutes(app);
 registerW2ScheduleRoutes(app);
 registerW2SandboxRoutes(app);
+registerW3CrdtCollabRoutes(app);
+registerW3RichArtifactRoutes(app);
+registerW3ThreadRoutes(app);
+registerW3ShareExportRoutes(app);
 
 app.notFound((c) =>
   c.json(
