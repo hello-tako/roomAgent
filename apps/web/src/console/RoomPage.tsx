@@ -6,7 +6,10 @@ import {
   Eye,
   ExternalLink,
   GitBranch,
+  History,
   KeyRound,
+  Layers,
+  Network,
   PanelRightClose,
   PanelRightOpen,
   Play,
@@ -23,6 +26,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -32,7 +37,7 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   applyRoomControl,
   createTask,
@@ -93,6 +98,10 @@ import { RoomEventCard, type ElicitationAnswerState } from "./RoomEventCard";
 import { useRoomMode } from "./room-mode";
 import { useRoomSocket, type RoomSocketStatus } from "./useRoomSocket";
 
+const RoomHyperionStage = lazy(() =>
+  import("./RoomHyperionStage").then((m) => ({ default: m.RoomHyperionStage })),
+);
+
 function formatTtl(expiresAt: string, nowMs: number): { label: string; urgent: boolean } {
   const sec = Math.max(0, Math.floor((Date.parse(expiresAt) - nowMs) / 1000));
   const m = Math.floor(sec / 60);
@@ -113,12 +122,53 @@ function socketBadgeMeta(status: RoomSocketStatus): {
   return { label: "CONNECTING", tone: "accent" };
 }
 
-type InspectorTab = "tasks" | "dag" | "leases" | "memory" | "agents";
+type InspectorTab =
+  "tasks" | "swarm" | "timetravel" | "kg" | "live" | "leases" | "memory" | "agents";
 type TimelineFilter = "all" | "messages" | "tasks" | "leases";
 
 const STAGE_MIN_WIDTH = 340;
-const STAGE_MAX_WIDTH = 580;
-const STAGE_DEFAULT_WIDTH = 416;
+const STAGE_HARD_MAX_WIDTH = 760;
+const STAGE_DEFAULT_WIDTH = 440;
+const STAGE_WIDTH_STORAGE_KEY = "kumiro:room-stage-width";
+
+function computeStageMaxWidth(): number {
+  if (typeof window === "undefined" || !window.innerWidth) return STAGE_HARD_MAX_WIDTH;
+  return Math.max(
+    STAGE_MIN_WIDTH,
+    Math.min(STAGE_HARD_MAX_WIDTH, Math.floor(window.innerWidth * 0.52)),
+  );
+}
+
+function readPersistedStageWidth(): number {
+  try {
+    const raw =
+      typeof window !== "undefined" ? window.localStorage?.getItem(STAGE_WIDTH_STORAGE_KEY) : null;
+    const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+    if (Number.isFinite(parsed)) {
+      return Math.max(STAGE_MIN_WIDTH, Math.min(computeStageMaxWidth(), parsed));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return STAGE_DEFAULT_WIDTH;
+}
+
+function normalizeStageParam(raw: string | null): InspectorTab | null {
+  if (!raw) return null;
+  if (raw === "dag" || raw === "swarm") return "swarm";
+  if (
+    raw === "tasks" ||
+    raw === "timetravel" ||
+    raw === "kg" ||
+    raw === "live" ||
+    raw === "leases" ||
+    raw === "memory" ||
+    raw === "agents"
+  ) {
+    return raw;
+  }
+  return null;
+}
 
 const STRUCTURED_ROOM_COMMANDS = new Set([
   "/assign",
@@ -132,6 +182,7 @@ const STRUCTURED_ROOM_COMMANDS = new Set([
 
 export function RoomPage() {
   const { roomId: paramRoomId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { orgId, rooms, openNewRoomModal } = useConsole();
   const { pushToast } = useToast();
   const navigate = useNavigate();
@@ -153,7 +204,9 @@ export function RoomPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
-  const [rightTab, setRightTab] = useState<InspectorTab>("tasks");
+  const [rightTab, setRightTab] = useState<InspectorTab>(
+    () => normalizeStageParam(searchParams.get("stage")) ?? "tasks",
+  );
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>("all");
   const { operatorMode, toggleRoomMode } = useRoomMode();
   const [manualComposerMenu, setManualComposerMenu] = useState<"slash" | "mention" | null>(null);
@@ -161,7 +214,15 @@ export function RoomPage() {
   const [menuActiveIndex, setMenuActiveIndex] = useState(0);
   const [stageOpen, setStageOpen] = useState(true);
   const [mobileStageOpen, setMobileStageOpen] = useState(false);
-  const [stageWidth, setStageWidth] = useState(STAGE_DEFAULT_WIDTH);
+  const [stageWidth, setStageWidth] = useState<number>(() => readPersistedStageWidth());
+  const [stageMaxWidth, setStageMaxWidth] = useState<number>(() => computeStageMaxWidth());
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window === "undefined" || typeof window.innerWidth !== "number"
+      ? true
+      : window.innerWidth >= 1024,
+  );
+  const [sheetDragY, setSheetDragY] = useState(0);
+  const sheetDragStartYRef = useRef<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Wave 5: Bot Templates + Playbooks state
@@ -213,19 +274,69 @@ export function RoomPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const requested = normalizeStageParam(searchParams.get("stage"));
+    if (requested) {
+      setRightTab(requested);
+      setStageOpen(true);
+      if (typeof window !== "undefined" && window.innerWidth < 1024) {
+        setMobileStageOpen(true);
+      }
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const nextMax = computeStageMaxWidth();
+      setStageMaxWidth(nextMax);
+      setStageWidth((w) => Math.max(STAGE_MIN_WIDTH, Math.min(nextMax, w)));
+      if (typeof window.innerWidth === "number") {
+        setIsDesktopViewport(window.innerWidth >= 1024);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const persistStageWidth = useCallback((width: number) => {
+    try {
+      window.localStorage?.setItem(STAGE_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const selectStageTab = useCallback(
+    (next: InspectorTab) => {
+      setRightTab(next);
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set("stage", next);
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
   const startStageResize = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const startX = e.clientX;
     const startW = stageWidth;
+    let latestW = startW;
 
     const onMove = (moveEvent: PointerEvent) => {
       const delta = startX - moveEvent.clientX;
-      const next = Math.max(STAGE_MIN_WIDTH, Math.min(STAGE_MAX_WIDTH, startW + delta));
-      setStageWidth(next);
+      const maxW = computeStageMaxWidth();
+      latestW = Math.max(STAGE_MIN_WIDTH, Math.min(maxW, startW + delta));
+      setStageWidth(latestW);
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      persistStageWidth(latestW);
       dragCleanupRef.current = null;
     };
     window.addEventListener("pointermove", onMove);
@@ -236,10 +347,43 @@ export function RoomPage() {
   const handleDividerKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "ArrowLeft") {
       e.preventDefault();
-      setStageWidth((w) => Math.min(STAGE_MAX_WIDTH, w + 24));
+      setStageWidth((w) => {
+        const next = Math.min(computeStageMaxWidth(), w + 24);
+        persistStageWidth(next);
+        return next;
+      });
     } else if (e.key === "ArrowRight") {
       e.preventDefault();
-      setStageWidth((w) => Math.max(STAGE_MIN_WIDTH, w - 24));
+      setStageWidth((w) => {
+        const next = Math.max(STAGE_MIN_WIDTH, w - 24);
+        persistStageWidth(next);
+        return next;
+      });
+    }
+  };
+
+  const handleSheetPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    sheetDragStartYRef.current = e.clientY;
+    setSheetDragY(0);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleSheetPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (sheetDragStartYRef.current === null) return;
+    const delta = e.clientY - sheetDragStartYRef.current;
+    setSheetDragY(delta > 0 ? Math.min(360, delta) : 0);
+  };
+
+  const handleSheetPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (sheetDragStartYRef.current === null) return;
+    const delta = e.clientY - sheetDragStartYRef.current;
+    sheetDragStartYRef.current = null;
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    if (delta >= 72) {
+      setSheetDragY(0);
+      setMobileStageOpen(false);
+    } else {
+      setSheetDragY(0);
     }
   };
 
@@ -953,11 +1097,18 @@ export function RoomPage() {
 
   const renderStageBody = () => (
     <>
-      <div className="grid grid-cols-5 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/70 px-1.5 pt-1.5">
+      <div
+        role="tablist"
+        aria-label="Room contextual stage modes"
+        className="flex items-center gap-0.5 overflow-x-auto border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]/70 px-1.5 pt-1.5"
+      >
         {(
           [
             { id: "tasks", label: "Tasks", count: tasks.length, icon: Workflow },
-            { id: "dag", label: "DAG", count: null, icon: GitBranch },
+            { id: "swarm", label: "Swarm & DAG", count: null, icon: GitBranch },
+            { id: "timetravel", label: "Time-Travel", count: null, icon: History },
+            { id: "kg", label: "Knowledge Graph", count: null, icon: Network },
+            { id: "live", label: "Live Stage", count: null, icon: Layers },
             {
               id: "leases",
               label: "Leases",
@@ -978,14 +1129,17 @@ export function RoomPage() {
             <button
               key={tab.id}
               type="button"
-              onClick={() => setRightTab(tab.id)}
-              className={`inline-flex min-w-0 items-center justify-center gap-0.5 border-b-2 px-1 py-2 text-[11px] font-medium transition-colors ${
+              role="tab"
+              aria-selected={active}
+              data-testid={`room-stage-tab-${tab.id}`}
+              onClick={() => selectStageTab(tab.id)}
+              className={`inline-flex shrink-0 items-center justify-center gap-1 border-b-2 px-2 py-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
                 active
                   ? "border-[var(--k-accent)] text-[var(--k-accent)]"
                   : "border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
               }`}
             >
-              <span className="truncate">{tab.label}</span>
+              <span>{tab.label}</span>
               {tab.count !== null && (
                 <span className="font-mono text-[10px] font-semibold">({tab.count})</span>
               )}
@@ -1055,33 +1209,29 @@ export function RoomPage() {
           </>
         )}
 
-        {rightTab === "dag" && (
-          <div className="space-y-2">
-            {graph.nodes.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-4 text-[12.5px] text-[var(--k-text-muted)]">
-                No task dependency graph in this room yet.
+        {(rightTab === "swarm" ||
+          rightTab === "timetravel" ||
+          rightTab === "kg" ||
+          rightTab === "live") && (
+          <Suspense
+            fallback={
+              <div className="p-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                Loading V10 stage module…
               </div>
-            ) : (
-              graph.nodes.map((node) => (
-                <div
-                  key={node.id}
-                  className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2.5 shadow-[var(--k-shadow-xs)]"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[12.5px] font-medium text-[var(--k-text)]">
-                      {node.title}
-                    </div>
-                    <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                      {node.key}
-                    </div>
-                  </div>
-                  <Badge tone={node.state === "COMPLETED" ? "success" : "neutral"}>
-                    {node.state}
-                  </Badge>
-                </div>
-              ))
-            )}
-          </div>
+            }
+          >
+            <RoomHyperionStage
+              mode={rightTab}
+              orgId={orgId}
+              roomId={activeRoomId}
+              roomName={detail.room.name}
+              graph={graph}
+              onTasksChanged={() => void refreshSidePanels()}
+              onNavigateBranch={(branchRoomId) =>
+                void navigate(`${CONSOLE_URL}/rooms/${branchRoomId}`)
+              }
+            />
+          </Suspense>
         )}
 
         {rightTab === "leases" && (
@@ -1387,6 +1537,7 @@ export function RoomPage() {
           {/* Mobile Bottom Sheet Stage Toggle */}
           <button
             type="button"
+            data-testid="mobile-stage-open-btn"
             aria-expanded={mobileStageOpen}
             onClick={() => setMobileStageOpen(true)}
             className="inline-flex items-center gap-1 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--k-text)] lg:hidden"
@@ -1793,7 +1944,7 @@ export function RoomPage() {
               aria-label="Resize stage panel"
               aria-valuenow={stageWidth}
               aria-valuemin={STAGE_MIN_WIDTH}
-              aria-valuemax={STAGE_MAX_WIDTH}
+              aria-valuemax={stageMaxWidth}
               tabIndex={0}
               onPointerDown={startStageResize}
               onKeyDown={handleDividerKeyDown}
@@ -1807,17 +1958,18 @@ export function RoomPage() {
 
             <aside
               aria-label="Contextual stage"
-              style={{ width: stageWidth }}
+              data-testid="desktop-stage-aside"
+              style={{ width: `min(${stageWidth}px, 52vw)` }}
               className="hidden min-h-0 shrink-0 flex-col border-l border-[var(--k-border)] bg-[var(--k-surface)] lg:flex"
             >
-              {renderStageBody()}
+              {isDesktopViewport ? renderStageBody() : null}
             </aside>
           </>
         )}
       </div>
 
       {/* Mobile Bottom Sheet for Contextual Stage (< lg) */}
-      {mobileStageOpen && (
+      {mobileStageOpen && !isDesktopViewport && (
         <div
           role="dialog"
           aria-modal="true"
@@ -1829,12 +1981,25 @@ export function RoomPage() {
             onClick={() => setMobileStageOpen(false)}
             className="fixed inset-0 bg-[var(--k-backdrop)] backdrop-blur-xs"
           />
-          <div className="relative z-10 flex max-h-[80dvh] flex-col overflow-hidden rounded-t-[22px] border-t border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)]">
-            <div className="flex items-center justify-between border-b border-[var(--k-border-subtle)] px-4 py-2.5">
+          <div
+            data-testid="mobile-stage-sheet"
+            style={{
+              transform: sheetDragY > 0 ? `translateY(${sheetDragY}px)` : undefined,
+            }}
+            className="relative z-10 flex max-h-[84dvh] flex-col overflow-hidden rounded-t-[22px] border-t border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-modal)] transition-transform duration-150"
+          >
+            <div
+              data-testid="mobile-stage-handle"
+              onPointerDown={handleSheetPointerDown}
+              onPointerMove={handleSheetPointerMove}
+              onPointerUp={handleSheetPointerEnd}
+              onPointerCancel={handleSheetPointerEnd}
+              className="flex touch-none items-center justify-between border-b border-[var(--k-border-subtle)] px-4 py-2.5 select-none"
+            >
               <div className="flex items-center gap-2">
                 <span
                   aria-hidden="true"
-                  className="h-1.5 w-8 rounded-full bg-[var(--k-border-strong)]/40"
+                  className="h-1.5 w-10 rounded-full bg-[var(--k-border-strong)]/50"
                 />
                 <span className="text-[13px] font-semibold text-[var(--k-text)]">
                   Contextual Stage

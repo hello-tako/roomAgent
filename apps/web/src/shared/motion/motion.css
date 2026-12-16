@@ -17,23 +17,120 @@
   gap: 6px;
 }
 .v8-state-art {
-  display: inline-block;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
   width: 24px;
   height: 24px;
   flex: none;
+  color: var(--k-accent);
 }
 .v8-state-art svg {
-  width: 100%;
-  height: 100%;
+  width: 20px;
+  height: 20px;
 }
 .v8-state-art svg [stroke] {
-  stroke: var(--k-accent);
+  stroke: currentColor;
+}
+.v8-state-ring {
+  position: absolute;
+  inset: 0;
+  width: 24px !important;
+  height: 24px !important;
+  opacity: 0.72;
+  animation: k-state-orbit 1.8s linear infinite;
+}
+.v8-state-art[data-agent-state="working"] .v8-static-state,
+.v8-state-art[data-agent-state="listening"] .v8-static-state,
+.v8-state-art[data-agent-state="typing"] .v8-static-state {
+  animation: k-state-pulse 1.6s ease-in-out infinite;
+}
+.v8-state-art[data-agent-state="done"] {
+  color: var(--k-success);
+}
+.v8-state-art[data-agent-state="error"] {
+  color: var(--k-danger);
+}
+.v8-state-art[data-reduced-motion="true"] .v8-state-ring,
+.v8-state-art[data-reduced-motion="true"] .v8-static-state {
+  animation: none !important;
 }
 .v8-static-state {
   display: grid;
   place-items: center;
   width: 24px;
   height: 24px;
+}
+.v8-page {
+  animation: k-page-enter var(--v8-page) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.v8-reveal {
+  animation: k-reveal-up var(--v8-base) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.v8-reveal-panel {
+  animation-name: k-reveal-panel;
+}
+.v8-page[data-reduced-motion="true"],
+.v8-reveal[data-reduced-motion="true"] {
+  animation-name: k-fade-only;
+  animation-duration: var(--v8-fast);
+}
+@keyframes k-page-enter {
+  from {
+    opacity: 0.8;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes k-reveal-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes k-reveal-panel {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes k-fade-only {
+  from {
+    opacity: 0.92;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes k-state-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes k-state-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.68;
+    transform: scale(0.92);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cpu,
   ExternalLink,
+  FileCheck2,
   Fingerprint,
   Flame,
   KeyRound,
@@ -20,6 +21,8 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -28,7 +31,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   V9_PREVIEW_ABAC,
   V9_PREVIEW_EVALS,
@@ -83,9 +86,18 @@ import {
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
-export type V9ControlTab = "webauthn" | "abac" | "finops" | "otel";
+export type V9ControlTab = "webauthn" | "abac" | "finops" | "otel" | "compliance";
 
-const TAB_ORDER: readonly V9ControlTab[] = ["webauthn", "abac", "finops", "otel"];
+const TAB_ORDER: readonly V9ControlTab[] = ["webauthn", "abac", "finops", "otel", "compliance"];
+
+const V10ComplianceWatchdogTab = lazy(() =>
+  import("./V10ComplianceWatchdogTab").then((m) => ({ default: m.V10ComplianceWatchdogTab })),
+);
+
+function parseControlTabParam(raw: string | null): V9ControlTab | null {
+  if (!raw) return null;
+  return (TAB_ORDER as readonly string[]).includes(raw) ? (raw as V9ControlTab) : null;
+}
 
 function parseCsvList(raw: string): string[] {
   return raw
@@ -153,8 +165,33 @@ function ErrorRetryCard({ message, onRetry }: { message: string; onRetry: () => 
 export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: V9ControlTab }) {
   const { orgId, activeWorkspace, rooms } = useConsole();
   const { pushToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [activeTab, setActiveTab] = useState<V9ControlTab>(initialTab);
+  const [activeTab, setActiveTabState] = useState<V9ControlTab>(
+    () => parseControlTabParam(searchParams.get("tab")) ?? initialTab,
+  );
+
+  useEffect(() => {
+    const fromUrl = parseControlTabParam(searchParams.get("tab"));
+    if (fromUrl && fromUrl !== activeTab) {
+      setActiveTabState(fromUrl);
+    }
+  }, [activeTab, searchParams]);
+
+  const setActiveTab = useCallback(
+    (nextTab: V9ControlTab) => {
+      setActiveTabState(nextTab);
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set("tab", nextTab);
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
 
   // Request sequence guards to drop stale out-of-order responses
   const webauthnSeqRef = useRef(0);
@@ -706,6 +743,12 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
     { id: "abac", label: "4-Tier ABAC & Simulator", shortLabel: "ABAC Policy", icon: ShieldCheck },
     { id: "finops", label: "FinOps, Breaker & KMS v2", shortLabel: "FinOps & KMS", icon: Cpu },
     { id: "otel", label: "OTel Traces, Evals & Figma", shortLabel: "OTel & Pins", icon: Flame },
+    {
+      id: "compliance",
+      label: "Compliance, SIEM & Watchdog",
+      shortLabel: "Compliance",
+      icon: FileCheck2,
+    },
   ];
 
   const totalUtilizationPct =
@@ -764,12 +807,12 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         </div>
       </div>
 
-      {/* 4-Tab Bar with Arrow/Home/End keyboard navigation */}
+      {/* 5-Tab Bar with URL ?tab= sync and Arrow/Home/End keyboard navigation */}
       <div
         role="tablist"
-        aria-label="V9 Control Center sections"
+        aria-label="V9 and V10 Control Center sections"
         onKeyDown={handleTabListKeyDown}
-        className="grid grid-cols-2 gap-2 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5 sm:grid-cols-4"
+        className="grid grid-cols-2 gap-2 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5 sm:grid-cols-3 lg:grid-cols-5"
       >
         {tabs.map((tab) => {
           const Icon = tab.icon;
@@ -792,8 +835,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" />
-              <span className="truncate sm:hidden">{tab.shortLabel}</span>
-              <span className="hidden truncate sm:inline">{tab.label}</span>
+              <span className="truncate 2xl:hidden">{tab.shortLabel}</span>
+              <span className="hidden truncate 2xl:inline">{tab.label}</span>
             </button>
           );
         })}
@@ -2318,6 +2361,25 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
               </div>
             </>
           )}
+        </section>
+      )}
+
+      {/* Tab 5: Compliance, SIEM & Watchdog (V10) */}
+      {activeTab === "compliance" && (
+        <section
+          id="v9-panel-compliance"
+          role="tabpanel"
+          aria-labelledby="v9-tab-compliance"
+          className="space-y-5"
+        >
+          <Suspense fallback={<SkeletonRows rows={6} />}>
+            <V10ComplianceWatchdogTab
+              orgId={orgId}
+              rooms={rooms}
+              selectedRoomId={selectedRoomId}
+              onSelectRoomId={setSelectedRoomId}
+            />
+          </Suspense>
         </section>
       )}
 

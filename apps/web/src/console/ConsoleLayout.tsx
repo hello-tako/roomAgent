@@ -1,11 +1,17 @@
 import {
   Bell,
+  Brain,
   Briefcase,
   ChevronDown,
+  ChevronRight,
   Compass,
   ExternalLink,
+  FileCheck2,
+  FileText,
+  GitBranch,
   GitPullRequest,
   Hash,
+  History,
   Keyboard,
   LayoutDashboard,
   LayoutList,
@@ -23,6 +29,7 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Store,
   Sun,
   X,
@@ -34,6 +41,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentType,
   type FormEvent,
@@ -135,7 +143,23 @@ interface NavHubDef {
   id: string;
   title: string;
   items: NavItemDef[];
+  secondaryItems?: NavItemDef[];
+  secondaryLabel?: string;
   includeRoomsTree?: boolean;
+}
+
+const SIDEBAR_COLLAPSE_KEY = "kumiro:sidebar-subgroups";
+
+function readCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw =
+      typeof window !== "undefined" ? window.localStorage?.getItem(SIDEBAR_COLLAPSE_KEY) : null;
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
 }
 
 export function ConsoleLayout({ children }: { children?: ReactNode }) {
@@ -161,6 +185,21 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [paletteIndex, setPaletteIndex] = useState(0);
+  const [asyncHits, setAsyncHits] = useState<
+    Array<{
+      id: string;
+      label: string;
+      subtitle?: string;
+      group: string;
+      to: string;
+      shortcut?: string;
+    }>
+  >([]);
+  const [searchingAsync, setSearchingAsync] = useState(false);
+  const searchSeqRef = useRef(0);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() =>
+    readCollapsedGroups(),
+  );
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [newRoomName, setNewRoomName] = useState("");
@@ -203,8 +242,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     if (!orgId) return;
     try {
       const [roomRes, notifRes] = await Promise.all([listRooms(orgId), listNotifications(orgId)]);
-      setRooms(roomRes.items);
-      setNotifications(notifRes);
+      setRooms(Array.isArray(roomRes.items) ? roomRes.items : []);
+      setNotifications(Array.isArray(notifRes) ? notifRes : []);
     } catch {
       // handled by unauthorized listener or inline UI
     }
@@ -322,7 +361,64 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
 
   const firstRoomHref = rooms[0] ? `${CONSOLE_URL}/rooms/${rooms[0].id}` : `${CONSOLE_URL}/rooms`;
 
-  // 5 Core Hubs for V9 Precision Optical Rail
+  const activeRoomIdFromPath = useMemo(() => {
+    const m = /\/rooms\/([^/?#]+)/.exec(location.pathname);
+    return m?.[1] || rooms[0]?.id || "";
+  }, [location.pathname, rooms]);
+
+  const toggleSidebarGroup = useCallback((groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupKey]: !prev[groupKey] };
+      try {
+        window.localStorage?.setItem(SIDEBAR_COLLAPSE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Debounced async cross-room Omni-Bar v2 search (Tasks, Artifacts/Docs, Memory FTS5, KG v2, Agents)
+  useEffect(() => {
+    if (!paletteOpen || !orgId) {
+      setAsyncHits([]);
+      setSearchingAsync(false);
+      return;
+    }
+    const q = paletteQuery.trim();
+    if (q.length < 2) {
+      setAsyncHits([]);
+      setSearchingAsync(false);
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    setSearchingAsync(true);
+    const timer = window.setTimeout(() => {
+      void import("./OmniBarSearch")
+        .then((mod) =>
+          mod.searchConsoleAcrossRooms({
+            orgId,
+            activeRoomId: activeRoomIdFromPath,
+            query: q,
+          }),
+        )
+        .then((hits) => {
+          if (seq === searchSeqRef.current) {
+            setAsyncHits(hits);
+            setSearchingAsync(false);
+          }
+        })
+        .catch(() => {
+          if (seq === searchSeqRef.current) {
+            setAsyncHits([]);
+            setSearchingAsync(false);
+          }
+        });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeRoomIdFromPath, orgId, paletteOpen, paletteQuery]);
+
+  // 5 Compact Core Hubs for V10 Hyperion Optical Rail
   const navHubs = useMemo<NavHubDef[]>(() => {
     const inboxItems: NavItemDef[] = [
       {
@@ -337,6 +433,9 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         matchPrefix: `${CONSOLE_URL}/approvals`,
         icon: ZeroTrustHitlIcon,
       },
+    ];
+
+    const inboxSecondary: NavItemDef[] = [
       ...(w6ConsoleV2Enabled
         ? [
             {
@@ -420,9 +519,15 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             },
           ]
         : []),
+      {
+        label: { en: "Replay Studio", vi: "Replay Studio", ja: "リプレイ" }[locale],
+        to: `${CONSOLE_URL}/replays/architecture-preview`,
+        matchPrefix: `${CONSOLE_URL}/replays`,
+        icon: Play,
+      },
     ];
 
-    const workspaceItems: NavItemDef[] = [
+    const workspacePrimary: NavItemDef[] = [
       {
         label: t.console.nav.tasks,
         to: `${CONSOLE_URL}/tasks`,
@@ -436,20 +541,23 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         icon: GitPullRequest,
       },
       {
-        label: t.console.nav.audit,
-        to: `${CONSOLE_URL}/audit`,
-        matchPrefix: `${CONSOLE_URL}/audit`,
-        icon: MerkleAuditIcon,
-      },
-      {
         label: {
-          en: "Zero-Trust & FinOps",
-          vi: "Bảo mật & FinOps",
-          ja: "ゼロトラスト & FinOps",
+          en: "Zero-Trust & Compliance",
+          vi: "Bảo mật & Tuân thủ",
+          ja: "ゼロトラスト & 準拠",
         }[locale],
         to: `${CONSOLE_URL}/v9-control`,
         matchPrefix: `${CONSOLE_URL}/v9-control`,
         icon: ShieldCheck,
+      },
+    ];
+
+    const workspaceSecondary: NavItemDef[] = [
+      {
+        label: t.console.nav.audit,
+        to: `${CONSOLE_URL}/audit`,
+        matchPrefix: `${CONSOLE_URL}/audit`,
+        icon: MerkleAuditIcon,
       },
       {
         label: t.console.nav.billing,
@@ -489,51 +597,52 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       locale === "vi"
         ? {
             inbox: "Hộp thư",
-            rooms: t.console.nav.rooms,
-            agents: "Agent & Kết nối",
-            packsMarket: "Gói ngành & Chợ",
-            packs: "Gói ngành",
-            market: "Chợ tiện ích",
-            workspace: "Không gian",
+            rooms: `${t.console.nav.rooms} + Cây trực tiếp`,
+            agents: "Agent & Giao thức",
+            packs: "Gói ngành & Studio",
+            workspace: "Quản trị & Không gian",
+            moreWorkspace: "Kiểm toán, Thanh toán & Cài đặt",
+            moreInbox: "Hub & Khởi tạo nhanh",
           }
         : locale === "ja"
           ? {
               inbox: "受信箱",
-              rooms: t.console.nav.rooms,
-              agents: "エージェント & 連携",
-              packsMarket: "パック & マーケット",
-              packs: "パック",
-              market: "マーケット",
-              workspace: "ワークスペース",
+              rooms: `${t.console.nav.rooms} + ライブツリー`,
+              agents: "エージェント & プロトコル",
+              packs: "パック & スタジオ",
+              workspace: "ワークスペース & ガバナンス",
+              moreWorkspace: "監査・請求・設定",
+              moreInbox: "ハブ & クイック設定",
             }
           : {
               inbox: "Inbox",
-              rooms: "Rooms",
-              agents: "Agents & Connectors",
-              packsMarket: "Packs & Marketplace",
-              packs: "Packs",
-              market: "Marketplace",
-              workspace: "Workspace",
+              rooms: "Rooms + Live Tree",
+              agents: "Agents & Protocols",
+              packs: "Packs & Studio",
+              workspace: "Workspace & Governance",
+              moreWorkspace: "Audit, Billing & Settings",
+              moreInbox: "Hub & Quick Setup",
             };
 
-    const hubs: NavHubDef[] = [
-      { id: "inbox", title: hubCopy.inbox, items: inboxItems },
+    return [
+      {
+        id: "inbox",
+        title: hubCopy.inbox,
+        items: inboxItems,
+        secondaryItems: inboxSecondary,
+        secondaryLabel: hubCopy.moreInbox,
+      },
       { id: "rooms", title: hubCopy.rooms, items: roomsItems, includeRoomsTree: true },
       { id: "agents", title: hubCopy.agents, items: agentsItems },
+      { id: "packs", title: hubCopy.packs, items: packsItems },
+      {
+        id: "workspace",
+        title: hubCopy.workspace,
+        items: workspacePrimary,
+        secondaryItems: workspaceSecondary,
+        secondaryLabel: hubCopy.moreWorkspace,
+      },
     ];
-
-    if (packsItems.length > 0) {
-      const packsTitle =
-        w4PacksEnabled && w5MarketplaceEnabled
-          ? hubCopy.packsMarket
-          : w4PacksEnabled
-            ? hubCopy.packs
-            : hubCopy.market;
-      hubs.push({ id: "packs", title: packsTitle, items: packsItems });
-    }
-
-    hubs.push({ id: "workspace", title: hubCopy.workspace, items: workspaceItems });
-    return hubs;
   }, [
     firstRoomHref,
     locale,
@@ -560,7 +669,10 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     w7CommercialEnabled,
   ]);
 
-  const flatNavItems = useMemo(() => navHubs.flatMap((hub) => hub.items), [navHubs]);
+  const flatNavItems = useMemo(
+    () => navHubs.flatMap((hub) => [...hub.items, ...(hub.secondaryItems ?? [])]),
+    [navHubs],
+  );
 
   const mobileBottomHubs = useMemo(() => {
     const mCopy =
@@ -672,12 +784,18 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
   ]);
 
   const paletteItems = useMemo(() => {
+    const targetRoomBase = activeRoomIdFromPath
+      ? `${CONSOLE_URL}/rooms/${activeRoomIdFromPath}`
+      : firstRoomHref;
+
     const base: Array<{
       id: string;
       label: string;
+      subtitle?: string;
       keywords?: string;
       group: string;
       to: string;
+      shortcut?: string;
       icon: NavIconComponent;
       action?: () => void;
     }> = [
@@ -692,23 +810,83 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
           icon: ConvergenceRoomIcon as NavIconComponent,
         };
       }),
-      ...flatNavItems.map((n) => ({
-        id: n.to,
-        label: n.label,
-        keywords:
-          n.matchPrefix === `${CONSOLE_URL}/v9-control`
-            ? `${n.matchPrefix} passkey webauthn abac policy simulator finops kms otel trace flamegraph figma`
-            : n.matchPrefix,
-        group: "Navigation",
-        to: n.to,
-        icon: n.icon,
-      })),
+      {
+        id: "open-control-tab",
+        label: "Open V9/V10 Control Tab",
+        subtitle: "Passkeys, ABAC, FinOps, OTel, Compliance & Watchdog",
+        keywords: "v9 v10 control center compliance siem watchdog passkey abac finops otel",
+        group: "Quick Actions",
+        to: `${CONSOLE_URL}/v9-control`,
+        shortcut: "G C",
+        icon: ShieldCheck as NavIconComponent,
+      },
+      {
+        id: "launch-swarm-run",
+        label: "Launch Swarm Run",
+        subtitle: "5-stage multi-agent fan-out, debate & rubric gate",
+        keywords: "swarm run dag orchestrator fan_out debate synthesize",
+        group: "Quick Actions",
+        to: `${targetRoomBase}?stage=swarm`,
+        shortcut: "S W",
+        icon: GitBranch as NavIconComponent,
+      },
+      {
+        id: "create-checkpoint",
+        label: "Create Time-Travel Checkpoint",
+        subtitle: "Atomic CoW snapshot & speculative branch room",
+        keywords: "time travel checkpoint snapshot branch diff merge",
+        group: "Quick Actions",
+        to: `${targetRoomBase}?stage=timetravel`,
+        shortcut: "T T",
+        icon: History as NavIconComponent,
+      },
+      {
+        id: "simulate-abac",
+        label: "Simulate ABAC",
+        subtitle: "10,000-event policy blast-radius dry-run",
+        keywords: "simulate abac policy firewall blast radius shadow enforce",
+        group: "Quick Actions",
+        to: `${CONSOLE_URL}/v9-control?tab=abac`,
+        shortcut: "A B",
+        icon: ZeroTrustHitlIcon as NavIconComponent,
+      },
+      {
+        id: "run-rubric-eval",
+        label: "Run Rubric Eval",
+        subtitle: "Evaluate room diff against deterministic quality threshold",
+        keywords: "rubric eval judge score threshold gate",
+        group: "Quick Actions",
+        to: `${targetRoomBase}?stage=live`,
+        shortcut: "E V",
+        icon: Sparkles as NavIconComponent,
+      },
+      {
+        id: "export-compliance-bundle",
+        label: "Export Compliance Bundle",
+        subtitle: "Ed25519 + RFC 8785 JCS + Merkle (EU AI Act / SOC 2 / ISO-42001)",
+        keywords: "export compliance bundle eu ai act soc2 iso 42001 ed25519 siem ocsf watchdog",
+        group: "Quick Actions",
+        to: `${CONSOLE_URL}/v9-control?tab=compliance`,
+        shortcut: "C M",
+        icon: FileCheck2 as NavIconComponent,
+      },
+      {
+        id: "publish-public-replay",
+        label: "Publish Public Replay",
+        subtitle: "Create DLP-scrubbed verifiable room replay link",
+        keywords: "publish public replay share dlp merkle fork",
+        group: "Quick Actions",
+        to: `${targetRoomBase}?stage=live`,
+        shortcut: "R P",
+        icon: Play as NavIconComponent,
+      },
       {
         id: "toggle-room-mode",
-        label: "Toggle Room Focus / Operator Mode",
+        label: "Toggle Focus / Operator Mode",
         keywords: "focus operator mode telemetry seq sha256 room alt shift o",
-        group: "Action",
+        group: "Quick Actions",
         to: "",
+        shortcut: "Alt+Shift+O",
         icon: SlidersHorizontal as NavIconComponent,
         action: () => {
           const next = toggleStoredRoomMode();
@@ -719,34 +897,39 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         },
       },
       {
-        id: "replay-preview",
-        label: "Room Replay · Architecture Preview",
-        keywords: "replay fork pack timeline dlp sha256 public",
-        group: "Navigation",
-        to: `${CONSOLE_URL}/replays/architecture-preview`,
-        icon: Play as NavIconComponent,
+        id: "toggle-theme",
+        label:
+          theme === "dark"
+            ? `Switch Theme (${t.console.themeLight})`
+            : `Switch Theme (${t.console.themeDark})`,
+        keywords: "switch theme toggle dark light appearance mode obsidian alabaster color scheme",
+        group: "Quick Actions",
+        to: "",
+        shortcut: "Alt+Shift+T",
+        icon: (theme === "dark" ? Sun : Moon) as NavIconComponent,
+        action: () => toggleTheme(),
       },
       {
         id: "new-room",
         label: "Create New Room",
         keywords: "new room create channel",
-        group: "Action",
+        group: "Quick Actions",
         to: "",
+        shortcut: "N R",
         icon: Plus as NavIconComponent,
         action: () => setNewRoomOpen(true),
       },
-      {
-        id: "toggle-theme",
-        label:
-          theme === "dark"
-            ? `Toggle Dark / Light Theme (${t.console.themeLight})`
-            : `Toggle Dark / Light Theme (${t.console.themeDark})`,
-        keywords: "theme dark light appearance mode obsidian alabaster color scheme",
-        group: "Action",
-        to: "",
-        icon: (theme === "dark" ? Sun : Moon) as NavIconComponent,
-        action: () => toggleTheme(),
-      },
+      ...flatNavItems.map((n) => ({
+        id: n.to,
+        label: n.label,
+        keywords:
+          n.matchPrefix === `${CONSOLE_URL}/v9-control`
+            ? `${n.matchPrefix} passkey webauthn abac policy simulator finops kms otel trace flamegraph figma compliance siem watchdog`
+            : n.matchPrefix,
+        group: "Navigation",
+        to: n.to,
+        icon: n.icon,
+      })),
       {
         id: "landing",
         label: "View Landing Page",
@@ -758,15 +941,40 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
       },
     ];
     const q = paletteQuery.trim().toLowerCase();
-    return q
+    const filteredLocal = q
       ? base.filter(
           (b) =>
             b.label.toLowerCase().includes(q) ||
             b.group.toLowerCase().includes(q) ||
+            Boolean(b.subtitle && b.subtitle.toLowerCase().includes(q)) ||
             Boolean(b.keywords && b.keywords.toLowerCase().includes(q)),
         )
       : base;
+
+    const iconForGroup = (grp: string): NavIconComponent => {
+      if (grp === "Tasks") return LayoutList as NavIconComponent;
+      if (grp === "Artifacts & Docs") return FileText as NavIconComponent;
+      if (grp === "Memory & KG") return Brain as NavIconComponent;
+      return OrchestratorNodeIcon as NavIconComponent;
+    };
+
+    const mappedAsync: typeof base = q
+      ? asyncHits.map((hit) => ({
+          id: hit.id,
+          label: hit.label,
+          subtitle: hit.subtitle,
+          group: hit.group,
+          to: hit.to,
+          shortcut: hit.shortcut,
+          icon: iconForGroup(hit.group),
+        }))
+      : [];
+
+    return [...filteredLocal, ...mappedAsync];
   }, [
+    activeRoomIdFromPath,
+    asyncHits,
+    firstRoomHref,
     flatNavItems,
     paletteQuery,
     pushToast,
@@ -850,113 +1058,155 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
 
         <nav
           aria-label={inDrawer ? "Mobile drawer navigation" : "Primary navigation"}
-          className="flex-1 space-y-4 overflow-y-auto px-2 py-3"
+          className="flex-1 space-y-3 overflow-y-auto px-2 py-2.5"
         >
-          {navHubs.map((hub, hubIndex) => (
-            <div
-              key={hub.id}
-              className={
-                hubIndex > 0 && isNarrow
-                  ? "border-t border-[var(--k-border)] pt-3"
-                  : hubIndex > 0
-                    ? "pt-0.5"
-                    : ""
-              }
-            >
-              {!isNarrow && (
-                <div className="mb-1 flex items-center justify-between px-2.5">
-                  <span className="font-mono text-[10px] font-semibold tracking-[0.08em] text-[var(--k-text-muted)] uppercase">
-                    {hub.title}
-                  </span>
-                </div>
-              )}
+          {navHubs.map((hub, hubIndex) => {
+            const hubCollapsed = Boolean(collapsedGroups[`hub:${hub.id}`]);
+            const subCollapsed = Boolean(collapsedGroups[`sub:${hub.id}`]);
+            const secondaryItems = hub.secondaryItems ?? [];
+            const renderNavLink = (item: NavItemDef) => {
+              const Icon = item.icon;
+              const active =
+                location.pathname === item.to || location.pathname.startsWith(item.matchPrefix);
+              return (
+                <Link
+                  key={item.matchPrefix}
+                  to={item.to}
+                  title={isNarrow ? item.label : undefined}
+                  aria-label={isNarrow ? item.label : undefined}
+                  className={`group relative flex min-h-[38px] items-center gap-2.5 rounded-[10px] text-[12.5px] font-medium transition-colors lg:min-h-[32px] ${
+                    isNarrow ? "justify-center px-0 py-1.5" : "px-2.5 py-1.5"
+                  } ${
+                    active
+                      ? "bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)] ring-1 ring-[var(--k-border)]"
+                      : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  }`}
+                >
+                  {active && !isNarrow && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-y-1.5 left-0 w-[2.5px] rounded-full bg-[var(--k-accent)]"
+                    />
+                  )}
+                  <Icon className="h-4 w-4 shrink-0" />
+                  {!isNarrow && <span className="truncate">{item.label}</span>}
+                </Link>
+              );
+            };
 
-              <div className="space-y-0.5">
-                {hub.items.map((item) => {
-                  const Icon = item.icon;
-                  const active =
-                    location.pathname === item.to || location.pathname.startsWith(item.matchPrefix);
-                  return (
-                    <Link
-                      key={item.matchPrefix}
-                      to={item.to}
-                      title={isNarrow ? item.label : undefined}
-                      aria-label={isNarrow ? item.label : undefined}
-                      className={`group relative flex min-h-[40px] items-center gap-2.5 rounded-[10px] text-[13px] font-medium transition-colors lg:min-h-[34px] ${
-                        isNarrow ? "justify-center px-0 py-1.5" : "px-2.5 py-1.5"
-                      } ${
-                        active
-                          ? "bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)] ring-1 ring-[var(--k-border)]"
-                          : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-                      }`}
-                    >
-                      {active && !isNarrow && (
-                        <span
-                          aria-hidden="true"
-                          className="absolute inset-y-1.5 left-0 w-[2.5px] rounded-full bg-[var(--k-accent)]"
-                        />
-                      )}
-                      <Icon className="h-4 w-4 shrink-0" />
-                      {!isNarrow && <span className="truncate">{item.label}</span>}
-                    </Link>
-                  );
-                })}
-              </div>
-
-              {hub.includeRoomsTree && !isNarrow && (
-                <div className="mt-2 ml-2 border-l border-[var(--k-border)] pl-2.5">
-                  <div className="mb-1 flex items-center justify-between pr-1">
-                    <span className="font-mono text-[10px] tracking-wider text-[var(--k-text-muted)] uppercase">
-                      Active Rooms
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Create room"
-                      onClick={() => setNewRoomOpen(true)}
-                      className="rounded-md p-1 text-[var(--k-text-muted)] transition-colors hover:bg-[var(--k-surface)] hover:text-[var(--k-accent)]"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <div className="space-y-0.5">
-                    {rooms.length === 0 ? (
-                      <div className="px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)]">
-                        No rooms yet
-                      </div>
+            return (
+              <div
+                key={hub.id}
+                data-testid={`nav-hub-${hub.id}`}
+                className={
+                  hubIndex > 0 && isNarrow
+                    ? "border-t border-[var(--k-border)] pt-2.5"
+                    : hubIndex > 0
+                      ? "pt-0.5"
+                      : ""
+                }
+              >
+                {!isNarrow && (
+                  <button
+                    type="button"
+                    aria-expanded={!hubCollapsed}
+                    onClick={() => toggleSidebarGroup(`hub:${hub.id}`)}
+                    className="mb-1 flex w-full items-center justify-between rounded-md px-2 py-0.5 text-left font-mono text-[10px] font-semibold tracking-[0.08em] text-[var(--k-text-muted)] uppercase transition-colors hover:text-[var(--k-text)]"
+                  >
+                    <span className="truncate">{hub.title}</span>
+                    {hubCollapsed ? (
+                      <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
                     ) : (
-                      rooms.map((r) => {
-                        const active = location.pathname === `${CONSOLE_URL}/rooms/${r.id}`;
-                        const isPausedRoom = r.status === "paused";
-                        return (
-                          <Link
-                            key={r.id}
-                            to={`${CONSOLE_URL}/rooms/${r.id}`}
-                            className={`flex items-center gap-2 rounded-lg px-2 py-1 font-mono text-[12px] transition-colors ${
-                              active
-                                ? "bg-[var(--k-accent-soft)] font-medium text-[var(--k-accent)]"
-                                : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-                            }`}
-                          >
-                            <span
-                              aria-hidden="true"
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                isPausedRoom
-                                  ? "bg-[var(--k-warning)]"
-                                  : active
-                                    ? "bg-[var(--k-accent)]"
-                                    : "bg-[var(--k-success)]"
-                              }`}
-                            />
-                            <span className="truncate">#{r.name}</span>
-                          </Link>
-                        );
-                      })
+                      <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
                     )}
-                  </div>
-                </div>
-              )}
-            </div>
-          ))}
+                  </button>
+                )}
+
+                {(!hubCollapsed || isNarrow) && (
+                  <>
+                    <div className="space-y-0.5">{hub.items.map(renderNavLink)}</div>
+
+                    {secondaryItems.length > 0 && (
+                      <div className="mt-1">
+                        {!isNarrow && (
+                          <button
+                            type="button"
+                            data-testid={`nav-subgroup-${hub.id}`}
+                            aria-expanded={!subCollapsed}
+                            onClick={() => toggleSidebarGroup(`sub:${hub.id}`)}
+                            className="mb-0.5 flex w-full items-center justify-between rounded-md px-2.5 py-1 font-mono text-[9.5px] font-medium tracking-wider text-[var(--k-text-muted)] uppercase hover:bg-[var(--k-hover)] hover:text-[var(--k-text-secondary)]"
+                          >
+                            <span className="truncate">{hub.secondaryLabel || "More"}</span>
+                            {subCollapsed ? (
+                              <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            )}
+                          </button>
+                        )}
+                        {(!subCollapsed || isNarrow) && (
+                          <div className="space-y-0.5">{secondaryItems.map(renderNavLink)}</div>
+                        )}
+                      </div>
+                    )}
+
+                    {hub.includeRoomsTree && !isNarrow && (
+                      <div className="mt-1.5 ml-2 border-l border-[var(--k-border)] pl-2.5">
+                        <div className="mb-1 flex items-center justify-between pr-1">
+                          <span className="font-mono text-[10px] tracking-wider text-[var(--k-text-muted)] uppercase">
+                            Live Tree
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Create room"
+                            onClick={() => setNewRoomOpen(true)}
+                            className="rounded-md p-1 text-[var(--k-text-muted)] transition-colors hover:bg-[var(--k-surface)] hover:text-[var(--k-accent)]"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="space-y-0.5">
+                          {rooms.length === 0 ? (
+                            <div className="px-2 py-1 font-mono text-[11px] text-[var(--k-text-muted)]">
+                              No rooms yet
+                            </div>
+                          ) : (
+                            rooms.map((r) => {
+                              const active = location.pathname === `${CONSOLE_URL}/rooms/${r.id}`;
+                              const isPausedRoom = r.status === "paused";
+                              return (
+                                <Link
+                                  key={r.id}
+                                  to={`${CONSOLE_URL}/rooms/${r.id}`}
+                                  className={`flex items-center gap-2 rounded-lg px-2 py-1 font-mono text-[12px] transition-colors ${
+                                    active
+                                      ? "bg-[var(--k-accent-soft)] font-medium text-[var(--k-accent)]"
+                                      : "text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                                  }`}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                      isPausedRoom
+                                        ? "bg-[var(--k-warning)]"
+                                        : active
+                                          ? "bg-[var(--k-accent)]"
+                                          : "bg-[var(--k-success)]"
+                                    }`}
+                                  />
+                                  <span className="truncate">#{r.name}</span>
+                                </Link>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
         </nav>
 
         {isNarrow ? (
@@ -1318,11 +1568,19 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
           id="command-palette-listbox"
           role="listbox"
           aria-label="Command palette results"
-          className="mt-3 max-h-72 space-y-1 overflow-y-auto pr-0.5"
+          className="mt-3 max-h-80 space-y-1 overflow-y-auto pr-0.5"
         >
-          {paletteItems.length === 0 ? (
+          {searchingAsync && (
+            <div
+              role="status"
+              className="flex items-center justify-between rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-1.5 font-mono text-[11px] text-[var(--k-text-muted)]"
+            >
+              <span>Searching rooms, tasks, artifacts, memory FTS5, KG v2 &amp; agents…</span>
+            </div>
+          )}
+          {paletteItems.length === 0 && !searchingAsync ? (
             <div className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-6 text-center text-[13px] text-[var(--k-text-muted)]">
-              No matching rooms or routes.
+              No matching rooms, tasks, memory nodes, or actions.
             </div>
           ) : (
             paletteItems.map((item, idx) => {
@@ -1349,7 +1607,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                     type="button"
                     onMouseEnter={() => setPaletteIndex(idx)}
                     onClick={() => activatePaletteItem(item)}
-                    className={`flex min-h-[42px] w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-[13.5px] transition-colors ${
+                    className={`flex min-h-[42px] w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-[13px] transition-colors ${
                       selected
                         ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
                         : "border-transparent text-[var(--k-text)] hover:bg-[var(--k-hover)]"
@@ -1361,9 +1619,23 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
                           selected ? "text-[var(--k-accent)]" : "text-[var(--k-text-muted)]"
                         }`}
                       />
-                      <span className="truncate font-medium">{item.label}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{item.label}</span>
+                        {item.subtitle && (
+                          <span className="block truncate font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                            {item.subtitle}
+                          </span>
+                        )}
+                      </span>
                     </span>
-                    <Badge tone={selected ? "accent" : "neutral"}>{item.group}</Badge>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {item.shortcut && (
+                        <kbd className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)]">
+                          {item.shortcut}
+                        </kbd>
+                      )}
+                      <Badge tone={selected ? "accent" : "neutral"}>{item.group}</Badge>
+                    </span>
                   </button>
                 </Fragment>
               );

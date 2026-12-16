@@ -1,7 +1,6 @@
-import { m } from "motion/react";
 import { useEffect, useRef, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
-import { duration, easing, useReducedMotion } from "./tokens";
+import { useReducedMotion } from "./tokens";
 
 export function PageTransition({
   children,
@@ -24,15 +23,13 @@ export function PageTransition({
     if (location.hash) target.scrollIntoView({ block: "start", behavior: "instant" });
   }, [location.pathname, location.hash, focus]);
   return (
-    <m.div
+    <div
       ref={ref}
       className="v8-page"
+      data-reduced-motion={reduced ? "true" : "false"}
       key={location.pathname}
-      initial={{ opacity: 0.8, y: reduced ? 0 : 6 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: reduced ? duration.fast : duration.page, ease: easing.enter }}
     >
       {children}
-    </m.div>
+    </div>
   );
 }

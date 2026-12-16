@@ -3,6 +3,9 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "./App";
 import ConsoleRoutes from "./console/ConsoleRoutes";
 import { CONSOLE_BASE } from "./shared/constants";
+import { preloadInitialLocale } from "./shared/i18n";
+
+export { preloadInitialLocale };
 
 const PublicReplayRoute = lazy(() => import("./replay/RoomReplayPage"));
 

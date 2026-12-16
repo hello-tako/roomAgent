@@ -1,7 +1,7 @@
 import { ArrowRight, Menu, X } from "lucide-react";
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { getSession, subscribeSession } from "../api/kumiro";
+import { getSession, subscribeSession } from "../api/session-probe";
 import { KumiroWordmark } from "../shared/brand";
 import {
   CONSOLE_URL,
@@ -117,7 +117,10 @@ export function LandingLayout({ children }: { children: ReactNode }) {
   };
 
   return (
-    <div className="v8-landing min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]">
+    <div
+      translate="no"
+      className="notranslate v8-landing min-h-screen bg-[var(--k-bg)] text-[var(--k-text)]"
+    >
       <header className="sticky top-0 z-[80] isolate border-b border-[var(--k-border)] bg-[var(--k-header-bg)] shadow-[var(--k-shadow-xs)] backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-[1240px] items-center justify-between gap-4 px-4 sm:px-6">
           <Link

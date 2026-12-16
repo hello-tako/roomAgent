@@ -2,7 +2,7 @@ import "./shared/tokens.css";
 
 import { StrictMode, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
-import { reportBackgroundError } from "./shared/ui";
+import { reportBackgroundError } from "./shared/error-bus";
 import { guardDomAgainstTranslation } from "./shared/dom-guard";
 
 // Browser page translation (Safari, Chrome) rewraps text nodes; keep React's commits safe.
@@ -16,12 +16,17 @@ window.addEventListener("unhandledrejection", (event) => {
 });
 
 // Each build ships one surface; the other import is dropped at build time.
-const surface: Promise<{ default: ComponentType }> =
-  import.meta.env.VITE_SURFACE === "landing" ? import("./LandingApp") : import("./ConsoleApp");
+const surface: Promise<{
+  default: ComponentType;
+  preloadInitialLocale?: () => Promise<void>;
+}> = import.meta.env.VITE_SURFACE === "landing" ? import("./LandingApp") : import("./ConsoleApp");
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
-  void surface.then(({ default: Surface }) => {
+  void surface.then(async ({ default: Surface, preloadInitialLocale }) => {
+    if (preloadInitialLocale) {
+      await preloadInitialLocale().catch(() => undefined);
+    }
     createRoot(rootEl).render(
       <StrictMode>
         <Surface />
