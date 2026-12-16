@@ -4493,9 +4493,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (!sigHeader) return false;
     const rec = env as unknown as Record<string, unknown>;
     const secret =
-      (typeof rec.ANALYTICS_INGEST_SECRET === "string" && rec.ANALYTICS_INGEST_SECRET.trim()) ||
-      (typeof rec.WEBHOOK_ENCRYPTION_KEY === "string" && rec.WEBHOOK_ENCRYPTION_KEY.trim()) ||
-      "";
+      typeof rec.ANALYTICS_INGEST_SECRET === "string" ? rec.ANALYTICS_INGEST_SECRET.trim() : "";
     if (secret.length < 16) return false;
     let ts = "";
     let v1 = "";
