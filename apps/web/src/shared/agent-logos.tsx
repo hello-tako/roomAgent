@@ -27,6 +27,21 @@ export interface AgentBrandMeta {
   accent: string;
   accentSoft: string;
   mcpSnippet: (joinCode: string, roomName?: string) => string;
+  oneClickDeepLink?: (roomId?: string) => string;
+}
+
+function buildCursorDeepLink(roomId?: string): string {
+  const url = roomId ? `${MCP_URL}?room_id=${encodeURIComponent(roomId)}` : MCP_URL;
+  const payload = JSON.stringify({ url });
+  const encoded =
+    typeof btoa === "function" ? btoa(payload) : Buffer.from(payload, "utf8").toString("base64");
+  return `cursor://anysphere.cursor-deeplink/mcp/install?name=kumiro&config=${encodeURIComponent(encoded)}`;
+}
+
+function buildVscodeDeepLink(roomId?: string): string {
+  const url = roomId ? `${MCP_URL}?room_id=${encodeURIComponent(roomId)}` : MCP_URL;
+  const payload = JSON.stringify({ name: "kumiro", type: "http", url });
+  return `vscode:mcp/install?${encodeURIComponent(payload)}`;
 }
 
 export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
@@ -63,6 +78,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: agentPalette.cursor.soft,
     mcpSnippet: (code) =>
       `// .cursor/mcp.json\n{ "mcpServers": { "kumiro": { "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    oneClickDeepLink: buildCursorDeepLink,
   },
   copilot: {
     id: "copilot",
@@ -72,6 +88,7 @@ export const AGENT_BRANDS: Record<AgentBrandId, AgentBrandMeta> = {
     accentSoft: agentPalette.grok.soft,
     mcpSnippet: (code) =>
       `// .vscode/mcp.json\n{ "servers": { "kumiro": { "type": "http", "url": "${MCP_URL}" } } }\n${joinStep(code)}`,
+    oneClickDeepLink: buildVscodeDeepLink,
   },
   windsurf: {
     id: "windsurf",
@@ -217,17 +234,17 @@ export function AgentBadgeAvatar({
         width: size,
         height: size,
         backgroundColor: meta.accentSoft,
-        borderColor: `color-mix(in srgb, ${meta.accent} 32%, ${themes.light.border})`,
+        borderColor: `color-mix(in srgb, ${meta.accent} 28%, ${themes.light.border})`,
         color: meta.accent,
       }}
-      className="relative inline-flex shrink-0 items-center justify-center rounded-[10px] border"
+      className="relative inline-flex shrink-0 items-center justify-center rounded-[10px] border shadow-[var(--k-shadow-xs)]"
     >
       <AgentLogo id={brandId} size={Math.round(size * 0.56)} />
       {status && (
         <span
           title={status}
           style={{ backgroundColor: dotColor }}
-          className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--k-bg-elevated)]"
+          className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--k-surface)]"
         />
       )}
     </span>

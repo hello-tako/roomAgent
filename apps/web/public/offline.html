@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
-    <meta name="theme-color" content="#faf8f4" />
+    <meta name="theme-color" content="#f6f8fc" />
     <title>Offline · Kumiro</title>
   </head>
   <body
@@ -17,8 +17,18 @@
       align-items: center;
       justify-content: center;
       padding: 24px;
-      background: #faf8f4;
-      color: #12112a;
+      background-color: #f6f8fc;
+      background-image:
+        radial-gradient(58% 46% at 18% 0%, rgba(46, 68, 230, 0.085), transparent 68%),
+        radial-gradient(52% 44% at 86% 12%, rgba(6, 182, 212, 0.095), transparent 70%),
+        linear-gradient(to right, rgba(9, 13, 26, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(9, 13, 26, 0.04) 1px, transparent 1px);
+      background-size:
+        100% 100%,
+        100% 100%,
+        32px 32px,
+        32px 32px;
+      color: #090d1a;
       font-family:
         &quot;Geist Variable&quot;,
         -apple-system,
@@ -29,50 +39,112 @@
   >
     <main
       style="
-        max-width: 440px;
+        max-width: 460px;
         width: 100%;
         background: #ffffff;
-        border: 1px solid #dfd9ce;
-        border-radius: 18px;
+        border: 1px solid #dce3ee;
+        border-radius: 20px;
         padding: 32px;
-        box-shadow: 0 10px 28px rgba(18, 17, 42, 0.06);
+        box-shadow:
+          0 1px 2px rgba(9, 13, 26, 0.04),
+          0 12px 32px -8px rgba(9, 13, 26, 0.1);
       "
     >
-      <div style="display: flex; align-items: center; gap: 12px; margin: 0 0 20px">
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 64 64"
-          width="44"
-          height="44"
-          role="img"
-          aria-label="Kumiro"
-        >
-          <rect width="64" height="64" rx="16" fill="#3B2BE0" />
-          <path
-            d="M19 46V18m25 0L27 32l17 14"
+      <div
+        style="
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          margin: 0 0 24px;
+        "
+      >
+        <div style="display: flex; align-items: center; gap: 12px">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 64 64"
+            width="40"
+            height="40"
             fill="none"
-            stroke="#FFF4E6"
-            stroke-width="6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-          <circle cx="49" cy="15" r="5" fill="#FF6B4A" />
-        </svg>
+            role="img"
+            aria-label="Kumiro"
+          >
+            <defs>
+              <linearGradient
+                id="off-bg"
+                x1="6"
+                y1="4"
+                x2="58"
+                y2="60"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#3B52FF" />
+                <stop offset="52%" stop-color="#2E44E6" />
+                <stop offset="100%" stop-color="#1E2BA8" />
+              </linearGradient>
+              <linearGradient
+                id="off-wing"
+                x1="51"
+                y1="15"
+                x2="29"
+                y2="33"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#E0F7FF" />
+                <stop offset="100%" stop-color="#67E8F9" />
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="url(#off-bg)" />
+            <rect
+              x="0.75"
+              y="0.75"
+              width="62.5"
+              height="62.5"
+              rx="15.25"
+              stroke="#FFFFFF"
+              stroke-opacity="0.2"
+              stroke-width="1.5"
+            />
+            <rect x="13" y="15" width="8" height="34" rx="2.5" fill="#FFFFFF" />
+            <path
+              d="M41 15H49.1C50.1 15 50.6 15.4 49.9 16.1L34 32L29 27L41 15Z"
+              fill="url(#off-wing)"
+            />
+            <path d="M29 37L34 32L49.9 47.9C50.6 48.6 50.1 49 49.1 49H41L29 37Z" fill="#FFFFFF" />
+            <path d="M24 32L29 27L34 32L29 37L24 32Z" fill="#22D3EE" />
+            <path d="M26.6 32L29 29.6L31.4 32L29 34.4L26.6 32Z" fill="#FFFFFF" />
+          </svg>
+          <span
+            style="
+              font-family:
+                &quot;Space Grotesk&quot;,
+                &quot;Geist Variable&quot;,
+                -apple-system,
+                BlinkMacSystemFont,
+                sans-serif;
+              font-size: 20px;
+              font-weight: 700;
+              letter-spacing: -0.03em;
+              color: #090d1a;
+            "
+            >Kumiro</span
+          >
+        </div>
         <span
           style="
-            font-family:
-              &quot;Space Grotesk&quot;,
-              &quot;Geist Variable&quot;,
-              -apple-system,
-              BlinkMacSystemFont,
-              &quot;Segoe UI&quot;,
-              sans-serif;
-            font-size: 20px;
-            font-weight: 700;
-            letter-spacing: -0.02em;
-            color: #12112a;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 9999px;
+            border: 1px solid #f59e0b;
+            background: #fef5e7;
+            color: #92400e;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 11px;
+            font-weight: 600;
           "
-          >Kumiro</span
+          >OFFLINE</span
         >
       </div>
       <h1
@@ -83,33 +155,57 @@
             &quot;Geist Variable&quot;,
             -apple-system,
             BlinkMacSystemFont,
-            &quot;Segoe UI&quot;,
             sans-serif;
-          font-size: 22px;
-          line-height: 1.25;
-          color: #12112a;
+          font-size: 23px;
+          line-height: 1.2;
+          letter-spacing: -0.03em;
+          color: #090d1a;
         "
       >
-        You are currently offline
+        Connection to control room paused
       </h1>
-      <p style="margin: 0 0 24px; font-size: 14.5px; line-height: 1.6; color: #5c5975">
-        Kumiro cannot reach the control room right now. Check your network connection and reconnect
-        to resume live agent sessions, tasks, and file leases.
+      <p style="margin: 0 0 24px; font-size: 14.5px; line-height: 1.65; color: #334155">
+        Kumiro cannot reach the edge control plane right now. Your active room sequence, file
+        leases, and human approval gates remain preserved — reconnect to resume live streams.
       </p>
-      <a
-        href="/app/hub"
-        style="
-          display: inline-block;
-          padding: 10px 18px;
-          border-radius: 12px;
-          background: #3b2be0;
-          color: #ffffff;
-          font-size: 14px;
-          font-weight: 600;
-          text-decoration: none;
-        "
-        >Try again</a
-      >
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+        <a
+          href="/app/hub"
+          style="
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 11px 20px;
+            border-radius: 12px;
+            background: #2e44e6;
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: 600;
+            text-decoration: none;
+            box-shadow:
+              0 2px 6px rgba(9, 13, 26, 0.05),
+              0 8px 20px -4px rgba(46, 68, 230, 0.24);
+          "
+          >Try again</a
+        >
+        <a
+          href="/status"
+          style="
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 10px 16px;
+            border-radius: 12px;
+            border: 1px solid #64748b;
+            background: #f0f4fa;
+            color: #090d1a;
+            font-size: 13.5px;
+            font-weight: 600;
+            text-decoration: none;
+          "
+          >System status</a
+        >
+      </div>
     </main>
   </body>
 </html>

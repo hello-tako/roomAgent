@@ -3,6 +3,7 @@ import { themes, tokens } from "../../../../packages/brand/src/tokens";
 export const TOKENS = {
   color: {
     bgCanvas: themes.light.bg,
+    bgRail: themes.light.bgRail,
     bgElevated: themes.light.bgElevated,
     bgSurface: themes.light.surface,
     bgHover: themes.light.hover,
@@ -14,6 +15,7 @@ export const TOKENS = {
     textMuted: themes.light.textMuted,
     accentPrimary: themes.light.accent,
     accentSecondary: themes.light.violet,
+    accentCyan: themes.light.cyanText,
     statusSuccess: themes.light.success,
     statusWarning: themes.light.warning,
     statusDanger: themes.light.danger,
@@ -37,15 +39,16 @@ export const TOKENS = {
   },
   shadow: {
     card: tokens.shadowCard,
+    float: tokens.shadowFloat,
     modal: tokens.shadowModal,
     glowCyan: tokens.shadow,
     glowViolet: tokens.shadowCard,
   },
   motion: {
-    fast: tokens.motion,
-    base: "240ms",
-    slow: "420ms",
-    easeOut: "cubic-bezier(0.16, 1, 0.3, 1)",
+    fast: tokens.motionFast,
+    base: tokens.motion,
+    slow: tokens.motionSlow,
+    easeOut: tokens.easeOut,
     easeInOut: "cubic-bezier(0.65, 0, 0.35, 1)",
   },
 } as const;

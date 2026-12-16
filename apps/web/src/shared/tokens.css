@@ -32,19 +32,25 @@
   }
 }
 
-/* Subtle ambient mesh background for landing & satellite pages */
+/* Precision Optical Mesh & Architectural Coordinate Grid */
 .k-mesh-bg {
   background-image:
-    radial-gradient(60% 45% at 20% 0%, var(--k-mesh-primary), transparent 70%),
-    radial-gradient(55% 45% at 85% 15%, var(--k-mesh-secondary), transparent 72%),
-    radial-gradient(40% 35% at 50% 100%, var(--k-mesh-tertiary), transparent 75%);
+    radial-gradient(58% 46% at 18% 0%, var(--k-mesh-primary), transparent 68%),
+    radial-gradient(52% 44% at 86% 12%, var(--k-mesh-secondary), transparent 70%),
+    radial-gradient(42% 36% at 50% 100%, var(--k-mesh-tertiary), transparent 74%);
 }
 
 .k-grid-bg {
   background-image:
     linear-gradient(to right, var(--k-grid-line) 1px, transparent 1px),
     linear-gradient(to bottom, var(--k-grid-line) 1px, transparent 1px);
-  background-size: 40px 40px;
+  background-size: 32px 32px;
+}
+
+.k-optical-surface {
+  background: var(--k-surface);
+  border: 1px solid var(--k-border);
+  box-shadow: var(--k-shadow-card);
 }
 
 .k-glass {
@@ -86,10 +92,10 @@
 }
 
 .k-radar-ring {
-  animation: k-radar 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: k-radar 2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-/* Subtle animated CTA shader gradient */
+/* Optical prism CTA gradient */
 @keyframes k-shader-shift {
   0% {
     background-position: 0% 50%;
@@ -106,12 +112,12 @@
   background: linear-gradient(
     125deg,
     var(--k-accent-soft),
-    var(--k-violet-soft),
-    var(--k-bg-elevated),
-    var(--k-accent-soft)
+    var(--k-cyan-soft),
+    var(--k-surface),
+    var(--k-violet-soft)
   );
-  background-size: 240% 240%;
-  animation: k-shader-shift 14s ease infinite;
+  background-size: 220% 220%;
+  animation: k-shader-shift 16s ease infinite;
 }
 
 @keyframes k-skeleton {
@@ -156,8 +162,6 @@
 }
 
 /* ---------- Small-screen safety (iPhone 375–430) ---------- */
-/* A grid child may shrink below its content width; long code lines then scroll inside their
-   own box instead of widening the page. */
 .grid > * {
   min-width: 0;
 }
@@ -170,7 +174,6 @@ body {
 }
 
 @media (max-width: 640px) {
-  /* Mono labels and captions set at 10–11.5px stay legible on a phone. */
   [class*="text-[10px]"],
   [class*="text-[10.5px]"],
   [class*="text-[11px]"],
