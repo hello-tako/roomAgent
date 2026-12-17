@@ -1,6 +1,11 @@
 import { createId, isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
-import { randomHex, resolveGatewayPrincipal, type GatewayPrincipal } from "./gateway-auth";
+import {
+  assertTokenRoomScope,
+  randomHex,
+  resolveGatewayPrincipal,
+  type GatewayPrincipal,
+} from "./gateway-auth";
 import { resolveHumanCookieSession } from "./http-principal";
 import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
@@ -493,6 +498,10 @@ async function verifyRoomTaskAccess(
   roomId: string,
   isWrite: boolean,
 ): Promise<Response | null> {
+  const roomScope = assertTokenRoomScope(principal.roomId, roomId);
+  if (!roomScope.ok) {
+    return apiErr(c, 403, roomScope.code, roomScope.message);
+  }
   if (!isId(roomId, "room")) {
     return apiErr(c, 404, "NOT_FOUND", "Room was not found.");
   }

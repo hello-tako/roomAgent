@@ -9,6 +9,7 @@ const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
 const BASE_LANDING_ROUTES = [
   "/",
+  "/join",
   "/pricing",
   "/docs",
   "/docs/agents",

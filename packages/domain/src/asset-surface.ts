@@ -45,6 +45,7 @@ export function renderLightNotFoundHtml(homeHref = "/"): string {
 }
 const KNOWN_LANDING_ROUTES = new Set([
   "/",
+  "/join",
   "/pricing",
   "/docs",
   "/security",

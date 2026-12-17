@@ -532,6 +532,10 @@
     {
       "name": "0133_chat_experience_and_runner_v2.sql",
       "sha256": "2496f443e8d327d58cf3a59122d0172638a16e61eee55e750355fe29f55d1b7b"
+    },
+    {
+      "name": "0134_mcp_events_and_standard_webhooks.sql",
+      "sha256": "1306081ea55bd1566dd5645984785d8affb6dd1be60d0fc4100042756154eee1"
     }
   ]
 }

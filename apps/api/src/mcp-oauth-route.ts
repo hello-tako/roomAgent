@@ -254,7 +254,12 @@ function isValidResourceIndicator(
   const normalizedPath = parsed.pathname.replace(/\/+$/, "");
   if (normalizedPath !== "" && normalizedPath !== "/mcp") return false;
   if (parsed.search) {
-    if (!isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED")) return false;
+    if (
+      !isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED") &&
+      !isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED")
+    ) {
+      return false;
+    }
     if (normalizedPath !== "/mcp") return false;
     const entries = [...parsed.searchParams.entries()];
     if (entries.length !== 1) return false;
@@ -1053,6 +1058,7 @@ async function mintOAuthTokenPair(
     scopes: string[];
     createdByUserId?: string | null;
     grantId?: string | null;
+    roomId?: string | null;
     includeRefreshToken?: boolean;
   },
 ): Promise<{
@@ -1071,6 +1077,7 @@ async function mintOAuthTokenPair(
   const refreshExp = new Date(now.getTime() + REFRESH_TOKEN_TTL_SEC * 1000).toISOString();
   const scopesJson = JSON.stringify(params.scopes);
   const creatorId = params.createdByUserId ?? null;
+  const roomId = params.roomId && isId(params.roomId, "room") ? params.roomId : null;
   const accessName = oauthTokenName("access", params.grantId);
   const refreshName = oauthTokenName("refresh", params.grantId);
 
@@ -1078,8 +1085,8 @@ async function mintOAuthTokenPair(
     env.DB.prepare(
       `INSERT INTO gateway_tokens
          (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
-       VALUES (?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id, room_id)
+       VALUES (?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       createId("tok"),
       params.orgId,
@@ -1093,6 +1100,7 @@ async function mintOAuthTokenPair(
       accessExp,
       createdAt,
       creatorId,
+      roomId,
     ),
   ];
   if (refresh) {
@@ -1100,8 +1108,8 @@ async function mintOAuthTokenPair(
       env.DB.prepare(
         `INSERT INTO gateway_tokens
            (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-            scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
-         VALUES (?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            scopes_json, client_id, name, expires_at, created_at, created_by_user_id, room_id)
+         VALUES (?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         createId("tok"),
         params.orgId,
@@ -1115,6 +1123,7 @@ async function mintOAuthTokenPair(
         refreshExp,
         createdAt,
         creatorId,
+        roomId,
       ),
     );
   }
@@ -2450,9 +2459,11 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       return c.json({ error: "invalid_request", error_description: "client_id is required." }, 400);
     }
 
-    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    const roomBoundEnabled =
+      isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED") ||
+      isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED");
     let targetRoomId: string | null = null;
-    if (oneClickEnabled && body.room_id !== undefined) {
+    if (roomBoundEnabled && body.room_id !== undefined) {
       const candidateRoomId = body.room_id.trim();
       if (!isId(candidateRoomId, "room")) {
         return c.json(
@@ -2641,11 +2652,13 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
-    const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    const roomBoundEnabled =
+      isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED") ||
+      isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED");
     const orgStub = c.env.ORGANIZATION.getByName(`org:${resolvedOrgId}`);
     let targetRoomName: string | null = null;
     if (grant.target_room_id !== null) {
-      if (!oneClickEnabled) {
+      if (!roomBoundEnabled) {
         return c.json(
           {
             error: "access_denied",
@@ -2748,6 +2761,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     const employeeId = typeof rec.employee_id === "string" ? rec.employee_id.trim() : "";
     const decision = rec.decision === "deny" ? "deny" : "approve";
     const oneClickEnabled = isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED");
+    const roomBoundEnabled = oneClickEnabled || isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED");
 
     if (rec.auto_create_employee !== undefined && typeof rec.auto_create_employee !== "boolean") {
       return c.json(
@@ -2769,7 +2783,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         return c.json({ error: "invalid_request", error_description: "Invalid room_id." }, 400);
       }
       const candidateRoomId = rec.room_id.trim();
-      if (oneClickEnabled) {
+      if (roomBoundEnabled) {
         if (!isId(candidateRoomId, "room")) {
           return c.json({ error: "invalid_request", error_description: "Invalid room_id." }, 400);
         }
@@ -2834,7 +2848,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     const targetRoomId = grant.target_room_id;
     if (targetRoomId !== null) {
-      if (!oneClickEnabled) {
+      if (!roomBoundEnabled) {
         return c.json(
           {
             error: "access_denied",
@@ -2866,7 +2880,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
     if (
       (targetRoomId !== null && requestedRoomId !== targetRoomId) ||
-      (oneClickEnabled && targetRoomId === null && requestedRoomId !== null)
+      (roomBoundEnabled && targetRoomId === null && requestedRoomId !== null)
     ) {
       return c.json(
         {
@@ -3004,12 +3018,10 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       status: "approved",
       org_id: orgId,
       employee_id: provState.resolvedEmployeeId,
-      ...(oneClickEnabled
-        ? {
-            ...(provState.autoCreatedEmployeeId ? { auto_created_employee: true } : {}),
-            ...(targetRoomId ? { joined_room_id: targetRoomId } : {}),
-          }
+      ...(oneClickEnabled && provState.autoCreatedEmployeeId
+        ? { auto_created_employee: true }
         : {}),
+      ...(roomBoundEnabled && targetRoomId ? { joined_room_id: targetRoomId } : {}),
     });
   });
 
@@ -3251,6 +3263,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         scopes,
         createdByUserId: grant.created_by_user_id,
         grantId: grant.id,
+        roomId: grant.target_room_id,
         includeRefreshToken: clientRes.client.grant_types.includes("refresh_token"),
       });
       c.header("cache-control", "no-store");
@@ -3376,6 +3389,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         scopes,
         createdByUserId: grant.created_by_user_id,
         grantId: grant.id,
+        roomId: grant.target_room_id,
         includeRefreshToken: clientRes.client.grant_types.includes("refresh_token"),
       });
       c.header("cache-control", "no-store");
@@ -3395,7 +3409,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       }
       const hash = await sha256Hex(refreshToken);
       const row = await c.env.DB.prepare(
-        `SELECT id, org_id, actor_type, actor_id, client_id, name, scopes_json, expires_at, revoked_at, created_by_user_id
+        `SELECT id, org_id, actor_type, actor_id, client_id, name, scopes_json, room_id, expires_at, revoked_at, created_by_user_id
          FROM gateway_tokens
          WHERE token_hash = ? AND token_kind = 'oauth_refresh'`,
       )
@@ -3408,6 +3422,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           client_id: string | null;
           name: string;
           scopes_json: string;
+          room_id: string | null;
           expires_at: string | null;
           revoked_at: string | null;
           created_by_user_id: string | null;
@@ -3443,15 +3458,18 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         );
       }
       const refreshGrantId = extractGrantIdFromTokenName(row.name);
+      const effectiveRoomId = row.room_id && isId(row.room_id, "room") ? row.room_id : null;
       if (body.resource !== undefined && new URL(body.resource.trim()).search.length > 0) {
-        const grantRow = refreshGrantId
-          ? await c.env.DB.prepare(
-              `SELECT target_room_id FROM mcp_oauth_grants WHERE id = ? LIMIT 1`,
-            )
-              .bind(refreshGrantId)
-              .first<{ target_room_id: string | null }>()
-          : null;
-        if (!isValidResourceIndicator(c, body.resource, grantRow?.target_room_id ?? null)) {
+        let expectedRoomId = effectiveRoomId;
+        if (!expectedRoomId && refreshGrantId) {
+          const grantRow = await c.env.DB.prepare(
+            `SELECT target_room_id FROM mcp_oauth_grants WHERE id = ? LIMIT 1`,
+          )
+            .bind(refreshGrantId)
+            .first<{ target_room_id: string | null }>();
+          expectedRoomId = grantRow?.target_room_id ?? null;
+        }
+        if (!isValidResourceIndicator(c, body.resource, expectedRoomId)) {
           return invalidTarget(c);
         }
       }
@@ -3536,8 +3554,8 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         c.env.DB.prepare(
           `INSERT INTO gateway_tokens
              (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-              scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
-           SELECT ?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, ?, ?, ?, ?
+              scopes_json, client_id, name, expires_at, created_at, created_by_user_id, room_id)
+           SELECT ?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, ?, ?, ?, ?, ?
            WHERE EXISTS (
              SELECT 1 FROM gateway_tokens
              WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
@@ -3555,14 +3573,15 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           accessExp,
           createdAt,
           row.created_by_user_id,
+          effectiveRoomId,
           row.id,
           createdAt,
         ),
         c.env.DB.prepare(
           `INSERT INTO gateway_tokens
              (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-              scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
-           SELECT ?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, ?, ?, ?, ?
+              scopes_json, client_id, name, expires_at, created_at, created_by_user_id, room_id)
+           SELECT ?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, ?, ?, ?, ?, ?
            WHERE EXISTS (
              SELECT 1 FROM gateway_tokens
              WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
@@ -3580,6 +3599,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           refreshExp,
           createdAt,
           row.created_by_user_id,
+          effectiveRoomId,
           row.id,
           createdAt,
         ),
@@ -3609,6 +3629,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         token_type: "Bearer" as const,
         expires_in: ACCESS_TOKEN_TTL_SEC,
         scope: scopes.join(" "),
+        ...(effectiveRoomId ? { room_id: effectiveRoomId } : {}),
       });
     }
 

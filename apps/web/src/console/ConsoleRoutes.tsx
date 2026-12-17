@@ -70,6 +70,7 @@ const W5IntegrationsPage = lazy(() => import("./W5IntegrationsPage"));
 const W5MarketplacePage = lazy(() => import("./W5MarketplacePage"));
 const V9ControlCenterPage = lazy(() => import("./V9ControlCenterPage"));
 const RoomReplayPage = lazy(() => import("../replay/RoomReplayPage"));
+const JoinPage = lazy(() => import("../landing/JoinPage"));
 
 const LOADING_COPY = {
   en: {
@@ -81,6 +82,7 @@ const LOADING_COPY = {
     mcpConsent: "Loading MCP authorization…",
     device: "Loading device verification…",
     invite: "Loading invitation…",
+    join: "Loading pairing instructions…",
     overview: "Loading overview…",
     room: "Loading room…",
     tasks: "Loading tasks…",
@@ -110,6 +112,7 @@ const LOADING_COPY = {
     mcpConsent: "Đang tải cấp quyền MCP…",
     device: "Đang tải xác minh thiết bị…",
     invite: "Đang tải lời mời…",
+    join: "Đang tải hướng dẫn ghép nối…",
     overview: "Đang tải tổng quan…",
     room: "Đang tải phòng…",
     tasks: "Đang tải công việc…",
@@ -139,6 +142,7 @@ const LOADING_COPY = {
     mcpConsent: "MCP認可を読み込んでいます…",
     device: "デバイス確認を読み込んでいます…",
     invite: "招待を読み込んでいます…",
+    join: "連携手順を読み込んでいます…",
     overview: "概要を読み込んでいます…",
     room: "ルームを読み込んでいます…",
     tasks: "タスクを読み込んでいます…",
@@ -195,6 +199,7 @@ const AUTH_BYPASS_PATHS = new Set([
   `${CONSOLE_URL}/auth/callback`,
   `${CONSOLE_URL}/auth/totp`,
   `${CONSOLE_URL}/auth/link`,
+  `${CONSOLE_URL}/join`,
 ]);
 
 function TotpRedirectBridge() {
@@ -294,6 +299,12 @@ export default function ConsoleRoutes() {
             <StandaloneThemeShell>
               {lazyRoute(<InviteAcceptPage />, copy.invite)}
             </StandaloneThemeShell>
+          }
+        />
+        <Route
+          path="join"
+          element={
+            <StandaloneThemeShell>{lazyRoute(<JoinPage />, copy.join)}</StandaloneThemeShell>
           }
         />
 

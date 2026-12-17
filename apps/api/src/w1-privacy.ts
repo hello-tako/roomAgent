@@ -662,6 +662,7 @@ export async function executeOrgDeletion(
       "v10_localization_runs",
       "v10_siem_stream_sinks",
       "v10_watchdog_incidents",
+      "v11_mcp_event_subscriptions",
       "v11_pair_claims",
       "v11_pending_agent_messages",
       "v11_room_invites",

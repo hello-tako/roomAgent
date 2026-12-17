@@ -516,6 +516,18 @@ export function useRoomSocket({
           return;
         }
         if (parsed.kind === "ephemeral" && parsed.ephemeral) {
+          if (
+            parsed.ephemeral.type === "pair.knock" &&
+            typeof window !== "undefined" &&
+            typeof window.dispatchEvent === "function" &&
+            typeof CustomEvent !== "undefined"
+          ) {
+            window.dispatchEvent(
+              new CustomEvent("kumiro:pair-knock", {
+                detail: { roomId: parsed.ephemeral.room_id, data: parsed.ephemeral.data },
+              }),
+            );
+          }
           onEphemeralRef.current?.(parsed.ephemeral);
           return;
         }

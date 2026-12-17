@@ -30,6 +30,7 @@ import {
   type MessageThreadRecord,
   type RichArtifactRecord,
 } from "../../api/w3";
+import { listPendingMessages } from "../../api/v11";
 import { listRoomPacks } from "../../api/w4";
 import type { ElicitationAnswerState } from "../RoomEventCard";
 import {
@@ -37,6 +38,7 @@ import {
   formatFileSize,
   resolveFileMime,
   type NormalizedMemoryNote,
+  type PendingApprovalItem,
   type RoomBoardTask,
 } from "./room-utils";
 
@@ -162,6 +164,7 @@ export interface RoomSnapshot {
   readReceipts: RoomReadReceipt[];
   threads: MessageThreadRecord[];
   elicitationAnswers: Record<string, ElicitationAnswerState>;
+  pendingMessages: PendingApprovalItem[];
 }
 
 async function fetchInitialEvents(orgId: string, roomId: string) {
@@ -191,6 +194,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     receiptRes,
     threadRes,
     elicRes,
+    pendingRes,
   ] = await Promise.all([
     getRoom(orgId, roomId),
     fetchInitialEvents(orgId, roomId),
@@ -214,6 +218,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     }>(`/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/elicitations`).catch(
       () => ({ elicitations: [] }),
     ),
+    listPendingMessages(orgId, roomId).catch(() => ({ items: [] })),
   ]);
 
   const hasLinkedRepos = (repoRes.repositories ?? []).some((r) => !r.installation_revoked);
@@ -247,6 +252,20 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     }
   }
 
+  const memberNameById = new Map(
+    (detail.members ?? []).map((m) => [m.employee_id, m.display_name]),
+  );
+  const pendingMessages: PendingApprovalItem[] = (pendingRes.items ?? [])
+    .filter((item) => !item.status || item.status === "pending")
+    .map((item) => ({
+      id: item.id,
+      seq: 0,
+      actor_id: item.employee_id,
+      actor_name: item.employee_name || memberNameById.get(item.employee_id) || item.employee_id,
+      body: item.body,
+      created_at: item.created_at,
+    }));
+
   return {
     detail,
     events: [...evRes.events].sort((a, b) => a.seq - b.seq),
@@ -261,6 +280,7 @@ export async function loadRoomSnapshot(orgId: string, roomId: string): Promise<R
     readReceipts: Array.isArray(receiptRes.items) ? receiptRes.items : [],
     threads: Array.isArray(threadRes.items) ? threadRes.items : [],
     elicitationAnswers,
+    pendingMessages,
   };
 }
 

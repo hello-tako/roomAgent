@@ -40,6 +40,7 @@ const W8DocsHubRoute = lazy(() => import("./landing/w8/W8DocsHubPage"));
 const W8StatusRoute = lazy(() => import("./landing/w8/W8StatusPage"));
 const W8ChangelogRoute = lazy(() => import("./landing/w8/W8ChangelogPage"));
 const PublicReplayRoute = lazy(() => import("./replay/RoomReplayPage"));
+const JoinRoute = lazy(() => import("./landing/JoinPage"));
 
 const page = (node: ReactNode) => <LandingLayout>{node}</LandingLayout>;
 
@@ -244,6 +245,14 @@ export default function LandingApp() {
         <Route path="/legal/privacy" element={<Navigate to="/privacy" replace />} />
         <Route path="/legal/terms" element={<Navigate to="/terms" replace />} />
         <Route path="/legal/refund" element={<Navigate to="/refund" replace />} />
+        <Route
+          path="/join"
+          element={page(
+            <Suspense fallback={null}>
+              <JoinRoute />
+            </Suspense>,
+          )}
+        />
         <Route
           path="/replay/:slug"
           element={

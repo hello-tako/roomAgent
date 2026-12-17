@@ -246,6 +246,12 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
       "fetch",
       vi.fn(async (input: string, init?: RequestInit) => {
         const path = new URL(input).pathname;
+        if (path === `/orgs/${ORG}/rooms/room_1/invites` && init?.method === "POST") {
+          return Response.json(
+            { error: { code: "FEATURE_DISABLED", message: "Disabled" } },
+            { status: 404 },
+          );
+        }
         if (path === `/orgs/${ORG}/employees` && init?.method === "POST") {
           issuedCount += 1;
           return Response.json({

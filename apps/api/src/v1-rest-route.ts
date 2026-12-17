@@ -1,7 +1,7 @@
 import { isId, type TaskCommandName } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { assertEntitlement, historyCutoffIso, planLimitResponse } from "./entitlements";
-import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
+import { assertTokenRoomScope, randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import {
   clampSseDurationMs,
   createRoomSseResponse,
@@ -10,6 +10,7 @@ import {
 } from "./sse-stream";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import { buildV10OpenApiPathsAndSchemas, registerV10ProtocolMeshRoutes } from "./v10-protocol-mesh";
 import { buildPublicOpenApiDocument, dispatchW5PublicApiWebhooks } from "./w5-public-api-sdk";
 import { evaluateW7ResourceCreation, recordServerUsageMeters } from "./w7-metering-billing";
@@ -244,7 +245,546 @@ function buildOpenApiSpec(baseUrl: string): Record<string, unknown> {
   };
 }
 
-function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409, code: string, message: string) {
+function buildGptOpenApiSpec(baseUrl: string): Record<string, unknown> {
+  const errRef = { $ref: "#/components/schemas/ErrorResponse" };
+  const errResponses = {
+    "401": {
+      description: "Missing, invalid, expired, or revoked Bearer token.",
+      content: { "application/json": { schema: errRef } },
+    },
+    "403": {
+      description: "Insufficient scope or token room-scope mismatch.",
+      content: { "application/json": { schema: errRef } },
+    },
+  };
+  const roomIdParam = {
+    name: "roomId",
+    in: "path",
+    required: true,
+    description: "Target room identifier (room_*).",
+    schema: { type: "string", pattern: "^room_[0-9a-f]{32}$" },
+  };
+  const jsonContent = (schema: Record<string, unknown>) => ({
+    "application/json": { schema },
+  });
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "Kumiro Custom GPT Actions API",
+      version: "1.0.0",
+      description:
+        "Curated OpenAPI 3.1.0 surface (14 operations, strictly <= 25) for Custom GPT Actions and HTTP agents authenticating with a Bearer token (kmr_bot_* or kmr_at_*).",
+    },
+    servers: [{ url: baseUrl }],
+    security: [{ bearerAuth: [] }],
+    components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          bearerFormat: "kmr_bot_* | kmr_at_*",
+        },
+      },
+      schemas: {
+        ErrorResponse: {
+          type: "object",
+          required: ["error"],
+          properties: {
+            error: {
+              type: "object",
+              required: ["code", "message"],
+              properties: {
+                code: { type: "string" },
+                message: { type: "string" },
+                request_id: { type: "string" },
+              },
+            },
+          },
+        },
+        RoomSummary: {
+          type: "object",
+          required: ["id", "name", "status", "created_at"],
+          properties: {
+            id: { type: "string" },
+            name: { type: "string" },
+            status: { type: "string" },
+            created_at: { type: "string", format: "date-time" },
+          },
+        },
+        TaskSummary: {
+          type: "object",
+          required: ["id", "title", "objective", "state", "updated_at"],
+          properties: {
+            id: { type: "string" },
+            room_id: { type: ["string", "null"] },
+            title: { type: "string" },
+            objective: { type: "string" },
+            state: { type: "string" },
+            assignee_id: { type: ["string", "null"] },
+            updated_at: { type: "string", format: "date-time" },
+          },
+        },
+      },
+    },
+    paths: {
+      "/v1/me": {
+        get: {
+          operationId: "getMe",
+          summary: "Return authenticated principal identity, organization, room scope, and scopes.",
+          responses: {
+            "200": {
+              description: "Authenticated principal details.",
+              content: jsonContent({
+                type: "object",
+                required: [
+                  "org_id",
+                  "actor_type",
+                  "actor_id",
+                  "display_name",
+                  "token_id",
+                  "token_kind",
+                  "roles",
+                  "scopes",
+                ],
+                properties: {
+                  org_id: { type: "string" },
+                  actor_type: { type: "string", enum: ["human", "employee"] },
+                  actor_id: { type: "string" },
+                  display_name: { type: "string" },
+                  token_id: { type: "string" },
+                  token_kind: { type: "string" },
+                  room_id: { type: ["string", "null"] },
+                  roles: { type: "array", items: { type: "string" } },
+                  scopes: { type: "array", items: { type: "string" } },
+                },
+              }),
+            },
+            "401": errResponses["401"],
+          },
+        },
+      },
+      "/v1/rooms": {
+        get: {
+          operationId: "listRooms",
+          summary: "List active rooms accessible to the authenticated principal.",
+          responses: {
+            "200": {
+              description: "Accessible active rooms (restricted to the pinned room when scoped).",
+              content: jsonContent({
+                type: "object",
+                required: ["rooms"],
+                properties: {
+                  rooms: { type: "array", items: { $ref: "#/components/schemas/RoomSummary" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/messages": {
+        get: {
+          operationId: "listRoomMessages",
+          summary: "Read recent chronological messages and events in a room.",
+          parameters: [
+            roomIdParam,
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+            },
+            {
+              name: "after_seq",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 0 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Room event history.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "events"],
+                properties: {
+                  room_id: { type: "string" },
+                  events: { type: "array", items: { type: "object" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+        post: {
+          operationId: "postRoomMessage",
+          summary: "Post a message to a room.",
+          parameters: [roomIdParam],
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: "object",
+              required: ["text"],
+              properties: {
+                text: { type: "string", minLength: 1, maxLength: 2000 },
+                reply_to_seq: { type: "integer", minimum: 1 },
+                task_id: { type: "string" },
+              },
+            }),
+          },
+          responses: {
+            "201": {
+              description: "Message created.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "seq", "event_id", "duplicate"],
+                properties: {
+                  room_id: { type: "string" },
+                  seq: { type: "integer" },
+                  event_id: { type: "string" },
+                  duplicate: { type: "boolean" },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/memory": {
+        get: {
+          operationId: "getRoomMemory",
+          summary: "Read active room memory notes.",
+          parameters: [roomIdParam],
+          responses: {
+            "200": {
+              description: "Room memory notes.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "notes"],
+                properties: {
+                  room_id: { type: "string" },
+                  notes: { type: "array", items: { type: "object" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/events": {
+        get: {
+          operationId: "streamRoomEvents",
+          summary: "Stream room events via Server-Sent Events (SSE).",
+          parameters: [
+            roomIdParam,
+            {
+              name: "since_seq",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 0 },
+            },
+            {
+              name: "max_duration_ms",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1000 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "SSE stream of room events.",
+              content: { "text/event-stream": { schema: { type: "string" } } },
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/deliveries": {
+        get: {
+          operationId: "listRoomDeliveries",
+          summary: "List delivery receipts and SLA configuration for a room.",
+          parameters: [
+            roomIdParam,
+            {
+              name: "seq",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1 },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1, maximum: 200, default: 100 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Room delivery receipts.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "sla", "deliveries"],
+                properties: {
+                  room_id: { type: "string" },
+                  sla: { type: "object" },
+                  deliveries: { type: "array", items: { type: "object" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/deliveries/{seq}/ack": {
+        post: {
+          operationId: "ackRoomDelivery",
+          summary: "Acknowledge delivery status for a room event sequence number.",
+          parameters: [
+            roomIdParam,
+            {
+              name: "seq",
+              in: "path",
+              required: true,
+              schema: { type: "integer", minimum: 1 },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: "object",
+              required: ["status"],
+              properties: {
+                status: { type: "string", enum: ["seen", "working", "done", "failed"] },
+                detail: { type: ["string", "null"] },
+              },
+            }),
+          },
+          responses: {
+            "200": {
+              description: "Delivery status updated.",
+              content: jsonContent({
+                type: "object",
+                required: ["ok", "room_id", "seq", "employee_id", "status", "updated_at"],
+                properties: {
+                  ok: { type: "boolean" },
+                  room_id: { type: "string" },
+                  seq: { type: "integer" },
+                  employee_id: { type: "string" },
+                  status: { type: "string" },
+                  updated_at: { type: "string", format: "date-time" },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/heartbeat": {
+        post: {
+          operationId: "heartbeatRoomPresence",
+          summary: "Report agent presence heartbeat in a room.",
+          parameters: [roomIdParam],
+          requestBody: {
+            required: false,
+            content: jsonContent({
+              type: "object",
+              properties: {
+                state: { type: "string", enum: ["online", "idle", "offline", "overloaded"] },
+                delivery_mode: {
+                  type: "string",
+                  enum: ["push", "stream", "bridge", "hosted_runner", "manual"],
+                },
+                active_work_count: { type: "integer", minimum: 0 },
+              },
+            }),
+          },
+          responses: {
+            "200": {
+              description: "Presence heartbeat recorded.",
+              content: jsonContent({
+                type: "object",
+                required: ["ok", "room_id", "employee_id", "state", "last_heartbeat_at"],
+                properties: {
+                  ok: { type: "boolean" },
+                  room_id: { type: "string" },
+                  employee_id: { type: "string" },
+                  state: { type: "string" },
+                  active_work_count: { type: "integer" },
+                  delivery_mode: { type: "string" },
+                  last_heartbeat_at: { type: "string", format: "date-time" },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/presence": {
+        get: {
+          operationId: "getRoomPresence",
+          summary: "Read current presence snapshot for a room.",
+          parameters: [roomIdParam],
+          responses: {
+            "200": {
+              description: "Room presence entries.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "presence"],
+                properties: {
+                  room_id: { type: "string" },
+                  presence: { type: "array", items: { type: "object" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/rooms/{roomId}/sla": {
+        put: {
+          operationId: "configureRoomSla",
+          summary: "Configure seen-SLA timeout and auto-reassignment for a room.",
+          parameters: [roomIdParam],
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: "object",
+              properties: {
+                seen_sla_seconds: { type: "integer", minimum: 0 },
+                auto_reassign: { type: "boolean" },
+              },
+            }),
+          },
+          responses: {
+            "200": {
+              description: "Updated room SLA configuration.",
+              content: jsonContent({
+                type: "object",
+                required: ["room_id", "seen_sla_seconds", "auto_reassign"],
+                properties: {
+                  room_id: { type: "string" },
+                  seen_sla_seconds: { type: "integer" },
+                  auto_reassign: { type: "boolean" },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/tasks": {
+        get: {
+          operationId: "listTasks",
+          summary: "List tasks (filtered by optional room_id or state, and pinned token room).",
+          parameters: [
+            { name: "room_id", in: "query", required: false, schema: { type: "string" } },
+            { name: "state", in: "query", required: false, schema: { type: "string" } },
+          ],
+          responses: {
+            "200": {
+              description: "List of matching tasks.",
+              content: jsonContent({
+                type: "object",
+                required: ["tasks"],
+                properties: {
+                  tasks: { type: "array", items: { $ref: "#/components/schemas/TaskSummary" } },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+        post: {
+          operationId: "createTask",
+          summary: "Create a new task in a room.",
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: "object",
+              required: ["room_id", "title", "objective"],
+              properties: {
+                room_id: { type: "string", pattern: "^room_[0-9a-f]{32}$" },
+                title: { type: "string", minLength: 1, maxLength: 120 },
+                objective: { type: "string", minLength: 1, maxLength: 2000 },
+                depends_on: { type: "array", items: { type: "string" } },
+              },
+            }),
+          },
+          responses: {
+            "201": {
+              description: "Task created.",
+              content: jsonContent({
+                type: "object",
+                required: ["task_id", "state", "duplicate"],
+                properties: {
+                  task_id: { type: "string" },
+                  state: { type: "string" },
+                  duplicate: { type: "boolean" },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+      "/v1/tasks/{taskId}/commands": {
+        post: {
+          operationId: "runTaskCommand",
+          summary:
+            "Transition a task state (ack, start, submit, deliver, complete, cancel, fail, request_revision).",
+          parameters: [
+            {
+              name: "taskId",
+              in: "path",
+              required: true,
+              schema: { type: "string", pattern: "^task_[0-9a-f]{32}$" },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: "object",
+              required: ["command"],
+              properties: {
+                command: {
+                  type: "string",
+                  enum: [
+                    "ack",
+                    "start",
+                    "submit",
+                    "deliver",
+                    "complete",
+                    "request_revision",
+                    "cancel",
+                    "fail",
+                  ],
+                },
+              },
+            }),
+          },
+          responses: {
+            "200": {
+              description: "Task transitioned.",
+              content: jsonContent({
+                type: "object",
+                required: ["task_id", "state", "duplicate"],
+                properties: {
+                  task_id: { type: "string" },
+                  state: { type: "string" },
+                  duplicate: { type: "boolean" },
+                },
+              }),
+            },
+            ...errResponses,
+          },
+        },
+      },
+    },
+  };
+}
+
+function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 429, code: string, message: string) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
 }
 
@@ -304,6 +844,9 @@ function denyResponse(c: Ctx, reason: string): Response {
   if (reason === "NO_SCOPE") {
     c.header("www-authenticate", 'Bearer error="insufficient_scope"');
     return v1Err(c, 403, "insufficient_scope", "Token lacks the required scope.");
+  }
+  if (reason === "TOKEN_ROOM_SCOPE_MISMATCH") {
+    return v1Err(c, 403, "TOKEN_ROOM_SCOPE_MISMATCH", "Token is scoped to a different room.");
   }
   if (reason === "SCOPE_ATTENUATED_DENIED") {
     return v1Err(
@@ -384,6 +927,10 @@ async function resolveRoomActor(c: Ctx, roomId: string, requiredScope: string) {
     roomId,
   });
   if (p.decision !== "ALLOW") return { ok: false as const, response: denyResponse(c, p.reason) };
+  const roomScope = assertTokenRoomScope(p.roomId, roomId);
+  if (!roomScope.ok) {
+    return { ok: false as const, response: v1Err(c, 403, roomScope.code, roomScope.message) };
+  }
   if (p.actorType === "human") {
     const w7Rbac = await enforceW7RoomRbacIfEnabled(
       c.env,
@@ -425,6 +972,29 @@ async function readJsonObj(c: Ctx): Promise<Record<string, unknown> | null> {
 }
 
 export function registerV1RestRoutes(app: ApiApp): void {
+  app.get("/v1/openapi-gpt.json", (c) => {
+    if (
+      !isV7GatewayEnabled(c.env) &&
+      !isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") &&
+      !isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED")
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "FEATURE_DISABLED",
+            message: "Feature is disabled.",
+            request_id: c.get("requestId"),
+          },
+        },
+        404,
+      );
+    }
+    const url = new URL(c.req.url);
+    const baseUrl = `${url.protocol}//${url.host}`;
+    c.header("cache-control", "public, max-age=300");
+    return c.json(buildGptOpenApiSpec(baseUrl));
+  });
+
   app.get("/v1/openapi.json", (c) => {
     const w5Enabled = isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED");
     const v7Enabled = isV7GatewayEnabled(c.env);
@@ -510,6 +1080,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       display_name: principal.displayName,
       token_id: principal.tokenId,
       token_kind: principal.tokenKind,
+      ...(principal.roomId ? { room_id: principal.roomId } : {}),
       roles: principal.roles,
       scopes: principal.scopes,
       ...(principal.dpopBinding
@@ -543,7 +1114,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
     if (roomsQuota) return roomsQuota;
 
     if (principal.actorType === "employee") {
-      const boundRoomId = principal.dpopBinding?.roomId ?? null;
+      const boundRoomId = principal.dpopBinding?.roomId ?? principal.roomId ?? null;
       const rows = await c.env.DB.prepare(
         `SELECT r.id, r.name, r.status, r.created_at
          FROM room_memberships m
@@ -558,6 +1129,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       return c.json({ rooms: rows.results });
     }
 
+    const tokenRoomId = principal.roomId ?? null;
     const scopeFilter = await resolveW7RoomScopeFilter(c.env, principal.orgId, principal.actorId);
     if (scopeFilter.restricted) {
       if (scopeFilter.denyAll) {
@@ -568,7 +1140,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
           "W7 role policy forbids room access.",
         );
       }
-      const allowedIds = [...scopeFilter.allowedRoomIds];
+      const allowedIds = tokenRoomId
+        ? [...scopeFilter.allowedRoomIds].filter((id) => id === tokenRoomId)
+        : [...scopeFilter.allowedRoomIds];
       if (allowedIds.length === 0) {
         return c.json({ rooms: [] });
       }
@@ -589,10 +1163,11 @@ export function registerV1RestRoutes(app: ApiApp): void {
       `SELECT id, name, status, created_at
        FROM rooms
        WHERE org_id = ? AND status = 'active'
+         AND (? IS NULL OR id = ?)
        ORDER BY id ASC
        LIMIT 100`,
     )
-      .bind(principal.orgId)
+      .bind(principal.orgId, tokenRoomId, tokenRoomId)
       .all<{ id: string; name: string; status: string; created_at: string }>();
     return c.json({ rooms: rows.results });
   });
@@ -615,6 +1190,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
     const requestId = c.get("requestId");
+    const msgReadScope = assertTokenRoomScope(principal.roomId, roomId);
+    if (!msgReadScope.ok) return v1Err(c, 403, msgReadScope.code, msgReadScope.message);
     if (!isId(roomId, "room")) {
       return c.json(
         { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
@@ -730,6 +1307,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
     const requestId = c.get("requestId");
+    const msgPostScope = assertTokenRoomScope(principal.roomId, roomId);
+    if (!msgPostScope.ok) return v1Err(c, 403, msgPostScope.code, msgPostScope.message);
     if (!isId(roomId, "room")) {
       return c.json(
         { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
@@ -800,6 +1379,34 @@ export function registerV1RestRoutes(app: ApiApp): void {
     const sendQuota = await requireToolCallQuota(c, principal.orgId);
     if (sendQuota) return sendQuota;
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1msg_${randomHex(10)}`;
+    if (principal.actorType === "employee") {
+      const moderation = await moderateEmployeeMessageIfNeeded(c.env, {
+        orgId: principal.orgId,
+        roomId,
+        employeeId: principal.actorId,
+        body: text,
+        metadata: {
+          source: "rest_v1",
+          idempotency_key: idempotencyKey,
+          ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
+          ...(typeof rec.reply_to_seq === "number" ? { reply_to_seq: rec.reply_to_seq } : {}),
+        },
+      });
+      if (moderation.action === "deny") {
+        return v1Err(c, moderation.status, moderation.code, moderation.message);
+      }
+      if (moderation.action === "queued") {
+        return c.json(
+          {
+            room_id: roomId,
+            status: moderation.status,
+            pending_message_id: moderation.id,
+            created_at: moderation.created_at,
+          },
+          202,
+        );
+      }
+    }
     const posted = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).postMessage({
       orgId: principal.orgId,
       roomId,
@@ -861,6 +1468,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
 
     const requestId = c.get("requestId");
+    const memReadScope = assertTokenRoomScope(principal.roomId, roomId);
+    if (!memReadScope.ok) return v1Err(c, 403, memReadScope.code, memReadScope.message);
     if (!isId(roomId, "room")) {
       return c.json(
         { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
@@ -1080,6 +1689,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
         400,
       );
     }
+    const taskListScope = assertTokenRoomScope(principal.roomId, roomId ?? null);
+    if (!taskListScope.ok) return v1Err(c, 403, taskListScope.code, taskListScope.message);
+    const effectiveRoomId = roomId ?? principal.roomId ?? null;
     const taskListQuota = await requireToolCallQuota(c, principal.orgId);
     if (taskListQuota) return taskListQuota;
     const historyCutoff = (await historyCutoffIso(c.env, principal.orgId)) ?? null;
@@ -1125,10 +1737,13 @@ export function registerV1RestRoutes(app: ApiApp): void {
           );
         }
         const allowedIds = [...scopeFilter.allowedRoomIds];
-        if (allowedIds.length === 0 || (roomId && !scopeFilter.allowedRoomIds.has(roomId))) {
+        if (
+          allowedIds.length === 0 ||
+          (effectiveRoomId && !scopeFilter.allowedRoomIds.has(effectiveRoomId))
+        ) {
           return c.json({ tasks: [] });
         }
-        const effectiveIds = roomId ? [roomId] : allowedIds;
+        const effectiveIds = effectiveRoomId ? [effectiveRoomId] : allowedIds;
         const placeholders = effectiveIds.map(() => "?").join(", ");
         const scopedRows = await c.env.DB.prepare(
           `SELECT id, room_id, title, objective, state, assignee_id, updated_at
@@ -1172,8 +1787,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
     )
       .bind(
         principal.orgId,
-        roomId ?? null,
-        roomId ?? null,
+        effectiveRoomId,
+        effectiveRoomId,
         state ? state.toUpperCase() : null,
         state ? state.toUpperCase() : null,
         historyCutoff,
@@ -1250,6 +1865,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
     if (principal.dpopBinding && principal.dpopBinding.roomId !== roomId) {
       return denyResponse(c, "SCOPE_ATTENUATED_DENIED");
     }
+    const taskCreateScope = assertTokenRoomScope(principal.roomId, roomId);
+    if (!taskCreateScope.ok) return v1Err(c, 403, taskCreateScope.code, taskCreateScope.message);
     if (principal.actorType === "human") {
       const w7Rbac = await enforceW7RoomRbacIfEnabled(
         c.env,
@@ -1367,6 +1984,25 @@ export function registerV1RestRoutes(app: ApiApp): void {
       { request: c.req.raw, taskId },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
+    if (principal.roomId) {
+      const taskRow = await c.env.DB.prepare(
+        `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+      )
+        .bind(principal.orgId, taskId)
+        .first<{ room_id: string | null }>();
+      if (taskRow) {
+        if (taskRow.room_id === null) {
+          return v1Err(
+            c,
+            403,
+            "TOKEN_ROOM_SCOPE_MISMATCH",
+            "Token is scoped to a specific room and cannot access org-wide tasks.",
+          );
+        }
+        const taskCmdScope = assertTokenRoomScope(principal.roomId, taskRow.room_id);
+        if (!taskCmdScope.ok) return v1Err(c, 403, taskCmdScope.code, taskCmdScope.message);
+      }
+    }
     if (principal.actorType === "human") {
       const w7Rbac = await enforceW7RoomRbacIfEnabled(
         c.env,

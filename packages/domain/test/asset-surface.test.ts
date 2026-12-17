@@ -112,6 +112,7 @@ describe("native asset Workers", () => {
     const landing = assetSurface("landing");
     const validRoutes = [
       "/",
+      "/join",
       "/pricing",
       "/docs",
       "/docs/getting-started",

@@ -27,6 +27,7 @@ import {
   AgentInput,
   ByokFields,
   ConnectAgentDetail,
+  issueAgentConnection,
   renderOverlay,
   toneBoxStyle,
   useEscapeClose,
@@ -256,41 +257,42 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
     const base = { employeeId: cur?.employeeId, displayName, roomId: effRoomId };
     setConns((p) => ({ ...p, [entry.id]: { ...base, status: "issuing" } }));
     try {
-      const res = await api.issueRoomAgentInvite(orgId, {
-        existingId: cur?.employeeId,
+      const { state, provisioned } = await issueAgentConnection({
+        orgId,
+        entry,
         displayName,
+        harkMode,
         roomId: effRoomId,
-        metadata: {
-          agent_kind: entry.agentKind,
-          client_kind: entry.id === "hark" ? `hark_${harkMode}` : entry.clientKind,
-          template_id: entry.templateId,
-          avatar_key: entry.iconId,
-        },
+        existingId: cur?.employeeId,
       });
-      provisionedAnyRef.current = true;
-      setConns((p) => ({
-        ...p,
-        [entry.id]: {
-          status: "waiting",
-          employeeId: res.employeeId,
-          displayName,
-          joinCode: res.code,
-          roomId: effRoomId,
-        },
-      }));
+      if (provisioned) provisionedAnyRef.current = true;
+      setConns((p) => ({ ...p, [entry.id]: state }));
     } catch (err) {
       const off = isFeatureDisabledError(err);
       setConns((p) => ({
         ...p,
         [entry.id]: off
           ? { ...base, status: "unavailable" }
-          : {
-              ...base,
-              status: "error",
-              errorMessage: errorText(err, L("errIssueInvite")),
-            },
+          : { ...base, status: "error", errorMessage: errorText(err, L("errIssueInvite")) },
       }));
     }
+  };
+
+  const handlePairApproved = (
+    entry: AgentCatalogEntry,
+    agent: { employee_id: string; display_name: string },
+  ) => {
+    provisionedAnyRef.current = true;
+    setConns((p) => ({
+      ...p,
+      [entry.id]: {
+        ...p[entry.id],
+        status: "connected",
+        employeeId: agent.employee_id,
+        displayName: agent.display_name || p[entry.id]?.displayName || entry.name,
+        roomId: p[entry.id]?.roomId ?? effRoomId,
+      },
+    }));
   };
 
   const saveByok = async (e: FormEvent) => {
@@ -359,6 +361,7 @@ export function UniversalConnectAgentModal(props: UniversalConnectAgentModalProp
         setSelectedId(null);
       }}
       onIssueInvite={(entry, name) => void issueInvite(entry, name)}
+      onPairApproved={handlePairApproved}
     />
   ) : tab === "personal" ? (
     <div className="space-y-4">

@@ -2,6 +2,7 @@ import { AlertBanner } from "@ai-company/ui/AlertBanner";
 import { Mail, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import type { FormEvent } from "react";
 import type * as api from "../../api/agents";
+import type { PushSignatureFormat, PushTargetKindV11 } from "../../api/v11";
 import type { Locale } from "../../shared/i18n";
 import { Badge } from "../../shared/ui";
 import { AGENT_UI as C } from "./agent-catalog";
@@ -9,8 +10,9 @@ import { AgentSelect } from "./agent-primitives";
 import { deleteTargetAria, drawerText, pushKindLabel, type DrawerCopyKey } from "./drawer-copy";
 
 export interface PushFormState {
-  kind: api.PushTargetKind;
+  kind: PushTargetKindV11;
   url: string;
+  signatureFormat: PushSignatureFormat;
   secret: string | null;
   copied: boolean;
 }
@@ -90,8 +92,14 @@ export function DrawerPushPanel(p: {
   const { locale, pf, targets, busy, onChange, onSubmit, onCopySecret, onRequestDelete } = p;
   const pushOpts: Array<readonly [string, string]> = [
     ["webhook", d(locale, "pushWebhook")],
+    ["standard_webhooks", d(locale, "pushStandardWebhooks")],
+    ["mcp_event", d(locale, "pushMcpEvent")],
     ["a2a_push", d(locale, "pushA2a")],
     ["bot_api", d(locale, "pushBotApi")],
+  ];
+  const sigOpts: Array<readonly [string, string]> = [
+    ["kumiro_v1", d(locale, "sigKumiroV1")],
+    ["standard_webhooks", d(locale, "sigStandardWebhooks")],
   ];
   return (
     <div className="space-y-3">
@@ -100,7 +108,16 @@ export function DrawerPushPanel(p: {
           <AgentSelect
             aria={d(locale, "targetKindAria")}
             value={pf.kind}
-            onVal={(v) => onChange({ ...pf, kind: v as api.PushTargetKind })}
+            onVal={(v) => {
+              const nextKind = v as PushTargetKindV11;
+              onChange({
+                ...pf,
+                kind: nextKind,
+                ...(nextKind === "standard_webhooks" || nextKind === "mcp_event"
+                  ? { signatureFormat: "standard_webhooks" }
+                  : {}),
+              });
+            }}
             opts={pushOpts}
             cls={`${C.field} mt-0`}
           />
@@ -113,6 +130,14 @@ export function DrawerPushPanel(p: {
             className={`${C.field} mt-0 sm:col-span-2`}
           />
         </div>
+        <AgentSelect
+          id="dr-push-sig-format"
+          label={d(locale, "sigFormatLabel")}
+          aria={d(locale, "sigFormatAria")}
+          value={pf.signatureFormat}
+          onVal={(v) => onChange({ ...pf, signatureFormat: v as PushSignatureFormat })}
+          opts={sigOpts}
+        />
         <button type="submit" disabled={busy} className={C.btnPri}>
           {d(locale, "addPushTarget")}
         </button>
@@ -133,8 +158,14 @@ export function DrawerPushPanel(p: {
         targets.map((t) => (
           <div key={t.id} className={C.row}>
             <div className="min-w-0">
-              <div className="font-semibold text-[var(--k-text)]">
-                {pushKindLabel(locale, t.kind)}
+              <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--k-text)]">
+                <span>{pushKindLabel(locale, t.kind)}</span>
+                {"signature_format" in t &&
+                  typeof (t as { signature_format?: unknown }).signature_format === "string" && (
+                    <Badge tone="neutral">
+                      {(t as { signature_format: string }).signature_format}
+                    </Badge>
+                  )}
               </div>
               <div className="truncate font-mono text-[11px] text-[var(--k-text-muted)]">
                 {t.url}

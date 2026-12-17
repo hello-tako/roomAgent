@@ -4,6 +4,7 @@ import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principa
 import { MAX_PUSH_ATTEMPTS } from "./push-queue";
 import { roomAccess, type ApiApp, type RoomActor } from "./room-access";
 import { isV7GatewayEnabled } from "./v7-flag";
+import { enqueueMcpEventDeliveries } from "./v11-mcp-events";
 import { verifyAndRedeemWebAuthnStepUpIfRequired } from "./v9-webauthn-stepup";
 import { enforceW7RoomRbacIfEnabled } from "./w7-team-enterprise-growth";
 
@@ -69,7 +70,7 @@ async function authorizeRoomActionDetailed(
          SELECT 1 FROM room_roles a JOIN organization_human_memberships m
            ON m.org_id=a.org_id AND m.user_id=a.actor_id AND m.status='active'
          WHERE a.org_id=o.id AND a.room_id=room_approvals.room_id AND a.role='approver'
-           AND a.actor_id=room_approvals.decided_by))) RETURNING status,decided_by`,
+           AND a.actor_id=room_approvals.decided_by))) RETURNING id,status,decided_by`,
   ).bind(
     crypto.randomUUID(),
     actorId,
@@ -89,7 +90,11 @@ async function authorizeRoomActionDetailed(
     cutoff(),
   );
   // Free the open-key constraint on expiry. Activity retains the old request and decisions.
-  const [, result] = await env.DB.batch<{ status: string; decided_by: string | null }>([
+  const [, result] = await env.DB.batch<{
+    id: string;
+    status: string;
+    decided_by: string | null;
+  }>([
     env.DB.prepare(
       `DELETE FROM room_approvals WHERE org_id=? AND room_id=? AND actor_id=?
       AND action=? AND target=? AND job_hash=? AND status IN ('pending','approved') AND created_at<=?`,
@@ -99,6 +104,21 @@ async function authorizeRoomActionDetailed(
   const consumedRow = result?.results[0];
   if (consumedRow?.status === "consumed") {
     return { consumed: true, decidedBy: consumedRow.decided_by ?? null };
+  }
+  if (consumedRow?.status === "pending") {
+    await enqueueMcpEventDeliveries(env, {
+      orgId,
+      roomId,
+      eventId: consumedRow.id,
+      eventType: "approval.requested",
+      payload: {
+        approval_id: consumedRow.id,
+        room_id: roomId,
+        action,
+        target,
+        actor_id: actorId,
+      },
+    }).catch(() => 0);
   }
   return { consumed: false, decidedBy: null };
 }

@@ -65,6 +65,9 @@ interface RoomEnv {
   V7_GATEWAY_ENABLED?: string;
   V9_STREAMING_ENABLED?: string;
   V11_KNOCK_PAIR_ENABLED?: string;
+  V11_MCP_2_CIMD_ENABLED?: string;
+  W7_TEAM_RBAC_V2_ENABLED?: string;
+  ENV?: string;
 }
 
 type RoomActorType = "human" | "employee";
@@ -1607,6 +1610,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
       if (this.isAgentMuted(command.actorId)) {
         return { ...deny("AGENT_MUTED", this.seq()), event: null, duplicate: false };
       }
+      if (this.env.DB) {
+        const modRow = await this.env.DB.prepare(
+          `SELECT moderation_mode FROM employees WHERE org_id = ? AND id = ? LIMIT 1`,
+        )
+          .bind(command.orgId, command.actorId)
+          .first<{ moderation_mode: string | null }>();
+        if (modRow?.moderation_mode === "read_only") {
+          return { ...deny("AGENT_READ_ONLY", this.seq()), event: null, duplicate: false };
+        }
+      }
       const rateLimit = this.checkAgentRateLimit(command.actorId, nowMs);
       if (rateLimit.limited) {
         return {
@@ -1706,7 +1719,28 @@ export class RoomDO extends DurableObject<RoomEnv> {
           command.actorType,
           command.actorId,
           typeof published.event.data.body === "string" ? published.event.data.body : "",
-          { allowAgentWakes },
+          { allowAgentWakes, mentionTargets: mentionsJson !== null ? targets : [] },
+        );
+      } else if (
+        this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
+        this.env.V11_MCP_2_CIMD_ENABLED === "true" ||
+        this.env.V11_KNOCK_PAIR_ENABLED === "1" ||
+        this.env.V11_KNOCK_PAIR_ENABLED === "true"
+      ) {
+        await this.enqueueAgentWakes(
+          command.orgId,
+          command.roomId,
+          [],
+          published.event.seq,
+          published.event.event_id,
+          command.actorType,
+          command.actorId,
+          typeof published.event.data.body === "string" ? published.event.data.body : "",
+          {
+            allowAgentWakes,
+            includeBridges: false,
+            mentionTargets: mentionsJson !== null ? targets : [],
+          },
         );
       }
       this.ctx.waitUntil(
@@ -4370,18 +4404,26 @@ export class RoomDO extends DurableObject<RoomEnv> {
       includeBridges?: boolean;
       threadId?: string | null;
       triggerMessageId?: string | null;
+      includeMcpEvents?: boolean;
+      mentionTargets?: readonly string[];
     },
   ): Promise<void> {
-    if (
-      !this.env.AGENT_DELIVERY ||
-      (this.env.V7_GATEWAY_ENABLED !== "1" && this.env.V7_GATEWAY_ENABLED !== "true")
-    ) {
+    const v7Enabled = this.env.V7_GATEWAY_ENABLED === "1" || this.env.V7_GATEWAY_ENABLED === "true";
+    const mcpEventsEnabled =
+      v7Enabled ||
+      this.env.V11_MCP_2_CIMD_ENABLED === "1" ||
+      this.env.V11_MCP_2_CIMD_ENABLED === "true" ||
+      this.env.V11_KNOCK_PAIR_ENABLED === "1" ||
+      this.env.V11_KNOCK_PAIR_ENABLED === "true";
+    if (!this.env.AGENT_DELIVERY || (!v7Enabled && !mcpEventsEnabled)) {
       return;
     }
     try {
-      const wantBridges = options?.includeBridges !== false && body.trim().length > 0;
-      const wantWakes = options?.allowAgentWakes !== false && targets.length > 0;
-      if (!wantBridges && !wantWakes) {
+      const wantBridges = v7Enabled && options?.includeBridges !== false && body.trim().length > 0;
+      const wantWakes = v7Enabled && options?.allowAgentWakes !== false && targets.length > 0;
+      const wantMcpEvents =
+        mcpEventsEnabled && options?.includeMcpEvents !== false && Boolean(this.env.DB);
+      if (!wantBridges && !wantWakes && !wantMcpEvents) {
         return;
       }
 
@@ -4498,6 +4540,116 @@ export class RoomDO extends DurableObject<RoomEnv> {
           ...(options?.threadId ? { thread_id: options.threadId } : {}),
           ...(options?.triggerMessageId ? { trigger_message_id: options.triggerMessageId } : {}),
         });
+      }
+
+      if (wantMcpEvents) {
+        const mcpSubsRes = await this.env.DB.prepare(
+          `SELECT s.id, s.employee_id, s.events_json
+           FROM v11_mcp_event_subscriptions s
+           JOIN employees e
+             ON e.org_id = s.org_id AND e.id = s.employee_id
+            AND e.status = 'active' AND e.display_name != '[deleted]'
+           JOIN room_memberships m
+             ON m.org_id = s.org_id AND m.room_id = s.room_id AND m.employee_id = s.employee_id
+            AND m.status = 'active'
+           WHERE s.org_id = ? AND s.room_id = ? AND s.status = 'active' AND s.refresh_before > ?
+           ORDER BY s.created_at ASC
+           LIMIT 200`,
+        )
+          .bind(orgId, roomId, new Date().toISOString())
+          .all<{ id: string; employee_id: string; events_json: string }>()
+          .catch(() => ({
+            results: [] as Array<{ id: string; employee_id: string; events_json: string }>,
+          }));
+        const mcpSubs = mcpSubsRes.results ?? [];
+        if (mcpSubs.length > 0) {
+          let isSpeculative = false;
+          try {
+            const specRow = await this.env.DB.prepare(
+              `WITH RECURSIVE branch_chain(room_id, parent_room_id, branch_mode, status, depth) AS (
+                 SELECT b.branch_room_id, b.parent_room_id, b.branch_mode, b.status, 0 AS depth
+                 FROM v10_room_branches b
+                 WHERE b.org_id = ? AND b.branch_room_id = ?
+                 UNION ALL
+                 SELECT b.branch_room_id, b.parent_room_id, b.branch_mode, b.status, c.depth + 1
+                 FROM v10_room_branches b
+                 JOIN branch_chain c ON b.branch_room_id = c.parent_room_id
+                 WHERE b.org_id = ? AND c.depth < 16
+               )
+               SELECT 1 AS ok FROM branch_chain
+               WHERE branch_mode = 'speculative' AND status = 'active'
+               LIMIT 1`,
+            )
+              .bind(orgId, roomId, orgId)
+              .first<{ ok: number }>();
+            isSpeculative = specRow?.ok === 1;
+          } catch (err) {
+            isSpeculative = !/no such table/i.test(String(err));
+          }
+          if (!isSpeculative) {
+            const allowMcpWakes = options?.allowAgentWakes !== false;
+            const mentionSet = new Set(options?.mentionTargets ?? []);
+            const payloadJson = JSON.stringify({
+              room_id: roomId,
+              seq,
+              event_id: eventId,
+              actor_type: actorType,
+              actor_id: actorId,
+              body: body.slice(0, 1500),
+              ...(options?.threadId ? { thread_id: options.threadId } : {}),
+            });
+            let mcpQueued = 0;
+            for (const sub of mcpSubs) {
+              if (mcpQueued >= 50) break;
+              if (actorType === "employee" && sub.employee_id === actorId) continue;
+              let subscribed: string[] = [];
+              try {
+                const parsed: unknown = JSON.parse(sub.events_json);
+                if (Array.isArray(parsed)) {
+                  subscribed = parsed.filter((item): item is string => typeof item === "string");
+                }
+              } catch {
+                subscribed = [];
+              }
+              if (
+                allowMcpWakes &&
+                mentionSet.has(sub.employee_id) &&
+                subscribed.includes("room.message.mentioned")
+              ) {
+                jobs.push({
+                  kind: "v11_mcp_event_delivery",
+                  org_id: orgId,
+                  room_id: roomId,
+                  employee_id: sub.employee_id,
+                  subscription_id: sub.id,
+                  event_id: eventId,
+                  event_type: "room.message.mentioned",
+                  payload_json: payloadJson,
+                  attempt: 1,
+                });
+                mcpQueued += 1;
+              }
+              if (
+                mcpQueued < 50 &&
+                !options?.threadId &&
+                subscribed.includes("room.message.created")
+              ) {
+                jobs.push({
+                  kind: "v11_mcp_event_delivery",
+                  org_id: orgId,
+                  room_id: roomId,
+                  employee_id: sub.employee_id,
+                  subscription_id: sub.id,
+                  event_id: eventId,
+                  event_type: "room.message.created",
+                  payload_json: payloadJson,
+                  attempt: 1,
+                });
+                mcpQueued += 1;
+              }
+            }
+          }
+        }
       }
 
       if (jobs.length === 0) return;
@@ -4934,6 +5086,185 @@ export class RoomDO extends DurableObject<RoomEnv> {
       data: input.data,
     });
     return { ok: true };
+  }
+
+  /**
+   * Sends an ephemeral (non-sequenced, unpersisted) event strictly to authenticated human sockets
+   * belonging to active org owners/admins or room owners/approvers (never to employee sockets).
+   */
+  async broadcastManagerEvent(input: {
+    orgId: string;
+    roomId: string;
+    type: string;
+    data: Record<string, unknown>;
+  }): Promise<{ delivered: number }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { delivered: 0 };
+    }
+    if (typeof input.type !== "string" || input.type.length < 1 || input.type.length > 80) {
+      return { delivered: 0 };
+    }
+    const now = Date.now();
+    const candidates: Array<{ socket: WebSocket; userId: string }> = [];
+    const distinctUsers = new Set<string>();
+    for (const socket of this.ctx.getWebSockets()) {
+      const human = readHumanAttachment(socket);
+      if (!human || socket.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      if (human.expiresAt !== undefined && human.expiresAt <= now) {
+        this.send(
+          socket,
+          envelope("session.revoked", createId("evt"), this.seq(), { reason: "SESSION_EXPIRED" }),
+        );
+        try {
+          socket.close(4001, "session.expired");
+        } catch {
+          // Ignore close failure on dead socket.
+        }
+        continue;
+      }
+      candidates.push({ socket, userId: human.userId });
+      distinctUsers.add(human.userId);
+    }
+    if (distinctUsers.size === 0 || !this.env.DB) {
+      return { delivered: 0 };
+    }
+
+    const orgRow = await this.env.DB.prepare(
+      `SELECT created_by_user_id, status FROM organizations WHERE id = ? LIMIT 1`,
+    )
+      .bind(input.orgId)
+      .first<{ created_by_user_id: string; status: string }>();
+    if (!orgRow || orgRow.status !== "active") {
+      return { delivered: 0 };
+    }
+
+    const userIds = [...distinctUsers];
+    const memberships = new Map<string, { role: string; status: string }>();
+    const roomManagers = new Set<string>();
+    const w7Enabled = this.env.W7_TEAM_RBAC_V2_ENABLED === "1";
+    const w7Roles = new Map<string, string>();
+    const chunkSize = 80;
+
+    for (let i = 0; i < userIds.length; i += chunkSize) {
+      const chunk = userIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const [memberRes, roomRoleRes, w7Res] = await Promise.all([
+        this.env.DB.prepare(
+          `SELECT user_id, role, status
+           FROM organization_human_memberships
+           WHERE org_id = ? AND user_id IN (${placeholders})`,
+        )
+          .bind(input.orgId, ...chunk)
+          .all<{ user_id: string; role: string; status: string }>(),
+        this.env.DB.prepare(
+          `SELECT actor_id
+           FROM room_roles
+           WHERE org_id = ? AND room_id = ? AND actor_type = 'human'
+             AND role IN ('owner', 'approver') AND actor_id IN (${placeholders})`,
+        )
+          .bind(input.orgId, input.roomId, ...chunk)
+          .all<{ actor_id: string }>(),
+        w7Enabled
+          ? this.env.DB.prepare(
+              `SELECT user_id, role
+               FROM w7_org_role_bindings
+               WHERE org_id = ? AND status = 'active' AND user_id IN (${placeholders})
+               ORDER BY updated_at DESC, id ASC`,
+            )
+              .bind(input.orgId, ...chunk)
+              .all<{ user_id: string; role: string }>()
+          : Promise.resolve({ results: [] as Array<{ user_id: string; role: string }> }),
+      ]);
+      for (const row of memberRes.results ?? []) {
+        memberships.set(row.user_id, { role: row.role, status: row.status });
+      }
+      for (const row of roomRoleRes.results ?? []) {
+        roomManagers.add(row.actor_id);
+      }
+      for (const row of w7Res.results ?? []) {
+        if (!w7Roles.has(row.user_id)) {
+          w7Roles.set(row.user_id, row.role);
+        }
+      }
+    }
+
+    const managerIds = new Set<string>();
+    for (const userId of userIds) {
+      const membership = memberships.get(userId);
+      if (membership && membership.status !== "active") {
+        continue;
+      }
+      const isPrimaryOwner = orgRow.created_by_user_id === userId;
+      const isActiveMember = isPrimaryOwner || membership?.status === "active";
+      if (!isActiveMember) {
+        continue;
+      }
+      const legacyOrgAdmin =
+        isPrimaryOwner ||
+        (membership?.status === "active" &&
+          (membership.role === "owner" || membership.role === "admin"));
+      const w7Role = w7Enabled && !isPrimaryOwner ? (w7Roles.get(userId) ?? null) : null;
+      const isOrgAdmin =
+        w7Role !== null
+          ? (w7Role === "owner" || w7Role === "admin") && legacyOrgAdmin
+          : legacyOrgAdmin;
+      const w7AllowsApprover =
+        w7Role === null || w7Role === "owner" || w7Role === "admin" || w7Role === "member";
+      const isRoomManager =
+        roomManagers.has(userId) && membership?.role !== "viewer" && w7AllowsApprover;
+      if (isOrgAdmin || isRoomManager) {
+        managerIds.add(userId);
+      }
+    }
+
+    if (managerIds.size === 0) {
+      return { delivered: 0 };
+    }
+
+    const text = JSON.stringify({
+      v: 1,
+      type: input.type,
+      room_id: input.roomId,
+      ts: new Date().toISOString(),
+      data: input.data,
+    });
+    const sendNow = Date.now();
+    let delivered = 0;
+    for (const { socket, userId } of candidates) {
+      if (!managerIds.has(userId) || socket.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      const current = readHumanAttachment(socket);
+      if (!current || current.userId !== userId) {
+        continue;
+      }
+      if (current.expiresAt !== undefined && current.expiresAt <= sendNow) {
+        this.send(
+          socket,
+          envelope("session.revoked", createId("evt"), this.seq(), { reason: "SESSION_EXPIRED" }),
+        );
+        try {
+          socket.close(4001, "session.expired");
+        } catch {
+          // Ignore close failure on dead socket.
+        }
+        continue;
+      }
+      try {
+        socket.send(text);
+        delivered += 1;
+      } catch {
+        try {
+          socket.close(1011, "send_failed");
+        } catch {
+          // Ignore close failure on dead socket.
+        }
+      }
+    }
+    return { delivered };
   }
 
   async getHeadSeq(input: { orgId: string; roomId: string }): Promise<{ headSeq: number }> {

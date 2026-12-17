@@ -1,5 +1,5 @@
 import { notifyRoom } from "@ai-company/room";
-import { parseDomainEvent, redactSecrets, type DomainEvent } from "@ai-company/domain";
+import { isId, parseDomainEvent, redactSecrets, type DomainEvent } from "@ai-company/domain";
 import {
   AGENT_DELIVERY_QUEUE,
   DEAD_LETTER_QUEUE,
@@ -29,8 +29,10 @@ import {
 import { executeHostedRunnerJob } from "../hosted-runner";
 import {
   enqueueDomainPushJobs,
+  executeMcpEventJob,
   executePushDeliveryJob,
   isHostedRunnerJob,
+  isMcpEventJob,
   isPushDeadLetterNotice,
   isPushDeliveryJob,
   recordPushDeadLetter,
@@ -41,6 +43,7 @@ import {
   isSpeculativeBranchRoom,
   recordSpeculativeShadowOutbound,
 } from "../v10-time-travel-branching";
+import { enqueueMcpEventDeliveries } from "../v11-mcp-events";
 import { isV7GatewayEnabled } from "../v7-flag";
 import { recordSensitiveAuditIfEnabled } from "../w1-audit-log";
 import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
@@ -52,6 +55,98 @@ import {
 } from "../w8-status-emails";
 
 const DELIVERY_TIMEOUT_MS = 5_000;
+const MCP_EXTENDED_EVENT_TYPES = new Set([
+  "message.created",
+  "room.message.created",
+  "room.message.mentioned",
+  "task.updated",
+  "approval.requested",
+]);
+const TASK_UPDATE_MCP_EVENT_TYPES = new Set([
+  "task.acknowledged",
+  "task.delivered",
+  "task.started",
+  "task.submitted",
+  "task.revision_requested",
+  "task.approved",
+  "task.completed",
+  "task.paused",
+  "task.resumed",
+  "task.failed",
+  "task.cancelled",
+]);
+
+interface McpExtendedDomainEvent {
+  eventId: string;
+  orgId: string;
+  roomId: string;
+  type:
+    | "message.created"
+    | "room.message.created"
+    | "room.message.mentioned"
+    | "task.updated"
+    | "approval.requested";
+  payload: Record<string, unknown>;
+  mentionedEmployeeIds: string[];
+}
+
+function collectEmployeeIds(raw: unknown, out: Set<string>): void {
+  if (!Array.isArray(raw)) return;
+  for (const item of raw) {
+    if (typeof item === "string" && isId(item, "emp")) {
+      out.add(item);
+    }
+  }
+}
+
+function extractMentionedEmployeeIds(
+  rec: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): string[] {
+  const ids = new Set<string>();
+  collectEmployeeIds(rec.mentioned_employee_ids, ids);
+  collectEmployeeIds(payload.mentioned_employee_ids, ids);
+  collectEmployeeIds(payload.mentions, ids);
+  if (typeof payload.mentions_json === "string" && payload.mentions_json.length > 0) {
+    try {
+      collectEmployeeIds(JSON.parse(payload.mentions_json), ids);
+    } catch {
+      // Ignore malformed mentions_json.
+    }
+  }
+  return [...ids];
+}
+
+function parseMcpExtendedDomainEvent(value: unknown): McpExtendedDomainEvent | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (rec.event_version !== undefined && rec.event_version !== 1) return null;
+  if (
+    typeof rec.type !== "string" ||
+    !MCP_EXTENDED_EVENT_TYPES.has(rec.type) ||
+    typeof rec.event_id !== "string" ||
+    rec.event_id.length === 0 ||
+    rec.event_id.length > 128 ||
+    typeof rec.org_id !== "string" ||
+    !isId(rec.org_id, "org") ||
+    typeof rec.room_id !== "string" ||
+    !isId(rec.room_id, "room")
+  ) {
+    return null;
+  }
+  const payload =
+    rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload)
+      ? (rec.payload as Record<string, unknown>)
+      : {};
+  return {
+    eventId: rec.event_id,
+    orgId: rec.org_id,
+    roomId: rec.room_id,
+    type: rec.type as McpExtendedDomainEvent["type"],
+    payload,
+    mentionedEmployeeIds: extractMentionedEmployeeIds(rec, payload),
+  };
+}
 
 type EventBindings = BillingEnv;
 
@@ -260,7 +355,58 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   }
   const event = parseDomainEvent(message.body);
   if (!event) {
-    throw new EventDeliveryError("INVALID_EVENT");
+    const mcpEvent = parseMcpExtendedDomainEvent(message.body);
+    if (!mcpEvent) {
+      throw new EventDeliveryError("INVALID_EVENT");
+    }
+    if (await isSpeculativeBranchRoom(env.DB, mcpEvent.orgId, mcpEvent.roomId)) {
+      return;
+    }
+    const basePayload = {
+      event_id: mcpEvent.eventId,
+      room_id: mcpEvent.roomId,
+      type: mcpEvent.type,
+      payload: mcpEvent.payload,
+    };
+    if (mcpEvent.type === "message.created" || mcpEvent.type === "room.message.created") {
+      await enqueueMcpEventDeliveries(env, {
+        orgId: mcpEvent.orgId,
+        roomId: mcpEvent.roomId,
+        eventId: mcpEvent.eventId,
+        eventType: "room.message.created",
+        payload: basePayload,
+      });
+      if (mcpEvent.mentionedEmployeeIds.length > 0) {
+        await enqueueMcpEventDeliveries(env, {
+          orgId: mcpEvent.orgId,
+          roomId: mcpEvent.roomId,
+          eventId: mcpEvent.eventId,
+          eventType: "room.message.mentioned",
+          payload: basePayload,
+          targetEmployeeIds: mcpEvent.mentionedEmployeeIds,
+        });
+      }
+    } else if (mcpEvent.type === "room.message.mentioned") {
+      if (mcpEvent.mentionedEmployeeIds.length > 0) {
+        await enqueueMcpEventDeliveries(env, {
+          orgId: mcpEvent.orgId,
+          roomId: mcpEvent.roomId,
+          eventId: mcpEvent.eventId,
+          eventType: "room.message.mentioned",
+          payload: basePayload,
+          targetEmployeeIds: mcpEvent.mentionedEmployeeIds,
+        });
+      }
+    } else {
+      await enqueueMcpEventDeliveries(env, {
+        orgId: mcpEvent.orgId,
+        roomId: mcpEvent.roomId,
+        eventId: mcpEvent.eventId,
+        eventType: mcpEvent.type,
+        payload: basePayload,
+      });
+    }
+    return;
   }
   const at = new Date().toISOString();
   await insertDomain(env, event, at);
@@ -309,6 +455,31 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
       await enqueueDomainPushJobs(env, event);
     }
   }
+  if (
+    typeof event.room_id === "string" &&
+    event.room_id.length > 0 &&
+    (event.type === "task.assigned" || TASK_UPDATE_MCP_EVENT_TYPES.has(event.type))
+  ) {
+    const mcpEventType = event.type === "task.assigned" ? "task.assigned" : "task.updated";
+    await enqueueMcpEventDeliveries(env, {
+      orgId: event.org_id,
+      roomId: event.room_id,
+      eventId: event.event_id,
+      eventType: mcpEventType,
+      payload: {
+        event_id: event.event_id,
+        room_id: event.room_id,
+        type: event.type,
+        actor_type: event.actor_type,
+        actor_id: event.actor_id,
+        subject_type: event.subject_type,
+        subject_id: event.subject_id,
+        seq: event.seq,
+        occurred_at: event.occurred_at,
+        payload: event.payload,
+      },
+    });
+  }
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
     const isTaskDone = event.type === "task.completed";
     const storageSize =
@@ -341,6 +512,10 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
 }
 
 async function consumeDelivery(message: Message<unknown>, env: EventBindings): Promise<void> {
+  if (isMcpEventJob(message.body)) {
+    await executeMcpEventJob(env, message.body);
+    return;
+  }
   if (isPushDeliveryJob(message.body)) {
     if (isV7GatewayEnabled(env)) await executePushDeliveryJob(env, message.body);
     return;
@@ -471,6 +646,25 @@ async function consumeDeadLetter(
     ).catch(async () => {
       await insertDeadLetter(env, queue, message.id, null, null, attempts, at).catch(() => {});
     });
+    return;
+  }
+  if (isMcpEventJob(message.body)) {
+    const j = message.body;
+    await recordPushDeadLetter(
+      env,
+      {
+        orgId: j.org_id,
+        jobKind: "agent_push",
+        targetId: j.subscription_id,
+        eventId: j.event_id,
+        eventType: j.event_type,
+        attempts: Math.max(j.attempt ?? 1, message.attempts || 1),
+        httpStatus: null,
+        error: "QUEUE_MAX_RETRIES",
+        payload: j,
+      },
+      false,
+    ).catch(() => {});
     return;
   }
   if (

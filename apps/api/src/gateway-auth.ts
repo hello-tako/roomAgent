@@ -60,10 +60,46 @@ export interface GatewayPrincipal {
   displayName: string;
   tokenId: string;
   tokenKind: "bot_pat" | "oauth_access" | "dpop_ephemeral_task";
+  roomId: string | null;
   roles: string[];
   permissions: Set<string>;
   scopes: string[];
   dpopBinding?: DpopTaskTokenBinding;
+}
+
+export type TokenRoomScopeResult =
+  { ok: true } | { ok: false; status: 403; code: "TOKEN_ROOM_SCOPE_MISMATCH"; message: string };
+
+/** Enforces that a room-pinned gateway token can only access its bound room. */
+export function assertTokenRoomScope(
+  tokenRoomId: string | null | undefined,
+  requestedRoomId: string | null | undefined,
+): TokenRoomScopeResult {
+  const pinned = typeof tokenRoomId === "string" ? tokenRoomId.trim() : "";
+  const requested = typeof requestedRoomId === "string" ? requestedRoomId.trim() : "";
+  if (pinned.length > 0 && requested.length > 0 && pinned !== requested) {
+    return {
+      ok: false,
+      status: 403,
+      code: "TOKEN_ROOM_SCOPE_MISMATCH",
+      message: "Token is scoped to a different room.",
+    };
+  }
+  return { ok: true };
+}
+
+/** Looks up the nullable room_id scope column for a gateway_tokens record. */
+export async function getTokenRoomScope(
+  db: D1Database,
+  orgId: string,
+  tokenRecordId: string | null | undefined,
+): Promise<string | null> {
+  if (!tokenRecordId || !isId(orgId, "org")) return null;
+  const row = await db
+    .prepare(`SELECT room_id FROM gateway_tokens WHERE org_id = ? AND id = ? LIMIT 1`)
+    .bind(orgId, tokenRecordId)
+    .first<{ room_id: string | null }>();
+  return row?.room_id && row.room_id.trim().length > 0 ? row.room_id.trim() : null;
 }
 
 export interface GatewayDeny {
@@ -130,6 +166,7 @@ export async function resolveGatewayPrincipal(
         displayName: dpop.displayName,
         tokenId: dpop.tokenId,
         tokenKind: "dpop_ephemeral_task",
+        roomId: null,
         roles: dpop.roles,
         permissions: dpop.permissions,
         scopes: dpop.scopes,
@@ -148,7 +185,7 @@ export async function resolveGatewayPrincipal(
   const hash = await sha256Hex(raw);
   const row = await env.DB.prepare(
     `SELECT t.id, t.org_id, t.actor_type, t.actor_id, t.token_kind, t.scopes_json,
-            t.expires_at, t.revoked_at, o.status AS org_status
+            t.room_id, t.expires_at, t.revoked_at, o.status AS org_status
      FROM gateway_tokens t
      JOIN organizations o ON o.id = t.org_id
      WHERE t.token_hash = ? AND t.token_kind IN ('bot_pat', 'oauth_access')`,
@@ -161,6 +198,7 @@ export async function resolveGatewayPrincipal(
       actor_id: string;
       token_kind: "bot_pat" | "oauth_access";
       scopes_json: string;
+      room_id: string | null;
       expires_at: string | null;
       revoked_at: string | null;
       org_status: string;
@@ -237,6 +275,14 @@ export async function resolveGatewayPrincipal(
     return { decision: "DENY", reason: "NO_SCOPE" };
   }
 
+  const tokenRoomId = row.room_id && row.room_id.trim().length > 0 ? row.room_id.trim() : null;
+  if (options?.roomId !== undefined) {
+    const roomCheck = assertTokenRoomScope(tokenRoomId, options.roomId);
+    if (!roomCheck.ok) {
+      return { decision: "DENY", reason: roomCheck.code };
+    }
+  }
+
   // Best-effort last_used_at stamp without failing auth on transient write errors.
   await env.DB.prepare(`UPDATE gateway_tokens SET last_used_at = ? WHERE id = ?`)
     .bind(nowIso, row.id)
@@ -251,6 +297,7 @@ export async function resolveGatewayPrincipal(
     displayName,
     tokenId: row.id,
     tokenKind: row.token_kind,
+    roomId: tokenRoomId,
     roles: described.roles,
     permissions: effectivePermissions,
     scopes: [...effectivePermissions].sort(),
@@ -390,6 +437,23 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         ? 90
         : Number(rec.expires_in_days);
 
+    let roomId: string | null = null;
+    if (rec.room_id !== undefined && rec.room_id !== null && rec.room_id !== "") {
+      if (typeof rec.room_id !== "string" || !isId(rec.room_id.trim(), "room")) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message: "Invalid room_id.",
+              request_id: requestId,
+            },
+          },
+          400,
+        );
+      }
+      roomId = rec.room_id.trim();
+    }
+
     if (!isId(employeeId, "emp")) {
       return c.json(
         {
@@ -437,6 +501,20 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         },
         403,
       );
+    }
+
+    if (roomId !== null) {
+      const room = await c.env.DB.prepare(
+        `SELECT id FROM rooms WHERE org_id = ? AND id = ? AND status = 'active' LIMIT 1`,
+      )
+        .bind(actor.orgId, roomId)
+        .first<{ id: string }>();
+      if (!room) {
+        return c.json(
+          { error: { code: "NOT_FOUND", message: "Room was not found.", request_id: requestId } },
+          404,
+        );
+      }
     }
 
     const orgStub = c.env.ORGANIZATION.getByName(`org:${actor.orgId}`);
@@ -520,8 +598,8 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
     await c.env.DB.prepare(
       `INSERT INTO gateway_tokens
          (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
-          scopes_json, name, expires_at, created_at, created_by_user_id)
-       VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?)`,
+          scopes_json, name, expires_at, created_at, created_by_user_id, room_id)
+       VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         tokenId,
@@ -534,6 +612,7 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         expiresAt,
         createdAt,
         actor.userId,
+        roomId,
       )
       .run();
 
@@ -545,7 +624,11 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
       action: "gateway_token.issue",
       targetType: "token",
       targetId: tokenId,
-      metadata: { employee_id: employeeId, scope_count: scopes.length },
+      metadata: {
+        employee_id: employeeId,
+        scope_count: scopes.length,
+        ...(roomId ? { room_id: roomId } : {}),
+      },
     });
 
     c.header("cache-control", "no-store");
@@ -554,6 +637,7 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         id: tokenId,
         employee_id: employeeId,
         name,
+        room_id: roomId,
         token: generated.raw,
         token_prefix: generated.prefix,
         scopes,
@@ -570,7 +654,7 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
 
     const rows = await c.env.DB.prepare(
       `SELECT id, actor_type, actor_id, token_kind, token_prefix, scopes_json,
-              name, expires_at, revoked_at, last_used_at, created_at
+              room_id, name, expires_at, revoked_at, last_used_at, created_at
        FROM gateway_tokens
        WHERE org_id = ?
        ORDER BY created_at DESC
@@ -584,6 +668,7 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         token_kind: string;
         token_prefix: string;
         scopes_json: string;
+        room_id: string | null;
         name: string;
         expires_at: string | null;
         revoked_at: string | null;
@@ -599,6 +684,7 @@ export function registerGatewayTokenRoutes(app: ApiApp): void {
         token_kind: r.token_kind,
         token_prefix: r.token_prefix,
         scopes: JSON.parse(r.scopes_json) as string[],
+        room_id: r.room_id ?? null,
         name: r.name,
         expires_at: r.expires_at,
         revoked_at: r.revoked_at,

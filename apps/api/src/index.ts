@@ -37,6 +37,9 @@ import { registerGatewayTokenRoutes } from "./gateway-auth";
 import { purgeExpiredMcpOAuthClients, registerMcpOAuthRoutes } from "./mcp-oauth-route";
 import { registerWebhookRoutes } from "./webhooks-route";
 import { registerV1RestRoutes } from "./v1-rest-route";
+import { registerV11DiscoveryRoutes } from "./v11-discovery";
+import { registerV11KnockPairRoutes } from "./v11-knock-pair";
+import { registerV11ModerationRoutes } from "./v11-moderation";
 import { registerA2ARoutes } from "./a2a-route";
 import { registerAcpRoutes } from "./acp-route";
 import { registerBotAndPlaybookRoutes } from "./bots-playbooks-route";
@@ -138,6 +141,8 @@ function isPublicV1AccessExemptPath(path: string): boolean {
     path === "/v1/changelog/public" ||
     path === "/v1/openapi.json" ||
     path === "/v1/openapi-gpt.json" ||
+    path === "/v1/pair/claim" ||
+    path === "/v1/pair/status" ||
     path.startsWith("/v1/shares/")
   );
 }
@@ -284,7 +289,13 @@ app.use("*", async (c, next) => {
       securityHeaders(c);
     }
     const existingCacheControl = (c.res.headers.get("cache-control") ?? "").trim().toLowerCase();
-    if (existingCacheControl !== "private, no-store") {
+    const isPublicDiscoveryCache =
+      c.req.method === "GET" &&
+      existingCacheControl === "public, max-age=300" &&
+      ((c.req.path === "/skill.md" && !c.req.query("invite")) ||
+        c.req.path === "/llms.txt" ||
+        c.req.path === "/v1/openapi-gpt.json");
+    if (existingCacheControl !== "private, no-store" && !isPublicDiscoveryCache) {
       c.header("cache-control", "no-store");
     }
     c.header("x-request-id", requestId);
@@ -1135,6 +1146,7 @@ registerOAuthRoutes(app);
 function isW5PublicApiV1Path(path: string): boolean {
   return (
     path === "/v1/openapi.json" ||
+    path === "/v1/openapi-gpt.json" ||
     path === "/v1/status" ||
     path === "/v1/me" ||
     path === "/v1/rooms" ||
@@ -1187,7 +1199,9 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     path.startsWith("/v1/figma/") ||
     (isUltraFlagEnabled(env, "V10_LIVE_DOMAIN_WORKFLOWS_ENABLED") &&
       path.startsWith("/v1/commerce/")) ||
-    (isUltraFlagEnabled(env, "V10_PROTOCOL_MESH_ENABLED") && isV10ProtocolMeshV1Path(path))
+    (isUltraFlagEnabled(env, "V10_PROTOCOL_MESH_ENABLED") && isV10ProtocolMeshV1Path(path)) ||
+    (isUltraFlagEnabled(env, "V11_KNOCK_PAIR_ENABLED") &&
+      (path === "/v1/pair/claim" || path === "/v1/pair/status" || path === "/v1/openapi-gpt.json"))
   );
 }
 
@@ -1242,6 +1256,9 @@ registerW1SecurityRoutes(app);
 registerMcpOAuthRoutes(app);
 registerWebhookRoutes(app);
 registerV1RestRoutes(app);
+registerV11DiscoveryRoutes(app);
+registerV11KnockPairRoutes(app);
+registerV11ModerationRoutes(app);
 registerA2ARoutes(app);
 registerAcpRoutes(app);
 registerBotAndPlaybookRoutes(app);

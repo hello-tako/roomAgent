@@ -180,7 +180,18 @@ export function useRoomData(
       setReadReceipts(snap.readReceipts);
       setThreads(snap.threads);
       setElicitationAnswers(snap.elicitationAnswers);
-      setPendingApprovals(snap.events.filter(isPendingApprovalEvent).map(pendingFromEvent));
+      const seenPending = new Set<string>();
+      const hydratedPending: PendingApprovalItem[] = [];
+      for (const item of [
+        ...snap.pendingMessages,
+        ...snap.events.filter(isPendingApprovalEvent).map(pendingFromEvent),
+      ]) {
+        if (!seenPending.has(item.id)) {
+          seenPending.add(item.id);
+          hydratedPending.push(item);
+        }
+      }
+      setPendingApprovals(hydratedPending);
       if (typeof document !== "undefined") document.title = `#${snap.detail.room.name} / Kumiro`;
       setLoadError(null);
       void loadReactionsForSeqs(snap.events.map((e) => e.seq));

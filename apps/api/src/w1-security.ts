@@ -1598,7 +1598,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     }
 
     const existing = await c.env.DB.prepare(
-      `SELECT id, org_id, actor_type, actor_id, token_kind, scopes_json, client_id, name,
+      `SELECT id, org_id, actor_type, actor_id, room_id, token_kind, scopes_json, client_id, name,
               expires_at, revoked_at
        FROM gateway_tokens
        WHERE org_id = ? AND id = ?`,
@@ -1609,6 +1609,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         org_id: string;
         actor_type: "human" | "employee";
         actor_id: string;
+        room_id: string | null;
         token_kind: string;
         scopes_json: string;
         client_id: string | null;
@@ -1717,14 +1718,15 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         ).bind(nowIso, nowIso, actor.orgId, existing.id),
         c.env.DB.prepare(
           `INSERT INTO gateway_tokens
-             (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+             (id, org_id, actor_type, actor_id, room_id, token_kind, token_prefix, token_hash,
               scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
-           VALUES (?, ?, ?, ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, 'bot_pat', ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
           newTokenId,
           actor.orgId,
           existing.actor_type,
           existing.actor_id,
+          existing.room_id,
           generated.prefix,
           generated.hash,
           JSON.stringify(scopes),
@@ -1766,6 +1768,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         org_id: actor.orgId,
         actor_type: existing.actor_type,
         actor_id: existing.actor_id,
+        room_id: existing.room_id,
         ...(existing.actor_type === "employee" ? { employee_id: existing.actor_id } : {}),
         name: existing.name,
         token: generated.raw,

@@ -288,6 +288,7 @@ async function cleanExternalStores(
 export async function purgeDeletedRooms(env: Env, nowMs: number) {
   if (!isV7GatewayEnabled(env) || !Number.isSafeInteger(nowMs)) return 0;
   const cutoff = nowMs - retention;
+  const nowIso = new Date(nowMs).toISOString();
   const due = await env.DB.prepare(
     `SELECT r.org_id,r.id FROM rooms r LEFT JOIN room_purge_jobs j ON j.org_id=r.org_id AND j.room_id=r.id
      WHERE r.status='archived' AND r.deleted_at_ms<=? AND coalesce(j.due_ms,0)<=?
@@ -387,6 +388,7 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "room_message_search_index",
         "task_comments",
       ] as const;
+      const m3ChildTables = ["v11_mcp_event_subscriptions"] as const;
       const batchResults = await env.DB.batch([
         // Pending pre-consent OAuth grants may have org_id IS NULL while referencing target_room_id.
         // Deny active/pending grants when clearing target_room_id so they cannot widen to org-wide.
@@ -396,6 +398,12 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
                status=CASE WHEN status IN ('pending','approved') THEN 'denied' ELSE status END
            WHERE (org_id=? OR org_id IS NULL) AND target_room_id=? ${purgeGuard}`,
         ).bind(orgId, roomId, ...guardArgs),
+        // Revoke room-scoped gateway tokens (T036) while leaving org-wide (room_id IS NULL) tokens intact.
+        env.DB.prepare(
+          `UPDATE gateway_tokens
+           SET revoked_at=COALESCE(revoked_at, ?)
+           WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(nowIso, orgId, roomId, ...guardArgs),
         env.DB.prepare(
           `DELETE FROM v9_taint_approval_redemptions
            WHERE org_id=? AND (
@@ -519,6 +527,7 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
           ...w3ChildTables,
           ...w4ChildTables,
           ...m2ChildTables,
+          ...m3ChildTables,
         ].map((table) =>
           env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
             orgId,

@@ -8,6 +8,7 @@ import { preloadInitialLocale } from "./shared/i18n";
 export { preloadInitialLocale };
 
 const PublicReplayRoute = lazy(() => import("./replay/RoomReplayPage"));
+const JoinRoute = lazy(() => import("./landing/JoinPage"));
 
 /**
  * Paths used before the console moved under /app (the billing provider's return URL is
@@ -39,6 +40,16 @@ export default function ConsoleApp() {
     <AppShell>
       <Routes>
         <Route path={`${CONSOLE_BASE}/*`} element={<ConsoleRoutes />} />
+        <Route
+          path="/join"
+          element={
+            <div className="min-h-screen bg-[var(--k-bg)]">
+              <Suspense fallback={null}>
+                <JoinRoute />
+              </Suspense>
+            </div>
+          }
+        />
         <Route
           path="/replay/:slug"
           element={

@@ -1,6 +1,10 @@
 import { isId } from "@ai-company/domain";
 import type { Hono } from "hono";
-import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
+import {
+  assertTokenRoomScope,
+  isGatewayBearerToken,
+  resolveGatewayPrincipal,
+} from "./gateway-auth";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { isDpopTaskTokenAuthorization } from "./v10-protocol-mesh";
@@ -88,6 +92,21 @@ export function registerAgentStreamRoutes(app: App): void {
       }
     }
 
+    const rawRoomId = c.req.query("room_id");
+    const requestedRoomId = rawRoomId !== undefined ? rawRoomId.trim() : "";
+    if (requestedRoomId && !isId(requestedRoomId, "room")) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "room_id must be a valid room identifier.",
+            request_id: requestId,
+          },
+        },
+        400,
+      );
+    }
+
     const employeeRow = await c.env.DB.prepare(
       `SELECT id FROM employees WHERE org_id = ? AND id = ?`,
     )
@@ -159,6 +178,7 @@ export function registerAgentStreamRoutes(app: App): void {
 
     const principal = await resolveGatewayPrincipal(c.env, authHeader, orgId, "room.read", {
       request: c.req.raw,
+      ...(requestedRoomId ? { roomId: requestedRoomId } : {}),
     });
     if (principal.decision !== "ALLOW") {
       const status =
@@ -166,19 +186,38 @@ export function registerAgentStreamRoutes(app: App): void {
           ? 404
           : principal.reason === "NO_SCOPE" ||
               principal.reason === "SUSPENDED_AGENT_DENY" ||
-              principal.reason === "SCOPE_ATTENUATED_DENIED"
+              principal.reason === "SCOPE_ATTENUATED_DENIED" ||
+              principal.reason === "TOKEN_ROOM_SCOPE_MISMATCH"
             ? 403
             : 401;
       return c.json(
         {
           error: {
             code: principal.reason,
-            message: "Gateway token was rejected.",
+            message:
+              principal.reason === "TOKEN_ROOM_SCOPE_MISMATCH"
+                ? "Token is scoped to a different room."
+                : "Gateway token was rejected.",
             request_id: requestId,
           },
         },
         status,
       );
+    }
+    if (requestedRoomId) {
+      const roomScope = assertTokenRoomScope(principal.roomId, requestedRoomId);
+      if (!roomScope.ok) {
+        return c.json(
+          {
+            error: {
+              code: roomScope.code,
+              message: roomScope.message,
+              request_id: requestId,
+            },
+          },
+          403,
+        );
+      }
     }
     if (principal.orgId !== orgId) {
       return c.json(
@@ -254,15 +293,15 @@ export function registerAgentStreamRoutes(app: App): void {
       );
     }
 
+    const boundRoomId = principal.dpopBinding?.roomId ?? principal.roomId ?? requestedRoomId;
     const granted = await stub.registerStreamGrant({
       orgId,
       employeeId,
       tokenId: principal.tokenId,
       tokenKind: principal.tokenKind,
       expiresAt,
-      ...(principal.dpopBinding
-        ? { roomId: principal.dpopBinding.roomId, taskId: principal.dpopBinding.taskId }
-        : {}),
+      ...(boundRoomId ? { roomId: boundRoomId } : {}),
+      ...(principal.dpopBinding ? { taskId: principal.dpopBinding.taskId } : {}),
     });
     if (granted.decision !== "ALLOW" || !granted.grant) {
       return c.json(

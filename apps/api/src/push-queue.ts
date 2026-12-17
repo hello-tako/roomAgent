@@ -5,9 +5,16 @@ import { isUltraFlagEnabled } from "./ultra-flags";
 import { isV7GatewayEnabled } from "./v7-flag";
 import { externalApproval, requiresOutboundApproval } from "./room-approvals";
 import {
+  decodeStandardWebhookSecret,
+  generateStandardWebhookSecret,
+  signStandardWebhook,
+} from "./standard-webhooks";
+import { decryptOrgEnvelopeV2, encryptOrgEnvelopeV2, KmsEnvelopeError } from "./v9-finops-kms-v2";
+import {
   assertSafeWebhookUrl,
   CIRCUIT_BREAKER_THRESHOLD,
   createIpPinnedFetch,
+  EgressDnsRebindError,
   fetchWithTimeout,
   protectSigningSecret,
   requireHumanManager,
@@ -24,6 +31,21 @@ type Ctx = Context<EnvVars>;
 export const MAX_PUSH_ATTEMPTS = 5;
 const MAX_DLQ_JSON_BYTES = 16_384;
 export type PushJobKind = "org_webhook" | "a2a_push" | "agent_push";
+export type AgentPushTargetKind =
+  "webhook" | "standard_webhooks" | "mcp_event" | "a2a_push" | "bot_api";
+export type PushSignatureFormat = "kumiro_v1" | "standard_webhooks";
+
+export const DEFAULT_AGENT_PUSH_EVENTS_JSON = '["message.mentioned","task.assigned"]';
+const AGENT_PUSH_KINDS = new Set<string>([
+  "webhook",
+  "standard_webhooks",
+  "mcp_event",
+  "a2a_push",
+  "bot_api",
+]);
+const PUSH_EVENT_NAME_RE = /^(\*|[a-z0-9][a-z0-9._-]{0,119})$/i;
+const MAX_PUSH_TARGET_EVENTS = 50;
+const WHSEC_PREFIX = "whsec_";
 
 export interface PushDeliveryQueueJob {
   kind: "v7_push_delivery";
@@ -58,11 +80,41 @@ export interface HostedRunnerQueueJob {
   replay?: boolean;
 }
 
+export interface McpEventQueueJob {
+  kind: "v11_mcp_event_delivery";
+  org_id: string;
+  room_id: string;
+  employee_id: string;
+  subscription_id: string;
+  event_id: string;
+  event_type: string;
+  payload_json: string;
+  attempt?: number;
+  replay?: boolean;
+}
+
+export type AgentDeliveryQueueJob = PushDeliveryQueueJob | HostedRunnerQueueJob | McpEventQueueJob;
+
 export const isPushDeliveryJob = (b: unknown): b is PushDeliveryQueueJob =>
   Boolean(b && typeof b === "object" && (b as { kind?: string }).kind === "v7_push_delivery");
 
 export const isHostedRunnerJob = (b: unknown): b is HostedRunnerQueueJob =>
   Boolean(b && typeof b === "object" && (b as { kind?: string }).kind === "v7_hosted_runner");
+
+export const isMcpEventJob = (b: unknown): b is McpEventQueueJob => {
+  if (!b || typeof b !== "object" || Array.isArray(b)) return false;
+  const r = b as Record<string, unknown>;
+  return (
+    r.kind === "v11_mcp_event_delivery" &&
+    typeof r.org_id === "string" &&
+    typeof r.room_id === "string" &&
+    typeof r.employee_id === "string" &&
+    typeof r.subscription_id === "string" &&
+    typeof r.event_id === "string" &&
+    typeof r.event_type === "string" &&
+    typeof r.payload_json === "string"
+  );
+};
 
 export const isPushDeadLetterNotice = (b: unknown): boolean =>
   Boolean(b && typeof b === "object" && (b as { kind?: string }).kind === "v7_push_dead_letter");
@@ -76,8 +128,8 @@ const retryable = (st: number | null) => st === null || st === 408 || st === 429
 const SQL = {
   insDl: `INSERT INTO push_delivery_dead_letters (id, org_id, job_kind, target_id, event_id, event_type, attempts, last_http_status, last_error, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   upDel: `INSERT INTO webhook_deliveries (id, org_id, endpoint_id, event_id, event_type, status, attempt_count, last_http_status, last_error, delivered_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, attempt_count = excluded.attempt_count, last_http_status = excluded.last_http_status, last_error = excluded.last_error, delivered_at = COALESCE(excluded.delivered_at, webhook_deliveries.delivered_at)`,
-  upTgt: `INSERT INTO agent_push_targets (id, org_id, employee_id, kind, url, signing_secret, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, employee_id, url) DO UPDATE SET kind = excluded.kind, signing_secret = excluded.signing_secret, status = 'active', consecutive_failures = 0, updated_at = excluded.updated_at RETURNING id`,
-  lsTgt: `SELECT id, kind, url, status, consecutive_failures, created_at, updated_at FROM agent_push_targets WHERE org_id = ? AND employee_id = ? ORDER BY created_at DESC`,
+  upTgt: `INSERT INTO agent_push_targets (id, org_id, employee_id, kind, url, signing_secret, signature_format, subscription_id, events_json, status, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(org_id, employee_id, url) DO UPDATE SET kind = excluded.kind, signing_secret = excluded.signing_secret, signature_format = excluded.signature_format, subscription_id = excluded.subscription_id, events_json = excluded.events_json, status = 'active', consecutive_failures = 0, updated_at = excluded.updated_at RETURNING id`,
+  lsTgt: `SELECT id, kind, url, signature_format, subscription_id, events_json, status, consecutive_failures, created_at, updated_at FROM agent_push_targets WHERE org_id = ? AND employee_id = ? ORDER BY created_at DESC`,
   lsDl: `SELECT id, job_kind, target_id, event_id, event_type, attempts, last_http_status, last_error, created_at FROM push_delivery_dead_letters WHERE org_id = ? ORDER BY created_at DESC LIMIT 50`,
 } as const;
 
@@ -104,6 +156,7 @@ const REPLAY_REF_KEYS = [
   "room_id",
   "seq",
   "employee_id",
+  "subscription_id",
   "trigger_seq",
   "trigger_event_id",
   "actor_type",
@@ -128,6 +181,12 @@ export function serializeDeadLetterPayload(payload: unknown): string {
     };
   } else if (rec.kind === "v7_hosted_runner") {
     ref.body = typeof rec.body === "string" ? rec.body.slice(0, 500) : "";
+  } else if (rec.kind === "v11_mcp_event_delivery") {
+    ref.payload_json = JSON.stringify({
+      room_id: rec.room_id ?? null,
+      event_id: rec.event_id ?? null,
+      payload_ref: true,
+    });
   }
   return JSON.stringify(ref);
 }
@@ -310,6 +369,318 @@ export async function gateDirectPush(
   return (await executePushDeliveryJob(env, job, fetcher, timeoutMs, dnsFetcher)).outcome;
 }
 
+function parseAgentPushKind(raw: unknown): AgentPushTargetKind | null {
+  if (raw === undefined) return "webhook";
+  return typeof raw === "string" && AGENT_PUSH_KINDS.has(raw) ? (raw as AgentPushTargetKind) : null;
+}
+
+function defaultSignatureFormat(kind: AgentPushTargetKind): PushSignatureFormat {
+  return kind === "standard_webhooks" || kind === "mcp_event" ? "standard_webhooks" : "kumiro_v1";
+}
+
+function parsePushSignatureFormat(
+  raw: unknown,
+  kind: AgentPushTargetKind,
+): PushSignatureFormat | null {
+  if (raw === undefined) return defaultSignatureFormat(kind);
+  return raw === "kumiro_v1" || raw === "standard_webhooks" ? raw : null;
+}
+
+function parsePushTargetEvents(raw: unknown): string | null {
+  if (raw === undefined) return DEFAULT_AGENT_PUSH_EVENTS_JSON;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PUSH_TARGET_EVENTS) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !PUSH_EVENT_NAME_RE.test(item)) return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
+}
+
+function matchesAgentPushEvents(rawEventsJson: string | null, eventType: string): boolean {
+  if (typeof rawEventsJson !== "string" || rawEventsJson.trim().length === 0) return true;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawEventsJson);
+  } catch {
+    return true;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return true;
+  const events = parsed.filter((item): item is string => typeof item === "string");
+  if (events.length === 0) return true;
+  if (events.includes("*") || events.includes(eventType)) return true;
+  // RoomDO emits mention-targeted agent_push wakes as "room.message.created"; preserve
+  // compatibility with the 0134 default "message.mentioned" filter and legacy "task.delivered".
+  if (
+    events.includes("message.mentioned") &&
+    (eventType === "room.message.mentioned" || eventType === "room.message.created")
+  ) {
+    return true;
+  }
+  if (rawEventsJson === DEFAULT_AGENT_PUSH_EVENTS_JSON && eventType === "task.delivered") {
+    return true;
+  }
+  return false;
+}
+
+async function decryptPushSecret(env: Env, orgId: string, stored: string): Promise<string> {
+  if (stored.startsWith("enc:v2:")) {
+    return decryptOrgEnvelopeV2(env, orgId, stored);
+  }
+  return revealSigningSecret(env, stored);
+}
+
+function isNonRetryableDeliveryError(err: unknown): boolean {
+  if (err instanceof EgressDnsRebindError) return true;
+  if (err instanceof KmsEnvelopeError) {
+    return (
+      err.code === "KMS_ORG_CRYPTO_SHREDDED" ||
+      err.code === "KMS_TENANT_MISMATCH" ||
+      err.code === "KMS_CIPHERTEXT_INVALID" ||
+      err.code === "KMS_DECRYPT_FAILED"
+    );
+  }
+  if (err instanceof Error) {
+    return (
+      err.message === "INVALID_WEBHOOK_SECRET" ||
+      err.message === "INVALID_WEBHOOK_SECRET_BASE64" ||
+      err.message === "WEBHOOK_SECRET_TOO_SHORT" ||
+      err.message === "KMS_ORG_CRYPTO_SHREDDED" ||
+      err.message === "UNSUPPORTED_ENVELOPE_VERSION" ||
+      err.message === "WEBHOOK_SECRET_CORRUPT"
+    );
+  }
+  return false;
+}
+
+function formatAgentPushBody(
+  kind: AgentPushTargetKind,
+  subscriptionId: string | null,
+  job: PushDeliveryQueueJob,
+  nowIso: string,
+): Record<string, unknown> {
+  if (kind === "a2a_push") {
+    return {
+      jsonrpc: "2.0",
+      method: "tasks/pushNotification",
+      params: {
+        id: job.event_id,
+        event: job.event_type,
+        org_id: job.org_id,
+        ...(job.room_id ? { room_id: job.room_id } : {}),
+        ...(job.employee_id ? { employee_id: job.employee_id } : {}),
+        occurred_at: nowIso,
+        data: job.payload,
+      },
+    };
+  }
+  if (kind === "bot_api") {
+    return {
+      event: job.event_type,
+      room_id: job.room_id ?? null,
+      employee_id: job.employee_id ?? null,
+      message: job.payload,
+    };
+  }
+  if (kind === "mcp_event") {
+    return {
+      jsonrpc: "2.0",
+      method: "notifications/event",
+      params: {
+        subscription_id: subscriptionId,
+        event: job.event_type,
+        room_id: job.room_id ?? null,
+        data: job.payload,
+      },
+    };
+  }
+  return {
+    id: job.event_id,
+    type: job.event_type,
+    org_id: job.org_id,
+    ...(job.room_id ? { room_id: job.room_id } : {}),
+    ...(job.seq != null ? { seq: job.seq } : {}),
+    ...(job.employee_id ? { employee_id: job.employee_id } : {}),
+    occurred_at: nowIso,
+    data: job.payload,
+  };
+}
+
+export interface ExecuteMcpEventDeps {
+  fetcher?: typeof fetch;
+  dnsFetcher?: typeof fetch;
+  timeoutMs?: number;
+  now?: () => number;
+}
+
+export async function executeMcpEventJob(
+  env: Env,
+  job: McpEventQueueJob,
+  deps?: ExecuteMcpEventDeps,
+) {
+  const fetcher: typeof fetch = deps?.fetcher ?? ((...a) => globalThis.fetch(...a));
+  const dnsFetcher: typeof fetch = deps?.dnsFetcher ?? ((...a) => globalThis.fetch(...a));
+  const timeoutMs = deps?.timeoutMs ?? 5_000;
+  const nowMs = deps?.now ? deps.now() : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const attempt =
+    typeof job.attempt === "number" && Number.isInteger(job.attempt) && job.attempt >= 1
+      ? job.attempt
+      : 1;
+
+  const sub = await env.DB.prepare(
+    `SELECT id, org_id, room_id, employee_id, callback_url, secret_enc, events_json, refresh_before
+     FROM v11_mcp_event_subscriptions
+     WHERE id = ? AND org_id = ? AND status = 'active' AND refresh_before > ?`,
+  )
+    .bind(job.subscription_id, job.org_id, nowIso)
+    .first<{
+      id: string;
+      org_id: string;
+      room_id: string;
+      employee_id: string;
+      callback_url: string;
+      secret_enc: string;
+      events_json: string;
+      refresh_before: string;
+    }>();
+  if (!sub || sub.employee_id !== job.employee_id || sub.room_id !== job.room_id) {
+    return { outcome: "skipped" as const };
+  }
+
+  const member = await env.DB.prepare(
+    `SELECT 1 AS ok
+     FROM employees e
+     JOIN room_memberships m
+       ON m.org_id = e.org_id AND m.employee_id = e.id AND m.room_id = ? AND m.status = 'active'
+     WHERE e.org_id = ? AND e.id = ? AND e.status = 'active' AND e.display_name != '[deleted]'
+     LIMIT 1`,
+  )
+    .bind(job.room_id, job.org_id, job.employee_id)
+    .first<{ ok: number }>();
+  if (!member) {
+    return { outcome: "skipped" as const };
+  }
+
+  const dl = (st: number | null, err: string) =>
+    recordPushDeadLetter(env, {
+      orgId: job.org_id,
+      // push_delivery_dead_letters.job_kind CHECK (0039) allows org_webhook|a2a_push|agent_push|hosted_runner|chat_bridge.
+      jobKind: "agent_push",
+      targetId: sub.id,
+      eventId: job.event_id,
+      eventType: job.event_type,
+      attempts: attempt,
+      httpStatus: st,
+      error: err,
+      payload: { ...job, attempt },
+    });
+
+  let plainSecret: string;
+  try {
+    plainSecret = await decryptOrgEnvelopeV2(env, job.org_id, sub.secret_enc);
+  } catch (err) {
+    const decryptErr =
+      err instanceof Error ? err.message.slice(0, 200) : "MCP_EVENT_SECRET_DECRYPT_FAILED";
+    await dl(null, decryptErr);
+    return { outcome: "dead_letter" as const, httpStatus: null };
+  }
+
+  const pinned = await resolveAndPinSafeEgressTarget(sub.callback_url, dnsFetcher, {
+    requireDnsAnswer: true,
+  });
+  if (!pinned.ok) {
+    await dl(null, pinned.reason);
+    return { outcome: "dead_letter" as const, httpStatus: null };
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(job.payload_json);
+  } catch {
+    data = { raw: job.payload_json };
+  }
+  const rawBody = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "notifications/event",
+    params: {
+      subscription_id: sub.id,
+      event: job.event_type,
+      event_id: job.event_id,
+      room_id: job.room_id,
+      occurred_at: nowIso,
+      data,
+    },
+  });
+
+  const deliveryId = await deterministicDeliveryId(job.event_id, sub.id);
+  const msgId = `msg_${deliveryId}`;
+  const tsSec = Math.floor(nowMs / 1000);
+  let signature: string;
+  try {
+    signature = await signStandardWebhook(plainSecret, msgId, tsSec, rawBody);
+  } catch (err) {
+    const signErr = err instanceof Error ? err.message.slice(0, 200) : "MCP_EVENT_SIGN_FAILED";
+    await dl(null, signErr);
+    return { outcome: "dead_letter" as const, httpStatus: null };
+  }
+
+  let httpStatus: number | null = null;
+  let errMsg = "DELIVERY_FAILED";
+  let ok = false;
+  let nonRetryable = false;
+  try {
+    const pinnedFetcher = createIpPinnedFetch(
+      fetcher,
+      pinned.hostname,
+      pinned.pinnedIps,
+      dnsFetcher,
+    );
+    const res = await fetchWithTimeout(
+      pinnedFetcher,
+      pinned.url.toString(),
+      {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "Kumiro-MCP-Events/1.0",
+          "webhook-id": msgId,
+          "webhook-timestamp": String(tsSec),
+          "webhook-signature": signature,
+          "X-MCP-Subscription-Id": sub.id,
+        },
+        body: rawBody,
+      },
+      timeoutMs,
+    );
+    httpStatus = res.status;
+    if (res.status >= 200 && res.status < 300) ok = true;
+    else errMsg = `HTTP_${res.status}`;
+    res.body?.cancel().catch(() => {});
+  } catch (err) {
+    nonRetryable = isNonRetryableDeliveryError(err);
+    errMsg = err instanceof Error ? err.message.slice(0, 200) : "NETWORK_ERROR";
+  }
+
+  if (ok) {
+    return { outcome: "delivered" as const, httpStatus };
+  }
+  if (!nonRetryable && retryable(httpStatus) && attempt < MAX_PUSH_ATTEMPTS) {
+    const delaySeconds = backoffDelaySeconds(attempt);
+    await env.AGENT_DELIVERY.send({ ...job, attempt: attempt + 1 } satisfies McpEventQueueJob, {
+      delaySeconds,
+    });
+    return { outcome: "retried" as const, httpStatus, delaySeconds };
+  }
+  await dl(httpStatus, errMsg);
+  return { outcome: "dead_letter" as const, httpStatus };
+}
+
 export async function executePushDeliveryJob(
   env: Env,
   job: PushDeliveryQueueJob,
@@ -323,6 +694,9 @@ export async function executePushDeliveryJob(
   let url: string;
   let secretEnc: string | null = null;
   let a2aNotificationToken: string | null = null;
+  let targetKind: AgentPushTargetKind = "webhook";
+  let targetSignatureFormat: PushSignatureFormat = "kumiro_v1";
+  let targetSubscriptionId: string | null = null;
   let fails = 0;
   let ctxId: string | null = null;
   let roomId = job.room_id ?? job.payload.room_id;
@@ -347,11 +721,12 @@ export async function executePushDeliveryJob(
     roomId = r.room_id ?? roomId;
     ctxId = r.context_id;
     try {
-      url = r.push_url.startsWith("enc:v1:")
-        ? await revealSigningSecret(env, r.push_url)
-        : r.push_url;
-      if (r.push_token_hash?.startsWith("enc:v1:")) {
-        a2aNotificationToken = await revealSigningSecret(env, r.push_token_hash);
+      url =
+        r.push_url.startsWith("enc:v1:") || r.push_url.startsWith("enc:v2:")
+          ? await decryptPushSecret(env, job.org_id, r.push_url)
+          : r.push_url;
+      if (r.push_token_hash?.startsWith("enc:v1:") || r.push_token_hash?.startsWith("enc:v2:")) {
+        a2aNotificationToken = await decryptPushSecret(env, job.org_id, r.push_token_hash);
       }
     } catch (err) {
       const decryptErr =
@@ -369,10 +744,42 @@ export async function executePushDeliveryJob(
       });
       return { outcome: "dead_letter" as const, httpStatus: null };
     }
-  } else {
-    const tbl = job.job_kind === "org_webhook" ? "webhook_endpoints" : "agent_push_targets";
+  } else if (job.job_kind === "agent_push") {
     const r = await env.DB.prepare(
-      `SELECT url, signing_secret, consecutive_failures, status FROM ${tbl} WHERE org_id = ? AND id = ?`,
+      `SELECT url, signing_secret, consecutive_failures, status, kind, signature_format, subscription_id, events_json
+       FROM agent_push_targets
+       WHERE org_id = ? AND id = ?`,
+    )
+      .bind(job.org_id, job.target_id)
+      .first<{
+        url: string;
+        signing_secret: string;
+        consecutive_failures: number;
+        status: string;
+        kind: string;
+        signature_format: string | null;
+        subscription_id: string | null;
+        events_json: string | null;
+      }>();
+    const runnable = Boolean(
+      r && (r.status === "active" || (job.replay && r.status === "disabled_circuit")),
+    );
+    if (!r || !runnable) return { outcome: "skipped" as const };
+    if (!matchesAgentPushEvents(r.events_json, job.event_type)) {
+      return { outcome: "skipped" as const };
+    }
+    url = r.url;
+    secretEnc = r.signing_secret;
+    fails = r.consecutive_failures;
+    targetKind = parseAgentPushKind(r.kind) ?? "webhook";
+    targetSignatureFormat =
+      r.signature_format === "standard_webhooks" || r.signature_format === "kumiro_v1"
+        ? r.signature_format
+        : defaultSignatureFormat(targetKind);
+    targetSubscriptionId = r.subscription_id ?? null;
+  } else {
+    const r = await env.DB.prepare(
+      `SELECT url, signing_secret, consecutive_failures, status FROM webhook_endpoints WHERE org_id = ? AND id = ?`,
     )
       .bind(job.org_id, job.target_id)
       .first<{
@@ -440,21 +847,30 @@ export async function executePushDeliveryJob(
           timestamp: nowIso,
           data: job.payload,
         }
-      : {
-          id: job.event_id,
-          type: job.event_type,
-          org_id: job.org_id,
-          ...(job.room_id ? { room_id: job.room_id } : {}),
-          ...(job.seq != null ? { seq: job.seq } : {}),
-          ...(job.employee_id ? { employee_id: job.employee_id } : {}),
-          occurred_at: nowIso,
-          data: job.payload,
-        };
+      : job.job_kind === "agent_push"
+        ? formatAgentPushBody(targetKind, targetSubscriptionId, job, nowIso)
+        : {
+            id: job.event_id,
+            type: job.event_type,
+            org_id: job.org_id,
+            ...(job.room_id ? { room_id: job.room_id } : {}),
+            ...(job.seq != null ? { seq: job.seq } : {}),
+            ...(job.employee_id ? { employee_id: job.employee_id } : {}),
+            occurred_at: nowIso,
+            data: job.payload,
+          };
   const rawBody = JSON.stringify(bodyObj);
+
+  const useStandardWebhooks =
+    job.job_kind === "agent_push" &&
+    (targetSignatureFormat === "standard_webhooks" ||
+      targetKind === "standard_webhooks" ||
+      targetKind === "mcp_event");
 
   let httpStatus: number | null = null;
   let errMsg = "DELIVERY_FAILED";
   let ok = false;
+  let nonRetryable = false;
   try {
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -463,19 +879,28 @@ export async function executePushDeliveryJob(
       "x-kumiro-attempt": String(job.attempt),
     };
     if (secretEnc) {
-      const s = await revealSigningSecret(env, secretEnc);
-      headers["x-kumiro-signature-256"] = await signWebhookPayload(
-        s,
-        Math.floor(Date.now() / 1000),
-        rawBody,
-      );
-      headers["user-agent"] = "Kumiro-Webhooks/1.0";
+      const s = await decryptPushSecret(env, job.org_id, secretEnc);
+      const tsSec = Math.floor(Date.now() / 1000);
+      if (useStandardWebhooks) {
+        const msgId = `msg_${job.delivery_id}`;
+        headers["webhook-id"] = msgId;
+        headers["webhook-timestamp"] = String(tsSec);
+        headers["webhook-signature"] = await signStandardWebhook(s, msgId, tsSec, rawBody);
+        headers["user-agent"] =
+          targetKind === "mcp_event" ? "Kumiro-MCP-Events/1.0" : "Kumiro-Webhooks/1.0";
+      } else {
+        headers["x-kumiro-signature-256"] = await signWebhookPayload(s, tsSec, rawBody);
+        headers["user-agent"] = "Kumiro-Webhooks/1.0";
+      }
     } else {
       headers["user-agent"] = "Kumiro-A2A/1.0";
       headers["x-kumiro-a2a-event"] = job.event_type;
       if (a2aNotificationToken) {
         headers["x-a2a-notification-token"] = a2aNotificationToken;
       }
+    }
+    if (targetSubscriptionId) {
+      headers["X-MCP-Subscription-Id"] = targetSubscriptionId;
     }
     const pinnedFetcher = createIpPinnedFetch(
       fetcher,
@@ -494,6 +919,7 @@ export async function executePushDeliveryJob(
     else errMsg = `HTTP_${res.status}`;
     res.body?.cancel().catch(() => {});
   } catch (err) {
+    nonRetryable = isNonRetryableDeliveryError(err);
     errMsg = err instanceof Error ? err.message.slice(0, 200) : "NETWORK_ERROR";
   }
 
@@ -515,7 +941,7 @@ export async function executePushDeliveryJob(
     return { outcome: "delivered" as const, httpStatus };
   }
   await upsertOrgDelivery(env, job, "failed", httpStatus, errMsg, nowIso);
-  if (retryable(httpStatus) && job.attempt < MAX_PUSH_ATTEMPTS) {
+  if (!nonRetryable && retryable(httpStatus) && job.attempt < MAX_PUSH_ATTEMPTS) {
     const delaySeconds = backoffDelaySeconds(job.attempt);
     await approval?.finish?.(true);
     await env.AGENT_DELIVERY.send({ ...job, attempt: job.attempt + 1 }, { delaySeconds });
@@ -584,29 +1010,116 @@ export function registerPushTargetRoutes(app: ApiApp): void {
     if (!auth.ok) return auth.response;
     const body = await readJsonObj(c);
     if (!body) return jsonErr(c, 400, "INVALID_INPUT", "Invalid JSON body.");
-    const kind = body.kind === "a2a_push" || body.kind === "bot_api" ? body.kind : "webhook";
+    const kind = parseAgentPushKind(body.kind);
+    if (!kind) return jsonErr(c, 400, "INVALID_INPUT", "Invalid push target kind.");
+    const signatureFormat = parsePushSignatureFormat(body.signature_format, kind);
+    if (!signatureFormat) {
+      return jsonErr(c, 400, "INVALID_INPUT", "Invalid signature_format.");
+    }
+    const eventsJson = parsePushTargetEvents(body.events);
+    if (!eventsJson) {
+      return jsonErr(c, 400, "INVALID_INPUT", "events must be a non-empty array of event names.");
+    }
+    let subscriptionId: string | null = null;
+    if (body.subscription_id !== undefined && body.subscription_id !== null) {
+      if (typeof body.subscription_id !== "string") {
+        return jsonErr(c, 400, "INVALID_INPUT", "subscription_id must be a string.");
+      }
+      const trimmedSub = body.subscription_id.trim();
+      if (trimmedSub.length === 0 || trimmedSub.length > 128 || /[\r\n\0]/.test(trimmedSub)) {
+        return jsonErr(c, 400, "INVALID_INPUT", "Invalid subscription_id.");
+      }
+      subscriptionId = trimmedSub;
+    }
     const check = assertSafeWebhookUrl(typeof body.url === "string" ? body.url.trim() : "");
     if (!check.ok) return jsonErr(c, 400, check.reason, "Push target URL rejected.");
 
+    const useStdSecret =
+      signatureFormat === "standard_webhooks" ||
+      kind === "standard_webhooks" ||
+      kind === "mcp_event";
+    const suppliedRaw = body.secret !== undefined ? body.secret : body.signing_secret;
+    let secretValue: string;
+    if (suppliedRaw !== undefined) {
+      if (typeof suppliedRaw !== "string") {
+        return jsonErr(c, 400, "INVALID_INPUT", "signing_secret must be a string.");
+      }
+      const trimmedSecret = suppliedRaw.trim();
+      if (useStdSecret) {
+        try {
+          decodeStandardWebhookSecret(trimmedSecret);
+        } catch {
+          return jsonErr(
+            c,
+            400,
+            "INVALID_INPUT",
+            "Standard Webhooks secret must be valid base64 of at least 16 bytes.",
+          );
+        }
+        secretValue = trimmedSecret.startsWith(WHSEC_PREFIX)
+          ? trimmedSecret
+          : `${WHSEC_PREFIX}${trimmedSecret}`;
+      } else {
+        if (trimmedSecret.length < 16 || trimmedSecret.length > 512) {
+          return jsonErr(
+            c,
+            400,
+            "INVALID_INPUT",
+            "signing_secret must be between 16 and 512 characters.",
+          );
+        }
+        secretValue = trimmedSecret;
+      }
+    } else {
+      secretValue = useStdSecret
+        ? generateStandardWebhookSecret()
+        : `${WHSEC_PREFIX}${randomHex(24)}`;
+    }
+
     const id = makeG2Id("apt");
-    const secret = `whsec_${randomHex(24)}`;
     let stored: string;
     try {
-      stored = await protectSigningSecret(c.env, secret);
+      stored = await encryptOrgEnvelopeV2(c.env, auth.orgId, secretValue);
     } catch (err) {
-      if (err instanceof WebhookKeyMissingError) {
-        return jsonErr(
-          c,
-          503,
-          "WEBHOOK_ENCRYPTION_KEY_MISSING",
-          "Encryption key is not configured.",
+      if (err instanceof KmsEnvelopeError && err.code === "KMS_KEK_UNCONFIGURED") {
+        try {
+          stored = await protectSigningSecret(c.env, secretValue);
+        } catch (v1Err) {
+          if (v1Err instanceof WebhookKeyMissingError) {
+            return jsonErr(
+              c,
+              503,
+              "WEBHOOK_ENCRYPTION_KEY_MISSING",
+              "Encryption key is not configured.",
+            );
+          }
+          throw v1Err;
+        }
+      } else if (err instanceof KmsEnvelopeError) {
+        return c.json(
+          { error: { code: err.code, message: err.message, request_id: c.get("requestId") } },
+          err.httpStatus,
         );
+      } else {
+        throw err;
       }
-      throw err;
     }
     const now = new Date().toISOString();
     const row = await c.env.DB.prepare(SQL.upTgt)
-      .bind(id, auth.orgId, auth.empId, kind, check.url.toString(), stored, auth.userId, now, now)
+      .bind(
+        id,
+        auth.orgId,
+        auth.empId,
+        kind,
+        check.url.toString(),
+        stored,
+        signatureFormat,
+        subscriptionId,
+        eventsJson,
+        auth.userId,
+        now,
+        now,
+      )
       .first<{ id: string }>();
     return c.json(
       {
@@ -614,8 +1127,11 @@ export function registerPushTargetRoutes(app: ApiApp): void {
         employee_id: auth.empId,
         kind,
         url: check.url.toString(),
+        signature_format: signatureFormat,
+        subscription_id: subscriptionId,
+        events: JSON.parse(eventsJson) as string[],
         status: "active",
-        signing_secret: secret,
+        signing_secret: secretValue,
       },
       201,
     );
@@ -662,7 +1178,12 @@ export function registerPushTargetRoutes(app: ApiApp): void {
       typeof parsed === "object" &&
       (parsed as { kind?: string }).kind === "v7_chat_bridge_outbound",
     );
-    if (!isPushDeliveryJob(parsed) && !isHostedRunnerJob(parsed) && !isBridgeReplay)
+    if (
+      !isPushDeliveryJob(parsed) &&
+      !isHostedRunnerJob(parsed) &&
+      !isMcpEventJob(parsed) &&
+      !isBridgeReplay
+    )
       return jsonErr(c, 400, "INVALID_INPUT", "Dead-letter payload type cannot be replayed.");
     const parsedObj = parsed as { payload_ref?: unknown; payload?: { payload_ref?: unknown } };
     if (parsedObj.payload_ref === true || parsedObj.payload?.payload_ref === true) {

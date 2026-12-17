@@ -59,8 +59,25 @@ export const DRAWER_COPY = {
   modApprove: ["Approve before posting", "Duyệt trước khi đăng", "投稿前に承認"],
   modReadOnly: ["Read only", "Chỉ đọc", "読み取り専用"],
   pushWebhook: ["Webhook", "Webhook", "Webhook"],
+  pushStandardWebhooks: ["Standard Webhooks", "Standard Webhooks", "Standard Webhooks"],
+  pushMcpEvent: ["MCP Event", "Sự kiện MCP", "MCP イベント"],
   pushA2a: ["A2A Push", "A2A Push", "A2A プッシュ"],
   pushBotApi: ["Bot API", "Bot API", "Bot API"],
+  sigFormatLabel: ["Signature format", "Định dạng chữ ký", "署名フォーマット"],
+  sigFormatAria: ["Signature format", "Định dạng chữ ký", "署名フォーマット"],
+  sigKumiroV1: ["Kumiro v1 (HMAC-SHA256)", "Kumiro v1 (HMAC-SHA256)", "Kumiro v1 (HMAC-SHA256)"],
+  sigStandardWebhooks: [
+    "Standard Webhooks (webhook-signature)",
+    "Standard Webhooks (webhook-signature)",
+    "Standard Webhooks (webhook-signature)",
+  ],
+  testPing: ["Test Ping", "Gửi tin kiểm tra", "テスト送信"],
+  pinging: ["Sending…", "Đang gửi…", "送信中…"],
+  pingSent: [
+    "Test ping sent to the room.",
+    "Đã gửi tin kiểm tra vào phòng.",
+    "ルームにテストメッセージを送信しました。",
+  ],
   statusActive: ["Active", "Đang hoạt động", "稼働中"],
   statusSuspended: ["Suspended", "Đã tạm khóa", "一時停止中"],
   statusTripped: ["Breaker tripped", "Đã ngắt mạch", "ブレーカー作動"],
@@ -226,6 +243,8 @@ export function agentStatusLabel(locale: Locale, status: string): string {
 
 export function pushKindLabel(locale: Locale, kind: string): string {
   if (kind === "webhook") return drawerText(locale, "pushWebhook");
+  if (kind === "standard_webhooks") return drawerText(locale, "pushStandardWebhooks");
+  if (kind === "mcp_event") return drawerText(locale, "pushMcpEvent");
   if (kind === "a2a_push") return drawerText(locale, "pushA2a");
   if (kind === "bot_api") return drawerText(locale, "pushBotApi");
   return kind;

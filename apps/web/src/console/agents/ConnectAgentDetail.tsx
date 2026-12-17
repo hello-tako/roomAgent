@@ -1,14 +1,17 @@
 import { AlertBanner } from "@ai-company/ui/AlertBanner";
 import * as Lucide from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { sendAgentTestPing } from "../../api/agents";
+import { issueRoomAgentInvite, sendAgentTestPing } from "../../api/agents";
+import { isFeatureDisabledError } from "../../api/errors";
 import { errorText } from "../../api/kumiro";
+import { createRoomInvite, type RoomInviteRecord } from "../../api/v11";
 import * as logos from "../../shared/agent-logos";
 import { useOptionalLocale } from "../../shared/i18n";
 import { Badge, useToast } from "../../shared/ui";
 import * as cat from "./agent-catalog";
 import { AGENT_UI as C, CONNECT_COPY, pick } from "./agent-catalog";
 import { AgentInput, toneBoxStyle, WakeBadge } from "./agent-primitives";
+import { KnockPairRadar, type ApprovedPairAgent } from "./KnockPairRadar";
 
 export {
   AgentArea,
@@ -29,6 +32,58 @@ export interface EntryConnectionState {
   joinCode?: string;
   roomId?: string | null;
   errorMessage?: string;
+  pairInvite?: RoomInviteRecord;
+}
+
+export async function issueAgentConnection(opts: {
+  orgId: string;
+  entry: cat.AgentCatalogEntry;
+  displayName: string;
+  harkMode: cat.HarkModeId;
+  roomId: string | null;
+  existingId?: string;
+}): Promise<{ state: EntryConnectionState; provisioned: boolean }> {
+  const { orgId, entry, displayName, harkMode, roomId, existingId } = opts;
+  const primary = (entry.modes?.find((m) => m.id === harkMode) ?? entry.modes?.[0])?.primaryMethod;
+  const primaryKind = (primary ?? entry.primaryMethod).kind;
+  if (primaryKind === "pairing" && roomId) {
+    try {
+      const invite = await createRoomInvite(orgId, roomId, { suggested_template: entry.id });
+      return {
+        provisioned: false,
+        state: {
+          status: "waiting",
+          displayName,
+          joinCode: invite.code,
+          roomId,
+          pairInvite: invite,
+        },
+      };
+    } catch (err) {
+      if (!isFeatureDisabledError(err)) throw err;
+    }
+  }
+  const res = await issueRoomAgentInvite(orgId, {
+    existingId,
+    displayName,
+    roomId,
+    metadata: {
+      agent_kind: entry.agentKind,
+      client_kind: entry.id === "hark" ? `hark_${harkMode}` : entry.clientKind,
+      template_id: entry.templateId,
+      avatar_key: entry.iconId,
+    },
+  });
+  return {
+    provisioned: true,
+    state: {
+      status: "waiting",
+      employeeId: res.employeeId,
+      displayName,
+      joinCode: res.code,
+      roomId,
+    },
+  };
 }
 
 const BACK_BTN =
@@ -55,11 +110,12 @@ export interface ConnectAgentDetailProps {
   onBack: () => void;
   onSwitchToPersonal: () => void;
   onIssueInvite: (entry: cat.AgentCatalogEntry, displayName: string) => void;
+  onPairApproved?: (entry: cat.AgentCatalogEntry, agent: ApprovedPairAgent) => void;
 }
 
 export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
   const { entry, orgId, roomId, roomName, harkMode, connection } = p;
-  const { onHarkModeChange, onBack, onSwitchToPersonal, onIssueInvite } = p;
+  const { onHarkModeChange, onBack, onSwitchToPersonal, onIssueInvite, onPairApproved } = p;
   const locale = useOptionalLocale();
   const { pushToast } = useToast();
   const L = (k: keyof typeof CONNECT_COPY) => pick(CONNECT_COPY[k], locale);
@@ -89,14 +145,17 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
   const status = connection?.status ?? "idle";
   const issuing = status === "issuing";
   const joinCode = issuing ? undefined : connection?.joinCode;
+  const pairInvite = !issuing && primary.kind === "pairing" ? connection?.pairInvite : undefined;
   const effRoomId = connection?.roomId ?? roomId ?? null;
   const guideUrl = cat.buildGuideUrl(entry.guideSlug);
-  const payload = cat.buildMethodPayload(entry, primary, {
-    joinCode,
-    roomName,
-    roomId: effRoomId,
-    locale,
-  });
+  const payload = pairInvite
+    ? pairInvite.prompt_text
+    : cat.buildMethodPayload(entry, primary, {
+        joinCode,
+        roomName,
+        roomId: effRoomId,
+        locale,
+      });
   const joinPrompt =
     primary.kind === "mcp_json" && joinCode ? logos.formatMcpJoinInstruction(joinCode) : null;
   const deepLink =
@@ -123,11 +182,12 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
       pushToast({ tone: "error", title: L("copyFailed"), description: errorText(err, "") });
     }
   };
-  const testPing = async () => {
-    if (!effRoomId || !connection?.displayName || pinging) return;
+  const testPing = async (overrideName?: string) => {
+    const targetName = overrideName ?? connection?.displayName;
+    if (!effRoomId || !targetName || pinging) return;
     setPinging(true);
     try {
-      await sendAgentTestPing(orgId, effRoomId, connection.displayName);
+      await sendAgentTestPing(orgId, effRoomId, targetName);
       pushToast({ tone: "info", title: L("pingSent") });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, L("errTestPing")) });
@@ -355,32 +415,50 @@ export function ConnectAgentDetail(p: ConnectAgentDetailProps) {
         )}
       </div>
 
-      {(status === "waiting" || status === "connected") && (
-        <div
-          role="status"
-          data-testid="connect-status-radar"
-          className={status === "connected" ? RADAR_OK : RADAR_WAIT}
-        >
-          <span className="inline-flex items-center gap-2 font-medium">
-            {status === "connected" ? (
-              <Lucide.CheckCircle2 className="h-4 w-4 shrink-0" />
-            ) : (
-              <Lucide.Radio className="h-4 w-4 shrink-0 animate-pulse" />
+      {pairInvite && effRoomId ? (
+        <KnockPairRadar
+          orgId={orgId}
+          roomId={effRoomId}
+          invite={pairInvite}
+          approvedAgent={
+            status === "connected" && connection?.employeeId
+              ? {
+                  employee_id: connection.employeeId,
+                  display_name: connection.displayName || entry.name,
+                }
+              : null
+          }
+          onApproved={(agent) => onPairApproved?.(entry, agent)}
+          onTestPing={(agent) => testPing(agent.display_name)}
+        />
+      ) : (
+        (status === "waiting" || status === "connected") && (
+          <div
+            role="status"
+            data-testid="connect-status-radar"
+            className={status === "connected" ? RADAR_OK : RADAR_WAIT}
+          >
+            <span className="inline-flex items-center gap-2 font-medium">
+              {status === "connected" ? (
+                <Lucide.CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <Lucide.Radio className="h-4 w-4 shrink-0 animate-pulse" />
+              )}
+              {status === "connected" ? L("connected") : L("waiting")}
+            </span>
+            {status === "connected" && effRoomId && (
+              <button
+                type="button"
+                disabled={pinging}
+                onClick={() => void testPing()}
+                className={C.pingBtn}
+              >
+                <Lucide.Send className="h-3.5 w-3.5" />
+                {L("testPing")}
+              </button>
             )}
-            {status === "connected" ? L("connected") : L("waiting")}
-          </span>
-          {status === "connected" && effRoomId && (
-            <button
-              type="button"
-              disabled={pinging}
-              onClick={() => void testPing()}
-              className={C.pingBtn}
-            >
-              <Lucide.Send className="h-3.5 w-3.5" />
-              {L("testPing")}
-            </button>
-          )}
-        </div>
+          </div>
+        )
       )}
 
       {others.length > 0 && (

@@ -1,5 +1,9 @@
 import { assertEntitlement, checkFeature, denialBody, enforcementEnabled } from "./entitlements";
-import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
+import {
+  assertTokenRoomScope,
+  isGatewayBearerToken,
+  resolveGatewayPrincipal,
+} from "./gateway-auth";
 import {
   cancelWaiterSafely,
   clampSseDurationMs,
@@ -42,6 +46,8 @@ import { z } from "zod";
 import { GitHubClient, GitHubClientError, isGitHubConfigured } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
 import { isUltraFlagEnabled } from "./ultra-flags";
+import { listMcpEvents, subscribeMcpEvents, unsubscribeMcpEvents } from "./v11-mcp-events";
+import { moderateEmployeeMessageIfNeeded } from "./v11-moderation";
 import { tryHandleW2ModernMcpRpc } from "./w2-mcp-a2a";
 import { normalizeMemoryTag, searchRoomMemoryWithFilters } from "./w2-memory-search";
 import { recordServerUsageMeters } from "./w7-metering-billing";
@@ -277,7 +283,10 @@ type McpErrorCode =
   | "FORK_PR_UNSUPPORTED"
   | "LEASE_SCOPE_VIOLATION"
   | "PR_ALREADY_TRACKED"
-  | "PLAN_LIMIT_REACHED";
+  | "PLAN_LIMIT_REACHED"
+  | "DEPRECATED_TOOL"
+  | "TOKEN_ROOM_SCOPE_MISMATCH"
+  | "AGENT_READ_ONLY";
 
 interface AuthenticatedEmployee {
   orgId: string;
@@ -288,6 +297,7 @@ interface AuthenticatedEmployee {
   roles: string[];
   permissions: Set<string>;
   authKind?: "agent_session" | "gateway_token";
+  roomId?: string | null;
   dpopBinding?: DpopTaskTokenBinding;
 }
 
@@ -401,6 +411,8 @@ function mapRoomDeny(reason: string): { code: McpErrorCode; message: string } {
       return { code: "ROOM_PAUSED", message: "Room is paused." };
     case "AGENT_MUTED":
       return { code: "AGENT_MUTED", message: "Agent is muted in this room." };
+    case "AGENT_READ_ONLY":
+      return { code: "AGENT_READ_ONLY", message: "Agent is configured as read-only." };
     case "INVALID_INPUT":
     case "INVALID_SEQUENCE":
       return { code: "VALIDATION", message: "Request arguments are not valid." };
@@ -652,6 +664,7 @@ async function resolveMcpEmployee(
         roles: gw.roles,
         permissions: gw.permissions,
         authKind: "gateway_token",
+        roomId: gw.roomId,
       },
     };
   }
@@ -1005,11 +1018,13 @@ function buildMcpServer(
     },
   );
   if (ALL_MCP_TOOLS.has("room_join")) {
+    const knockPairEnabled = isUltraFlagEnabled(env, "V11_KNOCK_PAIR_ENABLED");
     server.registerTool(
       "room_join",
       {
-        description:
-          "Redeem a one-time join code to authenticate an agent employee and receive the session. After joining, use the returned session for every later call.",
+        description: knockPairEnabled
+          ? "Deprecated: no longer issues raw bearer tokens. Authenticate via MCP OAuth 2.1 / CIMD or send an Authorization: Bearer header obtained from Knock & Pair (/skill.md)."
+          : "Redeem a one-time join code to authenticate an agent employee and receive the session. After joining, use the returned session for every later call.",
         inputSchema: {
           join_code: z.string().min(1),
           display_name: z.string().trim().min(1).max(40),
@@ -1021,6 +1036,12 @@ function buildMcpServer(
         },
       },
       async (args) => {
+        if (knockPairEnabled) {
+          return toolErr(
+            "DEPRECATED_TOOL",
+            "room_join is deprecated and no longer emits raw bearer tokens. Authenticate via MCP OAuth 2.1 / CIMD or pass an Authorization: Bearer header obtained from Knock & Pair (/skill.md).",
+          );
+        }
         if (clientIp) {
           const ip = clientIp.split(",", 1)[0]?.trim() || "unknown";
           if (await bumped(env.DB, `join:${await digest(`join:${ip}`)}`, 20, 1)) {
@@ -1127,8 +1148,13 @@ function buildMcpServer(
           role: employee.roles[0] ?? "employee",
           scopes: [...employee.permissions].sort(),
           rooms: rooms.results
-            .filter((r) => !employee.dpopBinding || r.id === employee.dpopBinding.roomId)
+            .filter(
+              (r) =>
+                (!employee.dpopBinding || r.id === employee.dpopBinding.roomId) &&
+                (!employee.roomId || r.id === employee.roomId),
+            )
             .map((r) => ({ id: r.id, name: r.name })),
+          ...(employee.roomId ? { room_id: employee.roomId } : {}),
           ...(employee.dpopBinding
             ? {
                 dpop_binding: {
@@ -1221,6 +1247,35 @@ function buildMcpServer(
               size: checked.size ?? att.size ?? 0,
             });
           }
+        }
+
+        const moderation = await moderateEmployeeMessageIfNeeded(env, {
+          orgId: employee.orgId,
+          roomId: args.room_id,
+          employeeId: employee.employeeId,
+          employeeName: employee.displayName,
+          body: args.text,
+          metadata: {
+            source: "mcp_room_say",
+            idempotency_key: args.idempotency_key,
+            ...(args.mentions?.length ? { mentions: args.mentions } : {}),
+            ...(args.reply_to_seq !== undefined ? { reply_to_seq: args.reply_to_seq } : {}),
+            ...(args.task_id !== undefined ? { task_id: args.task_id } : {}),
+            ...(verifiedAttachments ? { attachments: verifiedAttachments } : {}),
+          },
+        });
+        if (moderation.action === "deny") {
+          return toolErr(
+            moderation.code === "NOT_MEMBER" ? "FORBIDDEN" : moderation.code,
+            moderation.message,
+          );
+        }
+        if (moderation.action === "queued") {
+          return toolOk({
+            status: moderation.status,
+            pending_message_id: moderation.id,
+            created_at: moderation.created_at,
+          });
         }
 
         const posted = await env.ROOM.getByName(
@@ -3500,10 +3555,11 @@ function buildMcpServer(
             "DPoP ephemeral task token is strictly scoped to its bound room.",
           );
         }
+        const pinnedRoomId = employee.dpopBinding?.roomId ?? employee.roomId ?? null;
         const res = await env.TASK.getByName(`tasks:${employee.orgId}`).listLeases({
           orgId: employee.orgId,
           employeeId: employee.employeeId,
-          roomId: employee.dpopBinding ? employee.dpopBinding.roomId : (args.room_id ?? null),
+          roomId: pinnedRoomId ?? args.room_id ?? null,
           repo,
         });
         if (res.decision !== "ALLOW") {
@@ -3516,7 +3572,9 @@ function buildMcpServer(
                 lease.taskId === employee.dpopBinding!.taskId &&
                 (lease.roomId === null || lease.roomId === employee.dpopBinding!.roomId),
             )
-          : res.leases;
+          : employee.roomId
+            ? res.leases.filter((lease) => lease.roomId === employee.roomId)
+            : res.leases;
         return toolOk({
           leases: filteredLeases.map((lease) => ({
             lease_id: lease.leaseId,
@@ -4088,8 +4146,10 @@ function buildMcpServer(
           : "security.audit";
         const scopeCheck = await verifyEmployeeScope(env, employee, scope);
         if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
+        const simArgs =
+          employee.roomId && !args.room_id ? { ...args, room_id: employee.roomId } : args;
         return mapV10Result(
-          await v10PolicySimulate(env, toV10Actor(employee), args as Record<string, unknown>),
+          await v10PolicySimulate(env, toV10Actor(employee), simArgs as Record<string, unknown>),
         );
       },
     );
@@ -4200,7 +4260,13 @@ function buildMcpServer(
         }
         const scopeCheck = await verifyEmployeeScope(env, employee, "room.read");
         if (!scopeCheck.ok) return toolErr(scopeCheck.code, scopeCheck.message);
-        return mapV10Result(await v10RemoteMcpList(env, toV10Actor(employee), args.room_id));
+        return mapV10Result(
+          await v10RemoteMcpList(
+            env,
+            toV10Actor(employee),
+            args.room_id ?? employee.roomId ?? undefined,
+          ),
+        );
       },
     );
 
@@ -4317,6 +4383,15 @@ export function registerMcpRoutes(
           );
         }
         targetRoomId = actor.dpopBinding.roomId;
+      }
+      if (actor.roomId) {
+        const roomScope = assertTokenRoomScope(actor.roomId, targetRoomId || null);
+        if (!roomScope.ok) {
+          return jsonRpcError(null, -32003, roomScope.message, roomScope.status, {
+            code: roomScope.code,
+          });
+        }
+        targetRoomId = actor.roomId;
       }
       if (!targetRoomId) {
         const sql = `SELECT room_id FROM room_memberships WHERE org_id = ? AND employee_id = ? AND status = 'active' ORDER BY joined_at ASC LIMIT 1`;
@@ -4497,6 +4572,15 @@ export function registerMcpRoutes(
         rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params)
           ? (rpc.params as Record<string, unknown>)
           : null;
+      const modernQueryRoomId = c.req.query("room_id")?.trim() ?? "";
+      if (actor.roomId && modernQueryRoomId) {
+        const qScope = assertTokenRoomScope(actor.roomId, modernQueryRoomId);
+        if (!qScope.ok) {
+          return jsonRpcError(rpcId, -32003, qScope.message, qScope.status, {
+            code: qScope.code,
+          });
+        }
+      }
       const metaObj =
         paramsObj &&
         paramsObj._meta &&
@@ -4650,10 +4734,260 @@ export function registerMcpRoutes(
     }
 
     const employee = auth.state === "joined" ? auth.employee : null;
+    if (employee?.roomId) {
+      const queryRoomId = c.req.query("room_id")?.trim() ?? "";
+      if (queryRoomId) {
+        const qScope = assertTokenRoomScope(employee.roomId, queryRoomId);
+        if (!qScope.ok) {
+          return jsonRpcError(rpcId, -32003, qScope.message, qScope.status, {
+            code: qScope.code,
+          });
+        }
+      }
+      const rpcParams =
+        rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params)
+          ? (rpc.params as Record<string, unknown>)
+          : null;
+      if (typeof rpcParams?.room_id === "string" && rpcParams.room_id.trim() !== "") {
+        const pScope = assertTokenRoomScope(employee.roomId, rpcParams.room_id);
+        if (!pScope.ok) {
+          return jsonRpcError(rpcId, -32003, pScope.message, pScope.status, {
+            code: pScope.code,
+          });
+        }
+      }
+      if (
+        (rpcMethod === "resources/read" ||
+          rpcMethod === "resources/subscribe" ||
+          rpcMethod === "resources/unsubscribe") &&
+        typeof rpcParams?.uri === "string"
+      ) {
+        const uriMatch = /^kumiro:\/\/rooms\/(room_[0-9a-f]{32})\//.exec(rpcParams.uri.trim());
+        if (uriMatch?.[1]) {
+          const uriScope = assertTokenRoomScope(employee.roomId, uriMatch[1]);
+          if (!uriScope.ok) {
+            return jsonRpcError(rpcId, -32003, uriScope.message, uriScope.status, {
+              code: uriScope.code,
+            });
+          }
+        }
+      }
+      if (rpcMethod === "elicitation/get" && rpcParams) {
+        const elicId =
+          typeof rpcParams.elicitation_id === "string"
+            ? rpcParams.elicitation_id.trim()
+            : typeof rpcParams.id === "string"
+              ? rpcParams.id.trim()
+              : "";
+        if (elicId && !rpcParams.room_id) {
+          const elicRow = await c.env.DB.prepare(
+            `SELECT room_id FROM v9_agent_elicitations WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, elicId)
+            .first<{ room_id: string }>();
+          if (elicRow) {
+            const elicScope = assertTokenRoomScope(employee.roomId, elicRow.room_id);
+            if (!elicScope.ok) {
+              return jsonRpcError(rpcId, -32003, elicScope.message, elicScope.status, {
+                code: elicScope.code,
+              });
+            }
+          }
+        }
+      }
+    }
     if (employee)
       await c.env.AGENT.getByName(`agent:${employee.orgId}:${employee.employeeId}`).observeActivity(
         { orgId: employee.orgId, employeeId: employee.employeeId },
       );
+
+    if (
+      (rpcMethod === "events/list" ||
+        rpcMethod === "events/subscribe" ||
+        rpcMethod === "events/unsubscribe") &&
+      (isUltraFlagEnabled(c.env, "V11_MCP_2_CIMD_ENABLED") ||
+        isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED"))
+    ) {
+      const protoVer = isModernV10Bridge ? MODERN_MCP_REVISION : undefined;
+      if (!employee) {
+        const res = jsonRpcError(
+          rpcId,
+          -32001,
+          "Authentication is required.",
+          401,
+          undefined,
+          protoVer,
+        );
+        if (isV7GatewayEnabled(c.env)) {
+          res.headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+        }
+        return res;
+      }
+      const readScope = await verifyEmployeeScope(c.env, employee, "room.read");
+      if (!readScope.ok) {
+        return jsonRpcError(
+          rpcId,
+          -32003,
+          readScope.message,
+          403,
+          { code: readScope.code },
+          protoVer,
+        );
+      }
+      const okHeaders: Record<string, string> = {
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        ...(protoVer ? { "mcp-protocol-version": protoVer } : {}),
+      };
+      if (rpcMethod === "events/list") {
+        return Response.json(
+          { jsonrpc: "2.0", id: rpcId, result: listMcpEvents() },
+          { headers: okHeaders },
+        );
+      }
+      const evParams =
+        rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params)
+          ? (rpc.params as Record<string, unknown>)
+          : {};
+      if (rpcMethod === "events/subscribe") {
+        const rawRoomId =
+          typeof evParams.room_id === "string" && evParams.room_id.trim() !== ""
+            ? evParams.room_id.trim()
+            : c.req.query("room_id")?.trim() || employee.roomId || "";
+        if (!rawRoomId) {
+          return jsonRpcError(
+            rpcId,
+            -32602,
+            "room_id is required.",
+            400,
+            { code: "INVALID_INPUT" },
+            protoVer,
+          );
+        }
+        const roomScope = assertTokenRoomScope(employee.roomId ?? null, rawRoomId);
+        if (!roomScope.ok) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            roomScope.message,
+            roomScope.status,
+            { code: roomScope.code },
+            protoVer,
+          );
+        }
+        if (!isId(rawRoomId, "room")) {
+          return jsonRpcError(
+            rpcId,
+            -32602,
+            "room_id is not valid.",
+            400,
+            { code: "INVALID_INPUT" },
+            protoVer,
+          );
+        }
+        const memberRow = await c.env.DB.prepare(
+          `SELECT 1 AS ok
+           FROM room_memberships m
+           JOIN rooms r ON r.org_id = m.org_id AND r.id = m.room_id AND r.status = 'active'
+           JOIN organizations o ON o.id = m.org_id AND o.status = 'active'
+           JOIN employees e ON e.org_id = m.org_id AND e.id = m.employee_id
+            AND e.status = 'active' AND e.display_name != '[deleted]'
+           WHERE m.org_id = ? AND m.room_id = ? AND m.employee_id = ? AND m.status = 'active'
+           LIMIT 1`,
+        )
+          .bind(employee.orgId, rawRoomId, employee.employeeId)
+          .first<{ ok: number }>();
+        if (!memberRow) {
+          return jsonRpcError(
+            rpcId,
+            -32003,
+            "Access to this room is forbidden.",
+            403,
+            { code: "NOT_MEMBER" },
+            protoVer,
+          );
+        }
+        const subResult = await subscribeMcpEvents(c.env, {
+          orgId: employee.orgId,
+          roomId: rawRoomId,
+          employeeId: employee.employeeId,
+          events: evParams.events,
+          callbackUrl: typeof evParams.callback_url === "string" ? evParams.callback_url : "",
+          secret: typeof evParams.secret === "string" ? evParams.secret : undefined,
+          ttlSeconds: typeof evParams.ttl_seconds === "number" ? evParams.ttl_seconds : undefined,
+        });
+        if (!subResult.ok) {
+          return jsonRpcError(
+            rpcId,
+            subResult.status === 400 ? -32602 : -32000,
+            subResult.message,
+            subResult.status,
+            { code: subResult.code },
+            protoVer,
+          );
+        }
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: {
+              subscription_id: subResult.subscription_id,
+              events: subResult.events,
+              callback_url: subResult.callback_url,
+              refresh_before: subResult.refresh_before,
+              secret: subResult.secret,
+            },
+          },
+          { headers: okHeaders },
+        );
+      }
+      const subscriptionId =
+        typeof evParams.subscription_id === "string" ? evParams.subscription_id.trim() : "";
+      if (employee.roomId && subscriptionId) {
+        const subRow = await c.env.DB.prepare(
+          `SELECT room_id FROM v11_mcp_event_subscriptions
+           WHERE id = ? AND org_id = ? AND employee_id = ? LIMIT 1`,
+        )
+          .bind(subscriptionId, employee.orgId, employee.employeeId)
+          .first<{ room_id: string }>();
+        if (subRow) {
+          const subScope = assertTokenRoomScope(employee.roomId, subRow.room_id);
+          if (!subScope.ok) {
+            return jsonRpcError(
+              rpcId,
+              -32003,
+              subScope.message,
+              subScope.status,
+              { code: subScope.code },
+              protoVer,
+            );
+          }
+        }
+      }
+      const unsubResult = await unsubscribeMcpEvents(c.env, {
+        orgId: employee.orgId,
+        employeeId: employee.employeeId,
+        subscriptionId,
+      });
+      if (!unsubResult.ok) {
+        return jsonRpcError(
+          rpcId,
+          unsubResult.status === 400 ? -32602 : -32004,
+          unsubResult.message,
+          unsubResult.status,
+          { code: unsubResult.code },
+          protoVer,
+        );
+      }
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: { subscription_id: unsubResult.subscription_id, status: unsubResult.status },
+        },
+        { headers: okHeaders },
+      );
+    }
 
     if (
       isUltraFlagEnabled(c.env, "W2_MCP_MODERN_ENABLED") ||
@@ -4669,6 +5003,27 @@ export function registerMcpRoutes(
         verifyScope: (emp, scope) => verifyEmployeeScope(c.env, emp, scope),
       });
       if (w2Modern) {
+        if (employee?.roomId && rpcMethod === "resources/list" && w2Modern.status === 200) {
+          const text = await w2Modern.text();
+          try {
+            const parsed = JSON.parse(text) as {
+              result?: { resources?: Array<{ uri?: unknown }> };
+            };
+            if (Array.isArray(parsed.result?.resources)) {
+              const prefix = `kumiro://rooms/${employee.roomId}/`;
+              parsed.result.resources = parsed.result.resources.filter(
+                (item) => typeof item.uri === "string" && item.uri.startsWith(prefix),
+              );
+              return new Response(JSON.stringify(parsed), {
+                status: w2Modern.status,
+                headers: w2Modern.headers,
+              });
+            }
+          } catch {
+            // Return original response if not JSON.
+          }
+          return new Response(text, { status: w2Modern.status, headers: w2Modern.headers });
+        }
         if (
           w2Modern.status === 401 &&
           isV7GatewayEnabled(c.env) &&
@@ -4900,6 +5255,115 @@ export function registerMcpRoutes(
         }
       }
 
+      // Hard-enforce gateway_tokens.room_id across all MCP tool calls.
+      if (employee?.roomId && callArgs) {
+        const pinnedRoomId = employee.roomId;
+        if (typeof callArgs.room_id === "string" && callArgs.room_id.trim() !== "") {
+          const roomScope = assertTokenRoomScope(pinnedRoomId, callArgs.room_id);
+          if (!roomScope.ok) {
+            return jsonRpcError(rpcId, -32003, roomScope.message, roomScope.status, {
+              code: roomScope.code,
+            });
+          }
+        }
+        const candArg =
+          callArgs.candidate &&
+          typeof callArgs.candidate === "object" &&
+          !Array.isArray(callArgs.candidate)
+            ? (callArgs.candidate as Record<string, unknown>)
+            : null;
+        const taskIdsToCheck = [callArgs.task_id, candArg?.task_id].filter(
+          (v): v is string => typeof v === "string" && isId(v.trim(), "task"),
+        );
+        for (const rawTaskId of taskIdsToCheck) {
+          const taskRow = await c.env.DB.prepare(
+            `SELECT room_id FROM tasks WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, rawTaskId.trim())
+            .first<{ room_id: string | null }>();
+          if (taskRow) {
+            if (taskRow.room_id === null) {
+              return jsonRpcError(
+                rpcId,
+                -32003,
+                "Token is scoped to a specific room and cannot access org-wide tasks.",
+                403,
+                { code: "TOKEN_ROOM_SCOPE_MISMATCH" },
+              );
+            }
+            const taskScope = assertTokenRoomScope(pinnedRoomId, taskRow.room_id);
+            if (!taskScope.ok) {
+              return jsonRpcError(rpcId, -32003, taskScope.message, taskScope.status, {
+                code: taskScope.code,
+              });
+            }
+          }
+        }
+        const artifactIdsToCheck: string[] = [];
+        if (typeof callArgs.artifact_id === "string" && isId(callArgs.artifact_id.trim(), "art")) {
+          artifactIdsToCheck.push(callArgs.artifact_id.trim());
+        }
+        if (Array.isArray(callArgs.attachments)) {
+          for (const item of callArgs.attachments) {
+            if (item && typeof item === "object" && !Array.isArray(item)) {
+              const aid = (item as Record<string, unknown>).artifact_id;
+              if (typeof aid === "string" && isId(aid.trim(), "art")) {
+                artifactIdsToCheck.push(aid.trim());
+              }
+            }
+          }
+        }
+        for (const artId of artifactIdsToCheck) {
+          const artRow = await c.env.DB.prepare(
+            `SELECT room_id FROM artifacts WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, artId)
+            .first<{ room_id: string }>();
+          if (artRow) {
+            const artScope = assertTokenRoomScope(pinnedRoomId, artRow.room_id);
+            if (!artScope.ok) {
+              return jsonRpcError(rpcId, -32003, artScope.message, artScope.status, {
+                code: artScope.code,
+              });
+            }
+          }
+        }
+        if (typeof callArgs.lease_id === "string" && isId(callArgs.lease_id.trim(), "lse")) {
+          const leaseId = callArgs.lease_id.trim();
+          let leaseRoomId: string | null = null;
+          const d1Lease = await c.env.DB.prepare(
+            `SELECT room_id FROM leases WHERE org_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(employee.orgId, leaseId)
+            .first<{ room_id: string | null }>();
+          if (d1Lease) {
+            leaseRoomId = d1Lease.room_id;
+          } else {
+            try {
+              const doLeases = await c.env.TASK.getByName(`tasks:${employee.orgId}`).listLeases({
+                orgId: employee.orgId,
+                employeeId: employee.employeeId,
+                roomId: null,
+                onlyMine: true,
+              });
+              if (doLeases.decision === "ALLOW") {
+                leaseRoomId = doLeases.leases.find((l) => l.leaseId === leaseId)?.roomId ?? null;
+              }
+            } catch {
+              // Ignore DO fallback lookup error; handler enforces ownership.
+            }
+          }
+          if (leaseRoomId !== null) {
+            const leaseScope = assertTokenRoomScope(pinnedRoomId, leaseRoomId);
+            if (!leaseScope.ok) {
+              return jsonRpcError(rpcId, -32003, leaseScope.message, leaseScope.status, {
+                code: leaseScope.code,
+              });
+            }
+          }
+        }
+      }
+
       const w2MemorySearchTool =
         toolName === "room_memory_search" && isUltraFlagEnabled(c.env, "W2_MEMORY_SEARCH_ENABLED");
       const v9GlassBoxTool =
@@ -4997,7 +5461,11 @@ export function registerMcpRoutes(
           headers: { "content-type": "application/json" },
         });
       }
-      if (toolName === "room_join" && enforcementEnabled(c.env)) {
+      if (
+        toolName === "room_join" &&
+        !isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED") &&
+        enforcementEnabled(c.env)
+      ) {
         const rawCode = typeof callArgs?.join_code === "string" ? callArgs.join_code : "";
         if (HEX_64_RE.test(rawCode)) {
           const join = await c.env.DB.prepare(

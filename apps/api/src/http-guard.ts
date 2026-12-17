@@ -20,6 +20,8 @@ const PUBLIC_DISCOVERY_PATHS = new Set([
   "/llms.txt",
 ]);
 
+const PUBLIC_PAIR_PATHS = new Set(["/v1/pair/claim", "/v1/pair/status"]);
+
 const MCP_CIMD_CORS_PATHS = new Set([
   "/mcp",
   "/oauth/mcp/register",
@@ -117,6 +119,9 @@ export function originDecision(c: GuardContext): OriginDecision {
   const apiOrigin = configuredApiOrigin(c.env);
   const path = c.req.path;
   if (PUBLIC_DISCOVERY_PATHS.has(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
+    return isValidPublicBrowserOrigin(origin) ? "match" : "reject";
+  }
+  if (PUBLIC_PAIR_PATHS.has(path) && (c.req.method === "POST" || c.req.method === "OPTIONS")) {
     return isValidPublicBrowserOrigin(origin) ? "match" : "reject";
   }
   if (isMcpCimdOpenCorsPath(c.env, path)) {
@@ -285,6 +290,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
     !isLandingPublicW7 &&
     !isLandingBillingPlans &&
     !PUBLIC_DISCOVERY_PATHS.has(c.req.path) &&
+    !PUBLIC_PAIR_PATHS.has(c.req.path) &&
     !isMcpCimdOpenCorsPath(c.env, c.req.path)
   ) {
     c.header("access-control-allow-credentials", "true");

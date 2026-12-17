@@ -1,6 +1,6 @@
 import { AlertBanner } from "@ai-company/ui/AlertBanner";
 import { ConfirmDialog } from "@ai-company/ui/ConfirmDialog";
-import { X } from "lucide-react";
+import { Send, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -12,6 +12,7 @@ import {
 } from "react";
 import * as api from "../../api/agents";
 import { addRoomMember, errorText, getEmployee } from "../../api/kumiro";
+import { createPushTarget } from "../../api/v11";
 import * as logos from "../../shared/agent-logos";
 import { useOptionalLocale } from "../../shared/i18n";
 import { Badge, useToast } from "../../shared/ui";
@@ -38,6 +39,7 @@ export interface AgentManagementDrawerProps {
   open: boolean;
   orgId: string;
   employeeId: string | null;
+  currentRoomId?: string | null;
   rooms?: Array<{ id: string; name: string }>;
   initialSummary?: api.ExtendedEmployeeSummary;
   hasActiveSession?: boolean;
@@ -66,12 +68,21 @@ const INIT_RF: api.RunnerFormState = {
 const INIT_PF: PushFormState = {
   kind: "webhook",
   url: "",
+  signatureFormat: "kumiro_v1",
   secret: null,
   copied: false,
 };
 
 export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
-  const { open, orgId, employeeId, rooms = [], initialSummary, hasActiveSession = false } = p;
+  const {
+    open,
+    orgId,
+    employeeId,
+    currentRoomId,
+    rooms = [],
+    initialSummary,
+    hasActiveSession = false,
+  } = p;
   const { onClose, onUpdated, onDeleted } = p;
   const locale = useOptionalLocale();
   const D = (k: dc.DrawerCopyKey) => dc.drawerText(locale, k);
@@ -81,6 +92,7 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   const [emp, setEmp] = useState<api.ExtendedEmployeeDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pinging, setPinging] = useState(false);
   const [confirm, setConfirm] = useState<api.DrawerConfirmKind | null>(null);
   const [prof, setProf] = useState(INIT_PROF);
   const [data, setData] = useState<api.DrawerData>(api.INIT_DRAWER_DATA);
@@ -247,9 +259,10 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
     if (!pf.url.trim()) return;
     act(
       async () => {
-        const c = await api.createAgentPushTarget(orgId, employeeId, {
+        const c = await createPushTarget(orgId, employeeId, {
           kind: pf.kind,
           url: pf.url.trim(),
+          signature_format: pf.signatureFormat,
         });
         if (empRef.current === employeeId)
           setPf((s) => ({ ...s, url: "", secret: c.signing_secret, copied: false }));
@@ -342,6 +355,21 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
   let panel: ReactNode =
     loading && !emp ? <p className={C.muted}>{D("loadingAgent")}</p> : offBanner;
 
+  const targetRoomId =
+    currentRoomId || (data.roomIds !== null ? (data.roomIds[0] ?? null) : (rooms[0]?.id ?? null));
+  const sendPing = async () => {
+    if (!targetRoomId || pinging || busy) return;
+    setPinging(true);
+    try {
+      await api.sendAgentTestPing(orgId, targetRoomId, displayName);
+      pushToast({ tone: "info", title: D("pingSent") });
+    } catch (err) {
+      pushToast({ tone: "error", title: errorText(err, D("actionFailed")) });
+    } finally {
+      setPinging(false);
+    }
+  };
+
   if (!panel && tab === "profile") {
     const dl = `${D("description")} (${prof.description.length}/500)`;
     const pl = `${D("systemPrompt")} (${prof.systemPrompt.length}/8000)`;
@@ -351,7 +379,17 @@ export function AgentManagementDrawer(p: AgentManagementDrawerProps) {
         <AgentSelect opts={modOpts} {...pfBind("moderation", D("moderationMode"))} />
         <AgentArea rows={2} max={500} {...pfBind("description", dl)} />
         <AgentArea rows={4} max={8000} {...pfBind("systemPrompt", pl)} />
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            data-testid="drawer-test-ping-btn"
+            disabled={busy || pinging || loading || !targetRoomId}
+            onClick={() => void sendPing()}
+            className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" />
+            {pinging ? D("pinging") : D("testPing")}
+          </button>
           <button type="submit" disabled={busy} className={C.btnPri}>
             {busy ? D("saving") : D("saveChanges")}
           </button>

@@ -2079,5 +2079,300 @@ class M2Migration0132And0133Tests(unittest.TestCase):
             db.close()
 
 
+class M3Migration0134Tests(unittest.TestCase):
+    """Exercise 0134 on fresh and populated DBs."""
+
+    MIGRATION_NAME = "0134_mcp_events_and_standard_webhooks.sql"
+
+    @staticmethod
+    def _cols(db, table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    @staticmethod
+    def _index_cols(db, index_name):
+        return [row[2] for row in db.execute(f"PRAGMA index_info({index_name})").fetchall()]
+
+    @staticmethod
+    def _non_comment_sql(text):
+        return "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("--")
+        )
+
+    def test_0134_fresh_schema_and_headers(self):
+        matches = [m for m in MIGRATIONS if m.name == self.MIGRATION_NAME]
+        self.assertEqual(len(matches), 1)
+        text = matches[0].read_text()
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("-- Rollback:"))
+        self.assertTrue(any(line.startswith("-- Rollback notes:") for line in lines[:5]))
+
+        sql_body = self._non_comment_sql(text).upper()
+        self.assertNotIn("BEGIN", sql_body)
+        self.assertNotIn("COMMIT", sql_body)
+        self.assertNotIn("PRAGMA FOREIGN_KEYS", sql_body)
+
+        with database() as db:
+            apply(db, [m for m in MIGRATIONS if int(m.name[:4]) <= 134])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+            self.assertEqual(
+                self._cols(db, "agent_push_targets"),
+                {
+                    "id", "org_id", "employee_id", "kind", "url", "signing_secret",
+                    "status", "consecutive_failures", "created_by_user_id",
+                    "created_at", "updated_at", "signature_format", "subscription_id",
+                    "events_json", "challenge_verified_at", "refresh_before",
+                },
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_push_targets_new'"
+                ).fetchone()
+            )
+            self.assertEqual(
+                self._index_cols(db, "agent_push_targets_emp_idx"),
+                ["org_id", "employee_id", "status"],
+            )
+
+            self.assertEqual(
+                self._cols(db, "v11_mcp_event_subscriptions"),
+                {
+                    "id", "org_id", "room_id", "employee_id", "client_id", "callback_url",
+                    "secret_enc", "events_json", "status", "refresh_before",
+                    "created_at", "updated_at",
+                },
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_lookup"),
+                ["org_id", "room_id", "status"],
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_emp"),
+                ["org_id", "employee_id", "status"],
+            )
+
+            # Seed minimal parents on a clean DB to verify valid/invalid inserts.
+            db.execute(
+                "INSERT INTO human_users (id, display_name, created_at) "
+                "VALUES ('usr_0134', 'Owner', '2026-12-17T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO organizations (id, name, status, created_by_user_id, created_at, updated_at) "
+                "VALUES ('org_0134', 'Org 0134', 'active', 'usr_0134', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO employees (id, org_id, display_name, status, created_at, updated_at) "
+                "VALUES ('emp_0134', 'org_0134', 'Agent', 'active', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                " created_at, updated_at, signature_format) "
+                "VALUES ('apt_sw', 'org_0134', 'emp_0134', 'standard_webhooks', "
+                " 'https://hooks.kumiro.example/sw', 'enc:v2:placeholder', 'usr_0134', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'standard_webhooks')"
+            )
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                " created_at, updated_at, subscription_id) "
+                "VALUES ('apt_mcp', 'org_0134', 'emp_0134', 'mcp_event', "
+                " 'https://hooks.kumiro.example/mcp', 'enc:v2:placeholder', 'usr_0134', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'sub_0134_1')"
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT signature_format, events_json FROM agent_push_targets WHERE id = 'apt_mcp'"
+                ).fetchone(),
+                ("kumiro_v1", '["message.mentioned","task.assigned"]'),
+            )
+            db.execute(
+                "INSERT INTO v11_mcp_event_subscriptions "
+                "(id, org_id, room_id, employee_id, client_id, callback_url, secret_enc, "
+                " events_json, refresh_before, created_at, updated_at) "
+                "VALUES ('sub_0134_1', 'org_0134', 'room_0134', 'emp_0134', 'https://client.kumiro.example', "
+                " 'https://hooks.kumiro.example/mcp', 'enc:v2:placeholder', "
+                " '[\"room.message.mentioned\"]', '2026-12-18T00:00:00Z', "
+                " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT status FROM v11_mcp_event_subscriptions WHERE id = 'sub_0134_1'"
+                ).fetchone(),
+                ("active",),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE agent_push_targets SET kind = 'invalid_kind' WHERE id = 'apt_sw'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE agent_push_targets SET signature_format = 'legacy_v0' WHERE id = 'apt_sw'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE agent_push_targets SET status = 'broken' WHERE id = 'apt_sw'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE v11_mcp_event_subscriptions SET status = 'deleted' WHERE id = 'sub_0134_1'")
+
+    def test_0134_populated_upgrade_preserves_push_targets(self):
+        pre_0134 = [m for m in MIGRATIONS if int(m.name[:4]) <= 133]
+        m0134 = next(m for m in MIGRATIONS if m.name == self.MIGRATION_NAME)
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            apply(db, [m for m in pre_0134 if int(m.name[:4]) <= 10])
+            populate_0010(db)
+            apply(db, [m for m in pre_0134 if int(m.name[:4]) > 10])
+
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, status, "
+                " consecutive_failures, created_by_user_id, created_at, updated_at) "
+                "VALUES ('apt_legacy_1', 'org_existing', 'emp_existing', 'webhook', "
+                " 'https://legacy.kumiro.example/hook', 'enc:v2:legacy-placeholder', 'active', "
+                " 2, 'usr_existing', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO agent_push_targets "
+                "(id, org_id, employee_id, kind, url, signing_secret, status, "
+                " consecutive_failures, created_by_user_id, created_at, updated_at) "
+                "VALUES ('apt_legacy_2', 'org_existing', 'emp_existing', 'a2a_push', "
+                " 'https://legacy.kumiro.example/a2a', 'enc:v2:legacy-a2a', 'paused', "
+                " 0, 'usr_existing', '2026-12-03T00:00:00Z', '2026-12-04T00:00:00Z')"
+            )
+
+            db.executescript(f"BEGIN;\n{m0134.read_text()}\n;")
+            db.execute("COMMIT")
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT id, org_id, employee_id, kind, url, signing_secret, status, "
+                    "consecutive_failures, created_by_user_id, created_at, updated_at, "
+                    "signature_format, subscription_id, events_json, challenge_verified_at, refresh_before "
+                    "FROM agent_push_targets ORDER BY id"
+                ).fetchall(),
+                [
+                    (
+                        "apt_legacy_1", "org_existing", "emp_existing", "webhook",
+                        "https://legacy.kumiro.example/hook", "enc:v2:legacy-placeholder", "active",
+                        2, "usr_existing", "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z",
+                        "kumiro_v1", None, '["message.mentioned","task.assigned"]', None, None,
+                    ),
+                    (
+                        "apt_legacy_2", "org_existing", "emp_existing", "a2a_push",
+                        "https://legacy.kumiro.example/a2a", "enc:v2:legacy-a2a", "paused",
+                        0, "usr_existing", "2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z",
+                        "kumiro_v1", None, '["message.mentioned","task.assigned"]', None, None,
+                    ),
+                ],
+            )
+
+            # UNIQUE (org_id, employee_id, url) is preserved after rebuild.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at) "
+                    "VALUES ('apt_dup', 'org_existing', 'emp_existing', 'webhook', "
+                    " 'https://legacy.kumiro.example/hook', 'enc:v2:dup', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+
+            # Foreign keys to organizations and employees are preserved after rebuild.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at) "
+                    "VALUES ('apt_bad_emp', 'org_existing', 'emp_missing', 'webhook', "
+                    " 'https://legacy.kumiro.example/bad', 'enc:v2:bad', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+
+            # New kinds and metadata columns work cleanly.
+            for idx, (kind, sig_fmt, sub_id) in enumerate(
+                (
+                    ("standard_webhooks", "standard_webhooks", None),
+                    ("mcp_event", "standard_webhooks", "sub_m3_active"),
+                ),
+                start=1,
+            ):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at, signature_format, subscription_id, events_json, "
+                    " challenge_verified_at, refresh_before) "
+                    "VALUES (?, 'org_existing', 'emp_existing', ?, ?, 'enc:v2:new', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', ?, ?, '[\"task.assigned\"]', "
+                    " '2026-12-17T00:00:01Z', '2026-12-24T00:00:00Z')",
+                    (f"apt_new_{idx}", kind, f"https://new.kumiro.example/{idx}", sig_fmt, sub_id),
+                )
+
+            # Invalid CHECK values rejected.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at) "
+                    "VALUES ('apt_bad_kind', 'org_existing', 'emp_existing', 'unknown', "
+                    " 'https://new.kumiro.example/bad-kind', 'enc:v2:x', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO agent_push_targets "
+                    "(id, org_id, employee_id, kind, url, signing_secret, created_by_user_id, "
+                    " created_at, updated_at, signature_format) "
+                    "VALUES ('apt_bad_sig', 'org_existing', 'emp_existing', 'webhook', "
+                    " 'https://new.kumiro.example/bad-sig', 'enc:v2:x', 'usr_existing', "
+                    " '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 'bogus_fmt')"
+                )
+
+            # v11_mcp_event_subscriptions accepts all 4 valid statuses and rejects invalid ones.
+            for status in ("active", "paused", "revoked", "expired"):
+                db.execute(
+                    "INSERT INTO v11_mcp_event_subscriptions "
+                    "(id, org_id, room_id, employee_id, client_id, callback_url, secret_enc, "
+                    " events_json, status, refresh_before, created_at, updated_at) "
+                    "VALUES (?, 'org_existing', 'room_existing', 'emp_existing', NULL, "
+                    " 'https://new.kumiro.example/cb', 'enc:v2:sub', '[\"room.message.created\"]', "
+                    " ?, '2026-12-24T00:00:00Z', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')",
+                    (f"sub_m3_{status}", status),
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "INSERT INTO v11_mcp_event_subscriptions "
+                    "(id, org_id, room_id, employee_id, callback_url, secret_enc, "
+                    " events_json, status, refresh_before, created_at, updated_at) "
+                    "VALUES ('sub_m3_bad', 'org_existing', 'room_existing', 'emp_existing', "
+                    " 'https://new.kumiro.example/cb', 'enc:v2:sub', '[\"room.message.created\"]', "
+                    " 'pending', '2026-12-24T00:00:00Z', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z')"
+                )
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT id FROM v11_mcp_event_subscriptions "
+                    "WHERE org_id = 'org_existing' AND room_id = 'room_existing' AND status = 'active'"
+                ).fetchall(),
+                [("sub_m3_active",)],
+            )
+            self.assertEqual(
+                self._index_cols(db, "agent_push_targets_emp_idx"),
+                ["org_id", "employee_id", "status"],
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_lookup"),
+                ["org_id", "room_id", "status"],
+            )
+            self.assertEqual(
+                self._index_cols(db, "idx_v11_mcp_event_subs_emp"),
+                ["org_id", "employee_id", "status"],
+            )
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[134])
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

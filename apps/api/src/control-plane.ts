@@ -1074,6 +1074,9 @@ async function deleteEmployee(c: Ctx): Promise<Response> {
       `DELETE FROM mcp_resource_subscriptions WHERE org_id = ? AND employee_id = ?`,
     ).bind(orgId, employeeId),
     c.env.DB.prepare(
+      `DELETE FROM v11_mcp_event_subscriptions WHERE org_id = ? AND employee_id = ?`,
+    ).bind(orgId, employeeId),
+    c.env.DB.prepare(
       `DELETE FROM v11_pending_agent_messages WHERE org_id = ? AND employee_id = ?`,
     ).bind(orgId, employeeId),
     c.env.DB.prepare(
