@@ -9,7 +9,7 @@ import {
   Plus,
   ShieldCheck,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   PLANS,
@@ -28,7 +28,7 @@ import {
   type UnifiedBillingSummary,
 } from "../api/billing";
 import { ApiError, errorText, getSession, safePlan, safeRef } from "../api/kumiro";
-import { readReferralCode } from "../api/session";
+import { onUnauthorized, readReferralCode, rememberReferralCode } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
 import { CONSOLE_URL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
@@ -63,6 +63,7 @@ export function CheckoutPage() {
 
   const requested = parseRequestedPlan(params.get("plan"), params.get("interval"));
   const requestedSeatsParam = params.get("seats");
+  const activeRef = safeRef(params.get("ref")) ?? safeRef(readReferralCode());
   const parseClampedSeats = (forTier: PaidPlanTier, raw: string | null): number => {
     if (forTier !== "team") return 1;
     if (raw === null || raw.trim() === "") return PLANS.team.minSeats;
@@ -85,7 +86,9 @@ export function CheckoutPage() {
   const [billing, setBilling] = useState<UnifiedBillingSummary | null>(null);
   const [checkingBilling, setCheckingBilling] = useState(true);
   const [billingError, setBillingError] = useState<string | null>(null);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const [busy, setBusy] = useState(false);
+  const redirectedRef = useRef(false);
 
   const plan = PLANS[tier];
   const effectiveSeats = plan.seatBased ? clampSeats(tier, seats) : 1;
@@ -96,6 +99,61 @@ export function CheckoutPage() {
   const periodShort = interval === "yearly" ? "yr" : "mo";
 
   const requestedPlanParam = `${requested.tier}_${requested.interval}`;
+  const requestedSeats = parseClampedSeats(requested.tier, requestedSeatsParam);
+
+  useEffect(() => {
+    if (activeRef) rememberReferralCode(activeRef);
+  }, [activeRef]);
+
+  const buildLoginUrl = useCallback(
+    (opts?: { plan?: string; seats?: number | null; ref?: string | null; expired?: boolean }) => {
+      const targetPlan = opts?.plan ?? requestedPlanParam;
+      const targetSeats =
+        opts && "seats" in opts
+          ? (opts.seats ?? null)
+          : requested.tier === "team"
+            ? requestedSeats
+            : null;
+      const targetRef = opts && "ref" in opts ? safeRef(opts.ref) : activeRef;
+
+      const nextQuery = new URLSearchParams({ plan: targetPlan });
+      if (targetSeats !== null) nextQuery.set("seats", String(targetSeats));
+      if (targetRef) nextQuery.set("ref", targetRef);
+      const next = `${CONSOLE_URL}/checkout?${nextQuery.toString()}`;
+
+      const loginQuery = new URLSearchParams();
+      if (opts?.expired) loginQuery.set("reason", "expired");
+      loginQuery.set("plan", targetPlan);
+      if (targetSeats !== null) loginQuery.set("seats", String(targetSeats));
+      if (targetRef) loginQuery.set("ref", targetRef);
+      loginQuery.set("next", next);
+      return `${CONSOLE_URL}/login?${loginQuery.toString()}`;
+    },
+    [activeRef, requested.tier, requestedPlanParam, requestedSeats],
+  );
+
+  const handleUnauthorized = useEffectEvent(() => {
+    if (redirectedRef.current) return;
+    redirectedRef.current = true;
+    const latestRef = activeRef ?? safeRef(readReferralCode());
+    if (latestRef) rememberReferralCode(latestRef);
+    void navigate(
+      buildLoginUrl({
+        plan: planCode,
+        seats: plan.seatBased ? effectiveSeats : null,
+        ref: latestRef,
+        expired: true,
+      }),
+      { replace: true },
+    );
+  });
+
+  useEffect(() => {
+    redirectedRef.current = false;
+    return onUnauthorized(() => {
+      handleUnauthorized();
+    });
+  }, []);
 
   useEffect(() => {
     document.title = "Checkout · Kumiro";
@@ -105,33 +163,33 @@ export function CheckoutPage() {
 
     void getSession()
       .then(async (session) => {
-        if (!alive) return;
+        if (!alive || redirectedRef.current) return;
         if (!session) {
-          const nextQuery = new URLSearchParams({ plan: requestedPlanParam });
-          if (requestedSeatsParam) nextQuery.set("seats", requestedSeatsParam);
-          const next = encodeURIComponent(`${CONSOLE_URL}/checkout?${nextQuery.toString()}`);
-          void navigate(
-            `${CONSOLE_URL}/login?plan=${encodeURIComponent(requestedPlanParam)}&next=${next}`,
-            { replace: true },
-          );
+          redirectedRef.current = true;
+          if (activeRef) rememberReferralCode(activeRef);
+          void navigate(buildLoginUrl(), { replace: true });
           return;
         }
         setOrgId(session.activeWorkspaceId);
         try {
           const summary = await getUnifiedBilling(session.activeWorkspaceId);
-          if (!alive) return;
+          if (!alive || redirectedRef.current) return;
           setBilling(summary);
           setBillingError(null);
         } catch (err) {
-          if (!alive) return;
+          if (!alive || redirectedRef.current) return;
+          if (err instanceof ApiError && err.status === 401 && err.code !== "TOTP_REQUIRED") {
+            handleUnauthorized();
+            return;
+          }
           setBilling(null);
           setBillingError(errorText(err, "Could not verify current billing status."));
         } finally {
-          if (alive) setCheckingBilling(false);
+          if (alive && !redirectedRef.current) setCheckingBilling(false);
         }
       })
       .catch((err) => {
-        if (!alive) return;
+        if (!alive || redirectedRef.current) return;
         setBillingError(errorText(err, "Could not verify session."));
         setCheckingBilling(false);
       });
@@ -139,7 +197,7 @@ export function CheckoutPage() {
     return () => {
       alive = false;
     };
-  }, [navigate, requestedPlanParam, requestedSeatsParam]);
+  }, [activeRef, buildLoginUrl, navigate, reloadSeq]);
 
   // Fail closed: only advertise a free trial once the API explicitly confirms trial_eligible === true.
   const trialEligible = !checkingBilling && billing?.trial_eligible === true;
@@ -152,10 +210,12 @@ export function CheckoutPage() {
     : `${formatUsd(unitUsd)}/${periodShort}`;
 
   const handlePay = async () => {
-    if (!orgId || busy || checkingBilling || alreadySubscribed || billingDisabled) return;
+    if (!orgId || busy || checkingBilling || alreadySubscribed || billingDisabled || billingError) {
+      return;
+    }
     setBusy(true);
     try {
-      const refCode = safeRef(params.get("ref")) ?? readReferralCode() ?? undefined;
+      const refCode = activeRef ?? safeRef(readReferralCode()) ?? undefined;
       const res = await createUnifiedCheckout(orgId, {
         plan_code: planCode,
         plan_tier: tier,
@@ -173,6 +233,10 @@ export function CheckoutPage() {
       pushToast({ tone: "info", title: "Redirecting to Dodo Payments…" });
       window.location.assign(res.checkout_url);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && err.code !== "TOTP_REQUIRED") {
+        handleUnauthorized();
+        return;
+      }
       if (err instanceof ApiError && err.status === 409 && err.code === "USE_CHANGE_PLAN") {
         pushToast({
           tone: "info",
@@ -288,9 +352,17 @@ export function CheckoutPage() {
                   <div
                     role="alert"
                     data-testid="checkout-billing-error"
-                    className="mt-5 rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-3.5 text-[12.5px] text-[var(--k-text-secondary)]"
+                    className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-3.5 text-[12.5px] text-[var(--k-text-secondary)]"
                   >
-                    {billingError}
+                    <span className="min-w-0 flex-1">{billingError}</span>
+                    <button
+                      type="button"
+                      data-testid="checkout-retry-btn"
+                      onClick={() => setReloadSeq((n) => n + 1)}
+                      className="inline-flex min-h-[44px] shrink-0 items-center justify-center rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+                    >
+                      Retry
+                    </button>
                   </div>
                 )}
 
@@ -458,7 +530,9 @@ export function CheckoutPage() {
                 <button
                   type="button"
                   data-testid="checkout-submit-btn"
-                  disabled={busy || !orgId || billingDisabled}
+                  disabled={
+                    busy || !orgId || checkingBilling || billingDisabled || Boolean(billingError)
+                  }
                   onClick={() => void handlePay()}
                   className="mt-6 inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-3 text-[14px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
                 >

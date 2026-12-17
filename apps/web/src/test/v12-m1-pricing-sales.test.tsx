@@ -1,10 +1,12 @@
 import { act, type ReactElement } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, saveSession } from "../api/session";
+import { clearSession, readReferralCode, saveSession } from "../api/session";
 import { ConsoleLayout } from "../console/ConsoleLayout";
 import { UnifiedBillingPage } from "../console/billing/UnifiedBillingPage";
+import HomeBelowFold from "../landing/HomeBelowFold";
 import { PricingPage } from "../landing/SatellitePages";
+import { LegalMarkdown } from "../landing/legal-markdown";
 import { BRAND_URLS } from "../shared/constants";
 import { I18nProvider } from "../shared/i18n";
 import { MotionProvider } from "../shared/motion";
@@ -21,6 +23,10 @@ vi.hoisted(() => {
   vi.stubGlobal("document", document);
   vi.stubGlobal("window", { document });
 });
+
+vi.mock("../landing/ScrollStorytelling", () => ({
+  LandingBelowFold: () => null,
+}));
 
 const ORG_ID = "org_placeholder_m1_sales";
 const USER_ID = "usr_placeholder_m1_sales";
@@ -41,47 +47,60 @@ function patchEnvironment() {
   host = mountHost();
   const proto = Host.prototype as unknown as {
     focus?: () => void;
+    contains?: (target: unknown) => boolean;
     querySelector?: (sel: string) => Host | null;
     querySelectorAll?: (sel: string) => Host[];
     scrollIntoView?: () => void;
   };
-  if (!proto.focus) proto.focus = () => undefined;
+  proto.focus = function (this: Host) {
+    (document as unknown as { activeElement: Host | null }).activeElement = this;
+  };
+  proto.contains = function (this: Host, target: unknown) {
+    return this.all().includes(target as Host);
+  };
   if (!proto.scrollIntoView) proto.scrollIntoView = () => undefined;
-  if (!proto.querySelector) {
-    proto.querySelector = function (this: Host, selector: string) {
-      const tag = selector.toLowerCase();
-      return this.all().find((n) => n.tagName.toLowerCase() === tag) ?? null;
-    };
-  }
-  if (!proto.querySelectorAll) {
-    proto.querySelectorAll = function (this: Host, selector: string) {
-      const parts = selector
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      return this.all().filter((n) => parts.some((p) => n.tagName.toLowerCase() === p));
-    };
-  }
+  const matchesSimpleSelector = (node: Host, rawPart: string): boolean => {
+    const part = rawPart.trim().toLowerCase();
+    if (!part) return false;
+    if (part === '[tabindex="0"]') return node.attributes.tabindex === "0";
+    if (part === "a[href]") return node.tagName.toLowerCase() === "a" && "href" in node.attributes;
+    if (part.endsWith(":not([disabled])")) {
+      const tag = part.slice(0, -":not([disabled])".length);
+      return node.tagName.toLowerCase() === tag && !("disabled" in node.attributes);
+    }
+    return node.tagName.toLowerCase() === part;
+  };
+  proto.querySelector = function (this: Host, selector: string) {
+    const parts = selector.split(",");
+    return this.all().find((n) => parts.some((p) => matchesSimpleSelector(n, p))) ?? null;
+  };
+  proto.querySelectorAll = function (this: Host, selector: string) {
+    const parts = selector.split(",");
+    return this.all().filter((n) => parts.some((p) => matchesSimpleSelector(n, p)));
+  };
 
   vi.stubGlobal("Element", Host);
   vi.stubGlobal("HTMLElement", Host);
   vi.stubGlobal("SVGElement", Host);
   vi.stubGlobal("getComputedStyle", () => ({ getPropertyValue: () => "" }));
 
+  const head = new Host("head");
   Object.assign(document.documentElement, {
     setAttribute: vi.fn(),
     getAttribute: vi.fn(),
   });
   Object.assign(document, {
     title: "",
+    head,
     querySelector: () => null,
-    getElementById: () => null,
+    getElementById: (id: string) => head.children.find((n) => n.attributes.id === id) ?? null,
     activeElement: null,
     cookie: "",
   });
 
   const media = Object.assign(new EventTarget(), { matches: true });
   const storage = new Map<string, string>();
+  const sessionStore = new Map<string, string>();
   Object.assign(window, {
     location: {
       protocol: "https:",
@@ -108,9 +127,13 @@ function patchEnvironment() {
       },
     },
     sessionStorage: {
-      getItem: () => null,
-      setItem: () => undefined,
-      removeItem: () => undefined,
+      getItem: (k: string) => sessionStore.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        sessionStore.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        sessionStore.delete(k);
+      },
     },
   });
 
@@ -231,9 +254,11 @@ beforeEach(() => {
 
 afterEach(async () => {
   clearSession();
+  delete (window as unknown as { turnstile?: unknown }).turnstile;
   await act(async () => {
     host.root.unmount();
   });
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -427,6 +452,295 @@ describe("PricingPage Contact Sales modal", () => {
     await submitForm(host.container, findByTestId(host.container, "contact-sales-form"));
     await flushMicrotasks();
     expect(findByTestId(host.container, "contact-sales-error").text()).toContain("Network error");
+  });
+
+  it("loads Turnstile script once when VITE_TURNSTILE_SITE_KEY is set, sends turnstile_token, resets on failure, and removes on close", async () => {
+    vi.stubEnv("VITE_TURNSTILE_SITE_KEY", "placeholder-turnstile-sitekey");
+    type CapturedOpts = {
+      sitekey: string;
+      action: string;
+      theme: string;
+      callback: (token: string) => void;
+      "expired-callback": () => void;
+      "error-callback": () => void;
+    };
+    let capturedOpts: CapturedOpts | null = null;
+    const renderSpy = vi.fn((_el: unknown, opts: CapturedOpts) => {
+      capturedOpts = opts;
+      return "widget_placeholder_1";
+    });
+    const resetSpy = vi.fn();
+    const removeSpy = vi.fn();
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse(
+          { error: { code: "VERIFICATION_FAILED", message: "Verification failed." } },
+          403,
+        ),
+      )
+      .mockResolvedValueOnce(makeJsonResponse({ ok: true, id: "lead_ts_1" }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await renderPricing();
+    // Script is not injected before modal opens.
+    expect((document.head as unknown as Host).children.length).toBe(0);
+
+    await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
+    const scripts = (document.head as unknown as Host).children;
+    expect(scripts.length).toBe(1);
+    const scriptNode = scripts[0] as Host & {
+      id?: string;
+      src?: string;
+      async?: boolean;
+      defer?: boolean;
+    };
+    expect(scriptNode.id).toBe("cf-turnstile-script");
+    expect(scriptNode.src).toBe(
+      "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit",
+    );
+    expect(scriptNode.async).toBe(true);
+    expect(scriptNode.defer).toBe(true);
+    expect(findByTestId(host.container, "contact-sales-submit").attributes).toHaveProperty(
+      "disabled",
+    );
+    expect(findByTestId(host.container, "contact-sales-turnstile-status")).toBeDefined();
+
+    // Script finishes loading -> renders Turnstile widget explicitly.
+    (window as unknown as { turnstile: unknown }).turnstile = {
+      render: renderSpy,
+      reset: resetSpy,
+      remove: removeSpy,
+    };
+    await act(async () => {
+      scriptNode.dispatchEvent(new Event("load"));
+    });
+    expect(renderSpy).toHaveBeenCalledTimes(1);
+    expect(capturedOpts).toMatchObject({
+      sitekey: "placeholder-turnstile-sitekey",
+      action: "contact_sales",
+      theme: "light",
+    });
+
+    // Token received -> submit enabled.
+    await act(async () => {
+      capturedOpts?.callback("placeholder-turnstile-token-01");
+    });
+    expect(findByTestId(host.container, "contact-sales-submit").attributes).not.toHaveProperty(
+      "disabled",
+    );
+
+    await typeInto(host.container, findByTestId(host.container, "contact-sales-name"), "Alex");
+    await typeInto(
+      host.container,
+      findByTestId(host.container, "contact-sales-email"),
+      "alex@company.example",
+    );
+    await typeInto(host.container, findByTestId(host.container, "contact-sales-message"), "Hello");
+
+    // Failed submit sends token, resets widget, and disables submit again.
+    await submitForm(host.container, findByTestId(host.container, "contact-sales-form"));
+    await flushMicrotasks();
+    const firstBody = JSON.parse(
+      String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body),
+    ) as Record<string, unknown>;
+    expect(firstBody.turnstile_token).toBe("placeholder-turnstile-token-01");
+    expect(resetSpy).toHaveBeenCalledWith("widget_placeholder_1");
+    expect(findByTestId(host.container, "contact-sales-submit").attributes).toHaveProperty(
+      "disabled",
+    );
+
+    // Fresh token -> succeeds and cleans up widget.
+    await act(async () => {
+      capturedOpts?.callback("placeholder-turnstile-token-02");
+    });
+    await submitForm(host.container, findByTestId(host.container, "contact-sales-form"));
+    await flushMicrotasks();
+    const secondBody = JSON.parse(
+      String((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body),
+    ) as Record<string, unknown>;
+    expect(secondBody.turnstile_token).toBe("placeholder-turnstile-token-02");
+    expect(findByTestId(host.container, "contact-sales-success")).toBeDefined();
+    expect(removeSpy).toHaveBeenCalledWith("widget_placeholder_1");
+
+    // Reopening reuses the single script tag without injecting duplicates.
+    await clickNode(host.container, findByTestId(host.container, "contact-sales-done"));
+    await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
+    expect((document.head as unknown as Host).children.length).toBe(1);
+    expect(renderSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows clear message when sitekey is empty and server returns 403 VERIFICATION_REQUIRED", async () => {
+    vi.stubEnv("VITE_TURNSTILE_SITE_KEY", "");
+    const fetchMock = vi.fn(async () =>
+      makeJsonResponse(
+        { error: { code: "VERIFICATION_REQUIRED", message: "Verification required." } },
+        403,
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await renderPricing();
+    await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
+    expect(maybeByTestId(host.container, "contact-sales-turnstile")).toBeUndefined();
+    expect(findByTestId(host.container, "contact-sales-submit").attributes).not.toHaveProperty(
+      "disabled",
+    );
+
+    await typeInto(host.container, findByTestId(host.container, "contact-sales-name"), "Alex");
+    await typeInto(
+      host.container,
+      findByTestId(host.container, "contact-sales-email"),
+      "alex@company.example",
+    );
+    await typeInto(host.container, findByTestId(host.container, "contact-sales-message"), "Hello");
+    await submitForm(host.container, findByTestId(host.container, "contact-sales-form"));
+    await flushMicrotasks();
+
+    const errText = findByTestId(host.container, "contact-sales-error").text();
+    expect(errText).toContain("Human verification is required and currently unavailable");
+    expect(errText).toContain("contact support");
+  });
+
+  it("traps Tab and Shift+Tab focus within ContactSalesModal", async () => {
+    await renderPricing();
+    await clickNode(host.container, findByTestId(host.container, "pricing-contact-sales-btn"));
+
+    const closeBtn = findByTestId(host.container, "contact-sales-close");
+    const submitBtn = findByTestId(host.container, "contact-sales-submit");
+
+    // Forward Tab from last focusable wraps to first focusable.
+    (submitBtn as unknown as { focus: () => void }).focus();
+    const tabForward = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+      key: "Tab",
+      shiftKey: false,
+    });
+    await act(async () => {
+      window.dispatchEvent(tabForward);
+    });
+    expect(tabForward.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Shift+Tab from first focusable wraps to last focusable.
+    const tabBack = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+      key: "Tab",
+      shiftKey: true,
+    });
+    await act(async () => {
+      window.dispatchEvent(tabBack);
+    });
+    expect(tabBack.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(submitBtn);
+  });
+});
+
+describe("LegalMarkdown inline code and Pricing CTA ref/signup gating", () => {
+  function FullLocationProbe() {
+    const loc = useLocation();
+    return (
+      <div data-testid="full-location-probe">
+        {loc.pathname}
+        {loc.search}
+      </div>
+    );
+  }
+
+  it("renders inline backtick code as styled <code> elements without literal backticks", async () => {
+    await renderEl(
+      <MemoryRouter>
+        <LegalMarkdown source={"Sent via `mail.kumiro.dev` with **bold** and [refund](/refund)."} />
+      </MemoryRouter>,
+    );
+
+    const codeNodes = host.container.all().filter((n) => n.tagName.toLowerCase() === "code");
+    expect(codeNodes.length).toBe(1);
+    expect(codeNodes[0]?.text()).toBe("mail.kumiro.dev");
+    expect(codeNodes[0]?.attributes.class).toContain("bg-[var(--k-bg-elevated)]");
+    expect(codeNodes[0]?.attributes.class).toContain("font-mono");
+    expect(codeNodes[0]?.attributes.class).toContain("text-[0.9em]");
+    expect(host.container.text()).not.toContain("`");
+  });
+
+  it("forwards ?ref= on PricingPage and HomeBelowFold when signup is enabled, and routes to /app/login when disabled", async () => {
+    const clickCardCta = async (cardTestId: string) => {
+      const card = findByTestId(host.container, cardTestId);
+      const btn = card.all().find((n) => n.tagName.toLowerCase() === "button");
+      if (!btn) throw new Error(`Missing CTA button in ${cardTestId}`);
+      await clickNode(host.container, btn);
+    };
+
+    for (const [cardId, expected] of [
+      ["pricing-card-free", "/app/signup?ref=partner_99"],
+      ["pricing-card-pro", "/app/signup?plan=pro_yearly&ref=partner_99"],
+      ["pricing-card-team", "/app/signup?plan=team_yearly&ref=partner_99"],
+    ] as const) {
+      await renderEl(
+        <MemoryRouter key={cardId} initialEntries={["/pricing?ref=partner_99"]}>
+          <I18nProvider>
+            <Routes>
+              <Route path="/pricing" element={<PricingPage />} />
+              <Route path="*" element={<FullLocationProbe />} />
+            </Routes>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+      await clickCardCta(cardId);
+      expect(findByTestId(host.container, "full-location-probe").text()).toBe(expected);
+    }
+    expect(readReferralCode()).toBe("partner_99");
+
+    // Signup disabled -> label "Sign in" and target /app/login
+    vi.stubEnv("VITE_ENABLE_SIGNUP", "false");
+    await renderEl(
+      <MemoryRouter key="pricing-closed" initialEntries={["/pricing?ref=partner_99"]}>
+        <I18nProvider>
+          <Routes>
+            <Route path="/pricing" element={<PricingPage />} />
+            <Route path="*" element={<FullLocationProbe />} />
+          </Routes>
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+    expect(findByTestId(host.container, "pricing-card-pro").text()).toContain("Sign in");
+    await clickCardCta("pricing-card-pro");
+    expect(findByTestId(host.container, "full-location-probe").text()).toBe(
+      "/app/login?plan=pro_yearly&ref=partner_99",
+    );
+
+    // HomeBelowFold mirrors signup toggle & ref forwarding
+    vi.stubEnv("VITE_ENABLE_SIGNUP", "true");
+    await renderEl(
+      <MemoryRouter key="home-open" initialEntries={["/?ref=partner_99"]}>
+        <I18nProvider>
+          <Routes>
+            <Route path="/" element={<HomeBelowFold />} />
+            <Route path="*" element={<FullLocationProbe />} />
+          </Routes>
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+    await clickCardCta("home-pricing-card-team");
+    expect(findByTestId(host.container, "full-location-probe").text()).toBe(
+      "/app/signup?plan=team_yearly&ref=partner_99",
+    );
+
+    vi.stubEnv("VITE_ENABLE_SIGNUP", "false");
+    await renderEl(
+      <MemoryRouter key="home-closed" initialEntries={["/?ref=partner_99"]}>
+        <I18nProvider>
+          <Routes>
+            <Route path="/" element={<HomeBelowFold />} />
+            <Route path="*" element={<FullLocationProbe />} />
+          </Routes>
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+    expect(findByTestId(host.container, "home-pricing-card-pro").text()).toContain("Sign in");
+    await clickCardCta("home-pricing-card-pro");
+    expect(findByTestId(host.container, "full-location-probe").text()).toBe(
+      "/app/login?plan=pro_yearly&ref=partner_99",
+    );
   });
 });
 

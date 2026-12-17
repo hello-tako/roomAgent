@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 
 /**
  * Minimal, safe renderer for the reviewed legal documents in docs/legal/*.md
- * (headings, paragraphs, lists, pipe tables, **bold**, [links](/path)). No raw HTML is
+ * (headings, paragraphs, lists, pipe tables, **bold**, `code`, [links](/path)). No raw HTML is
  * ever interpreted; only same-site paths and https links become anchors.
  */
 export type Block =
@@ -83,7 +83,7 @@ export function parseMarkdown(source: string): Block[] {
 
 export function renderInline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  const re = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -91,13 +91,22 @@ export function renderInline(text: string): ReactNode[] {
     if (m.index > last) out.push(text.slice(last, m.index));
     if (m[1] !== undefined)
       out.push(
-        <strong key={key++} className="font-semibold text-[var(--k-text)]">
+        <code
+          key={key++}
+          className="rounded bg-[var(--k-bg-elevated)] px-1 py-0.5 font-mono text-[0.9em]"
+        >
           {m[1]}
+        </code>,
+      );
+    else if (m[2] !== undefined)
+      out.push(
+        <strong key={key++} className="font-semibold text-[var(--k-text)]">
+          {m[2]}
         </strong>,
       );
     else {
-      const href = m[3] ?? "";
-      const label = m[2] ?? href;
+      const href = m[4] ?? "";
+      const label = m[3] ?? href;
       if (href.startsWith("/") && !href.startsWith("//"))
         out.push(
           <Link

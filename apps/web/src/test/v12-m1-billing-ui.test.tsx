@@ -1,7 +1,7 @@
 import { act, type ReactElement } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, saveSession } from "../api/session";
+import { clearSession, readReferralCode, rememberReferralCode, saveSession } from "../api/session";
 import { CheckoutPage } from "../console/CheckoutPage";
 import { ConsoleLayout } from "../console/ConsoleLayout";
 import W7CommercialPage from "../console/W7CommercialPage";
@@ -79,6 +79,7 @@ function patchEnvironment() {
     cookie: "",
   });
 
+  const sessionStore = new Map<string, string>();
   const media = Object.assign(new EventTarget(), { matches: true });
   Object.assign(window, {
     location: {
@@ -99,9 +100,13 @@ function patchEnvironment() {
       removeItem: () => undefined,
     },
     sessionStorage: {
-      getItem: () => null,
-      setItem: () => undefined,
-      removeItem: () => undefined,
+      getItem: (k: string) => sessionStore.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        sessionStore.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        sessionStore.delete(k);
+      },
     },
   });
 
@@ -181,6 +186,16 @@ async function renderEl(element: ReactElement) {
 function LocationProbe() {
   const loc = useLocation();
   return <div data-testid="location-probe">{loc.pathname}</div>;
+}
+
+function FullLocationProbe() {
+  const loc = useLocation();
+  return (
+    <div data-testid="full-location-probe">
+      {loc.pathname}
+      {loc.search}
+    </div>
+  );
 }
 
 function renderInConsole(initialPath: string, child: ReactElement) {
@@ -488,6 +503,205 @@ describe("CheckoutPage (T017)", () => {
       </ThemeProvider>,
     );
     expect(findByTestId(host.container, "checkout-seat-count").text()).toBe("200");
+  });
+
+  it("preserves plan, seats, ref, and next on signed-out redirect, remembers valid ref, and drops invalid ref", async () => {
+    clearSession();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => makeJsonResponse({ error: { code: "SESSION_INVALID" } }, 401)),
+    );
+
+    await renderEl(
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <MemoryRouter
+              key="valid-ref"
+              initialEntries={["/app/checkout?plan=team_monthly&seats=5&ref=partner_42"]}
+            >
+              <Routes>
+                <Route path="/app/checkout" element={<CheckoutPage />} />
+                <Route path="/app/login" element={<FullLocationProbe />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    const loc = new URL(
+      findByTestId(host.container, "full-location-probe").text(),
+      "https://console.kumiro.example",
+    );
+    expect(loc.pathname).toBe("/app/login");
+    expect(loc.searchParams.get("plan")).toBe("team_monthly");
+    expect(loc.searchParams.get("seats")).toBe("5");
+    expect(loc.searchParams.get("ref")).toBe("partner_42");
+    expect(loc.searchParams.get("next")).toBe(
+      "/app/checkout?plan=team_monthly&seats=5&ref=partner_42",
+    );
+    expect(readReferralCode()).toBe("partner_42");
+
+    // Stored ref survives when ?ref= is absent; invalid ?ref= is rejected.
+    window.sessionStorage.removeItem("kumiro.ref");
+    await renderEl(
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <MemoryRouter
+              key="bad-ref"
+              initialEntries={["/app/checkout?plan=team_yearly&seats=4&ref=../bad"]}
+            >
+              <Routes>
+                <Route path="/app/checkout" element={<CheckoutPage />} />
+                <Route path="/app/login" element={<FullLocationProbe />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    const badLoc = new URL(
+      findByTestId(host.container, "full-location-probe").text(),
+      "https://console.kumiro.example",
+    );
+    expect(badLoc.pathname).toBe("/app/login");
+    expect(badLoc.searchParams.get("seats")).toBe("4");
+    expect(badLoc.searchParams.get("ref")).toBeNull();
+    expect(readReferralCode()).toBeNull();
+
+    // Falls back to stored valid ref when query param is omitted.
+    rememberReferralCode("stored_ref_7");
+    await renderEl(
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <MemoryRouter
+              key="stored-ref"
+              initialEntries={["/app/checkout?plan=team_monthly&seats=3"]}
+            >
+              <Routes>
+                <Route path="/app/checkout" element={<CheckoutPage />} />
+                <Route path="/app/login" element={<FullLocationProbe />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    const storedLoc = new URL(
+      findByTestId(host.container, "full-location-probe").text(),
+      "https://console.kumiro.example",
+    );
+    expect(storedLoc.searchParams.get("ref")).toBe("stored_ref_7");
+    expect(storedLoc.searchParams.get("seats")).toBe("3");
+  });
+
+  it("redirects cleanly to /app/login with carry params on 401 via onUnauthorized", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        makeJsonResponse({ error: { code: "SESSION_INVALID", message: "Expired." } }, 401),
+      ),
+    );
+
+    await renderEl(
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={["/app/checkout?plan=team_monthly&seats=4&ref=ref_ok_1"]}>
+              <Routes>
+                <Route path="/app/checkout" element={<CheckoutPage />} />
+                <Route path="/app/login" element={<FullLocationProbe />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    const loc = new URL(
+      findByTestId(host.container, "full-location-probe").text(),
+      "https://console.kumiro.example",
+    );
+    expect(loc.pathname).toBe("/app/login");
+    expect(loc.searchParams.get("reason")).toBe("expired");
+    expect(loc.searchParams.get("plan")).toBe("team_monthly");
+    expect(loc.searchParams.get("seats")).toBe("4");
+    expect(loc.searchParams.get("ref")).toBe("ref_ok_1");
+    expect(loc.searchParams.get("next")).toBe(
+      "/app/checkout?plan=team_monthly&seats=4&ref=ref_ok_1",
+    );
+  });
+
+  it("disables checkout-submit-btn on billingError and reloads getUnifiedBilling on Retry", async () => {
+    let billingCalls = 0;
+    let checkoutPosts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.endsWith(`/orgs/${ORG_ID}/billing`) && method === "GET") {
+          billingCalls += 1;
+          if (billingCalls === 1) {
+            return makeJsonResponse(
+              { error: { code: "UPSTREAM_ERROR", message: "Billing temporarily unavailable." } },
+              500,
+            );
+          }
+          return makeJsonResponse({
+            billing_enabled: true,
+            can_manage: true,
+            status: "free",
+            trial_eligible: true,
+            plan: { code: "free", tier: "free", status: "free", interval: "none", seats: 1 },
+          });
+        }
+        if (url.endsWith(`/orgs/${ORG_ID}/billing/checkout`) && method === "POST") {
+          checkoutPosts += 1;
+          return makeJsonResponse({
+            status: "created",
+            checkout_url: "https://checkout.dodopayments.com/s/1",
+          });
+        }
+        return makeJsonResponse({ ok: true });
+      }),
+    );
+
+    await renderEl(
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={["/app/checkout?plan=pro_monthly"]}>
+              <Routes>
+                <Route path="/app/checkout" element={<CheckoutPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    expect(findByTestId(host.container, "checkout-billing-error").text()).toContain(
+      "Billing temporarily unavailable.",
+    );
+    expect(findByTestId(host.container, "checkout-submit-btn").attributes).toHaveProperty(
+      "disabled",
+    );
+    expect(checkoutPosts).toBe(0);
+
+    await clickNode(host.container, findByTestId(host.container, "checkout-retry-btn"));
+    await flushMicrotasks();
+
+    expect(billingCalls).toBe(2);
+    expect(maybeByTestId(host.container, "checkout-billing-error")).toBeUndefined();
+    expect(findByTestId(host.container, "checkout-submit-btn").attributes).not.toHaveProperty(
+      "disabled",
+    );
   });
 });
 
@@ -857,6 +1071,216 @@ describe("UnifiedBillingPage (T017)", () => {
     });
     expect(maybeByTestId(host.container, "billing-reconcile-banner")).toBeUndefined();
     expect(findByTestId(host.container, "billing-confirmed-banner").text()).toContain("Pro");
+  });
+
+  it("cancels polling, skips /billing/plans, clears stale state, and blocks stale orgId overwrites on workspace switch", async () => {
+    vi.useFakeTimers();
+    const ORG_A = ORG_ID;
+    const ORG_B = "org_placeholder_m1_beta";
+    const fetchedUrls: string[] = [];
+    let alphaBillingCalls = 0;
+    let resolveAlphaPoll: ((res: Response) => void) | null = null;
+    let resolveAlphaPollInvoices: ((res: Response) => void) | null = null;
+    let holdNextAlpha = false;
+
+    const proPayload = (org: string) => ({
+      billing_enabled: true,
+      can_manage: true,
+      is_owner: true,
+      status: "active",
+      portal_available: true,
+      refund_eligible: false,
+      plan: { code: "pro_monthly", tier: "pro", status: "active", interval: "monthly", seats: 1 },
+      subscription: {
+        org_id: org,
+        plan_code: "pro_monthly",
+        plan_tier: "pro",
+        billing_interval: "monthly",
+        seats: 1,
+        status: "active",
+        pending_plan_change: null,
+      },
+      usage: {},
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+        fetchedUrls.push(url);
+        if (url.includes("/rooms")) return makeJsonResponse({ items: [], next_cursor: null });
+        if (url.includes("/notifications")) return makeJsonResponse([]);
+
+        if (url.endsWith(`/orgs/${ORG_A}/billing`) && method === "GET") {
+          alphaBillingCalls += 1;
+          if (holdNextAlpha) {
+            holdNextAlpha = false;
+            return new Promise<Response>((resolve) => {
+              resolveAlphaPoll = resolve;
+            });
+          }
+          return makeJsonResponse(proPayload(ORG_A));
+        }
+        if (url.endsWith(`/orgs/${ORG_A}/billing/invoices`) && method === "GET") {
+          if (resolveAlphaPoll && !resolveAlphaPollInvoices) {
+            return new Promise<Response>((resolve) => {
+              resolveAlphaPollInvoices = resolve;
+            });
+          }
+          return makeJsonResponse({
+            invoices: [
+              {
+                id: "inv_alpha_1",
+                org_id: ORG_A,
+                plan_code: "pro",
+                billing_interval: "monthly",
+                seat_quantity: 1,
+                subtotal_cents: 800,
+                tax_cents: 0,
+                total_cents: 800,
+                currency: "USD",
+                status: "paid",
+                refund_status: "none",
+                dispute_status: "none",
+                created_at: "2026-12-10T00:00:00Z",
+              },
+            ],
+          });
+        }
+        if (url.endsWith(`/orgs/${ORG_A}/billing/change-plan`) && method === "POST") {
+          return makeJsonResponse(
+            {
+              status: "pending_webhook",
+              pending_plan_code: "team_monthly",
+              pending_plan_tier: "team",
+              pending_billing_interval: "monthly",
+              pending_seat_quantity: 2,
+            },
+            202,
+          );
+        }
+        if (url.endsWith(`/orgs/${ORG_B}/billing`) && method === "GET") {
+          return makeJsonResponse({
+            billing_enabled: true,
+            can_manage: true,
+            is_owner: true,
+            status: "free",
+            trial_eligible: true,
+            portal_available: false,
+            refund_eligible: false,
+            plan: { code: "free", tier: "free", status: "free", interval: "none", seats: 1 },
+            usage: {},
+          });
+        }
+        if (url.endsWith(`/orgs/${ORG_B}/billing/invoices`) && method === "GET") {
+          return makeJsonResponse({ invoices: [] });
+        }
+        return makeJsonResponse({ ok: true });
+      }),
+    );
+
+    const renderOrg = (activeOrg: string) =>
+      renderEl(
+        <MotionProvider>
+          <ThemeProvider>
+            <I18nProvider>
+              <ToastProvider>
+                <MemoryRouter initialEntries={["/app/billing"]}>
+                  <Routes>
+                    <Route path="/app/*" element={<ConsoleLayout />}>
+                      <Route path="billing" element={<UnifiedBillingPage orgId={activeOrg} />} />
+                    </Route>
+                  </Routes>
+                </MemoryRouter>
+              </ToastProvider>
+            </I18nProvider>
+          </ThemeProvider>
+        </MotionProvider>,
+      );
+
+    await renderOrg(ORG_A);
+    expect(findByTestId(host.container, "billing-current-card").text()).toContain("Pro");
+    expect(maybeByTestId(host.container, "billing-invoice-row-inv_alpha_1")).toBeDefined();
+    expect(fetchedUrls.some((u) => u.endsWith("/billing/plans"))).toBe(false);
+
+    // Start polling on ORG_A via 202 pending_webhook.
+    await clickNode(host.container, findByTestId(host.container, "billing-select-plan-team"));
+    await clickNode(host.container, findByTestId(host.container, "confirm-dialog-confirm"));
+    await flushMicrotasks();
+    expect(maybeByTestId(host.container, "billing-reconcile-banner")).toBeDefined();
+
+    // Trigger one poll for ORG_A and hold it in flight.
+    holdNextAlpha = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BILLING_POLL_INTERVAL_MS);
+    });
+    expect(resolveAlphaPoll).not.toBeNull();
+    const alphaCallsBeforeSwitch = alphaBillingCalls;
+
+    // Switch workspace to ORG_B while ORG_A poll is in flight.
+    await renderOrg(ORG_B);
+    expect(findByTestId(host.container, "billing-current-card").text()).toContain("Free");
+    expect(findByTestId(host.container, "billing-current-card").text()).not.toContain("Pro");
+    expect(maybeByTestId(host.container, "billing-invoice-row-inv_alpha_1")).toBeUndefined();
+    expect(maybeByTestId(host.container, "billing-reconcile-banner")).toBeUndefined();
+
+    // Late ORG_A response carrying Team (which would satisfy ORG_A's poll) must be ignored.
+    await act(async () => {
+      resolveAlphaPoll?.(
+        makeJsonResponse({
+          billing_enabled: true,
+          can_manage: true,
+          is_owner: true,
+          status: "active",
+          portal_available: true,
+          refund_eligible: false,
+          plan: {
+            code: "team_monthly",
+            tier: "team",
+            status: "active",
+            interval: "monthly",
+            seats: 2,
+          },
+          usage: {},
+        }),
+      );
+      resolveAlphaPollInvoices?.(
+        makeJsonResponse({
+          invoices: [
+            {
+              id: "inv_alpha_late",
+              org_id: ORG_A,
+              plan_code: "team",
+              billing_interval: "monthly",
+              seat_quantity: 2,
+              subtotal_cents: 4000,
+              tax_cents: 0,
+              total_cents: 4000,
+              currency: "USD",
+              status: "paid",
+              refund_status: "none",
+              dispute_status: "none",
+              created_at: "2026-12-11T00:00:00Z",
+            },
+          ],
+        }),
+      );
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(findByTestId(host.container, "billing-current-card").text()).toContain("Free");
+    expect(findByTestId(host.container, "billing-current-card").text()).not.toContain("Team");
+    expect(maybeByTestId(host.container, "billing-invoice-row-inv_alpha_late")).toBeUndefined();
+    expect(maybeByTestId(host.container, "billing-confirmed-banner")).toBeUndefined();
+    expect(host.container.text()).not.toContain("Your subscription is now");
+
+    // Polling interval for ORG_A must remain stopped.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BILLING_POLL_INTERVAL_MS * 3);
+    });
+    expect(alphaBillingCalls).toBe(alphaCallsBeforeSwitch);
   });
 });
 

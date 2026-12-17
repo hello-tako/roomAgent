@@ -22,7 +22,6 @@ import {
   createUnifiedPortalSession,
   getUnifiedBilling,
   hasBlockingPaidSubscription,
-  listUnifiedBillingPlans,
   listUnifiedInvoices,
   reactivateUnifiedSubscription,
   refundUnifiedSubscription,
@@ -403,13 +402,22 @@ export function UnifiedBillingPage({
         : null;
   const targetPlanParam = params.get("plan");
 
-  const [summary, setSummary] = useState<UnifiedBillingSummary | null>(null);
-  const [invoices, setInvoices] = useState<UnifiedBillingInvoice[]>([]);
+  const [scopedSummary, setScopedSummary] = useState<{
+    orgId: string;
+    data: UnifiedBillingSummary;
+  } | null>(null);
+  const [scopedInvoices, setScopedInvoices] = useState<{
+    orgId: string;
+    items: UnifiedBillingInvoice[];
+  } | null>(null);
+  const summary = scopedSummary && scopedSummary.orgId === orgId ? scopedSummary.data : null;
+  const invoices = scopedInvoices && scopedInvoices.orgId === orgId ? scopedInvoices.items : [];
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [seatsError, setSeatsError] = useState<string | null>(null);
   const [interval, setIntervalState] = useState<BillingInterval>("monthly");
   const intervalInitializedRef = useRef(false);
+  const checkoutHandledRef = useRef<string | null>(null);
   const [targetTeamSeats, setTargetTeamSeats] = useState<number>(PLANS.team.minSeats);
   const [busy, setBusy] = useState(false);
   const [portalBusy, setPortalBusy] = useState(false);
@@ -419,6 +427,10 @@ export function UnifiedBillingPage({
   const [reconcileTimedOut, setReconcileTimedOut] = useState(false);
   const [confirmedMessage, setConfirmedMessage] = useState<string | null>(null);
 
+  const activeOrgIdRef = useRef(orgId);
+  activeOrgIdRef.current = orgId;
+  const prevOrgIdRef = useRef(orgId);
+  const requestSeqRef = useRef(0);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -441,57 +453,103 @@ export function UnifiedBillingPage({
     };
   }, [stopPolling]);
 
-  const fetchBillingState = useCallback(
-    async (opts?: { includePlans?: boolean }): Promise<UnifiedBillingSummary | null> => {
-      if (!orgId) return null;
-      const tasks = [
-        getUnifiedBilling(orgId),
-        listUnifiedInvoices(orgId),
-        ...(opts?.includePlans ? [listUnifiedBillingPlans()] : []),
-      ] as const;
-      const [billingRes, invoicesRes] = await Promise.allSettled(tasks);
-      if (!mountedRef.current) return null;
-
-      if (billingRes.status === "rejected") {
-        setLoadError(errorText(billingRes.reason, "Could not load billing."));
-        setLoading(false);
-        onSummaryLoadedRef.current?.(null);
-        return null;
-      }
-
-      const next = billingRes.value;
-      setSummary(next);
+  useEffect(() => {
+    activeOrgIdRef.current = orgId;
+    if (prevOrgIdRef.current !== orgId) {
+      prevOrgIdRef.current = orgId;
+      stopPolling();
+      requestSeqRef.current += 1;
+      intervalInitializedRef.current = false;
+      checkoutHandledRef.current = null;
+      setScopedSummary(null);
+      setScopedInvoices(null);
       setLoadError(null);
-      if (invoicesRes.status === "fulfilled") {
-        setInvoices(invoicesRes.value);
-      }
-      if (!intervalInitializedRef.current) {
-        setIntervalState(next.plan.interval === "yearly" ? "yearly" : "monthly");
-        if (next.plan.tier === "team") {
-          setTargetTeamSeats(clampSeats("team", next.plan.seats));
-        }
-        intervalInitializedRef.current = true;
-      }
+      setSeatsError(null);
+      setLoading(Boolean(orgId));
+      setBusy(false);
+      setPortalBusy(false);
+      setPendingConfirm(null);
+      setTargetTeamSeats(PLANS.team.minSeats);
+      setReconciling(false);
+      setReconcileTimedOut(false);
+      setConfirmedMessage(null);
+    }
+    return () => {
+      stopPolling();
+      requestSeqRef.current += 1;
+    };
+  }, [orgId, stopPolling]);
+
+  const fetchBillingState = useCallback(async (): Promise<UnifiedBillingSummary | null> => {
+    if (!orgId) return null;
+    const targetOrgId = orgId;
+    const reqSeq = ++requestSeqRef.current;
+    const [billingRes, invoicesRes] = await Promise.allSettled([
+      getUnifiedBilling(targetOrgId),
+      listUnifiedInvoices(targetOrgId),
+    ]);
+    if (
+      !mountedRef.current ||
+      activeOrgIdRef.current !== targetOrgId ||
+      requestSeqRef.current !== reqSeq
+    ) {
+      return null;
+    }
+
+    if (billingRes.status === "rejected") {
+      setLoadError(errorText(billingRes.reason, "Could not load billing."));
       setLoading(false);
-      onSummaryLoadedRef.current?.(next);
-      return next;
-    },
-    [orgId],
-  );
+      onSummaryLoadedRef.current?.(null);
+      return null;
+    }
+
+    const next = billingRes.value;
+    setScopedSummary({ orgId: targetOrgId, data: next });
+    setLoadError(null);
+    if (invoicesRes.status === "fulfilled") {
+      setScopedInvoices({ orgId: targetOrgId, items: invoicesRes.value });
+    }
+    if (!intervalInitializedRef.current) {
+      setIntervalState(next.plan.interval === "yearly" ? "yearly" : "monthly");
+      if (next.plan.tier === "team") {
+        setTargetTeamSeats(clampSeats("team", next.plan.seats));
+      }
+      intervalInitializedRef.current = true;
+    }
+    setLoading(false);
+    onSummaryLoadedRef.current?.(next);
+    return next;
+  }, [orgId]);
 
   const startPolling = useCallback(
     (target: PollTarget) => {
       stopPolling();
+      const targetOrgId = orgId;
+      if (!targetOrgId || activeOrgIdRef.current !== targetOrgId) return;
       const seq = pollSeqRef.current;
       let attempts = 0;
       setReconciling(true);
       setReconcileTimedOut(false);
       setConfirmedMessage(null);
 
-      pollTimerRef.current = globalThis.setInterval(() => {
+      const timerId = globalThis.setInterval(() => {
+        if (
+          !mountedRef.current ||
+          pollSeqRef.current !== seq ||
+          activeOrgIdRef.current !== targetOrgId
+        ) {
+          globalThis.clearInterval(timerId);
+          return;
+        }
         attempts += 1;
         void fetchBillingState().then((next) => {
-          if (!mountedRef.current || pollSeqRef.current !== seq) return;
+          if (
+            !mountedRef.current ||
+            pollSeqRef.current !== seq ||
+            activeOrgIdRef.current !== targetOrgId
+          ) {
+            return;
+          }
           if (next && isPollSatisfied(next, target)) {
             stopPolling();
             setReconciling(false);
@@ -522,10 +580,12 @@ export function UnifiedBillingPage({
           }
         });
       }, BILLING_POLL_INTERVAL_MS);
+      pollTimerRef.current = timerId;
     },
     [
       copy,
       fetchBillingState,
+      orgId,
       pushToast,
       setParams,
       stopPolling,
@@ -538,10 +598,9 @@ export function UnifiedBillingPage({
     if (!embedded) {
       document.title = `${t.console.nav.billing} · Kumiro Console`;
     }
-    void fetchBillingState({ includePlans: true });
+    void fetchBillingState();
   }, [embedded, fetchBillingState, refreshKey, t.console.nav.billing]);
 
-  const checkoutHandledRef = useRef<string | null>(null);
   useEffect(() => {
     if (!checkoutParam || !orgId) return;
     if (checkoutHandledRef.current === checkoutParam) return;
@@ -578,11 +637,14 @@ export function UnifiedBillingPage({
 
   const handleOpenPortal = async () => {
     if (!orgId || portalBusy) return;
+    const targetOrgId = orgId;
     setPortalBusy(true);
     try {
-      const res = await createUnifiedPortalSession(orgId);
+      const res = await createUnifiedPortalSession(targetOrgId);
+      if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
       window.location.assign(res.url);
     } catch (err) {
+      if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
       pushToast({
         tone: "error",
         title: "Billing portal unavailable",
@@ -615,10 +677,12 @@ export function UnifiedBillingPage({
         : `Change Team seats from ${current} to ${next} (${formatUsd(totalUsd)}/${periodShort}). Effective on next billing date.`,
       confirmLabel: "Update seats",
       run: async () => {
+        const targetOrgId = orgId;
         setBusy(true);
         setSeatsError(null);
         try {
-          const res = await updateUnifiedSeats(orgId, next);
+          const res = await updateUnifiedSeats(targetOrgId, next);
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           if (res.status === "requested") {
             if (res.effective_at === "immediately") {
               pushToast({
@@ -634,18 +698,23 @@ export function UnifiedBillingPage({
               });
             } else {
               await fetchBillingState();
+              if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
               pushToast({ tone: "info", title: copy.seatsScheduledToast(next) });
             }
           } else {
             await fetchBillingState();
+            if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
             pushToast({ tone: "success", title: copy.seatsUpdatedToast(next) });
           }
         } catch (err) {
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           const msg = formatSeatsInUseError(err);
           setSeatsError(msg);
           pushToast({ tone: "error", title: msg });
         } finally {
-          setBusy(false);
+          if (mountedRef.current && activeOrgIdRef.current === targetOrgId) {
+            setBusy(false);
+          }
         }
       },
     });
@@ -688,15 +757,21 @@ export function UnifiedBillingPage({
           "Your paid subscription will cancel at the end of the current billing period and revert to the Free plan.",
         confirmLabel: "Downgrade to Free",
         run: async () => {
+          const targetOrgId = orgId;
           setBusy(true);
           try {
-            await changeUnifiedPlan(orgId, { plan_code: "free" });
+            await changeUnifiedPlan(targetOrgId, { plan_code: "free" });
+            if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
             await fetchBillingState();
+            if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
             pushToast({ tone: "info", title: copy.cancelScheduledToast });
           } catch (err) {
+            if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
             pushToast({ tone: "error", title: errorText(err, "Could not downgrade plan.") });
           } finally {
-            setBusy(false);
+            if (mountedRef.current && activeOrgIdRef.current === targetOrgId) {
+              setBusy(false);
+            }
           }
         },
       });
@@ -720,14 +795,16 @@ export function UnifiedBillingPage({
       }). Updates take effect once Dodo Payments confirms the webhook.`,
       confirmLabel: isUpgrade ? copy.upgrade : copy.changePlan,
       run: async () => {
+        const targetOrgId = orgId;
         setBusy(true);
         setSeatsError(null);
         try {
-          const res = await changeUnifiedPlan(orgId, {
+          const res = await changeUnifiedPlan(targetOrgId, {
             plan_code: targetTier,
             interval,
             seats: targetTier === "team" ? seatsForTarget : undefined,
           });
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           if (res.status === "pending_webhook") {
             pushToast({
               tone: "info",
@@ -745,6 +822,7 @@ export function UnifiedBillingPage({
             });
           } else {
             await fetchBillingState();
+            if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
             pushToast({
               tone: "info",
               title:
@@ -754,13 +832,16 @@ export function UnifiedBillingPage({
             });
           }
         } catch (err) {
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           const msg = formatSeatsInUseError(err);
           if (err instanceof ApiError && err.code === "SEATS_IN_USE") {
             setSeatsError(msg);
           }
           pushToast({ tone: "error", title: msg });
         } finally {
-          setBusy(false);
+          if (mountedRef.current && activeOrgIdRef.current === targetOrgId) {
+            setBusy(false);
+          }
         }
       },
     });
@@ -776,15 +857,21 @@ export function UnifiedBillingPage({
         : "Your subscription will cancel at the end of the current billing period and revert to Free.",
       confirmLabel: copy.cancelSub,
       run: async () => {
+        const targetOrgId = orgId;
         setBusy(true);
         try {
-          await cancelUnifiedSubscription(orgId, { cancel_at_period_end: true });
+          await cancelUnifiedSubscription(targetOrgId, { cancel_at_period_end: true });
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           await fetchBillingState();
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           pushToast({ tone: "info", title: copy.cancelScheduledToast });
         } catch (err) {
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           pushToast({ tone: "error", title: errorText(err, "Could not cancel subscription.") });
         } finally {
-          setBusy(false);
+          if (mountedRef.current && activeOrgIdRef.current === targetOrgId) {
+            setBusy(false);
+          }
         }
       },
     });
@@ -798,18 +885,24 @@ export function UnifiedBillingPage({
       description: "Resume automatic renewal at the end of your current billing period.",
       confirmLabel: copy.reactivateSub,
       run: async () => {
+        const targetOrgId = orgId;
         setBusy(true);
         try {
-          await reactivateUnifiedSubscription(orgId);
+          await reactivateUnifiedSubscription(targetOrgId);
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           await fetchBillingState();
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           pushToast({ tone: "success", title: copy.reactivatedToast });
         } catch (err) {
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           pushToast({
             tone: "error",
             title: errorText(err, "Could not reactivate subscription."),
           });
         } finally {
-          setBusy(false);
+          if (mountedRef.current && activeOrgIdRef.current === targetOrgId) {
+            setBusy(false);
+          }
         }
       },
     });
@@ -825,19 +918,25 @@ export function UnifiedBillingPage({
       confirmLabel: copy.requestRefund,
       requireText: "REFUND",
       run: async () => {
+        const targetOrgId = orgId;
         setBusy(true);
         try {
-          const res = await refundUnifiedSubscription(orgId, { reason: "14_day_guarantee" });
+          const res = await refundUnifiedSubscription(targetOrgId, { reason: "14_day_guarantee" });
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           await fetchBillingState();
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           if (res.dodo_cancel_pending) {
             pushToast({ tone: "warning", title: copy.refundRetryToast });
           } else {
             pushToast({ tone: "success", title: copy.refundSuccessToast });
           }
         } catch (err) {
+          if (!mountedRef.current || activeOrgIdRef.current !== targetOrgId) return;
           pushToast({ tone: "error", title: errorText(err, "Refund request failed.") });
         } finally {
-          setBusy(false);
+          if (mountedRef.current && activeOrgIdRef.current === targetOrgId) {
+            setBusy(false);
+          }
         }
       },
     });
@@ -1520,7 +1619,7 @@ export function UnifiedBillingPage({
           try {
             await action.run();
           } finally {
-            setPendingConfirm(null);
+            setPendingConfirm((curr) => (curr === action ? null : curr));
           }
         }}
       />

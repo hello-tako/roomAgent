@@ -1,9 +1,10 @@
 import { ArrowRight, Check, ChevronDown } from "lucide-react";
-import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { PLANS, formatUsd } from "../../../../packages/domain/src/plans";
+import { readReferralCode, rememberReferralCode } from "../api/session-probe";
 import { KumiroLogoMark } from "../shared/brand";
-import { CONSOLE_URL, PRICING_NUMBERS } from "../shared/constants";
+import { CONSOLE_URL, isSignupEnabled, PRICING_NUMBERS } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import { Badge, navigateWithTransition } from "../shared/ui";
 import { LandingBelowFold } from "./ScrollStorytelling";
@@ -92,11 +93,30 @@ function PricingCard({
   );
 }
 
+const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
+
 export default function HomeBelowFold() {
   const { locale, t } = useI18n();
   const navigate = useNavigate();
+  const location = useLocation();
   const [yearly, setYearly] = useState(true);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+
+  useEffect(() => {
+    const refParam = new URLSearchParams(location.search).get("ref");
+    if (refParam) rememberReferralCode(refParam);
+  }, [location.search]);
+
+  const signupOpen = isSignupEnabled();
+  const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
+  const activeRef = (REF_CODE_RE.test(rawRef) ? rawRef : null) ?? readReferralCode();
+  const pricingAuthHref = (plan?: string) => {
+    const qs = new URLSearchParams();
+    if (plan) qs.set("plan", plan);
+    if (activeRef) qs.set("ref", activeRef);
+    const query = qs.toString();
+    return `${CONSOLE_URL}/${signupOpen ? "signup" : "login"}${query ? `?${query}` : ""}`;
+  };
 
   const ui =
     locale === "vi"
@@ -186,8 +206,8 @@ export default function HomeBelowFold() {
             unit={t.pricing.perMonth}
             subnote={ui.freeSubnote}
             features={t.pricing.plans.free.features}
-            cta={t.pricing.startFree}
-            onSelect={() => go(`${CONSOLE_URL}/signup`)}
+            cta={signupOpen ? t.pricing.startFree : t.nav.signIn}
+            onSelect={() => go(pricingAuthHref())}
           />
           <PricingCard
             variant="pro"
@@ -198,10 +218,8 @@ export default function HomeBelowFold() {
             unit={yearly ? t.pricing.perYear : t.pricing.perMonth}
             subnote={t.pricing.trialNote}
             features={t.pricing.plans.pro.features}
-            cta={t.pricing.startTrial}
-            onSelect={() =>
-              go(`${CONSOLE_URL}/signup?plan=${yearly ? "pro_yearly" : "pro_monthly"}`)
-            }
+            cta={signupOpen ? t.pricing.startTrial : t.nav.signIn}
+            onSelect={() => go(pricingAuthHref(yearly ? "pro_yearly" : "pro_monthly"))}
           />
           <PricingCard
             variant="team"
@@ -211,10 +229,8 @@ export default function HomeBelowFold() {
             unit={yearly ? t.pricing.perSeatYear : t.pricing.perSeatMonth}
             subnote={`${t.pricing.trialNote} · ${ui.teamMinSeats}`}
             features={t.pricing.plans.team.features}
-            cta={t.pricing.startTrial}
-            onSelect={() =>
-              go(`${CONSOLE_URL}/signup?plan=${yearly ? "team_yearly" : "team_monthly"}`)
-            }
+            cta={signupOpen ? t.pricing.startTrial : t.nav.signIn}
+            onSelect={() => go(pricingAuthHref(yearly ? "team_yearly" : "team_monthly"))}
           />
         </div>
 
@@ -279,10 +295,10 @@ export default function HomeBelowFold() {
             <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => go(`${CONSOLE_URL}/signup`)}
+                onClick={() => go(pricingAuthHref())}
                 className="k-btn-primary min-h-12 px-7 py-3.5 text-[14.5px]"
               >
-                {t.finalCta.cta}
+                {signupOpen ? t.finalCta.cta : t.nav.signIn}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
               <Link to="/pricing" className="k-btn-secondary min-h-12 px-6 py-3.5 text-[14px]">

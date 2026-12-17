@@ -4,7 +4,7 @@ Effective: December 17, 2026. Operator: Kumiro (sole proprietorship, Japan). Con
 
 ## What we collect
 
-- **Account data**: name, email address and avatar from the sign-in provider you choose (Google or GitHub), plus your workspace and member settings.
+- **Account data**: name and email address from the sign-in provider you choose (Google or GitHub), plus your workspace and member settings.
 - **GitHub data**: when you install the Kumiro GitHub App, repository metadata, branches, pull requests, check results and the file contents your agents work on, only for repositories you select.
 - **Room content**: messages, task plans, notes, file leases and artifacts that you and your agents send to a room.
 - **Billing data**: plan, seats, subscription status and invoices. Payments are processed by Dodo Payments as Merchant of Record. We never receive or store your full card number.

@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import commerceMd from "../../../../docs/legal/commerce.md?raw";
 import privacyMd from "../../../../docs/legal/privacy.md?raw";
 import refundMd from "../../../../docs/legal/refund.md?raw";
@@ -25,7 +25,14 @@ import {
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { PLANS, formatStorageBytes, formatUsd } from "../../../../packages/domain/src/plans";
-import { BRAND_URLS, CONSOLE_URL, PRICING_NUMBERS, SUPPORT_EMAIL } from "../shared/constants";
+import { readReferralCode, rememberReferralCode } from "../api/session-probe";
+import {
+  BRAND_URLS,
+  CONSOLE_URL,
+  isSignupEnabled,
+  PRICING_NUMBERS,
+  SUPPORT_EMAIL,
+} from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import {
   CloudWorktreeIcon,
@@ -38,6 +45,7 @@ import {
   SequenceStreamIcon,
   ZeroTrustHitlIcon,
 } from "../shared/kumiro-icons";
+import { useSafeTheme } from "../shared/theme";
 import { Badge, navigateWithTransition } from "../shared/ui";
 import { LegalMarkdown } from "./legal-markdown";
 
@@ -97,6 +105,33 @@ function CompareCellValue({
   return <span data-included="false">{cell.label}</span>;
 }
 
+const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
+const TURNSTILE_SCRIPT_ID = "cf-turnstile-script";
+const TURNSTILE_SCRIPT_SRC =
+  "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+const MODAL_FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], iframe, [tabindex="0"]';
+
+interface TurnstileRenderOptions {
+  sitekey: string;
+  action: string;
+  theme: "light" | "dark" | "auto";
+  callback: (token: string) => void;
+  "expired-callback": () => void;
+  "error-callback": () => void;
+}
+
+interface TurnstileApi {
+  render: (container: HTMLElement, options: TurnstileRenderOptions) => string;
+  reset: (widgetId?: string) => void;
+  remove: (widgetId?: string) => void;
+}
+
+function getTurnstile(): TurnstileApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as Window & { turnstile?: TurnstileApi }).turnstile;
+}
+
 type ContactSalesCopy = {
   heading: string;
   body: string;
@@ -125,6 +160,10 @@ type ContactSalesCopy = {
   rateLimitError: string;
   serverError: string;
   networkError: string;
+  verificationPending: string;
+  verificationExpired: string;
+  verificationError: string;
+  verificationUnavailableError: string;
 };
 
 function ContactSalesModal({
@@ -136,6 +175,12 @@ function ContactSalesModal({
   onClose: () => void;
   copy: ContactSalesCopy;
 }) {
+  const { theme } = useSafeTheme();
+  const turnstileSiteKey = (
+    (import.meta.env as Record<string, string | undefined>).VITE_TURNSTILE_SITE_KEY ?? ""
+  ).trim();
+  const turnstileRequired = turnstileSiteKey.length > 0;
+
   const uid = useId();
   const titleId = `${uid}-title`;
   const subtitleId = `${uid}-subtitle`;
@@ -145,7 +190,10 @@ function ContactSalesModal({
   const teamSizeId = `${uid}-team-size`;
   const messageId = `${uid}-message`;
 
+  const dialogRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const turnstileContainerRef = useRef<HTMLDivElement>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -158,6 +206,10 @@ function ContactSalesModal({
   const [error, setError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
   const [submittedLeadId, setSubmittedLeadId] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileStatus, setTurnstileStatus] = useState<
+    "idle" | "loading" | "ready" | "expired" | "error"
+  >("idle");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -166,11 +218,123 @@ function ContactSalesModal({
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      !open ||
+      !turnstileSiteKey ||
+      submitted ||
+      typeof window === "undefined" ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    setTurnstileToken(null);
+    setTurnstileStatus("loading");
+
+    const renderWidget = () => {
+      if (cancelled || !mountedRef.current) return;
+      const container = turnstileContainerRef.current;
+      const api = getTurnstile();
+      if (!container || !api || typeof api.render !== "function") {
+        setTurnstileStatus("error");
+        return;
+      }
+      if (turnstileWidgetIdRef.current !== null) return;
+      try {
+        turnstileWidgetIdRef.current = api.render(container, {
+          sitekey: turnstileSiteKey,
+          action: "contact_sales",
+          theme: theme === "dark" ? "dark" : "light",
+          callback: (token: string) => {
+            if (cancelled || !mountedRef.current) return;
+            const trimmed = token.trim();
+            setTurnstileToken(trimmed || null);
+            setTurnstileStatus(trimmed ? "ready" : "loading");
+          },
+          "expired-callback": () => {
+            if (cancelled || !mountedRef.current) return;
+            setTurnstileToken(null);
+            setTurnstileStatus("expired");
+          },
+          "error-callback": () => {
+            if (cancelled || !mountedRef.current) return;
+            setTurnstileToken(null);
+            setTurnstileStatus("error");
+          },
+        });
+      } catch {
+        if (!cancelled && mountedRef.current) {
+          setTurnstileToken(null);
+          setTurnstileStatus("error");
+        }
+      }
+    };
+
+    let attachedScript: HTMLScriptElement | null = null;
+    const onScriptLoad = () => {
+      renderWidget();
+    };
+    const onScriptError = () => {
+      attachedScript?.remove?.();
+      if (!cancelled && mountedRef.current) {
+        setTurnstileToken(null);
+        setTurnstileStatus("error");
+      }
+    };
+
+    const existingApi = getTurnstile();
+    if (existingApi && typeof existingApi.render === "function") {
+      renderWidget();
+    } else {
+      let script =
+        (document.getElementById?.(TURNSTILE_SCRIPT_ID) as HTMLScriptElement | null) ?? null;
+      if (!script) {
+        script = document.createElement("script") as HTMLScriptElement;
+        script.id = TURNSTILE_SCRIPT_ID;
+        script.src = TURNSTILE_SCRIPT_SRC;
+        script.async = true;
+        script.defer = true;
+        script.setAttribute?.("id", TURNSTILE_SCRIPT_ID);
+        script.setAttribute?.("src", TURNSTILE_SCRIPT_SRC);
+        const mountTarget = document.head ?? document.body ?? document.documentElement;
+        if (mountTarget && typeof mountTarget.appendChild === "function") {
+          mountTarget.appendChild(script);
+        }
+      }
+      attachedScript = script;
+      script.addEventListener?.("load", onScriptLoad);
+      script.addEventListener?.("error", onScriptError);
+    }
+
+    return () => {
+      cancelled = true;
+      attachedScript?.removeEventListener?.("load", onScriptLoad);
+      attachedScript?.removeEventListener?.("error", onScriptError);
+      const widgetId = turnstileWidgetIdRef.current;
+      turnstileWidgetIdRef.current = null;
+      if (widgetId !== null) {
+        try {
+          getTurnstile()?.remove?.(widgetId);
+        } catch {
+          // Ignore cleanup errors if the widget script was unloaded.
+        }
+      }
+      if (mountedRef.current) {
+        setTurnstileToken(null);
+        setTurnstileStatus("idle");
+      }
+    };
+  }, [open, submitted, theme, turnstileSiteKey]);
+
   const requestClose = useEffectEvent(() => {
     if (inFlightRef.current || submitting) return;
     setError(null);
     setSubmitted(false);
     setSubmittedLeadId(null);
+    setTurnstileToken(null);
+    setTurnstileStatus("idle");
     onClose();
   });
 
@@ -182,6 +346,30 @@ function ContactSalesModal({
       if (event.key === "Escape") {
         event.preventDefault?.();
         requestClose();
+        return;
+      }
+      if (event.key === "Tab") {
+        const container = dialogRef.current;
+        const nodes = container?.querySelectorAll?.<HTMLElement>(MODAL_FOCUSABLE_SELECTOR);
+        if (!nodes || nodes.length === 0) {
+          event.preventDefault?.();
+          container?.focus?.();
+          return;
+        }
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        if (!first || !last) return;
+        const active = document.activeElement;
+        if (!container?.contains?.(active)) {
+          event.preventDefault?.();
+          (event.shiftKey ? last : first).focus?.();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault?.();
+          last.focus?.();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault?.();
+          first.focus?.();
+        }
       }
     };
     window.addEventListener?.("keydown", onKeyDown);
@@ -198,12 +386,29 @@ function ContactSalesModal({
     setError(null);
     setSubmitted(false);
     setSubmittedLeadId(null);
+    setTurnstileToken(null);
+    setTurnstileStatus("idle");
     onClose();
+  };
+
+  const resetTurnstile = () => {
+    if (!turnstileRequired) return;
+    setTurnstileToken(null);
+    setTurnstileStatus("loading");
+    const widgetId = turnstileWidgetIdRef.current;
+    if (widgetId !== null) {
+      try {
+        getTurnstile()?.reset?.(widgetId);
+      } catch {
+        // Ignore reset errors if the widget script was unloaded.
+      }
+    }
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (inFlightRef.current || submitting) return;
+    if (turnstileRequired && !turnstileToken) return;
 
     const trimmedName = contactName.trim();
     const trimmedEmail = contactEmail.trim();
@@ -222,11 +427,16 @@ function ContactSalesModal({
       message: string;
       company?: string;
       team_size?: number;
+      turnstile_token?: string;
     } = {
       contact_name: trimmedName,
       contact_email: trimmedEmail,
       message: trimmedMessage,
     };
+
+    if (turnstileRequired && turnstileToken) {
+      payload.turnstile_token = turnstileToken;
+    }
 
     if (trimmedCompany) {
       payload.company = trimmedCompany;
@@ -271,6 +481,12 @@ function ContactSalesModal({
 
       if (!mountedRef.current) return;
 
+      const serverCode =
+        typeof data?.error === "object" &&
+        data.error !== null &&
+        typeof data.error.code === "string"
+          ? data.error.code
+          : null;
       const serverMessage =
         typeof data?.error === "string"
           ? data.error
@@ -279,10 +495,17 @@ function ContactSalesModal({
             : null;
 
       if (!res.ok) {
+        resetTurnstile();
         if (res.status === 429) {
           setError(copy.rateLimitError);
         } else if (res.status === 400 || res.status === 413) {
           setError(serverMessage || copy.validationError);
+        } else if (
+          res.status === 403 &&
+          serverCode === "VERIFICATION_REQUIRED" &&
+          !turnstileRequired
+        ) {
+          setError(copy.verificationUnavailableError);
         } else if (res.status === 403 && serverMessage) {
           setError(serverMessage);
         } else {
@@ -306,6 +529,7 @@ function ContactSalesModal({
       setMessage("");
     } catch {
       if (mountedRef.current) {
+        resetTurnstile();
         setError(copy.networkError);
       }
     } finally {
@@ -319,9 +543,12 @@ function ContactSalesModal({
   const labelCls = "block text-[12.5px] font-medium text-[var(--k-text-secondary)]";
   const inputCls =
     "mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] placeholder:text-[var(--k-text-muted)] transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--k-focus-ring)] disabled:opacity-60";
+  const submitDisabled = submitting || (turnstileRequired && !turnstileToken);
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -515,6 +742,33 @@ function ContactSalesModal({
               />
             </div>
 
+            {turnstileRequired && (
+              <div className="space-y-1.5" data-testid="contact-sales-turnstile-wrap">
+                <div
+                  ref={turnstileContainerRef}
+                  data-testid="contact-sales-turnstile"
+                  className="min-h-[65px]"
+                />
+                {turnstileStatus !== "ready" && (
+                  <p
+                    role="status"
+                    data-testid="contact-sales-turnstile-status"
+                    className={`text-[12px] ${
+                      turnstileStatus === "error" || turnstileStatus === "expired"
+                        ? "text-[var(--k-danger)]"
+                        : "text-[var(--k-text-muted)]"
+                    }`}
+                  >
+                    {turnstileStatus === "expired"
+                      ? copy.verificationExpired
+                      : turnstileStatus === "error"
+                        ? copy.verificationError
+                        : copy.verificationPending}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
@@ -528,7 +782,7 @@ function ContactSalesModal({
               <button
                 type="submit"
                 data-testid="contact-sales-submit"
-                disabled={submitting}
+                disabled={submitDisabled}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
@@ -547,8 +801,25 @@ function ContactSalesModal({
 export function PricingPage() {
   const { locale, t } = useI18n();
   const navigate = useNavigate();
+  const location = useLocation();
   const [yearly, setYearly] = useState(true);
   const [salesOpen, setSalesOpen] = useState(false);
+
+  useEffect(() => {
+    const refParam = new URLSearchParams(location.search).get("ref");
+    if (refParam) rememberReferralCode(refParam);
+  }, [location.search]);
+
+  const signupOpen = isSignupEnabled();
+  const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
+  const activeRef = (REF_CODE_RE.test(rawRef) ? rawRef : null) ?? readReferralCode();
+  const pricingAuthHref = (plan?: string) => {
+    const qs = new URLSearchParams();
+    if (plan) qs.set("plan", plan);
+    if (activeRef) qs.set("ref", activeRef);
+    const query = qs.toString();
+    return `${CONSOLE_URL}/${signupOpen ? "signup" : "login"}${query ? `?${query}` : ""}`;
+  };
 
   const freePlan = PLANS.free;
   const proPlan = PLANS.pro;
@@ -650,6 +921,11 @@ export function PricingPage() {
             rateLimitError: "Bạn đã gửi quá nhiều yêu cầu. Vui lòng thử lại sau.",
             serverError: "Không thể gửi yêu cầu lúc này. Vui lòng thử lại sau.",
             networkError: "Lỗi kết nối mạng. Vui lòng kiểm tra kết nối và thử lại.",
+            verificationPending: "Vui lòng hoàn tất bước xác minh để bật nút gửi.",
+            verificationExpired: "Xác minh đã hết hạn. Vui lòng hoàn tất lại.",
+            verificationError:
+              "Không thể tải tiện ích xác minh. Vui lòng thử lại hoặc liên hệ hỗ trợ.",
+            verificationUnavailableError: `Cần xác minh con người nhưng hiện không khả dụng. Vui lòng liên hệ hỗ trợ tại ${SUPPORT_EMAIL}.`,
           } satisfies ContactSalesCopy,
         }
       : locale === "ja"
@@ -741,6 +1017,11 @@ export function PricingPage() {
               rateLimitError: "送信回数が上限に達しました。しばらくしてから再度お試しください。",
               serverError: "現在送信できません。しばらくしてから再度お試しください。",
               networkError: "ネットワークエラーが発生しました。接続を確認して再度お試しください。",
+              verificationPending: "送信を有効にするには認証を完了してください。",
+              verificationExpired: "認証の有効期限が切れました。もう一度お試しください。",
+              verificationError:
+                "認証ウィジェットを読み込めませんでした。再試行するかサポートにお問い合わせください。",
+              verificationUnavailableError: `人間による認証が必要ですが、現在利用できません。サポート（${SUPPORT_EMAIL}）までお問い合わせください。`,
             } satisfies ContactSalesCopy,
           }
         : {
@@ -830,6 +1111,11 @@ export function PricingPage() {
               rateLimitError: "Too many submissions. Please wait a bit and try again.",
               serverError: "Unable to send your inquiry right now. Please try again shortly.",
               networkError: "Network error. Check your connection and try again.",
+              verificationPending: "Complete the human verification check to enable sending.",
+              verificationExpired: "Verification expired. Please complete the check again.",
+              verificationError:
+                "Verification widget could not be loaded. Please try again or contact support.",
+              verificationUnavailableError: `Human verification is required and currently unavailable. Please contact support at ${SUPPORT_EMAIL}.`,
             } satisfies ContactSalesCopy,
           };
 
@@ -1015,8 +1301,8 @@ export function PricingPage() {
       price: formatUsd(yearly ? freePlan.yearlyPriceUsd : freePlan.monthlyPriceUsd),
       unit: t.pricing.perMonth,
       billingNote: copy.noCard,
-      cta: t.pricing.startFree,
-      href: `${CONSOLE_URL}/signup`,
+      cta: signupOpen ? t.pricing.startFree : t.nav.signIn,
+      href: pricingAuthHref(),
       features: t.pricing.plans.free.features,
       featured: false,
       badge: null as string | null,
@@ -1029,8 +1315,8 @@ export function PricingPage() {
       price: formatUsd(yearly ? PRICING_NUMBERS.proYearlyUsd : PRICING_NUMBERS.proMonthlyUsd),
       unit: yearly ? t.pricing.perYear : t.pricing.perMonth,
       billingNote: t.pricing.trialNote,
-      cta: t.pricing.startTrial,
-      href: `${CONSOLE_URL}/signup?plan=${yearly ? "pro_yearly" : "pro_monthly"}`,
+      cta: signupOpen ? t.pricing.startTrial : t.nav.signIn,
+      href: pricingAuthHref(yearly ? "pro_yearly" : "pro_monthly"),
       features: t.pricing.plans.pro.features,
       featured: true,
       badge: copy.recommended,
@@ -1043,8 +1329,8 @@ export function PricingPage() {
       price: formatUsd(yearly ? PRICING_NUMBERS.teamYearlyUsd : PRICING_NUMBERS.teamMonthlyUsd),
       unit: yearly ? t.pricing.perSeatYear : t.pricing.perSeatMonth,
       billingNote: `${t.pricing.trialNote} · ${copy.minSeatsShort(teamPlan.minSeats)}`,
-      cta: t.pricing.startTrial,
-      href: `${CONSOLE_URL}/signup?plan=${yearly ? "team_yearly" : "team_monthly"}`,
+      cta: signupOpen ? t.pricing.startTrial : t.nav.signIn,
+      href: pricingAuthHref(yearly ? "team_yearly" : "team_monthly"),
       features: t.pricing.plans.team.features,
       featured: false,
       badge: copy.governance,
