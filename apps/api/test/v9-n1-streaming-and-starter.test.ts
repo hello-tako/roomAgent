@@ -833,7 +833,7 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
     });
 
     onTestFinished(async () => {
-      await env.DB.prepare(`DELETE FROM w7_billing_subscriptions_v2 WHERE org_id = ?`)
+      await env.DB.prepare(`DELETE FROM billing_subscriptions WHERE org_id = ?`)
         .bind(ws.org.id)
         .run();
     });
@@ -898,29 +898,30 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
       status: "trialing" | "active",
       seats = 1,
     ) => {
+      await env.DB.prepare(`DELETE FROM billing_subscriptions WHERE org_id = ?`)
+        .bind(ws.org.id)
+        .run();
       await env.DB.prepare(
-        `INSERT INTO w7_billing_subscriptions_v2 (
-           org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity,
-           status, trial_started_at, trial_ends_at, current_period_start, current_period_end, updated_at
-         ) VALUES (?, ?, ?, 'monthly', ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(org_id) DO UPDATE SET
-           plan_code = excluded.plan_code,
-           seat_quantity = excluded.seat_quantity,
-           status = excluded.status,
-           trial_ends_at = excluded.trial_ends_at,
-           current_period_end = excluded.current_period_end,
-           updated_at = excluded.updated_at`,
+        `INSERT INTO billing_subscriptions (
+           dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status,
+           status, plan_tier, billing_interval, seats, seat_quantity,
+           trial_ends_at, current_period_start, current_period_end, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 'monthly', ?, ?, ?, ?, ?, ?, ?)`,
       )
         .bind(
-          ws.org.id,
           `sub_${ws.org.id.slice(-12)}_${planCode}_${status}`,
+          ws.org.createdByUserId,
+          ws.org.id,
+          `${planCode}_monthly`,
+          status,
+          status,
           planCode,
           seats,
-          status,
-          status === "trialing" ? nowIso : null,
+          seats,
           status === "trialing" ? futureIso : null,
           nowIso,
           futureIso,
+          nowIso,
           nowIso,
         )
         .run();

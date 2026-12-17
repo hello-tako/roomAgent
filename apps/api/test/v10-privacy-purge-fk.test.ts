@@ -1216,7 +1216,10 @@ describe("v10 privacy org deletion & room purge FK integrity", () => {
     ]);
 
     await scheduleOrgDeletion(org.id, org.createdByUserId, new Date(scheduledMs).toISOString());
-    const result = await executeOrgDeletion(env.DB, org.id, scheduledMs, env);
+    const result = await executeOrgDeletion(env.DB, org.id, scheduledMs, {
+      ...env,
+      ENV: "test",
+    } as unknown as Env);
     expect(result.ok).toBe(true);
     await assertForeignKeysClean();
 
