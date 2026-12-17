@@ -101,6 +101,15 @@ export function isSignupEnabled(): boolean {
   return raw !== "0" && raw !== "false";
 }
 
+const RAW_GITHUB_APP_INSTALL_URL = (
+  (import.meta.env as Record<string, string | undefined>).VITE_GITHUB_APP_INSTALL_URL ?? ""
+).trim();
+
+/** Optional HTTPS URL to install the Kumiro GitHub App; empty when unconfigured for this build. */
+export const GITHUB_APP_INSTALL_URL: string = /^https:\/\//i.test(RAW_GITHUB_APP_INSTALL_URL)
+  ? RAW_GITHUB_APP_INSTALL_URL
+  : "";
+
 export const PRICING_NUMBERS = {
   proMonthlyUsd: PLANS.pro.monthlyPriceUsd,
   proYearlyUsd: PLANS.pro.yearlyPriceUsd,

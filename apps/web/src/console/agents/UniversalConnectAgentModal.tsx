@@ -205,7 +205,6 @@ export function UniversalConnectAgentModal({
     if (!visible || !orgId || !waitingKey) return;
     const targets = waitingKey.split("|").map((p) => p.split(":") as [string, string, string]);
     return api.startPresencePoll(orgId, targets, (byRoom) => {
-      const joined: Array<{ id: string; display_name: string }> = [];
       setConns((prev) => {
         let changed = false;
         const next = { ...prev };
@@ -214,17 +213,24 @@ export function UniversalConnectAgentModal({
           if (cur?.status === "waiting" && byRoom.get(rid)?.has(empId)) {
             next[eid] = { ...cur, status: "connected" };
             changed = true;
-            if (!notified.current.has(empId)) {
-              notified.current.add(empId);
-              joined.push({ id: empId, display_name: cur.displayName || eid });
-            }
           }
         }
         return changed ? next : prev;
       });
-      for (const emp of joined) refs.current.onAgentConnected?.(emp);
     });
   }, [visible, orgId, waitingKey]);
+
+  useEffect(() => {
+    for (const [eid, cur] of Object.entries(conns)) {
+      if (cur.status === "connected" && cur.employeeId && !notified.current.has(cur.employeeId)) {
+        notified.current.add(cur.employeeId);
+        refs.current.onAgentConnected?.({
+          id: cur.employeeId,
+          display_name: cur.displayName || eid,
+        });
+      }
+    }
+  }, [conns]);
 
   if (!visible) return null;
 

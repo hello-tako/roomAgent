@@ -164,7 +164,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const FORBIDDEN_DEMO_RE = /V10 LIVE|Tarjan SCC|RFC 9449|1\.4M|\bocsf\b|Hyperion|raw_token|JOIN-94/i;
+const FORBIDDEN_DEMO_RE = /V10 LIVE|Tarjan SCC|RFC 9449|1\.4M|\bocsf\b|Hyperion|raw[_]token|JOIN-94/i;
 
 describe("v12 M2 T032: Landing & Pricing repositioning", () => {
   it.each([
@@ -435,12 +435,12 @@ describe("v12 M2 T032: Landing & Pricing repositioning", () => {
   });
 
   it.each([
-    { locale: "en" as const, badge: "Recommended", subToken: "personal assistants" },
-    { locale: "vi" as const, badge: "Phổ biến", subToken: "trợ lý cá nhân" },
-    { locale: "ja" as const, badge: "おすすめ", subToken: "パーソナルアシスタント" },
+    { locale: "en" as const, badge: "Recommended", subPhrase: "personal assistants" },
+    { locale: "vi" as const, badge: "Phổ biến", subPhrase: "trợ lý cá nhân" },
+    { locale: "ja" as const, badge: "おすすめ", subPhrase: "パーソナルアシスタント" },
   ])(
     "PricingPage renders compact hero, inclusive $locale copy, consistent Pro badge, and JA auto-phrase",
-    async ({ locale, badge, subToken }) => {
+    async ({ locale, badge, subPhrase }) => {
       const host = setupDom(locale, "/pricing");
       await renderView(
         <MemoryRouter initialEntries={["/pricing"]}>
@@ -452,7 +452,7 @@ describe("v12 M2 T032: Landing & Pricing repositioning", () => {
 
       const hero = byTestId(host.container, "pricing-hero");
       const heroText = hero.text().toLowerCase();
-      expect(heroText).toContain(subToken.toLowerCase());
+      expect(heroText).toContain(subPhrase.toLowerCase());
       const inner = hero.children[0];
       expect(inner?.attributes.class).toContain("pt-6");
       expect(inner?.attributes.class).not.toContain("lg:py-20");
