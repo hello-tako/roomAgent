@@ -1765,8 +1765,17 @@ describe("Wave W4 Industry Packs Engine & Domain Operations", () => {
     );
     expect(wrongPreview.status).toBe(403);
 
-    // [H-07.2] Free plan (limit=2 active rooms) blocks 3rd room creation via Agency client with 402 PLAN_LIMIT_REACHED
+    // [H-07.2] Free plan (canonical limit=3 active rooms, M1 T013 / 0131) allows 3rd room and blocks 4th with 402 PLAN_LIMIT_REACHED
     const billingOnEnv = w4Env({ BILLING_ENABLED: "1" });
+    const thirdClient = await apiJson<{ client: { id: string } }>(
+      app,
+      billingOnEnv,
+      "POST",
+      `/orgs/${org.id}/rooms/${hubRoom.id}/pack-ops/agency/clients`,
+      ownerAuth,
+      { client_name: "Third Allowed Client" },
+    );
+    expect(thirdClient.status).toBe(201);
     const overQuotaClient = await apiJson<{ error: { code: string; resource: string } }>(
       app,
       billingOnEnv,

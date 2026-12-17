@@ -187,7 +187,10 @@ it("reserves the last room once and respects the memory entitlement", async () =
   const first = await create();
   expect(first.status).toBe(201);
   const { id } = await first.json<{ id: string }>();
-  expect((await request(`rooms/${id}/ops/notes?q=rollback`, { billing: "1" })).status).toBe(402);
+  // Canonical Free plan (M1 T013 / migration 0131) includes basic room_memory and 3 active rooms.
+  expect((await request(`rooms/${id}/ops/notes?q=rollback`, { billing: "1" })).status).toBe(200);
+  const second = await create();
+  expect(second.status).toBe(201);
   const pair = await Promise.all([create(), create()]);
   expect(pair.map((res) => res.status).sort()).toEqual([201, 402]);
   expect(await pair.find((res) => res.status === 402)!.json()).toMatchObject({
@@ -198,5 +201,5 @@ it("reserves the last room once and respects the memory entitlement", async () =
   )
     .bind(org.id)
     .first("n");
-  expect(events).toBe(2);
+  expect(events).toBe(3);
 });
