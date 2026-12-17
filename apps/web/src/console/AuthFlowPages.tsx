@@ -17,33 +17,47 @@ import {
   ApiError,
   createOAuthSession,
   errorText,
+  fetchMe,
   hydrateSessionFromCookie,
   isOAuthProvider,
   linkOAuthAccount,
   listOAuthWorkspaces,
   logout,
+  requestJson,
   safeNext,
   safePlan,
   safeRef,
   safeSeats,
-  startEmailOtp,
   startOAuth,
-  verifyEmailOtp,
   verifyTotpChallenge,
   type OAuthProvider,
+  type OAuthSessionResponse,
 } from "../api/kumiro";
 import {
   clearAuthHandoff,
+  clearSession,
   getStoredSession,
+  LEGAL_PRIVACY_VERSION,
+  LEGAL_TERMS_VERSION,
+  notifyTotpRequired,
   readAuthHandoff,
   readReferralCode,
   rememberOAuthProvider,
   rememberReferralCode,
+  saveAuthHandoff,
+  saveSession,
+  type SessionUser,
   type StoredSession,
 } from "../api/session";
 import { AgentLogo } from "../shared/agent-logos";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, EMAIL_AUTH_ENABLED, isSignupEnabled, SITE_URL } from "../shared/constants";
+import {
+  CONSOLE_BASE,
+  CONSOLE_URL,
+  EMAIL_AUTH_ENABLED,
+  isSignupEnabled,
+  SITE_URL,
+} from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import {
   ConvergenceRoomIcon,
@@ -59,6 +73,180 @@ const SECURITY_PILLARS = [
   { icon: DeterministicLeaseIcon, label: "Deterministic Leases" },
   { icon: MerkleAuditIcon, label: "14-day Trial" },
 ] as const;
+
+const INVITE_NEXT_RE = /^\/app\/invite\/([^/?#]+)$/;
+const MAX_INVITE_TOKEN_LENGTH = 256;
+
+function safeInviteToken(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_INVITE_TOKEN_LENGTH || /[\r\n\0/?#\\]/.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+function extractInviteToken(next: string | null | undefined, inviteParam?: string | null): string {
+  const fromNext = typeof next === "string" ? INVITE_NEXT_RE.exec(next.trim()) : null;
+  if (fromNext?.[1]) {
+    try {
+      const decoded = safeInviteToken(decodeURIComponent(fromNext[1]));
+      if (decoded) return decoded;
+    } catch {
+      // Ignore malformed percent-encoding and fall through to ?invite=.
+    }
+  }
+  return safeInviteToken(inviteParam);
+}
+
+function resolveInviteCarry(
+  params: URLSearchParams,
+  handoffNext: string | null | undefined,
+): { next: string; inviteToken: string } {
+  const paramNext = safeNext(params.get("next"));
+  const paramInvite = safeInviteToken(params.get("invite"));
+  const nextFromInvite = paramInvite
+    ? `${CONSOLE_BASE}/invite/${encodeURIComponent(paramInvite)}`
+    : null;
+  const next =
+    (paramNext && (!paramInvite || extractInviteToken(paramNext)) ? paramNext : null) ??
+    nextFromInvite ??
+    paramNext ??
+    safeNext(handoffNext) ??
+    "";
+  return { next, inviteToken: extractInviteToken(next, paramInvite) };
+}
+
+interface EmailOtpRequestResponse {
+  challenge_id: string;
+  expires_at: string;
+  delivery: string;
+}
+
+interface EmailOtpVerifyResponse {
+  user_id: string;
+  email: string;
+  workspaces: Array<{ id: string; name: string; status: string; role: string }>;
+  session: {
+    workspace_id: string;
+    session_id: string;
+    token: string;
+    expires_at: string | null;
+    token_type: "Bearer";
+  } | null;
+  totp_required: boolean;
+}
+
+type OAuthAcceptInviteResponse = OAuthSessionResponse & { role?: string };
+
+function requestEmailOtpCode(
+  email: string,
+  inviteToken?: string,
+): Promise<EmailOtpRequestResponse> {
+  return requestJson<EmailOtpRequestResponse>("/auth/email-otp/request", {
+    method: "POST",
+    auth: false,
+    credentials: "include",
+    body: {
+      email: email.trim(),
+      ...(inviteToken ? { purpose: "invite_accept" } : {}),
+    },
+  });
+}
+
+function submitEmailOtpVerify(input: {
+  challengeId: string;
+  email: string;
+  code: string;
+  inviteToken?: string;
+  termsAccepted?: boolean;
+  source?: "signup" | "login";
+}): Promise<EmailOtpVerifyResponse> {
+  return requestJson<EmailOtpVerifyResponse>("/auth/email-otp/verify", {
+    method: "POST",
+    auth: false,
+    credentials: "include",
+    body: {
+      challenge_id: input.challengeId,
+      email: input.email.trim(),
+      code: input.code,
+      ...(input.inviteToken ? { invite_token: input.inviteToken } : {}),
+      ...(input.termsAccepted
+        ? {
+            terms_accepted: true,
+            terms_version: LEGAL_TERMS_VERSION,
+            privacy_version: LEGAL_PRIVACY_VERSION,
+            source: input.source ?? "signup",
+          }
+        : {}),
+    },
+  });
+}
+
+async function adoptIssuedSession(
+  issued: { token?: string; expires_at: string; totp_required?: boolean },
+  orgId: string,
+  provider: SessionUser["provider"],
+  fallbackName?: string,
+  fallbackRole?: string,
+): Promise<void> {
+  const token = issued.token ?? "";
+  const totpRequired = issued.totp_required === true;
+  const role = fallbackRole === "owner" ? "owner" : fallbackRole === "admin" ? "admin" : "member";
+  saveSession({
+    orgId,
+    token,
+    expiresAt: issued.expires_at,
+    totpRequired,
+    user: { id: "", email: "", display_name: fallbackName ?? "Member", provider },
+    workspaces: [
+      {
+        id: orgId,
+        name: fallbackName ?? "Workspace",
+        slug: orgId,
+        status: "active",
+        role,
+      },
+    ],
+  });
+  if (totpRequired || !token) {
+    const hydrated = await hydrateSessionFromCookie();
+    if (hydrated || totpRequired) return;
+  }
+  try {
+    const me = await fetchMe(orgId);
+    const slug =
+      me.organization.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || me.organization.id;
+    saveSession({
+      orgId,
+      token,
+      expiresAt: issued.expires_at,
+      totpRequired: false,
+      user: { id: me.user_id, email: "", display_name: me.display_name, provider },
+      workspaces: [
+        {
+          id: me.organization.id,
+          name: me.organization.name,
+          slug,
+          status: me.organization.status,
+          role: me.owner ? "owner" : role,
+        },
+      ],
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401 && err.code === "TOTP_REQUIRED") {
+      notifyTotpRequired();
+      return;
+    }
+    const hydrated = await hydrateSessionFromCookie();
+    if (hydrated) return;
+    clearSession();
+    throw err;
+  }
+}
 
 function buildCarryParams(carry: {
   plan?: string | null;
@@ -100,7 +288,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   const plan = safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "";
   const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
   const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
-  const next = safeNext(params.get("next")) ?? safeNext(handoff?.next) ?? "";
+  const { next, inviteToken } = resolveInviteCarry(params, handoff?.next);
   const reason = params.get("reason") ?? "";
   const oauthError = params.get("error") ?? "";
 
@@ -108,6 +296,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   // Must default to unchecked so acceptance of Terms & Privacy is explicit.
   const [agreeTerms, setAgreeTerms] = useState(false);
   const [step, setStep] = useState<"email" | "otp">("email");
+  const [otpChallengeId, setOtpChallengeId] = useState("");
   const [otpDigits, setOtpDigits] = useState<string[]>(["", "", "", "", "", ""]);
   const [resendSec, setResendSec] = useState(60);
   const [loading, setLoading] = useState(false);
@@ -121,6 +310,19 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   useEffect(() => {
     if (ref) rememberReferralCode(ref);
   }, [ref]);
+
+  useEffect(() => {
+    if (!inviteToken || !next) return;
+    const existing = readAuthHandoff();
+    if (existing?.next === next) return;
+    saveAuthHandoff({
+      ...(existing ?? {}),
+      ...(plan ? { plan } : {}),
+      ...(seats !== null && seats !== undefined ? { seats } : {}),
+      ...(ref ? { ref } : {}),
+      next,
+    });
+  }, [inviteToken, next, plan, seats, ref]);
 
   useEffect(() => {
     if (step !== "otp" || resendSec <= 0) return;
@@ -157,7 +359,8 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
     }
     setLoading(true);
     try {
-      await startEmailOtp(email);
+      const requested = await requestEmailOtpCode(email, inviteToken || undefined);
+      setOtpChallengeId(requested.challenge_id);
       setStep("otp");
       setResendSec(60);
       setOtpDigits(["", "", "", "", "", ""]);
@@ -208,10 +411,56 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
       setErrorMsg("Enter all 6 digits.");
       return;
     }
+    if (!otpChallengeId) {
+      setErrorMsg("Request a verification code first.");
+      return;
+    }
     setLoading(true);
     setErrorMsg(null);
     try {
-      await verifyEmailOtp(email, code);
+      const verified = await submitEmailOtpVerify({
+        challengeId: otpChallengeId,
+        email,
+        code,
+        inviteToken: inviteToken || undefined,
+        termsAccepted: mode === "signup" && agreeTerms,
+        source: mode,
+      });
+      if (verified.session) {
+        const joinedWorkspace = verified.workspaces.find(
+          (w) => w.id === verified.session?.workspace_id,
+        );
+        const expiresAt =
+          verified.session.expires_at ?? new Date(Date.now() + 8 * 3600 * 1000).toISOString();
+        await adoptIssuedSession(
+          {
+            token: verified.session.token,
+            expires_at: expiresAt,
+            totp_required: verified.totp_required,
+          },
+          verified.session.workspace_id,
+          "email",
+          joinedWorkspace?.name,
+          joinedWorkspace?.role,
+        );
+        const dest = inviteToken
+          ? `${CONSOLE_BASE}/overview`
+          : buildPostAuthDestination({ plan, seats, ref, next });
+        clearAuthHandoff();
+        if (verified.totp_required) {
+          void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(dest)}`, {
+            replace: true,
+          });
+          return;
+        }
+        pushToast({
+          tone: "success",
+          title: inviteToken ? "Invitation accepted" : "Signed in to Kumiro",
+        });
+        void navigate(dest, { replace: true });
+        return;
+      }
+      clearAuthHandoff();
       pushToast({ tone: "success", title: "Signed in to Kumiro" });
       if (mode === "signup") {
         void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`, { replace: true });
@@ -219,7 +468,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
         void navigate(buildPostAuthDestination({ plan, seats, ref, next }), { replace: true });
       }
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Verification failed.");
+      setErrorMsg(errorText(err, "Verification failed."));
     } finally {
       setLoading(false);
     }
@@ -228,7 +477,8 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   const handleResend = async () => {
     setErrorMsg(null);
     try {
-      await startEmailOtp(email);
+      const requested = await requestEmailOtpCode(email, inviteToken || undefined);
+      setOtpChallengeId(requested.challenge_id);
       setResendSec(60);
       pushToast({
         tone: "info",
@@ -638,7 +888,7 @@ export function AuthCallbackPage() {
   const plan = safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "";
   const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
   const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
-  const next = safeNext(params.get("next")) ?? safeNext(handoff?.next) ?? "";
+  const { next, inviteToken } = resolveInviteCarry(params, handoff?.next);
 
   const [loading, setLoading] = useState(true);
   const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string; status: string }>>(
@@ -646,8 +896,10 @@ export function AuthCallbackPage() {
   );
   const [canCreate, setCanCreate] = useState(false);
   const [selectingId, setSelectingId] = useState<string | null>(null);
+  const [acceptingInvite, setAcceptingInvite] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [retryWorkspaceId, setRetryWorkspaceId] = useState<string | null>(null);
+  const [retryInvite, setRetryInvite] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   // A pending sign-in is single use; never consume it twice (StrictMode, re-renders),
   // but reset on network/5xx errors so the user can retry without reloading.
@@ -699,6 +951,69 @@ export function AuthCallbackPage() {
     }
   };
 
+  const handleAcceptInvite = async (activeProvider: OAuthProvider, token: string) => {
+    if (consumed.current) return;
+    consumed.current = true;
+    setErrorMsg(null);
+    setRetryWorkspaceId(null);
+    setRetryInvite(false);
+    setAcceptingInvite(true);
+    try {
+      const currentHandoff = readAuthHandoff();
+      const termsAccepted = currentHandoff?.termsAccepted === true;
+      const source = currentHandoff?.source;
+      const issued = await requestJson<OAuthAcceptInviteResponse>(
+        `/oauth/${activeProvider}/accept-invite`,
+        {
+          method: "POST",
+          auth: false,
+          credentials: "include",
+          body: {
+            invite_token: token,
+            ...(source ? { source } : {}),
+            ...(termsAccepted
+              ? {
+                  terms_accepted: true,
+                  terms_version: currentHandoff?.termsVersion ?? LEGAL_TERMS_VERSION,
+                  privacy_version: currentHandoff?.privacyVersion ?? LEGAL_PRIVACY_VERSION,
+                }
+              : {}),
+          },
+        },
+      );
+      await adoptIssuedSession(
+        issued,
+        issued.workspace_id,
+        activeProvider,
+        issued.workspace?.name,
+        issued.role,
+      );
+      const dest = `${CONSOLE_BASE}/overview`;
+      clearAuthHandoff();
+      if (issued.totp_required) {
+        void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(dest)}`, {
+          replace: true,
+        });
+        return;
+      }
+      pushToast({ tone: "success", title: "Invitation accepted" });
+      void navigate(dest, { replace: true });
+    } catch (err) {
+      const retryable = !(err instanceof ApiError) || err.status >= 500;
+      if (retryable) {
+        consumed.current = false;
+        setRetryInvite(true);
+      }
+      setErrorMsg(
+        err instanceof ApiError && err.status === 401
+          ? `${oauthErrorText("expired", "")} (${err.code})`
+          : errorText(err, "Could not accept this invitation. Please try again."),
+      );
+    } finally {
+      setAcceptingInvite(false);
+    }
+  };
+
   useEffect(() => {
     document.title = "Completing sign-in · Kumiro";
     if (provider && outcome === "link_required") {
@@ -718,6 +1033,7 @@ export function AuthCallbackPage() {
     setLoading(true);
     setErrorMsg(null);
     setRetryWorkspaceId(null);
+    setRetryInvite(false);
     void listOAuthWorkspaces(provider)
       .then((res) => {
         if (!active) return;
@@ -727,7 +1043,9 @@ export function AuthCallbackPage() {
         }
         setWorkspaces(res.workspaces);
         setCanCreate(res.can_create);
-        if (res.workspaces.length === 0 && res.can_create) {
+        if (inviteToken) {
+          void handleAcceptInvite(provider, inviteToken);
+        } else if (res.workspaces.length === 0 && res.can_create) {
           void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`, { replace: true });
         } else if (res.workspaces.length === 1 && res.workspaces[0]) {
           void handleSelectWorkspace(res.workspaces[0].id);
@@ -785,7 +1103,7 @@ export function AuthCallbackPage() {
             )}
           </div>
 
-          {loading || (selectingId && !errorMsg) ? (
+          {loading || ((selectingId || acceptingInvite) && !errorMsg) ? (
             <div
               className="flex flex-col items-center py-10 text-center"
               data-testid="oauth-callback-loading"
@@ -797,7 +1115,9 @@ export function AuthCallbackPage() {
                 {t.auth.callbackLoading}
               </p>
               <p className="mt-1 font-mono text-[11.5px] text-[var(--k-text-muted)]">
-                Verifying identity &amp; workspace permissions
+                {acceptingInvite
+                  ? "Accepting workspace invitation"
+                  : "Verifying identity & workspace permissions"}
               </p>
             </div>
           ) : errorMsg ? (
@@ -815,6 +1135,8 @@ export function AuthCallbackPage() {
                   onClick={() => {
                     if (retryWorkspaceId) {
                       void handleSelectWorkspace(retryWorkspaceId);
+                    } else if (retryInvite && inviteToken) {
+                      void handleAcceptInvite(provider, inviteToken);
                     } else {
                       setRetryNonce((n) => n + 1);
                     }
@@ -1067,7 +1389,7 @@ export function AuthLinkPage() {
   const plan = safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "";
   const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
   const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
-  const next = safeNext(params.get("next")) ?? safeNext(handoff?.next) ?? "";
+  const { next } = resolveInviteCarry(params, handoff?.next);
   const carrySuffix = buildCarryParams({ plan, seats, ref, next }).toString()
     ? `?${buildCarryParams({ plan, seats, ref, next }).toString()}`
     : "";

@@ -19,6 +19,7 @@ import {
   buildSignedInHintCookie,
   isDeployedEnv,
 } from "./http-principal";
+import { acceptInviteForVerifiedUser } from "./members-route";
 import { bumped, digest, limitedBody } from "./platform-control";
 
 type OtpBindings = Env &
@@ -438,9 +439,20 @@ export function registerEmailOtpRoutes(app: App): void {
     const challengeId = typeof body?.challenge_id === "string" ? body.challenge_id.trim() : "";
     const rawEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     const code = typeof body?.code === "string" ? body.code.trim() : "";
-    const requestedWorkspaceId =
+    let requestedWorkspaceId =
       typeof body?.workspace_id === "string" && body.workspace_id.trim()
         ? body.workspace_id.trim()
+        : null;
+    if (
+      body?.invite_token !== undefined &&
+      body?.invite_token !== null &&
+      typeof body.invite_token !== "string"
+    ) {
+      return otpError(c, "INVALID_INPUT", "Invalid invite_token.", 400);
+    }
+    const inviteToken =
+      typeof body?.invite_token === "string" && body.invite_token.trim()
+        ? body.invite_token.trim()
         : null;
 
     if (
@@ -452,6 +464,9 @@ export function registerEmailOtpRoutes(app: App): void {
     }
     if (requestedWorkspaceId && !isId(requestedWorkspaceId, "org")) {
       return otpError(c, "INVALID_INPUT", "Invalid workspace_id.", 400);
+    }
+    if (inviteToken && inviteToken.length > 256) {
+      return otpError(c, "INVALID_INPUT", "Invalid invite_token.", 400);
     }
 
     const now = new Date();
@@ -598,6 +613,57 @@ export function registerEmailOtpRoutes(app: App): void {
           `INSERT INTO email_verified_identities (email, user_id, verified_at, last_login_at)
            VALUES (?, ?, ?, ?)`,
         ).bind(rawEmail, userId, nowIso, nowIso),
+      ]);
+    }
+
+    if (inviteToken) {
+      const accepted = await acceptInviteForVerifiedUser(c.env, {
+        rawToken: inviteToken,
+        userId,
+        verifiedEmail: rawEmail,
+        requestId: c.get("requestId"),
+      });
+      if (!accepted.ok) {
+        c.header("cache-control", "no-store");
+        return c.json(accepted.body, accepted.status);
+      }
+      requestedWorkspaceId = accepted.orgId;
+    }
+
+    if (body?.terms_accepted === true) {
+      const termsVersion =
+        typeof body.terms_version === "string" && body.terms_version.trim()
+          ? body.terms_version.trim().slice(0, 64)
+          : "2026-12-17";
+      const privacyVersion =
+        typeof body.privacy_version === "string" && body.privacy_version.trim()
+          ? body.privacy_version.trim().slice(0, 64)
+          : "2026-12-17";
+      const source =
+        typeof body.source === "string" && body.source.trim()
+          ? body.source.trim().slice(0, 64)
+          : "email_otp";
+      const ipRaw = (c.req.header("cf-connecting-ip") ?? "").trim();
+      const ipHash = ipRaw ? await sha256Hex(ipRaw) : null;
+      const consentId = `ulc_${crypto.randomUUID().replaceAll("-", "")}`;
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `INSERT INTO user_legal_consents
+             (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          consentId,
+          userId,
+          requestedWorkspaceId,
+          termsVersion,
+          privacyVersion,
+          source,
+          ipHash,
+          nowIso,
+        ),
+        c.env.DB.prepare(
+          `UPDATE human_users SET terms_version = ?, privacy_version = ?, consented_at = ? WHERE id = ?`,
+        ).bind(termsVersion, privacyVersion, nowIso, userId),
       ]);
     }
 

@@ -621,7 +621,7 @@ export function SettingsPage() {
           </div>
           <p className="mt-3 text-[12.5px] text-[var(--k-text-muted)]">
             <Link
-              to="/app/commercial?tab=rbac"
+              to="/app/billing?tab=team"
               className="font-medium text-[var(--k-accent)] underline underline-offset-2 hover:opacity-80"
             >
               Manage members &amp; invitations

@@ -3,9 +3,21 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { subscribeUpgradeRequired, type UpgradePromptDetail } from "../api/errors";
 import { ApiError, requestJson } from "../api/kumiro";
-import { clearSession, saveSession } from "../api/session";
+import {
+  clearAuthHandoff,
+  clearSession,
+  LEGAL_PRIVACY_VERSION,
+  LEGAL_TERMS_VERSION,
+  readAuthHandoff,
+  saveAuthHandoff,
+  saveSession,
+} from "../api/session";
+import { AuthCallbackPage } from "../console/AuthFlowPages";
 import { InviteAcceptPage } from "../console/InviteAcceptPage";
 import { TeamTab } from "../console/billing/TeamTab";
+import { I18nProvider } from "../shared/i18n";
+import { ThemeProvider } from "../shared/theme";
+import { ToastProvider } from "../shared/ui";
 import { Host, mountHost } from "./react-host";
 
 vi.hoisted(() => {
@@ -111,6 +123,7 @@ beforeEach(() => {
     clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
   });
   clearSession();
+  clearAuthHandoff();
 });
 
 afterEach(async () => {
@@ -118,8 +131,10 @@ afterEach(async () => {
     host.root.unmount();
   });
   clearSession();
+  clearAuthHandoff();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () => {
@@ -519,5 +534,176 @@ describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () 
     } finally {
       unsubscribe();
     }
+  });
+
+  it("AuthCallbackPage accepts invite for a zero-workspace OAuth user with consent and shows errors cleanly", async () => {
+    const store = new Map<string, string>();
+    const storage: Storage = {
+      get length() {
+        return store.size;
+      },
+      clear: () => store.clear(),
+      getItem: (k: string) => store.get(k) ?? null,
+      key: (i: number) => [...store.keys()][i] ?? null,
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    };
+    const media = Object.assign(new EventTarget(), {
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("sessionStorage", storage);
+    vi.stubGlobal("localStorage", storage);
+    Object.assign(document.documentElement, {
+      setAttribute: vi.fn(),
+      getAttribute: vi.fn(() => "light"),
+      classList: { toggle: vi.fn(), add: vi.fn(), remove: vi.fn() },
+    });
+    Object.assign(window, {
+      sessionStorage: storage,
+      localStorage: storage,
+      matchMedia: () => media,
+    });
+
+    saveAuthHandoff({
+      next: `/app/invite/${SAMPLE_INVITE_TOKEN}`,
+      source: "signup",
+      termsAccepted: true,
+      termsVersion: LEGAL_TERMS_VERSION,
+      privacyVersion: LEGAL_PRIVACY_VERSION,
+    });
+
+    const joinedOrgId = "org_cccccccccccccccccccccccccccccccc";
+    const calls: Array<{ method: string; path: string; body?: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body = typeof init?.body === "string" ? init.body : undefined;
+        calls.push({ method, path: url.pathname, body });
+
+        if (method === "GET" && url.pathname.endsWith("/oauth/google/workspaces")) {
+          return jsonResponse({ link_required: false, workspaces: [], can_create: true });
+        }
+        if (method === "POST" && url.pathname.endsWith("/oauth/google/accept-invite")) {
+          return jsonResponse({
+            workspace_id: joinedOrgId,
+            workspace: { id: joinedOrgId, name: "Invited Space" },
+            role: "member",
+            session_id: "ses_inv_1",
+            token: "",
+            auth_mode: "cookie",
+            token_type: "Cookie",
+            expires_at: "2099-01-01T00:00:00Z",
+            totp_required: false,
+          });
+        }
+        if (method === "GET" && url.pathname.endsWith("/auth/me")) {
+          return jsonResponse({
+            org_id: joinedOrgId,
+            expires_at: "2099-01-01T00:00:00Z",
+            totp_required: false,
+            user: {
+              id: "usr_new_1",
+              email: "newbie@example.invalid",
+              display_name: "Newbie",
+              provider: "google",
+            },
+            workspaces: [
+              {
+                id: joinedOrgId,
+                name: "Invited Space",
+                slug: "invited-space",
+                status: "active",
+                role: "member",
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url.pathname}`);
+      }),
+    );
+
+    const wrap = (entry: string) => (
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={[entry]}>
+              <Routes>
+                <Route path="/app/auth/callback" element={<AuthCallbackPage />} />
+                <Route
+                  path="/app/overview"
+                  element={<div data-testid="invite-overview">Overview</div>}
+                />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+
+    await renderEl(
+      wrap(
+        `/app/auth/callback?oauth=ready&provider=google&next=${encodeURIComponent(`/app/invite/${SAMPLE_INVITE_TOKEN}`)}`,
+      ),
+    );
+    await flushMicrotasks(12);
+
+    const acceptCall = calls.find(
+      (c) => c.method === "POST" && c.path.endsWith("/oauth/google/accept-invite"),
+    );
+    expect(acceptCall).toBeDefined();
+    expect(JSON.parse(acceptCall?.body ?? "{}")).toEqual({
+      invite_token: SAMPLE_INVITE_TOKEN,
+      source: "signup",
+      terms_accepted: true,
+      terms_version: LEGAL_TERMS_VERSION,
+      privacy_version: LEGAL_PRIVACY_VERSION,
+    });
+    expect(findByTestId(host.container, "invite-overview")).toBeDefined();
+    expect(readAuthHandoff()).toBeNull();
+
+    // Error response surfaces clearly without trapping user in an empty workspace list.
+    await act(async () => {
+      host.root.unmount();
+    });
+    host = mountHost();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.pathname.endsWith("/oauth/google/workspaces")) {
+          return jsonResponse({ link_required: false, workspaces: [], can_create: false });
+        }
+        if (method === "POST" && url.pathname.endsWith("/oauth/google/accept-invite")) {
+          return jsonResponse(
+            {
+              error: {
+                code: "INVITE_INVALID",
+                message: "Invitation does not match the signed-in account.",
+              },
+            },
+            403,
+          );
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url.pathname}`);
+      }),
+    );
+
+    await renderEl(
+      wrap(`/app/auth/callback?oauth=ready&provider=google&invite=${SAMPLE_INVITE_TOKEN}`),
+    );
+    await flushMicrotasks(12);
+
+    expect(findByTestId(host.container, "oauth-callback-error").text()).toContain(
+      "Invitation does not match the signed-in account.",
+    );
   });
 });

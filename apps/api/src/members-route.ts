@@ -8,6 +8,7 @@ import { isHumanWorkspaceRole, type HumanWorkspaceRole } from "@ai-company/polic
 import {
   assertEntitlement,
   countSeatsUsed,
+  denialBody,
   effectiveLimit,
   enforcementEnabled,
   planLimitResponse,
@@ -410,6 +411,269 @@ async function requireMemberManager(
     ok: true,
     callerRole,
     isPrimaryOwner: orgRow.created_by_user_id === callerUserId,
+  };
+}
+
+type InviteLookupRow = {
+  id: string;
+  org_id: string;
+  email_hash: string;
+  role: HumanWorkspaceRole;
+  invited_by_user_id: string;
+  status: string;
+  expires_at: string;
+  org_name: string;
+  org_status: string;
+  org_created_by_user_id: string;
+};
+
+async function findInviteByRawToken(
+  db: D1Database,
+  rawToken: string,
+): Promise<InviteLookupRow | null> {
+  return db
+    .prepare(
+      `SELECT i.id, i.org_id, i.email_hash, i.role, i.invited_by_user_id, i.status, i.expires_at,
+              o.name AS org_name, o.status AS org_status, o.created_by_user_id AS org_created_by_user_id
+       FROM organization_human_invites i
+       JOIN organizations o ON o.id = i.org_id
+       WHERE i.token_hash = ?
+       LIMIT 1`,
+    )
+    .bind(await sha256Hex(rawToken))
+    .first<InviteLookupRow>();
+}
+
+export type AcceptInviteResult =
+  | {
+      ok: true;
+      orgId: string;
+      orgName: string;
+      userId: string;
+      role: HumanWorkspaceRole;
+      policyVersion: number;
+      isPrimaryOwner: boolean;
+    }
+  | {
+      ok: false;
+      status: 400 | 402 | 403 | 404 | 409 | 410;
+      code: string;
+      body: Record<string, unknown>;
+    };
+
+export async function acceptInviteForVerifiedUser(
+  env: Env,
+  input: {
+    rawToken: string;
+    userId: string;
+    verifiedEmail?: string | null;
+    requestId: string;
+  },
+): Promise<AcceptInviteResult> {
+  const { userId, requestId } = input;
+  const rawToken = input.rawToken.trim();
+  if (!INVITE_TOKEN_RE.test(rawToken)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_INPUT",
+      body: {
+        error: {
+          code: "INVALID_INPUT",
+          message: "Valid invite_token is required.",
+          request_id: requestId,
+        },
+      },
+    };
+  }
+  if (!isId(userId, "usr")) {
+    return {
+      ok: false,
+      status: 403,
+      code: "SESSION_INVALID",
+      body: {
+        error: {
+          code: "SESSION_INVALID",
+          message: "Human user is not valid.",
+          request_id: requestId,
+        },
+      },
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const invite = await findInviteByRawToken(env.DB, rawToken);
+  if (!invite || invite.org_status !== "active") {
+    return {
+      ok: false,
+      status: 404,
+      code: "INVITE_NOT_FOUND",
+      body: {
+        error: {
+          code: "INVITE_NOT_FOUND",
+          message: "Invitation is invalid or expired.",
+          request_id: requestId,
+        },
+      },
+    };
+  }
+  if (invite.status !== "pending" || invite.expires_at <= nowIso) {
+    const alreadyUsed = invite.status === "accepted";
+    const code = alreadyUsed ? "INVITE_ALREADY_USED" : "INVITE_EXPIRED";
+    return {
+      ok: false,
+      status: 410,
+      code,
+      body: {
+        error: {
+          code,
+          message: alreadyUsed
+            ? "Invitation was already used."
+            : "Invitation is invalid or expired.",
+          request_id: requestId,
+        },
+      },
+    };
+  }
+
+  // Verify the authenticated user owns a verified email matching invite.email_hash when email-bound.
+  const expectedEmailHash = invite.email_hash.trim().toLowerCase();
+  if (expectedEmailHash.length > 0) {
+    let emailMatches = false;
+    const normalizedInput = input.verifiedEmail?.trim().toLowerCase() ?? "";
+    if (normalizedInput && sameSecret(await sha256Hex(normalizedInput), expectedEmailHash)) {
+      emailMatches = true;
+    }
+    if (!emailMatches) {
+      const verifiedEmails = await env.DB.prepare(
+        `SELECT lower(email) AS email FROM email_verified_identities WHERE user_id = ?
+         UNION
+         SELECT lower(email) AS email FROM oauth_identities WHERE user_id = ? AND email IS NOT NULL
+         UNION
+         SELECT lower(email) AS email FROM human_identities WHERE user_id = ? AND status = 'active' AND email IS NOT NULL`,
+      )
+        .bind(userId, userId, userId)
+        .all<{ email: string }>();
+
+      for (const row of verifiedEmails.results ?? []) {
+        const normalized = row.email?.trim().toLowerCase() ?? "";
+        if (normalized && sameSecret(await sha256Hex(normalized), expectedEmailHash)) {
+          emailMatches = true;
+          break;
+        }
+      }
+    }
+    if (!emailMatches) {
+      return {
+        ok: false,
+        status: 403,
+        code: "INVITE_INVALID",
+        body: {
+          error: {
+            code: "INVITE_INVALID",
+            message: "Invitation does not match the signed-in account.",
+            request_id: requestId,
+          },
+        },
+      };
+    }
+  }
+
+  const seatCheck = await assertEntitlement(env, invite.org_id, {
+    kind: "seats",
+    excludeInviteId: invite.id,
+    targetUserId: userId,
+  });
+  if (!seatCheck.ok) {
+    return {
+      ok: false,
+      status: 402,
+      code: seatCheck.denial.code,
+      body: denialBody(requestId, seatCheck.denial),
+    };
+  }
+
+  const consumed = await env.DB.prepare(
+    `UPDATE organization_human_invites
+     SET status = 'accepted', accepted_by_user_id = ?, accepted_at = ?
+     WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+  )
+    .bind(userId, nowIso, invite.id, nowIso)
+    .run();
+  if ((consumed.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 410,
+      code: "INVITE_ALREADY_USED",
+      body: {
+        error: {
+          code: "INVITE_ALREADY_USED",
+          message: "Invitation was already used.",
+          request_id: requestId,
+        },
+      },
+    };
+  }
+
+  const rollbackConsume = async () => {
+    await env.DB.prepare(
+      `UPDATE organization_human_invites
+       SET status = 'pending', accepted_by_user_id = NULL, accepted_at = NULL
+       WHERE id = ? AND status = 'accepted' AND accepted_by_user_id = ? AND accepted_at = ?`,
+    )
+      .bind(invite.id, userId, nowIso)
+      .run()
+      .catch(() => {});
+  };
+
+  let upserted: Awaited<
+    ReturnType<ReturnType<Env["ORGANIZATION"]["getByName"]>["upsertHumanMember"]>
+  >;
+  try {
+    upserted = await env.ORGANIZATION.getByName(`org:${invite.org_id}`).upsertHumanMember({
+      orgId: invite.org_id,
+      actorType: "human",
+      actorId: invite.invited_by_user_id,
+      targetUserId: userId,
+      role: invite.role,
+    });
+  } catch (err) {
+    await rollbackConsume();
+    throw err;
+  }
+  if (upserted.decision !== "ALLOW") {
+    await rollbackConsume();
+    return {
+      ok: false,
+      status: 403,
+      code: upserted.reason,
+      body: {
+        error: {
+          code: upserted.reason,
+          message: "Could not activate membership.",
+          request_id: requestId,
+        },
+      },
+    };
+  }
+
+  await syncW7RoleBindingFromMembership(
+    env.DB,
+    invite.org_id,
+    userId,
+    invite.role,
+    invite.invited_by_user_id,
+    nowIso,
+  ).catch(() => {});
+
+  return {
+    ok: true,
+    orgId: invite.org_id,
+    orgName: invite.org_name,
+    userId,
+    role: invite.role,
+    policyVersion: upserted.policy_version,
+    isPrimaryOwner: invite.org_created_by_user_id === userId,
   };
 }
 
@@ -989,25 +1253,7 @@ export function registerHumanMemberRoutes(app: App): void {
 
     // Check invite_token first before any session/email lookups.
     const nowIso = new Date().toISOString();
-    const invite = await c.env.DB.prepare(
-      `SELECT i.id, i.org_id, i.email_hash, i.role, i.invited_by_user_id, i.status, i.expires_at,
-              o.name AS org_name, o.status AS org_status
-       FROM organization_human_invites i
-       JOIN organizations o ON o.id = i.org_id
-       WHERE i.token_hash = ?`,
-    )
-      .bind(await sha256Hex(rawToken))
-      .first<{
-        id: string;
-        org_id: string;
-        email_hash: string;
-        role: HumanWorkspaceRole;
-        invited_by_user_id: string;
-        status: string;
-        expires_at: string;
-        org_name: string;
-        org_status: string;
-      }>();
+    const invite = await findInviteByRawToken(c.env.DB, rawToken);
 
     if (
       !invite ||
@@ -1302,121 +1548,33 @@ export function registerHumanMemberRoutes(app: App): void {
       cookieSessionToRotate = { sessionHash, familyId: cookieRow.family_id ?? null };
     }
 
-    // Verify the authenticated user owns a verified email matching invite.email_hash when email-bound.
-    if (invite.email_hash.trim().length > 0) {
-      const verifiedEmails = await c.env.DB.prepare(
-        `SELECT lower(email) AS email FROM email_verified_identities WHERE user_id = ?
-         UNION
-         SELECT lower(email) AS email FROM oauth_identities WHERE user_id = ? AND email IS NOT NULL
-         UNION
-         SELECT lower(email) AS email FROM human_identities WHERE user_id = ? AND status = 'active' AND email IS NOT NULL`,
-      )
-        .bind(userId, userId, userId)
-        .all<{ email: string }>();
-
-      let emailMatches = false;
-      for (const row of verifiedEmails.results ?? []) {
-        const normalized = row.email?.trim().toLowerCase() ?? "";
-        if (normalized && (await sha256Hex(normalized)) === invite.email_hash) {
-          emailMatches = true;
-          break;
-        }
-      }
-      if (!emailMatches) {
+    const accepted = await acceptInviteForVerifiedUser(c.env, {
+      rawToken,
+      userId,
+      requestId,
+    });
+    if (!accepted.ok) {
+      if (accepted.status === 404 || accepted.status === 410) {
         return c.json(
           {
             error: {
               code: "INVITE_INVALID",
-              message: "Invitation does not match the signed-in account.",
+              message:
+                accepted.code === "INVITE_ALREADY_USED"
+                  ? "Invitation was already used."
+                  : "Invitation is invalid or expired.",
               request_id: requestId,
             },
           },
-          403,
+          400,
         );
       }
+      return c.json(accepted.body, accepted.status);
     }
-
-    const seatCheck = await assertEntitlement(c.env, invite.org_id, {
-      kind: "seats",
-      excludeInviteId: invite.id,
-      targetUserId: userId,
-    });
-    if (!seatCheck.ok) {
-      return planLimitResponse(c, seatCheck.denial);
-    }
-
-    const consumed = await c.env.DB.prepare(
-      `UPDATE organization_human_invites
-       SET status = 'accepted', accepted_by_user_id = ?, accepted_at = ?
-       WHERE id = ? AND status = 'pending' AND expires_at > ?`,
-    )
-      .bind(userId, nowIso, invite.id, nowIso)
-      .run();
-    if ((consumed.meta?.changes ?? 0) !== 1) {
-      return c.json(
-        {
-          error: {
-            code: "INVITE_INVALID",
-            message: "Invitation was already used.",
-            request_id: requestId,
-          },
-        },
-        400,
-      );
-    }
-
-    const rollbackConsume = async () => {
-      await c.env.DB.prepare(
-        `UPDATE organization_human_invites
-         SET status = 'pending', accepted_by_user_id = NULL, accepted_at = NULL
-         WHERE id = ? AND status = 'accepted' AND accepted_by_user_id = ? AND accepted_at = ?`,
-      )
-        .bind(invite.id, userId, nowIso)
-        .run()
-        .catch(() => {});
-    };
-
-    let upserted: Awaited<
-      ReturnType<ReturnType<Env["ORGANIZATION"]["getByName"]>["upsertHumanMember"]>
-    >;
-    try {
-      upserted = await c.env.ORGANIZATION.getByName(`org:${invite.org_id}`).upsertHumanMember({
-        orgId: invite.org_id,
-        actorType: "human",
-        actorId: invite.invited_by_user_id,
-        targetUserId: userId,
-        role: invite.role,
-      });
-    } catch (err) {
-      await rollbackConsume();
-      throw err;
-    }
-    if (upserted.decision !== "ALLOW") {
-      await rollbackConsume();
-      return c.json(
-        {
-          error: {
-            code: upserted.reason,
-            message: "Could not activate membership.",
-            request_id: requestId,
-          },
-        },
-        403,
-      );
-    }
-
-    await syncW7RoleBindingFromMembership(
-      c.env.DB,
-      invite.org_id,
-      userId,
-      invite.role,
-      invite.invited_by_user_id,
-      nowIso,
-    ).catch(() => {});
 
     if (cookieSessionToRotate) {
       await rotateCookieSessionToOrg(c, {
-        orgId: invite.org_id,
+        orgId: accepted.orgId,
         userId,
         rotatedFromId: cookieSessionToRotate.sessionHash,
         familyId: cookieSessionToRotate.familyId,
@@ -1426,12 +1584,12 @@ export function registerHumanMemberRoutes(app: App): void {
     return c.json(
       {
         ok: true,
-        org_id: invite.org_id,
-        org_name: invite.org_name,
+        org_id: accepted.orgId,
+        org_name: accepted.orgName,
         user_id: userId,
-        role: invite.role,
+        role: accepted.role,
         status: "active",
-        policy_version: upserted.policy_version,
+        policy_version: accepted.policyVersion,
       },
       200,
     );

@@ -1345,22 +1345,6 @@ export class FeatureUnavailableError extends ApiError {
   }
 }
 
-/** Email one-time codes are not live yet; the UI hides this path unless VITE_EMAIL_AUTH. */
-export async function startEmailOtp(email: string): Promise<{ sent: true }> {
-  void email;
-  throw new FeatureUnavailableError(
-    "Email sign-in is not available yet. Continue with Google or GitHub.",
-  );
-}
-
-export async function verifyEmailOtp(email: string, code: string): Promise<never> {
-  void email;
-  void code;
-  throw new FeatureUnavailableError(
-    "Email sign-in is not available yet. Continue with Google or GitHub.",
-  );
-}
-
 export async function startCheckout(
   planId: string,
   seats?: number,

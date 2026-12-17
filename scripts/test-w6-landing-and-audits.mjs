@@ -143,8 +143,11 @@ test("[L-04.3 & LOW #17] LandingLayout uses canonical legal routes, anchor/go mo
   // No React Router <Link to={`${CONSOLE_URL}...`}> or <Link to={CONSOLE_URL}>
   assert.doesNotMatch(src, /<Link[\s\S]{0,80}to=\{CONSOLE_URL\}/);
   assert.doesNotMatch(src, /<Link[\s\S]{0,80}to=\{`\$\{CONSOLE_URL\}/);
-  assert.match(src, /href=\{`\$\{CONSOLE_URL\}\/login`\}/);
-  assert.match(src, /href=\{`\$\{CONSOLE_URL\}\/signup`\}/);
+  assert.match(src, /`\$\{CONSOLE_URL\}\/\$\{route\}/);
+  assert.match(src, /const loginHref = authHref\("login"\)/);
+  assert.match(src, /const signupHref = authHref\("signup"\)/);
+  assert.match(src, /<a[\s\S]{0,40}href=\{loginHref\}/);
+  assert.match(src, /<a[\s\S]{0,40}href=\{signupHref\}/);
 
   // Localized footer fallbacks for en / vi / ja
   for (const key of ["solutionsHeading", "legalHeading", "contactLabel", "dodoTagline"]) {

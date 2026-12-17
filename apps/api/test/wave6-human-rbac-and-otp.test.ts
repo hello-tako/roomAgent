@@ -509,7 +509,6 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       `/orgs/${org.id}/tokens`,
       `/orgs/${org.id}/webhooks`,
       `/orgs/${org.id}/inbound-hooks`,
-      `/v1/orgs/${org.id}/members`,
     ]) {
       const rOff = await worker.fetch(
         new Request(`https://api.kumiro.test${p}`, {
@@ -522,6 +521,27 @@ describe("Wave 6: Multi-Human RBAC & Hardened Email OTP", () => {
       const bOff = (await rOff.json()) as { error?: { code?: string } };
       expect(bOff.error?.code).toBe("FEATURE_DISABLED");
     }
+    // M1 T022: human member management remains reachable even when V7_GATEWAY_ENABLED=0 (still auth-gated).
+    expect(
+      (
+        await worker.fetch(
+          new Request(`https://api.kumiro.test/v1/orgs/${org.id}/members`, {
+            headers: { authorization: `Bearer ${ownerSess.token}` },
+          }),
+          offEnv,
+          dummyCtx,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await worker.fetch(
+          new Request(`https://api.kumiro.test/v1/orgs/${org.id}/members`),
+          offEnv,
+          dummyCtx,
+        )
+      ).status,
+    ).toBe(401);
     expect(
       (await worker.fetch(new Request("https://api.kumiro.test/health"), offEnv, dummyCtx)).status,
     ).toBe(200);

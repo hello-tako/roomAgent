@@ -9,6 +9,7 @@
 //        GET  /oauth/{provider}/workspaces            -> owned workspaces, can_create
 //        POST /oauth/{provider}/session   {workspace_id}  -> session for an owned workspace
 //        POST /oauth/{provider}/workspace {name}          -> onboarding: first workspace + session
+//        POST /oauth/{provider}/accept-invite {invite_token} -> accept workspace invite + session
 //        POST /oauth/{provider}/link {workspace_id} + Authorization: Bearer <existing session>
 //             -> explicit link of this provider identity to the signed-in user, then session
 //      Each POST consumes the pending sign-in exactly once.
@@ -43,6 +44,7 @@ import {
   verifyDoubleSubmitCsrf,
 } from "./http-principal";
 import { flagOn } from "./billing-plans";
+import { acceptInviteForVerifiedUser } from "./members-route";
 
 type Bindings = Env & {
   OAUTH_ENABLED?: string;
@@ -127,6 +129,7 @@ export function registerOAuthRoutes(app: App): void {
   app.get("/oauth/:provider/workspaces", (c) => workspaces(c));
   app.post("/oauth/:provider/session", (c) => session(c));
   app.post("/oauth/:provider/workspace", (c) => onboard(c));
+  app.post("/oauth/:provider/accept-invite", (c) => acceptInvite(c));
   app.post("/oauth/:provider/link", (c) => link(c));
   app.post("/auth/switch-workspace", (c) => switchWorkspace(c));
   app.post("/auth/logout", (c) => logoutHuman(c));
@@ -1202,6 +1205,50 @@ async function session(c: Ctx) {
   );
 }
 
+async function buildLegalConsentStmts(
+  c: Ctx,
+  opts: {
+    userId: string;
+    orgId: string;
+    source: string;
+    body: Record<string, unknown> | null;
+    nowIso: string;
+  },
+): Promise<D1PreparedStatement[]> {
+  const termsVersion =
+    typeof opts.body?.terms_version === "string" && opts.body.terms_version.trim()
+      ? opts.body.terms_version.trim().slice(0, 64)
+      : DEFAULT_LEGAL_VERSION;
+  const privacyVersion =
+    typeof opts.body?.privacy_version === "string" && opts.body.privacy_version.trim()
+      ? opts.body.privacy_version.trim().slice(0, 64)
+      : DEFAULT_LEGAL_VERSION;
+  const ip = clientIp(c);
+  const ipHash = ip && ip !== "unknown" ? await sha256Hex(ip) : null;
+  const consentId = `ulc_${crypto.randomUUID().replaceAll("-", "")}`;
+  return [
+    c.env.DB.prepare(
+      `INSERT INTO user_legal_consents
+         (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      consentId,
+      opts.userId,
+      opts.orgId,
+      termsVersion,
+      privacyVersion,
+      opts.source,
+      ipHash,
+      opts.nowIso,
+    ),
+    c.env.DB.prepare(
+      `UPDATE human_users
+       SET terms_version = ?, privacy_version = ?, consented_at = ?
+       WHERE id = ?`,
+    ).bind(termsVersion, privacyVersion, opts.nowIso, opts.userId),
+  ];
+}
+
 async function onboard(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
@@ -1268,37 +1315,14 @@ async function onboard(c: Ctx) {
     );
   }
   if (termsAccepted) {
-    const termsVersion =
-      typeof body?.terms_version === "string" && body.terms_version.trim()
-        ? body.terms_version.trim().slice(0, 64)
-        : DEFAULT_LEGAL_VERSION;
-    const privacyVersion =
-      typeof body?.privacy_version === "string" && body.privacy_version.trim()
-        ? body.privacy_version.trim().slice(0, 64)
-        : DEFAULT_LEGAL_VERSION;
-    const ip = clientIp(c);
-    const ipHash = ip && ip !== "unknown" ? await sha256Hex(ip) : null;
-    const consentId = `ulc_${crypto.randomUUID().replaceAll("-", "")}`;
     postCreateStmts.push(
-      c.env.DB.prepare(
-        `INSERT INTO user_legal_consents
-           (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        consentId,
-        pending.user_id,
+      ...(await buildLegalConsentStmts(c, {
+        userId: pending.user_id,
         orgId,
-        termsVersion,
-        privacyVersion,
-        source || "signup",
-        ipHash,
+        source: source || "signup",
+        body,
         nowIso,
-      ),
-      c.env.DB.prepare(
-        `UPDATE human_users
-         SET terms_version = ?, privacy_version = ?, consented_at = ?
-         WHERE id = ?`,
-      ).bind(termsVersion, privacyVersion, nowIso, pending.user_id),
+      })),
     );
   }
   if (postCreateStmts.length > 0) {
@@ -1319,6 +1343,75 @@ async function onboard(c: Ctx) {
   return linkAndIssue(c, pending.oauth_identity_id, pending.user_id, orgId, 201, {
     workspace: { id: orgId, name },
   });
+}
+
+async function acceptInvite(c: Ctx) {
+  const provider = asProvider(c.req.param("provider"));
+  if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "accept-invite", 10)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
+  const rawRes = await readRawBody(c);
+  if (!rawRes.ok) return rawRes.response;
+  if (
+    !verifyCookieMutationOrigin(c.env, {
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+    })
+  ) {
+    return error(c, "CSRF_INVALID", 403);
+  }
+  const pending = await readPending(c, provider);
+  if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  if (pending.link_required || !pending.user_id || !pending.oauth_identity_id) {
+    return error(c, "LINK_REQUIRED", 409);
+  }
+  const body = parseBodyObject(rawRes.raw);
+  const inviteToken = typeof body?.invite_token === "string" ? body.invite_token.trim() : "";
+  if (!inviteToken || inviteToken.length > 256) {
+    return error(c, "INVALID_INPUT", 400);
+  }
+  const source =
+    typeof body?.source === "string" && body.source.trim()
+      ? body.source.trim().slice(0, 64)
+      : "invite";
+  const termsAccepted = body?.terms_accepted === true;
+
+  // Keep `pending` unconsumed if invite validation fails; the invite itself is atomically
+  // consumed inside `acceptInviteForVerifiedUser`, then `pending` is consumed before issuance.
+  const result = await acceptInviteForVerifiedUser(c.env, {
+    rawToken: inviteToken,
+    userId: pending.user_id,
+    verifiedEmail: pending.email,
+    requestId: c.get("requestId"),
+  });
+  if (!result.ok) {
+    c.header("cache-control", "no-store");
+    return c.json(result.body, result.status);
+  }
+  if (!(await consumePending(c, pending))) {
+    return error(c, "OAUTH_SESSION_REQUIRED", 401);
+  }
+  if (termsAccepted) {
+    const consentStmts = await buildLegalConsentStmts(c, {
+      userId: pending.user_id,
+      orgId: result.orgId,
+      source,
+      body,
+      nowIso: new Date().toISOString(),
+    });
+    await c.env.DB.batch(consentStmts);
+  }
+  return linkAndIssue(
+    c,
+    pending.oauth_identity_id,
+    pending.user_id,
+    result.orgId,
+    200,
+    { workspace: { id: result.orgId, name: result.orgName }, role: result.role },
+    result.isPrimaryOwner,
+  );
 }
 
 async function link(c: Ctx) {
