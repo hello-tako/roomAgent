@@ -10,7 +10,7 @@ import {
   Sparkles,
   User,
 } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { requestJson, type RoomEvent } from "../api/kumiro";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
@@ -126,7 +126,7 @@ function parseElicitationOptions(payload: Record<string, unknown>): ElicitationC
   return out;
 }
 
-interface RoomEventCardProps {
+export interface RoomEventCardProps {
   event: RoomEvent;
   orgId?: string;
   operatorMode?: boolean;
@@ -138,6 +138,9 @@ interface RoomEventCardProps {
     selectedOptionId?: string;
     responseText?: string;
   }) => Promise<void> | void;
+  actions?: ReactNode;
+  footer?: ReactNode;
+  className?: string;
 }
 
 function shortShaDigest(event: RoomEvent): string | undefined {
@@ -210,6 +213,9 @@ export function RoomEventCard({
   onInspectLeases,
   elicitationAnswer,
   onRespondElicitation,
+  actions,
+  footer,
+  className = "",
 }: RoomEventCardProps) {
   const payload = event.payload ?? {};
   const clock = formatClock(event.created_at);
@@ -861,7 +867,7 @@ export function RoomEventCard({
         isHuman
           ? "border-[var(--k-accent-border)]/45 bg-[var(--k-surface-warm)] shadow-[var(--k-shadow-xs)]"
           : "border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-border-strong)]/50"
-      }`}
+      } ${className}`}
     >
       <div className="flex items-start gap-3">
         {isHuman ? (
@@ -900,7 +906,10 @@ export function RoomEventCard({
                 </span>
               )}
             </div>
-            <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
+            <div className="flex shrink-0 items-center gap-1.5">
+              {actions}
+              <SeqStamp seq={event.seq} clock={clock} digest={digest} operatorMode={operatorMode} />
+            </div>
           </div>
 
           <div className="mt-1.5 min-w-0 break-words">
@@ -921,6 +930,8 @@ export function RoomEventCard({
               <DiffCodeView content={diffText} />
             </div>
           )}
+
+          {footer}
         </div>
       </div>
     </div>

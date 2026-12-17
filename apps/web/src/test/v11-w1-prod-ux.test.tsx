@@ -201,16 +201,11 @@ afterEach(async () => {
 });
 
 describe("V11-W1-D: RoomPage Connect Modal production UX", () => {
-  it("defaults to Join Code on 404 FEATURE_DISABLED, shows honest template notice, and shows honest PAT-disabled error", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  it("opens UniversalConnectAgentModal from + Add agent without legacy gateway jargon and escapes TOML strings", async () => {
+    expect(escapeTomlString('a\\b"c\nd\re\tf')).toBe('a\\\\b\\"c\\nd\\re\\tf');
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.includes("/v1/bot-templates") || url.includes("/v1/playbooks")) {
-        return makeJsonResponse(
-          { error: { code: "FEATURE_DISABLED", message: "V7 gateway feature is disabled." } },
-          404,
-        );
-      }
       if (url.endsWith(`/rooms/${ROOM_ID}`)) {
         return makeJsonResponse({
           room: {
@@ -234,414 +229,12 @@ describe("V11-W1-D: RoomPage Connect Modal production UX", () => {
           deliveries: [],
         });
       }
+      if (url.includes("/messages"))
+        return makeJsonResponse({ head_seq: 0, events: [], has_more: false });
       if (url.includes("/events")) return makeJsonResponse({ head_seq: 0, events: [] });
       if (url.includes("/tasks")) return makeJsonResponse({ items: [] });
       if (url.includes("/leases")) return makeJsonResponse({ leases: [] });
-      if (url.includes("/memory")) return makeJsonResponse({ items: [] });
-      if (url.includes("/elicitations")) return makeJsonResponse({ elicitations: [] });
-      if (url.includes("/join-codes") && method === "POST") {
-        return makeJsonResponse({
-          join_id: "join_01",
-          code: "JOIN-VALID-01",
-          expires_at: "2026-12-17T00:10:00.000Z",
-        });
-      }
-      if (url.includes(`/employees/emp_claude_01`) && method === "GET") {
-        return makeJsonResponse({
-          id: "emp_claude_01",
-          display_name: "Claude Code",
-          status: "active",
-          created_at: "2026-12-17T00:00:00.000Z",
-          roles: [],
-          permissions: ["room.read", "room.message.send"],
-        });
-      }
-      if (url.includes("/employees")) {
-        return makeJsonResponse({
-          items: [
-            {
-              id: "emp_claude_01",
-              display_name: "Claude Code",
-              status: "active",
-              created_at: "2026-12-17T00:00:00.000Z",
-              online: false,
-            },
-          ],
-          next_cursor: null,
-        });
-      }
-      if (url.endsWith(`/orgs/${ORG_ID}/tokens`) && method === "POST") {
-        return makeJsonResponse(
-          { error: { code: "FEATURE_DISABLED", message: "V7 gateway feature is disabled." } },
-          404,
-        );
-      }
-      return makeJsonResponse({});
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    await renderRoomPage();
-
-    // Empty tasks copy should not tell the user to launch a playbook when playbooks are disabled.
-    expect(host.container.text()).not.toContain("launch a playbook above");
-
-    // Open Connect Agent modal -> defaults to Join Code tab (not empty 1-Click Template).
-    const connectBtn = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.attributes["aria-label"] === "Connect Agent",
-      "Connect Agent button",
-    );
-    await clickNode(host.container, connectBtn);
-    await flushUi();
-
-    const joinTab = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("Join Code"),
-      "Join Code tab",
-    );
-    expect(joinTab.attributes["aria-pressed"]).toBe("true");
-    expect(host.container.text()).toContain("Issue One-Time Join Code");
-
-    // Switching explicitly to 1-Click Template stays on the tab and renders the honest info card.
-    const templateTab = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("1-Click Template"),
-      "1-Click Template tab",
-    );
-    await clickNode(host.container, templateTab);
-    await flushUi();
-
-    expect(templateTab.attributes["aria-pressed"]).toBe("true");
-    const notice = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "templates-unavailable-card",
-      "templates-unavailable-card",
-    );
-    expect(notice.text()).toContain("V7 Gateway is currently disabled on this workspace");
-    const switchBtn = findNode(
-      notice,
-      (n) => n.tagName === "button" && n.text() === "Switch to Join Code",
-      "Switch to Join Code button",
-    );
-    await clickNode(host.container, switchBtn);
-    await flushUi();
-    expect(joinTab.attributes["aria-pressed"]).toBe("true");
-
-    // Issue a Join Code and verify Cursor produces strictly parseable JSON plus separate next-step instruction.
-    await clickNode(host.container, host.container.button("Cursor"));
-    await clickNode(host.container, host.container.button("Issue One-Time Join Code"));
-    await flushUi();
-    const joinPre = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "invite-snippet-pre",
-      "invite-snippet-pre",
-    );
-    const parsedJoin = JSON.parse(joinPre.text()) as { mcpServers: { kumiro: { url: string } } };
-    expect(parsedJoin).toEqual({ mcpServers: { kumiro: { url: MCP_URL } } });
-    const nextStep = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "joincode-next-step",
-      "joincode-next-step",
-    );
-    expect(nextStep.text()).toContain(".cursor/mcp.json");
-    expect(nextStep.text()).toContain(
-      "Connect to my Kumiro room using one-time join code JOIN-VALID-01.",
-    );
-
-    // Switch to Existing Bot PAT and trigger 404 FEATURE_DISABLED -> honest message, no role-permission blame.
-    const patTab = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("Existing Bot PAT"),
-      "Existing Bot PAT tab",
-    );
-    await clickNode(host.container, patTab);
-    await flushUi();
-    await clickNode(host.container, host.container.button("Issue Scoped Bot PAT"));
-    await flushUi();
-
-    const alert = findNode(host.container, (n) => n.attributes.role === "alert", "PAT error alert");
-    expect(alert.text()).toBe(
-      "Bot PATs require V7 Gateway to be enabled on this workspace. Use Join Code instead.",
-    );
-    expect(host.container.text()).not.toContain("Verify your role permissions");
-  });
-
-  it("links to /app/agents when 0 active employees exist, adapts PAT snippets per brand, and renders honest quick-connect toast + full webhook bundle", async () => {
-    let returnEmployees = false;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.includes("/v1/bot-templates")) {
-        return makeJsonResponse({
-          templates: [
-            {
-              id: "muse",
-              name: "Muse",
-              category: "daily_work",
-              tagline: "Creative bot",
-              description: "Drafts content",
-              defaultRole: "worker",
-              recommendedScopes: ["room.read", "room.message.send"],
-              defaultProtocol: "webhook",
-              supportedProtocols: ["webhook", "mcp"],
-              capabilities: [],
-            },
-          ],
-        });
-      }
-      if (url.includes("/v1/playbooks")) return makeJsonResponse({ playbooks: [] });
-      if (url.endsWith(`/rooms/${ROOM_ID}`)) {
-        return makeJsonResponse({
-          room: {
-            id: ROOM_ID,
-            name: "ops-room",
-            department_id: null,
-            status: "active",
-            created_at: "2026-12-17T00:00:00.000Z",
-          },
-          head_seq: 0,
-          members: returnEmployees
-            ? [
-                {
-                  employee_id: "emp_muse_01",
-                  display_name: "Muse",
-                  status: "active",
-                  joined_at: "2026-12-17T00:00:00.000Z",
-                },
-              ]
-            : [],
-          presence: [],
-          task_counts: [],
-          deliveries: [],
-        });
-      }
-      if (url.includes("/events")) return makeJsonResponse({ head_seq: 0, events: [] });
-      if (url.includes("/tasks")) return makeJsonResponse({ items: [] });
-      if (url.includes("/leases")) return makeJsonResponse({ leases: [] });
-      if (url.includes("/memory")) return makeJsonResponse({ items: [] });
-      if (url.includes("/elicitations")) return makeJsonResponse({ elicitations: [] });
-      if (url.includes("/bots/quick-connect") && method === "POST") {
-        returnEmployees = true;
-        return makeJsonResponse(
-          {
-            template_id: "muse",
-            employee: { id: "emp_muse_01", display_name: "Muse", status: "active", role: "worker" },
-            room_id: ROOM_ID,
-            token_id: "tok_01",
-            token: "placeholder-quick-token-01",
-            token_prefix: "placeholder",
-            scopes: ["room.read", "room.message.send"],
-            expires_at: "2027-03-17T00:00:00.000Z",
-            protocol: "webhook",
-            connection: {
-              protocol: "webhook",
-              endpoint: "https://api.kumiro.dev/orgs/org_v11_prod_ux_test/webhooks",
-              auth_header: "Bearer placeholder-quick-token-01",
-              webhook_endpoint: "https://api.kumiro.dev/orgs/org_v11_prod_ux_test/webhooks",
-              push_target_endpoint: "https://api.kumiro.dev/orgs/org_v11_prod_ux_test/push",
-            },
-          },
-          201,
-        );
-      }
-      if (url.includes("/employees/emp_muse_01") && method === "GET") {
-        return makeJsonResponse({
-          id: "emp_muse_01",
-          display_name: "Muse",
-          status: "active",
-          created_at: "2026-12-17T00:00:00.000Z",
-          roles: [],
-          permissions: ["room.read"],
-        });
-      }
-      if (url.includes("/employees")) {
-        return makeJsonResponse({ items: [], next_cursor: null });
-      }
-      if (url.endsWith(`/orgs/${ORG_ID}/tokens`) && method === "POST") {
-        return makeJsonResponse({
-          id: "tok_02",
-          employee_id: "emp_muse_01",
-          name: "Test PAT",
-          token: "placeholder-pat-token-02",
-          token_prefix: "placeholder",
-          scopes: ["room.read"],
-          expires_at: "2027-03-17T00:00:00.000Z",
-          created_at: "2026-12-17T00:00:00.000Z",
-        });
-      }
-      return makeJsonResponse({});
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    await renderRoomPage();
-
-    const connectBtn = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.attributes["aria-label"] === "Connect Agent",
-      "Connect Agent button",
-    );
-    await clickNode(host.container, connectBtn);
-    await flushUi();
-
-    // Join Code tab with 0 active employees renders link to /app/agents instead of a dead dropdown.
-    const joinTab = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("Join Code"),
-      "Join Code tab",
-    );
-    await clickNode(host.container, joinTab);
-    await flushUi();
-    const createLink = findNode(
-      host.container,
-      (n) => n.tagName === "a" && n.text().includes("Create an agent first"),
-      "Create an agent first link",
-    );
-    expect(createLink.attributes.href).toBe("/app/agents");
-    expect(host.container.all().some((n) => n.attributes.id === "room-target-employee")).toBe(
-      false,
-    );
-
-    // Quick-connect non-MCP (webhook) bot -> honest toast & full metadata bundle.
-    const templateTab = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("1-Click Template"),
-      "1-Click Template tab",
-    );
-    await clickNode(host.container, templateTab);
-    await flushUi();
-    const museBtn = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("Muse") && n.text().includes("daily"),
-      "Muse template button",
-    );
-    await clickNode(host.container, museBtn);
-    await clickNode(host.container, host.container.button("1-Click Connect Bot"));
-    await flushUi();
-
-    expect(host.container.text()).toContain(
-      "Muse created — paste the config below to finish connecting",
-    );
-    expect(host.container.text()).not.toContain("connected via WEBHOOK");
-
-    const bundlePre = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "invite-snippet-pre",
-      "quick-connect bundle pre",
-    );
-    const bundle = JSON.parse(bundlePre.text()) as Record<string, unknown>;
-    expect(bundle.org_id).toBe(ORG_ID);
-    expect(bundle.room_id).toBe(ROOM_ID);
-    expect(bundle.scopes).toEqual(["room.read", "room.message.send"]);
-    expect(bundle.webhook_endpoint).toBe(
-      "https://api.kumiro.dev/orgs/org_v11_prod_ux_test/webhooks",
-    );
-    expect(bundle.push_target_endpoint).toBe(
-      "https://api.kumiro.dev/orgs/org_v11_prod_ux_test/push",
-    );
-
-    // PAT tab adapts snippet format per brand.
-    const patTab = findNode(
-      host.container,
-      (n) => n.tagName === "button" && n.text().includes("Existing Bot PAT"),
-      "Existing Bot PAT tab",
-    );
-    await clickNode(host.container, patTab);
-    await flushUi();
-    const empSelect = findNode(
-      host.container,
-      (n) => n.attributes.id === "room-target-employee",
-      "employee select",
-    );
-    await changeSelect(host.container, empSelect, "emp_muse_01");
-    await clickNode(host.container, host.container.button("Issue Scoped Bot PAT"));
-    await flushUi();
-
-    const readPre = () =>
-      findNode(
-        host.container,
-        (n) => n.attributes["data-testid"] === "invite-snippet-pre",
-        "invite-snippet-pre",
-      ).text();
-
-    await clickNode(host.container, host.container.button("Codex"));
-    expect(readPre()).toContain("[mcp_servers.kumiro]");
-    expect(readPre()).toContain("Bearer placeholder-pat-token-02");
-
-    await clickNode(host.container, host.container.button("GitHub Copilot"));
-    const copilot = JSON.parse(readPre()) as {
-      servers: { kumiro: { type: string; url: string; headers: { Authorization: string } } };
-    };
-    expect(copilot.servers.kumiro.type).toBe("http");
-    expect(copilot.servers.kumiro.headers.Authorization).toBe("Bearer placeholder-pat-token-02");
-
-    await clickNode(host.container, host.container.button("Windsurf"));
-    const windsurf = JSON.parse(readPre()) as {
-      mcpServers: { kumiro: { serverUrl: string; headers: { Authorization: string } } };
-    };
-    expect(windsurf.mcpServers.kumiro.serverUrl).toBe(MCP_URL);
-
-    await clickNode(host.container, host.container.button("Custom MCP"));
-    const rawMcp = JSON.parse(readPre()) as {
-      authorization: string;
-      mcp: { mcpServers: { kumiro: { url: string } } };
-      rest_v1: { list_rooms_url: string; example_curl: string };
-    };
-    expect(rawMcp.authorization).toBe("Bearer placeholder-pat-token-02");
-    expect(rawMcp.rest_v1.list_rooms_url).toContain("/v1/rooms");
-    expect(rawMcp.mcp.mcpServers.kumiro.url).toBe(MCP_URL);
-  });
-  it("escapes control characters in TOML strings and shows an error banner with Retry for non-404 template failures", async () => {
-    expect(escapeTomlString('a\\b"c\nd\re\tf')).toBe('a\\\\b\\"c\\nd\\re\\tf');
-
-    let templateCalls = 0;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes("/v1/bot-templates")) {
-        templateCalls += 1;
-        if (templateCalls === 1) {
-          return makeJsonResponse(
-            { error: { code: "INTERNAL_ERROR", message: "Upstream catalog timeout" } },
-            503,
-          );
-        }
-        return makeJsonResponse({
-          templates: [
-            {
-              id: "muse",
-              name: "Muse",
-              category: "daily_work",
-              tagline: "Creative bot",
-              description: "Drafts content",
-              defaultRole: "worker",
-              recommendedScopes: ["room.read"],
-              defaultProtocol: "mcp",
-              supportedProtocols: ["mcp"],
-              capabilities: [],
-            },
-          ],
-        });
-      }
-      if (url.includes("/v1/playbooks")) return makeJsonResponse({ playbooks: [] });
-      if (url.endsWith(`/rooms/${ROOM_ID}`)) {
-        return makeJsonResponse({
-          room: {
-            id: ROOM_ID,
-            name: "ops-room",
-            department_id: null,
-            status: "active",
-            created_at: "2026-12-17T00:00:00.000Z",
-          },
-          head_seq: 0,
-          members: [],
-          presence: [],
-          task_counts: [],
-          deliveries: [],
-        });
-      }
-      if (url.includes("/events")) return makeJsonResponse({ head_seq: 0, events: [] });
-      if (url.includes("/tasks")) return makeJsonResponse({ items: [] });
-      if (url.includes("/leases")) return makeJsonResponse({ leases: [] });
-      if (url.includes("/memory")) return makeJsonResponse({ items: [] });
+      if (url.includes("/memory")) return makeJsonResponse({ notes: [] });
       if (url.includes("/elicitations")) return makeJsonResponse({ elicitations: [] });
       if (url.includes("/employees")) return makeJsonResponse({ items: [], next_cursor: null });
       return makeJsonResponse({});
@@ -650,43 +243,30 @@ describe("V11-W1-D: RoomPage Connect Modal production UX", () => {
 
     await renderRoomPage();
 
-    const connectBtn = findNode(
+    expect(host.container.text()).not.toContain("launch a playbook above");
+    expect(host.container.text()).not.toContain("V7 Gateway");
+
+    const addAgentBtn = findNode(
       host.container,
-      (n) => n.tagName === "button" && n.attributes["aria-label"] === "Connect Agent",
-      "Connect Agent button",
+      (n) => n.tagName === "button" && n.attributes["data-testid"] === "header-add-agent-btn",
+      "Add agent button",
     );
-    await clickNode(host.container, connectBtn);
+    await clickNode(host.container, addAgentBtn);
     await flushUi();
 
-    const templateTab = findNode(
+    const modal = findNode(
       host.container,
-      (n) => n.tagName === "button" && n.text().includes("1-Click Template"),
-      "1-Click Template tab",
+      (n) => n.attributes["data-testid"] === "connect-agent-modal",
+      "UniversalConnectAgentModal",
     );
-    await clickNode(host.container, templateTab);
-    await flushUi();
-
-    const banner = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "templates-error-banner",
-      "templates-error-banner",
-    );
-    expect(banner.text()).toContain("Upstream catalog timeout");
-    expect(host.container.text()).not.toContain("No bot templates are currently available");
-
-    const retryBtn = findNode(
-      banner,
-      (n) => n.tagName === "button" && n.text() === "Retry",
-      "Retry button",
-    );
-    await clickNode(host.container, retryBtn);
-    await flushUi();
-
-    expect(templateCalls).toBe(2);
+    expect(modal.text()).not.toContain("V7 Gateway");
     expect(
-      host.container.all().some((n) => n.attributes["data-testid"] === "templates-error-banner"),
-    ).toBe(false);
-    expect(host.container.text()).toContain("Muse");
+      findNode(
+        modal,
+        (n) => n.attributes["data-testid"] === "connect-agent-tablist",
+        "connect-agent-tablist",
+      ),
+    ).toBeDefined();
   });
 });
 

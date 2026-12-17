@@ -75,7 +75,7 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 }
 
 async function flushUi() {
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
     await act(async () => {
       await Promise.resolve();
     });
@@ -306,13 +306,13 @@ describe("V9-UI-6 Pillar A: Room Composer /command, @agent picker & Focus/Operat
     await flushUi();
     expect(window.localStorage.getItem(ROOM_MODE_STORAGE_KEY)).toBe("focus");
 
-    // Click >_ /command trigger -> shows all 7 structured slash commands
-    const slashBtn = findNode(
+    // Typing / opens action slash popover with only real /task and /note commands
+    const composer = findNode(
       host.container,
-      (n) => n.attributes["data-testid"] === "composer-slash-trigger",
-      "composer-slash-trigger",
+      (n) => n.tagName === "textarea" && n.attributes["aria-label"] === "Room message composer",
+      "composer textarea",
     );
-    await clickNode(host.container, slashBtn);
+    await inputValue(host.container, composer, "/");
     await flushUi();
 
     const slashPopover = findNode(
@@ -320,7 +320,9 @@ describe("V9-UI-6 Pillar A: Room Composer /command, @agent picker & Focus/Operat
       (n) => n.attributes["data-testid"] === "slash-command-popover",
       "slash-command-popover",
     );
-    for (const cmd of [
+    expect(slashPopover.text()).toContain("/task");
+    expect(slashPopover.text()).toContain("/note");
+    for (const removed of [
       "/assign",
       "/handoff",
       "/plan",
@@ -329,21 +331,12 @@ describe("V9-UI-6 Pillar A: Room Composer /command, @agent picker & Focus/Operat
       "/budget",
       "/worktree",
     ]) {
-      expect(slashPopover.text()).toContain(cmd);
+      expect(slashPopover.text()).not.toContain(removed);
     }
 
-    // ArrowDown -> Tab inserts /handoff @ template into textarea
-    const composer = findNode(
-      host.container,
-      (n) => n.tagName === "textarea" && n.attributes["aria-label"] === "Room message composer",
-      "composer textarea",
-    );
-    await keyDownOn(host.container, composer, { key: "ArrowDown" });
-    await keyDownOn(host.container, composer, { key: "Tab" });
-    await flushUi();
-    expect(composer.value).toBe("/handoff @");
-
     // Typing @ opens @agent Mention Picker automatically with role & presence
+    await inputValue(host.container, composer, "@");
+    await flushUi();
     const mentionPopover = findNode(
       host.container,
       (n) => n.attributes["data-testid"] === "agent-mention-popover",
@@ -353,7 +346,7 @@ describe("V9-UI-6 Pillar A: Room Composer /command, @agent picker & Focus/Operat
     expect(mentionPopover.text()).toContain("Gemini Reviewer");
     await keyDownOn(host.container, composer, { key: "Enter" });
     await flushUi();
-    expect(composer.value).toBe("/handoff @Claude-Code ");
+    expect(composer.value).toBe("@Claude-Code ");
   });
 });
 
