@@ -35,11 +35,11 @@ jobs:
       - name: Guard allowed staging branches
         run: |
           case "${GITHUB_REF}" in
-            refs/heads/main|refs/heads/v7/*)
+            refs/heads/main|refs/heads/v7/*|refs/heads/v9/*|refs/heads/v10/*)
               echo "Allowed staging deploy ref: ${GITHUB_REF}"
               ;;
             *)
-              echo "Ref ${GITHUB_REF} is not allowed for staging deploy (must be main or v7/*)." >&2
+              echo "Ref ${GITHUB_REF} is not allowed for staging deploy (must be main, v7/*, v9/*, or v10/*)." >&2
               exit 1
               ;;
           esac
@@ -59,12 +59,28 @@ jobs:
           python3 scripts/d1_preflight.py manifest
           python3 scripts/d1_preflight.py config
           python3 scripts/test-migrations.py
+          pnpm --filter @ai-company/api types
           pnpm typecheck
           pnpm test
       - name: Build Kumiro staging frontend surfaces
         env:
           VITE_BRAND_ENV: staging-kumiro
           VITE_ENABLE_SIGNUP: "true"
+          VITE_W4_PACKS_ENGINE_ENABLED: "1"
+          VITE_W4_GALLERY_ENABLED: "1"
+          VITE_W5_INTEGRATIONS_ENABLED: "1"
+          VITE_W5_MARKETPLACE_ENABLED: "1"
+          VITE_W6_CONSOLE_V2_ENABLED: "1"
+          VITE_W6_PACK_ONBOARDING_ENABLED: "1"
+          VITE_W6_PWA_PUSH_ENABLED: "1"
+          VITE_W6_PERSONA_LANDING_ENABLED: "1"
+          VITE_W7_BILLING_V2_ENABLED: "1"
+          VITE_W7_TEAM_RBAC_V2_ENABLED: "1"
+          VITE_W7_ENTERPRISE_ENABLED: "1"
+          VITE_W7_REFERRALS_ENABLED: "1"
+          VITE_W7_ADMIN_OPS_ENABLED: "1"
+          VITE_W8_DOCS_V2_ENABLED: "1"
+          VITE_W8_PUBLIC_STATUS_ENABLED: "1"
         run: |
           pnpm --filter @ai-company/landing build
           pnpm --filter @ai-company/web build

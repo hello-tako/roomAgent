@@ -40,13 +40,21 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly reasons: readonly string[];
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string, reasons: string[] = []) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    reasons: string[] = [],
+    details?: Record<string, unknown>,
+  ) {
     // The code is part of the visible text so a screenshot of any error names its cause.
     super(message.includes(code) ? message : `${message} (${code})`);
     this.status = status;
     this.code = code;
     this.reasons = reasons;
+    this.details = details;
   }
 }
 
@@ -116,6 +124,8 @@ export async function requestJson<T>(
     idempotencyHeader?: "x-idempotency-key" | "idempotency-key";
     /** Forward the console's Cloudflare Access application token (invited-identity routes). */
     access?: boolean;
+    /** Override fetch credentials mode (defaults to "omit" when `auth === false`, else "include"). */
+    credentials?: RequestCredentials;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -139,7 +149,7 @@ export async function requestJson<T>(
     payload = JSON.stringify(options.body);
   }
   const response = await fetch(apiHref(path), {
-    credentials: "include",
+    credentials: options.credentials ?? (options.auth === false ? "omit" : "include"),
     method: options.method ?? "GET",
     headers,
     body: payload,
@@ -159,16 +169,32 @@ export async function requestJson<T>(
   if (!response.ok) {
     const errObj =
       parsed && typeof parsed === "object" && "error" in parsed
-        ? (parsed as { error?: { code?: string; message?: string; reasons?: unknown } }).error
+        ? (
+            parsed as {
+              error?: { code?: string; message?: string; reasons?: unknown; details?: unknown };
+            }
+          ).error
         : undefined;
     const reasons = Array.isArray(errObj?.reasons)
       ? errObj.reasons.filter((item): item is string => typeof item === "string")
       : [];
+    let details: Record<string, unknown> | undefined;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const merged: Record<string, unknown> = {};
+      if (errObj?.details && typeof errObj.details === "object" && !Array.isArray(errObj.details)) {
+        Object.assign(merged, errObj.details as Record<string, unknown>);
+      }
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (k !== "error") merged[k] = v;
+      }
+      if (Object.keys(merged).length > 0) details = merged;
+    }
     throw new ApiError(
       response.status,
       errObj?.code ?? "REQUEST_FAILED",
       errObj?.message ?? (reasons.join(", ") || `Request failed (${response.status})`),
       reasons,
+      details,
     );
   }
   return parsed as T;
@@ -969,7 +995,10 @@ export interface OAuthSessionResponse {
 }
 
 export function listOAuthWorkspaces(provider: OAuthProvider) {
-  return requestJson<OAuthWorkspaces>(`/oauth/${provider}/workspaces`, { auth: false });
+  return requestJson<OAuthWorkspaces>(`/oauth/${provider}/workspaces`, {
+    auth: false,
+    credentials: "include",
+  });
 }
 
 /** Adopt an issued workspace session: verify it with /me, then keep it for this tab. */
@@ -1021,6 +1050,7 @@ export async function createOAuthSession(provider: OAuthProvider, workspaceId: s
   const issued = await requestJson<OAuthSessionResponse>(`/oauth/${provider}/session`, {
     method: "POST",
     auth: false,
+    credentials: "include",
     body: { workspace_id: workspaceId },
   });
   await adoptSession(issued, issued.workspace_id, provider, issued.workspace?.name);
@@ -1034,6 +1064,7 @@ export async function createOAuthWorkspace(provider: OAuthProvider | null, name:
   const issued = await requestJson<OAuthSessionResponse>(`/oauth/${p}/workspace`, {
     method: "POST",
     auth: false,
+    credentials: "include",
     body: { name },
   });
   await adoptSession(issued, issued.workspace_id, p, issued.workspace?.name ?? name);
@@ -1088,7 +1119,7 @@ export async function logout(): Promise<void> {
     }
   }
   try {
-    await requestJson("/auth/logout", { method: "POST", auth: false });
+    await requestJson("/auth/logout", { method: "POST", auth: false, credentials: "include" });
   } catch {
     // Best-effort cookie clear.
   }

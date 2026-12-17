@@ -3486,42 +3486,98 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
     let rewrappedToolConnectors = 0;
     let rewrappedWebhooks = 0;
     let rewrappedMcpRouters = 0;
+    let rewrappedCommerceConnectors = 0;
+    let rewrappedSiemStreamSinks = 0;
+    let rewrappedInboundWebhookHooks = 0;
+    let rewrapErrors = 0;
 
     if (rewrapConnectors) {
-      const [connectors, webhooks, mcpRouters] = await Promise.all([
-        c.env.DB.prepare(`SELECT id, secret_enc FROM w5_tool_connectors WHERE org_id = ? LIMIT ?`)
-          .bind(auth.orgId, KMS_REWRAP_LIMIT)
-          .all<{ id: string; secret_enc: string }>(),
-        c.env.DB.prepare(
-          `SELECT id, signing_secret FROM webhook_endpoints WHERE org_id = ? LIMIT ?`,
-        )
-          .bind(auth.orgId, KMS_REWRAP_LIMIT)
-          .all<{ id: string; signing_secret: string }>(),
-        c.env.DB.prepare(
-          `SELECT id, secret_enc FROM v9_remote_mcp_routers WHERE org_id = ? AND secret_enc IS NOT NULL LIMIT ?`,
-        )
-          .bind(auth.orgId, KMS_REWRAP_LIMIT)
-          .all<{ id: string; secret_enc: string }>()
-          .catch(() => ({ results: [] as Array<{ id: string; secret_enc: string }> })),
-      ]);
+      const [connectors, webhooks, mcpRouters, commerceConnectors, siemSinks, inboundHooks] =
+        await Promise.all([
+          c.env.DB.prepare(`SELECT id, secret_enc FROM w5_tool_connectors WHERE org_id = ? LIMIT ?`)
+            .bind(auth.orgId, KMS_REWRAP_LIMIT)
+            .all<{ id: string; secret_enc: string }>(),
+          c.env.DB.prepare(
+            `SELECT id, signing_secret FROM webhook_endpoints WHERE org_id = ? LIMIT ?`,
+          )
+            .bind(auth.orgId, KMS_REWRAP_LIMIT)
+            .all<{ id: string; signing_secret: string }>(),
+          c.env.DB.prepare(
+            `SELECT id, secret_enc FROM v9_remote_mcp_routers WHERE org_id = ? AND secret_enc IS NOT NULL LIMIT ?`,
+          )
+            .bind(auth.orgId, KMS_REWRAP_LIMIT)
+            .all<{ id: string; secret_enc: string }>()
+            .catch(() => ({ results: [] as Array<{ id: string; secret_enc: string }> })),
+          c.env.DB.prepare(
+            `SELECT id, signing_secret_enc, api_token_enc FROM v10_commerce_connectors WHERE org_id = ? LIMIT ?`,
+          )
+            .bind(auth.orgId, KMS_REWRAP_LIMIT)
+            .all<{ id: string; signing_secret_enc: string; api_token_enc: string | null }>()
+            .catch(() => ({
+              results: [] as Array<{
+                id: string;
+                signing_secret_enc: string;
+                api_token_enc: string | null;
+              }>,
+            })),
+          c.env.DB.prepare(
+            `SELECT id, signing_secret_enc, auth_secret_enc FROM v10_siem_stream_sinks WHERE org_id = ? LIMIT ?`,
+          )
+            .bind(auth.orgId, KMS_REWRAP_LIMIT)
+            .all<{ id: string; signing_secret_enc: string; auth_secret_enc: string | null }>()
+            .catch(() => ({
+              results: [] as Array<{
+                id: string;
+                signing_secret_enc: string;
+                auth_secret_enc: string | null;
+              }>,
+            })),
+          c.env.DB.prepare(
+            `SELECT id, signing_secret FROM inbound_webhook_hooks WHERE org_id = ? LIMIT ?`,
+          )
+            .bind(auth.orgId, KMS_REWRAP_LIMIT)
+            .all<{ id: string; signing_secret: string }>()
+            .catch(() => ({ results: [] as Array<{ id: string; signing_secret: string }> })),
+        ]);
 
-      type RewrapTargetKind = "tool_connector" | "webhook" | "mcp_router";
-      const pendingUpdates: Array<{ kind: RewrapTargetKind; stmt: D1PreparedStatement }> = [];
+      type RewrapTargetKind =
+        | "tool_connector"
+        | "webhook"
+        | "mcp_router"
+        | "commerce_connector"
+        | "siem_stream_sink"
+        | "inbound_webhook_hook";
+      const pendingUpdates: Array<{
+        kind: RewrapTargetKind;
+        rowId: string;
+        stmt: D1PreparedStatement;
+      }> = [];
+
+      const tryRewrapEnvelope = async (ciphertext: string | null): Promise<string | null> => {
+        if (
+          !ciphertext ||
+          (!ciphertext.startsWith("enc:v1:") && !ciphertext.startsWith("enc:v2:"))
+        ) {
+          return null;
+        }
+        try {
+          const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, ciphertext);
+          return await encryptPlaintextWithOrgDek(auth.orgId, nextVersion, minted.dekKey, plain);
+        } catch (err) {
+          if (err instanceof KmsEnvelopeError) {
+            rewrapErrors += 1;
+            return null;
+          }
+          throw err;
+        }
+      };
 
       for (const conn of connectors.results ?? []) {
-        if (
-          conn.secret_enc &&
-          (conn.secret_enc.startsWith("enc:v1:") || conn.secret_enc.startsWith("enc:v2:"))
-        ) {
-          const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, conn.secret_enc);
-          const rewrapped = await encryptPlaintextWithOrgDek(
-            auth.orgId,
-            nextVersion,
-            minted.dekKey,
-            plain,
-          );
+        const rewrapped = await tryRewrapEnvelope(conn.secret_enc);
+        if (rewrapped !== null) {
           pendingUpdates.push({
             kind: "tool_connector",
+            rowId: conn.id,
             stmt: c.env.DB.prepare(
               `UPDATE w5_tool_connectors
                SET secret_enc = ?, updated_at = ?
@@ -3532,19 +3588,11 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
       }
 
       for (const wh of webhooks.results ?? []) {
-        if (
-          wh.signing_secret &&
-          (wh.signing_secret.startsWith("enc:v1:") || wh.signing_secret.startsWith("enc:v2:"))
-        ) {
-          const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, wh.signing_secret);
-          const rewrapped = await encryptPlaintextWithOrgDek(
-            auth.orgId,
-            nextVersion,
-            minted.dekKey,
-            plain,
-          );
+        const rewrapped = await tryRewrapEnvelope(wh.signing_secret);
+        if (rewrapped !== null) {
           pendingUpdates.push({
             kind: "webhook",
+            rowId: wh.id,
             stmt: c.env.DB.prepare(
               `UPDATE webhook_endpoints
                SET signing_secret = ?, updated_at = ?
@@ -3555,19 +3603,11 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
       }
 
       for (const router of mcpRouters.results ?? []) {
-        if (
-          router.secret_enc &&
-          (router.secret_enc.startsWith("enc:v1:") || router.secret_enc.startsWith("enc:v2:"))
-        ) {
-          const plain = await decryptOrgEnvelopeV2(c.env, auth.orgId, router.secret_enc);
-          const rewrapped = await encryptPlaintextWithOrgDek(
-            auth.orgId,
-            nextVersion,
-            minted.dekKey,
-            plain,
-          );
+        const rewrapped = await tryRewrapEnvelope(router.secret_enc);
+        if (rewrapped !== null) {
           pendingUpdates.push({
             kind: "mcp_router",
+            rowId: router.id,
             stmt: c.env.DB.prepare(
               `UPDATE v9_remote_mcp_routers
                SET secret_enc = ?, updated_at = ?
@@ -3576,6 +3616,78 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
           });
         }
       }
+
+      for (const conn of commerceConnectors.results ?? []) {
+        const rewrappedSigning = await tryRewrapEnvelope(conn.signing_secret_enc);
+        if (rewrappedSigning !== null) {
+          pendingUpdates.push({
+            kind: "commerce_connector",
+            rowId: conn.id,
+            stmt: c.env.DB.prepare(
+              `UPDATE v10_commerce_connectors
+               SET signing_secret_enc = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND signing_secret_enc = ?`,
+            ).bind(rewrappedSigning, nowIso, conn.id, auth.orgId, conn.signing_secret_enc),
+          });
+        }
+        const rewrappedToken = await tryRewrapEnvelope(conn.api_token_enc);
+        if (rewrappedToken !== null && conn.api_token_enc !== null) {
+          pendingUpdates.push({
+            kind: "commerce_connector",
+            rowId: conn.id,
+            stmt: c.env.DB.prepare(
+              `UPDATE v10_commerce_connectors
+               SET api_token_enc = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND api_token_enc = ?`,
+            ).bind(rewrappedToken, nowIso, conn.id, auth.orgId, conn.api_token_enc),
+          });
+        }
+      }
+
+      for (const sink of siemSinks.results ?? []) {
+        const rewrappedSigning = await tryRewrapEnvelope(sink.signing_secret_enc);
+        if (rewrappedSigning !== null) {
+          pendingUpdates.push({
+            kind: "siem_stream_sink",
+            rowId: sink.id,
+            stmt: c.env.DB.prepare(
+              `UPDATE v10_siem_stream_sinks
+               SET signing_secret_enc = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND signing_secret_enc = ?`,
+            ).bind(rewrappedSigning, nowIso, sink.id, auth.orgId, sink.signing_secret_enc),
+          });
+        }
+        const rewrappedAuth = await tryRewrapEnvelope(sink.auth_secret_enc);
+        if (rewrappedAuth !== null && sink.auth_secret_enc !== null) {
+          pendingUpdates.push({
+            kind: "siem_stream_sink",
+            rowId: sink.id,
+            stmt: c.env.DB.prepare(
+              `UPDATE v10_siem_stream_sinks
+               SET auth_secret_enc = ?, updated_at = ?
+               WHERE id = ? AND org_id = ? AND auth_secret_enc = ?`,
+            ).bind(rewrappedAuth, nowIso, sink.id, auth.orgId, sink.auth_secret_enc),
+          });
+        }
+      }
+
+      for (const hook of inboundHooks.results ?? []) {
+        const rewrapped = await tryRewrapEnvelope(hook.signing_secret);
+        if (rewrapped !== null) {
+          pendingUpdates.push({
+            kind: "inbound_webhook_hook",
+            rowId: hook.id,
+            stmt: c.env.DB.prepare(
+              `UPDATE inbound_webhook_hooks
+               SET signing_secret = ?
+               WHERE id = ? AND org_id = ? AND signing_secret = ?`,
+            ).bind(rewrapped, hook.id, auth.orgId, hook.signing_secret),
+          });
+        }
+      }
+
+      const rewrappedCommerceIds = new Set<string>();
+      const rewrappedSiemIds = new Set<string>();
 
       for (let offset = 0; offset < pendingUpdates.length; offset += KMS_REWRAP_BATCH_CHUNK_SIZE) {
         const chunk = pendingUpdates.slice(offset, offset + KMS_REWRAP_BATCH_CHUNK_SIZE);
@@ -3587,12 +3699,21 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
               rewrappedToolConnectors += 1;
             } else if (item.kind === "webhook") {
               rewrappedWebhooks += 1;
-            } else {
+            } else if (item.kind === "mcp_router") {
               rewrappedMcpRouters += 1;
+            } else if (item.kind === "commerce_connector") {
+              rewrappedCommerceIds.add(item.rowId);
+            } else if (item.kind === "siem_stream_sink") {
+              rewrappedSiemIds.add(item.rowId);
+            } else {
+              rewrappedInboundWebhookHooks += 1;
             }
           }
         }
       }
+
+      rewrappedCommerceConnectors = rewrappedCommerceIds.size;
+      rewrappedSiemStreamSinks = rewrappedSiemIds.size;
     }
 
     const updatedRows = await c.env.DB.prepare(
@@ -3621,6 +3742,10 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         rewrapped_tool_connectors: rewrappedToolConnectors,
         rewrapped_webhooks: rewrappedWebhooks,
         rewrapped_mcp_routers: rewrappedMcpRouters,
+        rewrapped_commerce_connectors: rewrappedCommerceConnectors,
+        rewrapped_siem_stream_sinks: rewrappedSiemStreamSinks,
+        rewrapped_inbound_webhook_hooks: rewrappedInboundWebhookHooks,
+        rewrap_errors: rewrapErrors,
       },
     });
 
@@ -3632,7 +3757,15 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         tool_connectors: rewrappedToolConnectors,
         webhooks: rewrappedWebhooks,
         mcp_routers: rewrappedMcpRouters,
+        ...(rewrappedCommerceConnectors > 0
+          ? { commerce_connectors: rewrappedCommerceConnectors }
+          : {}),
+        ...(rewrappedSiemStreamSinks > 0 ? { siem_stream_sinks: rewrappedSiemStreamSinks } : {}),
+        ...(rewrappedInboundWebhookHooks > 0
+          ? { inbound_webhook_hooks: rewrappedInboundWebhookHooks }
+          : {}),
       },
+      rewrap_errors: rewrapErrors,
     });
   });
 

@@ -18,6 +18,10 @@ import { recordRoomActivity, type RoomActor } from "./room-access";
 import { clampSseDurationMs, parseSseCursor } from "./sse-stream";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
 import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "./v10-time-travel-branching";
+import {
   compileAbacPolicySet,
   enforceV9AbacAndCapabilitySandboxIfEnabled,
   evaluateAbacDecision,
@@ -38,6 +42,7 @@ import {
 } from "./v9-agent-firewall";
 import {
   createCloudWorktreeAdapter,
+  WorktreeRuntimeUnconfiguredError,
   type CloudWorktreeAdapterName,
   type CloudWorktreeLeaseStatus,
   type CloudWorktreeRunStatus,
@@ -1247,7 +1252,15 @@ export async function v10WorktreeExec(
     }
   }
 
-  const adapter = createCloudWorktreeAdapter(env);
+  let adapter: ReturnType<typeof createCloudWorktreeAdapter>;
+  try {
+    adapter = createCloudWorktreeAdapter(env);
+  } catch (err) {
+    if (err instanceof WorktreeRuntimeUnconfiguredError) {
+      return { ok: false, status: 503, code: err.code, message: err.message };
+    }
+    throw err;
+  }
   const worktreeId = `wkt_${crypto.randomUUID().replaceAll("-", "")}`;
   const createdAt = new Date().toISOString();
   const planTier: "pro" | "team" = ent.planTier === "team" ? "team" : "pro";
@@ -4616,6 +4629,39 @@ export async function v10RemoteMcpInvoke(
     accept: "application/json",
   };
   if (bearerSecret) headers.authorization = `Bearer ${bearerSecret}`;
+
+  if (
+    effectiveRoomId &&
+    isUltraFlagEnabled(env, "V10_TIME_TRAVEL_BRANCHING_ENABLED") &&
+    (await isSpeculativeBranchRoom(env.DB, actor.orgId, effectiveRoomId))
+  ) {
+    const shadow = await recordSpeculativeShadowOutbound(env.DB, actor.orgId, effectiveRoomId, {
+      connector: "remote_mcp",
+      action: `tools/call:${toolName}`,
+      target: `${verifiedUrl.origin}${verifiedUrl.pathname}`,
+      actor_id: actor.actorId,
+      payload: {
+        router_id: router.id,
+        rpc_id: rpcId,
+        tool_name: toolName,
+        arguments: toolArgs,
+      },
+    });
+    return {
+      ok: true,
+      data: {
+        ok: true,
+        shadow_captured: true,
+        speculative_branch: true,
+        external_mutated: false,
+        router_id: router.id,
+        tool_name: toolName,
+        rpc_id: rpcId,
+        branch_id: shadow.branch_id,
+        shadow_entry_id: shadow.entry?.id ?? null,
+      },
+    };
+  }
 
   let upstreamRes: Response;
   try {

@@ -5,6 +5,10 @@ import { resolveHumanCookieSession } from "./http-principal";
 import { controls } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "./v10-time-travel-branching";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { evaluateW7ResourceCreation } from "./w7-metering-billing";
 import * as w7TeamEnterpriseGrowth from "./w7-team-enterprise-growth";
@@ -393,6 +397,37 @@ export async function dispatchW5PublicApiWebhooks(
     dag: 1,
   }));
   if (orgControls.locked || (await isW7OrgAbuseLocked(env.DB, orgId))) {
+    return 0;
+  }
+
+  const rawRoomId = typeof payload.room_id === "string" ? payload.room_id.trim() : "";
+  if (
+    rawRoomId &&
+    isId(rawRoomId, "room") &&
+    isUltraFlagEnabled(env, "V10_TIME_TRAVEL_BRANCHING_ENABLED") &&
+    (await isSpeculativeBranchRoom(env.DB, orgId, rawRoomId))
+  ) {
+    for (const row of matching) {
+      let target: string | null = null;
+      try {
+        const parsed = new URL(row.target_url);
+        target = `${parsed.origin}${parsed.pathname}`;
+      } catch {
+        // Leave target null if stored target_url is not a valid URL.
+      }
+      await recordSpeculativeShadowOutbound(env.DB, orgId, rawRoomId, {
+        connector: "w5_public_api_webhook",
+        action: eventType,
+        target,
+        actor_id: typeof payload.actor_id === "string" ? payload.actor_id : null,
+        payload: {
+          webhook_id: row.id,
+          event_id: typeof payload.event_id === "string" ? payload.event_id : null,
+          event_type: eventType,
+          data: payload,
+        },
+      }).catch(() => {});
+    }
     return 0;
   }
 

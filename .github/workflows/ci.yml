@@ -45,7 +45,9 @@ jobs:
       - run: python3 scripts/d1_preflight.py config
       - run: node scripts/generate-changelog.mjs --check
       # Local bundle/config validation only; no credentials exist in CI and nothing is deployed.
-      - run: pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config wrangler.staging.jsonc --outdir "$RUNNER_TEMP/staging-dry-run"
+      - run: |
+          pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config wrangler.staging.jsonc --outdir "$RUNNER_TEMP/staging-dry-run"
+          pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config wrangler.kumiro.staging.jsonc --outdir "$RUNNER_TEMP/kumiro-staging-api"
         env:
           WRANGLER_SEND_METRICS: "false"
 
@@ -54,7 +56,7 @@ jobs:
           node --test scripts/test-gen-inline-worker.mjs scripts/test-smoke-kumiro.mjs
           node scripts/smoke-kumiro.mjs --offline
           python3 scripts/test-kumiro-bootstrap.py
-      - name: Build stamped Kumiro surfaces and dry-run four Workers (never deploy)
+      - name: Build stamped Kumiro surfaces and dry-run prod & staging Workers (never deploy)
         env:
           VITE_BRAND_ENV: prod-kumiro
           VITE_ENABLE_SIGNUP: "false"
@@ -67,6 +69,9 @@ jobs:
           node scripts/check-mobile-landing-audit.mjs
           for app in api landing web admin; do
             pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config "../$app/wrangler.kumiro.jsonc" --outdir "$RUNNER_TEMP/kumiro-$app"
+          done
+          for app in landing web admin; do
+            pnpm --filter @ai-company/api exec wrangler deploy --dry-run --config "../$app/wrangler.kumiro.staging.jsonc" --outdir "$RUNNER_TEMP/kumiro-staging-$app"
           done
       - name: Admin keyboard, denial and responsive tests (local fixtures)
         run: pnpm --filter @ai-company/admin test:e2e

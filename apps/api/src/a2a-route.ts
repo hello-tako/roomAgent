@@ -4,6 +4,8 @@ import type { Context, Hono } from "hono";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { gateDirectPush } from "./push-queue";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { isV7GatewayEnabled } from "./v7-flag";
 import { assertSafeWebhookUrl } from "./webhooks-route";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
@@ -62,6 +64,51 @@ function rpcOk(id: string | number | null, result: Record<string, unknown>) {
 }
 
 export function registerA2ARoutes(app: ApiApp): void {
+  // Tenant-free root A2A 1.0 Agent Card discovery document (no tenant IDs, emails, or secrets).
+  app.get("/.well-known/agent-card.json", (c) => {
+    const requestId = c.get("requestId");
+    if (!isV7GatewayEnabled(c.env) && !isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED")) {
+      return c.json(
+        {
+          error: {
+            code: "FEATURE_DISABLED",
+            message: "A2A discovery is disabled.",
+            request_id: requestId,
+          },
+        },
+        404,
+      );
+    }
+
+    const host = new URL(c.req.url).host;
+    const base = `https://${host}`;
+
+    return c.json({
+      protocolVersion: "1.0",
+      name: "Kumiro Platform A2A Gateway",
+      description:
+        "Tenant-free A2A v1.0 discovery card for the Kumiro platform. Fetch tenant-scoped agent cards with an authenticated organization principal.",
+      url: `${base}/orgs/{orgId}/a2a`,
+      agentCardUrlTemplate: `${base}/orgs/{orgId}/agents/{employeeId}/.well-known/agent-card.json`,
+      version: "1.0.0",
+      provider: {
+        organization: "Kumiro",
+        url: "https://kumiro.dev",
+      },
+      capabilities: {
+        streaming: false,
+        pushNotifications: true,
+        stateTransitionHistory: true,
+      },
+      defaultInputModes: ["text/plain", "application/json"],
+      defaultOutputModes: ["text/plain", "application/json"],
+      authentication: {
+        schemes: ["Bearer"],
+      },
+      skills: [],
+    });
+  });
+
   // A2A 1.0 Agent Card (tenant-scoped, requires valid org principal)
   app.get("/orgs/:orgId/agents/:employeeId/.well-known/agent-card.json", async (c) => {
     const requestId = c.get("requestId");

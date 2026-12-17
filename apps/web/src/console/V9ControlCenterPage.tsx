@@ -32,6 +32,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { requestJson } from "../api/kumiro";
 import {
   V9_PREVIEW_ABAC,
   V9_PREVIEW_EVALS,
@@ -64,7 +65,6 @@ import {
   type AbacEnforcementMode,
   type AbacPolicyRule,
   type AbacSimulationResult,
-  type AbacTier,
   type AgentCapabilitySandbox,
   type DataClassification,
   type FigmaSpatialPinRecord,
@@ -87,6 +87,7 @@ import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
 export type V9ControlTab = "webauthn" | "abac" | "finops" | "otel" | "compliance";
+type AbacTierOption = "org" | "department" | "room" | "agent";
 
 const TAB_ORDER: readonly V9ControlTab[] = ["webauthn", "abac", "finops", "otel", "compliance"];
 
@@ -130,11 +131,7 @@ function PreviewBanner({ flagName, detail }: { flagName: string; detail: string 
         <p className="mt-1 mb-0 leading-relaxed text-[var(--k-text-secondary)]">{detail}</p>
       </div>
       <div className="shrink-0">
-        <Badge tone="neutral">
-          <span translate="no" className="notranslate">
-            404 FEATURE_DISABLED
-          </span>
-        </Badge>
+        <Badge tone="neutral">Preview (not enabled for this workspace)</Badge>
       </div>
     </div>
   );
@@ -198,6 +195,12 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   const abacSeqRef = useRef(0);
   const finopsSeqRef = useRef(0);
   const otelSeqRef = useRef(0);
+  const loadedTabsRef = useRef<{ orgId: string; tabs: Set<V9ControlTab>; otelKey: string }>({
+    orgId: "",
+    tabs: new Set(),
+    otelKey: "",
+  });
+  const [complianceRefreshKey, setComplianceRefreshKey] = useState(0);
 
   // Tab 1: WebAuthn Passkeys & Step-Up Policy
   const [webauthnLoading, setWebauthnLoading] = useState(true);
@@ -218,7 +221,10 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   const [repoGlobsDraft, setRepoGlobsDraft] = useState("");
   const [egressDomainsDraft, setEgressDomainsDraft] = useState("");
   const [ruleName, setRuleName] = useState("");
-  const [ruleTier, setRuleTier] = useState<AbacTier>("org");
+  const [ruleTier, setRuleTier] = useState<AbacTierOption>("org");
+  const [ruleDepartmentId, setRuleDepartmentId] = useState("");
+  const [ruleRoomId, setRuleRoomId] = useState("");
+  const [ruleEmployeeId, setRuleEmployeeId] = useState("");
   const [ruleEffect, setRuleEffect] = useState<AbacEffect>("ESCALATE_HITL");
   const [ruleMode, setRuleMode] = useState<AbacEnforcementMode>("SHADOW_ENFORCE");
   const [ruleAction, setRuleAction] = useState("mcp.tools.call");
@@ -240,8 +246,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   const [otelPreview, setOtelPreview] = useState(false);
   const [otelError, setOtelError] = useState<string | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string>(() => rooms[0]?.id ?? "");
-  const [traceIdInput, setTraceIdInput] = useState("trc_v9_preview_01");
-  const [activeTraceId, setActiveTraceId] = useState("trc_v9_preview_01");
+  const [traceIdInput, setTraceIdInput] = useState("");
+  const [activeTraceId, setActiveTraceId] = useState("");
   const [flamegraph, setFlamegraph] = useState<OTelTraceFlamegraph | null>(null);
   const [selectedSpanId, setSelectedSpanId] = useState<string>("");
   const [evals, setEvals] = useState<RubricEvalRecord[]>([]);
@@ -281,31 +287,49 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
     const seq = ++webauthnSeqRef.current;
     setWebauthnLoading(true);
     setWebauthnError(null);
-    try {
-      const [creds, pol] = await Promise.all([
-        listWebAuthnCredentials(orgId),
-        getWebAuthnPolicy(orgId),
-      ]);
-      if (seq !== webauthnSeqRef.current) return;
-      setCredentials(creds);
-      setStepUpPolicy(pol);
-      setWebauthnPreview(false);
-    } catch (err) {
-      if (seq !== webauthnSeqRef.current) return;
-      if (isV9FeatureDisabledError(err)) {
-        setCredentials([...V9_PREVIEW_WEBAUTHN_CREDENTIALS]);
-        setStepUpPolicy(V9_PREVIEW_WEBAUTHN_POLICY);
-        setWebauthnPreview(true);
-      } else {
-        const msg = err instanceof Error ? err.message : "Could not load Passkey security state.";
-        setWebauthnError(msg);
-        setStepUpPolicy(null);
-        setCredentials([]);
-        setWebauthnPreview(false);
+    const [credsRes, polRes] = await Promise.allSettled([
+      listWebAuthnCredentials(orgId),
+      getWebAuthnPolicy(orgId),
+    ]);
+    if (seq !== webauthnSeqRef.current) return;
+
+    let anyDisabled = false;
+    let firstError: string | null = null;
+    const recordError = (err: unknown) => {
+      if (!firstError) {
+        firstError = err instanceof Error ? err.message : "Could not load Passkey security state.";
       }
-    } finally {
-      if (seq === webauthnSeqRef.current) setWebauthnLoading(false);
+    };
+
+    if (credsRes.status === "fulfilled") {
+      setCredentials(credsRes.value);
+    } else if (isV9FeatureDisabledError(credsRes.reason)) {
+      anyDisabled = true;
+      setCredentials([...V9_PREVIEW_WEBAUTHN_CREDENTIALS]);
+    } else {
+      setCredentials([]);
+      recordError(credsRes.reason);
     }
+
+    if (polRes.status === "fulfilled") {
+      setStepUpPolicy(polRes.value);
+    } else if (isV9FeatureDisabledError(polRes.reason)) {
+      anyDisabled = true;
+      setStepUpPolicy(V9_PREVIEW_WEBAUTHN_POLICY);
+    } else {
+      setStepUpPolicy(null);
+      recordError(polRes.reason);
+    }
+
+    if (firstError) {
+      setWebauthnError(firstError);
+      setStepUpPolicy(null);
+      setCredentials([]);
+      setWebauthnPreview(false);
+    } else {
+      setWebauthnPreview(anyDisabled);
+    }
+    setWebauthnLoading(false);
   }, [orgId]);
 
   const loadAbac = useCallback(async () => {
@@ -369,67 +393,161 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       const seq = ++otelSeqRef.current;
       setOtelLoading(true);
       setOtelError(null);
-      try {
-        const [fg, evs, routers, pins] = await Promise.all([
-          getRoomTraceFlamegraph(orgId, roomIdToLoad, traceIdToLoad),
-          listRoomEvals(orgId, roomIdToLoad),
-          listRemoteMcpRouters(orgId).catch((routerErr: unknown) => {
-            if (isV9FeatureDisabledError(routerErr)) return [] as RemoteMcpRouterRecord[];
-            throw routerErr;
-          }),
-          listRoomFigmaPins(orgId, roomIdToLoad),
-        ]);
-        if (seq !== otelSeqRef.current) return;
-        setFlamegraph(fg);
-        setSelectedSpanId(fg.spans[0]?.span_id ?? "");
-        setEvals(evs);
-        setMcpRouters(routers);
-        setFigmaPins(pins);
-        setSelectedPinId(pins[0]?.id ?? "");
-        setOtelPreview(false);
-      } catch (err) {
-        if (seq !== otelSeqRef.current) return;
-        if (isV9FeatureDisabledError(err)) {
-          setFlamegraph({
-            ...V9_PREVIEW_FLAMEGRAPH,
-            room_id: roomIdToLoad,
-            trace_id: traceIdToLoad,
-          });
-          setSelectedSpanId(V9_PREVIEW_FLAMEGRAPH.spans[0]?.span_id ?? "");
-          setEvals([...V9_PREVIEW_EVALS]);
-          setMcpRouters([...V9_PREVIEW_MCP_ROUTERS]);
-          setFigmaPins([...V9_PREVIEW_FIGMA_PINS]);
-          setSelectedPinId(V9_PREVIEW_FIGMA_PINS[0]?.id ?? "");
-          setOtelPreview(true);
-        } else {
-          const msg =
-            err instanceof Error ? err.message : "Could not load OTel trace & ecosystem data.";
-          setOtelError(msg);
-          setFlamegraph(null);
-          setEvals([]);
-          setMcpRouters([]);
-          setFigmaPins([]);
-          setOtelPreview(false);
+
+      const fetchTrace = async (): Promise<OTelTraceFlamegraph | null> => {
+        let targetTraceId = traceIdToLoad.trim();
+        if (!targetTraceId) {
+          const listRaw = await requestJson<{
+            traces?: Array<{ trace_id?: unknown }>;
+            items?: Array<{ trace_id?: unknown }>;
+          }>(
+            `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomIdToLoad)}/traces?limit=10`,
+          );
+          const list = Array.isArray(listRaw.traces)
+            ? listRaw.traces
+            : Array.isArray(listRaw.items)
+              ? listRaw.items
+              : [];
+          const latest = list.find(
+            (item) => typeof item?.trace_id === "string" && item.trace_id.trim().length > 0,
+          );
+          if (!latest || typeof latest.trace_id !== "string") {
+            return null;
+          }
+          targetTraceId = latest.trace_id.trim();
+          if (seq === otelSeqRef.current) {
+            setTraceIdInput(targetTraceId);
+          }
         }
-      } finally {
-        if (seq === otelSeqRef.current) setOtelLoading(false);
+        return getRoomTraceFlamegraph(orgId, roomIdToLoad, targetTraceId);
+      };
+
+      const [fgRes, evsRes, routersRes, pinsRes] = await Promise.allSettled([
+        fetchTrace(),
+        listRoomEvals(orgId, roomIdToLoad),
+        listRemoteMcpRouters(orgId),
+        listRoomFigmaPins(orgId, roomIdToLoad),
+      ]);
+      if (seq !== otelSeqRef.current) return;
+
+      let anyDisabled = false;
+      let firstError: string | null = null;
+      const recordError = (err: unknown) => {
+        if (!firstError) {
+          firstError =
+            err instanceof Error ? err.message : "Could not load OTel trace & ecosystem data.";
+        }
+      };
+
+      if (fgRes.status === "fulfilled") {
+        setFlamegraph(fgRes.value);
+        setSelectedSpanId(fgRes.value?.spans[0]?.span_id ?? "");
+      } else if (isV9FeatureDisabledError(fgRes.reason)) {
+        anyDisabled = true;
+        setFlamegraph({
+          ...V9_PREVIEW_FLAMEGRAPH,
+          room_id: roomIdToLoad,
+          trace_id: traceIdToLoad.trim() || V9_PREVIEW_FLAMEGRAPH.trace_id,
+        });
+        setSelectedSpanId(V9_PREVIEW_FLAMEGRAPH.spans[0]?.span_id ?? "");
+      } else {
+        setFlamegraph(null);
+        setSelectedSpanId("");
+        recordError(fgRes.reason);
       }
+
+      if (evsRes.status === "fulfilled") {
+        setEvals(evsRes.value);
+      } else if (isV9FeatureDisabledError(evsRes.reason)) {
+        anyDisabled = true;
+        setEvals([...V9_PREVIEW_EVALS]);
+      } else {
+        setEvals([]);
+        recordError(evsRes.reason);
+      }
+
+      if (routersRes.status === "fulfilled") {
+        setMcpRouters(routersRes.value);
+      } else if (isV9FeatureDisabledError(routersRes.reason)) {
+        setMcpRouters(anyDisabled ? [...V9_PREVIEW_MCP_ROUTERS] : []);
+      } else {
+        setMcpRouters([]);
+        recordError(routersRes.reason);
+      }
+
+      if (pinsRes.status === "fulfilled") {
+        setFigmaPins(pinsRes.value);
+        setSelectedPinId(pinsRes.value[0]?.id ?? "");
+      } else if (isV9FeatureDisabledError(pinsRes.reason)) {
+        anyDisabled = true;
+        setFigmaPins([...V9_PREVIEW_FIGMA_PINS]);
+        setSelectedPinId(V9_PREVIEW_FIGMA_PINS[0]?.id ?? "");
+      } else {
+        setFigmaPins([]);
+        setSelectedPinId("");
+        recordError(pinsRes.reason);
+      }
+
+      if (
+        anyDisabled &&
+        routersRes.status === "rejected" &&
+        isV9FeatureDisabledError(routersRes.reason)
+      ) {
+        setMcpRouters([...V9_PREVIEW_MCP_ROUTERS]);
+      }
+
+      setOtelError(firstError);
+      setOtelPreview(anyDisabled);
+      setOtelLoading(false);
     },
     [orgId],
   );
 
-  useEffect(() => {
-    void loadWebAuthn();
-    void loadAbac();
-    void loadFinOps();
-  }, [loadAbac, loadFinOps, loadWebAuthn]);
+  const effectiveRoomId =
+    selectedRoomId && rooms.some((r) => r.id === selectedRoomId)
+      ? selectedRoomId
+      : (rooms[0]?.id ?? "");
 
-  const effectiveRoomId = selectedRoomId || rooms[0]?.id || "room_default";
   useEffect(() => {
-    if (effectiveRoomId) {
-      void loadOtelEcosystem(effectiveRoomId, activeTraceId);
+    if (!orgId) return;
+    if (loadedTabsRef.current.orgId !== orgId) {
+      loadedTabsRef.current = { orgId, tabs: new Set(), otelKey: "" };
     }
-  }, [activeTraceId, effectiveRoomId, loadOtelEcosystem]);
+    if (activeTab === "webauthn" && !loadedTabsRef.current.tabs.has("webauthn")) {
+      loadedTabsRef.current.tabs.add("webauthn");
+      void loadWebAuthn();
+    } else if (activeTab === "abac" && !loadedTabsRef.current.tabs.has("abac")) {
+      loadedTabsRef.current.tabs.add("abac");
+      void loadAbac();
+    } else if (activeTab === "finops" && !loadedTabsRef.current.tabs.has("finops")) {
+      loadedTabsRef.current.tabs.add("finops");
+      void loadFinOps();
+    } else if (activeTab === "otel") {
+      if (!effectiveRoomId) {
+        setOtelLoading(false);
+        setOtelError(null);
+        setFlamegraph(null);
+        setEvals([]);
+        setFigmaPins([]);
+        setOtelPreview(false);
+        return;
+      }
+      const nextKey = `${orgId}:${effectiveRoomId}:${activeTraceId}`;
+      if (loadedTabsRef.current.otelKey !== nextKey) {
+        loadedTabsRef.current.otelKey = nextKey;
+        void loadOtelEcosystem(effectiveRoomId, activeTraceId);
+      }
+    }
+  }, [
+    activeTab,
+    activeTraceId,
+    effectiveRoomId,
+    loadAbac,
+    loadFinOps,
+    loadOtelEcosystem,
+    loadWebAuthn,
+    orgId,
+  ]);
 
   // Tablist keyboard navigation (WAI-ARIA ArrowLeft/ArrowRight/Home/End)
   const handleTabListKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -528,23 +646,35 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   };
 
   // Handlers: Tab 2 ABAC
+  const missingAbacScopeTarget =
+    (ruleTier === "department" && !ruleDepartmentId.trim()) ||
+    (ruleTier === "room" && !ruleRoomId.trim()) ||
+    (ruleTier === "agent" && !ruleEmployeeId.trim());
+
   const handleCreateRule = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || abacBusy || !ruleName.trim()) return;
+    if (!orgId || abacBusy || !ruleName.trim() || missingAbacScopeTarget) return;
     const nextSandbox = buildCurrentSandbox();
     syncSandboxDrafts(nextSandbox);
     setAbacBusy(true);
+    const payload: Record<string, unknown> = {
+      name: ruleName.trim(),
+      tier: ruleTier,
+      effect: ruleEffect,
+      enforcement_mode: ruleMode,
+      action_pattern: ruleAction.trim() || "*",
+      resource_pattern: ruleResource.trim() || "org/*",
+      condition_summary: ruleCondition.trim() || "actor.type == 'agent'",
+      sandbox: nextSandbox,
+      ...(ruleTier === "department" ? { department_id: ruleDepartmentId.trim() } : {}),
+      ...(ruleTier === "room" ? { room_id: ruleRoomId.trim() } : {}),
+      ...(ruleTier === "agent" ? { employee_id: ruleEmployeeId.trim() } : {}),
+    };
     try {
-      const created = await createAbacPolicy(orgId, {
-        name: ruleName.trim(),
-        tier: ruleTier,
-        effect: ruleEffect,
-        enforcement_mode: ruleMode,
-        action_pattern: ruleAction.trim() || "*",
-        resource_pattern: ruleResource.trim() || "org/*",
-        condition_summary: ruleCondition.trim() || "actor.type == 'agent'",
-        sandbox: nextSandbox,
-      });
+      const created = await createAbacPolicy(
+        orgId,
+        payload as Parameters<typeof createAbacPolicy>[1],
+      );
       setPolicies((prev) => [created, ...prev]);
       setRuleName("");
       setAbacPreview(false);
@@ -628,7 +758,14 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           action_pattern: ruleAction.trim() || "*",
           resource_pattern: ruleResource.trim() || "org/*",
           condition_summary: ruleCondition.trim() || "risk.level >= 'high'",
-        },
+          ...(ruleTier === "department" && ruleDepartmentId.trim()
+            ? { department_id: ruleDepartmentId.trim() }
+            : {}),
+          ...(ruleTier === "room" && ruleRoomId.trim() ? { room_id: ruleRoomId.trim() } : {}),
+          ...(ruleTier === "agent" && ruleEmployeeId.trim()
+            ? { employee_id: ruleEmployeeId.trim() }
+            : {}),
+        } as Parameters<typeof simulateAbacPolicies>[1]["draft_rule"],
         sandbox: nextSandbox,
       });
       setSimulation(result);
@@ -794,10 +931,19 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           <button
             type="button"
             onClick={() => {
-              void loadWebAuthn();
-              void loadAbac();
-              void loadFinOps();
-              void loadOtelEcosystem(effectiveRoomId, activeTraceId);
+              if (activeTab === "webauthn") {
+                void loadWebAuthn();
+              } else if (activeTab === "abac") {
+                void loadAbac();
+              } else if (activeTab === "finops") {
+                void loadFinOps();
+              } else if (activeTab === "otel") {
+                if (effectiveRoomId) {
+                  void loadOtelEcosystem(effectiveRoomId, activeTraceId);
+                }
+              } else if (activeTab === "compliance") {
+                setComplianceRefreshKey((k) => k + 1);
+              }
             }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-accent-border)] hover:text-[var(--k-text)]"
           >
@@ -853,7 +999,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           {webauthnPreview && (
             <PreviewBanner
               flagName="V9_WEBAUTHN_STEPUP_ENABLED"
-              detail="The workspace API returned 404 FEATURE_DISABLED for WebAuthn routes. Displaying the interactive Passkey enrollment and RFC 9470 step-up policy preview."
+              detail="Preview (not enabled for this workspace). Displaying the interactive Passkey enrollment and RFC 9470 step-up policy preview."
             />
           )}
 
@@ -1115,7 +1261,15 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                         4-Tier ABAC Rule Composer
                       </h2>
                     </div>
-                    <Badge tone={ruleMode === "ENFORCE" ? "danger" : "warning"}>
+                    <Badge
+                      tone={
+                        ruleMode === "ENFORCE"
+                          ? "danger"
+                          : ruleMode === "DISABLED"
+                            ? "neutral"
+                            : "warning"
+                      }
+                    >
                       <span translate="no" className="notranslate">
                         {ruleMode}
                       </span>
@@ -1137,16 +1291,84 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                     <label className="text-[12px] font-medium text-[var(--k-text-secondary)]">
                       Policy Tier
                       <select
+                        aria-label="Policy tier"
                         value={ruleTier}
-                        onChange={(e) => setRuleTier(e.target.value as AbacTier)}
+                        onChange={(e) => {
+                          const next = e.target.value as AbacTierOption;
+                          setRuleTier(next);
+                          if (next === "room" && !ruleRoomId && rooms[0]) {
+                            setRuleRoomId(rooms[0].id);
+                          }
+                        }}
                         className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                       >
-                        <option value="platform">Tier 1 · Platform</option>
-                        <option value="org">Tier 2 · Organization</option>
-                        <option value="department">Tier 3 · Department</option>
-                        <option value="room">Tier 4 · Room</option>
+                        <option value="org">Tier 1 · Organization</option>
+                        <option value="department">Tier 2 · Department</option>
+                        <option value="room">Tier 3 · Room</option>
+                        <option value="agent">Tier 4 · Agent</option>
                       </select>
                     </label>
+
+                    {ruleTier === "department" && (
+                      <label className="text-[12px] font-medium text-[var(--k-text-secondary)]">
+                        Department ID
+                        <input
+                          type="text"
+                          translate="no"
+                          aria-label="ABAC department ID"
+                          value={ruleDepartmentId}
+                          onChange={(e) => setRuleDepartmentId(e.target.value)}
+                          placeholder="dept_..."
+                          className="notranslate mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                        />
+                      </label>
+                    )}
+
+                    {ruleTier === "room" && (
+                      <label className="text-[12px] font-medium text-[var(--k-text-secondary)]">
+                        Room
+                        {rooms.length > 0 ? (
+                          <select
+                            aria-label="ABAC room ID"
+                            value={ruleRoomId}
+                            onChange={(e) => setRuleRoomId(e.target.value)}
+                            className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                          >
+                            <option value="">Select a room…</option>
+                            {rooms.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                #{r.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            translate="no"
+                            aria-label="ABAC room ID"
+                            value={ruleRoomId}
+                            onChange={(e) => setRuleRoomId(e.target.value)}
+                            placeholder="room_..."
+                            className="notranslate mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                          />
+                        )}
+                      </label>
+                    )}
+
+                    {ruleTier === "agent" && (
+                      <label className="text-[12px] font-medium text-[var(--k-text-secondary)]">
+                        Agent Employee ID
+                        <input
+                          type="text"
+                          translate="no"
+                          aria-label="ABAC employee ID"
+                          value={ruleEmployeeId}
+                          onChange={(e) => setRuleEmployeeId(e.target.value)}
+                          placeholder="emp_..."
+                          className="notranslate mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                        />
+                      </label>
+                    )}
 
                     <label className="text-[12px] font-medium text-[var(--k-text-secondary)]">
                       Decision Effect
@@ -1166,12 +1388,14 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                       Enforcement Mode
                       <select
                         translate="no"
+                        aria-label="Enforcement mode"
                         value={ruleMode}
                         onChange={(e) => setRuleMode(e.target.value as AbacEnforcementMode)}
                         className="notranslate mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                       >
                         <option value="SHADOW_ENFORCE">SHADOW_ENFORCE</option>
                         <option value="ENFORCE">ENFORCE</option>
+                        <option value="DISABLED">DISABLED</option>
                       </select>
                     </label>
 
@@ -1224,7 +1448,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                     </button>
                     <button
                       type="submit"
-                      disabled={abacBusy || !ruleName.trim()}
+                      disabled={abacBusy || !ruleName.trim() || missingAbacScopeTarget}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-45"
                     >
                       Save Policy Rule
@@ -1531,7 +1755,15 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                                 {rule.tier}
                               </span>
                             </Badge>
-                            <Badge tone={rule.enforcement_mode === "ENFORCE" ? "accent" : "violet"}>
+                            <Badge
+                              tone={
+                                rule.enforcement_mode === "ENFORCE"
+                                  ? "accent"
+                                  : rule.enforcement_mode === "DISABLED"
+                                    ? "neutral"
+                                    : "violet"
+                              }
+                            >
                               <span translate="no" className="notranslate">
                                 {rule.enforcement_mode}
                               </span>
@@ -1584,7 +1816,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         >
           {finopsPreview && (
             <PreviewBanner
-              flagName="V9_FINOPS_ROUTER_KMS_ENABLED"
+              flagName="V9_FINOPS_ROUTER_KMS_V2_ENABLED"
               detail="Displaying microcent department ledger, 70%/90% automatic model downgrade thresholds, EWMA & 6-turn loop circuit-breakers, and Per-Org KMS Envelope v2 rotation."
             />
           )}
@@ -1776,7 +2008,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13px] font-semibold text-[var(--k-text)]">
-                              {trip.agent_name}
+                              {trip.agent_name || trip.employee_id || "—"}
                             </span>
                             <Badge tone={trip.status === "tripped" ? "danger" : "success"}>
                               <span translate="no" className="notranslate">
@@ -1785,13 +2017,18 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                             </Badge>
                             <Badge tone="neutral">
                               {trip.trigger_kind === "six_turn_loop"
-                                ? `${trip.loop_turns}-Turn Loop`
-                                : `EWMA ${trip.ewma_ratio}x`}
+                                ? trip.loop_turns !== null
+                                  ? `${trip.loop_turns}-Turn Loop`
+                                  : "6-Turn Loop"
+                                : trip.ewma_ratio !== null
+                                  ? `EWMA ${trip.ewma_ratio}x`
+                                  : "EWMA Spike"}
                             </Badge>
                           </div>
                           <div className="mt-1 font-mono text-[11px] text-[var(--k-text-muted)]">
                             <span translate="no" className="notranslate">
-                              #{trip.room_name} · {trip.trip_id}
+                              {trip.room_name ? `#${trip.room_name}` : trip.room_id || "—"} ·{" "}
+                              {trip.trip_id}
                             </span>
                           </div>
                         </div>
@@ -1855,6 +2092,28 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                           Every {finops.kms.rotation_interval_days} days
                         </dd>
                       </div>
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <dt className="text-[var(--k-text-muted)]">Last Rotated</dt>
+                        <dd
+                          title={finops.kms.last_rotated_at || undefined}
+                          className="mt-1 font-mono text-[12.5px] font-semibold text-[var(--k-text)]"
+                        >
+                          {finops.kms.last_rotated_at
+                            ? finops.kms.last_rotated_at.slice(0, 10)
+                            : "Never"}
+                        </dd>
+                      </div>
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3">
+                        <dt className="text-[var(--k-text-muted)]">Next Rotation Due</dt>
+                        <dd
+                          title={finops.kms.next_rotation_due_at || undefined}
+                          className="mt-1 font-mono text-[12.5px] font-semibold text-[var(--k-text)]"
+                        >
+                          {finops.kms.next_rotation_due_at
+                            ? finops.kms.next_rotation_due_at.slice(0, 10)
+                            : "—"}
+                        </dd>
+                      </div>
                     </dl>
                   </div>
 
@@ -1887,478 +2146,493 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         >
           {otelPreview && (
             <PreviewBanner
-              flagName="V9_OTEL_EVALS_ECOSYSTEM_ENABLED"
+              flagName="V9_OTEL_EVAL_GATE_ENABLED / V9_ECOSYSTEM_2WAY_ENABLED"
               detail="Displaying interactive OTel gen_ai.* span waterfall flamegraph, Automated Rubric Eval Gate, Remote OAuth 2.1 MCP Tool Routers, and 2-Way Figma Spatial Pin canvas."
             />
           )}
 
-          {/* Room & Trace Selector (explicit submit so typing trace ID does not spam fetches!) */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const nextTrace = traceIdInput.trim() || "trc_v9_preview_01";
-              setActiveTraceId(nextTrace);
-              void loadOtelEcosystem(effectiveRoomId, nextTrace);
-            }}
-            className="flex flex-wrap items-end gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-xs)]"
-          >
-            <label className="min-w-[180px] flex-1 text-[12px] font-medium text-[var(--k-text-secondary)]">
-              Target Room
-              <select
-                aria-label="Target room for traces"
-                value={effectiveRoomId}
-                onChange={(e) => setSelectedRoomId(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
-              >
-                {rooms.length === 0 ? (
-                  <option value={effectiveRoomId}>#release-control</option>
-                ) : (
-                  rooms.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      #{r.name}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
-            <label className="min-w-[200px] flex-1 text-[12px] font-medium text-[var(--k-text-secondary)]">
-              OTel Trace ID
-              <input
-                type="text"
-                translate="no"
-                aria-label="OTel Trace ID"
-                value={traceIdInput}
-                onChange={(e) => setTraceIdInput(e.target.value)}
-                className="notranslate mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+          {!effectiveRoomId ? (
+            <div data-testid="otel-no-rooms-empty">
+              <EmptyState
+                title="Create a room first"
+                description="Create a room in your workspace to inspect OTel trace flamegraphs, rubric evaluations, and Figma spatial pins."
               />
-            </label>
-            <button
-              type="submit"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
-            >
-              <Activity className="h-3.5 w-3.5" />
-              Load Trace
-            </button>
-          </form>
-
-          {otelLoading ? (
-            <SkeletonRows rows={4} />
-          ) : otelError || !flamegraph ? (
-            <ErrorRetryCard
-              message={otelError ?? "Could not load OTel trace telemetry."}
-              onRetry={() => void loadOtelEcosystem(effectiveRoomId, activeTraceId)}
-            />
+            </div>
           ) : (
             <>
-              {/* Interactive OTel GenAI Waterfall Flamegraph */}
-              <div
-                data-testid="otel-flamegraph"
-                className="space-y-4 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
+              {/* Room & Trace Selector (explicit submit so typing trace ID does not spam fetches!) */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!effectiveRoomId) return;
+                  const nextTrace = traceIdInput.trim();
+                  loadedTabsRef.current.otelKey = `${orgId}:${effectiveRoomId}:${nextTrace}`;
+                  setActiveTraceId(nextTrace);
+                  void loadOtelEcosystem(effectiveRoomId, nextTrace);
+                }}
+                className="flex flex-wrap items-end gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-xs)]"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div
-                      translate="no"
-                      className="notranslate font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase"
-                    >
-                      OpenTelemetry GenAI Semantic Conventions (gen_ai.*)
-                    </div>
-                    <h2 className="mt-0.5 text-[17px] font-bold text-[var(--k-text)]">
-                      Trace Waterfall Flamegraph
-                    </h2>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                    <Badge tone="accent">{flamegraph.total_duration_ms}ms</Badge>
-                    <Badge tone="cyan">
-                      {fmtInt(flamegraph.total_input_tokens)} in /{" "}
-                      {fmtInt(flamegraph.total_output_tokens)} out
-                    </Badge>
-                    <Badge tone="violet">
-                      {formatMicrocentsUsd(flamegraph.total_cost_microcents)}
-                    </Badge>
-                  </div>
-                </div>
-
-                {/* Waterfall Span Rows */}
-                {flamegraph.spans.length === 0 ? (
-                  <EmptyState
-                    title="No trace spans recorded"
-                    description="Trigger an agent turn or tool call in this room to inspect gen_ai.* flamegraph spans."
+                <label className="min-w-[180px] flex-1 text-[12px] font-medium text-[var(--k-text-secondary)]">
+                  Target Room
+                  <select
+                    aria-label="Target room for traces"
+                    value={effectiveRoomId}
+                    onChange={(e) => setSelectedRoomId(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
+                  >
+                    {rooms.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        #{r.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="min-w-[200px] flex-1 text-[12px] font-medium text-[var(--k-text-secondary)]">
+                  OTel Trace ID
+                  <input
+                    type="text"
+                    translate="no"
+                    aria-label="OTel Trace ID"
+                    value={traceIdInput}
+                    onChange={(e) => setTraceIdInput(e.target.value)}
+                    placeholder="Latest trace (or paste trace ID)"
+                    className="notranslate mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 font-mono text-[12.5px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)]"
                   />
-                ) : (
-                  <ul className="m-0 list-none space-y-2 p-0" aria-label="OTel flamegraph spans">
-                    {flamegraph.spans.map((span) => {
-                      const leftPct = Math.min(
-                        96,
-                        Math.round((span.start_offset_ms / flamegraph.total_duration_ms) * 1000) /
-                          10,
-                      );
-                      const widthPct = Math.max(
-                        4,
-                        Math.min(
-                          100 - leftPct,
-                          Math.round((span.duration_ms / flamegraph.total_duration_ms) * 1000) / 10,
-                        ),
-                      );
-                      const active = selectedSpan?.span_id === span.span_id;
-                      const barColor =
-                        span.status === "error"
-                          ? "bg-[var(--k-danger)]"
-                          : span.status === "hitl_paused"
-                            ? "bg-[var(--k-warning)]"
-                            : span.depth === 0
-                              ? "bg-[var(--k-accent)]"
-                              : "bg-[var(--k-cyan)]";
+                </label>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  Load Trace
+                </button>
+              </form>
 
-                      return (
-                        <li key={span.span_id}>
-                          <button
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => setSelectedSpanId(span.span_id)}
-                            className={`grid w-full grid-cols-1 gap-2 rounded-xl border p-2.5 text-left transition-colors md:grid-cols-12 md:items-center ${
-                              active
-                                ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]/70"
-                                : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]/55 hover:border-[var(--k-border-strong)]"
-                            }`}
-                          >
-                            <div
-                              className="min-w-0 md:col-span-5"
-                              style={{ paddingLeft: `${span.depth * 14}px` }}
-                            >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <code
-                                  translate="no"
-                                  className="notranslate truncate font-mono text-[12px] font-semibold text-[var(--k-text)]"
-                                >
-                                  {span.name}
-                                </code>
-                                <span
-                                  translate="no"
-                                  className="notranslate rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text-muted)]"
-                                >
-                                  {span.model}
-                                </span>
-                              </div>
-                              <div className="mt-0.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
-                                {fmtInt(span.input_tokens)}→{fmtInt(span.output_tokens)} tok ·{" "}
-                                {formatMicrocentsUsd(span.cost_microcents)}
-                              </div>
-                            </div>
-
-                            <div className="md:col-span-5">
-                              <div className="relative h-5 w-full overflow-hidden rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)]">
-                                <div
-                                  className={`absolute inset-y-0.5 rounded-md ${barColor}`}
-                                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                                />
-                              </div>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 font-mono text-[11px] md:col-span-2 md:justify-end">
-                              <span className="font-semibold text-[var(--k-text)]">
-                                {span.duration_ms}ms
-                              </span>
-                              <Badge
-                                tone={
-                                  span.status === "error"
-                                    ? "danger"
-                                    : span.status === "hitl_paused"
-                                      ? "warning"
-                                      : "success"
-                                }
-                              >
-                                <span translate="no" className="notranslate">
-                                  {span.status}
-                                </span>
-                              </Badge>
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-
-                {/* Selected Span Inspector */}
-                {selectedSpan && (
-                  <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
+              {otelLoading ? (
+                <SkeletonRows rows={4} />
+              ) : otelError ? (
+                <ErrorRetryCard
+                  message={otelError}
+                  onRetry={() => void loadOtelEcosystem(effectiveRoomId, activeTraceId)}
+                />
+              ) : (
+                <>
+                  {/* Interactive OTel GenAI Waterfall Flamegraph */}
+                  <div
+                    data-testid="otel-flamegraph"
+                    className="space-y-4 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <code
-                        translate="no"
-                        className="notranslate font-mono text-[12.5px] font-semibold text-[var(--k-accent)]"
-                      >
-                        {selectedSpan.name} ({selectedSpan.span_id})
-                      </code>
-                      <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
-                        +{selectedSpan.start_offset_ms}ms · {selectedSpan.duration_ms}ms ·{" "}
-                        {fmtInt(selectedSpan.cost_microcents)} µ¢
-                      </span>
+                      <div>
+                        <div
+                          translate="no"
+                          className="notranslate font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase"
+                        >
+                          OpenTelemetry GenAI Semantic Conventions (gen_ai.*)
+                        </div>
+                        <h2 className="mt-0.5 text-[17px] font-bold text-[var(--k-text)]">
+                          Trace Waterfall Flamegraph
+                        </h2>
+                      </div>
+                      {flamegraph && (
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                          <Badge tone="accent">{flamegraph.total_duration_ms}ms</Badge>
+                          <Badge tone="cyan">
+                            {fmtInt(flamegraph.total_input_tokens)} in /{" "}
+                            {fmtInt(flamegraph.total_output_tokens)} out
+                          </Badge>
+                          <Badge tone="violet">
+                            {formatMicrocentsUsd(flamegraph.total_cost_microcents)}
+                          </Badge>
+                        </div>
+                      )}
                     </div>
-                    {selectedSpan.attributes && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {Object.entries(selectedSpan.attributes).map(([k, v]) => (
+
+                    {/* Waterfall Span Rows */}
+                    {!flamegraph || flamegraph.spans.length === 0 ? (
+                      <EmptyState
+                        title="No trace spans recorded"
+                        description="Trigger an agent turn or tool call in this room to inspect gen_ai.* flamegraph spans."
+                      />
+                    ) : (
+                      <ul
+                        className="m-0 list-none space-y-2 p-0"
+                        aria-label="OTel flamegraph spans"
+                      >
+                        {flamegraph.spans.map((span) => {
+                          const totalDur = Math.max(1, flamegraph.total_duration_ms);
+                          const leftPct = Math.min(
+                            96,
+                            Math.round((span.start_offset_ms / totalDur) * 1000) / 10,
+                          );
+                          const widthPct = Math.max(
+                            4,
+                            Math.min(
+                              100 - leftPct,
+                              Math.round((span.duration_ms / totalDur) * 1000) / 10,
+                            ),
+                          );
+                          const active = selectedSpan?.span_id === span.span_id;
+                          const barColor =
+                            span.status === "error"
+                              ? "bg-[var(--k-danger)]"
+                              : span.status === "hitl_paused"
+                                ? "bg-[var(--k-warning)]"
+                                : span.depth === 0
+                                  ? "bg-[var(--k-accent)]"
+                                  : "bg-[var(--k-cyan)]";
+
+                          return (
+                            <li key={span.span_id}>
+                              <button
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => setSelectedSpanId(span.span_id)}
+                                className={`grid w-full grid-cols-1 gap-2 rounded-xl border p-2.5 text-left transition-colors md:grid-cols-12 md:items-center ${
+                                  active
+                                    ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]/70"
+                                    : "border-[var(--k-border)] bg-[var(--k-bg-elevated)]/55 hover:border-[var(--k-border-strong)]"
+                                }`}
+                              >
+                                <div
+                                  className="min-w-0 md:col-span-5"
+                                  style={{ paddingLeft: `${span.depth * 14}px` }}
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <code
+                                      translate="no"
+                                      className="notranslate truncate font-mono text-[12px] font-semibold text-[var(--k-text)]"
+                                    >
+                                      {span.name}
+                                    </code>
+                                    <span
+                                      translate="no"
+                                      className="notranslate rounded bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text-muted)]"
+                                    >
+                                      {span.model}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 font-mono text-[10.5px] text-[var(--k-text-muted)]">
+                                    {fmtInt(span.input_tokens)}→{fmtInt(span.output_tokens)} tok ·{" "}
+                                    {formatMicrocentsUsd(span.cost_microcents)}
+                                  </div>
+                                </div>
+
+                                <div className="md:col-span-5">
+                                  <div className="relative h-5 w-full overflow-hidden rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)]">
+                                    <div
+                                      className={`absolute inset-y-0.5 rounded-md ${barColor}`}
+                                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 font-mono text-[11px] md:col-span-2 md:justify-end">
+                                  <span className="font-semibold text-[var(--k-text)]">
+                                    {span.duration_ms}ms
+                                  </span>
+                                  <Badge
+                                    tone={
+                                      span.status === "error"
+                                        ? "danger"
+                                        : span.status === "hitl_paused"
+                                          ? "warning"
+                                          : "success"
+                                    }
+                                  >
+                                    <span translate="no" className="notranslate">
+                                      {span.status}
+                                    </span>
+                                  </Badge>
+                                </div>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+
+                    {/* Selected Span Inspector */}
+                    {selectedSpan && (
+                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <code
-                            key={k}
                             translate="no"
-                            className="notranslate rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
+                            className="notranslate font-mono text-[12.5px] font-semibold text-[var(--k-accent)]"
                           >
-                            {k}={String(v)}
+                            {selectedSpan.name} ({selectedSpan.span_id})
                           </code>
+                          <span className="font-mono text-[11px] text-[var(--k-text-muted)]">
+                            +{selectedSpan.start_offset_ms}ms · {selectedSpan.duration_ms}ms ·{" "}
+                            {fmtInt(selectedSpan.cost_microcents)} µ¢
+                          </span>
+                        </div>
+                        {selectedSpan.attributes && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {Object.entries(selectedSpan.attributes).map(([k, v]) => (
+                              <code
+                                key={k}
+                                translate="no"
+                                className="notranslate rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-1 font-mono text-[11px] text-[var(--k-text-secondary)]"
+                              >
+                                {k}={String(v)}
+                              </code>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Automated Rubric Eval Gate */}
+                  <div className="rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                          Automated Quality &amp; Safety Gate
+                        </div>
+                        <h2 className="mt-0.5 text-[17px] font-bold text-[var(--k-text)]">
+                          Rubric Eval Gate Results ({evals.length})
+                        </h2>
+                      </div>
+                      <Badge tone="success">CI Gate Linked</Badge>
+                    </div>
+
+                    {evals.length === 0 ? (
+                      <p className="mt-3 mb-0 text-[13px] text-[var(--k-text-muted)]">
+                        No automated rubric evaluations recorded for this room yet.
+                      </p>
+                    ) : (
+                      <div className="mt-3 space-y-2.5">
+                        {evals.map((ev) => (
+                          <div
+                            key={ev.id}
+                            className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {ev.passed ? (
+                                  <CheckCircle2 className="h-4 w-4 text-[var(--k-success)]" />
+                                ) : (
+                                  <AlertTriangle className="h-4 w-4 text-[var(--k-danger)]" />
+                                )}
+                                <span className="text-[13.5px] font-semibold text-[var(--k-text)]">
+                                  {ev.rubric_name}
+                                </span>
+                                <Badge tone={ev.passed ? "success" : "danger"}>
+                                  {ev.score}/100 (min {ev.threshold})
+                                </Badge>
+                              </div>
+                              <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--k-text-muted)]">
+                                <span translate="no" className="notranslate">
+                                  {ev.target_ref}
+                                </span>
+                                <span>·</span>
+                                <span translate="no" className="notranslate">
+                                  {ev.judge_model}
+                                </span>
+                              </div>
+                            </div>
+                            <p className="mt-1.5 mb-0 text-[12.5px] text-[var(--k-text-secondary)]">
+                              {ev.rationale}
+                            </p>
+                          </div>
                         ))}
                       </div>
                     )}
                   </div>
-                )}
-              </div>
 
-              {/* Automated Rubric Eval Gate */}
-              <div className="rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
-                      Automated Quality &amp; Safety Gate
-                    </div>
-                    <h2 className="mt-0.5 text-[17px] font-bold text-[var(--k-text)]">
-                      Rubric Eval Gate Results ({evals.length})
-                    </h2>
-                  </div>
-                  <Badge tone="success">CI Gate Linked</Badge>
-                </div>
-
-                {evals.length === 0 ? (
-                  <p className="mt-3 mb-0 text-[13px] text-[var(--k-text-muted)]">
-                    No automated rubric evaluations recorded for this room yet.
-                  </p>
-                ) : (
-                  <div className="mt-3 space-y-2.5">
-                    {evals.map((ev) => (
-                      <div
-                        key={ev.id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {ev.passed ? (
-                              <CheckCircle2 className="h-4 w-4 text-[var(--k-success)]" />
-                            ) : (
-                              <AlertTriangle className="h-4 w-4 text-[var(--k-danger)]" />
-                            )}
-                            <span className="text-[13.5px] font-semibold text-[var(--k-text)]">
-                              {ev.rubric_name}
-                            </span>
-                            <Badge tone={ev.passed ? "success" : "danger"}>
-                              {ev.score}/100 (min {ev.threshold})
-                            </Badge>
-                          </div>
-                          <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--k-text-muted)]">
-                            <span translate="no" className="notranslate">
-                              {ev.target_ref}
-                            </span>
-                            <span>·</span>
-                            <span translate="no" className="notranslate">
-                              {ev.judge_model}
-                            </span>
-                          </div>
-                        </div>
-                        <p className="mt-1.5 mb-0 text-[12.5px] text-[var(--k-text-secondary)]">
-                          {ev.rationale}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* 2-Way Ecosystem: Remote OAuth 2.1 MCP Tool Routers + Figma Spatial Pins */}
-              <div className="grid gap-4 lg:grid-cols-2">
-                {/* Remote OAuth 2.1 MCP Tool Routers */}
-                <div className="space-y-3 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div
-                        translate="no"
-                        className="notranslate font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase"
-                      >
-                        Pinned OAuth 2.1 + DPoP
-                      </div>
-                      <h2 className="mt-0.5 text-[16.5px] font-bold text-[var(--k-text)]">
-                        Remote MCP Tool Routers
-                      </h2>
-                    </div>
-                    <ProtocolMcpIcon size={20} className="shrink-0 text-[var(--k-accent)]" />
-                  </div>
-
-                  {mcpRouters.length === 0 ? (
-                    <p className="mb-0 text-[13px] text-[var(--k-text-muted)]">
-                      No remote OAuth 2.1 MCP routers configured for this organization.
-                    </p>
-                  ) : (
-                    mcpRouters.map((router) => (
-                      <div
-                        key={router.id}
-                        className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[13.5px] font-semibold text-[var(--k-text)]">
-                            {router.name}
-                          </span>
-                          <Badge
-                            tone={
-                              router.status === "active"
-                                ? "success"
-                                : router.status === "drift_blocked"
-                                  ? "danger"
-                                  : "warning"
-                            }
-                          >
-                            <span translate="no" className="notranslate">
-                              {router.status}
-                            </span>
-                          </Badge>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--k-text-muted)]">
-                          <code translate="no" className="notranslate break-all">
-                            {router.endpoint_url}
-                          </code>
-                        </div>
-                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <Badge tone="accent">
-                            <span translate="no" className="notranslate">
-                              {router.oauth_flow}
-                            </span>
-                          </Badge>
-                          <Badge tone="neutral">{router.tool_count} tools</Badge>
-                          <code
+                  {/* 2-Way Ecosystem: Remote OAuth 2.1 MCP Tool Routers + Figma Spatial Pins */}
+                  <div className="grid gap-4 lg:grid-cols-2">
+                    {/* Remote OAuth 2.1 MCP Tool Routers */}
+                    <div className="space-y-3 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div
                             translate="no"
-                            className="notranslate rounded border border-[var(--k-border)] bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--k-text-secondary)]"
+                            className="notranslate font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase"
                           >
-                            {router.pinned_schema_sha256}
-                          </code>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {/* 2-Way Figma Spatial Pin Canvas Preview */}
-                <div className="space-y-3 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
-                        2-Way Design Sync · Linear &amp; Figma
-                      </div>
-                      <h2 className="mt-0.5 text-[16.5px] font-bold text-[var(--k-text)]">
-                        Figma Spatial Pin Canvas
-                      </h2>
-                    </div>
-                    <span className="shrink-0 whitespace-nowrap">
-                      <Badge tone="violet">{figmaPins.length} pins</Badge>
-                    </span>
-                  </div>
-
-                  {/* Interactive Tokenized Coordinate Canvas */}
-                  <div
-                    data-testid="figma-pin-canvas"
-                    className="k-grid-bg relative h-52 w-full overflow-hidden rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)]"
-                  >
-                    <div className="pointer-events-none absolute inset-3 rounded-xl border border-dashed border-[var(--k-border-strong)]/60 bg-[var(--k-surface)]/75 p-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-[10px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
-                          Frame: Room Studio v9
-                        </span>
-                        <Layers className="h-3.5 w-3.5 text-[var(--k-text-muted)]" />
-                      </div>
-                      <div className="mt-3 grid grid-cols-3 gap-2 opacity-65">
-                        <div className="h-28 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-rail)]" />
-                        <div className="col-span-2 h-28 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)]" />
-                      </div>
-                    </div>
-
-                    {figmaPins.map((pin, idx) => {
-                      const active = selectedPin?.id === pin.id;
-                      const safeTop = Math.max(36, Math.min(82, pin.y_pct));
-                      return (
-                        <button
-                          key={pin.id}
-                          type="button"
-                          aria-label={`Select Figma pin ${idx + 1}: ${pin.frame_name}`}
-                          aria-pressed={active}
-                          onClick={() => setSelectedPinId(pin.id)}
-                          style={{ left: `${pin.x_pct}%`, top: `${safeTop}%` }}
-                          className={`absolute inline-flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border font-mono text-[11px] font-bold shadow-[var(--k-shadow)] transition-transform ${
-                            active
-                              ? "scale-110 border-[var(--k-accent)] bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
-                              : "border-[var(--k-accent-border)] bg-[var(--k-surface)] text-[var(--k-accent)] hover:scale-105"
-                          }`}
-                        >
-                          {idx + 1}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {figmaPins.length === 0 ? (
-                    <p className="mb-0 text-[13px] text-[var(--k-text-muted)]">
-                      No Figma spatial pins synced for this room yet.
-                    </p>
-                  ) : (
-                    selectedPin && (
-                      <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <MapPin className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-                            <span className="text-[13px] font-semibold text-[var(--k-text)]">
-                              {selectedPin.frame_name}
-                            </span>
-                            <code
-                              translate="no"
-                              className="notranslate font-mono text-[10.5px] text-[var(--k-text-muted)]"
-                            >
-                              node {selectedPin.figma_node_id}
-                            </code>
+                            Pinned OAuth 2.1 + DPoP
                           </div>
-                          <Badge
-                            tone={
-                              selectedPin.status === "resolved"
-                                ? "success"
-                                : selectedPin.status === "in_progress"
-                                  ? "warning"
-                                  : "accent"
-                            }
-                          >
-                            <span translate="no" className="notranslate">
-                              {selectedPin.status}
-                            </span>
-                          </Badge>
+                          <h2 className="mt-0.5 text-[16.5px] font-bold text-[var(--k-text)]">
+                            Remote MCP Tool Routers
+                          </h2>
                         </div>
-                        <p className="mt-1.5 mb-2 text-[12.5px] text-[var(--k-text-secondary)]">
-                          {selectedPin.comment}
+                        <ProtocolMcpIcon size={20} className="shrink-0 text-[var(--k-accent)]" />
+                      </div>
+
+                      {mcpRouters.length === 0 ? (
+                        <p className="mb-0 text-[13px] text-[var(--k-text-muted)]">
+                          No remote OAuth 2.1 MCP routers configured for this organization.
                         </p>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <AgentBadgeAvatar
-                              brandId={resolveAgentBrandId(selectedPin.assignee_agent)}
-                              size={22}
-                            />
-                            <span className="text-[12px] font-medium text-[var(--k-text)]">
-                              {selectedPin.assignee_agent}
-                            </span>
-                          </div>
-                          {selectedPin.linear_issue_key && (
-                            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[var(--k-accent)]">
-                              <ExternalLink className="h-3 w-3" />
-                              <span translate="no" className="notranslate">
-                                {selectedPin.linear_issue_key}
+                      ) : (
+                        mcpRouters.map((router) => (
+                          <div
+                            key={router.id}
+                            className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)]/60 p-3.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[13.5px] font-semibold text-[var(--k-text)]">
+                                {router.name}
                               </span>
-                            </span>
-                          )}
+                              <Badge
+                                tone={
+                                  router.status === "active"
+                                    ? "success"
+                                    : router.status === "drift_blocked"
+                                      ? "danger"
+                                      : "warning"
+                                }
+                              >
+                                <span translate="no" className="notranslate">
+                                  {router.status}
+                                </span>
+                              </Badge>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--k-text-muted)]">
+                              <code translate="no" className="notranslate break-all">
+                                {router.endpoint_url}
+                              </code>
+                            </div>
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <Badge tone="accent">
+                                <span translate="no" className="notranslate">
+                                  {router.oauth_flow}
+                                </span>
+                              </Badge>
+                              <Badge tone="neutral">{router.tool_count} tools</Badge>
+                              <code
+                                translate="no"
+                                className="notranslate rounded border border-[var(--k-border)] bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--k-text-secondary)]"
+                              >
+                                {router.pinned_schema_sha256}
+                              </code>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {/* 2-Way Figma Spatial Pin Canvas Preview */}
+                    <div className="space-y-3 rounded-[20px] border border-[var(--k-border)] bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)]">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                            2-Way Design Sync · Linear &amp; Figma
+                          </div>
+                          <h2 className="mt-0.5 text-[16.5px] font-bold text-[var(--k-text)]">
+                            Figma Spatial Pin Canvas
+                          </h2>
                         </div>
+                        <span className="shrink-0 whitespace-nowrap">
+                          <Badge tone="violet">{figmaPins.length} pins</Badge>
+                        </span>
                       </div>
-                    )
-                  )}
-                </div>
-              </div>
+
+                      {/* Interactive Tokenized Coordinate Canvas */}
+                      <div
+                        data-testid="figma-pin-canvas"
+                        className="k-grid-bg relative h-52 w-full overflow-hidden rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)]"
+                      >
+                        <div className="pointer-events-none absolute inset-3 rounded-xl border border-dashed border-[var(--k-border-strong)]/60 bg-[var(--k-surface)]/75 p-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-mono text-[10px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
+                              Frame: Room Studio v9
+                            </span>
+                            <Layers className="h-3.5 w-3.5 text-[var(--k-text-muted)]" />
+                          </div>
+                          <div className="mt-3 grid grid-cols-3 gap-2 opacity-65">
+                            <div className="h-28 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-rail)]" />
+                            <div className="col-span-2 h-28 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)]" />
+                          </div>
+                        </div>
+
+                        {figmaPins.map((pin, idx) => {
+                          const active = selectedPin?.id === pin.id;
+                          const safeTop = Math.max(36, Math.min(82, pin.y_pct));
+                          return (
+                            <button
+                              key={pin.id}
+                              type="button"
+                              aria-label={`Select Figma pin ${idx + 1}: ${pin.frame_name}`}
+                              aria-pressed={active}
+                              onClick={() => setSelectedPinId(pin.id)}
+                              style={{ left: `${pin.x_pct}%`, top: `${safeTop}%` }}
+                              className={`absolute inline-flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border font-mono text-[11px] font-bold shadow-[var(--k-shadow)] transition-transform ${
+                                active
+                                  ? "scale-110 border-[var(--k-accent)] bg-[var(--k-accent)] text-[var(--k-accent-fg)]"
+                                  : "border-[var(--k-accent-border)] bg-[var(--k-surface)] text-[var(--k-accent)] hover:scale-105"
+                              }`}
+                            >
+                              {idx + 1}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {figmaPins.length === 0 ? (
+                        <p className="mb-0 text-[13px] text-[var(--k-text-muted)]">
+                          No Figma spatial pins synced for this room yet.
+                        </p>
+                      ) : (
+                        selectedPin && (
+                          <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <MapPin className="h-3.5 w-3.5 text-[var(--k-accent)]" />
+                                <span className="text-[13px] font-semibold text-[var(--k-text)]">
+                                  {selectedPin.frame_name}
+                                </span>
+                                <code
+                                  translate="no"
+                                  className="notranslate font-mono text-[10.5px] text-[var(--k-text-muted)]"
+                                >
+                                  node {selectedPin.figma_node_id}
+                                </code>
+                              </div>
+                              <Badge
+                                tone={
+                                  selectedPin.status === "resolved"
+                                    ? "success"
+                                    : selectedPin.status === "in_progress"
+                                      ? "warning"
+                                      : "accent"
+                                }
+                              >
+                                <span translate="no" className="notranslate">
+                                  {selectedPin.status}
+                                </span>
+                              </Badge>
+                            </div>
+                            <p className="mt-1.5 mb-2 text-[12.5px] text-[var(--k-text-secondary)]">
+                              {selectedPin.comment}
+                            </p>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <AgentBadgeAvatar
+                                  brandId={resolveAgentBrandId(selectedPin.assignee_agent)}
+                                  size={22}
+                                />
+                                <span className="text-[12px] font-medium text-[var(--k-text)]">
+                                  {selectedPin.assignee_agent}
+                                </span>
+                              </div>
+                              {selectedPin.linear_issue_key && (
+                                <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[var(--k-accent)]">
+                                  <ExternalLink className="h-3 w-3" />
+                                  <span translate="no" className="notranslate">
+                                    {selectedPin.linear_issue_key}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
             </>
           )}
         </section>
@@ -2374,6 +2648,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         >
           <Suspense fallback={<SkeletonRows rows={6} />}>
             <V10ComplianceWatchdogTab
+              key={complianceRefreshKey}
               orgId={orgId}
               rooms={rooms}
               selectedRoomId={selectedRoomId}

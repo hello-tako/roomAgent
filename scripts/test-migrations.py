@@ -1248,5 +1248,264 @@ class V9PopulatedDatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+class Populated0029UpgradeTests(unittest.TestCase):
+    def test_0029_to_latest_populated_upgrade(self):
+        pre_0030 = [m for m in MIGRATIONS if int(m.name[:4]) <= 29]
+        from_0030 = [m for m in MIGRATIONS if int(m.name[:4]) >= 30]
+        self.assertEqual(len(pre_0030), 29)
+        self.assertEqual(from_0030[0].name[:4], "0030")
+        self.assertGreaterEqual(int(from_0030[-1].name[:4]), 130)
+        self.assertGreaterEqual(len(from_0030), 101)
+        self.assertEqual(len(MIGRATIONS), len(pre_0030) + len(from_0030))
+
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS d1_migrations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE,
+                    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                )"""
+            )
+            apply(db, pre_0030)
+            for migration in pre_0030:
+                db.execute("INSERT INTO d1_migrations (name) VALUES (?)", (migration.name,))
+
+            # room_notes_fts is introduced in 0041_room_board.sql and must not exist at 0029.
+            self.assertIsNone(
+                db.execute("SELECT name FROM sqlite_master WHERE name = 'room_notes_fts'").fetchone()
+            )
+
+            task_alpha = "task_" + "a" * 32
+            task_beta = "task_" + "b" * 32
+            db.execute("BEGIN")
+            db.executemany(
+                "INSERT INTO human_users (id, display_name, created_at) VALUES (?, ?, ?)",
+                [
+                    ("usr_alpha_owner", "Alpha Owner", "2026-12-01T00:00:00Z"),
+                    ("usr_beta_owner", "Beta Owner", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO organizations
+                   (id, name, status, created_by_user_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    ("org_alpha_0029", "Alpha Workspace", "active", "usr_alpha_owner", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+                    ("org_beta_0029", "Beta Workspace", "active", "usr_beta_owner", "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO rooms (id, org_id, name, department_id, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    ("room_alpha_1", "org_alpha_0029", "Alpha Core", None, "active", "2026-12-01T00:00:00Z"),
+                    ("room_beta_1", "org_beta_0029", "Beta Launch", None, "active", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO tasks
+                   (id, org_id, title, objective, state, creator_type, creator_id,
+                    assignee_id, room_id, handoff_count, human_review_required,
+                    pause_reason, version, created_at, updated_at, completion_policy, correlation_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (task_alpha, "org_alpha_0029", "Alpha task", "Preserve alpha task", "WORKING",
+                     "human", "usr_alpha_owner", None, "room_alpha_1", 0, 0, None, 1,
+                     "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z", "NONE", "corr_" + "a" * 32),
+                    (task_beta, "org_beta_0029", "Beta task", "Preserve beta task", "CREATED",
+                     "human", "usr_beta_owner", None, "room_beta_1", 0, 1, None, 1,
+                     "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z", "NONE", "corr_" + "b" * 32),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO artifacts
+                   (id, org_id, room_id, task_id, creator_type, creator_id,
+                    canonical_version, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("art_alpha_1", "org_alpha_0029", "room_alpha_1", task_alpha, "human", "usr_alpha_owner",
+                     1, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+                    ("art_beta_1", "org_beta_0029", "room_beta_1", task_beta, "human", "usr_beta_owner",
+                     1, "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO artifact_github_state
+                   (artifact_id, repo_full_name, pr_number, head_sha, ci_state,
+                    review_state, mergeable, lease_check, violation_paths_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("art_alpha_1", "acme-alpha/demo-repo", 101, "1" * 40, "success",
+                     "approved", 1, "ok", "[]", "2026-12-01T00:00:00Z"),
+                    ("art_beta_1", "acme-beta/demo-repo", 202, "2" * 40, "pending",
+                     "unknown", None, "unchecked", '["src/a.ts"]', "2026-12-02T00:00:00Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO audit_events
+                   (event_id, org_id, type, actor_type, actor_id, subject_type,
+                    subject_id, seq, occurred_at, recorded_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("evt_alpha_0029_1", "org_alpha_0029", "task.created", "human", "usr_alpha_owner",
+                     "task", task_alpha, 1, "2026-12-01T00:00:00Z", "2026-12-01T00:00:01Z"),
+                    ("evt_beta_0029_1", "org_beta_0029", "artifact.created", "human", "usr_beta_owner",
+                     "artifact", "art_beta_1", 1, "2026-12-02T00:00:00Z", "2026-12-02T00:00:01Z"),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO room_memory
+                   (id, org_id, room_id, kind, body, source_event_from, source_event_to,
+                    created_by, created_at, superseded_by, command_key, supersedes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("mem_alpha_active", "org_alpha_0029", "room_alpha_1", "decision",
+                     "Alpha release hardening decision note", None, None, "usr_alpha_owner",
+                     "2026-12-01T00:00:00Z", None, "cmd_mem_alpha_1", None),
+                    ("mem_beta_active", "org_beta_0029", "room_beta_1", "fact",
+                     "Beta deployment baseline fact", None, None, "usr_beta_owner",
+                     "2026-12-02T00:00:00Z", None, "cmd_mem_beta_1", None),
+                ],
+            )
+            db.executemany(
+                """INSERT INTO billing_checkout_requests
+                   (user_id, org_id, idempotency_key, plan_code, status, checkout_url,
+                    provider_checkout_id, error_code, created_at, updated_at, seats)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    ("usr_alpha_owner", "org_alpha_0029", "chk_alpha_pending_0001", "pro_monthly",
+                     "pending", None, None, None, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z", 1),
+                    ("usr_beta_owner", "org_beta_0029", "chk_beta_pending_0001", "team_monthly",
+                     "pending", None, None, None, "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z", 3),
+                ],
+            )
+            db.execute("COMMIT")
+
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+            before_gh = db.execute(
+                """SELECT artifact_id, repo_full_name, pr_number, head_sha, ci_state,
+                          review_state, mergeable, lease_check, violation_paths_json, updated_at
+                   FROM artifact_github_state ORDER BY artifact_id"""
+            ).fetchall()
+            audit_cols = [c[1] for c in db.execute("PRAGMA table_info(audit_events)")]
+            before_audit = db.execute(
+                f"SELECT {', '.join(audit_cols)} FROM audit_events ORDER BY event_id"
+            ).fetchall()
+            room_cols = [c[1] for c in db.execute("PRAGMA table_info(rooms)")]
+            before_rooms = db.execute(
+                f"SELECT {', '.join(room_cols)} FROM rooms ORDER BY id"
+            ).fetchall()
+
+            # Apply 0030..latest inside explicit per-file BEGIN...COMMIT transactions
+            # with d1_migrations ledger writes and PRAGMA foreign_keys = ON enforced.
+            db.execute("PRAGMA foreign_keys = ON")
+            for migration in from_0030:
+                self.assertFalse(db.in_transaction, f"Unexpected open transaction before {migration.name}")
+                sql = migration.read_text()
+                try:
+                    db.executescript(f"BEGIN;\n{sql}\n;")
+                    self.assertTrue(db.in_transaction, f"{migration.name} exited transaction early")
+                    self.assertEqual(
+                        db.execute("PRAGMA foreign_keys").fetchone(),
+                        (1,),
+                        f"{migration.name} disabled PRAGMA foreign_keys",
+                    )
+                    db.execute("INSERT INTO d1_migrations (name) VALUES (?)", (migration.name,))
+                    db.execute("COMMIT")
+                except Exception as exc:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise AssertionError(
+                        f"Migration {migration.name} failed inside explicit transaction: {exc}"
+                    ) from exc
+                self.assertFalse(db.in_transaction, f"Transaction left open after {migration.name}")
+
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(
+                [r[0] for r in db.execute("SELECT name FROM d1_migrations ORDER BY id").fetchall()],
+                [m.name for m in MIGRATIONS],
+            )
+            self.assertEqual(schema_fingerprint(db), preflight.expected_fingerprints(MIGRATIONS)[-1])
+
+            # room_notes_fts integrity-check and active-row backfill parity.
+            db.execute("INSERT INTO room_notes_fts(room_notes_fts) VALUES('integrity-check')")
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM room_notes_fts").fetchone(),
+                db.execute("SELECT COUNT(*) FROM room_memory WHERE superseded_by IS NULL").fetchone(),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM room_notes_fts WHERE room_notes_fts MATCH 'hardening'"
+                ).fetchone(),
+                (1,),
+            )
+
+            # organization_human_memberships backfill parity (0032).
+            self.assertEqual(
+                db.execute(
+                    """SELECT id, org_id, user_id, role, status, invited_by_user_id
+                       FROM organization_human_memberships ORDER BY org_id"""
+                ).fetchall(),
+                [
+                    ("hmem_alpha_0029", "org_alpha_0029", "usr_alpha_owner", "owner", "active", "usr_alpha_owner"),
+                    ("hmem_beta_0029", "org_beta_0029", "usr_beta_owner", "owner", "active", "usr_beta_owner"),
+                ],
+            )
+
+            # Preserved artifact_github_state (with org_id backfilled by 0030/0034),
+            # audit_events, rooms, and billing_checkout_requests rows.
+            self.assertEqual(
+                db.execute(
+                    """SELECT artifact_id, repo_full_name, pr_number, head_sha, ci_state,
+                              review_state, mergeable, lease_check, violation_paths_json, updated_at
+                       FROM artifact_github_state ORDER BY artifact_id"""
+                ).fetchall(),
+                before_gh,
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT artifact_id, org_id FROM artifact_github_state ORDER BY artifact_id"
+                ).fetchall(),
+                [("art_alpha_1", "org_alpha_0029"), ("art_beta_1", "org_beta_0029")],
+            )
+            self.assertEqual(
+                db.execute(
+                    f"SELECT {', '.join(audit_cols)} FROM audit_events ORDER BY event_id"
+                ).fetchall(),
+                before_audit,
+            )
+            self.assertEqual(
+                db.execute(
+                    f"SELECT {', '.join(room_cols)} FROM rooms ORDER BY id"
+                ).fetchall(),
+                before_rooms,
+            )
+            self.assertEqual(
+                db.execute(
+                    """SELECT org_id, idempotency_key, status
+                       FROM billing_checkout_requests ORDER BY org_id"""
+                ).fetchall(),
+                [
+                    ("org_alpha_0029", "chk_alpha_pending_0001", "pending"),
+                    ("org_beta_0029", "chk_beta_pending_0001", "pending"),
+                ],
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    """INSERT INTO billing_checkout_requests
+                       (user_id, org_id, idempotency_key, plan_code, status, created_at, updated_at, seats)
+                       VALUES ('usr_alpha_owner', 'org_alpha_0029', 'chk_alpha_pending_0002',
+                               'pro_monthly', 'pending', '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z', 1)"""
+                )
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

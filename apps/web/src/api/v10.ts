@@ -1,12 +1,9 @@
 import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
-import { getHuman } from "./session";
+import { getHuman, notifyUnauthorized } from "./session";
 
 export function isV10FeatureDisabledError(err: unknown): boolean {
-  return (
-    err instanceof ApiError &&
-    (err.status === 404 || err.code === "FEATURE_DISABLED" || err.code === "NOT_FOUND")
-  );
+  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
 }
 
 function orgPath(orgId: string, suffix: string): string {
@@ -65,7 +62,8 @@ export type V10SwarmStage =
   | "synthesize"
   | "rubric_eval_gate"
   | "completed"
-  | "failed";
+  | "failed"
+  | "cancelled";
 export type V10SwarmBranchRole = "executor" | "critic" | "synthesizer";
 
 export interface V10SwarmBranch {
@@ -190,6 +188,7 @@ function normalizeSwarmRun(
     "rubric_eval_gate",
     "completed",
     "failed",
+    "cancelled",
   ];
   const stage: V10SwarmStage = validStages.includes(stageRaw as V10SwarmStage)
     ? (stageRaw as V10SwarmStage)
@@ -549,20 +548,27 @@ export interface V10KgEdge {
   from_node_id: string;
   to_node_id: string;
   relation: string;
+  src_node_id?: string;
+  dst_node_id?: string;
+  predicate?: string;
   created_at?: string;
 }
 
 export interface V10KgConflict {
   id: string;
   key_slug: string;
+  conflict_kind?: string;
   node_a_id: string;
   node_b_id: string;
+  existing_node_id?: string;
+  challenger_node_id?: string;
   node_a_title?: string;
   node_b_title?: string;
   reason: string;
   status: "open" | "resolved";
   winning_node_id?: string | null;
   rationale?: string | null;
+  resolution_rationale?: string | null;
 }
 
 export interface CreateKgNodeInput {
@@ -599,6 +605,33 @@ function normalizeKgNode(raw: unknown, idx: number): V10KgNode {
   const scopeRaw = asString(n.scope_level, "room");
   const scope_level: V10KgScopeLevel =
     scopeRaw === "org" || scopeRaw === "department" ? scopeRaw : "room";
+  const rawProvenance =
+    n.provenance ?? (Array.isArray(n.provenance_pins) ? n.provenance_pins[0] : undefined);
+  const provenanceObj =
+    typeof rawProvenance === "object" && rawProvenance !== null && !Array.isArray(rawProvenance)
+      ? (rawProvenance as Record<string, unknown>)
+      : null;
+  const provenance: V10KgNode["provenance"] = provenanceObj
+    ? {
+        ...(Array.isArray(provenanceObj.event_seqs)
+          ? {
+              event_seqs: provenanceObj.event_seqs.filter(
+                (v): v is number => typeof v === "number" && Number.isFinite(v),
+              ),
+            }
+          : {}),
+        ...(typeof provenanceObj.task_id === "string" ? { task_id: provenanceObj.task_id } : {}),
+        ...(typeof provenanceObj.artifact_id === "string"
+          ? { artifact_id: provenanceObj.artifact_id }
+          : {}),
+        ...(typeof provenanceObj.artifact_sha256 === "string"
+          ? { artifact_sha256: provenanceObj.artifact_sha256 }
+          : {}),
+        ...(typeof provenanceObj.worktree_receipt_sha256 === "string"
+          ? { worktree_receipt_sha256: provenanceObj.worktree_receipt_sha256 }
+          : {}),
+      }
+    : undefined;
   return {
     id: asString(n.id, `kgn_${idx}`),
     kind,
@@ -609,27 +642,64 @@ function normalizeKgNode(raw: unknown, idx: number): V10KgNode {
     ...(typeof n.attributes === "object" && n.attributes !== null
       ? { attributes: n.attributes as Record<string, unknown> }
       : {}),
-    ...(typeof n.provenance === "object" && n.provenance !== null
-      ? { provenance: n.provenance as V10KgNode["provenance"] }
-      : {}),
+    ...(provenance ? { provenance } : {}),
     valid_from: asString(n.valid_from, ""),
     created_at: asString(n.created_at, ""),
   };
 }
 
+function normalizeKgEdge(
+  raw: unknown,
+  idx: number | string,
+  fallback?: {
+    src_node_id?: string;
+    dst_node_id?: string;
+    predicate?: string;
+    created_at?: string;
+  },
+): V10KgEdge {
+  const rec = asRecord(raw);
+  const srcNodeId = asString(rec.src_node_id ?? rec.from_node_id, fallback?.src_node_id ?? "");
+  const dstNodeId = asString(rec.dst_node_id ?? rec.to_node_id, fallback?.dst_node_id ?? "");
+  const predicate = asString(rec.predicate ?? rec.relation, fallback?.predicate ?? "derived_from");
+  return {
+    id: asString(rec.id, typeof idx === "string" ? idx : `kge_${idx}`),
+    from_node_id: srcNodeId,
+    to_node_id: dstNodeId,
+    relation: predicate,
+    src_node_id: srcNodeId,
+    dst_node_id: dstNodeId,
+    predicate,
+    created_at: asString(rec.created_at, fallback?.created_at ?? ""),
+  };
+}
+
 function normalizeKgConflict(raw: unknown, idx: number): V10KgConflict {
   const c = asRecord(raw);
+  const existingNodeId = asString(c.existing_node_id ?? c.node_a_id, "");
+  const challengerNodeId = asString(c.challenger_node_id ?? c.node_b_id, "");
+  const conflictKind = asString(c.conflict_kind ?? c.key_slug, "policy-conflict");
+  const rationale =
+    typeof c.resolution_rationale === "string"
+      ? c.resolution_rationale
+      : typeof c.rationale === "string"
+        ? c.rationale
+        : null;
   return {
     id: asString(c.id, `kgc_${idx}`),
-    key_slug: asString(c.key_slug, "policy-conflict"),
-    node_a_id: asString(c.node_a_id, ""),
-    node_b_id: asString(c.node_b_id, ""),
+    key_slug: conflictKind,
+    conflict_kind: conflictKind,
+    node_a_id: existingNodeId,
+    node_b_id: challengerNodeId,
+    existing_node_id: existingNodeId,
+    challenger_node_id: challengerNodeId,
     node_a_title: asString(c.node_a_title, ""),
     node_b_title: asString(c.node_b_title, ""),
     reason: asString(c.reason, "Conflicting values detected on shared key_slug"),
     status: c.status === "resolved" ? "resolved" : "open",
     winning_node_id: typeof c.winning_node_id === "string" ? c.winning_node_id : null,
-    rationale: typeof c.rationale === "string" ? c.rationale : null,
+    rationale,
+    resolution_rationale: rationale,
   };
 }
 
@@ -650,16 +720,7 @@ export async function queryKg(
   const conflictsRaw = Array.isArray(raw.conflicts) ? raw.conflicts : [];
   return {
     nodes: nodesRaw.map((n, idx) => normalizeKgNode(n, idx)),
-    edges: edgesRaw.map((e, idx) => {
-      const rec = asRecord(e);
-      return {
-        id: asString(rec.id, `kge_${idx}`),
-        from_node_id: asString(rec.from_node_id, ""),
-        to_node_id: asString(rec.to_node_id, ""),
-        relation: asString(rec.relation, "references"),
-        created_at: asString(rec.created_at, ""),
-      };
-    }),
+    edges: edgesRaw.map((e, idx) => normalizeKgEdge(e, idx)),
     conflicts: conflictsRaw.map((c, idx) => normalizeKgConflict(c, idx)),
   };
 }
@@ -684,22 +745,35 @@ export async function createKgNode(
 export async function createKgEdge(
   orgId: string,
   roomId: string,
-  body: { from_node_id: string; to_node_id: string; relation: string },
+  body:
+    | { from_node_id: string; to_node_id: string; relation: string }
+    | { src_node_id: string; dst_node_id: string; predicate: string },
 ): Promise<{ edge: V10KgEdge }> {
+  const srcNodeId = "src_node_id" in body ? body.src_node_id : body.from_node_id;
+  const dstNodeId = "dst_node_id" in body ? body.dst_node_id : body.to_node_id;
+  const rawPredicate = "predicate" in body ? body.predicate : body.relation;
+  const predicate =
+    rawPredicate === "enforces"
+      ? "enforces_adr"
+      : rawPredicate === "references"
+        ? "derived_from"
+        : rawPredicate;
   const raw = await requestJson<Record<string, unknown>>(roomPath(orgId, roomId, "/kg/edges"), {
     method: "POST",
-    body,
+    body: {
+      src_node_id: srcNodeId,
+      dst_node_id: dstNodeId,
+      predicate,
+    },
     idempotencyKey: makeIdempotencyKey("v10_kge"),
   });
-  const rec = asRecord(raw.edge ?? raw);
   return {
-    edge: {
-      id: asString(rec.id, `kge_${Date.now()}`),
-      from_node_id: asString(rec.from_node_id, body.from_node_id),
-      to_node_id: asString(rec.to_node_id, body.to_node_id),
-      relation: asString(rec.relation, body.relation),
-      created_at: asString(rec.created_at, new Date().toISOString()),
-    },
+    edge: normalizeKgEdge(raw.edge ?? raw, `kge_${Date.now()}`, {
+      src_node_id: srcNodeId,
+      dst_node_id: dstNodeId,
+      predicate,
+      created_at: new Date().toISOString(),
+    }),
   };
 }
 
@@ -768,11 +842,12 @@ export async function importFountain(
     fountain_text: asString(raw.fountain_text, body.fountain_text),
     cues: cuesRaw.map((item, idx) => {
       const c = asRecord(item);
+      const rawSpeaker = asString(c.speaker ?? c.character_name, "").trim();
       return {
         id: asString(c.id, `cue_${idx + 1}`),
         scene_heading: asString(c.scene_heading, "INT. STUDIO - DAY"),
-        speaker: asString(c.speaker, "NARRATOR"),
-        dialogue: asString(c.dialogue, ""),
+        speaker: rawSpeaker || (c.track === "action" ? "ACTION" : "NARRATOR"),
+        dialogue: asString(c.dialogue ?? c.body_text, ""),
         start_ms: Math.max(0, asNumber(c.start_ms, idx * 4200)),
         end_ms: Math.max(500, asNumber(c.end_ms, (idx + 1) * 4200)),
       };
@@ -790,6 +865,9 @@ export async function exportFountain(orgId: string, roomId: string): Promise<str
     method: "GET",
     headers: { authorization: `Bearer ${human.token}` },
   });
+  if (res.status === 401) {
+    notifyUnauthorized();
+  }
   const text = await res.text();
   if (!res.ok) {
     let code = "REQUEST_FAILED";
@@ -889,8 +967,10 @@ export interface V10ComplianceBundle {
   bundle_jcs_sha256: string;
   merkle_root_sha256: string;
   ed25519_key_id: string;
+  ed25519_pub_b64?: string;
   ed25519_sig_b64: string;
-  controls_covered: number;
+  bundle_sig_b64?: string;
+  controls_covered: number | null;
   status: "signed" | "verified" | "failed";
   created_at: string;
 }
@@ -901,18 +981,21 @@ export interface V10ComplianceVerifyResult {
   checks: Record<string, boolean>;
 }
 
-export type V10SiemProvider = "datadog" | "splunk_hec" | "panther" | "r2_worm";
+export type V10SiemProvider = "datadog" | "splunk_hec" | "panther" | "generic_ocsf" | "r2_worm";
 
 export interface V10SiemSink {
   id: string;
   org_id: string;
   name: string;
   provider: V10SiemProvider;
-  endpoint_url: string;
+  endpoint_url: string | null;
+  r2_prefix?: string | null;
   ip_pinned: boolean;
-  status: "active" | "paused" | "error";
+  status: "active" | "paused" | "circuit_open" | "error";
   delivered_count: number;
+  cursor_seq?: number;
   last_flushed_at: string | null;
+  last_delivered_at?: string | null;
   created_at: string;
 }
 
@@ -922,10 +1005,13 @@ export interface V10WatchdogIncident {
   id: string;
   room_id: string;
   fault_kind: V10WatchdogFaultKind | string;
+  incident_kind?: string;
+  target_id?: string;
   severity: "low" | "medium" | "high" | "critical";
   summary: string;
   remediation_action: string;
-  status: "open" | "remediated" | "dry_run";
+  resolution_action?: string;
+  status: "open" | "remediated" | "resolved" | "healed" | "dry_run";
   detected_at: string;
 }
 
@@ -941,16 +1027,21 @@ function normalizeComplianceBundle(raw: unknown, orgId: string, idx: number): V1
   const fw = asString(b.framework, "all");
   const framework: V10ComplianceFramework =
     fw === "eu_ai_act" || fw === "soc2_type2" || fw === "iso_42001" ? fw : "all";
+  const pubB64 = asString(b.ed25519_pub_b64, "").trim();
+  const sigB64 = asString(b.bundle_sig_b64 ?? b.ed25519_sig_b64, "");
+  const keyId = asString(b.ed25519_key_id, "").trim() || (pubB64 ? pubB64.slice(0, 12) : "");
   return {
     id: asString(b.id, `cmp_${idx}`),
     org_id: asString(b.org_id, orgId),
     framework,
     window_days: Math.max(1, asNumber(b.window_days, 30)),
-    bundle_jcs_sha256: asString(b.bundle_jcs_sha256 ?? b.jcs_sha256, "sha256:8c4a91d2f0e3b71a"),
-    merkle_root_sha256: asString(b.merkle_root_sha256 ?? b.merkle_root, "sha256:5e71d0c8a4b29f11"),
-    ed25519_key_id: asString(b.ed25519_key_id, "ed25519_kmr_v10_01"),
-    ed25519_sig_b64: asString(b.ed25519_sig_b64, "sig_ed25519_verified_b64"),
-    controls_covered: Math.max(1, asNumber(b.controls_covered, 24)),
+    bundle_jcs_sha256: asString(b.bundle_jcs_sha256 ?? b.jcs_sha256, ""),
+    merkle_root_sha256: asString(b.merkle_root_sha256 ?? b.merkle_root, ""),
+    ed25519_key_id: keyId,
+    ...(pubB64 ? { ed25519_pub_b64: pubB64 } : {}),
+    ed25519_sig_b64: sigB64,
+    bundle_sig_b64: sigB64,
+    controls_covered: typeof b.controls_covered === "number" ? b.controls_covered : null,
     status: b.status === "verified" || b.status === "failed" ? b.status : "signed",
     created_at: asString(b.created_at, new Date().toISOString()),
   };
@@ -960,34 +1051,89 @@ function normalizeSiemSink(raw: unknown, orgId: string, idx: number): V10SiemSin
   const s = asRecord(raw);
   const prov = asString(s.provider, "datadog");
   const provider: V10SiemProvider =
-    prov === "splunk_hec" || prov === "panther" || prov === "r2_worm" ? prov : "datadog";
+    prov === "splunk_hec" || prov === "panther" || prov === "generic_ocsf" || prov === "r2_worm"
+      ? prov
+      : "datadog";
+  const status: V10SiemSink["status"] =
+    s.status === "paused" || s.status === "circuit_open" || s.status === "error"
+      ? s.status
+      : "active";
+  const cursorSeq = Math.max(0, asNumber(s.cursor_seq ?? s.delivered_count, 0));
+  const lastDeliveredAt =
+    typeof s.last_delivered_at === "string"
+      ? s.last_delivered_at
+      : typeof s.last_flushed_at === "string"
+        ? s.last_flushed_at
+        : null;
+  const endpointUrl =
+    typeof s.endpoint_url === "string" && s.endpoint_url.trim().length > 0 ? s.endpoint_url : null;
   return {
     id: asString(s.id, `siem_${idx}`),
     org_id: asString(s.org_id, orgId),
     name: asString(s.name, "OCSF Stream Sink"),
     provider,
-    endpoint_url: asString(s.endpoint_url, "https://siem.kumiro.example/ocsf"),
+    endpoint_url: endpointUrl,
+    r2_prefix: typeof s.r2_prefix === "string" ? s.r2_prefix : null,
     ip_pinned: s.ip_pinned !== false,
-    status: s.status === "paused" || s.status === "error" ? s.status : "active",
-    delivered_count: Math.max(0, asNumber(s.delivered_count, 0)),
-    last_flushed_at: typeof s.last_flushed_at === "string" ? s.last_flushed_at : null,
+    status,
+    delivered_count: cursorSeq,
+    cursor_seq: cursorSeq,
+    last_flushed_at: lastDeliveredAt,
+    last_delivered_at: lastDeliveredAt,
     created_at: asString(s.created_at, new Date().toISOString()),
   };
 }
 
 function normalizeWatchdogIncident(raw: unknown, roomId: string, idx: number): V10WatchdogIncident {
   const w = asRecord(raw);
-  const sev = asString(w.severity, "medium");
+  const faultKind = asString(w.incident_kind ?? w.fault_kind, "expired_lease");
+  const remediationAction = asString(w.resolution_action ?? w.remediation_action, "");
+  const targetId = asString(w.target_id, "").trim();
+  const details = asRecord(w.details);
+  const detailNote =
+    asString(details.summary, "").trim() ||
+    asString(details.reason, "").trim() ||
+    asString(details.message, "").trim();
+  const explicitSummary = asString(w.summary, "").trim();
+  const readableKind = faultKind.replaceAll("_", " ");
+  const derivedSummary = detailNote
+    ? targetId
+      ? `${readableKind} (${targetId}): ${detailNote}`
+      : `${readableKind}: ${detailNote}`
+    : targetId
+      ? `${readableKind} on ${targetId}`
+      : `${readableKind} detected`;
+  const sev = w.severity;
   const severity: V10WatchdogIncident["severity"] =
-    sev === "low" || sev === "high" || sev === "critical" ? sev : "medium";
+    sev === "low" || sev === "medium" || sev === "high" || sev === "critical"
+      ? sev
+      : faultKind === "dag_cycle"
+        ? "high"
+        : "medium";
+  const rawStatus = w.status;
+  const status: V10WatchdogIncident["status"] =
+    rawStatus === "open" ||
+    rawStatus === "remediated" ||
+    rawStatus === "resolved" ||
+    rawStatus === "healed" ||
+    rawStatus === "dry_run"
+      ? rawStatus
+      : w.dry_run === true
+        ? "dry_run"
+        : remediationAction.toLowerCase().includes("escalat")
+          ? "open"
+          : "resolved";
   return {
     id: asString(w.id, `wdg_${idx}`),
     room_id: asString(w.room_id, roomId),
-    fault_kind: asString(w.fault_kind, "expired_lease"),
+    fault_kind: faultKind,
+    incident_kind: faultKind,
+    ...(targetId ? { target_id: targetId } : {}),
     severity,
-    summary: asString(w.summary, "Watchdog anomaly detected"),
-    remediation_action: asString(w.remediation_action, "Lease fenced and stale token revoked"),
-    status: w.status === "remediated" || w.status === "dry_run" ? w.status : "open",
+    summary: explicitSummary || derivedSummary,
+    remediation_action: remediationAction,
+    resolution_action: remediationAction,
+    status,
     detected_at: asString(w.detected_at ?? w.created_at, new Date().toISOString()),
   };
 }
@@ -1039,11 +1185,25 @@ export async function verifyComplianceBundle(
   orgId: string,
   body: Record<string, unknown>,
 ): Promise<V10ComplianceVerifyResult> {
+  const hasInlinePayload =
+    typeof body.payload_json === "object" &&
+    body.payload_json !== null &&
+    !Array.isArray(body.payload_json);
+  const bundleId = typeof body.bundle_id === "string" ? body.bundle_id.trim() : "";
+  const requestBody: Record<string, unknown> =
+    bundleId && !hasInlinePayload
+      ? { bundle_id: bundleId }
+      : {
+          ...body,
+          ...(typeof (body.bundle_sig_b64 ?? body.ed25519_sig_b64) === "string"
+            ? { bundle_sig_b64: body.bundle_sig_b64 ?? body.ed25519_sig_b64 }
+            : {}),
+        };
   const raw = await requestJson<Record<string, unknown>>(
     orgPath(orgId, "/compliance/evidence-bundles/verify"),
     {
       method: "POST",
-      body,
+      body: requestBody,
       idempotencyKey: makeIdempotencyKey("v10_cmpv"),
     },
   );
@@ -1069,17 +1229,29 @@ export async function listSiemSinks(orgId: string): Promise<{ sinks: V10SiemSink
 
 export async function createSiemSink(
   orgId: string,
-  body: {
+  input: {
     name: string;
     provider: V10SiemProvider;
-    endpoint_url: string;
+    endpoint_url?: string | null;
+    r2_prefix?: string | null;
     auth_token?: string;
+    auth_secret?: string;
     ip_pinned?: boolean;
   },
 ): Promise<{ sink: V10SiemSink }> {
+  const authSecret = input.auth_secret ?? input.auth_token;
+  const payload: Record<string, unknown> = {
+    name: input.name,
+    provider: input.provider,
+    ...(input.provider === "r2_worm"
+      ? { ...(input.r2_prefix ? { r2_prefix: input.r2_prefix } : {}) }
+      : { ...(input.endpoint_url ? { endpoint_url: input.endpoint_url } : {}) }),
+    ...(authSecret !== undefined && authSecret !== "" ? { auth_secret: authSecret } : {}),
+    ...(input.ip_pinned !== undefined ? { ip_pinned: input.ip_pinned } : {}),
+  };
   const raw = await requestJson<Record<string, unknown>>(orgPath(orgId, "/enterprise/siem-sinks"), {
     method: "POST",
-    body,
+    body: payload,
     idempotencyKey: makeIdempotencyKey("v10_siem"),
   });
   return { sink: normalizeSiemSink(raw.sink ?? raw, orgId, 0) };
@@ -1095,7 +1267,7 @@ export async function deleteSiemSink(orgId: string, sinkId: string): Promise<voi
 export async function flushSiemSink(
   orgId: string,
   sinkId: string,
-): Promise<{ flushed: number; status: string }> {
+): Promise<{ flushed: number; status: string; cursor_seq?: number }> {
   const raw = await requestJson<Record<string, unknown>>(
     orgPath(orgId, `/enterprise/siem-sinks/${encodeURIComponent(sinkId)}/flush`),
     {
@@ -1105,8 +1277,11 @@ export async function flushSiemSink(
     },
   );
   return {
-    flushed: Math.max(0, asNumber(raw.flushed ?? raw.delivered_count, 0)),
+    flushed: Math.max(0, asNumber(raw.events_count ?? raw.flushed ?? raw.delivered_count, 0)),
     status: asString(raw.status, "flushed"),
+    ...(typeof raw.cursor_seq === "number" && Number.isFinite(raw.cursor_seq)
+      ? { cursor_seq: raw.cursor_seq }
+      : {}),
   };
 }
 
@@ -1337,15 +1512,21 @@ export const V10_PREVIEW_KG: {
       id: "kge_preview_01",
       from_node_id: "kgn_preview_03",
       to_node_id: "kgn_preview_01",
-      relation: "enforces",
+      relation: "enforces_adr",
+      src_node_id: "kgn_preview_03",
+      dst_node_id: "kgn_preview_01",
+      predicate: "enforces_adr",
     },
   ],
   conflicts: [
     {
       id: "kgc_preview_01",
       key_slug: "release-gate-threshold",
+      conflict_kind: "key_collision",
       node_a_id: "kgn_preview_03",
       node_b_id: "kgn_preview_04",
+      existing_node_id: "kgn_preview_03",
+      challenger_node_id: "kgn_preview_04",
       node_a_title: "Require >= 90 Rubric Score on Release PRs",
       node_b_title: "Legacy >= 80 Rubric Score Proposal",
       reason: "Two active room decisions assert conflicting rubric score thresholds (90 vs 80).",

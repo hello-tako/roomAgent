@@ -32,6 +32,10 @@ import {
 } from "../push-queue";
 import { DeliveryInProgress } from "../room-approvals";
 import { isUltraFlagEnabled } from "../ultra-flags";
+import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "../v10-time-travel-branching";
 import { isV7GatewayEnabled } from "../v7-flag";
 import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
 import { recordServerUsageMeters } from "../w7-metering-billing";
@@ -115,7 +119,30 @@ async function consumeDomain(message: Message<unknown>, env: EventBindings): Pro
   if (isV7GatewayEnabled(env)) {
     if (event.type === "task.completed" && event.room_id)
       await notifyRoom(env.DB, event.org_id, event.room_id, "completed", event.event_id);
-    await enqueueDomainPushJobs(env, event);
+    const eventRoomId =
+      typeof event.room_id === "string" && event.room_id.length > 0 ? event.room_id : null;
+    if (
+      eventRoomId &&
+      isUltraFlagEnabled(env, "V10_TIME_TRAVEL_BRANCHING_ENABLED") &&
+      (await isSpeculativeBranchRoom(env.DB, event.org_id, eventRoomId))
+    ) {
+      await recordSpeculativeShadowOutbound(env.DB, event.org_id, eventRoomId, {
+        connector: "domain_push",
+        action: event.type,
+        target: `${event.subject_type}:${event.subject_id}`,
+        actor_id: event.actor_id,
+        timestamp: event.occurred_at,
+        payload: {
+          event_id: event.event_id,
+          event_type: event.type,
+          subject_type: event.subject_type,
+          subject_id: event.subject_id,
+          payload: event.payload,
+        },
+      }).catch(() => {});
+    } else {
+      await enqueueDomainPushJobs(env, event);
+    }
   }
   if (isUltraFlagEnabled(env, "W7_METERING_V2_ENABLED")) {
     const isTaskDone = event.type === "task.completed";

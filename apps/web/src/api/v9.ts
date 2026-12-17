@@ -1,10 +1,7 @@
 import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
 
 export function isV9FeatureDisabledError(err: unknown): boolean {
-  return (
-    err instanceof ApiError &&
-    (err.status === 404 || err.code === "FEATURE_DISABLED" || err.code === "NOT_FOUND")
-  );
+  return err instanceof ApiError && err.code === "FEATURE_DISABLED";
 }
 
 function orgPath(orgId: string, suffix: string): string {
@@ -73,6 +70,7 @@ export interface WebAuthnStepUpPolicy {
 export interface WebAuthnRegisterOptionsResponse {
   challenge_id?: string;
   challenge: string;
+  user_id_b64url?: string;
   rp: { id?: string; name: string };
   user: { id: string; name: string; displayName: string };
   pubKeyCredParams?: Array<{ type: "public-key"; alg: number }>;
@@ -105,6 +103,13 @@ export function arrayBufferToBase64(buffer: ArrayBuffer | null | undefined): str
 
 export function arrayBufferToBase64Url(buffer: ArrayBuffer | null | undefined): string {
   return arrayBufferToBase64(buffer).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+function utf8ToBase64Url(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  return arrayBufferToBase64Url(
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  );
 }
 
 export function formatWebAuthnAlgorithm(rawAlg: unknown, rawAlgorithm?: unknown): string {
@@ -227,7 +232,32 @@ export async function requestWebAuthnRegisterOptions(
     opts.challenge_b64url,
     asString(raw.challenge_b64url, asString(opts.challenge, asString(raw.challenge, ""))),
   );
-  const userId = asString(user.id, asString(opts.user_id, asString(raw.user_id, "")));
+  const explicitUserIdB64Url = asString(
+    opts.user_id_b64url,
+    asString(raw.user_id_b64url, ""),
+  ).trim();
+  const rawUserId = asString(opts.user_id, asString(raw.user_id, asString(user.id, ""))).trim();
+  const userId = explicitUserIdB64Url || (rawUserId ? utf8ToBase64Url(rawUserId) : "");
+  const rawAuthSel = asRecord(
+    opts.authenticator_selection ??
+      raw.authenticator_selection ??
+      opts.authenticatorSelection ??
+      raw.authenticatorSelection,
+  );
+  const rawUv = rawAuthSel.user_verification ?? rawAuthSel.userVerification;
+  const userVerification: UserVerificationRequirement =
+    rawUv === "required" || rawUv === "preferred" || rawUv === "discouraged" ? rawUv : "required";
+  const rawRk = rawAuthSel.resident_key ?? rawAuthSel.residentKey;
+  const residentKey: ResidentKeyRequirement =
+    rawRk === "required" || rawRk === "preferred" || rawRk === "discouraged" ? rawRk : "preferred";
+  const rawAttach = rawAuthSel.authenticator_attachment ?? rawAuthSel.authenticatorAttachment;
+  const authenticatorSelection: AuthenticatorSelectionCriteria = {
+    userVerification,
+    residentKey,
+    ...(rawAttach === "platform" || rawAttach === "cross-platform"
+      ? { authenticatorAttachment: rawAttach }
+      : {}),
+  };
   const rawParams = Array.isArray(opts.pub_key_cred_params)
     ? opts.pub_key_cred_params
     : Array.isArray(raw.pub_key_cred_params)
@@ -256,6 +286,7 @@ export async function requestWebAuthnRegisterOptions(
   return {
     challenge_id: asString(raw.challenge_id, asString(opts.challenge_id, "")),
     challenge,
+    ...(explicitUserIdB64Url ? { user_id_b64url: explicitUserIdB64Url } : {}),
     rp: {
       ...(rpId ? { id: rpId } : {}),
       name: asString(rp.name, asString(opts.rp_name, "Kumiro")),
@@ -273,6 +304,7 @@ export async function requestWebAuthnRegisterOptions(
         ],
     excludeCredentials,
     timeout: asNumber(opts.timeout_ms ?? raw.timeout_ms ?? opts.timeout, 60_000),
+    authenticatorSelection,
     attestation:
       opts.attestation === "direct" ||
       opts.attestation === "indirect" ||
@@ -320,11 +352,16 @@ export async function registerBrowserPasskey(
   ) {
     throw new Error("WebAuthn navigator.credentials.create is not available in this browser.");
   }
+  const userIdBytes = options.user_id_b64url
+    ? base64UrlToUint8Array(options.user_id_b64url)
+    : options.user.id
+      ? base64UrlToUint8Array(options.user.id)
+      : new TextEncoder().encode("kumiro");
   const publicKey: PublicKeyCredentialCreationOptions = {
     challenge: base64UrlToUint8Array(options.challenge) as BufferSource,
     rp: options.rp,
     user: {
-      id: base64UrlToUint8Array(options.user.id || "a3VtaXJv") as BufferSource,
+      id: userIdBytes as BufferSource,
       name: options.user.name,
       displayName: options.user.displayName,
     },
@@ -341,6 +378,13 @@ export async function registerBrowserPasskey(
         }
       : {}),
     timeout: options.timeout ?? 60_000,
+    authenticatorSelection: {
+      userVerification: options.authenticatorSelection?.userVerification ?? "required",
+      residentKey: options.authenticatorSelection?.residentKey ?? "preferred",
+      ...(options.authenticatorSelection?.authenticatorAttachment
+        ? { authenticatorAttachment: options.authenticatorSelection.authenticatorAttachment }
+        : {}),
+    },
     attestation: options.attestation ?? "none",
   };
 
@@ -360,10 +404,13 @@ export async function registerBrowserPasskey(
   const coseAlg =
     typeof response.getPublicKeyAlgorithm === "function" ? response.getPublicKeyAlgorithm() : -7;
 
+  const credentialId = created.id || arrayBufferToBase64Url(created.rawId);
+
   return verifyWebAuthnRegistration(orgId, {
     label,
     ...(options.challenge_id ? { challenge_id: options.challenge_id } : {}),
-    credential_id_b64url: created.id || arrayBufferToBase64Url(created.rawId),
+    credential_id: credentialId,
+    credential_id_b64url: credentialId,
     client_data_json_b64url: arrayBufferToBase64Url(response.clientDataJSON),
     attestation_object_b64url: arrayBufferToBase64Url(response.attestationObject),
     ...(authDataBuffer
@@ -385,8 +432,8 @@ export async function registerBrowserPasskey(
 // ---------------------------------------------------------------------------
 
 export type AbacEffect = "FORBID" | "ESCALATE_HITL" | "PERMIT";
-export type AbacEnforcementMode = "SHADOW_ENFORCE" | "ENFORCE";
-export type AbacTier = "platform" | "org" | "department" | "room";
+export type AbacEnforcementMode = "SHADOW_ENFORCE" | "ENFORCE" | "DISABLED";
+export type AbacTier = "platform" | "org" | "department" | "room" | "agent";
 export type DataClassification = "public" | "internal" | "confidential" | "restricted";
 
 export interface AbacPolicyRule {
@@ -402,6 +449,7 @@ export interface AbacPolicyRule {
 }
 
 export interface AgentCapabilitySandbox {
+  employee_id?: string;
   max_data_classification: DataClassification;
   allowed_mcp_tools: string[];
   allowed_repo_path_globs: string[];
@@ -447,10 +495,17 @@ export async function listAbacPolicies(orgId: string): Promise<AbacPoliciesSnaps
         ? r.effect
         : "ESCALATE_HITL";
     const mode: AbacEnforcementMode =
-      r.enforcement_mode === "ENFORCE" ? "ENFORCE" : "SHADOW_ENFORCE";
+      r.enforcement_mode === "ENFORCE" || r.enforcement_mode === "DISABLED"
+        ? r.enforcement_mode
+        : "SHADOW_ENFORCE";
+    const rawTier = r.tier ?? r.scope_tier;
     const tier: AbacTier =
-      r.tier === "platform" || r.tier === "org" || r.tier === "department" || r.tier === "room"
-        ? r.tier
+      rawTier === "platform" ||
+      rawTier === "org" ||
+      rawTier === "department" ||
+      rawTier === "room" ||
+      rawTier === "agent"
+        ? rawTier
         : "org";
     return {
       id: asString(r.id, `pol_${idx}`),
@@ -475,18 +530,15 @@ export async function listAbacPolicies(orgId: string): Promise<AbacPoliciesSnaps
       maxClass === "restricted"
         ? maxClass
         : DEFAULT_SANDBOX.max_data_classification,
-    allowed_mcp_tools:
-      asStringArray(sb.allowed_mcp_tools).length > 0
-        ? asStringArray(sb.allowed_mcp_tools)
-        : DEFAULT_SANDBOX.allowed_mcp_tools,
-    allowed_repo_path_globs:
-      asStringArray(sb.allowed_repo_path_globs).length > 0
-        ? asStringArray(sb.allowed_repo_path_globs)
-        : DEFAULT_SANDBOX.allowed_repo_path_globs,
-    egress_domain_allowlist:
-      asStringArray(sb.egress_domain_allowlist).length > 0
-        ? asStringArray(sb.egress_domain_allowlist)
-        : DEFAULT_SANDBOX.egress_domain_allowlist,
+    allowed_mcp_tools: Array.isArray(sb.allowed_mcp_tools)
+      ? asStringArray(sb.allowed_mcp_tools)
+      : DEFAULT_SANDBOX.allowed_mcp_tools,
+    allowed_repo_path_globs: Array.isArray(sb.allowed_repo_path_globs)
+      ? asStringArray(sb.allowed_repo_path_globs)
+      : DEFAULT_SANDBOX.allowed_repo_path_globs,
+    egress_domain_allowlist: Array.isArray(sb.egress_domain_allowlist)
+      ? asStringArray(sb.egress_domain_allowlist)
+      : DEFAULT_SANDBOX.egress_domain_allowlist,
     max_spend_microcents_per_turn: asNumber(
       sb.max_spend_microcents_per_turn,
       DEFAULT_SANDBOX.max_spend_microcents_per_turn,
@@ -498,7 +550,12 @@ export async function listAbacPolicies(orgId: string): Promise<AbacPoliciesSnaps
 
 export async function createAbacPolicy(
   orgId: string,
-  input: Omit<AbacPolicyRule, "id" | "updated_at"> & { sandbox?: AgentCapabilitySandbox },
+  input: Omit<AbacPolicyRule, "id" | "updated_at"> & {
+    department_id?: string;
+    room_id?: string;
+    employee_id?: string;
+    sandbox?: AgentCapabilitySandbox;
+  },
 ): Promise<AbacPolicyRule> {
   const raw = await requestJson<Record<string, unknown>>(orgPath(orgId, "/policies"), {
     method: "POST",
@@ -545,18 +602,15 @@ export async function updateAbacSandbox(
       maxClass === "restricted"
         ? maxClass
         : sandbox.max_data_classification,
-    allowed_mcp_tools:
-      asStringArray(sb.allowed_mcp_tools).length > 0
-        ? asStringArray(sb.allowed_mcp_tools)
-        : sandbox.allowed_mcp_tools,
-    allowed_repo_path_globs:
-      asStringArray(sb.allowed_repo_path_globs).length > 0
-        ? asStringArray(sb.allowed_repo_path_globs)
-        : sandbox.allowed_repo_path_globs,
-    egress_domain_allowlist:
-      asStringArray(sb.egress_domain_allowlist).length > 0
-        ? asStringArray(sb.egress_domain_allowlist)
-        : sandbox.egress_domain_allowlist,
+    allowed_mcp_tools: Array.isArray(sb.allowed_mcp_tools)
+      ? asStringArray(sb.allowed_mcp_tools)
+      : sandbox.allowed_mcp_tools,
+    allowed_repo_path_globs: Array.isArray(sb.allowed_repo_path_globs)
+      ? asStringArray(sb.allowed_repo_path_globs)
+      : sandbox.allowed_repo_path_globs,
+    egress_domain_allowlist: Array.isArray(sb.egress_domain_allowlist)
+      ? asStringArray(sb.egress_domain_allowlist)
+      : sandbox.egress_domain_allowlist,
     max_spend_microcents_per_turn: asNumber(
       sb.max_spend_microcents_per_turn,
       sandbox.max_spend_microcents_per_turn,
@@ -577,7 +631,14 @@ export async function simulateAbacPolicies(
     body: {
       sample_size: input.sample_size ?? 10_000,
       ...(input.draft_rule ? { draft_rule: input.draft_rule } : {}),
-      ...(input.sandbox ? { sandbox: input.sandbox } : {}),
+      draft_sandboxes: input.sandbox
+        ? [
+            {
+              ...input.sandbox,
+              employee_id: input.sandbox.employee_id?.trim() || "emp_org_default",
+            },
+          ]
+        : undefined,
     },
     idempotencyKey: makeIdempotencyKey("abac_sim"),
   });
@@ -629,10 +690,12 @@ export interface FinOpsDepartmentBudget {
 export interface CircuitBreakerTrip {
   trip_id: string;
   agent_name: string;
+  employee_id?: string | null;
   room_name: string;
+  room_id?: string;
   trigger_kind: "ewma_spike" | "six_turn_loop";
-  ewma_ratio: number;
-  loop_turns: number;
+  ewma_ratio: number | null;
+  loop_turns: number | null;
   status: "tripped" | "reset";
   tripped_at: string;
 }
@@ -642,8 +705,8 @@ export interface KmsEnvelopeStatus {
   envelope_prefix: string;
   key_version: number;
   rotation_interval_days: number;
-  last_rotated_at: string;
-  next_rotation_due_at: string;
+  last_rotated_at: string | null;
+  next_rotation_due_at: string | null;
   wrapped_records_count: number;
 }
 
@@ -703,13 +766,33 @@ export async function getFinOpsSummary(orgId: string): Promise<FinOpsSummarySnap
 
   const circuit_breakers: CircuitBreakerTrip[] = tripsRaw.map((item, idx) => {
     const t = asRecord(item);
+    const details = asRecord(t.details);
+    const employeeId = typeof t.employee_id === "string" && t.employee_id ? t.employee_id : null;
+    const roomId = typeof t.room_id === "string" ? t.room_id : "";
+    const ewmaRatio =
+      typeof t.ewma_ratio === "number" && Number.isFinite(t.ewma_ratio)
+        ? t.ewma_ratio
+        : typeof details.ewma_ratio === "number" && Number.isFinite(details.ewma_ratio)
+          ? details.ewma_ratio
+          : null;
+    const loopTurns =
+      typeof t.loop_turns === "number" && Number.isFinite(t.loop_turns)
+        ? t.loop_turns
+        : typeof details.loop_turns === "number" && Number.isFinite(details.loop_turns)
+          ? details.loop_turns
+          : null;
     return {
       trip_id: asString(t.trip_id, asString(t.id, `trip_${idx}`)),
-      agent_name: asString(t.agent_name, "Agent"),
-      room_name: asString(t.room_name, "release-control"),
-      trigger_kind: t.trigger_kind === "six_turn_loop" ? "six_turn_loop" : "ewma_spike",
-      ewma_ratio: asNumber(t.ewma_ratio, 3.4),
-      loop_turns: asNumber(t.loop_turns, 6),
+      agent_name: asString(t.agent_name, "").trim() || employeeId || "",
+      employee_id: employeeId,
+      room_name: asString(t.room_name, "").trim() || roomId,
+      room_id: roomId,
+      trigger_kind:
+        t.trigger_kind === "six_turn_loop" || t.trip_reason === "a2a_ping_pong_6turn"
+          ? "six_turn_loop"
+          : "ewma_spike",
+      ewma_ratio: ewmaRatio,
+      loop_turns: loopTurns,
       status: t.status === "reset" ? "reset" : "tripped",
       tripped_at: asString(t.tripped_at, new Date().toISOString()),
     };
@@ -732,11 +815,12 @@ export async function getFinOpsSummary(orgId: string): Promise<FinOpsSummarySnap
     kms: {
       key_id: asString(kmsRaw.key_id, "dek_v2_primary"),
       envelope_prefix: asString(kmsRaw.envelope_prefix, "enc:v2:"),
-      key_version: Math.max(1, asNumber(kmsRaw.key_version, 2)),
+      key_version: Math.max(1, asNumber(kmsRaw.key_version, 1)),
       rotation_interval_days: asNumber(kmsRaw.rotation_interval_days, 90),
-      last_rotated_at: asString(kmsRaw.last_rotated_at, "2026-11-01T00:00:00.000Z"),
-      next_rotation_due_at: asString(kmsRaw.next_rotation_due_at, "2027-01-30T00:00:00.000Z"),
-      wrapped_records_count: asNumber(kmsRaw.wrapped_records_count, 1482),
+      last_rotated_at: typeof kmsRaw.last_rotated_at === "string" ? kmsRaw.last_rotated_at : null,
+      next_rotation_due_at:
+        typeof kmsRaw.next_rotation_due_at === "string" ? kmsRaw.next_rotation_due_at : null,
+      wrapped_records_count: asNumber(kmsRaw.wrapped_records_count, 0),
     },
   };
 }
@@ -771,9 +855,10 @@ export async function rotateOrgKmsKey(orgId: string): Promise<KmsEnvelopeStatus>
     envelope_prefix: asString(k.envelope_prefix, "enc:v2:"),
     key_version: Math.max(1, asNumber(k.key_version, 3)),
     rotation_interval_days: asNumber(k.rotation_interval_days, 90),
-    last_rotated_at: asString(k.last_rotated_at, new Date().toISOString()),
-    next_rotation_due_at: asString(k.next_rotation_due_at, "2027-03-17T00:00:00.000Z"),
-    wrapped_records_count: asNumber(k.wrapped_records_count, 1482),
+    last_rotated_at: typeof k.last_rotated_at === "string" ? k.last_rotated_at : null,
+    next_rotation_due_at:
+      typeof k.next_rotation_due_at === "string" ? k.next_rotation_due_at : null,
+    wrapped_records_count: asNumber(k.wrapped_records_count, 0),
   };
 }
 
@@ -997,14 +1082,18 @@ export async function searchRoomMemory(
   const items = Array.isArray(raw.notes) ? raw.notes : Array.isArray(raw.items) ? raw.items : [];
   const notes: RoomMemorySearchNote[] = items.map((item, idx) => {
     const n = asRecord(item);
+    const kind = asString(n.kind, "fact");
+    const body = asString(n.value, asString(n.content, asString(n.body, "")));
+    const explicitTitle = asString(n.title, "").trim();
+    const derivedTitle = body.trim() ? `[${kind}] ${body.trim().slice(0, 48)}` : "";
     return {
       id: asString(n.id, `mem_${idx}`),
       key: asString(n.key, asString(n.slug, `note_${idx}`)),
-      title: asString(n.title, ""),
-      value: asString(n.value, asString(n.content, asString(n.body, ""))),
-      kind: asString(n.kind, "fact"),
+      title: explicitTitle || derivedTitle,
+      value: body,
+      kind,
       tags: asStringArray(n.tags),
-      updated_at: asString(n.updated_at, ""),
+      updated_at: asString(n.updated_at, asString(n.created_at, "")),
     };
   });
   return { notes, count: asNumber(raw.count, notes.length) };

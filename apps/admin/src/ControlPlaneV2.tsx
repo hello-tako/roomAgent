@@ -58,10 +58,10 @@ export interface DlqEntryItem {
 
 export interface NoisyNeighborItem {
   org_id: string;
-  rpm: number;
-  do_busy_count: number;
-  error_rate_pct: number;
-  queue_share_pct: number;
+  rpm: number | null;
+  do_busy_count: number | null;
+  error_rate_pct: number | null;
+  queue_share_pct: number | null;
   throttled: boolean;
   throttle_rpm_cap: number | null;
 }
@@ -99,8 +99,15 @@ type LoadState<T> =
 
 type NoticeBanner = { tone: "ok" | "error"; text: string } | null;
 
+const MAX_DLQ_BATCH = 25;
+const BREAK_GLASS_MIN_JUSTIFICATION = 12;
+
 function num(v: unknown, fallback = 0): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function optNum(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
 function listRows(root: Row, keys: string[]): Row[] {
@@ -155,17 +162,14 @@ export function normalizeDlqEntries(raw: unknown): DlqEntryItem[] {
 
 export function normalizeNoisyNeighbors(raw: unknown): NoisyNeighborItem[] {
   const root = isRow(raw) ? raw : {};
-  return listRows(root, ["tenants", "items", "neighbors"]).map((r, idx) => ({
+  return listRows(root, ["tenants", "top_tenants", "items", "neighbors"]).map((r, idx) => ({
     org_id: str(r, "org_id") || str(r, "id") || `org_${idx}`,
-    rpm: num(r.rpm, 0),
-    do_busy_count: num(r.do_busy_count, 0),
-    error_rate_pct: num(r.error_rate_pct, 0),
-    queue_share_pct: num(r.queue_share_pct, 0),
+    rpm: optNum(r.rpm),
+    do_busy_count: optNum(r.do_busy_count),
+    error_rate_pct: optNum(r.error_rate_pct),
+    queue_share_pct: optNum(r.queue_share_pct),
     throttled: bool(r.throttled) ?? false,
-    throttle_rpm_cap:
-      typeof r.throttle_rpm_cap === "number" && Number.isFinite(r.throttle_rpm_cap)
-        ? r.throttle_rpm_cap
-        : null,
+    throttle_rpm_cap: optNum(r.throttle_rpm_cap),
   }));
 }
 
@@ -222,7 +226,7 @@ function classifyError(err: unknown, revoke?: () => void): "disabled" | "denied"
       revoke?.();
       return "denied";
     }
-    if (err.status === 404 || err.code === "FEATURE_DISABLED") {
+    if (err.code === "FEATURE_DISABLED") {
       return "disabled";
     }
   }
@@ -231,8 +235,11 @@ function classifyError(err: unknown, revoke?: () => void): "disabled" | "denied"
 
 function describeMutationError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
-    if (err.status === 404 || err.code === "FEATURE_DISABLED") {
+    if (err.code === "FEATURE_DISABLED") {
       return "Not enabled on this workspace (V9_DPOP_MERKLE_ADMIN2_ENABLED=0).";
+    }
+    if (err.status === 404 && err.code === "NOT_FOUND") {
+      return err.serverMessage ?? "Organization was not found.";
     }
     if (err.serverMessage) return err.serverMessage;
   }
@@ -285,10 +292,9 @@ export function ControlPlaneV2({
     kind: "loading",
   });
 
-  // 2. DLQ Inspector & Throttled Bulk Replay
+  // 2. DLQ Inspector & Bulk Replay
   const [dlqState, setDlqState] = useState<LoadState<DlqEntryItem[]>>({ kind: "loading" });
   const [selectedDlqIds, setSelectedDlqIds] = useState<string[]>([]);
-  const [replayRate, setReplayRate] = useState("10");
 
   // 3. Noisy-Neighbor Leaderboard & Surgical Throttle
   const [noisyState, setNoisyState] = useState<LoadState<NoisyNeighborItem[]>>({ kind: "loading" });
@@ -388,22 +394,40 @@ export function ControlPlaneV2({
     bgState.kind === "disabled";
 
   const handleBulkReplay = async () => {
-    if (selectedDlqIds.length === 0 || busyKey) return;
+    const batchIds = selectedDlqIds.slice(0, MAX_DLQ_BATCH);
+    if (batchIds.length === 0 || busyKey) return;
     setBusyKey("dlq_replay");
     setNotice(null);
     try {
-      await client.change(
+      const rawRes = await client.change(
         "v2/dlq/replay-batch",
-        {
-          item_ids: selectedDlqIds,
-          max_per_second: Math.max(1, Number(replayRate) || 10),
-        },
+        { item_ids: batchIds },
         crypto.randomUUID(),
       );
       if (!mountedRef.current) return;
+      const resObj = isRow(rawRes) ? rawRes : {};
+      const replayedCount =
+        typeof resObj.replayed_count === "number"
+          ? resObj.replayed_count
+          : typeof resObj.replayed === "number"
+            ? resObj.replayed
+            : Array.isArray(resObj.replayed_ids)
+              ? resObj.replayed_ids.length
+              : batchIds.length;
+      const skippedCount = Array.isArray(resObj.skipped)
+        ? resObj.skipped.length
+        : typeof resObj.skipped_count === "number"
+          ? resObj.skipped_count
+          : 0;
+      const failedCount =
+        typeof resObj.failed_count === "number"
+          ? resObj.failed_count
+          : typeof resObj.failed === "number"
+            ? resObj.failed
+            : skippedCount;
       setNotice({
-        tone: "ok",
-        text: `Queued throttled replay for ${selectedDlqIds.length} DLQ item(s) at ${Math.max(1, Number(replayRate) || 10)}/sec.`,
+        tone: failedCount > 0 && replayedCount === 0 ? "error" : "ok",
+        text: `DLQ batch replay complete: ${replayedCount} replayed, ${failedCount} failed (of ${batchIds.length} requested).`,
       });
       await loadAll({ silent: true });
     } catch (err) {
@@ -411,7 +435,7 @@ export function ControlPlaneV2({
       else if (mountedRef.current) {
         setNotice({
           tone: "error",
-          text: describeMutationError(err, "Could not dispatch throttled DLQ bulk replay."),
+          text: describeMutationError(err, "Could not dispatch DLQ bulk replay."),
         });
       }
     } finally {
@@ -473,9 +497,11 @@ export function ControlPlaneV2({
         setMerkleState({
           kind: "error",
           message:
-            err instanceof ApiError && err.serverMessage
-              ? err.serverMessage
-              : "Could not verify RFC 9162 Merkle audit chain.",
+            err instanceof ApiError && err.status === 404 && err.code === "NOT_FOUND"
+              ? (err.serverMessage ?? "Organization was not found.")
+              : err instanceof ApiError && err.serverMessage
+                ? err.serverMessage
+                : "Could not verify RFC 9162 Merkle audit chain.",
         });
       }
     } finally {
@@ -485,7 +511,13 @@ export function ControlPlaneV2({
 
   const handleRequestBreakGlass = async (e: FormEvent) => {
     e.preventDefault();
-    if (!bgOrgId.trim() || !bgJustification.trim() || busyKey) return;
+    if (
+      !bgOrgId.trim() ||
+      bgJustification.trim().length < BREAK_GLASS_MIN_JUSTIFICATION ||
+      busyKey
+    ) {
+      return;
+    }
     setBusyKey("bg_request");
     setNotice(null);
     try {
@@ -537,11 +569,15 @@ export function ControlPlaneV2({
       });
       await loadAll({ silent: true });
     } catch (err) {
-      if (err instanceof ApiError && err.denied) revoke?.();
-      else if (mountedRef.current) {
+      if (err instanceof ApiError && err.denied && err.code !== "DUAL_CONTROL_VIOLATION") {
+        revoke?.();
+      } else if (mountedRef.current) {
         setNotice({
           tone: "error",
-          text: describeMutationError(err, "Could not countersign Break-Glass request."),
+          text:
+            err instanceof ApiError && err.code === "DUAL_CONTROL_VIOLATION"
+              ? (err.serverMessage ?? err.message)
+              : describeMutationError(err, "Could not countersign Break-Glass request."),
         });
       }
     } finally {
@@ -761,7 +797,7 @@ export function ControlPlaneV2({
           <div className="panelHead">
             <div>
               <p className="eyebrow">PANEL 2 · DEAD-LETTER QUEUE RECOVERY</p>
-              <h2 id="v2-dlq-heading">DLQ Inspector &amp; Throttled Bulk Replay</h2>
+              <h2 id="v2-dlq-heading">DLQ Inspector &amp; Bulk Replay</h2>
             </div>
             {dlqState.kind === "ready" ? (
               <span className="softpill">{dlqState.data.length} queued</span>
@@ -793,17 +829,10 @@ export function ControlPlaneV2({
           {dlqState.kind === "ready" && (
             <>
               <div className="filters">
-                <label>
-                  Max Replay Rate (msg/sec)
-                  <input
-                    type="number"
-                    min={1}
-                    max={250}
-                    aria-label="Max replay rate per second"
-                    value={replayRate}
-                    onChange={(e) => setReplayRate(e.target.value)}
-                  />
-                </label>
+                <span className="softpill">
+                  Inline batch (max {MAX_DLQ_BATCH}) · {selectedDlqIds.length}/{MAX_DLQ_BATCH}{" "}
+                  selected
+                </span>
                 <button
                   type="button"
                   className="primary"
@@ -812,7 +841,7 @@ export function ControlPlaneV2({
                   onClick={() => void handleBulkReplay()}
                 >
                   <Play size={14} />
-                  Throttled Bulk Replay ({selectedDlqIds.length})
+                  Replay Selected ({selectedDlqIds.length})
                 </button>
               </div>
 
@@ -850,10 +879,13 @@ export function ControlPlaneV2({
                                 type="checkbox"
                                 aria-label={`Select DLQ item ${entry.id}`}
                                 checked={checked}
+                                disabled={!checked && selectedDlqIds.length >= MAX_DLQ_BATCH}
                                 onChange={(e) =>
                                   setSelectedDlqIds((prev) =>
                                     e.target.checked
-                                      ? [...prev, entry.id]
+                                      ? prev.includes(entry.id) || prev.length >= MAX_DLQ_BATCH
+                                        ? prev.slice(0, MAX_DLQ_BATCH)
+                                        : [...prev, entry.id]
                                       : prev.filter((id) => id !== entry.id),
                                   )
                                 }
@@ -964,7 +996,7 @@ export function ControlPlaneV2({
                     <thead>
                       <tr>
                         <th scope="col">Tenant Org ID</th>
-                        <th scope="col">RPM</th>
+                        <th scope="col">24h Avg RPM</th>
                         <th scope="col">DO Busy</th>
                         <th scope="col">Error %</th>
                         <th scope="col">Queue Share</th>
@@ -980,10 +1012,18 @@ export function ControlPlaneV2({
                               {tenant.org_id}
                             </code>
                           </td>
-                          <td className="v2Num">{tenant.rpm.toLocaleString("en-US")}</td>
-                          <td className="v2Num">{tenant.do_busy_count}</td>
-                          <td className="v2Num">{tenant.error_rate_pct}%</td>
-                          <td className="v2Num">{tenant.queue_share_pct}%</td>
+                          <td className="v2Num">
+                            {tenant.rpm !== null ? tenant.rpm.toLocaleString("en-US") : "—"}
+                          </td>
+                          <td className="v2Num">
+                            {tenant.do_busy_count !== null ? tenant.do_busy_count : "—"}
+                          </td>
+                          <td className="v2Num">
+                            {tenant.error_rate_pct !== null ? `${tenant.error_rate_pct}%` : "—"}
+                          </td>
+                          <td className="v2Num">
+                            {tenant.queue_share_pct !== null ? `${tenant.queue_share_pct}%` : "—"}
+                          </td>
                           <td>
                             <StatusPill
                               tone={tenant.throttled ? "warn" : "ok"}
@@ -1149,12 +1189,13 @@ export function ControlPlaneV2({
               </select>
             </label>
             <label>
-              Incident Justification
+              Incident Justification (min {BREAK_GLASS_MIN_JUSTIFICATION} chars)
               <input
                 aria-label="Break-Glass justification"
                 value={bgJustification}
                 onChange={(e) => setBgJustification(e.target.value)}
-                placeholder="SEV-1 ticket & customer consent ref"
+                placeholder="SEV-1 ticket & customer consent ref (min 12 chars)"
+                minLength={BREAK_GLASS_MIN_JUSTIFICATION}
                 maxLength={240}
               />
             </label>
@@ -1162,7 +1203,11 @@ export function ControlPlaneV2({
               type="submit"
               className="primary"
               data-testid="breakglass-request-btn"
-              disabled={busyKey !== null || !bgOrgId.trim() || !bgJustification.trim()}
+              disabled={
+                busyKey !== null ||
+                !bgOrgId.trim() ||
+                bgJustification.trim().length < BREAK_GLASS_MIN_JUSTIFICATION
+              }
             >
               <KeyRound size={15} />
               Request Break-Glass (15m TTL)

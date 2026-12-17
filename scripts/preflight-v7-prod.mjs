@@ -8,6 +8,8 @@
  *   node scripts/preflight-v7-prod.mjs [--config apps/api/wrangler.kumiro.jsonc] [--db kumiro-prod-db] [--local]
  */
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import process from "node:process";
 
 const args = process.argv.slice(2);
@@ -16,7 +18,12 @@ function flagValue(name, fallback) {
   return idx !== -1 && args[idx + 1] ? args[idx + 1] : fallback;
 }
 
-const config = flagValue("--config", "apps/api/wrangler.kumiro.jsonc");
+const rawConfig = flagValue("--config", "apps/api/wrangler.kumiro.jsonc");
+const config = existsSync(resolve(rawConfig))
+  ? resolve(rawConfig)
+  : existsSync(resolve("apps/api", rawConfig))
+    ? resolve("apps/api", rawConfig)
+    : rawConfig;
 const dbName = flagValue("--db", "kumiro-prod-db");
 const isLocal = args.includes("--local");
 

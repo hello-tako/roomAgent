@@ -66,9 +66,9 @@ node --test scripts/test-backup-d1-fts5.mjs
 
 Expected results:
 
-- `d1_preflight.py manifest`: `{"manifest": "deploy/d1/migrations.manifest.json", "result": "PASS"}` (SHA-256 verified for all 114 files `0001..0114`).
+- `d1_preflight.py manifest`: `{"manifest": "deploy/d1/migrations.manifest.json", "result": "PASS"}` (SHA-256 verified for all 130 files `0001..0130`).
 - `d1_preflight.py config`: `"result": "PASS"` (`DO_CLASSES_VALIDATED_LOCALLY`, `DO_BINDINGS_VALIDATED_LOCALLY`, `STAGING_CONFIG_ISOLATED`).
-- `d1_preflight.py plan`: `"result": "PASS"` (contiguous `0001..0114` sequence, zero duplicates or order mismatches).
+- `d1_preflight.py plan`: `"result": "PASS"` (contiguous `0001..0130` sequence, zero duplicates or order mismatches).
 
 ### 2.2. Capture D1 Time Travel Bookmark
 
@@ -77,14 +77,14 @@ Record the pre-migration production bookmark before executing any DDL/DML:
 ```bash
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
   wrangler d1 time-travel info kumiro-prod-db \
-  --config apps/api/wrangler.kumiro.jsonc
+  --config wrangler.kumiro.jsonc
 ```
 
 Save the returned bookmark string outside the git working tree as `BOOKMARK_PRE_ULTRA`.
 
-### 2.3. FTS5-Safe Remote D1 Export, Sanitization & Integrity Check
+### 2.3. FTS5-Safe Remote D1 Export, Sanitization & Backup Verification
 
-Migration `0041_room_board.sql` defines the FTS5 virtual table `room_notes_fts` indexing `room_memory.body` (maintained by triggers `room_notes_insert`, `room_notes_update`, `room_notes_remove`) and its 5 SQLite shadow tables (`room_notes_fts_config`, `room_notes_fts_content`, `room_notes_fts_data`, `room_notes_fts_docsize`, `room_notes_fts_idx`).
+Migration `0041_room_board.sql` defines the FTS5 virtual table `room_notes_fts` indexing `room_memory.body` (maintained by triggers `room_notes_insert`, `room_notes_update`, `room_notes_remove`) and its 5 SQLite shadow tables (`room_notes_fts_config`, `room_notes_fts_content`, `room_notes_fts_data`, `room_notes_fts_docsize`, `room_notes_fts_idx`). On a pre-`0041` database (for example, `0029`), `room_notes_fts` does not exist yet: `sanitize` still produces a clean dump of regular tables, and the `room_notes_fts` `'integrity-check'` runs **strictly post-migration** in Section 3.3.
 
 1. Export remote production D1 to a private local backup directory **outside** the repository:
 
@@ -93,7 +93,7 @@ Migration `0041_room_board.sql` defines the FTS5 virtual table `room_notes_fts` 
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
      wrangler d1 export kumiro-prod-db \
      --remote \
-     --config apps/api/wrangler.kumiro.jsonc \
+     --config wrangler.kumiro.jsonc \
      --output /tmp/kumiro-prod-backup/raw-prod.sql
    ```
 
@@ -121,16 +121,16 @@ Migration `0041_room_board.sql` defines the FTS5 virtual table `room_notes_fts` 
    node scripts/backup-d1-fts5.mjs verify --in /tmp/kumiro-prod-backup/bundle
    ```
 
-   `restore` automatically verifies `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `INSERT INTO "room_notes_fts"("room_notes_fts") VALUES('integrity-check')`, and per-table row counts.
+   `restore` automatically verifies `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, integrity checks for any FTS5 virtual tables present in the dump (once `0041_room_board.sql` is applied), and per-table row counts.
 
-4. Verify live `room_notes_fts` integrity against `room_memory` on `kumiro-prod-db` (aggregate count only, zero PII):
+4. Record the pre-migration active-notes baseline from `room_memory` on `kumiro-prod-db` (aggregate count only, zero PII). Do **not** run `room_notes_fts` `'integrity-check'` before migrating from `0029`, because `room_notes_fts` is created in `0041_room_board.sql`; run it strictly post-migration in Section 3.3:
 
    ```bash
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
      wrangler d1 execute kumiro-prod-db \
      --remote \
-     --config apps/api/wrangler.kumiro.jsonc \
-     --command "SELECT COUNT(*) AS active_notes FROM room_memory WHERE superseded_by IS NULL; INSERT INTO room_notes_fts(room_notes_fts) VALUES('integrity-check');"
+     --config wrangler.kumiro.jsonc \
+     --command "SELECT COUNT(*) AS active_notes FROM room_memory WHERE superseded_by IS NULL;"
    ```
 
 ### 2.4. R2 Artifact Bucket Snapshot (`kumiro-prod-artifacts`)
@@ -142,34 +142,36 @@ Before applying W3–W8 artifact/media schema or enabling artifact routes:
 
 ---
 
-## 3. Sequential D1 Migrations (`0030..0114`)
+## 3. Sequential D1 Migrations (`0030..0130`)
 
-### 3.1. Exact Migration Range Breakdown (85 Migrations)
+### 3.1. Exact Migration Range Breakdown (101 Pending Migrations / 130 Total)
 
-Base schema `0001..0029` remains untouched. Migrations `0030..0114` apply sequentially in ledger order:
+Base schema `0001..0029` (29 migrations) remains untouched. Migrations `0030..0130` (101 pending / 130 total) apply sequentially in ledger order:
 
-| Range        | Phase / Wave                     | Key Scope & Operational Notes                                                                                                                                                                               |
-| :----------- | :------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0030..0039` | V7 Pre-Ultra & G1–G3 Gates       | `0030_core_integrity_and_indexes.sql`..`0039_g3_dlq_kind_and_sweep_index.sql` (`0030`+`0034` V6-compat `artifact_github_state`, `0032` `human_session_member_guard`, G1–G3 delivery/push/runner/bridges)    |
-| `0040..0049` | V7 Core Runtime & Room Artifacts | `0040_runner_sweep.sql` (intentional index guard) .. `0049_task_dependency_state.sql` (`0041` `room_board` + `room_notes_fts`, approvals, budget, lifecycle, notifications, restore, task DAG state)        |
-| `0050..0059` | Wave W1 — Governance & Security  | `0050_w1_observability_metrics.sql`..`0059_w1_reserved_slot.sql` (telemetry, alert webhooks, rate limits, immutable audit hash-chain + triggers, privacy retention/exports, TOTP/cookies, backup manifests) |
-| `0060..0069` | Wave W2 — Runtime & Cost Guards  | `0060_w2_agent_directory.sql`..`0069_w2_reserved_slot.sql` (agent directory, MCP subscriptions/elicitations, `room_memory` tags/milestones, DAG plans, cost guards, risky approvals, schedules, sandbox)    |
-| `0070..0079` | Wave W3 — Collab & Artifacts     | `0070_w3_collab_documents.sql`..`0079_w3_reserved_slot.sql` (CRDT docs/cursors, snapshots, rich artifacts, artifact reviews/comments, message threads, external read-only shares, indexes)                  |
-| `0080..0089` | Wave W4 — Industry Packs         | `0080_w4_pack_installations.sql`..`0089_w4_reserved_slot.sql` (pack installs/step runs, Creator, Commerce, Research, Support, Agency + `hub_room_id`, Education, custom manifests, indexes)                 |
-| `0090..0099` | Wave W5 — Connectors & Market    | `0090_w5_chat_connectors.sql`..`0099_w5_reserved_slot.sql` (chat connectors/events, tool connectors/sync deliveries, public API webhooks, marketplace listings/reviews/installs, indexes)                   |
-| `0100..0109` | Wave W7 — Commercial & Ent.      | `0100_w7_usage_metering.sql`..`0109_w7_reserved_slot.sql` (usage meters/overage ledger, Dodo billing v2/invoices/webhooks, 5-role RBAC/transfers, SSO/SCIM/leads, residency, admin ops, funnel, referrals)  |
-| `0110..0114` | Wave W8 — Status, Log & Indexes  | `0110_w8_public_status_components.sql`, `0111_w8_changelog_entries.sql`, `0112_w8_system_email_outbox.sql`, `0113_w8_indexes.sql`, `0114_w8_cross_wave_indexes.sql`                                         |
+| Range        | Phase / Wave                     | Key Scope & Operational Notes                                                                                                                                                                                                                                                                    |
+| :----------- | :------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0030..0039` | V7 Pre-Ultra & G1–G3 Gates       | `0030_core_integrity_and_indexes.sql`..`0039_g3_dlq_kind_and_sweep_index.sql` (`0030`+`0034` V6-compat `artifact_github_state`, `0032` `human_session_member_guard`, G1–G3 delivery/push/runner/bridges)                                                                                         |
+| `0040..0049` | V7 Core Runtime & Room Artifacts | `0040_runner_sweep.sql` (intentional index guard) .. `0049_task_dependency_state.sql` (`0041` `room_board` + `room_notes_fts`, approvals, budget, lifecycle, notifications, restore, task DAG state)                                                                                             |
+| `0050..0059` | Wave W1 — Governance & Security  | `0050_w1_observability_metrics.sql`..`0059_w1_reserved_slot.sql` (telemetry, alert webhooks, rate limits, immutable audit hash-chain + triggers, privacy retention/exports, TOTP/cookies, backup manifests)                                                                                      |
+| `0060..0069` | Wave W2 — Runtime & Cost Guards  | `0060_w2_agent_directory.sql`..`0069_w2_reserved_slot.sql` (agent directory, MCP subscriptions/elicitations, `room_memory` tags/milestones, DAG plans, cost guards, risky approvals, schedules, sandbox)                                                                                         |
+| `0070..0079` | Wave W3 — Collab & Artifacts     | `0070_w3_collab_documents.sql`..`0079_w3_reserved_slot.sql` (CRDT docs/cursors, snapshots, rich artifacts, artifact reviews/comments, message threads, external read-only shares, indexes)                                                                                                       |
+| `0080..0089` | Wave W4 — Industry Packs         | `0080_w4_pack_installations.sql`..`0089_w4_reserved_slot.sql` (pack installs/step runs, Creator, Commerce, Research, Support, Agency + `hub_room_id`, Education, custom manifests, indexes)                                                                                                      |
+| `0090..0099` | Wave W5 — Connectors & Market    | `0090_w5_chat_connectors.sql`..`0099_w5_reserved_slot.sql` (chat connectors/events, tool connectors/sync deliveries, public API webhooks, marketplace listings/reviews/installs, indexes)                                                                                                        |
+| `0100..0109` | Wave W7 — Commercial & Ent.      | `0100_w7_usage_metering.sql`..`0109_w7_reserved_slot.sql` (usage meters/overage ledger, Dodo billing v2/invoices/webhooks, 5-role RBAC/transfers, SSO/SCIM/leads, residency, admin ops, funnel, referrals)                                                                                       |
+| `0110..0115` | Wave W8 — Status, Log & R14      | `0110_w8_public_status_components.sql`, `0111_w8_changelog_entries.sql`, `0112_w8_system_email_outbox.sql`, `0113_w8_indexes.sql`, `0114_w8_cross_wave_indexes.sql`, `0115_w8_r14_hardening.sql`                                                                                                 |
+| `0116..0126` | V9 — Edge Perf, Security & Ops   | `0116_v9_n0_edge_perf_indexes.sql`..`0126_v9_n5_org_scoped_pricing_catalog.sql` (edge perf indexes, Yjs R2/starter, OAuth room/elicitations, WebAuthn/firewall, worktrees, ABAC, FinOps/KMS v2, DPoP/Merkle/admin2, 2-way ecosystem/MCP routers, OTel/evals/replays, org-scoped pricing catalog) |
+| `0127..0130` | V10 — Swarm, KG v2, Domain, SIEM | `0127_v10_h2_swarm_orchestrator_and_time_travel.sql`, `0128_v10_h2_bitemporal_knowledge_graph.sql`, `0129_v10_h3_commerce_fountain_localization_pins.sql`, `0130_v10_h3_compliance_ocsf_siem_watchdog.sql`                                                                                       |
 
 ### 3.2. Dry-Run & Pending Migration Check
 
-1. Test applying `0030..0114` on the sanitized local SQLite copy `/tmp/kumiro-prod-backup/verify-prod.sqlite` (or via `wrangler d1 migrations apply --local`) before running against remote production.
+1. Test applying `0030..0130` (101 pending migrations) on the sanitized local SQLite copy `/tmp/kumiro-prod-backup/verify-prod.sqlite` (or via `wrangler d1 migrations apply --local`) before running against remote production.
 2. Inspect pending remote migrations (read-only):
 
    ```bash
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
      wrangler d1 migrations list kumiro-prod-db \
      --remote \
-     --config apps/api/wrangler.kumiro.jsonc
+     --config wrangler.kumiro.jsonc
    ```
 
 ### 3.3. Remote Apply & Post-Migration Integrity Checks
@@ -180,22 +182,23 @@ Base schema `0001..0029` remains untouched. Migrations `0030..0114` apply sequen
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
      wrangler d1 migrations apply kumiro-prod-db \
      --remote \
-     --config apps/api/wrangler.kumiro.jsonc
+     --config wrangler.kumiro.jsonc
    ```
 
-2. Run post-migration integrity queries (aggregate counts only, zero PII):
+2. Run post-migration integrity queries (aggregate counts only, zero PII; includes the `room_notes_fts` `'integrity-check'` created by `0041_room_board.sql`):
 
    ```bash
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
      wrangler d1 execute kumiro-prod-db \
      --remote \
-     --config apps/api/wrangler.kumiro.jsonc \
+     --config wrangler.kumiro.jsonc \
      --command "
        PRAGMA foreign_key_check;
        SELECT COUNT(*) AS d1_migrations_total FROM d1_migrations;
        SELECT COUNT(*) AS orgs FROM organizations;
        SELECT COUNT(*) AS rooms FROM rooms;
        SELECT COUNT(*) AS tasks FROM tasks;
+       SELECT COUNT(*) AS active_notes FROM room_memory WHERE superseded_by IS NULL;
        SELECT COUNT(*) AS w8_status_components FROM w8_status_components;
        SELECT COUNT(*) AS w8_changelog_entries FROM w8_changelog_entries;
        SELECT COUNT(*) AS w8_system_email_outbox FROM w8_system_email_outbox;
@@ -205,9 +208,9 @@ Base schema `0001..0029` remains untouched. Migrations `0030..0114` apply sequen
 
    Required pass criteria:
    - `PRAGMA foreign_key_check` returns **0 rows**.
-   - `d1_migrations_total` equals **`114`**.
-   - Core table counts (`orgs`, `rooms`, `tasks`) match pre-migration snapshot counts.
-   - `room_notes_fts` `'integrity-check'` succeeds without error.
+   - `d1_migrations_total` equals **`130`**.
+   - Core table counts (`orgs`, `rooms`, `tasks`, `active_notes`) match pre-migration snapshot counts.
+   - `room_notes_fts` `'integrity-check'` succeeds without error (strictly post-migration, after `0041_room_board.sql`).
 
 3. Immediately deploy `kumiro-api` (dark-launch: all `W1..W8` flags `"0"` in `apps/api/wrangler.kumiro.jsonc`) and verify `/healthz` returns HTTP `200` while gated V8/Ultra routes return `404 FEATURE_DISABLED`.
 
@@ -227,7 +230,7 @@ node scripts/check-mobile-landing-audit.mjs
 
 ### 4.1. Progressive Rollout Order (Minimum 15–30 Min Canary Window per Stage)
 
-1. **Stage 0 — Dark Launch (Baseline after Migration `0030..0114`):**
+1. **Stage 0 — Dark Launch (Baseline after Migration `0030..0130`):**
    - Keep `OAUTH_ENABLED="1"`, `BILLING_ENABLED="1"`, `PRICING_PUBLIC="1"`, `LOCAL_FIXTURE_ENABLED="0"`.
    - All `W1..W8` flags remain `"0"` (`false` on FE). Verify existing V6/V7 OAuth, billing, and room flows remain green.
 2. **Stage 1 — V7 Gateway & W1 Governance/Security Foundation:**
@@ -287,7 +290,7 @@ Execute rollback in strict least-destructive order (`Tier 1 -> Tier 2 -> Tier 3`
 2. Deploy immediately:
    ```bash
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
-     wrangler deploy --config apps/api/wrangler.kumiro.jsonc
+     wrangler deploy --config wrangler.kumiro.jsonc
    ```
 3. Confirm affected endpoints return `404 FEATURE_DISABLED` and `/healthz` returns `200`.
 
@@ -296,10 +299,10 @@ Execute rollback in strict least-destructive order (`Tier 1 -> Tier 2 -> Tier 3`
 1. Roll back `kumiro-api` to the last known healthy Worker deployment:
    ```bash
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
-     wrangler rollback --config apps/api/wrangler.kumiro.jsonc
+     wrangler rollback --config wrangler.kumiro.jsonc
    ```
 2. Roll back `apps/landing`, `apps/web`, and `apps/admin` deployments to the prior verified release artifacts.
-3. Because `0034_v7_v6_compat_and_hardening.sql` preserves V6 compatibility and `0050..0114` add isolated Wave tables/indexes, rolling back Worker code while leaving `0050..0114` applied is safe as long as Wave flags remain `"0"`.
+3. Because `0034_v7_v6_compat_and_hardening.sql` preserves V6 compatibility and `0050..0130` add isolated Wave/V9/V10 tables/indexes, rolling back Worker code while leaving `0050..0130` applied is safe as long as Wave/V9/V10 flags remain `"0"`.
 
 ### Tier 3 — D1 Time Travel Restore & `-- Rollback:` SQL Caveats
 
@@ -310,13 +313,13 @@ Execute rollback in strict least-destructive order (`Tier 1 -> Tier 2 -> Tier 3`
    WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec \
      wrangler d1 time-travel restore kumiro-prod-db \
      --bookmark "$BOOKMARK_PRE_ULTRA" \
-     --config apps/api/wrangler.kumiro.jsonc
+     --config wrangler.kumiro.jsonc
    ```
 
-   Then execute the post-restore aggregate count + `room_notes_fts` `'integrity-check'` steps in [`docs/runbooks/d1-backup-restore.md`](d1-backup-restore.md).
+   Then execute the post-restore aggregate count steps in [`docs/runbooks/d1-backup-restore.md`](d1-backup-restore.md) (run the `room_notes_fts` `'integrity-check'` only if the restored bookmark is at or after `0041_room_board.sql`).
 
-2. **`-- Rollback:` SQL Header Caveats (`0050..0114`):**
-   Every migration in `0050..0114` includes a `-- Rollback:` SQL header (`DROP TABLE IF EXISTS ...`, `DROP TRIGGER IF EXISTS ...`, `DROP INDEX IF EXISTS ...`). Observe these mandatory caveats before ever invoking manual SQL rollback:
+2. **`-- Rollback:` SQL Header Caveats (`0050..0130`):**
+   Every migration in `0050..0130` includes a `-- Rollback:` SQL header (`DROP TABLE IF EXISTS ...`, `DROP TRIGGER IF EXISTS ...`, `DROP INDEX IF EXISTS ...`). Observe these mandatory caveats before ever invoking manual SQL rollback:
    - **Data loss:** `-- Rollback:` `DROP TABLE` statements permanently destroy rows created in those tables after migration; always capture a fresh D1 export and Time Travel bookmark first.
    - **Ledger drift:** Manual `DROP` statements do **not** remove entries from `d1_migrations`; subsequent `wrangler d1 migrations apply` runs will see the migration as already applied unless the ledger is reconciled or Time Travel restore is used.
    - **Trigger ordering (`0052`):** `0052_w1_immutable_audit_log.sql` defines `immutable_audit_no_delete` and `immutable_audit_no_update` triggers, which MUST be dropped before `org_immutable_audit_logs` (already ordered in `0052`'s header).
@@ -326,7 +329,7 @@ Execute rollback in strict least-destructive order (`Tier 1 -> Tier 2 -> Tier 3`
 
 ## 7. Explicit Guardrails
 
-1. **Immutable Committed Migrations:** Never modify `migrations/0001..0049` or any prior committed wave migrations (`0050..0109`). `deploy/d1/migrations.manifest.json` SHA-256 hashes must match byte-for-byte.
+1. **Immutable Committed Migrations:** Never modify `migrations/0001..0049` or any committed migrations (`0050..0130`). `deploy/d1/migrations.manifest.json` SHA-256 hashes must match byte-for-byte.
 2. **Locked Files:** Never modify `apps/api/wrangler.jsonc` or `handoff/c1-a2/**`.
 3. **Zero Credentials in Git:** Never commit API keys, Bot PATs, OAuth secrets, webhook secrets, real emails, or raw internal account IDs.
 4. **Wrangler Config Single Source of Truth:** Never flip production runtime flags directly in the Cloudflare Dashboard; always commit changes in `apps/api/wrangler.kumiro.jsonc` and deploy through Wrangler/CI.

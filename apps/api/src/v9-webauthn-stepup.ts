@@ -1,6 +1,7 @@
 import { isId, redactSecrets, sameSecret, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { randomHex } from "./gateway-auth";
+import { configuredOrigin } from "./http-guard";
 import { resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
@@ -47,11 +48,35 @@ const RP_ID_DOMAIN_RE =
 const CHALLENGE_TTL_MS = 300_000;
 const RECEIPT_TTL_MS = 300_000;
 const MAX_WEBAUTHN_BODY_BYTES = 32_768;
+const MAX_ATTESTATION_OBJECT_B64URL_CHARS = 16_384;
+const MAX_CBOR_DEPTH = 8;
+const MAX_CBOR_CONTAINER_ITEMS = 64;
 const DEFAULT_RP_ID = "kumiro.dev";
-const CONSOLE_RUNTIME_URL = "https://console.kumiro.dev/app/runtime";
+const DEFAULT_CONSOLE_RUNTIME_URL = "https://console.kumiro.dev/app/runtime";
+const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
 
 const AUTH_DATA_FLAG_UP = 0x01;
 const AUTH_DATA_FLAG_UV = 0x04;
+const AUTH_DATA_FLAG_AT = 0x40;
+const AUTH_DATA_FLAG_ED = 0x80;
+
+const P256_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+  0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+]);
+const ED25519_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
+function isDeployedEnv(envValue: string | undefined): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+}
+
+function resolveConsoleRuntimeUrl(env?: Env): string {
+  const origin = env ? configuredOrigin(env) : null;
+  return origin ? `${origin}/app/runtime` : DEFAULT_CONSOLE_RUNTIME_URL;
+}
 
 export interface WebAuthnCredentialRow {
   id: string;
@@ -243,12 +268,14 @@ export async function buildSignedPasskeyDeepLink(
     deciderUserId: string;
     timestampSec?: number;
   },
+  env?: Env,
 ): Promise<string> {
   const ts = String(params.timestampSec ?? Math.floor(Date.now() / 1000));
   const message = `webauthn_deeplink:${params.orgId}:${params.roomId}:${params.approvalId}:${params.deciderUserId}:${ts}`;
   const sig = await hmacSha256Hex(secret, message);
+  const runtimeUrl = resolveConsoleRuntimeUrl(env);
   return (
-    `${CONSOLE_RUNTIME_URL}?tab=cost` +
+    `${runtimeUrl}?tab=cost` +
     `&approval_id=${encodeURIComponent(params.approvalId)}` +
     `&org_id=${encodeURIComponent(params.orgId)}` +
     `&room_id=${encodeURIComponent(params.roomId)}` +
@@ -269,10 +296,11 @@ export async function verifySignedPasskeyDeepLink(
     maxSkewSec?: number;
     nowSec?: number;
   },
+  env?: Env,
 ): Promise<boolean> {
   try {
     const parsed = new URL(deepLinkUrl);
-    if (`${parsed.origin}${parsed.pathname}` !== CONSOLE_RUNTIME_URL) return false;
+    if (`${parsed.origin}${parsed.pathname}` !== resolveConsoleRuntimeUrl(env)) return false;
     if (parsed.searchParams.get("tab") !== "cost") return false;
     if (parsed.searchParams.get("approval_id") !== expected.approvalId) return false;
     if (parsed.searchParams.get("org_id") !== expected.orgId) return false;
@@ -706,11 +734,293 @@ function resolveExpectedBaseRpId(env: Env): string {
   return DEFAULT_RP_ID;
 }
 
+type CborValue =
+  number | string | Uint8Array | boolean | null | CborValue[] | Map<number | string, CborValue>;
+
+function readCborUint(
+  bytes: Uint8Array,
+  offset: number,
+  additionalInfo: number,
+): { value: number; nextOffset: number } | null {
+  if (additionalInfo < 24) {
+    return { value: additionalInfo, nextOffset: offset };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (additionalInfo === 24) {
+    if (offset + 1 > bytes.length) return null;
+    return { value: view.getUint8(offset), nextOffset: offset + 1 };
+  }
+  if (additionalInfo === 25) {
+    if (offset + 2 > bytes.length) return null;
+    return { value: view.getUint16(offset, false), nextOffset: offset + 2 };
+  }
+  if (additionalInfo === 26) {
+    if (offset + 4 > bytes.length) return null;
+    return { value: view.getUint32(offset, false), nextOffset: offset + 4 };
+  }
+  if (additionalInfo === 27) {
+    if (offset + 8 > bytes.length) return null;
+    const big = view.getBigUint64(offset, false);
+    if (big > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return { value: Number(big), nextOffset: offset + 8 };
+  }
+  return null;
+}
+
+function decodeCborItem(
+  bytes: Uint8Array,
+  offset: number,
+  depth: number,
+): { value: CborValue; nextOffset: number } | null {
+  if (depth > MAX_CBOR_DEPTH || offset >= bytes.length) {
+    return null;
+  }
+  const initial = bytes[offset] ?? 0;
+  const majorType = initial >> 5;
+  const additionalInfo = initial & 0x1f;
+  const cursor = offset + 1;
+
+  if (majorType === 0) {
+    const parsed = readCborUint(bytes, cursor, additionalInfo);
+    return parsed ? { value: parsed.value, nextOffset: parsed.nextOffset } : null;
+  }
+  if (majorType === 1) {
+    const parsed = readCborUint(bytes, cursor, additionalInfo);
+    if (!parsed) return null;
+    const neg = -1 - parsed.value;
+    if (!Number.isSafeInteger(neg)) return null;
+    return { value: neg, nextOffset: parsed.nextOffset };
+  }
+  if (majorType === 2) {
+    const len = readCborUint(bytes, cursor, additionalInfo);
+    if (!len || len.value > bytes.length - len.nextOffset) return null;
+    return {
+      value: bytes.subarray(len.nextOffset, len.nextOffset + len.value),
+      nextOffset: len.nextOffset + len.value,
+    };
+  }
+  if (majorType === 3) {
+    const len = readCborUint(bytes, cursor, additionalInfo);
+    if (!len || len.value > bytes.length - len.nextOffset) return null;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+        bytes.subarray(len.nextOffset, len.nextOffset + len.value),
+      );
+      return { value: text, nextOffset: len.nextOffset + len.value };
+    } catch {
+      return null;
+    }
+  }
+  if (majorType === 4) {
+    const len = readCborUint(bytes, cursor, additionalInfo);
+    if (!len || len.value > MAX_CBOR_CONTAINER_ITEMS || len.value > bytes.length - len.nextOffset) {
+      return null;
+    }
+    const items: CborValue[] = [];
+    let pos = len.nextOffset;
+    for (let i = 0; i < len.value; i += 1) {
+      const item = decodeCborItem(bytes, pos, depth + 1);
+      if (!item) return null;
+      items.push(item.value);
+      pos = item.nextOffset;
+    }
+    return { value: items, nextOffset: pos };
+  }
+  if (majorType === 5) {
+    const len = readCborUint(bytes, cursor, additionalInfo);
+    if (
+      !len ||
+      len.value > MAX_CBOR_CONTAINER_ITEMS ||
+      len.value * 2 > bytes.length - len.nextOffset
+    ) {
+      return null;
+    }
+    const map = new Map<number | string, CborValue>();
+    let pos = len.nextOffset;
+    for (let i = 0; i < len.value; i += 1) {
+      const key = decodeCborItem(bytes, pos, depth + 1);
+      if (!key || (typeof key.value !== "number" && typeof key.value !== "string")) return null;
+      if (map.has(key.value)) return null;
+      const val = decodeCborItem(bytes, key.nextOffset, depth + 1);
+      if (!val) return null;
+      map.set(key.value, val.value);
+      pos = val.nextOffset;
+    }
+    return { value: map, nextOffset: pos };
+  }
+  if (majorType === 7) {
+    if (additionalInfo === 20) return { value: false, nextOffset: cursor };
+    if (additionalInfo === 21) return { value: true, nextOffset: cursor };
+    if (additionalInfo === 22) return { value: null, nextOffset: cursor };
+  }
+  return null;
+}
+
+function cosePublicKeyToSpki(
+  coseMap: Map<number | string, CborValue>,
+  expectedAlg: -7 | -8,
+): Uint8Array | null {
+  if (coseMap.has(-4)) {
+    return null;
+  }
+  const kty = coseMap.get(1);
+  const alg = coseMap.get(3);
+  const crv = coseMap.get(-1);
+  const x = coseMap.get(-2);
+
+  if (expectedAlg === -7) {
+    const y = coseMap.get(-3);
+    if (
+      kty !== 2 ||
+      alg !== -7 ||
+      crv !== 1 ||
+      !(x instanceof Uint8Array) ||
+      !(y instanceof Uint8Array) ||
+      x.byteLength !== 32 ||
+      y.byteLength !== 32
+    ) {
+      return null;
+    }
+    const spki = new Uint8Array(P256_SPKI_PREFIX.length + 64);
+    spki.set(P256_SPKI_PREFIX, 0);
+    spki.set(x, P256_SPKI_PREFIX.length);
+    spki.set(y, P256_SPKI_PREFIX.length + 32);
+    return spki;
+  }
+
+  if (kty !== 1 || alg !== -8 || crv !== 6 || !(x instanceof Uint8Array) || x.byteLength !== 32) {
+    return null;
+  }
+  const spki = new Uint8Array(ED25519_SPKI_PREFIX.length + 32);
+  spki.set(ED25519_SPKI_PREFIX, 0);
+  spki.set(x, ED25519_SPKI_PREFIX.length);
+  return spki;
+}
+
+function parseNoneAttestationObject(
+  attestationObjectBytes: Uint8Array,
+): { ok: true; authData: Uint8Array } | { ok: false; code: string; message: string } {
+  const decoded = decodeCborItem(attestationObjectBytes, 0, 0);
+  if (
+    !decoded ||
+    decoded.nextOffset !== attestationObjectBytes.length ||
+    !(decoded.value instanceof Map)
+  ) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "attestationObject must be a valid CBOR map.",
+    };
+  }
+  const fmt = decoded.value.get("fmt");
+  const attStmt = decoded.value.get("attStmt");
+  const authData = decoded.value.get("authData");
+  if (fmt !== "none") {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "Only WebAuthn 'none' attestation format is supported.",
+    };
+  }
+  if (!(attStmt instanceof Map) || attStmt.size !== 0) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "WebAuthn 'none' attestation statement must be an empty map.",
+    };
+  }
+  if (!(authData instanceof Uint8Array) || authData.byteLength < 55) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "attestationObject authData is missing or too short.",
+    };
+  }
+  return { ok: true, authData };
+}
+
+function parseAttestedCredentialData(
+  authDataBytes: Uint8Array,
+  flags: number,
+  expectedAlg: -7 | -8,
+):
+  | { ok: true; credentialIdBytes: Uint8Array; publicKeySpkiBytes: Uint8Array }
+  | { ok: false; code: string; message: string } {
+  if ((flags & AUTH_DATA_FLAG_AT) === 0) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "authenticatorData must set the Attested Credential Data (AT) flag.",
+    };
+  }
+  if (authDataBytes.byteLength < 55) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "authenticatorData is truncated before attested credential data.",
+    };
+  }
+  const view = new DataView(
+    authDataBytes.buffer,
+    authDataBytes.byteOffset,
+    authDataBytes.byteLength,
+  );
+  const credentialIdLen = view.getUint16(53, false);
+  const credIdEnd = 55 + credentialIdLen;
+  if (credentialIdLen === 0 || credentialIdLen > 1023 || credIdEnd >= authDataBytes.byteLength) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "attestedCredentialData credentialId length is invalid.",
+    };
+  }
+  const credentialIdBytes = authDataBytes.subarray(55, credIdEnd);
+  const coseDecoded = decodeCborItem(authDataBytes, credIdEnd, 0);
+  if (!coseDecoded || !(coseDecoded.value instanceof Map)) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "attestedCredentialData COSE public key is malformed.",
+    };
+  }
+  if ((flags & AUTH_DATA_FLAG_ED) === 0) {
+    if (coseDecoded.nextOffset !== authDataBytes.byteLength) {
+      return {
+        ok: false,
+        code: "WEBAUTHN_ATTESTATION_INVALID",
+        message: "authenticatorData contains unexpected trailing bytes.",
+      };
+    }
+  } else {
+    const extDecoded = decodeCborItem(authDataBytes, coseDecoded.nextOffset, 0);
+    if (
+      !extDecoded ||
+      !(extDecoded.value instanceof Map) ||
+      extDecoded.nextOffset !== authDataBytes.byteLength
+    ) {
+      return {
+        ok: false,
+        code: "WEBAUTHN_ATTESTATION_INVALID",
+        message: "authenticatorData extensions payload is malformed.",
+      };
+    }
+  }
+  const publicKeySpkiBytes = cosePublicKeyToSpki(coseDecoded.value, expectedAlg);
+  if (!publicKeySpkiBytes) {
+    return {
+      ok: false,
+      code: "WEBAUTHN_ATTESTATION_INVALID",
+      message: "attestedCredentialData COSE public key does not match the requested algorithm.",
+    };
+  }
+  return { ok: true, credentialIdBytes, publicKeySpkiBytes };
+}
+
 function isAllowedOrgRpId(value: string, env: Env): boolean {
   if (!value || value.length > 253) return false;
-  const isProd = (env as Env & { ENV?: string }).ENV === "prod-kumiro";
+  const deployed = isDeployedEnv((env as Env & { ENV?: string }).ENV);
   if (value === "localhost") {
-    return !isProd;
+    return !deployed;
   }
   if (!isSyntacticDomainRpId(value)) {
     return false;
@@ -726,8 +1036,8 @@ function resolveDefaultRpId(c: Ctx): string {
   if (configured && isSyntacticDomainRpId(configured)) {
     return configured;
   }
-  const isProd = (c.env as Env & { ENV?: string }).ENV === "prod-kumiro";
-  if (!isProd) {
+  const deployed = isDeployedEnv((c.env as Env & { ENV?: string }).ENV);
+  if (!deployed) {
     try {
       const reqHost = new URL(c.req.url).hostname.toLowerCase();
       if (reqHost === "localhost") {
@@ -1280,6 +1590,7 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
       challenge_b64url: challengeB64Url,
       rp_id: rpId,
       user_id: userId,
+      user_id_b64url: encodeBase64Url(new TextEncoder().encode(userId)),
       expires_at: expiresAt,
       timeout_ms: CHALLENGE_TTL_MS,
       authenticator_selection: {
@@ -1309,7 +1620,11 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
           ? body.credential_id.trim()
           : "";
     const publicKeySpkiRaw =
-      typeof body.public_key_spki_b64 === "string" ? body.public_key_spki_b64.trim() : "";
+      typeof body.public_key_spki_b64 === "string"
+        ? body.public_key_spki_b64.trim()
+        : typeof body.public_key_spki_b64url === "string"
+          ? body.public_key_spki_b64url.trim()
+          : "";
     const alg = body.alg === undefined ? -7 : body.alg;
     const authDataRaw =
       typeof body.authenticator_data_b64url === "string"
@@ -1329,19 +1644,35 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
         : typeof body.signature === "string"
           ? body.signature.trim()
           : "";
+    const attestationObjectRaw =
+      typeof body.attestation_object_b64url === "string"
+        ? body.attestation_object_b64url.trim()
+        : typeof body.attestationObject === "string"
+          ? body.attestationObject.trim()
+          : "";
     const transports = sanitizeTransportsInput(body.transports);
     const rawLabel = typeof body.label === "string" ? body.label.trim() : "Passkey";
     const label = redactSecrets(rawLabel || "Passkey").slice(0, 120);
 
+    const hasAttestationFallback = !signatureRaw && attestationObjectRaw.length > 0;
+    const explicitEmptySpki =
+      (body.public_key_spki_b64 !== undefined || body.public_key_spki_b64url !== undefined) &&
+      !publicKeySpkiRaw;
+    const explicitEmptyAuthData =
+      (body.authenticator_data_b64url !== undefined || body.authenticatorData !== undefined) &&
+      !authDataRaw;
+
     if (
       !CHALLENGE_ID_RE.test(challengeId) ||
       !CREDENTIAL_B64URL_RE.test(credentialIdB64Url) ||
-      !publicKeySpkiRaw ||
       publicKeySpkiRaw.length > 4096 ||
+      attestationObjectRaw.length > MAX_ATTESTATION_OBJECT_B64URL_CHARS ||
       (alg !== -7 && alg !== -8) ||
-      !authDataRaw ||
       !clientDataRaw ||
-      transports === null
+      transports === null ||
+      explicitEmptySpki ||
+      explicitEmptyAuthData ||
+      (!hasAttestationFallback && (!publicKeySpkiRaw || !authDataRaw))
     ) {
       return jsonErr(
         c,
@@ -1351,12 +1682,21 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
       );
     }
 
-    const spkiBytes = decodeBase64OrUrl(publicKeySpkiRaw);
-    const authDataBytes = decodeBase64Url(authDataRaw);
+    const suppliedSpkiBytes = publicKeySpkiRaw ? decodeBase64OrUrl(publicKeySpkiRaw) : null;
+    const suppliedAuthDataBytes = authDataRaw ? decodeBase64Url(authDataRaw) : null;
     const clientDataBytes = decodeBase64Url(clientDataRaw);
     const signatureBytes = signatureRaw ? decodeBase64Url(signatureRaw) : null;
+    const attestationObjectBytes = hasAttestationFallback
+      ? decodeBase64Url(attestationObjectRaw)
+      : null;
 
-    if (!spkiBytes || !authDataBytes || !clientDataBytes || (signatureRaw && !signatureBytes)) {
+    if (
+      !clientDataBytes ||
+      (publicKeySpkiRaw && !suppliedSpkiBytes) ||
+      (authDataRaw && !suppliedAuthDataBytes) ||
+      (signatureRaw && !signatureBytes) ||
+      (hasAttestationFallback && !attestationObjectBytes)
+    ) {
       return jsonErr(
         c,
         400,
@@ -1365,7 +1705,7 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
       );
     }
 
-    if (!signatureBytes) {
+    if (!signatureBytes && !attestationObjectBytes) {
       return jsonErr(
         c,
         400,
@@ -1415,35 +1755,113 @@ export function registerV9WebAuthnStepUpRoutes(app: ApiApp): void {
       return jsonErr(c, 401, clientDataCheck.code, clientDataCheck.message);
     }
 
+    let authDataBytes: Uint8Array;
+    if (attestationObjectBytes) {
+      const parsedAtt = parseNoneAttestationObject(attestationObjectBytes);
+      if (!parsedAtt.ok) {
+        return jsonErr(c, 401, parsedAtt.code, parsedAtt.message);
+      }
+      if (
+        suppliedAuthDataBytes &&
+        !constantTimeEqualBytes(suppliedAuthDataBytes, parsedAtt.authData)
+      ) {
+        return jsonErr(
+          c,
+          401,
+          "WEBAUTHN_ATTESTATION_INVALID",
+          "authenticatorData does not match attestationObject authData.",
+        );
+      }
+      authDataBytes = parsedAtt.authData;
+    } else if (suppliedAuthDataBytes) {
+      authDataBytes = suppliedAuthDataBytes;
+    } else {
+      return jsonErr(
+        c,
+        400,
+        "INVALID_INPUT",
+        "Invalid WebAuthn registration verification payload.",
+      );
+    }
+
     const authDataCheck = await verifyAuthenticatorData(authDataBytes, challengeRow.rp_id);
     if (!authDataCheck.ok) {
       return jsonErr(c, 401, authDataCheck.code, authDataCheck.message);
     }
 
-    const cryptoKey = await importWebAuthnVerifyKey(spkiBytes, alg);
-    if (!cryptoKey) {
-      return jsonErr(
-        c,
-        400,
-        "INVALID_PUBLIC_KEY",
-        "Public key SPKI could not be imported in Web Crypto for the specified algorithm.",
+    let spkiBytes: Uint8Array;
+    if (signatureBytes) {
+      if (!suppliedSpkiBytes) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_INPUT",
+          "Invalid WebAuthn registration verification payload.",
+        );
+      }
+      spkiBytes = suppliedSpkiBytes;
+      const cryptoKey = await importWebAuthnVerifyKey(spkiBytes, alg);
+      if (!cryptoKey) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_PUBLIC_KEY",
+          "Public key SPKI could not be imported in Web Crypto for the specified algorithm.",
+        );
+      }
+      const validSelfSig = await verifyWebAuthnSignature(
+        cryptoKey,
+        alg,
+        signatureBytes,
+        authDataBytes,
+        clientDataBytes,
       );
-    }
-
-    const validSelfSig = await verifyWebAuthnSignature(
-      cryptoKey,
-      alg,
-      signatureBytes,
-      authDataBytes,
-      clientDataBytes,
-    );
-    if (!validSelfSig) {
-      return jsonErr(
-        c,
-        401,
-        "WEBAUTHN_SIGNATURE_INVALID",
-        "Attestation self-signature verification failed.",
-      );
+      if (!validSelfSig) {
+        return jsonErr(
+          c,
+          401,
+          "WEBAUTHN_SIGNATURE_INVALID",
+          "Attestation self-signature verification failed.",
+        );
+      }
+    } else {
+      const attested = parseAttestedCredentialData(authDataBytes, authDataCheck.flags, alg);
+      if (!attested.ok) {
+        return jsonErr(c, 401, attested.code, attested.message);
+      }
+      const expectedCredIdBytes = decodeBase64Url(credentialIdB64Url);
+      if (
+        !expectedCredIdBytes ||
+        !constantTimeEqualBytes(attested.credentialIdBytes, expectedCredIdBytes)
+      ) {
+        return jsonErr(
+          c,
+          401,
+          "WEBAUTHN_ATTESTATION_INVALID",
+          "Attested credential ID does not match credential_id.",
+        );
+      }
+      if (
+        suppliedSpkiBytes &&
+        !constantTimeEqualBytes(attested.publicKeySpkiBytes, suppliedSpkiBytes)
+      ) {
+        return jsonErr(
+          c,
+          401,
+          "WEBAUTHN_ATTESTATION_INVALID",
+          "Attested COSE public key does not match public_key_spki_b64.",
+        );
+      }
+      spkiBytes = attested.publicKeySpkiBytes;
+      const cryptoKey = await importWebAuthnVerifyKey(spkiBytes, alg);
+      if (!cryptoKey) {
+        return jsonErr(
+          c,
+          400,
+          "INVALID_PUBLIC_KEY",
+          "Public key SPKI could not be imported in Web Crypto for the specified algorithm.",
+        );
+      }
     }
 
     const normalizedSpkiB64 = encodeBase64(spkiBytes);

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { act } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api/kumiro";
 import { clearSession, saveSession } from "../api/session";
 import { getSession as probeSession, subscribeSession } from "../api/session-probe";
 import {
@@ -33,6 +34,7 @@ import {
   validateLocalizationIcu,
   verifyComplianceBundle,
 } from "../api/v10";
+import * as v9Api from "../api/v9";
 import { publishPublicReplay, runRubricEval, searchRoomMemory } from "../api/v9";
 import { ConsoleLayout } from "../console/ConsoleLayout";
 import { RoomHyperionStage } from "../console/RoomHyperionStage";
@@ -97,6 +99,15 @@ async function inputValue(container: Host, node: Host, value: string) {
   });
 }
 
+async function selectValue(container: Host, node: Host, value: string) {
+  node.value = value;
+  const ev = new Event("change", { bubbles: true });
+  Object.defineProperty(ev, "target", { value: node });
+  await act(async () => {
+    container.dispatchEvent(ev);
+  });
+}
+
 async function renderIntoHost(element: React.ReactNode) {
   await act(async () => {
     host.root.render(element);
@@ -128,6 +139,17 @@ function patchEnv(reducedMotion = true) {
   }
   if (!proto.focus) proto.focus = () => undefined;
   if (!proto.scrollIntoView) proto.scrollIntoView = () => undefined;
+  if (!Object.getOwnPropertyDescriptor(Host.prototype, "nodeValue")) {
+    Object.defineProperty(Host.prototype, "nodeValue", {
+      configurable: true,
+      get(this: Host) {
+        return this.textContent;
+      },
+      set(this: Host, value: string | null) {
+        this.textContent = value ?? "";
+      },
+    });
+  }
 
   vi.stubGlobal("Element", Host);
   vi.stubGlobal("HTMLElement", Host);
@@ -887,8 +909,25 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
             },
           });
         }
-        if (url.includes("/pins/task")) {
+        if (url.includes("/figma/pins") && method === "GET") {
           return makeJsonResponse({
+            pins: [
+              {
+                id: "pin_live_stage_1",
+                frame_name: "Hero CTA",
+                figma_node_id: "12:34",
+                x_pct: 40,
+                y_pct: 55,
+                comment: "Tighten hero spacing",
+                assignee_agent: "Claude Code",
+                status: "open",
+              },
+            ],
+          });
+        }
+        if (url.includes("/pins/") && url.endsWith("/create-task")) {
+          return makeJsonResponse({
+            task_id: "task_pin_9",
             task: { id: "task_pin_9", title: "Tighten hero spacing" },
           });
         }
@@ -1230,5 +1269,958 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     expect(controlSrc).toContain('"compliance"');
     expect(controlSrc).toContain('import("./V10ComplianceWatchdogTab")');
     expect(typeof V9ControlCenterPage).toBe("function");
+  });
+
+  it("hardens RoomHyperionStage contracts (disjoint globs, terminal swarms, spent=0, KG dual resolve & slug trim, Time-Travel preview/merge guards, empty pins, 120-char pin title, 409 EVAL_GATE_FAILED)", async () => {
+    const bodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let ttDisabled = false;
+    let returnEmptyPins = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input));
+        const method = init?.method ?? "GET";
+        if (typeof init?.body === "string") {
+          bodies.push({ path: u.pathname, body: JSON.parse(init.body) as Record<string, unknown> });
+        }
+        if (u.pathname.endsWith("/swarms") && method === "GET") {
+          return makeJsonResponse({
+            swarms: [
+              {
+                id: "sw_done",
+                room_id: ROOM_ID,
+                goal: "Cancelled run",
+                topology: "tournament",
+                stage: "cancelled",
+                round: 1,
+                max_rounds: 2,
+                total_budget_microcents: 100000,
+                spent_microcents: 0,
+                branches: [
+                  {
+                    id: "b_sub",
+                    swarm_id: "sw_done",
+                    branch_key: "a",
+                    title: "Submitted",
+                    lease_globs: ["a/**"],
+                    allocated_microcents: 50000,
+                    spent_microcents: 0,
+                    role: "executor",
+                    status: "submitted",
+                  },
+                  {
+                    id: "b_crit",
+                    swarm_id: "sw_done",
+                    branch_key: "b",
+                    title: "Critiqued",
+                    lease_globs: ["b/**"],
+                    allocated_microcents: 50000,
+                    spent_microcents: 0,
+                    role: "critic",
+                    status: "critiqued",
+                  },
+                  {
+                    id: "b_trip",
+                    swarm_id: "sw_done",
+                    branch_key: "c",
+                    title: "Tripped",
+                    lease_globs: ["c/**"],
+                    allocated_microcents: 50000,
+                    spent_microcents: 0,
+                    role: "executor",
+                    status: "budget_tripped",
+                  },
+                  {
+                    id: "b_fail",
+                    swarm_id: "sw_done",
+                    branch_key: "d",
+                    title: "Failed",
+                    lease_globs: ["d/**"],
+                    allocated_microcents: 50000,
+                    spent_microcents: 0,
+                    role: "executor",
+                    status: "failed",
+                  },
+                ],
+                created_at: "2026-12-16T00:00:00Z",
+              },
+              {
+                id: "sw_active",
+                room_id: ROOM_ID,
+                goal: "Active run",
+                topology: "fan_out_debate_synthesize",
+                stage: "parallel_execute",
+                round: 1,
+                max_rounds: 2,
+                total_budget_microcents: 100000,
+                spent_microcents: 0,
+                branches: [
+                  {
+                    id: "b_run",
+                    swarm_id: "sw_active",
+                    branch_key: "run",
+                    title: "Running branch",
+                    lease_globs: ["apps/web/src/console/**"],
+                    allocated_microcents: 100000,
+                    spent_microcents: 0,
+                    role: "executor",
+                    status: "running",
+                  },
+                ],
+                created_at: "2026-12-16T00:00:00Z",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/submit") && method === "POST") {
+          return makeJsonResponse({
+            swarm: {
+              id: "sw_active",
+              room_id: ROOM_ID,
+              goal: "Active run",
+              topology: "fan_out_debate_synthesize",
+              stage: "parallel_execute",
+              round: 1,
+              max_rounds: 2,
+              total_budget_microcents: 100000,
+              spent_microcents: 0,
+              branches: [],
+              created_at: "2026-12-16T00:00:00Z",
+            },
+            branch: { id: "b_run", swarm_id: "sw_active", branch_key: "run", title: "Running" },
+          });
+        }
+        if (u.pathname.endsWith("/checkpoints") && method === "GET") {
+          if (ttDisabled) {
+            return makeJsonResponse({ error: { code: "FEATURE_DISABLED", message: "Off" } }, 404);
+          }
+          return makeJsonResponse({
+            checkpoints: [{ id: "cp_1", room_id: ROOM_ID, label: "base", at_seq: 10 }],
+            branches: [
+              {
+                id: "rbr_merged",
+                parent_room_id: ROOM_ID,
+                branch_room_id: "room_merged",
+                checkpoint_id: "cp_1",
+                name: "already-merged",
+                branch_mode: "speculative",
+                status: "merged",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/kg/query") && method === "GET") {
+          return makeJsonResponse({
+            nodes: [
+              {
+                id: "n_exist",
+                kind: "decision",
+                scope_level: "room",
+                key_slug: "retry-policy",
+                title: "Exponential Backoff",
+                content: "2x",
+              },
+              {
+                id: "n_chal",
+                kind: "decision",
+                scope_level: "room",
+                key_slug: "retry-policy",
+                title: "Linear Backoff",
+                content: "1x",
+              },
+            ],
+            edges: [],
+            conflicts: [
+              {
+                id: "c_both",
+                existing_node_id: "n_exist",
+                challenger_node_id: "n_chal",
+                reason: "Retry conflict",
+                status: "open",
+              },
+              {
+                id: "c_missing",
+                existing_node_id: "n_exist",
+                challenger_node_id: "",
+                reason: "Missing challenger",
+                status: "open",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/kg/nodes") && method === "POST") {
+          return makeJsonResponse({
+            node: {
+              id: "n_new",
+              kind: "decision",
+              scope_level: "room",
+              key_slug: "ok",
+              title: "x",
+              content: "y",
+            },
+            detected_conflicts: [],
+          });
+        }
+        if (u.pathname.endsWith("/figma/pins") && method === "GET") {
+          return makeJsonResponse({
+            pins: returnEmptyPins
+              ? []
+              : [
+                  {
+                    id: "pin_long",
+                    frame_name: "Canvas",
+                    figma_node_id: "1:1",
+                    x_pct: 50,
+                    y_pct: 50,
+                    comment: "X".repeat(200),
+                    assignee_agent: "Claude",
+                    status: "open",
+                  },
+                ],
+          });
+        }
+        if (u.pathname.endsWith("/create-task") && method === "POST") {
+          return makeJsonResponse({ task_id: "tsk_trunc" });
+        }
+        if (u.pathname.endsWith("/evals/run") && method === "POST") {
+          return makeJsonResponse({
+            eval: { id: "ev_1", score: 91, threshold: 85, passed: true, rationale: "Clean" },
+          });
+        }
+        return makeJsonResponse({ ok: true });
+      }),
+    );
+
+    const onNav = vi.fn();
+    const renderStage = (mode: "swarm" | "timetravel" | "kg" | "live", key: string = mode) =>
+      renderIntoHost(
+        <MemoryRouter>
+          <ThemeProvider>
+            <I18nProvider>
+              <ToastProvider>
+                <RoomHyperionStage
+                  key={key}
+                  orgId={ORG_ID}
+                  roomId={ROOM_ID}
+                  roomName="release"
+                  mode={mode}
+                  graph={{ nodes: [], edges: [] }}
+                  onNavigateBranch={onNav}
+                />
+              </ToastProvider>
+            </I18nProvider>
+          </ThemeProvider>
+        </MemoryRouter>,
+      );
+
+    // Swarm checks
+    await renderStage("swarm");
+    await flushUi(8);
+    const globA = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "Executor lease globs",
+      "globA",
+    );
+    const globB = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "Critic lease globs",
+      "globB",
+    );
+    expect(globA.value).toBe("apps/web/src/console/**");
+    expect(globB.value).toBe("apps/web/src/test/**");
+    const cancelledAdv = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "advance-swarm-sw_done",
+      "cancelled advance",
+    );
+    expect("disabled" in cancelledAdv.attributes).toBe(true);
+    const submitBtns = host.container
+      .all()
+      .filter((n) => n.tagName === "button" && n.text() === "Submit");
+    expect(submitBtns).toHaveLength(1);
+    await clickNode(host.container, submitBtns[0]!);
+    await flushUi();
+    expect(bodies.find((b) => b.path.endsWith("/submit"))?.body.spent_microcents).toBe(0);
+
+    // Time-Travel checks: merged branch disables merge
+    await renderStage("timetravel", "tt-live");
+    await flushUi(8);
+    const mergeBtn = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "merge-selected-planes-btn",
+      "merge btn",
+    );
+    expect("disabled" in mergeBtn.attributes).toBe(true);
+
+    // Time-Travel preview disables Open
+    ttDisabled = true;
+    await renderStage("timetravel", "tt-prev");
+    await flushUi(8);
+    const openBtn = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "open-selected-branch-btn",
+      "open branch btn",
+    );
+    expect("disabled" in openBtn.attributes).toBe(true);
+
+    // KG checks
+    await renderStage("kg");
+    await flushUi(8);
+    const keepExist = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "resolve-conflict-c_both",
+      "keep existing",
+    );
+    const keepChal = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "resolve-conflict-challenger-c_both",
+      "keep challenger",
+    );
+    expect(keepExist.text()).toContain("Keep Existing");
+    expect(keepExist.text()).toContain("Exponential Backoff");
+    expect(keepChal.text()).toContain("Keep Challenger");
+    expect(keepChal.text()).toContain("Linear Backoff");
+    const missingChal = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "resolve-conflict-challenger-c_missing",
+      "missing challenger",
+    );
+    expect("disabled" in missingChal.attributes).toBe(true);
+    await clickNode(host.container, keepChal);
+    await flushUi();
+    expect(bodies.find((b) => b.path.endsWith("/c_both/resolve"))?.body.winning_node_id).toBe(
+      "n_chal",
+    );
+
+    const kgTitle = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "KG node title",
+      "kg title",
+    );
+    const kgContent = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "KG node content",
+      "kg content",
+    );
+    await inputValue(host.container, kgTitle, "!!!Hello---World!!!");
+    await inputValue(host.container, kgContent, "Details");
+    const kgForm = findNode(
+      host.container,
+      (n) => n.tagName === "form" && n.all().includes(kgTitle),
+      "kg form",
+    );
+    const kgEv = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(kgEv, "target", { value: kgForm });
+    await act(async () => {
+      host.container.dispatchEvent(kgEv);
+    });
+    await flushUi();
+    expect(bodies.find((b) => b.path.endsWith("/kg/nodes"))?.body.key_slug).toBe("hello-world");
+
+    // Live stage: empty pins -> empty state (no preview pins injected!)
+    await renderStage("live", "live-empty");
+    await flushUi(8);
+    findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "spatial-pins-empty",
+      "empty pins state",
+    );
+    expect(host.container.text()).not.toContain("Room Studio · 3-Pane Header");
+
+    // Live stage: long pin comment truncated to 120 chars & rubric eval candidate shape + 409 EVAL_GATE_FAILED
+    returnEmptyPins = false;
+    await renderStage("live", "live-pin");
+    await flushUi(8);
+    const pinBtn = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "pin-create-task-btn",
+      "pin create task",
+    );
+    await clickNode(host.container, pinBtn);
+    await flushUi();
+    const pinBody = bodies.find((b) => b.path.endsWith("/create-task"))?.body;
+    expect(typeof pinBody?.title === "string" && pinBody.title.length).toBeLessThanOrEqual(120);
+
+    const evalBtn = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "run-rubric-eval-btn",
+      "run eval",
+    );
+    await clickNode(host.container, evalBtn);
+    await flushUi();
+    const evalCandidate = bodies.find((b) => b.path.endsWith("/evals/run"))?.body
+      .candidate as Record<string, unknown>;
+    expect(typeof evalCandidate.artifact_summary).toBe("string");
+    expect(typeof evalCandidate.content).toBe("string");
+    expect(Array.isArray(evalCandidate.modified_paths)).toBe(true);
+
+    const blockedErr = Object.assign(new ApiError(409, "EVAL_GATE_FAILED", "Score below gate"), {
+      details: {
+        eval: {
+          id: "ev_blk",
+          rubric_name: "Release Gate",
+          score: 62,
+          threshold: 85,
+          passed: false,
+          rationale: "Missing regression test coverage",
+        },
+      },
+    });
+    const evalSpy = vi.spyOn(v9Api, "runRubricEval").mockRejectedValueOnce(blockedErr);
+    await clickNode(host.container, evalBtn);
+    await flushUi();
+    evalSpy.mockRestore();
+    const evalCard = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "rubric-eval-result",
+      "eval result card",
+    );
+    expect(evalCard.text()).toContain("62/85");
+    expect(evalCard.text()).toContain("BLOCKED");
+    expect(evalCard.text()).toContain("Missing regression test coverage");
+    expect(host.container.text()).toContain("Score below gate");
+  });
+
+  it("hardens V10ComplianceWatchdogTab and V9ControlCenterPage (lazy active-tab fetch, empty rooms, empty traceId, ABAC scope/tiers, KMS null dates, flags, RoomPage)", async () => {
+    const roomPageSrc = readFileSync(resolve(__dirname, "../console/RoomPage.tsx"), "utf8");
+    expect(roomPageSrc).toContain("key={activeRoomId}");
+    expect(roomPageSrc).toContain("searchParams.toString()");
+
+    const siemBodies: Array<Record<string, unknown>> = [];
+    const seenPaths: string[] = [];
+    let allDisabled = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input));
+        const method = init?.method ?? "GET";
+        seenPaths.push(`${method} ${u.pathname}${u.search}`);
+        if (allDisabled) {
+          return makeJsonResponse({ error: { code: "FEATURE_DISABLED", message: "Off" } }, 404);
+        }
+        if (u.pathname.endsWith("/compliance/evidence-bundles") && method === "GET") {
+          return makeJsonResponse({
+            bundles: [
+              {
+                id: "bnd_1",
+                framework: "eu_ai_act",
+                window_days: 30,
+                bundle_jcs_sha256: "sha256:aaa",
+                merkle_root_sha256: "sha256:bbb",
+                ed25519_pub_b64: "ABCDEF1234567890PUBKEY",
+                bundle_sig_b64: "sig",
+                controls_covered: null,
+                created_at: "2026-12-16T00:00:00Z",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/compliance/evidence-bundles/verify")) {
+          return makeJsonResponse({
+            verified: false,
+            bundle_jcs_sha256: "sha256:aaa",
+            checks: { ed25519_signature: false },
+          });
+        }
+        if (u.pathname.endsWith("/enterprise/siem-sinks") && method === "GET") {
+          return makeJsonResponse({
+            sinks: [
+              {
+                id: "s_1",
+                name: "Open Sink",
+                provider: "generic_ocsf",
+                endpoint_url: "https://ocsf.example/in",
+                status: "circuit_open",
+                cursor_seq: 421,
+                last_delivered_at: "2026-12-16T03:00:00Z",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/enterprise/siem-sinks") && method === "POST") {
+          const b = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          siemBodies.push(b);
+          return makeJsonResponse({
+            sink: {
+              id: `s_new_${siemBodies.length}`,
+              name: b.name,
+              provider: b.provider,
+              endpoint_url: b.endpoint_url ?? null,
+              r2_prefix: b.r2_prefix ?? null,
+              status: "active",
+              cursor_seq: 0,
+              last_delivered_at: null,
+            },
+          });
+        }
+        if (u.pathname.endsWith("/enterprise/siem-sinks/ocsf-preview")) {
+          return makeJsonResponse({ events: [] });
+        }
+        if (u.pathname.endsWith("/watchdog/incidents")) {
+          return makeJsonResponse({ incidents: [] });
+        }
+        if (u.pathname.endsWith("/watchdog/scan")) {
+          return makeJsonResponse({
+            resilience_score: 75,
+            dry_run: true,
+            findings: [
+              {
+                incident_kind: "dag_cycle",
+                target_id: "sim_task_beta",
+                resolution_action: "paused_cycle_node",
+                synthetic: true,
+              },
+            ],
+            incidents_created: [],
+          });
+        }
+        return makeJsonResponse({ ok: true });
+      }),
+    );
+
+    // 1. V10ComplianceWatchdogTab with empty rooms skips watchdog fetch
+    await renderIntoHost(
+      <MemoryRouter>
+        <ThemeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <V10ComplianceWatchdogTab
+                orgId={ORG_ID}
+                rooms={[]}
+                selectedRoomId=""
+                onSelectRoomId={() => {}}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await flushUi(8);
+    expect(seenPaths.some((p) => p.includes("/watchdog/incidents"))).toBe(false);
+    expect(host.container.text()).toContain("Create a room first");
+    expect(host.container.text()).toContain("ABCDEF123456");
+    expect(host.container.text()).not.toContain("24 controls");
+    expect(host.container.text()).toContain("Generic OCSF");
+    expect(host.container.text()).toContain("circuit_open");
+    expect(host.container.text()).toContain("421");
+    expect(host.container.text()).toContain("2026-12-16T03:00:00Z");
+    expect(host.container.text()).toContain("SSRF IP-Pinned (Always On)");
+    expect(
+      host.container.all().filter((n) => n.tagName === "input" && n.attributes.type === "checkbox"),
+    ).toHaveLength(0);
+
+    // Failed verify switches to --k-danger-* classes
+    const verifyBtn = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "verify-bundle-bnd_1",
+      "verify btn",
+    );
+    await clickNode(host.container, verifyBtn);
+    await flushUi();
+    const verifyBanner = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "compliance-verify-result",
+      "verify banner",
+    );
+    expect(verifyBanner.attributes.class).toContain("--k-danger-");
+    expect(verifyBanner.attributes.class).not.toContain("--k-success-");
+
+    // SIEM r2_worm uses r2_prefix text input (no URL input) and HTTP sends auth_secret
+    const providerSel = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "SIEM provider",
+      "siem provider",
+    );
+    const nameInput = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "SIEM sink name",
+      "siem name",
+    );
+    await selectValue(host.container, providerSel, "r2_worm");
+    expect(
+      host.container.all().some((n) => n.attributes["aria-label"] === "SIEM endpoint URL"),
+    ).toBe(false);
+    findNode(host.container, (n) => n.attributes["aria-label"] === "R2 prefix", "r2 prefix");
+    await inputValue(host.container, nameInput, "Archive");
+    const siemForm = findNode(
+      host.container,
+      (n) => n.tagName === "form" && n.all().includes(nameInput),
+      "siem form",
+    );
+    const sEv = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(sEv, "target", { value: siemForm });
+    await act(async () => {
+      host.container.dispatchEvent(sEv);
+    });
+    await flushUi();
+    expect(siemBodies[0]).toEqual({
+      name: "Archive",
+      provider: "r2_worm",
+      r2_prefix: `siem-ocsf/${ORG_ID}`,
+    });
+
+    await selectValue(host.container, providerSel, "generic_ocsf");
+    const urlInput = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "SIEM endpoint URL",
+      "siem url",
+    );
+    const secretInput = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "SIEM auth secret",
+      "siem secret",
+    );
+    await inputValue(host.container, nameInput, "OCSF HTTP");
+    await inputValue(host.container, urlInput, "https://ocsf.example/ingest");
+    await inputValue(host.container, secretInput, "tok_secret_123");
+    const sEv2 = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(sEv2, "target", { value: siemForm });
+    await act(async () => {
+      host.container.dispatchEvent(sEv2);
+    });
+    await flushUi();
+    expect(siemBodies[1]).toEqual({
+      name: "OCSF HTTP",
+      provider: "generic_ocsf",
+      endpoint_url: "https://ocsf.example/ingest",
+      auth_secret: "tok_secret_123",
+    });
+
+    // Dry-run watchdog findings render directly with Dry-Run badge when incidents_created is empty
+    await renderIntoHost(
+      <MemoryRouter>
+        <ThemeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <V10ComplianceWatchdogTab
+                key="with-room"
+                orgId={ORG_ID}
+                rooms={[
+                  {
+                    id: ROOM_ID,
+                    name: "release",
+                    department_id: null,
+                    status: "active",
+                    created_at: "2026-12-16T00:00:00Z",
+                  },
+                ]}
+                selectedRoomId={ROOM_ID}
+                onSelectRoomId={() => {}}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await flushUi(8);
+    const drillBtn = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "run-chaos-drill-btn",
+      "drill btn",
+    );
+    await clickNode(host.container, drillBtn);
+    await flushUi();
+    const findingCard = findNode(
+      host.container,
+      (n) => n.attributes["data-testid"] === "watchdog-dry-run-finding-card",
+      "dry run finding card",
+    );
+    expect(findingCard.text()).toContain("dag_cycle");
+    expect(findingCard.text()).toContain("sim_task_beta");
+    expect(findingCard.text()).toContain("Dry-Run");
+
+    // 2. FEATURE_DISABLED copy in V10ComplianceWatchdogTab
+    allDisabled = true;
+    await renderIntoHost(
+      <MemoryRouter>
+        <ThemeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <V10ComplianceWatchdogTab
+                key="disabled"
+                orgId={ORG_ID}
+                rooms={[]}
+                selectedRoomId=""
+                onSelectRoomId={() => {}}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await flushUi(8);
+    expect(host.container.text()).toContain("Preview (not enabled for this workspace)");
+    expect(host.container.text()).not.toContain("404 FEATURE_DISABLED");
+
+    // 3. V9ControlCenterPage lazy loading, ABAC, FinOps null KMS dates, OTel empty rooms & /traces lookup
+    const v9Calls: string[] = [];
+    const abacBodies: Array<Record<string, unknown>> = [];
+    let roomsList: Array<Record<string, unknown>> = [
+      {
+        id: ROOM_ID,
+        name: "release",
+        department_id: null,
+        status: "active",
+        created_at: "2026-12-16T00:00:00Z",
+      },
+    ];
+    let finopsDisabled = false;
+    let otelDisabled = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input));
+        const method = init?.method ?? "GET";
+        v9Calls.push(`${method} ${u.pathname}${u.search}`);
+        if (u.pathname.endsWith("/auth/me")) {
+          return makeJsonResponse({
+            user: {
+              id: "usr_v10_01",
+              display_name: "Alex",
+              email: "a@kumiro.example",
+              provider: "github",
+            },
+            workspaces: [
+              { id: ORG_ID, name: "Kumiro", slug: "kumiro", status: "active", role: "owner" },
+            ],
+          });
+        }
+        if (u.pathname === `/orgs/${ORG_ID}/rooms`) {
+          return makeJsonResponse({ items: roomsList });
+        }
+        if (u.pathname.includes("/notifications")) {
+          return makeJsonResponse({ notifications: [], count: 0 });
+        }
+        if (u.pathname.includes("/security/webauthn/")) {
+          return makeJsonResponse({ error: { code: "FEATURE_DISABLED", message: "Off" } }, 404);
+        }
+        if (u.pathname.endsWith("/policies") && method === "GET") {
+          return makeJsonResponse({ policies: [] });
+        }
+        if (u.pathname.endsWith("/policies") && method === "POST") {
+          const b = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          abacBodies.push(b);
+          return makeJsonResponse({ policy: { id: `pol_${abacBodies.length}`, ...b } });
+        }
+        if (u.pathname.endsWith("/finops/summary")) {
+          if (finopsDisabled) {
+            return makeJsonResponse({ error: { code: "FEATURE_DISABLED", message: "Off" } }, 404);
+          }
+          return makeJsonResponse({
+            period_ym: "2026-12",
+            total_spent_microcents: 0,
+            total_budget_microcents: 100000,
+            departments: [],
+            circuit_breakers: [
+              { trip_id: "t_1", trigger_kind: "ewma_spike", ewma_ratio: null, status: "tripped" },
+            ],
+            kms: {
+              key_id: "dek_1",
+              envelope_prefix: "enc:v2:",
+              key_version: 1,
+              rotation_interval_days: 90,
+              last_rotated_at: null,
+              next_rotation_due_at: null,
+              wrapped_records_count: 0,
+            },
+          });
+        }
+        if (u.pathname.endsWith("/traces")) {
+          if (otelDisabled) {
+            return makeJsonResponse({ error: { code: "FEATURE_DISABLED", message: "Off" } }, 404);
+          }
+          return makeJsonResponse({ traces: [{ trace_id: "trc_latest_99" }] });
+        }
+        if (u.pathname.endsWith("/traces/trc_latest_99/flamegraph")) {
+          return makeJsonResponse({
+            trace_id: "trc_latest_99",
+            room_id: ROOM_ID,
+            total_duration_ms: 100,
+            spans: [
+              {
+                span_id: "sp_1",
+                parent_span_id: null,
+                depth: 0,
+                name: "gen_ai.latest.span",
+                operation: "chat",
+                model: "gemini-4",
+                start_offset_ms: 0,
+                duration_ms: 100,
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_microcents: 100,
+                status: "ok",
+              },
+            ],
+          });
+        }
+        if (u.pathname.endsWith("/evals")) return makeJsonResponse({ evals: [] });
+        if (u.pathname.endsWith("/mcp/routers")) return makeJsonResponse({ routers: [] });
+        if (u.pathname.endsWith("/figma/pins")) return makeJsonResponse({ pins: [] });
+        return makeJsonResponse({ ok: true });
+      }),
+    );
+
+    await renderIntoHost(
+      <MemoryRouter key="v9-control-router" initialEntries={["/app/v9-control"]}>
+        <ThemeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <Routes>
+                <Route path="/app/*" element={<ConsoleLayout />}>
+                  <Route path="v9-control" element={<V9ControlCenterPage />} />
+                </Route>
+              </Routes>
+            </ToastProvider>
+          </I18nProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await flushUi(14);
+    expect(v9Calls.some((c) => c.includes("/security/webauthn/"))).toBe(true);
+    expect(v9Calls.some((c) => c.includes("/policies"))).toBe(false);
+    expect(v9Calls.some((c) => c.includes("/finops/summary"))).toBe(false);
+    expect(v9Calls.some((c) => c.includes("/traces"))).toBe(false);
+    expect(host.container.text()).toContain("Preview (not enabled for this workspace)");
+    expect(host.container.text()).not.toContain("404 FEATURE_DISABLED");
+
+    // ABAC tab
+    await clickNode(
+      host.container,
+      findNode(host.container, (n) => n.attributes["data-testid"] === "v9-tab-abac", "abac tab"),
+    );
+    await flushUi(8);
+    const tierSel = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "Policy tier",
+      "tier select",
+    );
+    const tierValues = tierSel.children.map((o) => o.attributes.value);
+    expect(tierValues).toEqual(["org", "department", "room", "agent"]);
+    const modeSel = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "Enforcement mode",
+      "mode select",
+    );
+    expect(modeSel.children.map((o) => o.attributes.value)).toContain("DISABLED");
+    await selectValue(host.container, tierSel, "department");
+    const deptInput = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "ABAC department ID",
+      "dept input",
+    );
+    await inputValue(host.container, deptInput, "dept_eng");
+    const ruleNameInput = findNode(
+      host.container,
+      (n) =>
+        n.tagName === "input" &&
+        n.attributes.placeholder === "e.g. Escalate cross-repo production writes",
+      "rule name",
+    );
+    await inputValue(host.container, ruleNameInput, "Dept Rule");
+    const abacForm = findNode(
+      host.container,
+      (n) => n.tagName === "form" && n.all().includes(ruleNameInput),
+      "abac form",
+    );
+    const aEv = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(aEv, "target", { value: abacForm });
+    await act(async () => {
+      host.container.dispatchEvent(aEv);
+    });
+    await flushUi();
+    expect(abacBodies[0]?.department_id).toBe("dept_eng");
+
+    await selectValue(host.container, tierSel, "room");
+    const roomSel = findNode(
+      host.container,
+      (n) => n.attributes["aria-label"] === "ABAC room ID",
+      "room select",
+    );
+    await selectValue(host.container, roomSel, ROOM_ID);
+    await inputValue(host.container, ruleNameInput, "Room Rule");
+    const aEvRoom = new Event("submit", { bubbles: true, cancelable: true });
+    Object.defineProperty(aEvRoom, "target", { value: abacForm });
+    await act(async () => {
+      host.container.dispatchEvent(aEvRoom);
+    });
+    await flushUi();
+    expect(abacBodies[1]?.room_id).toBe(ROOM_ID);
+
+    // FinOps tab: null KMS dates render Never / — and no "nullx"
+    await clickNode(
+      host.container,
+      findNode(
+        host.container,
+        (n) => n.attributes["data-testid"] === "v9-tab-finops",
+        "finops tab",
+      ),
+    );
+    await flushUi(8);
+    expect(host.container.text()).toContain("Never");
+    expect(host.container.text()).toContain("—");
+    expect(host.container.text()).not.toContain("nullx");
+
+    // OTel tab: loads latest trace from /traces (never trc_v9_preview_01)
+    await clickNode(
+      host.container,
+      findNode(host.container, (n) => n.attributes["data-testid"] === "v9-tab-otel", "otel tab"),
+    );
+    await flushUi(12);
+    expect(v9Calls.some((c) => c.includes("/traces?limit=10"))).toBe(true);
+    expect(v9Calls.some((c) => c.includes("trc_v9_preview_01"))).toBe(false);
+    expect(host.container.text()).toContain("gen_ai.latest.span");
+
+    // Updated flag names on FinOps & OTel preview banners
+    finopsDisabled = true;
+    otelDisabled = true;
+    await clickNode(
+      host.container,
+      findNode(host.container, (n) => n.tagName === "button" && n.text() === "Refresh", "refresh"),
+    );
+    await flushUi(8);
+    expect(host.container.text()).toContain(
+      "V9_OTEL_EVAL_GATE_ENABLED / V9_ECOSYSTEM_2WAY_ENABLED",
+    );
+    await clickNode(
+      host.container,
+      findNode(
+        host.container,
+        (n) => n.attributes["data-testid"] === "v9-tab-finops",
+        "finops tab 2",
+      ),
+    );
+    await clickNode(
+      host.container,
+      findNode(
+        host.container,
+        (n) => n.tagName === "button" && n.text() === "Refresh",
+        "refresh 2",
+      ),
+    );
+    await flushUi(8);
+    expect(host.container.text()).toContain("V9_FINOPS_ROUTER_KMS_V2_ENABLED");
+
+    // Empty rooms -> "Create a room first" and no /rooms/room_default
+    roomsList = [];
+    v9Calls.length = 0;
+    await renderIntoHost(
+      <MemoryRouter key="v9-empty-router" initialEntries={["/app/v9-control?tab=otel"]}>
+        <ThemeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <Routes>
+                <Route path="/app/*" element={<ConsoleLayout key="empty-rooms" />}>
+                  <Route path="v9-control" element={<V9ControlCenterPage />} />
+                </Route>
+              </Routes>
+            </ToastProvider>
+          </I18nProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await flushUi(14);
+    expect(host.container.text()).toContain("Create a room first");
+    expect(v9Calls.some((c) => c.includes("room_default"))).toBe(false);
   });
 });

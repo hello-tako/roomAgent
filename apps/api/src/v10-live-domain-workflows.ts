@@ -5,6 +5,10 @@ import { randomHex } from "./gateway-auth";
 import { bumped, controls, limitedBody } from "./platform-control";
 import { recordRoomActivity } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
+import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "./v10-time-travel-branching";
 import { markRoomTaintedFromExternalInboundIfEnabled } from "./v9-agent-firewall";
 import { decryptOrgEnvelopeV2, encryptOrgEnvelopeV2, KmsEnvelopeError } from "./v9-finops-kms-v2";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
@@ -128,13 +132,6 @@ interface CommerceProductRow {
   published_at: string | null;
   created_at: string;
   updated_at: string;
-}
-
-interface RoomBranchRow {
-  id: string;
-  branch_mode: "speculative" | "parallel";
-  status: "active" | "merged" | "abandoned";
-  shadow_outbound_log_json: string;
 }
 
 export interface ScreenplayCueRecord {
@@ -2649,17 +2646,8 @@ export function registerV10LiveDomainWorkflowRoutes(app: Hono<AppEnv>): void {
       }
     }
 
-    // Check speculative branch shadow mode (zero external mutations when speculative!)
-    const activeBranch = await c.env.DB.prepare(
-      `SELECT id, branch_mode, status, shadow_outbound_log_json
-       FROM v10_room_branches
-       WHERE org_id = ? AND branch_room_id = ? AND status = 'active'
-       LIMIT 1`,
-    )
-      .bind(actor.orgId, actor.roomId)
-      .first<RoomBranchRow>();
-
-    const isSpeculativeBranch = activeBranch?.branch_mode === "speculative";
+    // Check speculative branch shadow mode recursively (zero external mutations when speculative!)
+    const isSpeculativeBranch = await isSpeculativeBranchRoom(c.env.DB, actor.orgId, actor.roomId);
     const shadowMode = isSpeculativeBranch || body.data.dry_run;
     const providerName = connector?.provider ?? product.publish_channel;
 
@@ -2683,31 +2671,21 @@ export function registerV10LiveDomainWorkflowRoutes(app: Hono<AppEnv>): void {
     const nowIso = new Date().toISOString();
 
     if (shadowMode) {
-      if (activeBranch && isSpeculativeBranch) {
-        let shadowLog: unknown[] = [];
-        try {
-          const parsed: unknown = JSON.parse(activeBranch.shadow_outbound_log_json);
-          if (Array.isArray(parsed)) shadowLog = parsed;
-        } catch {
-          shadowLog = [];
-        }
-        shadowLog.push({
+      if (isSpeculativeBranch) {
+        await recordSpeculativeShadowOutbound(c.env.DB, actor.orgId, actor.roomId, {
+          connector: providerName,
           action: "v10.commerce.product_sync_live",
-          product_id: product.id,
-          sku: product.sku,
-          provider: providerName,
-          connector_id: connector?.id ?? null,
-          sync_receipt_sha256: syncReceiptSha256,
-          intercepted_at: nowIso,
+          target: connector?.shop_domain ?? null,
+          actor_id: actor.actorId,
+          timestamp: nowIso,
+          payload: {
+            product_id: product.id,
+            sku: product.sku,
+            provider: providerName,
+            connector_id: connector?.id ?? null,
+            sync_receipt_sha256: syncReceiptSha256,
+          },
         });
-        const trimmedLog = shadowLog.slice(-50);
-        await c.env.DB.prepare(
-          `UPDATE v10_room_branches
-           SET shadow_outbound_log_json = ?, updated_at = ?
-           WHERE id = ? AND org_id = ?`,
-        )
-          .bind(JSON.stringify(trimmedLog), nowIso, activeBranch.id, actor.orgId)
-          .run();
       }
 
       return c.json({
@@ -2780,7 +2758,8 @@ export function registerV10LiveDomainWorkflowRoutes(app: Hono<AppEnv>): void {
       ok: true,
       synced: true,
       shadow_mode: false,
-      external_mutated: true,
+      external_mutated: false,
+      delivery_mode: "recorded_local",
       product_id: updatedProduct.id,
       sku: updatedProduct.sku,
       provider: providerName,

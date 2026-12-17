@@ -198,6 +198,24 @@ export function registerRoomLifecycle(app: ApiApp) {
   }
 }
 
+async function drainR2Prefix(bucket: R2Bucket, prefix: string): Promise<boolean> {
+  let cursor: string | undefined;
+  for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+    // Real R2Bucket.list() always resolves to R2Objects or rejects; guard finite test stubs.
+    const listed = (await bucket.list(
+      cursor ? { prefix, limit: 500, cursor } : { prefix, limit: 500 },
+    )) as R2Objects | undefined;
+    if (!listed?.objects) return false;
+    if (listed.objects.length) {
+      await bucket.delete(listed.objects.map(({ key }) => key));
+    }
+    if (!listed.truncated) return false;
+    if (!listed.cursor) return true;
+    cursor = listed.cursor;
+  }
+  return true;
+}
+
 async function cleanExternalStores(
   env: Env,
   orgId: string,
@@ -233,6 +251,7 @@ async function cleanExternalStores(
   const prefix = `org/${orgId}/project/${roomId}/`;
   const page = await env.ARTIFACTS.list({ prefix, limit: 500 });
   if (page.objects.length) await env.ARTIFACTS.delete(page.objects.map(({ key }) => key));
+  if (page.truncated) return cursor;
   const w3MediaRows = await env.DB.prepare(
     "SELECT id, r2_key FROM w3_rich_artifacts WHERE org_id = ? AND room_id = ? AND r2_key IS NOT NULL LIMIT 501",
   )
@@ -249,9 +268,12 @@ async function cleanExternalStores(
           ).bind(orgId, roomId, r.id),
         ),
       );
+      return cursor;
     }
   }
-  return page.truncated || w3MediaRows.results.length > 500 ? cursor : null;
+  if (await drainR2Prefix(env.ARTIFACTS, `w3-media/${orgId}/${roomId}/`)) return cursor;
+  if (await drainR2Prefix(env.ARTIFACTS, `w3-collab/${orgId}/${roomId}/`)) return cursor;
+  return null;
 }
 
 export async function purgeDeletedRooms(env: Env, nowMs: number) {
@@ -290,6 +312,30 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
       }
       const purgeGuard =
         "AND EXISTS (SELECT 1 FROM claimed_room_purges WHERE org_id=? AND room_id=?) AND EXISTS (SELECT 1 FROM rooms WHERE org_id=? AND id=? AND status='archived' AND deleted_at_ms<=?)";
+      const guardArgs = [orgId, roomId, orgId, roomId, cutoff] as const;
+      const v9V10ChildTables = [
+        "v9_starter_agent_bindings",
+        "v9_agent_elicitations",
+        "v9_mcp_tool_pins",
+        "v9_context_taint_marks",
+        "v9_abac_shadow_logs",
+        "v9_abac_policies",
+        "v9_circuit_breaker_trips",
+        "v9_linear_agent_sessions",
+        "v9_figma_frame_pins",
+        // Delete room-scoped routers explicitly so ON DELETE SET NULL cannot widen them to org-wide.
+        "v9_remote_mcp_routers",
+        "v9_otel_genai_spans",
+        "v9_rubric_eval_runs",
+        "v9_rubric_eval_suites",
+        "v9_public_room_replays",
+        "v10_rich_artifact_versions",
+        "v10_acp_sessions",
+        "v10_screenplay_cues",
+        "v10_spatial_pin_tasks",
+        "v10_localization_runs",
+        "v10_watchdog_incidents",
+      ] as const;
       const w2ChildTables = [
         "mcp_resource_subscriptions",
         "mcp_elicitations",
@@ -325,16 +371,138 @@ export async function purgeDeletedRooms(env: Env, nowMs: number) {
         "w4_education_rubrics",
       ] as const;
       const batchResults = await env.DB.batch([
-        ...[...w2ChildTables, ...w3ChildTables, ...w4ChildTables].map((table) =>
-          env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
-            orgId,
-            roomId,
-            orgId,
-            roomId,
-            orgId,
-            roomId,
-            cutoff,
-          ),
+        // Pending pre-consent OAuth grants may have org_id IS NULL while referencing target_room_id.
+        // Deny active/pending grants when clearing target_room_id so they cannot widen to org-wide.
+        env.DB.prepare(
+          `UPDATE mcp_oauth_grants
+           SET target_room_id=NULL,
+               status=CASE WHEN status IN ('pending','approved') THEN 'denied' ELSE status END
+           WHERE (org_id=? OR org_id IS NULL) AND target_room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v9_taint_approval_redemptions
+           WHERE org_id=? AND (
+             room_id=?
+             OR approval_id IN (SELECT id FROM risky_action_approvals WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `UPDATE v9_cloud_worktrees SET parent_worktree_id=NULL
+           WHERE org_id=? AND parent_worktree_id IS NOT NULL AND (
+             room_id=?
+             OR task_id IN (SELECT id FROM tasks WHERE org_id=? AND room_id=?)
+             OR artifact_id IN (SELECT id FROM artifacts WHERE org_id=? AND room_id=?)
+             OR parent_worktree_id IN (
+               SELECT id FROM v9_cloud_worktrees
+               WHERE org_id=? AND (
+                 room_id=?
+                 OR task_id IN (SELECT id FROM tasks WHERE org_id=? AND room_id=?)
+                 OR artifact_id IN (SELECT id FROM artifacts WHERE org_id=? AND room_id=?)
+               )
+             )
+           ) ${purgeGuard}`,
+        ).bind(
+          orgId,
+          roomId,
+          orgId,
+          roomId,
+          orgId,
+          roomId,
+          orgId,
+          roomId,
+          orgId,
+          roomId,
+          orgId,
+          roomId,
+          ...guardArgs,
+        ),
+        env.DB.prepare(
+          `DELETE FROM v9_cloud_worktrees
+           WHERE org_id=? AND (
+             room_id=?
+             OR task_id IN (SELECT id FROM tasks WHERE org_id=? AND room_id=?)
+             OR artifact_id IN (SELECT id FROM artifacts WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v9_ephemeral_task_tokens
+           WHERE org_id=? AND (
+             room_id=?
+             OR task_id IN (SELECT id FROM tasks WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v9_finops_microcent_ledger
+           WHERE org_id=? AND (
+             room_id=?
+             OR task_id IN (SELECT id FROM tasks WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_room_branches
+           WHERE org_id=? AND (
+             branch_room_id=?
+             OR parent_room_id=?
+             OR checkpoint_id IN (SELECT id FROM v10_room_checkpoints WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_room_checkpoints WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_swarm_branches
+           WHERE org_id=? AND (
+             room_id=?
+             OR swarm_id IN (SELECT id FROM v10_swarm_runs WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_swarm_runs WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_commerce_webhook_events
+           WHERE org_id=? AND (
+             room_id=?
+             OR connector_id IN (SELECT id FROM v10_commerce_connectors WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_commerce_connectors WHERE org_id=? AND room_id=? ${purgeGuard}`,
+        ).bind(orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_kg_provenance_pins
+           WHERE org_id=? AND (
+             room_id=?
+             OR node_id IN (SELECT id FROM v10_kg_nodes WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_kg_conflicts
+           WHERE org_id=? AND (
+             room_id=?
+             OR existing_node_id IN (SELECT id FROM v10_kg_nodes WHERE org_id=? AND room_id=?)
+             OR challenger_node_id IN (SELECT id FROM v10_kg_nodes WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, roomId, orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(
+          `DELETE FROM v10_kg_edges
+           WHERE org_id=? AND (
+             src_node_id IN (SELECT id FROM v10_kg_nodes WHERE org_id=? AND room_id=?)
+             OR dst_node_id IN (SELECT id FROM v10_kg_nodes WHERE org_id=? AND room_id=?)
+           ) ${purgeGuard}`,
+        ).bind(orgId, orgId, roomId, orgId, roomId, ...guardArgs),
+        env.DB.prepare(`DELETE FROM v10_kg_nodes WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
+          orgId,
+          roomId,
+          ...guardArgs,
+        ),
+        ...[...v9V10ChildTables, ...w2ChildTables, ...w3ChildTables, ...w4ChildTables].map(
+          (table) =>
+            env.DB.prepare(`DELETE FROM ${table} WHERE org_id=? AND room_id=? ${purgeGuard}`).bind(
+              orgId,
+              roomId,
+              ...guardArgs,
+            ),
         ),
         env.DB.prepare(
           `UPDATE w4_agency_clients SET hub_room_id=NULL WHERE org_id=? AND hub_room_id=? ${purgeGuard}`,

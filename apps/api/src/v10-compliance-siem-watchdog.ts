@@ -16,6 +16,7 @@ import {
   appendImmutableAuditEvent,
   resolveAuditChainKey,
   verifyImmutableAuditChain,
+  type ImmutableAuditActorType,
 } from "./w1-audit-log";
 import {
   enforceW7RoomRbacIfEnabled,
@@ -36,6 +37,7 @@ type Ctx = Context<EnvVars>;
 
 type V10ComplianceEnv = Env & {
   MERKLE_SIGNING_KEY_PKCS8_B64?: string;
+  ENV?: string;
   ENVIRONMENT?: string;
   ARTIFACTS?: R2Bucket;
 };
@@ -425,23 +427,15 @@ class ComplianceSigningKeyError extends Error {
   }
 }
 
-function isProductionOrStagingEnv(env: V10ComplianceEnv): boolean {
+const LOCAL_DEV_TEST_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isLocalDevOrTestEnv(env: V10ComplianceEnv): boolean {
   const environment =
     typeof env.ENVIRONMENT === "string" ? env.ENVIRONMENT.trim().toLowerCase() : "";
-  const legacyEnv =
-    typeof (env as { ENV?: unknown }).ENV === "string"
-      ? ((env as { ENV: string }).ENV ?? "").trim().toLowerCase()
-      : "";
-  return (
-    environment === "production" ||
-    environment === "staging" ||
-    environment === "prod-kumiro" ||
-    environment === "staging-kumiro" ||
-    legacyEnv === "production" ||
-    legacyEnv === "staging" ||
-    legacyEnv === "prod-kumiro" ||
-    legacyEnv === "staging-kumiro"
-  );
+  const runtimeEnv = typeof env.ENV === "string" ? env.ENV.trim().toLowerCase() : "";
+  const environmentAllowed = environment === "" || LOCAL_DEV_TEST_ENVS.has(environment);
+  const runtimeEnvAllowed = runtimeEnv === "" || LOCAL_DEV_TEST_ENVS.has(runtimeEnv);
+  return environmentAllowed && runtimeEnvAllowed;
 }
 
 let deterministicDevEd25519SignerPromise: Promise<{
@@ -504,10 +498,10 @@ async function resolveComplianceEd25519Signer(env: V10ComplianceEnv): Promise<{
     return { privateKey, publicKeySpkiB64 };
   }
 
-  if (isProductionOrStagingEnv(env)) {
+  if (!isLocalDevOrTestEnv(env)) {
     throw new ComplianceSigningKeyError(
       "MERKLE_SIGNING_KEY_UNCONFIGURED",
-      "MERKLE_SIGNING_KEY_PKCS8_B64 must be configured in production and staging environments.",
+      "MERKLE_SIGNING_KEY_PKCS8_B64 must be configured in non-local environments.",
     );
   }
 
@@ -3314,291 +3308,43 @@ export function registerV10ComplianceSiemWatchdogRoutes(app: ApiApp): void {
       );
     }
 
-    // Decrypt secrets via KMS v2 BEFORE delivery — fails closed with 410 if org is crypto-shredded.
-    let signingSecret: string;
-    let authSecret: string | null = null;
-    try {
-      signingSecret = await decryptOrgEnvelopeV2(c.env, auth.orgId, sink.signing_secret_enc);
-      if (sink.auth_secret_enc) {
-        authSecret = await decryptOrgEnvelopeV2(c.env, auth.orgId, sink.auth_secret_enc);
-      }
-    } catch (err) {
-      const mapped = mapKmsErrorResponse(c, err);
+    const flushResult = await flushSingleSiemSink(c.env, sink, batchLimit);
+    if (flushResult.ok) {
+      setSecurityHeaders(c);
+      return c.json(flushResult.payload);
+    }
+    if (flushResult.kind === "kms_error") {
+      const mapped = mapKmsErrorResponse(c, flushResult.error);
       if (mapped) return mapped;
-      throw err;
+      throw flushResult.error;
     }
-
-    // Defensively validate persisted sink target parameters before delivery (even if 0 events).
-    let validatedR2Prefix: string | null = null;
-    const trimmedAuthHeaderName = sink.auth_header_name.trim();
-    if (sink.provider === "r2_worm") {
-      const rawPrefix =
-        sink.r2_prefix && sink.r2_prefix.trim().length > 0
-          ? sink.r2_prefix
-          : `siem-ocsf/${auth.orgId}`;
-      const prefixRes = validateTenantR2Prefix(rawPrefix, auth.orgId);
-      if (!prefixRes.ok) {
-        return jsonErr(c, prefixRes.status, prefixRes.code, prefixRes.message);
-      }
-      validatedR2Prefix = prefixRes.prefix;
-    } else if (!isAllowedSiemAuthHeaderName(trimmedAuthHeaderName)) {
-      return jsonErr(c, 400, "INVALID_INPUT", "Invalid or reserved auth_header_name.");
+    if (flushResult.kind === "invalid") {
+      return jsonErr(c, flushResult.status, flushResult.code, flushResult.message);
     }
-
-    const rowsRes = await c.env.DB.prepare(
-      `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id,
-              category, action, target_type, target_id, metadata_json, ip_hash, created_at
-       FROM org_immutable_audit_logs
-       WHERE org_id = ? AND seq > ?
-       ORDER BY seq ASC
-       LIMIT ?`,
-    )
-      .bind(auth.orgId, sink.cursor_seq, batchLimit)
-      .all<AuditLogOcsfInput>();
-
-    const rows = rowsRes.results ?? [];
-    if (rows.length === 0) {
-      setSecurityHeaders(c);
-      return c.json({
-        delivered: true,
-        provider: sink.provider,
-        events_count: 0,
-        from_seq: null,
-        to_seq: null,
-        cursor_seq: sink.cursor_seq,
-        r2_worm_key: null,
-      });
-    }
-
-    const fromSeq = rows[0]!.seq;
-    const toSeq = rows[rows.length - 1]!.seq;
-    const events = rows
-      .map((row) => mapAuditEventToOcsfV1_1(row))
-      .filter((ev) => ev.severity_id >= sink.min_severity_id);
-    const nowIso = new Date().toISOString();
-
-    if (events.length === 0) {
-      await c.env.DB.prepare(
-        `UPDATE v10_siem_stream_sinks
-         SET cursor_seq = CASE WHEN cursor_seq < ? THEN ? ELSE cursor_seq END,
-             updated_at = ?
-         WHERE id = ? AND org_id = ?`,
-      )
-        .bind(toSeq, toSeq, nowIso, sink.id, auth.orgId)
-        .run();
-
-      setSecurityHeaders(c);
-      return c.json({
-        delivered: true,
-        provider: sink.provider,
-        events_count: 0,
-        skipped_below_severity: rows.length,
-        from_seq: fromSeq,
-        to_seq: toSeq,
-        cursor_seq: toSeq,
-        r2_worm_key: null,
-      });
-    }
-
-    if (sink.provider === "r2_worm") {
-      const complianceEnv = c.env as V10ComplianceEnv;
-      if (!complianceEnv.ARTIFACTS || typeof complianceEnv.ARTIFACTS.put !== "function") {
-        return jsonErr(c, 503, "R2_UNAVAILABLE", "ARTIFACTS R2 bucket is not bound.");
-      }
-      const prefix = validatedR2Prefix ?? `siem-ocsf/${auth.orgId}`;
-      const wormKey = `${prefix}/${sink.id}/${fromSeq}-${toSeq}.ndjson`;
-      const ndjsonBody = events.map((ev) => canonicalizeJcs(ev)).join("\n") + "\n";
-
-      await complianceEnv.ARTIFACTS.put(wormKey, ndjsonBody, {
-        onlyIf: { etagDoesNotMatch: "*" },
-        httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" },
-        customMetadata: {
-          ocsf_version: "1.1.0",
-          cursor_range: `${fromSeq}-${toSeq}`,
-          worm_retention: "immutable",
-        },
-      });
-
-      await c.env.DB.prepare(
-        `UPDATE v10_siem_stream_sinks
-         SET cursor_seq = CASE WHEN cursor_seq < ? THEN ? ELSE cursor_seq END,
-             consecutive_failures = 0,
-             last_delivered_at = ?,
-             last_error_code = NULL,
-             updated_at = ?
-         WHERE id = ? AND org_id = ?`,
-      )
-        .bind(toSeq, toSeq, nowIso, nowIso, sink.id, auth.orgId)
-        .run();
-
-      setSecurityHeaders(c);
-      return c.json({
-        delivered: true,
-        provider: sink.provider,
-        events_count: events.length,
-        from_seq: fromSeq,
-        to_seq: toSeq,
-        cursor_seq: toSeq,
-        r2_worm_key: wormKey,
-      });
-    }
-
-    if (!sink.endpoint_url) {
-      return jsonErr(c, 400, "INVALID_INPUT", "HTTP SIEM sink is missing endpoint_url.");
-    }
-
-    const pinnedTarget = await resolveAndPinSafeEgressTarget(sink.endpoint_url, runtimeFetch, {
-      requireDnsAnswer: true,
-    });
-    if (!pinnedTarget.ok || pinnedTarget.pinnedIps.length === 0) {
-      const reason = pinnedTarget.ok ? "SSRF_DNS_UNRESOLVED" : pinnedTarget.reason;
-      return jsonErr(
-        c,
-        400,
-        reason,
-        "SIEM endpoint_url was rejected by SSRF IP-pinning security policy.",
-      );
-    }
-    if (pinnedTarget.url.protocol !== "https:") {
-      return jsonErr(c, 400, "HTTPS_REQUIRED", "SIEM endpoint_url must use HTTPS.");
-    }
-
-    const pinnedFetch = createIpPinnedFetch(
-      runtimeFetch,
-      pinnedTarget.hostname,
-      pinnedTarget.pinnedIps,
-      runtimeFetch,
-    );
-
-    const rawBody = JSON.stringify({
-      ocsf_version: "1.1.0",
-      provider: sink.provider,
-      org_id: auth.orgId,
-      sink_id: sink.id,
-      cursor_range: `${fromSeq}-${toSeq}`,
-      events,
-    });
-    const ts = Math.floor(Date.now() / 1000);
-    const hmac = await hmacSha256Hex(signingSecret, `${ts}.${rawBody}`);
-
-    const headers: Record<string, string> = {};
-    if (authSecret) {
-      if (trimmedAuthHeaderName.toLowerCase() === "authorization" && !authSecret.includes(" ")) {
-        headers[trimmedAuthHeaderName] =
-          sink.provider === "splunk_hec" ? `Splunk ${authSecret}` : `Bearer ${authSecret}`;
-      } else {
-        headers[trimmedAuthHeaderName] = authSecret;
-      }
-    }
-    headers["content-type"] = "application/json; charset=utf-8";
-    headers["x-kumiro-ocsf-version"] = "1.1.0";
-    headers["x-kumiro-cursor-range"] = `${fromSeq}-${toSeq}`;
-    headers["x-kumiro-signature-256"] = `t=${ts},v1=${hmac}`;
-
-    let httpStatus: number | null = null;
-    let errorCode: string;
-    let isDnsRebindFailure = false;
-
-    try {
-      const res = await fetchWithAbortTimeout(
-        pinnedFetch,
-        pinnedTarget.url.toString(),
-        {
-          method: "POST",
-          redirect: "manual",
-          headers,
-          body: rawBody,
-        },
-        SIEM_HTTP_TIMEOUT_MS,
-      );
-      httpStatus = res.status;
-      if (res.status >= 200 && res.status < 300) {
-        await c.env.DB.prepare(
-          `UPDATE v10_siem_stream_sinks
-           SET cursor_seq = CASE WHEN cursor_seq < ? THEN ? ELSE cursor_seq END,
-               consecutive_failures = 0,
-               last_delivered_at = ?,
-               last_error_code = NULL,
-               updated_at = ?
-           WHERE id = ? AND org_id = ?`,
-        )
-          .bind(toSeq, toSeq, nowIso, nowIso, sink.id, auth.orgId)
-          .run();
-
-        setSecurityHeaders(c);
-        return c.json({
-          delivered: true,
-          provider: sink.provider,
-          http_status: res.status,
-          events_count: events.length,
-          from_seq: fromSeq,
-          to_seq: toSeq,
-          cursor_seq: toSeq,
-          r2_worm_key: null,
-        });
-      }
-      errorCode = `HTTP_${res.status}`;
-    } catch (err) {
-      if (err instanceof EgressDnsRebindError) {
-        isDnsRebindFailure = true;
-        errorCode = err.code;
-      } else {
-        errorCode = "SIEM_NETWORK_ERROR";
-      }
-    }
-
-    const nextFailures = sink.consecutive_failures + 1;
-    const nextStatus: SiemSinkStatus =
-      nextFailures >= SIEM_CIRCUIT_OPEN_THRESHOLD ? "circuit_open" : sink.status;
-
-    await c.env.DB.prepare(
-      `UPDATE v10_siem_stream_sinks
-       SET consecutive_failures = ?,
-           status = ?,
-           last_error_code = ?,
-           updated_at = ?
-       WHERE id = ? AND org_id = ?`,
-    )
-      .bind(nextFailures, nextStatus, errorCode, nowIso, sink.id, auth.orgId)
-      .run();
-
-    await recordScrubbedSiemDeadLetter(c.env.DB, {
-      orgId: auth.orgId,
-      sinkId: sink.id,
-      provider: sink.provider,
-      fromSeq,
-      toSeq,
-      eventsCount: events.length,
-      attempts: nextFailures,
-      httpStatus,
-      errorCode: errorCode ?? "SIEM_DELIVERY_FAILED",
-      sinkStatus: nextStatus,
-      createdAt: nowIso,
-    });
 
     setSecurityHeaders(c);
     return c.json(
       {
         delivered: false,
-        provider: sink.provider,
-        http_status: httpStatus,
-        cursor_seq: sink.cursor_seq,
-        consecutive_failures: nextFailures,
-        sink_status: nextStatus,
+        provider: flushResult.provider,
+        http_status: flushResult.httpStatus,
+        cursor_seq: flushResult.cursorSeq,
+        consecutive_failures: flushResult.consecutiveFailures,
+        sink_status: flushResult.sinkStatus,
         error: {
-          code: isDnsRebindFailure
-            ? errorCode
-            : nextStatus === "circuit_open"
+          code: flushResult.isDnsRebindFailure
+            ? flushResult.errorCode
+            : flushResult.sinkStatus === "circuit_open"
               ? "SIEM_CIRCUIT_OPEN"
               : "SIEM_DELIVERY_FAILED",
           message:
-            nextStatus === "circuit_open"
+            flushResult.sinkStatus === "circuit_open"
               ? "SIEM sink delivery failed and circuit breaker opened."
               : "SIEM sink delivery failed.",
           request_id: c.get("requestId"),
         },
       },
-      isDnsRebindFailure ? 400 : 502,
+      flushResult.isDnsRebindFailure ? 400 : 502,
     );
   });
 
@@ -3691,21 +3437,460 @@ export function registerV10ComplianceSiemWatchdogRoutes(app: ApiApp): void {
       );
     }
 
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const stuckCutoffIso = new Date(nowMs - rawStuckTimeout * 1000).toISOString();
+    const scanResult = await executeWatchdogRoomScan(c.env, {
+      orgId,
+      roomId,
+      actorType: "human",
+      actorId,
+      dryRun,
+      simulateFault,
+      stuckTimeoutSeconds: rawStuckTimeout,
+    });
 
-    // Load room state cleanly in parallel (100% read-only phase).
-    const [
-      roomTasksRes,
-      roomDepsRes,
-      roomLeasesRes,
-      activeAgentsRes,
-      trippedBreakersRes,
-      stalledRunsRes,
-    ] = await Promise.all([
-      c.env.DB.prepare(
-        `SELECT t.id, t.title, t.state, t.assignee_id, t.version, t.created_at, t.updated_at,
+    setSecurityHeaders(c);
+    return c.json(scanResult);
+  });
+}
+
+type SingleSiemFlushResult =
+  | { ok: true; eventsCount: number; payload: Record<string, unknown> }
+  | { ok: false; kind: "kms_error"; error: unknown }
+  | { ok: false; kind: "invalid"; status: 400 | 403 | 503; code: string; message: string }
+  | {
+      ok: false;
+      kind: "delivery_failed";
+      isDnsRebindFailure: boolean;
+      provider: SiemProvider;
+      httpStatus: number | null;
+      cursorSeq: number;
+      consecutiveFailures: number;
+      sinkStatus: SiemSinkStatus;
+      errorCode: string;
+    };
+
+async function flushSingleSiemSink(
+  env: Env,
+  sink: V10SiemSinkRow,
+  batchLimit: number,
+): Promise<SingleSiemFlushResult> {
+  const orgId = sink.org_id;
+
+  // Decrypt secrets via KMS v2 BEFORE delivery — fails closed with 410 if org is crypto-shredded.
+  let signingSecret: string;
+  let authSecret: string | null = null;
+  try {
+    signingSecret = await decryptOrgEnvelopeV2(env, orgId, sink.signing_secret_enc);
+    if (sink.auth_secret_enc) {
+      authSecret = await decryptOrgEnvelopeV2(env, orgId, sink.auth_secret_enc);
+    }
+  } catch (err) {
+    return { ok: false, kind: "kms_error", error: err };
+  }
+
+  // Defensively validate persisted sink target parameters before delivery (even if 0 events).
+  let validatedR2Prefix: string | null = null;
+  const trimmedAuthHeaderName = sink.auth_header_name.trim();
+  if (sink.provider === "r2_worm") {
+    const rawPrefix =
+      sink.r2_prefix && sink.r2_prefix.trim().length > 0 ? sink.r2_prefix : `siem-ocsf/${orgId}`;
+    const prefixRes = validateTenantR2Prefix(rawPrefix, orgId);
+    if (!prefixRes.ok) {
+      return {
+        ok: false,
+        kind: "invalid",
+        status: prefixRes.status,
+        code: prefixRes.code,
+        message: prefixRes.message,
+      };
+    }
+    validatedR2Prefix = prefixRes.prefix;
+  } else if (!isAllowedSiemAuthHeaderName(trimmedAuthHeaderName)) {
+    return {
+      ok: false,
+      kind: "invalid",
+      status: 400,
+      code: "INVALID_INPUT",
+      message: "Invalid or reserved auth_header_name.",
+    };
+  }
+
+  const rowsRes = await env.DB.prepare(
+    `SELECT id, org_id, seq, prev_hash, entry_hash, actor_type, actor_id,
+            category, action, target_type, target_id, metadata_json, ip_hash, created_at
+     FROM org_immutable_audit_logs
+     WHERE org_id = ? AND seq > ?
+     ORDER BY seq ASC
+     LIMIT ?`,
+  )
+    .bind(orgId, sink.cursor_seq, batchLimit)
+    .all<AuditLogOcsfInput>();
+
+  const rows = rowsRes.results ?? [];
+  if (rows.length === 0) {
+    return {
+      ok: true,
+      eventsCount: 0,
+      payload: {
+        delivered: true,
+        provider: sink.provider,
+        events_count: 0,
+        from_seq: null,
+        to_seq: null,
+        cursor_seq: sink.cursor_seq,
+        r2_worm_key: null,
+      },
+    };
+  }
+
+  const fromSeq = rows[0]!.seq;
+  const toSeq = rows[rows.length - 1]!.seq;
+  const events = rows
+    .map((row) => mapAuditEventToOcsfV1_1(row))
+    .filter((ev) => ev.severity_id >= sink.min_severity_id);
+  const nowIso = new Date().toISOString();
+
+  if (events.length === 0) {
+    await env.DB.prepare(
+      `UPDATE v10_siem_stream_sinks
+       SET cursor_seq = CASE WHEN cursor_seq < ? THEN ? ELSE cursor_seq END,
+           updated_at = ?
+       WHERE id = ? AND org_id = ?`,
+    )
+      .bind(toSeq, toSeq, nowIso, sink.id, orgId)
+      .run();
+
+    return {
+      ok: true,
+      eventsCount: 0,
+      payload: {
+        delivered: true,
+        provider: sink.provider,
+        events_count: 0,
+        skipped_below_severity: rows.length,
+        from_seq: fromSeq,
+        to_seq: toSeq,
+        cursor_seq: toSeq,
+        r2_worm_key: null,
+      },
+    };
+  }
+
+  if (sink.provider === "r2_worm") {
+    const complianceEnv = env as V10ComplianceEnv;
+    if (!complianceEnv.ARTIFACTS || typeof complianceEnv.ARTIFACTS.put !== "function") {
+      return {
+        ok: false,
+        kind: "invalid",
+        status: 503,
+        code: "R2_UNAVAILABLE",
+        message: "ARTIFACTS R2 bucket is not bound.",
+      };
+    }
+    const prefix = validatedR2Prefix ?? `siem-ocsf/${orgId}`;
+    const wormKey = `${prefix}/${sink.id}/${fromSeq}-${toSeq}.ndjson`;
+    const ndjsonBody = events.map((ev) => canonicalizeJcs(ev)).join("\n") + "\n";
+
+    await complianceEnv.ARTIFACTS.put(wormKey, ndjsonBody, {
+      onlyIf: { etagDoesNotMatch: "*" },
+      httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" },
+      customMetadata: {
+        ocsf_version: "1.1.0",
+        cursor_range: `${fromSeq}-${toSeq}`,
+        worm_retention: "immutable",
+      },
+    });
+
+    await env.DB.prepare(
+      `UPDATE v10_siem_stream_sinks
+       SET cursor_seq = CASE WHEN cursor_seq < ? THEN ? ELSE cursor_seq END,
+           consecutive_failures = 0,
+           last_delivered_at = ?,
+           last_error_code = NULL,
+           updated_at = ?
+       WHERE id = ? AND org_id = ?`,
+    )
+      .bind(toSeq, toSeq, nowIso, nowIso, sink.id, orgId)
+      .run();
+
+    return {
+      ok: true,
+      eventsCount: events.length,
+      payload: {
+        delivered: true,
+        provider: sink.provider,
+        events_count: events.length,
+        from_seq: fromSeq,
+        to_seq: toSeq,
+        cursor_seq: toSeq,
+        r2_worm_key: wormKey,
+      },
+    };
+  }
+
+  if (!sink.endpoint_url) {
+    return {
+      ok: false,
+      kind: "invalid",
+      status: 400,
+      code: "INVALID_INPUT",
+      message: "HTTP SIEM sink is missing endpoint_url.",
+    };
+  }
+
+  const pinnedTarget = await resolveAndPinSafeEgressTarget(sink.endpoint_url, runtimeFetch, {
+    requireDnsAnswer: true,
+  });
+  if (!pinnedTarget.ok || pinnedTarget.pinnedIps.length === 0) {
+    const reason = pinnedTarget.ok ? "SSRF_DNS_UNRESOLVED" : pinnedTarget.reason;
+    return {
+      ok: false,
+      kind: "invalid",
+      status: 400,
+      code: reason,
+      message: "SIEM endpoint_url was rejected by SSRF IP-pinning security policy.",
+    };
+  }
+  if (pinnedTarget.url.protocol !== "https:") {
+    return {
+      ok: false,
+      kind: "invalid",
+      status: 400,
+      code: "HTTPS_REQUIRED",
+      message: "SIEM endpoint_url must use HTTPS.",
+    };
+  }
+
+  const pinnedFetch = createIpPinnedFetch(
+    runtimeFetch,
+    pinnedTarget.hostname,
+    pinnedTarget.pinnedIps,
+    runtimeFetch,
+  );
+
+  const rawBody = JSON.stringify({
+    ocsf_version: "1.1.0",
+    provider: sink.provider,
+    org_id: orgId,
+    sink_id: sink.id,
+    cursor_range: `${fromSeq}-${toSeq}`,
+    events,
+  });
+  const ts = Math.floor(Date.now() / 1000);
+  const hmac = await hmacSha256Hex(signingSecret, `${ts}.${rawBody}`);
+
+  const headers: Record<string, string> = {};
+  if (authSecret) {
+    if (trimmedAuthHeaderName.toLowerCase() === "authorization" && !authSecret.includes(" ")) {
+      headers[trimmedAuthHeaderName] =
+        sink.provider === "splunk_hec" ? `Splunk ${authSecret}` : `Bearer ${authSecret}`;
+    } else {
+      headers[trimmedAuthHeaderName] = authSecret;
+    }
+  }
+  headers["content-type"] = "application/json; charset=utf-8";
+  headers["x-kumiro-ocsf-version"] = "1.1.0";
+  headers["x-kumiro-cursor-range"] = `${fromSeq}-${toSeq}`;
+  headers["x-kumiro-signature-256"] = `t=${ts},v1=${hmac}`;
+
+  let httpStatus: number | null = null;
+  let errorCode: string;
+  let isDnsRebindFailure = false;
+
+  try {
+    const res = await fetchWithAbortTimeout(
+      pinnedFetch,
+      pinnedTarget.url.toString(),
+      {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: rawBody,
+      },
+      SIEM_HTTP_TIMEOUT_MS,
+    );
+    httpStatus = res.status;
+    if (res.status >= 200 && res.status < 300) {
+      await env.DB.prepare(
+        `UPDATE v10_siem_stream_sinks
+         SET cursor_seq = CASE WHEN cursor_seq < ? THEN ? ELSE cursor_seq END,
+             consecutive_failures = 0,
+             last_delivered_at = ?,
+             last_error_code = NULL,
+             updated_at = ?
+         WHERE id = ? AND org_id = ?`,
+      )
+        .bind(toSeq, toSeq, nowIso, nowIso, sink.id, orgId)
+        .run();
+
+      return {
+        ok: true,
+        eventsCount: events.length,
+        payload: {
+          delivered: true,
+          provider: sink.provider,
+          http_status: res.status,
+          events_count: events.length,
+          from_seq: fromSeq,
+          to_seq: toSeq,
+          cursor_seq: toSeq,
+          r2_worm_key: null,
+        },
+      };
+    }
+    errorCode = `HTTP_${res.status}`;
+  } catch (err) {
+    if (err instanceof EgressDnsRebindError) {
+      isDnsRebindFailure = true;
+      errorCode = err.code;
+    } else {
+      errorCode = "SIEM_NETWORK_ERROR";
+    }
+  }
+
+  const nextFailures = sink.consecutive_failures + 1;
+  const nextStatus: SiemSinkStatus =
+    nextFailures >= SIEM_CIRCUIT_OPEN_THRESHOLD ? "circuit_open" : sink.status;
+
+  await env.DB.prepare(
+    `UPDATE v10_siem_stream_sinks
+     SET consecutive_failures = ?,
+         status = ?,
+         last_error_code = ?,
+         updated_at = ?
+     WHERE id = ? AND org_id = ?`,
+  )
+    .bind(nextFailures, nextStatus, errorCode, nowIso, sink.id, orgId)
+    .run();
+
+  await recordScrubbedSiemDeadLetter(env.DB, {
+    orgId,
+    sinkId: sink.id,
+    provider: sink.provider,
+    fromSeq,
+    toSeq,
+    eventsCount: events.length,
+    attempts: nextFailures,
+    httpStatus,
+    errorCode: errorCode ?? "SIEM_DELIVERY_FAILED",
+    sinkStatus: nextStatus,
+    createdAt: nowIso,
+  });
+
+  return {
+    ok: false,
+    kind: "delivery_failed",
+    isDnsRebindFailure,
+    provider: sink.provider,
+    httpStatus,
+    cursorSeq: sink.cursor_seq,
+    consecutiveFailures: nextFailures,
+    sinkStatus: nextStatus,
+    errorCode,
+  };
+}
+
+/**
+ * Bounded periodic SIEM OCSF flush sweep executed from Worker scheduled().
+ * Performs zero D1 work when V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED !== "1".
+ */
+export async function flushActiveSiemSinks(
+  env: Env,
+  maxSinks = 20,
+): Promise<{ checked: number; delivered: number; failed: number; events: number }> {
+  if (!isUltraFlagEnabled(env, "V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED")) {
+    return { checked: 0, delivered: 0, failed: 0, events: 0 };
+  }
+  const boundedLimit = Number.isFinite(maxSinks)
+    ? Math.max(0, Math.min(100, Math.floor(maxSinks)))
+    : 20;
+  if (boundedLimit === 0) {
+    return { checked: 0, delivered: 0, failed: 0, events: 0 };
+  }
+
+  const sinksRes = await env.DB.prepare(
+    `SELECT s.*
+     FROM v10_siem_stream_sinks s
+     JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+     WHERE s.status = 'active'
+       AND EXISTS (
+         SELECT 1 FROM org_immutable_audit_logs a
+         WHERE a.org_id = s.org_id AND a.seq > s.cursor_seq
+       )
+     ORDER BY COALESCE(s.last_delivered_at, '') ASC, s.updated_at ASC, s.id ASC
+     LIMIT ?`,
+  )
+    .bind(boundedLimit)
+    .all<V10SiemSinkRow>();
+
+  let checked = 0;
+  let delivered = 0;
+  let failed = 0;
+  let events = 0;
+
+  for (const sink of sinksRes.results ?? []) {
+    checked += 1;
+    try {
+      const res = await flushSingleSiemSink(env, sink, 100);
+      if (res.ok) {
+        if (res.eventsCount > 0) {
+          delivered += 1;
+          events += res.eventsCount;
+        }
+      } else {
+        failed += 1;
+      }
+    } catch {
+      failed += 1;
+    }
+  }
+
+  return { checked, delivered, failed, events };
+}
+
+async function executeWatchdogRoomScan(
+  env: Env,
+  params: {
+    orgId: string;
+    roomId: string;
+    actorType: ImmutableAuditActorType;
+    actorId: string;
+    dryRun: boolean;
+    simulateFault: WatchdogSimulateFault | null;
+    stuckTimeoutSeconds: number;
+    skipAuditWhenClean?: boolean;
+  },
+): Promise<{
+  resilience_score: number;
+  dry_run: boolean;
+  findings: Array<Record<string, unknown>>;
+  incidents_created: ReturnType<typeof serializeWatchdogIncidentRow>[];
+}> {
+  const {
+    orgId,
+    roomId,
+    actorType,
+    actorId,
+    dryRun,
+    simulateFault,
+    stuckTimeoutSeconds,
+    skipAuditWhenClean = false,
+  } = params;
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const stuckCutoffIso = new Date(nowMs - stuckTimeoutSeconds * 1000).toISOString();
+
+  // Load room state cleanly in parallel (100% read-only phase).
+  const [
+    roomTasksRes,
+    roomDepsRes,
+    roomLeasesRes,
+    activeAgentsRes,
+    trippedBreakersRes,
+    stalledRunsRes,
+  ] = await Promise.all([
+    env.DB.prepare(
+      `SELECT t.id, t.title, t.state, t.assignee_id, t.version, t.created_at, t.updated_at,
                 e.status AS assignee_status,
                 rm.status AS room_membership_status
          FROM tasks t
@@ -3715,36 +3900,36 @@ export function registerV10ComplianceSiemWatchdogRoutes(app: ApiApp): void {
           AND rm.employee_id = t.assignee_id AND rm.status = 'active'
          WHERE t.org_id = ? AND t.room_id = ?
          ORDER BY t.created_at ASC, t.id ASC`,
-      )
-        .bind(orgId, roomId)
-        .all<{
-          id: string;
-          title: string;
-          state: string;
-          assignee_id: string | null;
-          version: number;
-          created_at: string;
-          updated_at: string;
-          assignee_status: string | null;
-          room_membership_status: string | null;
-        }>(),
-      c.env.DB.prepare(
-        `SELECT td.task_id, td.depends_on, child.state AS child_state, parent.state AS parent_state
+    )
+      .bind(orgId, roomId)
+      .all<{
+        id: string;
+        title: string;
+        state: string;
+        assignee_id: string | null;
+        version: number;
+        created_at: string;
+        updated_at: string;
+        assignee_status: string | null;
+        room_membership_status: string | null;
+      }>(),
+    env.DB.prepare(
+      `SELECT td.task_id, td.depends_on, child.state AS child_state, parent.state AS parent_state
          FROM task_dependencies td
          JOIN tasks child ON child.id = td.task_id AND child.org_id = td.org_id
          JOIN tasks parent ON parent.id = td.depends_on AND parent.org_id = td.org_id
          WHERE td.org_id = ? AND child.room_id = ? AND parent.room_id = ?
          ORDER BY td.task_id ASC, td.depends_on ASC`,
-      )
-        .bind(orgId, roomId, roomId)
-        .all<{
-          task_id: string;
-          depends_on: string;
-          child_state: string;
-          parent_state: string;
-        }>(),
-      c.env.DB.prepare(
-        `SELECT l.id, l.org_id, l.room_id, l.task_id, l.employee_id, l.repo, l.paths_json, l.expires_at
+    )
+      .bind(orgId, roomId, roomId)
+      .all<{
+        task_id: string;
+        depends_on: string;
+        child_state: string;
+        parent_state: string;
+      }>(),
+    env.DB.prepare(
+      `SELECT l.id, l.org_id, l.room_id, l.task_id, l.employee_id, l.repo, l.paths_json, l.expires_at
          FROM leases l
          WHERE l.org_id = ?
            AND l.status = 'active'
@@ -3753,20 +3938,20 @@ export function registerV10ComplianceSiemWatchdogRoutes(app: ApiApp): void {
              OR EXISTS (SELECT 1 FROM tasks t WHERE t.id = l.task_id AND t.org_id = l.org_id AND t.room_id = ?)
            )
          ORDER BY l.expires_at ASC, l.id ASC`,
-      )
-        .bind(orgId, roomId, roomId)
-        .all<{
-          id: string;
-          org_id: string;
-          room_id: string | null;
-          task_id: string;
-          employee_id: string;
-          repo: string;
-          paths_json: string;
-          expires_at: string;
-        }>(),
-      c.env.DB.prepare(
-        `SELECT rm.employee_id, e.display_name
+    )
+      .bind(orgId, roomId, roomId)
+      .all<{
+        id: string;
+        org_id: string;
+        room_id: string | null;
+        task_id: string;
+        employee_id: string;
+        repo: string;
+        paths_json: string;
+        expires_at: string;
+      }>(),
+    env.DB.prepare(
+      `SELECT rm.employee_id, e.display_name
          FROM room_memberships rm
          JOIN employees e ON e.id = rm.employee_id AND e.org_id = rm.org_id
          LEFT JOIN room_roles rr
@@ -3780,146 +3965,189 @@ export function registerV10ComplianceSiemWatchdogRoutes(app: ApiApp): void {
            AND e.status = 'active'
            AND COALESCE(rr.role, 'member') != 'agent_readonly'
          ORDER BY rm.joined_at ASC, rm.employee_id ASC`,
-      )
-        .bind(orgId, roomId)
-        .all<{ employee_id: string; display_name: string }>(),
-      c.env.DB.prepare(
-        `SELECT DISTINCT employee_id
+    )
+      .bind(orgId, roomId)
+      .all<{ employee_id: string; display_name: string }>(),
+    env.DB.prepare(
+      `SELECT DISTINCT employee_id
          FROM v9_circuit_breaker_trips
          WHERE org_id = ? AND room_id = ? AND status = 'tripped' AND employee_id IS NOT NULL`,
-      )
-        .bind(orgId, roomId)
-        .all<{ employee_id: string }>(),
-      c.env.DB.prepare(
-        `SELECT id, employee_id, trigger_seq, provider, model, created_at
+    )
+      .bind(orgId, roomId)
+      .all<{ employee_id: string }>(),
+    env.DB.prepare(
+      `SELECT id, employee_id, trigger_seq, provider, model, created_at
          FROM hosted_runner_runs
          WHERE org_id = ? AND room_id = ? AND status = 'running' AND created_at <= ?
          ORDER BY created_at ASC, id ASC`,
-      )
-        .bind(orgId, roomId, stuckCutoffIso)
-        .all<{
-          id: string;
-          employee_id: string;
-          trigger_seq: number;
-          provider: string;
-          model: string;
-          created_at: string;
-        }>(),
-    ]);
+    )
+      .bind(orgId, roomId, stuckCutoffIso)
+      .all<{
+        id: string;
+        employee_id: string;
+        trigger_seq: number;
+        provider: string;
+        model: string;
+        created_at: string;
+      }>(),
+  ]);
 
-    const roomTasks = roomTasksRes.results ?? [];
-    const roomDeps = roomDepsRes.results ?? [];
-    const activeLeases = roomLeasesRes.results ?? [];
-    const activeAgents = activeAgentsRes.results ?? [];
-    const trippedEmployees = new Set((trippedBreakersRes.results ?? []).map((r) => r.employee_id));
-    const stalledRuns = stalledRunsRes.results ?? [];
+  const roomTasks = roomTasksRes.results ?? [];
+  const roomDeps = roomDepsRes.results ?? [];
+  const activeLeases = roomLeasesRes.results ?? [];
+  const activeAgents = activeAgentsRes.results ?? [];
+  const trippedEmployees = new Set((trippedBreakersRes.results ?? []).map((r) => r.employee_id));
+  const stalledRuns = stalledRunsRes.results ?? [];
 
-    const taskById = new Map(roomTasks.map((t) => [t.id, t]));
+  const taskById = new Map(roomTasks.map((t) => [t.id, t]));
 
-    // Score healthy active standby agents (excluding tripped circuit breakers).
-    const activeLoadByEmp = new Map<string, number>();
-    const completedByEmp = new Map<string, number>();
-    for (const t of roomTasks) {
-      if (!t.assignee_id) continue;
-      if (
-        t.state === "QUEUED" ||
-        t.state === "DELIVERED" ||
-        t.state === "ACKNOWLEDGED" ||
-        t.state === "WORKING" ||
-        t.state === "REVISION"
-      ) {
-        activeLoadByEmp.set(t.assignee_id, (activeLoadByEmp.get(t.assignee_id) ?? 0) + 1);
-      } else if (t.state === "COMPLETED") {
-        completedByEmp.set(t.assignee_id, (completedByEmp.get(t.assignee_id) ?? 0) + 1);
-      }
+  // Score healthy active standby agents (excluding tripped circuit breakers).
+  const activeLoadByEmp = new Map<string, number>();
+  const completedByEmp = new Map<string, number>();
+  for (const t of roomTasks) {
+    if (!t.assignee_id) continue;
+    if (
+      t.state === "QUEUED" ||
+      t.state === "DELIVERED" ||
+      t.state === "ACKNOWLEDGED" ||
+      t.state === "WORKING" ||
+      t.state === "REVISION"
+    ) {
+      activeLoadByEmp.set(t.assignee_id, (activeLoadByEmp.get(t.assignee_id) ?? 0) + 1);
+    } else if (t.state === "COMPLETED") {
+      completedByEmp.set(t.assignee_id, (completedByEmp.get(t.assignee_id) ?? 0) + 1);
     }
+  }
 
-    const pickHealthyFallbackAgent = (excludeIds: ReadonlySet<string>): string | null => {
-      const candidates = activeAgents
-        .filter((a) => !trippedEmployees.has(a.employee_id) && !excludeIds.has(a.employee_id))
-        .map((a) => ({
-          employeeId: a.employee_id,
-          score:
-            100 +
-            (completedByEmp.get(a.employee_id) ?? 0) * 5 -
-            (activeLoadByEmp.get(a.employee_id) ?? 0) * 15,
-        }))
-        .sort((a, b) =>
-          b.score !== a.score ? b.score - a.score : a.employeeId.localeCompare(b.employeeId),
-        );
-      return candidates[0]?.employeeId ?? null;
-    };
+  const pickHealthyFallbackAgent = (excludeIds: ReadonlySet<string>): string | null => {
+    const candidates = activeAgents
+      .filter((a) => !trippedEmployees.has(a.employee_id) && !excludeIds.has(a.employee_id))
+      .map((a) => ({
+        employeeId: a.employee_id,
+        score:
+          100 +
+          (completedByEmp.get(a.employee_id) ?? 0) * 5 -
+          (activeLoadByEmp.get(a.employee_id) ?? 0) * 15,
+      }))
+      .sort((a, b) =>
+        b.score !== a.score ? b.score - a.score : a.employeeId.localeCompare(b.employeeId),
+      );
+    return candidates[0]?.employeeId ?? null;
+  };
 
-    const createEscalationApproval = async (
-      targetId: string,
-      taskId: string | null,
-      reason: string,
-      details: Record<string, unknown>,
-    ): Promise<string | null> => {
-      if (dryRun) return null;
-      const approvalId = `rap_${randomHex(16)}`;
-      const expiresAt = new Date(nowMs + 24 * 3_600_000).toISOString();
-      await c.env.DB.prepare(
-        `INSERT INTO risky_action_approvals (
+  const createEscalationApproval = async (
+    targetId: string,
+    taskId: string | null,
+    reason: string,
+    details: Record<string, unknown>,
+  ): Promise<string | null> => {
+    if (dryRun) return null;
+    const approvalId = `rap_${randomHex(16)}`;
+    const expiresAt = new Date(nowMs + 24 * 3_600_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO risky_action_approvals (
            id, org_id, room_id, task_id, action_kind, target, payload_json,
            estimated_cost_cents, requested_by_type, requested_by_id, status,
            channel, decision_note, decided_by, decided_at, expires_at, created_at
-         ) VALUES (?, ?, ?, ?, 'external_send', ?, ?, 0, 'human', ?, 'pending', 'console', NULL, NULL, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, 'external_send', ?, ?, 0, ?, ?, 'pending', 'console', NULL, NULL, NULL, ?, ?)`,
+    )
+      .bind(
+        approvalId,
+        orgId,
+        roomId,
+        taskId,
+        `watchdog:escalate:${targetId}`,
+        redactSecrets(JSON.stringify({ reason, ...details })),
+        actorType === "human" ? "human" : "employee",
+        actorId,
+        expiresAt,
+        nowIso,
       )
-        .bind(
-          approvalId,
-          orgId,
-          roomId,
-          taskId,
-          `watchdog:escalate:${targetId}`,
-          redactSecrets(JSON.stringify({ reason, ...details })),
-          actorId,
-          expiresAt,
-          nowIso,
-        )
-        .run();
-      return approvalId;
+      .run();
+    return approvalId;
+  };
+
+  const findings: Array<Record<string, unknown>> = [];
+  const incidentsCreated: ReturnType<typeof serializeWatchdogIncidentRow>[] = [];
+  const handledTaskIds = new Set<string>();
+
+  const recordFindingAndMaybePersist = async (input: {
+    incidentKind: WatchdogIncidentKind;
+    targetId: string;
+    previousEmployeeId: string | null;
+    reassignedEmployeeId: string | null;
+    revokedTokensCount: number;
+    escalationApprovalId: string | null;
+    resolutionAction: string;
+    details: Record<string, unknown>;
+    synthetic?: boolean;
+  }): Promise<void> => {
+    const finding: Record<string, unknown> = {
+      incident_kind: input.incidentKind,
+      target_id: input.targetId,
+      previous_employee_id: input.previousEmployeeId,
+      reassigned_employee_id: input.reassignedEmployeeId,
+      revoked_tokens_count: input.revokedTokensCount,
+      escalation_approval_id: input.escalationApprovalId,
+      resolution_action: input.resolutionAction,
+      synthetic: Boolean(input.synthetic),
+      healed: !dryRun,
+      details: input.details,
     };
+    findings.push(finding);
 
-    const findings: Array<Record<string, unknown>> = [];
-    const incidentsCreated: ReturnType<typeof serializeWatchdogIncidentRow>[] = [];
-    const handledTaskIds = new Set<string>();
+    if (dryRun) return;
 
-    const recordFindingAndMaybePersist = async (input: {
-      incidentKind: WatchdogIncidentKind;
-      targetId: string;
-      previousEmployeeId: string | null;
-      reassignedEmployeeId: string | null;
-      revokedTokensCount: number;
-      escalationApprovalId: string | null;
-      resolutionAction: string;
-      details: Record<string, unknown>;
-      synthetic?: boolean;
-    }): Promise<void> => {
-      const finding: Record<string, unknown> = {
-        incident_kind: input.incidentKind,
-        target_id: input.targetId,
-        previous_employee_id: input.previousEmployeeId,
-        reassigned_employee_id: input.reassignedEmployeeId,
-        revoked_tokens_count: input.revokedTokensCount,
-        escalation_approval_id: input.escalationApprovalId,
-        resolution_action: input.resolutionAction,
-        synthetic: Boolean(input.synthetic),
-        healed: !dryRun,
-        details: input.details,
-      };
-      findings.push(finding);
+    const incidentId = `wdi_${randomHex(16)}`;
+    const detailsJson = redactSecrets(
+      JSON.stringify({
+        ...input.details,
+        ...(input.synthetic ? { synthetic: true } : {}),
+      }),
+    );
+    const receiptPayload = canonicalizeJcs({
+      id: incidentId,
+      org_id: orgId,
+      room_id: roomId,
+      incident_kind: input.incidentKind,
+      target_id: input.targetId,
+      previous_employee_id: input.previousEmployeeId,
+      reassigned_employee_id: input.reassignedEmployeeId,
+      revoked_tokens_count: input.revokedTokensCount,
+      escalation_approval_id: input.escalationApprovalId,
+      resolution_action: input.resolutionAction,
+      details_json: detailsJson,
+      created_at: nowIso,
+    });
+    const receiptSha256 = await sha256Hex(receiptPayload);
 
-      if (dryRun) return;
+    await env.DB.prepare(
+      `INSERT INTO v10_watchdog_incidents (
+           id, org_id, room_id, incident_kind, target_id,
+           previous_employee_id, reassigned_employee_id, revoked_tokens_count,
+           escalation_approval_id, resolution_action, details_json,
+           receipt_sha256, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        incidentId,
+        orgId,
+        roomId,
+        input.incidentKind,
+        input.targetId,
+        input.previousEmployeeId,
+        input.reassignedEmployeeId,
+        input.revokedTokensCount,
+        input.escalationApprovalId,
+        input.resolutionAction,
+        detailsJson,
+        receiptSha256,
+        nowIso,
+      )
+      .run();
 
-      const incidentId = `wdi_${randomHex(16)}`;
-      const detailsJson = redactSecrets(
-        JSON.stringify({
-          ...input.details,
-          ...(input.synthetic ? { synthetic: true } : {}),
-        }),
-      );
-      const receiptPayload = canonicalizeJcs({
+    incidentsCreated.push(
+      serializeWatchdogIncidentRow({
         id: incidentId,
         org_id: orgId,
         room_id: roomId,
@@ -3931,759 +4159,790 @@ export function registerV10ComplianceSiemWatchdogRoutes(app: ApiApp): void {
         escalation_approval_id: input.escalationApprovalId,
         resolution_action: input.resolutionAction,
         details_json: detailsJson,
+        receipt_sha256: receiptSha256,
         created_at: nowIso,
-      });
-      const receiptSha256 = await sha256Hex(receiptPayload);
+      }),
+    );
+  };
 
-      await c.env.DB.prepare(
-        `INSERT INTO v10_watchdog_incidents (
-           id, org_id, room_id, incident_kind, target_id,
-           previous_employee_id, reassigned_employee_id, revoked_tokens_count,
-           escalation_approval_id, resolution_action, details_json,
-           receipt_sha256, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-        .bind(
-          incidentId,
-          orgId,
-          roomId,
-          input.incidentKind,
-          input.targetId,
-          input.previousEmployeeId,
-          input.reassignedEmployeeId,
-          input.revokedTokensCount,
-          input.escalationApprovalId,
-          input.resolutionAction,
-          detailsJson,
-          receiptSha256,
-          nowIso,
-        )
-        .run();
-
-      incidentsCreated.push(
-        serializeWatchdogIncidentRow({
-          id: incidentId,
-          org_id: orgId,
-          room_id: roomId,
-          incident_kind: input.incidentKind,
-          target_id: input.targetId,
-          previous_employee_id: input.previousEmployeeId,
-          reassigned_employee_id: input.reassignedEmployeeId,
-          revoked_tokens_count: input.revokedTokensCount,
-          escalation_approval_id: input.escalationApprovalId,
-          resolution_action: input.resolutionAction,
-          details_json: detailsJson,
-          receipt_sha256: receiptSha256,
-          created_at: nowIso,
-        }),
-      );
-    };
-
-    const countActiveTaskEphemeralTokens = async (taskId: string): Promise<number> => {
-      const countRow = await c.env.DB.prepare(
-        `SELECT COUNT(*) AS n
+  const countActiveTaskEphemeralTokens = async (taskId: string): Promise<number> => {
+    const countRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS n
          FROM v9_ephemeral_task_tokens
          WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-      )
-        .bind(orgId, taskId)
-        .first<{ n: number }>();
-      return Number(countRow?.n ?? 0);
-    };
+    )
+      .bind(orgId, taskId)
+      .first<{ n: number }>();
+    return Number(countRow?.n ?? 0);
+  };
 
-    // --- Fault Class 3: Expired Leases & Zombie Agent Ephemeral Token Fencing ---
-    // Run BEFORE DAG-cycle detection so expired zombie leases are fenced first and never
-    // trigger false DAG cycles against healthy tasks holding unexpired leases.
-    const expiredLeaseIds = new Set<string>();
-    for (const lease of activeLeases) {
-      if (lease.expires_at > nowIso) continue;
-      expiredLeaseIds.add(lease.id);
-      let revokedTokensCount: number;
-      if (dryRun) {
-        const countRow = await c.env.DB.prepare(
-          `SELECT COUNT(*) AS n
+  // --- Fault Class 3: Expired Leases & Zombie Agent Ephemeral Token Fencing ---
+  // Run BEFORE DAG-cycle detection so expired zombie leases are fenced first and never
+  // trigger false DAG cycles against healthy tasks holding unexpired leases.
+  const expiredLeaseIds = new Set<string>();
+  for (const lease of activeLeases) {
+    if (lease.expires_at > nowIso) continue;
+    expiredLeaseIds.add(lease.id);
+    let revokedTokensCount: number;
+    if (dryRun) {
+      const countRow = await env.DB.prepare(
+        `SELECT COUNT(*) AS n
            FROM v9_ephemeral_task_tokens
            WHERE org_id = ? AND task_id = ? AND employee_id = ? AND status = 'active'`,
-        )
-          .bind(orgId, lease.task_id, lease.employee_id)
-          .first<{ n: number }>();
-        revokedTokensCount = Number(countRow?.n ?? 0);
-      } else {
-        const [, revokeRes] = await c.env.DB.batch([
-          c.env.DB.prepare(
-            `UPDATE leases
+      )
+        .bind(orgId, lease.task_id, lease.employee_id)
+        .first<{ n: number }>();
+      revokedTokensCount = Number(countRow?.n ?? 0);
+    } else {
+      const [, revokeRes] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE leases
              SET status = 'expired', released_at = COALESCE(released_at, ?)
              WHERE id = ? AND org_id = ? AND status = 'active'`,
-          ).bind(nowIso, lease.id, orgId),
-          c.env.DB.prepare(
-            `UPDATE v9_ephemeral_task_tokens
+        ).bind(nowIso, lease.id, orgId),
+        env.DB.prepare(
+          `UPDATE v9_ephemeral_task_tokens
              SET status = 'revoked', revoked_at = ?
              WHERE org_id = ? AND task_id = ? AND employee_id = ? AND status = 'active'`,
-          ).bind(nowIso, orgId, lease.task_id, lease.employee_id),
-        ]);
-        revokedTokensCount = revokeRes?.meta?.changes ?? 0;
-      }
-
-      await recordFindingAndMaybePersist({
-        incidentKind: "expired_lease",
-        targetId: lease.id,
-        previousEmployeeId: lease.employee_id,
-        reassignedEmployeeId: null,
-        revokedTokensCount,
-        escalationApprovalId: null,
-        resolutionAction: "expired_lease_and_revoked_ephemeral_tokens",
-        details: {
-          lease_id: lease.id,
-          task_id: lease.task_id,
-          repo: lease.repo,
-          expires_at: lease.expires_at,
-          revoked_tokens_count: revokedTokensCount,
-        },
-      });
+        ).bind(nowIso, orgId, lease.task_id, lease.employee_id),
+      ]);
+      revokedTokensCount = revokeRes?.meta?.changes ?? 0;
     }
 
-    // --- Fault Class 2: DAG Cycle Detection (Tarjan SCC over task_dependencies U lease_wait_edges) ---
-    const terminalStates = new Set(["COMPLETED", "CANCELLED", "FAILED", "EXPIRED", "PAUSED"]);
-    const graphEdges: WatchdogGraphEdge[] = [];
-    for (const dep of roomDeps) {
-      if (!terminalStates.has(dep.child_state) && !terminalStates.has(dep.parent_state)) {
-        graphEdges.push({ from: dep.task_id, to: dep.depends_on });
+    await recordFindingAndMaybePersist({
+      incidentKind: "expired_lease",
+      targetId: lease.id,
+      previousEmployeeId: lease.employee_id,
+      reassignedEmployeeId: null,
+      revokedTokensCount,
+      escalationApprovalId: null,
+      resolutionAction: "expired_lease_and_revoked_ephemeral_tokens",
+      details: {
+        lease_id: lease.id,
+        task_id: lease.task_id,
+        repo: lease.repo,
+        expires_at: lease.expires_at,
+        revoked_tokens_count: revokedTokensCount,
+      },
+    });
+  }
+
+  // --- Fault Class 2: DAG Cycle Detection (Tarjan SCC over task_dependencies U lease_wait_edges) ---
+  const terminalStates = new Set(["COMPLETED", "CANCELLED", "FAILED", "EXPIRED", "PAUSED"]);
+  const graphEdges: WatchdogGraphEdge[] = [];
+  for (const dep of roomDeps) {
+    if (!terminalStates.has(dep.child_state) && !terminalStates.has(dep.parent_state)) {
+      graphEdges.push({ from: dep.task_id, to: dep.depends_on });
+    }
+  }
+  // Add overlapping lease wait edges ONLY between unexpired active leases of non-terminal room tasks.
+  const activeLeaseInfos = activeLeases
+    .filter((l) => {
+      if (l.expires_at <= nowIso || expiredLeaseIds.has(l.id)) return false;
+      const t = taskById.get(l.task_id);
+      return t !== undefined && !terminalStates.has(t.state);
+    })
+    .map((l) => ({
+      ...l,
+      paths: safeParseStringArray(l.paths_json),
+    }));
+  for (let i = 0; i < activeLeaseInfos.length; i += 1) {
+    for (let j = i + 1; j < activeLeaseInfos.length; j += 1) {
+      const a = activeLeaseInfos[i]!;
+      const b = activeLeaseInfos[j]!;
+      if (
+        a.task_id !== b.task_id &&
+        a.repo === b.repo &&
+        globsPotentiallyOverlap(a.paths, b.paths)
+      ) {
+        graphEdges.push({ from: a.task_id, to: b.task_id });
+        graphEdges.push({ from: b.task_id, to: a.task_id });
       }
     }
-    // Add overlapping lease wait edges ONLY between unexpired active leases of non-terminal room tasks.
-    const activeLeaseInfos = activeLeases
-      .filter((l) => {
-        if (l.expires_at <= nowIso || expiredLeaseIds.has(l.id)) return false;
-        const t = taskById.get(l.task_id);
-        return t !== undefined && !terminalStates.has(t.state);
-      })
-      .map((l) => ({
-        ...l,
-        paths: safeParseStringArray(l.paths_json),
-      }));
-    for (let i = 0; i < activeLeaseInfos.length; i += 1) {
-      for (let j = i + 1; j < activeLeaseInfos.length; j += 1) {
-        const a = activeLeaseInfos[i]!;
-        const b = activeLeaseInfos[j]!;
-        if (
-          a.task_id !== b.task_id &&
-          a.repo === b.repo &&
-          globsPotentiallyOverlap(a.paths, b.paths)
-        ) {
-          graphEdges.push({ from: a.task_id, to: b.task_id });
-          graphEdges.push({ from: b.task_id, to: a.task_id });
-        }
-      }
-    }
+  }
 
-    const detectedCycles = detectTarjanSccCycles(graphEdges);
-    for (const cycleNodes of detectedCycles) {
-      const cycleTasks = cycleNodes
-        .map((id) => taskById.get(id))
-        .filter((t): t is NonNullable<typeof t> => t !== undefined);
-      // Deterministically select victim: highest version, then newest created_at, then highest id.
-      cycleTasks.sort((a, b) => {
-        if (b.version !== a.version) return b.version - a.version;
-        if (b.created_at !== a.created_at) return b.created_at.localeCompare(a.created_at);
-        return b.id.localeCompare(a.id);
-      });
-      const victim = cycleTasks[0];
-      const victimId = victim?.id ?? cycleNodes[cycleNodes.length - 1]!;
-      handledTaskIds.add(victimId);
+  const detectedCycles = detectTarjanSccCycles(graphEdges);
+  for (const cycleNodes of detectedCycles) {
+    const cycleTasks = cycleNodes
+      .map((id) => taskById.get(id))
+      .filter((t): t is NonNullable<typeof t> => t !== undefined);
+    // Deterministically select victim: highest version, then newest created_at, then highest id.
+    cycleTasks.sort((a, b) => {
+      if (b.version !== a.version) return b.version - a.version;
+      if (b.created_at !== a.created_at) return b.created_at.localeCompare(a.created_at);
+      return b.id.localeCompare(a.id);
+    });
+    const victim = cycleTasks[0];
+    const victimId = victim?.id ?? cycleNodes[cycleNodes.length - 1]!;
+    handledTaskIds.add(victimId);
 
-      let releasedLeasesCount = 0;
-      let revokedTokensCount: number;
-      if (dryRun) {
-        revokedTokensCount = await countActiveTaskEphemeralTokens(victimId);
-      } else {
-        const [, leaseReleaseRes, tokenRevokeRes] = await c.env.DB.batch([
-          c.env.DB.prepare(
-            `UPDATE tasks
+    let releasedLeasesCount = 0;
+    let revokedTokensCount: number;
+    if (dryRun) {
+      revokedTokensCount = await countActiveTaskEphemeralTokens(victimId);
+    } else {
+      const [, leaseReleaseRes, tokenRevokeRes] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE tasks
              SET state = 'PAUSED', pause_reason = 'watchdog_dag_cycle_broken',
                  version = version + 1, updated_at = ?
              WHERE id = ? AND org_id = ?`,
-          ).bind(nowIso, victimId, orgId),
-          c.env.DB.prepare(
-            `UPDATE leases
+        ).bind(nowIso, victimId, orgId),
+        env.DB.prepare(
+          `UPDATE leases
              SET status = 'released', released_at = ?
              WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-          ).bind(nowIso, orgId, victimId),
-          c.env.DB.prepare(
-            `UPDATE v9_ephemeral_task_tokens
+        ).bind(nowIso, orgId, victimId),
+        env.DB.prepare(
+          `UPDATE v9_ephemeral_task_tokens
              SET status = 'revoked', revoked_at = ?
              WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-          ).bind(nowIso, orgId, victimId),
-        ]);
-        releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
-        revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
-      }
-
-      await recordFindingAndMaybePersist({
-        incidentKind: "dag_cycle",
-        targetId: victimId,
-        previousEmployeeId: victim?.assignee_id ?? null,
-        reassignedEmployeeId: null,
-        revokedTokensCount,
-        escalationApprovalId: null,
-        resolutionAction: "paused_cycle_node_and_released_lease",
-        details: {
-          cycle_nodes: cycleNodes,
-          victim_task_id: victimId,
-          victim_version: victim?.version ?? null,
-          released_leases_count: releasedLeasesCount,
-          revoked_tokens_count: revokedTokensCount,
-        },
-      });
+        ).bind(nowIso, orgId, victimId),
+      ]);
+      releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
+      revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
     }
 
-    // --- Fault Class 1A: Orphaned Tasks (assignee NULL, suspended, or removed from room) ---
-    const activeAssignedStates = new Set([
-      "ASSIGNED",
-      "QUEUED",
-      "DELIVERED",
-      "ACKNOWLEDGED",
-      "WORKING",
-      "REVISION",
-    ]);
-    for (const task of roomTasks) {
-      if (handledTaskIds.has(task.id)) continue;
-      if (!activeAssignedStates.has(task.state)) continue;
+    await recordFindingAndMaybePersist({
+      incidentKind: "dag_cycle",
+      targetId: victimId,
+      previousEmployeeId: victim?.assignee_id ?? null,
+      reassignedEmployeeId: null,
+      revokedTokensCount,
+      escalationApprovalId: null,
+      resolutionAction: "paused_cycle_node_and_released_lease",
+      details: {
+        cycle_nodes: cycleNodes,
+        victim_task_id: victimId,
+        victim_version: victim?.version ?? null,
+        released_leases_count: releasedLeasesCount,
+        revoked_tokens_count: revokedTokensCount,
+      },
+    });
+  }
 
-      const isOrphaned =
-        task.assignee_id === null ||
-        task.assignee_status !== "active" ||
-        task.room_membership_status !== "active";
-      if (!isOrphaned) continue;
+  // --- Fault Class 1A: Orphaned Tasks (assignee NULL, suspended, or removed from room) ---
+  const activeAssignedStates = new Set([
+    "ASSIGNED",
+    "QUEUED",
+    "DELIVERED",
+    "ACKNOWLEDGED",
+    "WORKING",
+    "REVISION",
+  ]);
+  for (const task of roomTasks) {
+    if (handledTaskIds.has(task.id)) continue;
+    if (!activeAssignedStates.has(task.state)) continue;
 
-      handledTaskIds.add(task.id);
-      const exclude = new Set<string>();
-      if (task.assignee_id) exclude.add(task.assignee_id);
-      const fallbackEmployeeId = pickHealthyFallbackAgent(exclude);
+    const isOrphaned =
+      task.assignee_id === null ||
+      task.assignee_status !== "active" ||
+      task.room_membership_status !== "active";
+    if (!isOrphaned) continue;
 
-      if (fallbackEmployeeId) {
-        activeLoadByEmp.set(fallbackEmployeeId, (activeLoadByEmp.get(fallbackEmployeeId) ?? 0) + 1);
-        let releasedLeasesCount = 0;
-        let revokedTokensCount: number;
-        if (dryRun) {
-          revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
-        } else {
-          const [, leaseReleaseRes, tokenRevokeRes] = await c.env.DB.batch([
-            c.env.DB.prepare(
-              `UPDATE tasks
-               SET assignee_id = ?, state = 'QUEUED', version = version + 1, updated_at = ?
-               WHERE id = ? AND org_id = ?`,
-            ).bind(fallbackEmployeeId, nowIso, task.id, orgId),
-            c.env.DB.prepare(
-              `UPDATE leases
-               SET status = 'released', released_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-            c.env.DB.prepare(
-              `UPDATE v9_ephemeral_task_tokens
-               SET status = 'revoked', revoked_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-          ]);
-          releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
-          revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
-        }
+    handledTaskIds.add(task.id);
+    const exclude = new Set<string>();
+    if (task.assignee_id) exclude.add(task.assignee_id);
+    const fallbackEmployeeId = pickHealthyFallbackAgent(exclude);
 
-        await recordFindingAndMaybePersist({
-          incidentKind: "orphaned_task",
-          targetId: task.id,
-          previousEmployeeId: task.assignee_id,
-          reassignedEmployeeId: fallbackEmployeeId,
-          revokedTokensCount,
-          escalationApprovalId: null,
-          resolutionAction: "reassigned_to_standby_agent",
-          details: {
-            task_title: task.title,
-            previous_state: task.state,
-            orphan_reason:
-              task.assignee_id === null
-                ? "assignee_null"
-                : task.assignee_status !== "active"
-                  ? "assignee_suspended"
-                  : "assignee_removed_from_room",
-            released_leases_count: releasedLeasesCount,
-            revoked_tokens_count: revokedTokensCount,
-            excluded_tripped_agents: [...trippedEmployees],
-          },
-        });
-      } else {
-        let escalationApprovalId: string | null = null;
-        let releasedLeasesCount = 0;
-        let revokedTokensCount: number;
-        if (dryRun) {
-          revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
-        } else {
-          const [, leaseReleaseRes, tokenRevokeRes] = await c.env.DB.batch([
-            c.env.DB.prepare(
-              `UPDATE tasks
-               SET state = 'PAUSED', pause_reason = 'watchdog_orphaned_no_standby',
-                   version = version + 1, updated_at = ?
-               WHERE id = ? AND org_id = ?`,
-            ).bind(nowIso, task.id, orgId),
-            c.env.DB.prepare(
-              `UPDATE leases
-               SET status = 'released', released_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-            c.env.DB.prepare(
-              `UPDATE v9_ephemeral_task_tokens
-               SET status = 'revoked', revoked_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-          ]);
-          releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
-          revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
-          escalationApprovalId = await createEscalationApproval(
-            task.id,
-            task.id,
-            "orphaned_task_no_healthy_standby",
-            { previous_employee_id: task.assignee_id, previous_state: task.state },
-          );
-        }
-
-        await recordFindingAndMaybePersist({
-          incidentKind: "orphaned_task",
-          targetId: task.id,
-          previousEmployeeId: task.assignee_id,
-          reassignedEmployeeId: null,
-          revokedTokensCount,
-          escalationApprovalId,
-          resolutionAction: "escalated_to_human_approval",
-          details: {
-            task_title: task.title,
-            previous_state: task.state,
-            no_healthy_standby: true,
-            released_leases_count: releasedLeasesCount,
-            revoked_tokens_count: revokedTokensCount,
-            excluded_tripped_agents: [...trippedEmployees],
-          },
-        });
-      }
-    }
-
-    // --- Fault Class 1B: Stranded BLOCKED tasks whose dependency parent is FAILED/CANCELLED/EXPIRED ---
-    const terminalFailedParentStates = new Set(["FAILED", "CANCELLED", "EXPIRED"]);
-    const strandedSeen = new Set<string>();
-    for (const dep of roomDeps) {
-      if (
-        dep.child_state !== "BLOCKED" ||
-        !terminalFailedParentStates.has(dep.parent_state) ||
-        handledTaskIds.has(dep.task_id) ||
-        strandedSeen.has(dep.task_id)
-      ) {
-        continue;
-      }
-      strandedSeen.add(dep.task_id);
-      handledTaskIds.add(dep.task_id);
-      const childTask = taskById.get(dep.task_id);
-
-      let escalationApprovalId: string | null = null;
+    if (fallbackEmployeeId) {
+      activeLoadByEmp.set(fallbackEmployeeId, (activeLoadByEmp.get(fallbackEmployeeId) ?? 0) + 1);
       let releasedLeasesCount = 0;
       let revokedTokensCount: number;
       if (dryRun) {
-        revokedTokensCount = await countActiveTaskEphemeralTokens(dep.task_id);
+        revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
       } else {
-        const [, leaseReleaseRes, tokenRevokeRes] = await c.env.DB.batch([
-          c.env.DB.prepare(
+        const [, leaseReleaseRes, tokenRevokeRes] = await env.DB.batch([
+          env.DB.prepare(
             `UPDATE tasks
-             SET state = 'PAUSED', pause_reason = 'watchdog_failed_parent_stranded',
-                 version = version + 1, updated_at = ?
-             WHERE id = ? AND org_id = ?`,
-          ).bind(nowIso, dep.task_id, orgId),
-          c.env.DB.prepare(
+               SET assignee_id = ?, state = 'QUEUED', version = version + 1, updated_at = ?
+               WHERE id = ? AND org_id = ?`,
+          ).bind(fallbackEmployeeId, nowIso, task.id, orgId),
+          env.DB.prepare(
             `UPDATE leases
-             SET status = 'released', released_at = ?
-             WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-          ).bind(nowIso, orgId, dep.task_id),
-          c.env.DB.prepare(
+               SET status = 'released', released_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+          env.DB.prepare(
             `UPDATE v9_ephemeral_task_tokens
-             SET status = 'revoked', revoked_at = ?
-             WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-          ).bind(nowIso, orgId, dep.task_id),
+               SET status = 'revoked', revoked_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
         ]);
         releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
         revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
-        escalationApprovalId = await createEscalationApproval(
-          dep.task_id,
-          dep.task_id,
-          "failed_parent_stranded",
-          { failed_parent_task_id: dep.depends_on, parent_state: dep.parent_state },
-        );
       }
 
       await recordFindingAndMaybePersist({
-        incidentKind: "failed_parent_stranded",
-        targetId: dep.task_id,
-        previousEmployeeId: childTask?.assignee_id ?? null,
-        reassignedEmployeeId: null,
-        revokedTokensCount,
-        escalationApprovalId,
-        resolutionAction: "paused_stranded_and_escalated",
-        details: {
-          failed_parent_task_id: dep.depends_on,
-          parent_state: dep.parent_state,
-          released_leases_count: releasedLeasesCount,
-          revoked_tokens_count: revokedTokensCount,
-        },
-      });
-    }
-
-    // --- Fault Class 4: Stuck Turns (stalled hosted_runner_runs or stale WORKING/ACKNOWLEDGED tasks) ---
-    const stalledEmployeesHandled = new Set<string>();
-    for (const run of stalledRuns) {
-      stalledEmployeesHandled.add(run.employee_id);
-      const exclude = new Set<string>([run.employee_id]);
-      const fallbackEmployeeId = pickHealthyFallbackAgent(exclude);
-      const affectedTask = roomTasks.find(
-        (t) =>
-          !handledTaskIds.has(t.id) &&
-          t.assignee_id === run.employee_id &&
-          (t.state === "WORKING" || t.state === "ACKNOWLEDGED" || t.state === "DELIVERED"),
-      );
-      if (affectedTask) handledTaskIds.add(affectedTask.id);
-
-      let escalationApprovalId: string | null = null;
-      let resolutionAction = "failed_stuck_turn_and_reassigned_fallback";
-      let releasedLeasesCount = 0;
-      let revokedTokensCount = 0;
-
-      if (fallbackEmployeeId) {
-        activeLoadByEmp.set(fallbackEmployeeId, (activeLoadByEmp.get(fallbackEmployeeId) ?? 0) + 1);
-        if (dryRun) {
-          if (affectedTask) {
-            revokedTokensCount = await countActiveTaskEphemeralTokens(affectedTask.id);
-          }
-        } else {
-          const stmts: D1PreparedStatement[] = [
-            c.env.DB.prepare(
-              `UPDATE hosted_runner_runs
-               SET status = 'failed', error_code = 'WATCHDOG_STUCK_TURN_TIMEOUT', completed_at = ?
-               WHERE id = ? AND org_id = ? AND status = 'running'`,
-            ).bind(nowIso, run.id, orgId),
-          ];
-          if (affectedTask) {
-            stmts.push(
-              c.env.DB.prepare(
-                `UPDATE tasks
-                 SET assignee_id = ?, state = 'QUEUED', version = version + 1, updated_at = ?
-                 WHERE id = ? AND org_id = ?`,
-              ).bind(fallbackEmployeeId, nowIso, affectedTask.id, orgId),
-              c.env.DB.prepare(
-                `UPDATE leases
-                 SET status = 'released', released_at = ?
-                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-              ).bind(nowIso, orgId, affectedTask.id),
-              c.env.DB.prepare(
-                `UPDATE v9_ephemeral_task_tokens
-                 SET status = 'revoked', revoked_at = ?
-                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-              ).bind(nowIso, orgId, affectedTask.id),
-            );
-          }
-          const batchRes = await c.env.DB.batch(stmts);
-          if (affectedTask) {
-            releasedLeasesCount = batchRes[2]?.meta?.changes ?? 0;
-            revokedTokensCount = batchRes[3]?.meta?.changes ?? 0;
-          }
-        }
-      } else {
-        resolutionAction = "escalated_stuck_turn_to_human_approval";
-        if (dryRun) {
-          if (affectedTask) {
-            revokedTokensCount = await countActiveTaskEphemeralTokens(affectedTask.id);
-          }
-        } else {
-          const stmts: D1PreparedStatement[] = [
-            c.env.DB.prepare(
-              `UPDATE hosted_runner_runs
-               SET status = 'failed', error_code = 'WATCHDOG_STUCK_TURN_TIMEOUT', completed_at = ?
-               WHERE id = ? AND org_id = ? AND status = 'running'`,
-            ).bind(nowIso, run.id, orgId),
-          ];
-          if (affectedTask) {
-            stmts.push(
-              c.env.DB.prepare(
-                `UPDATE tasks
-                 SET state = 'PAUSED', pause_reason = 'watchdog_stuck_turn_no_standby',
-                     version = version + 1, updated_at = ?
-                 WHERE id = ? AND org_id = ?`,
-              ).bind(nowIso, affectedTask.id, orgId),
-              c.env.DB.prepare(
-                `UPDATE leases
-                 SET status = 'released', released_at = ?
-                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-              ).bind(nowIso, orgId, affectedTask.id),
-              c.env.DB.prepare(
-                `UPDATE v9_ephemeral_task_tokens
-                 SET status = 'revoked', revoked_at = ?
-                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-              ).bind(nowIso, orgId, affectedTask.id),
-            );
-          }
-          const batchRes = await c.env.DB.batch(stmts);
-          if (affectedTask) {
-            releasedLeasesCount = batchRes[2]?.meta?.changes ?? 0;
-            revokedTokensCount = batchRes[3]?.meta?.changes ?? 0;
-          }
-          escalationApprovalId = await createEscalationApproval(
-            run.id,
-            affectedTask?.id ?? null,
-            "stuck_turn_no_healthy_standby",
-            {
-              stalled_run_id: run.id,
-              stalled_employee_id: run.employee_id,
-              trigger_seq: run.trigger_seq,
-            },
-          );
-        }
-      }
-
-      await recordFindingAndMaybePersist({
-        incidentKind: "stuck_turn",
-        targetId: run.id,
-        previousEmployeeId: run.employee_id,
-        reassignedEmployeeId: fallbackEmployeeId,
-        revokedTokensCount,
-        escalationApprovalId,
-        resolutionAction,
-        details: {
-          source: "hosted_runner_runs",
-          trigger_seq: run.trigger_seq,
-          provider: run.provider,
-          model: run.model,
-          started_at: run.created_at,
-          affected_task_id: affectedTask?.id ?? null,
-          released_leases_count: releasedLeasesCount,
-          revoked_tokens_count: revokedTokensCount,
-          excluded_tripped_agents: [...trippedEmployees],
-        },
-      });
-    }
-
-    // Also inspect stale WORKING/ACKNOWLEDGED tasks not tied to a hosted_runner_run above.
-    for (const task of roomTasks) {
-      if (handledTaskIds.has(task.id)) continue;
-      if (task.state !== "WORKING" && task.state !== "ACKNOWLEDGED") continue;
-      if (task.updated_at > stuckCutoffIso) continue;
-      if (task.assignee_id && stalledEmployeesHandled.has(task.assignee_id)) continue;
-
-      handledTaskIds.add(task.id);
-      const exclude = new Set<string>();
-      if (task.assignee_id) exclude.add(task.assignee_id);
-      const fallbackEmployeeId = pickHealthyFallbackAgent(exclude);
-
-      let escalationApprovalId: string | null = null;
-      let resolutionAction = "reassigned_stale_task_to_fallback";
-      let releasedLeasesCount = 0;
-      let revokedTokensCount: number;
-
-      if (fallbackEmployeeId) {
-        activeLoadByEmp.set(fallbackEmployeeId, (activeLoadByEmp.get(fallbackEmployeeId) ?? 0) + 1);
-        if (dryRun) {
-          revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
-        } else {
-          const [, leaseReleaseRes, tokenRevokeRes] = await c.env.DB.batch([
-            c.env.DB.prepare(
-              `UPDATE tasks
-               SET assignee_id = ?, state = 'QUEUED', version = version + 1, updated_at = ?
-               WHERE id = ? AND org_id = ?`,
-            ).bind(fallbackEmployeeId, nowIso, task.id, orgId),
-            c.env.DB.prepare(
-              `UPDATE leases
-               SET status = 'released', released_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-            c.env.DB.prepare(
-              `UPDATE v9_ephemeral_task_tokens
-               SET status = 'revoked', revoked_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-          ]);
-          releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
-          revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
-        }
-      } else {
-        resolutionAction = "escalated_stuck_turn_to_human_approval";
-        if (dryRun) {
-          revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
-        } else {
-          const [, leaseReleaseRes, tokenRevokeRes] = await c.env.DB.batch([
-            c.env.DB.prepare(
-              `UPDATE tasks
-               SET state = 'PAUSED', pause_reason = 'watchdog_stuck_task_no_standby',
-                   version = version + 1, updated_at = ?
-               WHERE id = ? AND org_id = ?`,
-            ).bind(nowIso, task.id, orgId),
-            c.env.DB.prepare(
-              `UPDATE leases
-               SET status = 'released', released_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-            c.env.DB.prepare(
-              `UPDATE v9_ephemeral_task_tokens
-               SET status = 'revoked', revoked_at = ?
-               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
-            ).bind(nowIso, orgId, task.id),
-          ]);
-          releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
-          revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
-          escalationApprovalId = await createEscalationApproval(
-            task.id,
-            task.id,
-            "stale_task_no_healthy_standby",
-            { previous_employee_id: task.assignee_id, updated_at: task.updated_at },
-          );
-        }
-      }
-
-      await recordFindingAndMaybePersist({
-        incidentKind: "stuck_turn",
+        incidentKind: "orphaned_task",
         targetId: task.id,
         previousEmployeeId: task.assignee_id,
         reassignedEmployeeId: fallbackEmployeeId,
         revokedTokensCount,
-        escalationApprovalId,
-        resolutionAction,
+        escalationApprovalId: null,
+        resolutionAction: "reassigned_to_standby_agent",
         details: {
-          source: "stale_task_assignment",
           task_title: task.title,
           previous_state: task.state,
-          last_updated_at: task.updated_at,
+          orphan_reason:
+            task.assignee_id === null
+              ? "assignee_null"
+              : task.assignee_status !== "active"
+                ? "assignee_suspended"
+                : "assignee_removed_from_room",
+          released_leases_count: releasedLeasesCount,
+          revoked_tokens_count: revokedTokensCount,
+          excluded_tripped_agents: [...trippedEmployees],
+        },
+      });
+    } else {
+      let escalationApprovalId: string | null = null;
+      let releasedLeasesCount = 0;
+      let revokedTokensCount: number;
+      if (dryRun) {
+        revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
+      } else {
+        const [, leaseReleaseRes, tokenRevokeRes] = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE tasks
+               SET state = 'PAUSED', pause_reason = 'watchdog_orphaned_no_standby',
+                   version = version + 1, updated_at = ?
+               WHERE id = ? AND org_id = ?`,
+          ).bind(nowIso, task.id, orgId),
+          env.DB.prepare(
+            `UPDATE leases
+               SET status = 'released', released_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+          env.DB.prepare(
+            `UPDATE v9_ephemeral_task_tokens
+               SET status = 'revoked', revoked_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+        ]);
+        releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
+        revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
+        escalationApprovalId = await createEscalationApproval(
+          task.id,
+          task.id,
+          "orphaned_task_no_healthy_standby",
+          { previous_employee_id: task.assignee_id, previous_state: task.state },
+        );
+      }
+
+      await recordFindingAndMaybePersist({
+        incidentKind: "orphaned_task",
+        targetId: task.id,
+        previousEmployeeId: task.assignee_id,
+        reassignedEmployeeId: null,
+        revokedTokensCount,
+        escalationApprovalId,
+        resolutionAction: "escalated_to_human_approval",
+        details: {
+          task_title: task.title,
+          previous_state: task.state,
+          no_healthy_standby: true,
           released_leases_count: releasedLeasesCount,
           revoked_tokens_count: revokedTokensCount,
           excluded_tripped_agents: [...trippedEmployees],
         },
       });
     }
+  }
 
-    // --- Synthetic Chaos Fault Injection (zero D1 mutations when dry_run: true!) ---
-    if (simulateFault !== null) {
-      if (simulateFault === "dag_cycle") {
-        const simCycles = detectTarjanSccCycles([
-          { from: "sim_task_alpha", to: "sim_task_beta" },
-          { from: "sim_task_beta", to: "sim_task_alpha" },
-        ]);
-        await recordFindingAndMaybePersist({
-          incidentKind: "dag_cycle",
-          targetId: "sim_task_beta",
-          previousEmployeeId: null,
-          reassignedEmployeeId: null,
-          revokedTokensCount: 0,
-          escalationApprovalId: null,
-          resolutionAction: "paused_cycle_node_and_released_lease",
-          details: {
-            chaos_drill: true,
-            simulated_fault: "dag_cycle",
-            detected_cycles: simCycles,
-          },
-          synthetic: true,
-        });
-      } else if (simulateFault === "expired_lease") {
-        await recordFindingAndMaybePersist({
-          incidentKind: "expired_lease",
-          targetId: "sim_lease_expired",
-          previousEmployeeId: "sim_emp_zombie",
-          reassignedEmployeeId: null,
-          revokedTokensCount: 1,
-          escalationApprovalId: null,
-          resolutionAction: "expired_lease_and_revoked_ephemeral_tokens",
-          details: {
-            chaos_drill: true,
-            simulated_fault: "expired_lease",
-            simulated_ephemeral_tokens_revoked: 1,
-          },
-          synthetic: true,
-        });
-      } else if (simulateFault === "orphaned_task") {
-        const fallback = pickHealthyFallbackAgent(new Set());
-        await recordFindingAndMaybePersist({
-          incidentKind: "orphaned_task",
-          targetId: "sim_task_orphaned",
-          previousEmployeeId: "sim_emp_suspended",
-          reassignedEmployeeId: fallback,
-          revokedTokensCount: 0,
-          escalationApprovalId: null,
-          resolutionAction: fallback
-            ? "reassigned_to_standby_agent"
-            : "escalated_to_human_approval",
-          details: {
-            chaos_drill: true,
-            simulated_fault: "orphaned_task",
-            candidate_standby_employee_id: fallback,
-            excluded_tripped_agents: [...trippedEmployees],
-          },
-          synthetic: true,
-        });
-      } else if (simulateFault === "stuck_turn") {
-        const fallback = pickHealthyFallbackAgent(new Set());
-        await recordFindingAndMaybePersist({
-          incidentKind: "stuck_turn",
-          targetId: "sim_runner_stuck",
-          previousEmployeeId: "sim_emp_stalled",
-          reassignedEmployeeId: fallback,
-          revokedTokensCount: 0,
-          escalationApprovalId: null,
-          resolutionAction: fallback
-            ? "failed_stuck_turn_and_reassigned_fallback"
-            : "escalated_stuck_turn_to_human_approval",
-          details: {
-            chaos_drill: true,
-            simulated_fault: "stuck_turn",
-            candidate_standby_employee_id: fallback,
-            excluded_tripped_agents: [...trippedEmployees],
-          },
-          synthetic: true,
-        });
-      }
+  // --- Fault Class 1B: Stranded BLOCKED tasks whose dependency parent is FAILED/CANCELLED/EXPIRED ---
+  const terminalFailedParentStates = new Set(["FAILED", "CANCELLED", "EXPIRED"]);
+  const strandedSeen = new Set<string>();
+  for (const dep of roomDeps) {
+    if (
+      dep.child_state !== "BLOCKED" ||
+      !terminalFailedParentStates.has(dep.parent_state) ||
+      handledTaskIds.has(dep.task_id) ||
+      strandedSeen.has(dep.task_id)
+    ) {
+      continue;
     }
+    strandedSeen.add(dep.task_id);
+    handledTaskIds.add(dep.task_id);
+    const childTask = taskById.get(dep.task_id);
 
-    // Compute Resilience Score (0..100).
-    let resilienceScore = 100;
-    for (const f of findings) {
-      const kind = f.incident_kind as WatchdogIncidentKind;
-      if (kind === "dag_cycle") {
-        resilienceScore -= dryRun ? 25 : 10;
-      } else if (kind === "expired_lease") {
-        resilienceScore -= dryRun ? 20 : 8;
-      } else {
-        resilienceScore -= dryRun ? 15 : 5;
-      }
-    }
-    resilienceScore = Math.max(0, Math.min(100, resilienceScore));
-
-    if (!dryRun) {
-      await appendImmutableAuditEvent(
-        c.env.DB,
-        {
-          orgId,
-          actorType: "human",
-          actorId,
-          category: "task.approval",
-          action: "watchdog.self_heal.executed",
-          targetType: "room",
-          targetId: roomId,
-          metadata: {
-            room_id: roomId,
-            resilience_score: resilienceScore,
-            findings_count: findings.length,
-            incidents_created_count: incidentsCreated.length,
-            incident_ids: incidentsCreated.map((i) => i.id),
-            simulate_fault: simulateFault,
-          },
-        },
-        { auditChainKey: resolveAuditChainKey(c.env, false) },
+    let escalationApprovalId: string | null = null;
+    let releasedLeasesCount = 0;
+    let revokedTokensCount: number;
+    if (dryRun) {
+      revokedTokensCount = await countActiveTaskEphemeralTokens(dep.task_id);
+    } else {
+      const [, leaseReleaseRes, tokenRevokeRes] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE tasks
+             SET state = 'PAUSED', pause_reason = 'watchdog_failed_parent_stranded',
+                 version = version + 1, updated_at = ?
+             WHERE id = ? AND org_id = ?`,
+        ).bind(nowIso, dep.task_id, orgId),
+        env.DB.prepare(
+          `UPDATE leases
+             SET status = 'released', released_at = ?
+             WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+        ).bind(nowIso, orgId, dep.task_id),
+        env.DB.prepare(
+          `UPDATE v9_ephemeral_task_tokens
+             SET status = 'revoked', revoked_at = ?
+             WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+        ).bind(nowIso, orgId, dep.task_id),
+      ]);
+      releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
+      revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
+      escalationApprovalId = await createEscalationApproval(
+        dep.task_id,
+        dep.task_id,
+        "failed_parent_stranded",
+        { failed_parent_task_id: dep.depends_on, parent_state: dep.parent_state },
       );
     }
 
-    setSecurityHeaders(c);
-    return c.json({
-      resilience_score: resilienceScore,
-      dry_run: dryRun,
-      findings,
-      incidents_created: incidentsCreated,
+    await recordFindingAndMaybePersist({
+      incidentKind: "failed_parent_stranded",
+      targetId: dep.task_id,
+      previousEmployeeId: childTask?.assignee_id ?? null,
+      reassignedEmployeeId: null,
+      revokedTokensCount,
+      escalationApprovalId,
+      resolutionAction: "paused_stranded_and_escalated",
+      details: {
+        failed_parent_task_id: dep.depends_on,
+        parent_state: dep.parent_state,
+        released_leases_count: releasedLeasesCount,
+        revoked_tokens_count: revokedTokensCount,
+      },
     });
-  });
+  }
+
+  // --- Fault Class 4: Stuck Turns (stalled hosted_runner_runs or stale WORKING/ACKNOWLEDGED tasks) ---
+  const stalledEmployeesHandled = new Set<string>();
+  for (const run of stalledRuns) {
+    stalledEmployeesHandled.add(run.employee_id);
+    const exclude = new Set<string>([run.employee_id]);
+    const fallbackEmployeeId = pickHealthyFallbackAgent(exclude);
+    const affectedTask = roomTasks.find(
+      (t) =>
+        !handledTaskIds.has(t.id) &&
+        t.assignee_id === run.employee_id &&
+        (t.state === "WORKING" || t.state === "ACKNOWLEDGED" || t.state === "DELIVERED"),
+    );
+    if (affectedTask) handledTaskIds.add(affectedTask.id);
+
+    let escalationApprovalId: string | null = null;
+    let resolutionAction = "failed_stuck_turn_and_reassigned_fallback";
+    let releasedLeasesCount = 0;
+    let revokedTokensCount = 0;
+
+    if (fallbackEmployeeId) {
+      activeLoadByEmp.set(fallbackEmployeeId, (activeLoadByEmp.get(fallbackEmployeeId) ?? 0) + 1);
+      if (dryRun) {
+        if (affectedTask) {
+          revokedTokensCount = await countActiveTaskEphemeralTokens(affectedTask.id);
+        }
+      } else {
+        const stmts: D1PreparedStatement[] = [
+          env.DB.prepare(
+            `UPDATE hosted_runner_runs
+               SET status = 'failed', error_code = 'WATCHDOG_STUCK_TURN_TIMEOUT', completed_at = ?
+               WHERE id = ? AND org_id = ? AND status = 'running'`,
+          ).bind(nowIso, run.id, orgId),
+        ];
+        if (affectedTask) {
+          stmts.push(
+            env.DB.prepare(
+              `UPDATE tasks
+                 SET assignee_id = ?, state = 'QUEUED', version = version + 1, updated_at = ?
+                 WHERE id = ? AND org_id = ?`,
+            ).bind(fallbackEmployeeId, nowIso, affectedTask.id, orgId),
+            env.DB.prepare(
+              `UPDATE leases
+                 SET status = 'released', released_at = ?
+                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+            ).bind(nowIso, orgId, affectedTask.id),
+            env.DB.prepare(
+              `UPDATE v9_ephemeral_task_tokens
+                 SET status = 'revoked', revoked_at = ?
+                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+            ).bind(nowIso, orgId, affectedTask.id),
+          );
+        }
+        const batchRes = await env.DB.batch(stmts);
+        if (affectedTask) {
+          releasedLeasesCount = batchRes[2]?.meta?.changes ?? 0;
+          revokedTokensCount = batchRes[3]?.meta?.changes ?? 0;
+        }
+      }
+    } else {
+      resolutionAction = "escalated_stuck_turn_to_human_approval";
+      if (dryRun) {
+        if (affectedTask) {
+          revokedTokensCount = await countActiveTaskEphemeralTokens(affectedTask.id);
+        }
+      } else {
+        const stmts: D1PreparedStatement[] = [
+          env.DB.prepare(
+            `UPDATE hosted_runner_runs
+               SET status = 'failed', error_code = 'WATCHDOG_STUCK_TURN_TIMEOUT', completed_at = ?
+               WHERE id = ? AND org_id = ? AND status = 'running'`,
+          ).bind(nowIso, run.id, orgId),
+        ];
+        if (affectedTask) {
+          stmts.push(
+            env.DB.prepare(
+              `UPDATE tasks
+                 SET state = 'PAUSED', pause_reason = 'watchdog_stuck_turn_no_standby',
+                     version = version + 1, updated_at = ?
+                 WHERE id = ? AND org_id = ?`,
+            ).bind(nowIso, affectedTask.id, orgId),
+            env.DB.prepare(
+              `UPDATE leases
+                 SET status = 'released', released_at = ?
+                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+            ).bind(nowIso, orgId, affectedTask.id),
+            env.DB.prepare(
+              `UPDATE v9_ephemeral_task_tokens
+                 SET status = 'revoked', revoked_at = ?
+                 WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+            ).bind(nowIso, orgId, affectedTask.id),
+          );
+        }
+        const batchRes = await env.DB.batch(stmts);
+        if (affectedTask) {
+          releasedLeasesCount = batchRes[2]?.meta?.changes ?? 0;
+          revokedTokensCount = batchRes[3]?.meta?.changes ?? 0;
+        }
+        escalationApprovalId = await createEscalationApproval(
+          run.id,
+          affectedTask?.id ?? null,
+          "stuck_turn_no_healthy_standby",
+          {
+            stalled_run_id: run.id,
+            stalled_employee_id: run.employee_id,
+            trigger_seq: run.trigger_seq,
+          },
+        );
+      }
+    }
+
+    await recordFindingAndMaybePersist({
+      incidentKind: "stuck_turn",
+      targetId: run.id,
+      previousEmployeeId: run.employee_id,
+      reassignedEmployeeId: fallbackEmployeeId,
+      revokedTokensCount,
+      escalationApprovalId,
+      resolutionAction,
+      details: {
+        source: "hosted_runner_runs",
+        trigger_seq: run.trigger_seq,
+        provider: run.provider,
+        model: run.model,
+        started_at: run.created_at,
+        affected_task_id: affectedTask?.id ?? null,
+        released_leases_count: releasedLeasesCount,
+        revoked_tokens_count: revokedTokensCount,
+        excluded_tripped_agents: [...trippedEmployees],
+      },
+    });
+  }
+
+  // Also inspect stale WORKING/ACKNOWLEDGED tasks not tied to a hosted_runner_run above.
+  for (const task of roomTasks) {
+    if (handledTaskIds.has(task.id)) continue;
+    if (task.state !== "WORKING" && task.state !== "ACKNOWLEDGED") continue;
+    if (task.updated_at > stuckCutoffIso) continue;
+    if (task.assignee_id && stalledEmployeesHandled.has(task.assignee_id)) continue;
+
+    handledTaskIds.add(task.id);
+    const exclude = new Set<string>();
+    if (task.assignee_id) exclude.add(task.assignee_id);
+    const fallbackEmployeeId = pickHealthyFallbackAgent(exclude);
+
+    let escalationApprovalId: string | null = null;
+    let resolutionAction = "reassigned_stale_task_to_fallback";
+    let releasedLeasesCount = 0;
+    let revokedTokensCount: number;
+
+    if (fallbackEmployeeId) {
+      activeLoadByEmp.set(fallbackEmployeeId, (activeLoadByEmp.get(fallbackEmployeeId) ?? 0) + 1);
+      if (dryRun) {
+        revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
+      } else {
+        const [, leaseReleaseRes, tokenRevokeRes] = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE tasks
+               SET assignee_id = ?, state = 'QUEUED', version = version + 1, updated_at = ?
+               WHERE id = ? AND org_id = ?`,
+          ).bind(fallbackEmployeeId, nowIso, task.id, orgId),
+          env.DB.prepare(
+            `UPDATE leases
+               SET status = 'released', released_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+          env.DB.prepare(
+            `UPDATE v9_ephemeral_task_tokens
+               SET status = 'revoked', revoked_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+        ]);
+        releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
+        revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
+      }
+    } else {
+      resolutionAction = "escalated_stuck_turn_to_human_approval";
+      if (dryRun) {
+        revokedTokensCount = await countActiveTaskEphemeralTokens(task.id);
+      } else {
+        const [, leaseReleaseRes, tokenRevokeRes] = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE tasks
+               SET state = 'PAUSED', pause_reason = 'watchdog_stuck_task_no_standby',
+                   version = version + 1, updated_at = ?
+               WHERE id = ? AND org_id = ?`,
+          ).bind(nowIso, task.id, orgId),
+          env.DB.prepare(
+            `UPDATE leases
+               SET status = 'released', released_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+          env.DB.prepare(
+            `UPDATE v9_ephemeral_task_tokens
+               SET status = 'revoked', revoked_at = ?
+               WHERE org_id = ? AND task_id = ? AND status = 'active'`,
+          ).bind(nowIso, orgId, task.id),
+        ]);
+        releasedLeasesCount = leaseReleaseRes?.meta?.changes ?? 0;
+        revokedTokensCount = tokenRevokeRes?.meta?.changes ?? 0;
+        escalationApprovalId = await createEscalationApproval(
+          task.id,
+          task.id,
+          "stale_task_no_healthy_standby",
+          { previous_employee_id: task.assignee_id, updated_at: task.updated_at },
+        );
+      }
+    }
+
+    await recordFindingAndMaybePersist({
+      incidentKind: "stuck_turn",
+      targetId: task.id,
+      previousEmployeeId: task.assignee_id,
+      reassignedEmployeeId: fallbackEmployeeId,
+      revokedTokensCount,
+      escalationApprovalId,
+      resolutionAction,
+      details: {
+        source: "stale_task_assignment",
+        task_title: task.title,
+        previous_state: task.state,
+        last_updated_at: task.updated_at,
+        released_leases_count: releasedLeasesCount,
+        revoked_tokens_count: revokedTokensCount,
+        excluded_tripped_agents: [...trippedEmployees],
+      },
+    });
+  }
+
+  // --- Synthetic Chaos Fault Injection (zero D1 mutations when dry_run: true!) ---
+  if (simulateFault !== null) {
+    if (simulateFault === "dag_cycle") {
+      const simCycles = detectTarjanSccCycles([
+        { from: "sim_task_alpha", to: "sim_task_beta" },
+        { from: "sim_task_beta", to: "sim_task_alpha" },
+      ]);
+      await recordFindingAndMaybePersist({
+        incidentKind: "dag_cycle",
+        targetId: "sim_task_beta",
+        previousEmployeeId: null,
+        reassignedEmployeeId: null,
+        revokedTokensCount: 0,
+        escalationApprovalId: null,
+        resolutionAction: "paused_cycle_node_and_released_lease",
+        details: {
+          chaos_drill: true,
+          simulated_fault: "dag_cycle",
+          detected_cycles: simCycles,
+        },
+        synthetic: true,
+      });
+    } else if (simulateFault === "expired_lease") {
+      await recordFindingAndMaybePersist({
+        incidentKind: "expired_lease",
+        targetId: "sim_lease_expired",
+        previousEmployeeId: "sim_emp_zombie",
+        reassignedEmployeeId: null,
+        revokedTokensCount: 1,
+        escalationApprovalId: null,
+        resolutionAction: "expired_lease_and_revoked_ephemeral_tokens",
+        details: {
+          chaos_drill: true,
+          simulated_fault: "expired_lease",
+          simulated_ephemeral_tokens_revoked: 1,
+        },
+        synthetic: true,
+      });
+    } else if (simulateFault === "orphaned_task") {
+      const fallback = pickHealthyFallbackAgent(new Set());
+      await recordFindingAndMaybePersist({
+        incidentKind: "orphaned_task",
+        targetId: "sim_task_orphaned",
+        previousEmployeeId: "sim_emp_suspended",
+        reassignedEmployeeId: fallback,
+        revokedTokensCount: 0,
+        escalationApprovalId: null,
+        resolutionAction: fallback ? "reassigned_to_standby_agent" : "escalated_to_human_approval",
+        details: {
+          chaos_drill: true,
+          simulated_fault: "orphaned_task",
+          candidate_standby_employee_id: fallback,
+          excluded_tripped_agents: [...trippedEmployees],
+        },
+        synthetic: true,
+      });
+    } else if (simulateFault === "stuck_turn") {
+      const fallback = pickHealthyFallbackAgent(new Set());
+      await recordFindingAndMaybePersist({
+        incidentKind: "stuck_turn",
+        targetId: "sim_runner_stuck",
+        previousEmployeeId: "sim_emp_stalled",
+        reassignedEmployeeId: fallback,
+        revokedTokensCount: 0,
+        escalationApprovalId: null,
+        resolutionAction: fallback
+          ? "failed_stuck_turn_and_reassigned_fallback"
+          : "escalated_stuck_turn_to_human_approval",
+        details: {
+          chaos_drill: true,
+          simulated_fault: "stuck_turn",
+          candidate_standby_employee_id: fallback,
+          excluded_tripped_agents: [...trippedEmployees],
+        },
+        synthetic: true,
+      });
+    }
+  }
+
+  // Compute Resilience Score (0..100).
+  let resilienceScore = 100;
+  for (const f of findings) {
+    const kind = f.incident_kind as WatchdogIncidentKind;
+    if (kind === "dag_cycle") {
+      resilienceScore -= dryRun ? 25 : 10;
+    } else if (kind === "expired_lease") {
+      resilienceScore -= dryRun ? 20 : 8;
+    } else {
+      resilienceScore -= dryRun ? 15 : 5;
+    }
+  }
+  resilienceScore = Math.max(0, Math.min(100, resilienceScore));
+
+  if (!dryRun && (!skipAuditWhenClean || findings.length > 0)) {
+    await appendImmutableAuditEvent(
+      env.DB,
+      {
+        orgId,
+        actorType,
+        actorId,
+        category: "task.approval",
+        action: "watchdog.self_heal.executed",
+        targetType: "room",
+        targetId: roomId,
+        metadata: {
+          room_id: roomId,
+          resilience_score: resilienceScore,
+          findings_count: findings.length,
+          incidents_created_count: incidentsCreated.length,
+          incident_ids: incidentsCreated.map((i) => i.id),
+          simulate_fault: simulateFault,
+        },
+      },
+      { auditChainKey: resolveAuditChainKey(env, false) },
+    );
+  }
+
+  return {
+    resilience_score: resilienceScore,
+    dry_run: dryRun,
+    findings,
+    incidents_created: incidentsCreated,
+  };
+}
+
+/**
+ * Bounded periodic self-healing watchdog sweep executed from Worker scheduled().
+ * Performs zero D1 work when V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED !== "1".
+ */
+export async function runPeriodicWatchdogScans(
+  env: Env,
+  maxRooms = 20,
+): Promise<{ scanned: number; findings: number; incidents: number; failed: number }> {
+  if (!isUltraFlagEnabled(env, "V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED")) {
+    return { scanned: 0, findings: 0, incidents: 0, failed: 0 };
+  }
+  const boundedLimit = Number.isFinite(maxRooms)
+    ? Math.max(0, Math.min(100, Math.floor(maxRooms)))
+    : 20;
+  if (boundedLimit === 0) {
+    return { scanned: 0, findings: 0, incidents: 0, failed: 0 };
+  }
+
+  const roomsRes = await env.DB.prepare(
+    `SELECT r.id AS room_id, r.org_id
+     FROM rooms r
+     JOIN organizations o ON o.id = r.org_id AND o.status = 'active'
+     WHERE r.status = 'active'
+       AND (
+         EXISTS (
+           SELECT 1 FROM leases l
+           WHERE l.org_id = r.org_id AND l.room_id = r.id AND l.status = 'active'
+         )
+         OR EXISTS (
+           SELECT 1 FROM leases l
+           JOIN tasks t ON t.id = l.task_id AND t.org_id = l.org_id
+           WHERE l.org_id = r.org_id AND t.room_id = r.id AND l.status = 'active'
+         )
+         OR EXISTS (
+           SELECT 1 FROM tasks t
+           WHERE t.org_id = r.org_id AND t.room_id = r.id
+             AND t.state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED', 'EXPIRED', 'PAUSED')
+         )
+         OR EXISTS (
+           SELECT 1 FROM hosted_runner_runs h
+           WHERE h.org_id = r.org_id AND h.room_id = r.id AND h.status = 'running'
+         )
+       )
+     ORDER BY r.created_at DESC, r.id ASC
+     LIMIT ?`,
+  )
+    .bind(boundedLimit)
+    .all<{ room_id: string; org_id: string }>();
+
+  let scanned = 0;
+  let findings = 0;
+  let incidents = 0;
+  let failed = 0;
+
+  for (const row of roomsRes.results ?? []) {
+    try {
+      const result = await executeWatchdogRoomScan(env, {
+        orgId: row.org_id,
+        roomId: row.room_id,
+        actorType: "system",
+        actorId: "system:watchdog",
+        dryRun: false,
+        simulateFault: null,
+        stuckTimeoutSeconds: DEFAULT_STUCK_TURN_TIMEOUT_SECONDS,
+        skipAuditWhenClean: true,
+      });
+      scanned += 1;
+      findings += result.findings.length;
+      incidents += result.incidents_created.length;
+    } catch {
+      failed += 1;
+    }
+  }
+
+  return { scanned, findings, incidents, failed };
 }

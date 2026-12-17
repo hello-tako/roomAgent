@@ -21,7 +21,11 @@ export function configuredOrigin(env: Env): string | null {
 }
 
 function isPublicLandingReadPath(path: string): boolean {
-  return path === "/v1/status/public" || path === "/v1/changelog/public";
+  return (
+    path === "/v1/status/public" ||
+    path === "/v1/changelog/public" ||
+    path.startsWith("/v1/public/replays/")
+  );
 }
 
 export function originDecision(c: GuardContext): OriginDecision {
@@ -124,7 +128,7 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   }
   c.header(
     "access-control-allow-headers",
-    "authorization, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
+    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
   );
   c.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   c.header(

@@ -492,6 +492,11 @@ describe("V9-UI-6 Pillar B: Zero-Trust Control Center (Passkeys, ABAC Simulator,
           },
         });
       }
+      if (u.pathname.endsWith("/traces")) {
+        return makeJsonResponse({
+          traces: [{ trace_id: "trc_v9_preview_01" }],
+        });
+      }
       if (u.pathname.includes("/traces/") && u.pathname.endsWith("/flamegraph")) {
         return makeJsonResponse({
           trace_id: "trc_v9_preview_01",
@@ -674,6 +679,7 @@ describe("V9-UI-6 Pillar B: Zero-Trust Control Center (Passkeys, ABAC Simulator,
       findNode(host.container, (n) => n.attributes["data-testid"] === "v9-tab-otel", "otel tab"),
     );
     await flushUi();
+    await flushUi();
     expect(host.container.text()).toContain("gen_ai.room.turn.live");
     expect(host.container.text()).toContain("Production Policy Rubric");
     expect(host.container.text()).toContain("Linear Agent SDK Router");
@@ -705,7 +711,7 @@ describe("V9-UI-6 Pillar B: Zero-Trust Control Center (Passkeys, ABAC Simulator,
     await flushUi();
 
     expect(host.container.text()).toContain("Feature Flag Preview");
-    expect(host.container.text()).toContain("404 FEATURE_DISABLED");
+    expect(host.container.text()).toContain("Preview (not enabled for this workspace)");
     expect(host.container.text()).toContain("V9_WEBAUTHN_STEPUP_ENABLED");
   });
 

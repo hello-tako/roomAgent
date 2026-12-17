@@ -17,6 +17,10 @@ import {
   markRoomTaintedFromExternalInboundIfEnabled,
   registerV9AgentFirewallRoutes,
 } from "./v9-agent-firewall";
+import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "./v10-time-travel-branching";
 import { enforceV9AbacAndCapabilitySandboxIfEnabled } from "./v9-abac-simulator";
 import { registerV9Ecosystem2WayRoutes } from "./v9-ecosystem-2way";
 import { decryptOrgEnvelopeV2, KmsEnvelopeError } from "./v9-finops-kms-v2";
@@ -1219,6 +1223,46 @@ export function registerW5ToolConnectorRoutes(
       eventType,
       input.payload,
     );
+
+    if (
+      connector.room_id &&
+      isUltraFlagEnabled(c.env, "V10_TIME_TRAVEL_BRANCHING_ENABLED") &&
+      (await isSpeculativeBranchRoom(c.env.DB, actor.orgId, connector.room_id))
+    ) {
+      const shadow = await recordSpeculativeShadowOutbound(
+        c.env.DB,
+        actor.orgId,
+        connector.room_id,
+        {
+          connector: connector.provider,
+          action: `${direction}:${eventType}`,
+          target: `${verifiedTargetUrl.origin}${verifiedTargetUrl.pathname}`,
+          actor_id: actor.actorId,
+          timestamp: now,
+          payload: {
+            connector_id: connector.id,
+            direction,
+            event_type: eventType,
+            external_delivery_id: externalDeliveryId,
+            method: plan.method,
+            payload: input.payload,
+          },
+        },
+      );
+      return c.json({
+        ok: true,
+        shadow_captured: true,
+        speculative_branch: true,
+        external_mutated: false,
+        connector_id: connector.id,
+        provider: connector.provider,
+        direction,
+        event_type: eventType,
+        external_delivery_id: externalDeliveryId,
+        branch_id: shadow.branch_id,
+        shadow_entry_id: shadow.entry?.id ?? null,
+      });
+    }
 
     try {
       const res = await fetchWithTimeout(

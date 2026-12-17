@@ -27,7 +27,7 @@ import {
 } from "../api/v9";
 import { AgentBadgeAvatar, resolveAgentBrandId } from "../shared/agent-logos";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_BASE, CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_BASE, CONSOLE_URL, SITE_URL } from "../shared/constants";
 import { ConvergenceRoomIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { ThemeToggle } from "../shared/theme";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
@@ -109,7 +109,10 @@ export function RoomReplayPage({
           is_architecture_preview: true,
         });
         setCursor(ARCHITECTURE_PREVIEW_REPLAY.steps.length - 1);
-      } else if (isV9FeatureDisabledError(err)) {
+      } else if (
+        isV9FeatureDisabledError(err) ||
+        (err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND"))
+      ) {
         setReplay(null);
         setNotFound(true);
       } else {
@@ -201,11 +204,11 @@ export function RoomReplayPage({
         redirectToConsoleLogin(replay.slug);
       } else if (isV9FeatureDisabledError(err)) {
         setForkNotice(
-          "1-Click Fork Pack backend flag (V9_PUBLIC_REPLAY_FORK_ENABLED) is currently off on this workspace.",
+          "1-Click Fork Pack backend flag (V9_PUBLIC_REPLAY_PLG_ENABLED) is currently off on this workspace.",
         );
         pushToast({
           tone: "info",
-          title: "Replay fork endpoint is gated behind V9_PUBLIC_REPLAY_FORK_ENABLED",
+          title: "Replay fork endpoint is gated behind V9_PUBLIC_REPLAY_PLG_ENABLED",
         });
       } else {
         const msg = err instanceof Error ? err.message : "Could not fork replay pack.";
@@ -588,9 +591,15 @@ export function RoomReplayPage({
       <header className="sticky top-0 z-30 border-b border-[var(--k-border)] bg-[var(--k-header-bg)] backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
-            <Link to="/" aria-label="Kumiro Home" className="shrink-0">
-              <KumiroWordmark size={22} />
-            </Link>
+            {SITE_URL ? (
+              <a href={SITE_URL} aria-label="Kumiro Home" className="shrink-0">
+                <KumiroWordmark size={22} />
+              </a>
+            ) : (
+              <Link to="/" aria-label="Kumiro Home" className="shrink-0">
+                <KumiroWordmark size={22} />
+              </Link>
+            )}
             <span className="hidden h-4 w-px bg-[var(--k-border)] sm:inline-block" />
             <span className="hidden truncate font-mono text-[11px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase sm:inline">
               Public Room Replay

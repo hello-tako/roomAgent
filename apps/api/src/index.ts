@@ -65,6 +65,7 @@ import {
 import { checkResourceLimit, denialBody } from "./entitlements";
 import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1-observability";
 import { isUltraFlagEnabled } from "./ultra-flags";
+import { flushActiveSiemSinks, runPeriodicWatchdogScans } from "./v10-compliance-siem-watchdog";
 import { rateLimitMiddleware, registerW1RateLimitRoutes } from "./w1-rate-limit";
 import { registerW1AuditRoutes } from "./w1-audit-log";
 import { registerW1PrivacyRoutes, runW1PrivacyLifecycleSweep } from "./w1-privacy";
@@ -361,6 +362,7 @@ app.get("/orgs/:orgId/rooms/:roomId/snapshot", async (c) => {
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
@@ -942,7 +944,11 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
 
 for (const tokenPattern of ["/orgs/:orgId/tokens", "/orgs/:orgId/tokens/*"]) {
   app.use(tokenPattern, async (c, next) => {
-    if (isV7GatewayEnabled(c.env) || isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED")) {
+    if (
+      isV7GatewayEnabled(c.env) ||
+      isUltraFlagEnabled(c.env, "W5_PUBLIC_API_SDK_ENABLED") ||
+      isUltraFlagEnabled(c.env, "V10_PROTOCOL_MESH_ENABLED")
+    ) {
       return next();
     }
     return requireV7Gateway(c, next);
@@ -1200,6 +1206,10 @@ export default {
     }
     if (isUltraFlagEnabled(env, "W7_ENTERPRISE_ENABLED")) {
       ctx.waitUntil(runDueW7ScheduledAuditExports(env, event.scheduledTime));
+    }
+    if (isUltraFlagEnabled(env, "V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED")) {
+      ctx.waitUntil(flushActiveSiemSinks(env).catch(() => {}));
+      ctx.waitUntil(runPeriodicWatchdogScans(env).catch(() => {}));
     }
   },
   fetch: app.fetch.bind(app),

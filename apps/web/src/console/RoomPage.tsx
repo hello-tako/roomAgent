@@ -259,9 +259,10 @@ export function RoomPage() {
 
   useEffect(() => {
     if (!paramRoomId && rooms[0]) {
-      void navigate(`${CONSOLE_URL}/rooms/${rooms[0].id}`, { replace: true });
+      const qs = searchParams.toString();
+      void navigate(`${CONSOLE_URL}/rooms/${rooms[0].id}${qs ? `?${qs}` : ""}`, { replace: true });
     }
-  }, [navigate, paramRoomId, rooms]);
+  }, [navigate, paramRoomId, rooms, searchParams]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -1221,6 +1222,7 @@ export function RoomPage() {
             }
           >
             <RoomHyperionStage
+              key={activeRoomId}
               mode={rightTab}
               orgId={orgId}
               roomId={activeRoomId}

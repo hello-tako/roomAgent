@@ -1,6 +1,7 @@
 {
   "name": "@kumiro/connect",
   "version": "0.1.0",
+  "private": true,
   "type": "module",
   "description": "Universal 1-command MCP installer for Kumiro across Claude Code, Cursor, VS Code, Windsurf, Codex, and Gemini CLI.",
   "bin": {

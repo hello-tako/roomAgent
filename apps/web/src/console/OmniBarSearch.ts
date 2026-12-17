@@ -33,17 +33,10 @@ export async function searchConsoleAcrossRooms(params: {
     params.activeRoomId
       ? queryKg(params.orgId, params.activeRoomId, { q, include_inherited: true })
       : Promise.resolve({ nodes: [], edges: [], conflicts: [] }),
-    params.activeRoomId
-      ? requestJson<{
-          items?: Array<Record<string, unknown>>;
-          artifacts?: Array<Record<string, unknown>>;
-        }>(
-          `/orgs/${encodeURIComponent(params.orgId)}/rooms/${encodeURIComponent(params.activeRoomId)}/artifacts`,
-        )
-      : Promise.resolve<{
-          items?: Array<Record<string, unknown>>;
-          artifacts?: Array<Record<string, unknown>>;
-        }>({ items: [], artifacts: [] }),
+    requestJson<{
+      items?: Array<Record<string, unknown>>;
+      artifacts?: Array<Record<string, unknown>>;
+    }>(`/orgs/${encodeURIComponent(params.orgId)}/artifacts`),
   ]);
 
   if (tasksRes.status === "fulfilled") {
@@ -74,25 +67,37 @@ export async function searchConsoleAcrossRooms(params: {
         ? artifactsRes.value.items
         : [];
     for (const raw of list) {
+      const itemRoomId = typeof raw.room_id === "string" ? raw.room_id : "";
+      if (params.activeRoomId && itemRoomId && itemRoomId !== params.activeRoomId) {
+        continue;
+      }
       const id = typeof raw.id === "string" ? raw.id : "";
       const title =
         typeof raw.title === "string"
           ? raw.title
-          : typeof raw.name === "string"
-            ? raw.name
-            : typeof raw.path === "string"
-              ? raw.path
-              : "";
-      const kind = typeof raw.kind === "string" ? raw.kind : "artifact";
+          : typeof raw.filename === "string"
+            ? raw.filename
+            : typeof raw.name === "string"
+              ? raw.name
+              : typeof raw.path === "string"
+                ? raw.path
+                : "";
+      const kind =
+        typeof raw.kind === "string"
+          ? raw.kind
+          : typeof raw.media_type === "string"
+            ? raw.media_type
+            : "artifact";
       if (!title) continue;
       if (title.toLowerCase().includes(lower) || kind.toLowerCase().includes(lower)) {
+        const targetRoomId = params.activeRoomId || itemRoomId;
         hits.push({
           id: `art-${id || title}`,
           label: title,
           subtitle: `Artifact · ${kind}`,
           group: "Artifacts & Docs",
-          to: params.activeRoomId
-            ? `${CONSOLE_URL}/rooms/${params.activeRoomId}?stage=live`
+          to: targetRoomId
+            ? `${CONSOLE_URL}/rooms/${targetRoomId}?stage=live`
             : `${CONSOLE_URL}/collab`,
         });
       }

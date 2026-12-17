@@ -129,6 +129,9 @@ export async function executeOrgDeletion(
   }
 
   const nowIso = new Date(nowMs).toISOString();
+  const kmsShredReceiptSha256 = await sha256Hex(
+    JSON.stringify({ event: "org_deletion_kms_shred", org_id: orgId, shredded_at: nowIso }),
+  );
   const guardSql =
     "AND EXISTS (SELECT 1 FROM org_privacy_policies p WHERE p.org_id = ? AND p.deletion_scheduled_for IS NOT NULL AND p.deletion_scheduled_for <= ?)";
   // organizations.status CHECK constraint allows ('active', 'suspended'); suspend + anonymize name.
@@ -246,6 +249,9 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM room_cost_budgets WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM v9_taint_approval_redemptions WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(`DELETE FROM risky_action_approvals WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
@@ -333,6 +339,9 @@ export async function executeOrgDeletion(
       .prepare(`DELETE FROM w5_tool_sync_deliveries WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
+      .prepare(`DELETE FROM v9_linear_agent_sessions WHERE org_id = ? ${guardSql}`)
+      .bind(orgId, orgId, nowIso),
+    db
       .prepare(`DELETE FROM w5_tool_connectors WHERE org_id = ? ${guardSql}`)
       .bind(orgId, orgId, nowIso),
     db
@@ -399,6 +408,81 @@ export async function executeOrgDeletion(
       .bind(orgId, orgId, nowIso),
     db
       .prepare(
+        `UPDATE v9_cloud_worktrees SET parent_worktree_id = NULL
+         WHERE org_id = ? AND parent_worktree_id IS NOT NULL ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    ...[
+      "v9_cloud_worktrees",
+      "v9_ephemeral_task_tokens",
+      "v9_dpop_jti_replays",
+      "v9_webauthn_stepup_receipts",
+      "v9_webauthn_challenges",
+      "v9_webauthn_credentials",
+      "v9_webauthn_stepup_policies",
+      "v9_starter_agent_bindings",
+      "v9_agent_elicitations",
+      "v9_mcp_tool_pins",
+      "v9_context_taint_marks",
+      "v9_agent_egress_policies",
+      "v9_abac_shadow_logs",
+      "v9_abac_policies",
+      "v9_agent_capability_sandboxes",
+      "v9_model_pricing_catalog",
+      "v9_department_budgets",
+      "v9_finops_microcent_ledger",
+      "v9_circuit_breaker_trips",
+      "v9_admin_tenant_throttles",
+      "v9_figma_frame_pins",
+      "v9_remote_mcp_routers",
+      "v9_otel_genai_spans",
+      "v9_rubric_eval_runs",
+      "v9_rubric_eval_suites",
+      "v9_public_room_replays",
+      "v10_room_branches",
+      "v10_room_checkpoints",
+      "v10_swarm_branches",
+      "v10_swarm_runs",
+      "v10_kg_provenance_pins",
+      "v10_kg_conflicts",
+      "v10_kg_edges",
+      "v10_kg_nodes",
+      "v10_commerce_webhook_events",
+      "v10_commerce_connectors",
+      "v10_rich_artifact_versions",
+      "v10_acp_sessions",
+      "v10_screenplay_cues",
+      "v10_spatial_pin_tasks",
+      "v10_localization_runs",
+      "v10_siem_stream_sinks",
+      "v10_watchdog_incidents",
+    ].map((table) =>
+      db.prepare(`DELETE FROM ${table} WHERE org_id = ? ${guardSql}`).bind(orgId, orgId, nowIso),
+    ),
+    // Crypto-shred KMS DEKs in place so fail-closed status='shredded' tombstones remain intact.
+    db
+      .prepare(
+        `UPDATE v9_org_kms_deks
+         SET wrapped_dek_b64 = NULL,
+             wrap_iv_b64 = NULL,
+             status = 'shredded',
+             shredded_at = COALESCE(shredded_at, ?),
+             shred_receipt_sha256 = COALESCE(shred_receipt_sha256, ?)
+         WHERE org_id = ? ${guardSql}`,
+      )
+      .bind(nowIso, kmsShredReceiptSha256, orgId, orgId, nowIso),
+    // Revoke active/pending admin break-glass sessions while retaining the audit record.
+    // org_immutable_audit_logs, v9_audit_merkle_checkpoints, and v10_compliance_evidence_bundles
+    // are intentionally preserved for WORM/legal-hold compliance.
+    db
+      .prepare(
+        `UPDATE v9_admin_break_glass_sessions
+         SET status = 'revoked'
+         WHERE org_id = ? AND status IN ('pending_countersign', 'active') ${guardSql}`,
+      )
+      .bind(orgId, orgId, nowIso),
+    db
+      .prepare(
         `UPDATE org_privacy_policies
          SET deletion_scheduled_for = NULL, updated_at = ?
          WHERE org_id = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?`,
@@ -421,21 +505,22 @@ export async function executeOrgDeletion(
   }
 
   if (env?.ARTIFACTS) {
-    try {
-      const prefix = `w3-media/${orgId}/`;
-      let cursor: string | undefined;
-      for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
-        const listed = await env.ARTIFACTS.list(
-          cursor ? { prefix, limit: 500, cursor } : { prefix, limit: 500 },
-        );
-        if (listed.objects.length > 0) {
-          await env.ARTIFACTS.delete(listed.objects.map((obj) => obj.key));
+    for (const prefix of [`w3-media/${orgId}/`, `w3-collab/${orgId}/`]) {
+      try {
+        let cursor: string | undefined;
+        for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+          const listed = await env.ARTIFACTS.list(
+            cursor ? { prefix, limit: 500, cursor } : { prefix, limit: 500 },
+          );
+          if (listed.objects.length > 0) {
+            await env.ARTIFACTS.delete(listed.objects.map((obj) => obj.key));
+          }
+          if (!listed.truncated || !listed.cursor) break;
+          cursor = listed.cursor;
         }
-        if (!listed.truncated || !listed.cursor) break;
-        cursor = listed.cursor;
+      } catch {
+        // Best-effort cleanup of W3 R2 media/collab blobs during org deletion.
       }
-    } catch {
-      // Best-effort cleanup of W3 R2 media blobs during org deletion.
     }
   }
 
@@ -493,19 +578,23 @@ export async function runW1PrivacyLifecycleSweep(
 
   let deletedOrgs = 0;
   for (const row of dueOrgs.results ?? []) {
-    const res = await executeOrgDeletion(env.DB, row.org_id, nowMs, env);
-    if (res.ok) {
-      deletedOrgs += 1;
-      await recordSensitiveAuditIfEnabled(env, {
-        orgId: row.org_id,
-        actorType: "system",
-        actorId: "system:privacy_sweep",
-        category: "privacy.delete",
-        action: "privacy.deletion.execute",
-        targetType: "org",
-        targetId: row.org_id,
-        metadata: { executed_at: res.executed_at, trigger: "scheduled_sweep" },
-      });
+    try {
+      const res = await executeOrgDeletion(env.DB, row.org_id, nowMs, env);
+      if (res.ok) {
+        deletedOrgs += 1;
+        await recordSensitiveAuditIfEnabled(env, {
+          orgId: row.org_id,
+          actorType: "system",
+          actorId: "system:privacy_sweep",
+          category: "privacy.delete",
+          action: "privacy.deletion.execute",
+          targetType: "org",
+          targetId: row.org_id,
+          metadata: { executed_at: res.executed_at, trigger: "scheduled_sweep" },
+        });
+      }
+    } catch {
+      console.error(JSON.stringify({ event: "org_deletion_failed", orgId: row.org_id }));
     }
   }
 

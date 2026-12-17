@@ -1,13 +1,10 @@
-import { brandUrls, type BrandEnvironment } from "../../../packages/domain/src/brand";
+declare const __KUMIRO_ORIGINS__: { API_URL: string } | undefined;
 
-const configured: unknown = import.meta.env.VITE_BRAND_ENV;
-const env: BrandEnvironment =
-  configured === "prod-kumiro" || configured === "staging" || configured === "local"
-    ? configured
-    : import.meta.env.DEV
-      ? "local"
-      : "staging";
-const apiBase = brandUrls(env).API_URL;
+const apiBase = import.meta.env.PROD
+  ? (__KUMIRO_ORIGINS__ as { API_URL: string }).API_URL
+  : typeof __KUMIRO_ORIGINS__ !== "undefined"
+    ? __KUMIRO_ORIGINS__.API_URL
+    : "http://127.0.0.1:8787";
 export type Fetcher = typeof fetch;
 
 export class ApiError extends Error {

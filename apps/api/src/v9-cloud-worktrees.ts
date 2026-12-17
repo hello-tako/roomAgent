@@ -22,6 +22,26 @@ const BRANCH_NAME_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 const SHA1_HEX_RE = /^[0-9a-fA-F]{40}$/;
 const WORKTREE_ID_RE = /^wkt_[0-9a-f]{32}$/;
 
+const LOCAL_WORKTREE_ENVS = new Set(["", "local", "test", "development", "vitest"]);
+
+export class WorktreeRuntimeUnconfiguredError extends Error {
+  readonly code = "WORKTREE_RUNTIME_UNCONFIGURED" as const;
+  readonly status = 503 as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "WorktreeRuntimeUnconfiguredError";
+  }
+}
+
+function isDeployedWorktreeEnv(env: Env): boolean {
+  const envObj = env as Env & { ENV?: unknown; ENVIRONMENT?: unknown };
+  const rawEnv = typeof envObj.ENV === "string" ? envObj.ENV.trim().toLowerCase() : "";
+  const rawEnvironment =
+    typeof envObj.ENVIRONMENT === "string" ? envObj.ENVIRONMENT.trim().toLowerCase() : "";
+  return !LOCAL_WORKTREE_ENVS.has(rawEnv) || !LOCAL_WORKTREE_ENVS.has(rawEnvironment);
+}
+
 export type CloudWorktreeAdapterName = "cloudflare_container" | "cloudflare_sandbox" | "mock";
 export type CloudWorktreeLeaseStatus = "verified" | "not_required" | "conflict";
 export type CloudWorktreeRunStatus = "completed" | "failed" | "denied";
@@ -105,7 +125,7 @@ function makeWorktreeId(): string {
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 402 | 403 | 404 | 409,
+  status: 400 | 401 | 402 | 403 | 404 | 409 | 503,
   code: string,
   message: string,
   extra?: Record<string, unknown>,
@@ -328,6 +348,12 @@ export function createCloudWorktreeAdapter(env: Env): {
     };
   }
 
+  if (isDeployedWorktreeEnv(env)) {
+    throw new WorktreeRuntimeUnconfiguredError(
+      "Cloud Worktree runtime requires CF_WORKTREE_CONTAINER or CF_SANDBOX in deployed environments.",
+    );
+  }
+
   return {
     adapterName: "mock",
     async exec(input: CloudWorktreeExecInput): Promise<CloudWorktreeExecResult> {
@@ -464,7 +490,15 @@ async function executeAndPersistWorktreeRun(
     parentWorktreeId: string | null;
   },
 ): Promise<Response> {
-  const adapter = createCloudWorktreeAdapter(c.env);
+  let adapter: ReturnType<typeof createCloudWorktreeAdapter>;
+  try {
+    adapter = createCloudWorktreeAdapter(c.env);
+  } catch (err) {
+    if (err instanceof WorktreeRuntimeUnconfiguredError) {
+      return jsonErr(c, 503, err.code, err.message);
+    }
+    throw err;
+  }
   const trimmedCommand = params.rawCommand.trim();
   const targetPathsJson = JSON.stringify(params.sortedPaths);
   const worktreeId = makeWorktreeId();

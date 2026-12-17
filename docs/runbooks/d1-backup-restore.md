@@ -80,7 +80,7 @@ Khi xuất từ Cloudflare D1 bằng Wrangler (`--remote`), chạy `sanitize` tr
 # 1. Xuất từ D1 (ví dụ staging)
 pnpm --filter @ai-company/api exec wrangler d1 export ai-company-os-staging \
   --remote \
-  --config apps/api/wrangler.staging.jsonc \
+  --config wrangler.staging.jsonc \
   --output /tmp/raw-staging-export.sql
 
 # 2. Loại bỏ FTS5 shadow tables & thêm lệnh rebuild
@@ -106,14 +106,14 @@ Cloudflare D1 Time Travel là cơ chế khôi phục điểm thời gian (Point-
 
 ```bash
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-travel info ai-company-os-staging \
-  --config apps/api/wrangler.staging.jsonc
+  --config wrangler.staging.jsonc
 ```
 
 **Production (`kumiro-prod-db`):**
 
 ```bash
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-travel info kumiro-prod-db \
-  --config apps/api/wrangler.kumiro.jsonc
+  --config wrangler.kumiro.jsonc
 ```
 
 Lưu lại chuỗi `bookmark` trả về (ví dụ `BOOKMARK_PRE_CHANGE`) và ghi nhận vào nhật ký vận hành (hoặc `d1_backup_manifests.bookmark_hint`). Có thể kiểm tra bookmark tại một mốc UTC cụ thể bằng `--timestamp`:
@@ -121,7 +121,7 @@ Lưu lại chuỗi `bookmark` trả về (ví dụ `BOOKMARK_PRE_CHANGE`) và gh
 ```bash
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-travel info kumiro-prod-db \
   --timestamp="2026-12-15T16:00:00Z" \
-  --config apps/api/wrangler.kumiro.jsonc
+  --config wrangler.kumiro.jsonc
 ```
 
 ### 3.2. Khôi phục D1 bằng Time Travel / Restore with Time Travel
@@ -134,12 +134,12 @@ WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-
 # Staging
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-travel restore ai-company-os-staging \
   --bookmark "$BOOKMARK_PRE_CHANGE" \
-  --config apps/api/wrangler.staging.jsonc
+  --config wrangler.staging.jsonc
 
 # Production
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-travel restore kumiro-prod-db \
   --bookmark "$BOOKMARK_PRE_CHANGE" \
-  --config apps/api/wrangler.kumiro.jsonc
+  --config wrangler.kumiro.jsonc
 ```
 
 **Hoặc khôi phục theo mốc thời gian ISO-8601 (Restore by timestamp):**
@@ -147,7 +147,7 @@ WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-
 ```bash
 WRANGLER_SEND_METRICS=false pnpm --filter @ai-company/api exec wrangler d1 time-travel restore kumiro-prod-db \
   --timestamp="2026-12-15T16:00:00Z" \
-  --config apps/api/wrangler.kumiro.jsonc
+  --config wrangler.kumiro.jsonc
 ```
 
 ---

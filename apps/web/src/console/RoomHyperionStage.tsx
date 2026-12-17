@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
+import { ApiError } from "../api/kumiro";
 import {
   V10_PREVIEW_BRANCHES,
   V10_PREVIEW_BRANCH_DIFF,
@@ -81,6 +82,14 @@ const SWARM_STAGES: readonly V10SwarmStage[] = [
   "synthesize",
   "rubric_eval_gate",
 ];
+
+const TERMINAL_SWARM_STAGES = new Set<string>(["completed", "failed", "cancelled"]);
+const HIDDEN_SUBMIT_BRANCH_STATUSES = new Set<string>([
+  "submitted",
+  "critiqued",
+  "budget_tripped",
+  "failed",
+]);
 
 function formatMsTimestamp(ms: number): string {
   const safe = Math.max(0, Math.floor(ms));
@@ -296,7 +305,7 @@ export function RoomHyperionStage({
   const [swarmGoal, setSwarmGoal] = useState("");
   const [swarmTopology, setSwarmTopology] = useState<V10SwarmTopology>("fan_out_debate_synthesize");
   const [swarmBudgetUsd, setSwarmBudgetUsd] = useState("0.50");
-  const [branchGlobsA, setBranchGlobsA] = useState("apps/web/src/**");
+  const [branchGlobsA, setBranchGlobsA] = useState("apps/web/src/console/**");
   const [branchGlobsB, setBranchGlobsB] = useState("apps/web/src/test/**");
   const [swarmBusy, setSwarmBusy] = useState(false);
 
@@ -431,8 +440,10 @@ export function RoomHyperionStage({
     if (!orgId || !roomId) return;
     try {
       const loadedPins = await listRoomFigmaPins(orgId, roomId);
-      setPins(loadedPins.length > 0 ? loadedPins : [...V9_PREVIEW_FIGMA_PINS]);
-      setSelectedPinId((prev) => prev || loadedPins[0]?.id || V9_PREVIEW_FIGMA_PINS[0]?.id || "");
+      setPins(loadedPins);
+      setSelectedPinId((prev) =>
+        loadedPins.some((p) => p.id === prev) ? prev : (loadedPins[0]?.id ?? ""),
+      );
       setLivePreview(false);
     } catch (err) {
       if (isV9FeatureDisabledError(err) || isV10FeatureDisabledError(err)) {
@@ -561,7 +572,7 @@ export function RoomHyperionStage({
     try {
       const res = await submitSwarmBranch(orgId, roomId, swarmId, branchId, {
         summary: "Branch verified inside isolated worktree.",
-        spent_microcents: 4_200_000,
+        spent_microcents: 0,
       });
       setSwarms((prev) => prev.map((s) => (s.id === swarmId ? res.swarm : s)));
       pushToast({ tone: "success", title: `Submitted branch ${res.branch.branch_key}` });
@@ -728,13 +739,15 @@ export function RoomHyperionStage({
     e.preventDefault();
     if (!newKgTitle.trim() || !newKgContent.trim() || kgBusy) return;
     setKgBusy(true);
+    const normalizedTitleSlug = newKgTitle
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48)
+      .replace(/-+$/g, "");
     const slug =
-      newKgSlug.trim() ||
-      newKgTitle
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .slice(0, 48);
+      (newKgSlug.trim() || normalizedTitleSlug).replace(/^-+|-+$/g, "") || `node-${Date.now()}`;
     try {
       const res = await createKgNode(orgId, roomId, {
         kind: newKgKind,
@@ -779,7 +792,7 @@ export function RoomHyperionStage({
   };
 
   const handleResolveConflict = async (conflict: V10KgConflict, winningNodeId: string) => {
-    if (kgBusy) return;
+    if (kgBusy || !winningNodeId.trim()) return;
     setKgBusy(true);
     try {
       const res = await resolveKgConflict(orgId, roomId, conflict.id, {
@@ -881,7 +894,10 @@ export function RoomHyperionStage({
     setLiveBusy("pin");
     try {
       const res = await createPinTask(orgId, roomId, selectedPin.id, {
-        title: `[Pin ${selectedPin.x_pct}%,${selectedPin.y_pct}%] ${selectedPin.comment}`,
+        title: `[Pin ${selectedPin.x_pct}%,${selectedPin.y_pct}%] ${selectedPin.comment}`.slice(
+          0,
+          120,
+        ),
       });
       setCreatedPinTaskId(res.task_id);
       onTasksChanged?.();
@@ -904,13 +920,27 @@ export function RoomHyperionStage({
     if (liveBusy) return;
     setLiveBusy("eval");
     try {
+      const acceptedHunks = SAMPLE_LIVE_HUNKS.filter((h) => hunkDecisions[h.id] === "accepted");
+      const candidateHunks = acceptedHunks.length > 0 ? acceptedHunks : SAMPLE_LIVE_HUNKS;
+      const modifiedPaths = Array.from(new Set(candidateHunks.map((h) => h.file)));
+      const content = candidateHunks
+        .map(
+          (h) =>
+            `--- ${h.file}\n${h.header}\n${h.lines
+              .map((l) => `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}${l.text}`)
+              .join("\n")}`,
+        )
+        .join("\n\n");
+      const artifactSummary =
+        acceptedHunks.length > 0
+          ? `Verified ${acceptedHunks.length} accepted diff hunk(s) for #${roomName}`
+          : `Verified live stage for #${roomName}`;
       const res = await runRubricEval(orgId, roomId, {
         target_ref: `room:${roomName}`,
         candidate: {
-          accepted_hunks: Object.entries(hunkDecisions)
-            .filter(([, v]) => v === "accepted")
-            .map(([k]) => k),
-          summary: `Verified live stage for #${roomName}`,
+          artifact_summary: artifactSummary,
+          content,
+          modified_paths: modifiedPaths,
         },
       });
       setLastEval(res);
@@ -933,6 +963,34 @@ export function RoomHyperionStage({
         });
         setLivePreview(true);
         pushToast({ tone: "info", title: "Preview Rubric Eval passed (96/85)" });
+      } else if (err instanceof ApiError && err.status === 409 && err.code === "EVAL_GATE_FAILED") {
+        const errDetails = (err as ApiError & { details?: unknown }).details;
+        const rawEval =
+          errDetails &&
+          typeof errDetails === "object" &&
+          !Array.isArray(errDetails) &&
+          "eval" in errDetails
+            ? (errDetails as { eval?: unknown }).eval
+            : undefined;
+        if (rawEval && typeof rawEval === "object" && !Array.isArray(rawEval)) {
+          const ev = rawEval as Record<string, unknown>;
+          setLastEval({
+            id: typeof ev.id === "string" ? ev.id : `eval_blocked_${Date.now()}`,
+            rubric_name:
+              typeof ev.rubric_name === "string" ? ev.rubric_name : "Security & Correctness Gate",
+            score: typeof ev.score === "number" && Number.isFinite(ev.score) ? ev.score : 0,
+            threshold:
+              typeof ev.threshold === "number" && Number.isFinite(ev.threshold) ? ev.threshold : 85,
+            passed: false,
+            judge_model: typeof ev.judge_model === "string" ? ev.judge_model : "rubric-judge-v2",
+            target_ref: typeof ev.target_ref === "string" ? ev.target_ref : `room:${roomName}`,
+            evaluated_at:
+              typeof ev.evaluated_at === "string" ? ev.evaluated_at : new Date().toISOString(),
+            rationale:
+              typeof ev.rationale === "string" && ev.rationale.trim() ? ev.rationale : err.message,
+          });
+        }
+        pushToast({ tone: "error", title: err.message });
       } else {
         pushToast({ tone: "error", title: "Rubric Eval failed" });
       }
@@ -1150,7 +1208,7 @@ export function RoomHyperionStage({
                   </div>
                   <button
                     type="button"
-                    disabled={swarmBusy || swarm.stage === "completed"}
+                    disabled={swarmBusy || TERMINAL_SWARM_STAGES.has(swarm.stage)}
                     data-testid={`advance-swarm-${swarm.id}`}
                     onClick={() => void handleAdvanceSwarm(swarm)}
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-45"
@@ -1208,7 +1266,7 @@ export function RoomHyperionStage({
                             <Badge tone={br.status === "submitted" ? "success" : "accent"}>
                               {br.status}
                             </Badge>
-                            {br.status !== "submitted" && (
+                            {!HIDDEN_SUBMIT_BRANCH_STATUSES.has(br.status) && (
                               <button
                                 type="button"
                                 disabled={swarmBusy}
@@ -1248,6 +1306,9 @@ export function RoomHyperionStage({
   }
 
   if (mode === "timetravel") {
+    const selectedBranch =
+      branches.find((b) => b.branch_room_id === selectedBranchRoomId) ?? branches[0] ?? null;
+    const selectedPlaneCount = (Object.values(mergePlanes) as boolean[]).filter(Boolean).length;
     return (
       <div className="space-y-3" data-testid="v10-stage-timetravel">
         {ttPreview && <PreviewPill flag="V10_TIME_TRAVEL_BRANCHING_ENABLED" />}
@@ -1373,8 +1434,12 @@ export function RoomHyperionStage({
                 {selectedBranchRoomId && onNavigateBranch && (
                   <button
                     type="button"
-                    onClick={() => onNavigateBranch(selectedBranchRoomId)}
-                    className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] text-[var(--k-accent)] hover:border-[var(--k-accent)]"
+                    disabled={ttPreview}
+                    data-testid="open-selected-branch-btn"
+                    onClick={() => {
+                      if (!ttPreview) onNavigateBranch(selectedBranchRoomId);
+                    }}
+                    className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] text-[var(--k-accent)] hover:border-[var(--k-accent)] disabled:opacity-45"
                   >
                     Open
                   </button>
@@ -1478,7 +1543,7 @@ export function RoomHyperionStage({
 
             <button
               type="button"
-              disabled={ttBusy}
+              disabled={ttBusy || selectedBranch?.status !== "active" || selectedPlaneCount === 0}
               data-testid="merge-selected-planes-btn"
               onClick={() => void handleMergePlanes()}
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
@@ -1504,6 +1569,7 @@ export function RoomHyperionStage({
 
   if (mode === "kg") {
     const openConflicts = kgConflicts.filter((c) => c.status === "open");
+    const kgNodeById = new Map(kgNodes.map((n) => [n.id, n]));
     return (
       <div className="space-y-3" data-testid="v10-stage-kg">
         {kgPreview && <PreviewPill flag="V10_KNOWLEDGE_GRAPH_V2_ENABLED" />}
@@ -1560,29 +1626,45 @@ export function RoomHyperionStage({
               placeholder="Resolution rationale"
               className="w-full rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1 text-[11.5px] text-[var(--k-text)]"
             />
-            {openConflicts.map((c) => (
-              <div
-                key={c.id}
-                className="space-y-1.5 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5"
-              >
-                <div className="font-mono text-[11px] font-semibold text-[var(--k-text)]">
-                  {c.key_slug}
+            {openConflicts.map((c) => {
+              const existingId = (c.existing_node_id ?? c.node_a_id ?? "").trim();
+              const challengerId = (c.challenger_node_id ?? c.node_b_id ?? "").trim();
+              const existingNode = existingId ? kgNodeById.get(existingId) : undefined;
+              const challengerNode = challengerId ? kgNodeById.get(challengerId) : undefined;
+              const existingTitle = existingNode?.title || c.node_a_title || "";
+              const challengerTitle = challengerNode?.title || c.node_b_title || "";
+              return (
+                <div
+                  key={c.id}
+                  className="space-y-1.5 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] p-2.5"
+                >
+                  <div className="font-mono text-[11px] font-semibold text-[var(--k-text)]">
+                    {c.key_slug || existingNode?.key_slug || c.id}
+                  </div>
+                  <p className="m-0 text-[11.5px] text-[var(--k-text-secondary)]">{c.reason}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={kgBusy || !existingId}
+                      data-testid={`resolve-conflict-${c.id}`}
+                      onClick={() => void handleResolveConflict(c, existingId)}
+                      className="rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+                    >
+                      Keep Existing{existingTitle ? `: ${existingTitle.slice(0, 24)}` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={kgBusy || !challengerId}
+                      data-testid={`resolve-conflict-challenger-${c.id}`}
+                      onClick={() => void handleResolveConflict(c, challengerId)}
+                      className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-50"
+                    >
+                      Keep Challenger{challengerTitle ? `: ${challengerTitle.slice(0, 24)}` : ""}
+                    </button>
+                  </div>
                 </div>
-                <p className="m-0 text-[11.5px] text-[var(--k-text-secondary)]">{c.reason}</p>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    disabled={kgBusy}
-                    data-testid={`resolve-conflict-${c.id}`}
-                    onClick={() => void handleResolveConflict(c, c.node_a_id)}
-                    className="rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
-                  >
-                    Resolve Conflict (Keep {c.node_a_title ? c.node_a_title.slice(0, 20) : "Node A"}
-                    )
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -1717,12 +1799,20 @@ export function RoomHyperionStage({
         {lastEval && (
           <div
             role="status"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[11.5px]"
+            data-testid="rubric-eval-result"
+            className="space-y-1 rounded-lg border border-[var(--k-border)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[11.5px]"
           >
-            <span className="font-medium text-[var(--k-text)]">{lastEval.rubric_name}</span>
-            <Badge tone={lastEval.passed ? "success" : "danger"}>
-              {lastEval.score}/{lastEval.threshold} · {lastEval.passed ? "PASS" : "BLOCKED"}
-            </Badge>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[var(--k-text)]">{lastEval.rubric_name}</span>
+              <Badge tone={lastEval.passed ? "success" : "danger"}>
+                {lastEval.score}/{lastEval.threshold} · {lastEval.passed ? "PASS" : "BLOCKED"}
+              </Badge>
+            </div>
+            {lastEval.rationale && (
+              <p className="m-0 text-[11px] leading-snug text-[var(--k-text-secondary)]">
+                {lastEval.rationale}
+              </p>
+            )}
           </div>
         )}
 
@@ -1918,26 +2008,35 @@ export function RoomHyperionStage({
           })}
         </div>
 
-        {selectedPin && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-2">
-            <div className="min-w-0 flex-1">
-              <div className="font-mono text-[10.5px] font-semibold text-[var(--k-accent)]">
-                [{selectedPin.x_pct}%, {selectedPin.y_pct}%] · {selectedPin.frame_name}
+        {pins.length === 0 ? (
+          <p
+            data-testid="spatial-pins-empty"
+            className="m-0 rounded-lg border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 px-2.5 py-2 text-center text-[11px] text-[var(--k-text-muted)]"
+          >
+            No spatial pins synced for this room yet.
+          </p>
+        ) : (
+          selectedPin && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-2">
+              <div className="min-w-0 flex-1">
+                <div className="font-mono text-[10.5px] font-semibold text-[var(--k-accent)]">
+                  [{selectedPin.x_pct}%, {selectedPin.y_pct}%] · {selectedPin.frame_name}
+                </div>
+                <div className="truncate text-[11.5px] text-[var(--k-text-secondary)]">
+                  {selectedPin.comment}
+                </div>
               </div>
-              <div className="truncate text-[11.5px] text-[var(--k-text-secondary)]">
-                {selectedPin.comment}
-              </div>
+              <button
+                type="button"
+                disabled={liveBusy !== null}
+                data-testid="pin-create-task-btn"
+                onClick={() => void handleCreatePinTask()}
+                className="shrink-0 rounded-lg bg-[var(--k-accent)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
+              >
+                Create Task
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={liveBusy !== null}
-              data-testid="pin-create-task-btn"
-              onClick={() => void handleCreatePinTask()}
-              className="shrink-0 rounded-lg bg-[var(--k-accent)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
-            >
-              Create Task
-            </button>
-          </div>
+          )
         )}
 
         {createdPinTaskId && (

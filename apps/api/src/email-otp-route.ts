@@ -28,6 +28,12 @@ const OTP_SESSION_TTL_SECONDS = 8 * 3600;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const OTP_CODE_RE = /^[0-9]{6}$/;
 const HUMAN_SESSION_COOKIE = "kumiro_human_session";
+const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isDeployedEnv(envValue: string | undefined): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+}
 
 type TestDeliveryHook = (payload: {
   challengeId: string;
@@ -121,8 +127,8 @@ function getValidatedSecret(env: OtpBindings): string | null {
 }
 
 function clientIp(c: Ctx): string {
-  const isProd = c.env.ENV === "prod-kumiro";
-  const raw = isProd
+  const deployed = isDeployedEnv(c.env.ENV);
+  const raw = deployed
     ? c.req.header("cf-connecting-ip") || "unknown"
     : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
   return raw.split(",", 1)[0]?.trim() || "unknown";
@@ -158,7 +164,8 @@ export function registerEmailOtpRoutes(app: App): void {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
     }
     const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
-    const hasTestHook = Boolean(testDeliveryHook && c.env.ENV !== "prod-kumiro");
+    const deployed = isDeployedEnv(c.env.ENV);
+    const hasTestHook = Boolean(testDeliveryHook && !deployed);
     if (!webhookUrl && !hasTestHook) {
       return otpError(
         c,
@@ -179,10 +186,9 @@ export function registerEmailOtpRoutes(app: App): void {
           503,
         );
       }
-      const allowedProtocol =
-        c.env.ENV === "prod-kumiro"
-          ? parsedWebhook.protocol === "https:"
-          : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
+      const allowedProtocol = deployed
+        ? parsedWebhook.protocol === "https:"
+        : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
       if (!allowedProtocol) {
         return otpError(
           c,
@@ -326,7 +332,8 @@ export function registerEmailOtpRoutes(app: App): void {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
     }
     const webhookUrl = c.env.EMAIL_OTP_WEBHOOK_URL?.trim() ?? "";
-    const hasTestHook = Boolean(testDeliveryHook && c.env.ENV !== "prod-kumiro");
+    const deployed = isDeployedEnv(c.env.ENV);
+    const hasTestHook = Boolean(testDeliveryHook && !deployed);
     if (!webhookUrl && !hasTestHook) {
       return otpError(
         c,
@@ -347,10 +354,9 @@ export function registerEmailOtpRoutes(app: App): void {
           503,
         );
       }
-      const allowedProtocol =
-        c.env.ENV === "prod-kumiro"
-          ? parsedWebhook.protocol === "https:"
-          : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
+      const allowedProtocol = deployed
+        ? parsedWebhook.protocol === "https:"
+        : parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:";
       if (!allowedProtocol) {
         return otpError(
           c,

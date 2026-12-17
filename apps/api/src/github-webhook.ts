@@ -17,6 +17,12 @@ const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/;
 const INSTALLATION_ID = /^\d{1,20}$/;
 const SHA = /^[0-9a-f]{40}$/i;
+const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isDeployedEnv(envValue: string | undefined): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+}
 
 interface TrackedArtifact {
   artifact_id: string;
@@ -92,7 +98,7 @@ async function handleGitHubWebhook(
     return c.json({ error: { code: "WEBHOOK_SIGNATURE_INVALID" } }, 401);
   }
   const env = c.env as Env & { ENV?: string; WAITLIST_RATE_SALT?: string };
-  if (env.ENV === "prod-kumiro") {
+  if (isDeployedEnv(env.ENV)) {
     if (!env.WAITLIST_RATE_SALT) return c.json({ error: { code: "WEBHOOK_NOT_CONFIGURED" } }, 503);
     const key = await digest(
       env.WAITLIST_RATE_SALT + ":" + (c.req.header("cf-connecting-ip") ?? "unknown"),

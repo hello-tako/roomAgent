@@ -57,6 +57,8 @@ const KNOWN_LANDING_ROUTES = new Set([
   "/for/agency",
 ]);
 const LANDING_DOCS_SUBPATH = /^\/docs\/[A-Za-z0-9/_-]+$/;
+const LANDING_REPLAY_SUBPATH = /^\/replay\/[A-Za-z0-9_-]+$/;
+const LANDING_APP_SUBPATH = /^\/app(?:\/.*)?$/;
 type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
 export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kumiro") {
   const urls = brandUrls(env),
@@ -138,10 +140,15 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
         return new Response(null, { status: 405, headers: { ...base, allow: "GET, HEAD" } });
       let asset = await env.ASSETS.fetch(request);
       const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
+      const isStaticFile = STATIC_FILE_EXT_RE.test(url.pathname);
       if (
         surface === "landing" &&
         asset.status === 404 &&
-        (KNOWN_LANDING_ROUTES.has(normalizedPath) || LANDING_DOCS_SUBPATH.test(normalizedPath))
+        !isStaticFile &&
+        (KNOWN_LANDING_ROUTES.has(normalizedPath) ||
+          LANDING_DOCS_SUBPATH.test(normalizedPath) ||
+          LANDING_REPLAY_SUBPATH.test(normalizedPath) ||
+          LANDING_APP_SUBPATH.test(normalizedPath))
       ) {
         asset = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
       }
@@ -153,7 +160,6 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       if (surface !== "landing") headers.set("cache-control", "private, no-store");
       let status = asset.status;
       if (surface === "landing" && /^\/(?:vi\/|ja\/)?404\/?$/.test(url.pathname)) status = 404;
-      const isStaticFile = STATIC_FILE_EXT_RE.test(url.pathname);
       if (
         surface !== "landing" &&
         isStaticFile &&
@@ -163,7 +169,7 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       if (status === 404 && !isStaticFile && !headers.get("content-type")?.includes("text/html")) {
         headers.set("content-type", "text/html; charset=utf-8");
         headers.set("content-security-policy", csp);
-        const homeHref = surface === "console" ? "/app/hub" : "/";
+        const homeHref = surface === "console" ? "/app" : "/";
         return new Response(request.method === "HEAD" ? null : renderLightNotFoundHtml(homeHref), {
           status: 404,
           headers,

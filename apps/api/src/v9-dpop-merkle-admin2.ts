@@ -41,12 +41,14 @@ declare global {
   interface Env {
     MERKLE_SIGNING_KEY_PKCS8_B64?: string;
     ENVIRONMENT?: string;
+    ENV?: string;
   }
 }
 
 type EnvWithV9N4C = Env & {
   MERKLE_SIGNING_KEY_PKCS8_B64?: string;
   ENVIRONMENT?: string;
+  ENV?: string;
 };
 
 type EnvVars<TBindings extends Env = Env> = {
@@ -1341,23 +1343,16 @@ class MerkleSigningKeyError extends Error {
   }
 }
 
+const LOCAL_OR_TEST_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isDeployedEnvValue(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized.length > 0 && !LOCAL_OR_TEST_ENVS.has(normalized);
+}
+
 function isProductionOrStagingMerkleEnv(env: EnvWithV9N4C): boolean {
-  const environment =
-    typeof env.ENVIRONMENT === "string" ? env.ENVIRONMENT.trim().toLowerCase() : "";
-  const legacyEnv =
-    typeof (env as { ENV?: unknown }).ENV === "string"
-      ? ((env as { ENV: string }).ENV ?? "").trim().toLowerCase()
-      : "";
-  return (
-    environment === "production" ||
-    environment === "staging" ||
-    environment === "prod-kumiro" ||
-    environment === "staging-kumiro" ||
-    legacyEnv === "production" ||
-    legacyEnv === "staging" ||
-    legacyEnv === "prod-kumiro" ||
-    legacyEnv === "staging-kumiro"
-  );
+  return isDeployedEnvValue(env.ENVIRONMENT) || isDeployedEnvValue(env.ENV);
 }
 
 function hasConfiguredMerkleSigningKey(env: EnvWithV9N4C): boolean {
@@ -3171,7 +3166,21 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     const admin = await requireAdminV2(c);
     if (!admin.ok) return admin.response;
 
-    const [incidentsRes, countsRes, outboxRes] = await Promise.all([
+    const [componentsRes, incidentsRes, countsRes, outboxRes] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id, slug, name_en, name_vi, name_ja, status, display_order, updated_at
+         FROM w8_status_components
+         ORDER BY display_order ASC, id ASC`,
+      ).all<{
+        id: string;
+        slug: string;
+        name_en: string;
+        name_vi: string;
+        name_ja: string;
+        status: string;
+        display_order: number;
+        updated_at: string;
+      }>(),
       c.env.DB.prepare(
         `SELECT id, title, severity, status, affected_components_json, started_at, resolved_at, updated_at
          FROM w8_status_incidents
@@ -3261,8 +3270,21 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
       target: "status-outbox",
     });
 
+    const components = (componentsRes.results ?? []).map((comp) => ({
+      id: comp.id,
+      slug: comp.slug,
+      name: scrubEmailsToDomainSummary(comp.name_en),
+      name_en: scrubEmailsToDomainSummary(comp.name_en),
+      name_vi: scrubEmailsToDomainSummary(comp.name_vi),
+      name_ja: scrubEmailsToDomainSummary(comp.name_ja),
+      status: comp.status,
+      display_order: Number(comp.display_order ?? 0),
+      updated_at: comp.updated_at,
+    }));
+
     return c.json({
       overall: activeIncidents.length === 0 ? "operational" : "degraded",
+      components,
       incidents: activeIncidents,
       active_incidents: activeIncidents,
       counts,
@@ -3653,15 +3675,29 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
     }));
     const throttleByOrg = new Map(activeThrottles.map((t) => [t.org_id, t]));
 
-    const topTenants = (topOrgsRes.results ?? []).map((row) => {
+    const topOrgRows = topOrgsRes.results ?? [];
+    const totalHitsAcrossTenants = topOrgRows.reduce(
+      (sum, row) => sum + Number(row.total_hits ?? 0),
+      0,
+    );
+    const topTenants = topOrgRows.map((row) => {
       const activeThrottle = throttleByOrg.get(row.org_id) ?? null;
       const totalHits = Number(row.total_hits ?? 0);
+      const rpm = Math.round((totalHits / 1440) * 100) / 100;
+      const queueSharePct =
+        totalHitsAcrossTenants > 0
+          ? Math.round((totalHits / totalHitsAcrossTenants) * 10_000) / 100
+          : 0;
       return {
         org_id: row.org_id,
         org_name: row.org_name,
-        rpm: totalHits,
+        rpm,
+        hits_24h: totalHits,
         total_hits: totalHits,
         total_blocked_hits: Number(row.total_blocked_hits ?? 0),
+        do_busy_count: null,
+        error_rate_pct: null,
+        queue_share_pct: queueSharePct,
         last_event_at: row.last_event_at,
         throttled: activeThrottle !== null,
         active_max_rpm: activeThrottle?.max_rpm ?? null,
@@ -4039,15 +4075,18 @@ export function registerV9DpopMerkleAdmin2Routes<TBindings extends Env = Env>(
         ).all<BreakGlassSessionRow>();
 
     const sessions = await Promise.all(
-      (rowsRes.results ?? []).map(async (s) => ({
-        ...s,
-        target_org_id: s.org_id,
-        justification: s.reason,
-        requester_hash: `sha256:${(await sha256Hex(s.requested_by_admin)).slice(0, 16)}`,
-        countersigner_hash: s.countersigned_by_admin
-          ? `sha256:${(await sha256Hex(s.countersigned_by_admin)).slice(0, 16)}`
-          : null,
-      })),
+      (rowsRes.results ?? []).map(async (s) => {
+        const { requested_by_admin, countersigned_by_admin, ...rest } = s;
+        return {
+          ...rest,
+          target_org_id: s.org_id,
+          justification: s.reason,
+          requester_hash: `sha256:${(await sha256Hex(requested_by_admin)).slice(0, 16)}`,
+          countersigner_hash: countersigned_by_admin
+            ? `sha256:${(await sha256Hex(countersigned_by_admin)).slice(0, 16)}`
+            : null,
+        };
+      }),
     );
     await recordPlatformAdminV2Audit(c.env.DB, {
       orgId: orgFilter || null,

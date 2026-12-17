@@ -48,6 +48,12 @@ type PendingRow = {
 const STATE_TTL_SECONDS = 300;
 const PENDING_TTL_SECONDS = 600;
 export const OAUTH_SESSION_TTL_SECONDS = 8 * 3600;
+const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isDeployedEnv(envValue: string | undefined): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+}
 const COOKIE_PATH = "/oauth";
 const DEFAULT_RETURN_PATH = "/auth/callback";
 const HEX_64 = /^[a-f0-9]{64}$/;
@@ -649,8 +655,8 @@ async function overRateLimit(
   phase: "start" | "callback",
   cap: number,
 ): Promise<boolean> {
-  const isProd = (c.env as Bindings & { ENV?: string }).ENV === "prod-kumiro";
-  const forwarded = isProd
+  const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
+  const forwarded = deployed
     ? c.req.header("cf-connecting-ip") || "unknown"
     : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
   const ip = forwarded.split(",", 1)[0]?.trim() || "unknown";

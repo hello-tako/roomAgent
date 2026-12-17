@@ -13,6 +13,10 @@ import { resolveHttpPrincipal } from "./http-principal";
 import { bumped, controls, limitedBody } from "./platform-control";
 import { recordRoomActivity, type RoomActor } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
+import {
+  isSpeculativeBranchRoom,
+  recordSpeculativeShadowOutbound,
+} from "./v10-time-travel-branching";
 import { enforceV9AbacAndCapabilitySandboxIfEnabled } from "./v9-abac-simulator";
 import {
   canonicalizeJcs,
@@ -1688,6 +1692,37 @@ async function handleInvokeMcpRouter(
     headers.authorization = `Bearer ${bearerSecret}`;
   }
 
+  if (
+    effectiveRoomId &&
+    isUltraFlagEnabled(c.env, "V10_TIME_TRAVEL_BRANCHING_ENABLED") &&
+    (await isSpeculativeBranchRoom(c.env.DB, input.orgId, effectiveRoomId))
+  ) {
+    const shadow = await recordSpeculativeShadowOutbound(c.env.DB, input.orgId, effectiveRoomId, {
+      connector: "remote_mcp",
+      action: `tools/call:${toolName}`,
+      target: `${verifiedTargetUrl.origin}${verifiedTargetUrl.pathname}`,
+      actor_id: input.actorId,
+      payload: {
+        router_id: router.id,
+        rpc_id: rpcId,
+        tool_name: toolName,
+        arguments: toolArgs,
+      },
+    });
+    c.header("cache-control", "no-store");
+    return c.json({
+      ok: true,
+      shadow_captured: true,
+      speculative_branch: true,
+      external_mutated: false,
+      router_id: router.id,
+      tool_name: toolName,
+      rpc_id: rpcId,
+      branch_id: shadow.branch_id,
+      shadow_entry_id: shadow.entry?.id ?? null,
+    });
+  }
+
   let upstreamRes: Response;
   try {
     upstreamRes = await fetchWithTimeout(
@@ -2947,6 +2982,8 @@ export function registerV9Ecosystem2WayRoutes(
     return c.json(
       {
         ok: true,
+        github_synced: false,
+        recorded_only: true,
         review: {
           id: reviewId,
           repo,

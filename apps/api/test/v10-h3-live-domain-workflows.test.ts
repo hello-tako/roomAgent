@@ -747,6 +747,7 @@ describe("V10 H3 Live Domain Workflows", () => {
         synced: boolean;
         shadow_mode: boolean;
         external_mutated: boolean;
+        delivery_mode: string;
         sync_receipt_sha256: string;
         phases: { prepare: { status: string }; commit: { status: string } };
         product: { publish_status: string };
@@ -757,7 +758,8 @@ describe("V10 H3 Live Domain Workflows", () => {
       expect(liveSync.status).toBe(200);
       expect(liveSync.data.synced).toBe(true);
       expect(liveSync.data.shadow_mode).toBe(false);
-      expect(liveSync.data.external_mutated).toBe(true);
+      expect(liveSync.data.external_mutated).toBe(false);
+      expect(liveSync.data.delivery_mode).toBe("recorded_local");
       expect(liveSync.data.sync_receipt_sha256).toMatch(/^[0-9a-f]{64}$/);
       expect(liveSync.data.phases.prepare.status).toBe("verified");
       expect(liveSync.data.phases.commit.status).toBe("committed");

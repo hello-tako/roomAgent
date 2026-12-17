@@ -1,5 +1,6 @@
 import { isId, redactSecrets } from "@ai-company/domain";
 import type { Context } from "hono";
+import { configuredOrigin } from "./http-guard";
 import { limitedBody } from "./platform-control";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
@@ -611,12 +612,17 @@ export function registerW2RiskyApprovalRoutes(app: ApiApp): void {
         actionKind: existing.action_kind,
       });
       if (!stepUp.ok) {
-        const signedConsoleDeepLink = await buildSignedPasskeyDeepLink(secret, {
-          orgId,
-          roomId: existing.room_id,
-          approvalId,
-          deciderUserId,
-        });
+        const httpsOrigin = configuredOrigin(c.env)?.startsWith("https://") ? c.env : undefined;
+        const signedConsoleDeepLink = await buildSignedPasskeyDeepLink(
+          secret,
+          {
+            orgId,
+            roomId: existing.room_id,
+            approvalId,
+            deciderUserId,
+          },
+          httpsOrigin,
+        );
         if (rawReceipt.length === 0) {
           return c.json(
             {
