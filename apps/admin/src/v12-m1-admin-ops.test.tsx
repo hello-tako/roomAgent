@@ -651,7 +651,7 @@ describe("V12 M1 T023 Admin Commercial Ops UI", () => {
           .find((n) => n.nodeName === "FORM")!,
       );
       await flush();
-      expect(container.text()).toContain(`Updated plan override to pro (2 seats) for ${orgId}.`);
+      expect(container.text()).toContain(`Updated plan override to pro (1 seats) for ${orgId}.`);
 
       // Fresh manual lookup clears the notice and handles plain 404 from commercial/orgs/:id
       await setInput(container, lookupInput, "org_plain_404");
@@ -753,7 +753,30 @@ describe("V12 M1 T023 Admin Commercial Ops UI", () => {
       const planSelect = container
         .all()
         .find((n) => n.attributes["aria-label"] === "Override plan tier")!;
+      const seatsInput = container
+        .all()
+        .find((n) => n.attributes["aria-label"] === "Override seats")!;
       expect(document.activeElement).toBe(planSelect);
+      expect(seatsInput.attributes.min).toBe("1");
+      expect(seatsInput.attributes.max).toBe("1");
+      expect(seatsInput.value).toBe("1");
+      await setSelect(container, planSelect, "team");
+      await flush();
+      const teamSeatsInput = container
+        .all()
+        .find((n) => n.attributes["aria-label"] === "Override seats")!;
+      expect(teamSeatsInput.attributes.min).toBe("2");
+      expect(teamSeatsInput.attributes.max).toBe("200");
+      expect(teamSeatsInput.value).toBe("2");
+      await setInput(container, teamSeatsInput, "5");
+      await setSelect(container, planSelect, "free");
+      await flush();
+      const freeSeatsInput = container
+        .all()
+        .find((n) => n.attributes["aria-label"] === "Override seats")!;
+      expect(freeSeatsInput.attributes.min).toBe("1");
+      expect(freeSeatsInput.attributes.max).toBe("1");
+      expect(freeSeatsInput.value).toBe("1");
       await pressKey("Escape");
       await flush();
       expect(

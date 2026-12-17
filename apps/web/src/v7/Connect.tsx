@@ -1,11 +1,11 @@
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { createOAuthWorkspace } from "../api/kumiro";
+import { ApiError, createOAuthWorkspace } from "../api/kumiro";
 import { apiHref } from "../api/origin";
-import { getStoredSession } from "../api/session";
+import { getStoredSession, readAuthHandoff } from "../api/session";
 import { AGENT_BRANDS, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
-import { MCP_URL } from "../shared/constants";
+import { MCP_URL, SITE_URL } from "../shared/constants";
 import { type Detail, roomPath, rooms, useAction, useRead, useText } from "./common";
 import { connectSeat, firstRoom, readSeats, type Seat } from "./onboarding";
 import plane from "./plane.svg";
@@ -98,6 +98,11 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
   const [next] = useState(!initial && !!detail?.members.length);
   const [copied, copy] = useState(false);
   const [copiedConnect, copyConnect] = useState(false);
+  const [termsPreAccepted, setTermsPreAccepted] = useState(
+    () => readAuthHandoff()?.termsAccepted === true,
+  );
+  const [agreeTerms, setAgreeTerms] = useState(false);
+  const needsTerms = !getStoredSession()?.orgId && !termsPreAccepted;
   const [bot, setBot] = useState("");
   const username = bot.trim().replace(/^@/, "");
   const botUrl = /^[a-z][a-z0-9_]{1,28}bot$/i.test(username) && `https://t.me/${username}`;
@@ -140,8 +145,20 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
     window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   }
   async function choose(label: string) {
-    const org =
-      getStoredSession()?.orgId ?? (await createOAuthWorkspace(null, name.trim())).workspace_id;
+    let org = getStoredSession()?.orgId;
+    if (!org) {
+      if (!termsPreAccepted && !agreeTerms) return;
+      try {
+        org = (await createOAuthWorkspace(null, name.trim(), { terms_accepted: true }))
+          .workspace_id;
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "TERMS_REQUIRED") {
+          setTermsPreAccepted(false);
+          setAgreeTerms(false);
+        }
+        throw err;
+      }
+    }
     let id = room;
     if (!id) {
       const result = await firstRoom(org, name.trim(), retryKey);
@@ -218,12 +235,31 @@ function Picker({ detail, stale, seats }: ConnectProps & { seats: Seat[] }) {
                 "Pick an app to add an agent to the room.",
               )}
         </p>
+        {needsTerms && (
+          <label>
+            <input
+              type="checkbox"
+              name="terms_accepted"
+              checked={agreeTerms}
+              onChange={(e) => setAgreeTerms(e.target.checked)}
+              disabled={busy}
+            />{" "}
+            {t("Tôi đồng ý với ", "I agree to the ")}
+            <a href={`${SITE_URL}/terms`}>{t("Điều khoản", "Terms")}</a>
+            {" & "}
+            <a href={`${SITE_URL}/privacy`}>{t("Chính sách bảo mật", "Privacy Policy")}</a>.
+          </label>
+        )}
         <nav className="picker">
           {apps.map((label) => (
             <button
               key={label}
               disabled={
-                busy || stale || !name.trim() || (label !== "Telegram" && seats.length > 0 && !seat)
+                busy ||
+                stale ||
+                !name.trim() ||
+                (needsTerms && !agreeTerms) ||
+                (label !== "Telegram" && seats.length > 0 && !seat)
               }
               onClick={() => void run(() => choose(label))}
             >

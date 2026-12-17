@@ -10,6 +10,7 @@ import {
   type RefObject,
 } from "react";
 import { ConfirmDialog, type ConfirmDialogTone } from "@ai-company/ui/ConfirmDialog";
+import { clampSeats, PLANS, type PlanTier } from "../../../packages/domain/src/plans";
 import { api, ApiError, bool, humanize, isRow, str, type Row } from "./api";
 import type { AdminPanelClient } from "./views";
 
@@ -806,11 +807,12 @@ export function W7CommercialOpsPanel({
   };
 
   const openOverrideModal = (orgId: string, name: string, planTier: string, seats: number) => {
-    const normalized: "free" | "pro" | "team" =
+    const normalized: PlanTier =
       planTier === "team" ? "team" : planTier === "free" ? "free" : "pro";
-    setOverrideTarget({ org_id: orgId, name, seats, plan_tier: normalized });
+    const clamped = clampSeats(normalized, Math.max(1, seats));
+    setOverrideTarget({ org_id: orgId, name, seats: clamped, plan_tier: normalized });
     setOverridePlan(normalized);
-    setOverrideSeats(String(Math.max(1, seats)));
+    setOverrideSeats(String(clamped));
     setOverrideExpiresAt("");
     setOverrideReason("");
     setTrialTarget(null);
@@ -819,9 +821,17 @@ export function W7CommercialOpsPanel({
   const handleOverridePlanSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!overrideTarget) return;
+    const bounds = PLANS[overridePlan];
     const seats = Number.parseInt(overrideSeats, 10);
     const reason = overrideReason.trim();
-    if (!Number.isInteger(seats) || seats < 1 || seats > 200 || reason.length < 5) return;
+    if (
+      !Number.isInteger(seats) ||
+      seats < bounds.minSeats ||
+      seats > bounds.maxSeats ||
+      reason.length < 5
+    ) {
+      return;
+    }
     setBusy(true);
     setNotice("");
     try {
@@ -846,7 +856,7 @@ export function W7CommercialOpsPanel({
       }
     } catch (err) {
       if (err instanceof ApiError && err.denied) revoke?.();
-      else setNotice("Could not override plan.");
+      else setNotice((err instanceof ApiError && err.serverMessage) || "Could not override plan.");
     } finally {
       setBusy(false);
     }
@@ -929,11 +939,12 @@ export function W7CommercialOpsPanel({
     parsedTrialDays >= 1 &&
     parsedTrialDays <= 90 &&
     trialReason.trim().length >= 5;
+  const overrideBounds = PLANS[overridePlan];
   const parsedOverrideSeats = Number.parseInt(overrideSeats, 10);
   const overrideValid =
     Number.isInteger(parsedOverrideSeats) &&
-    parsedOverrideSeats >= 1 &&
-    parsedOverrideSeats <= 200 &&
+    parsedOverrideSeats >= overrideBounds.minSeats &&
+    parsedOverrideSeats <= overrideBounds.maxSeats &&
     overrideReason.trim().length >= 5;
 
   const confirmTone: ConfirmDialogTone =
@@ -1558,7 +1569,19 @@ export function W7CommercialOpsPanel({
                     ref={overridePlanRef}
                     aria-label="Override plan tier"
                     value={overridePlan}
-                    onChange={(e) => setOverridePlan(e.target.value as "free" | "pro" | "team")}
+                    onChange={(e) => {
+                      const nextPlan = e.target.value as PlanTier;
+                      const currentSeats = Number.parseInt(overrideSeats, 10);
+                      setOverridePlan(nextPlan);
+                      setOverrideSeats(
+                        String(
+                          clampSeats(
+                            nextPlan,
+                            Number.isFinite(currentSeats) ? currentSeats : PLANS[nextPlan].minSeats,
+                          ),
+                        ),
+                      );
+                    }}
                   >
                     <option value="free">Free</option>
                     <option value="pro">Pro</option>
@@ -1566,12 +1589,12 @@ export function W7CommercialOpsPanel({
                   </select>
                 </label>
                 <label>
-                  Seats
+                  Seats ({overrideBounds.minSeats}–{overrideBounds.maxSeats})
                   <input
                     aria-label="Override seats"
                     type="number"
-                    min={1}
-                    max={200}
+                    min={overrideBounds.minSeats}
+                    max={overrideBounds.maxSeats}
                     value={overrideSeats}
                     onChange={(e) => setOverrideSeats(e.target.value)}
                   />

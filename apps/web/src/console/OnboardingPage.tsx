@@ -40,7 +40,7 @@ import {
   type AgentBrandId,
 } from "../shared/agent-logos";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_URL, SITE_URL } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import {
   CloudWorktreeIcon,
@@ -145,6 +145,10 @@ export function OnboardingPage() {
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [workspaceName, setWorkspaceName] = useState("");
+  const [termsPreAccepted, setTermsPreAccepted] = useState(
+    () => readAuthHandoff()?.termsAccepted === true,
+  );
+  const [agreeTerms, setAgreeTerms] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [orgId, setOrgId] = useState<string | null>(null);
 
@@ -280,15 +284,25 @@ export function OnboardingPage() {
         setStep(2);
         return;
       }
-      const res = await createOAuthWorkspace(null, name);
+      if (!termsPreAccepted && !agreeTerms) {
+        setError("Please accept the Terms of Service and Privacy Policy to continue.");
+        return;
+      }
+      const res = await createOAuthWorkspace(null, name, { terms_accepted: true });
       setOrgId(res.workspace_id);
       setStep(2);
     } catch (err) {
-      setError(
-        err instanceof ApiError && err.status === 401 && !orgId
-          ? `Your sign-in expired. Sign in again to create the workspace. (${err.code})`
-          : errorText(err, "Could not create the workspace."),
-      );
+      if (err instanceof ApiError && err.code === "TERMS_REQUIRED") {
+        setTermsPreAccepted(false);
+        setAgreeTerms(false);
+        setError("Please accept the Terms of Service and Privacy Policy to continue.");
+      } else {
+        setError(
+          err instanceof ApiError && err.status === 401 && !orgId
+            ? `Your sign-in expired. Sign in again to create the workspace. (${err.code})`
+            : errorText(err, "Could not create the workspace."),
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -483,12 +497,44 @@ export function OnboardingPage() {
                       className="mt-1.5 min-h-[46px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[14px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
+                  {!orgId && !termsPreAccepted && (
+                    <label className="flex items-start gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                      <input
+                        type="checkbox"
+                        name="terms_accepted"
+                        data-testid="onboarding-terms-checkbox"
+                        checked={agreeTerms}
+                        onChange={(e) => {
+                          setAgreeTerms(e.target.checked);
+                          if (e.target.checked) setError(null);
+                        }}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--k-accent)]"
+                      />
+                      <span>
+                        {t.auth.oauthTermsPrefix}{" "}
+                        <a
+                          href={`${SITE_URL}/terms`}
+                          className="font-medium text-[var(--k-accent)] hover:underline"
+                        >
+                          {t.auth.termsLink}
+                        </a>{" "}
+                        &amp;{" "}
+                        <a
+                          href={`${SITE_URL}/privacy`}
+                          className="font-medium text-[var(--k-accent)] hover:underline"
+                        >
+                          {t.auth.privacyLink}
+                        </a>
+                        .
+                      </span>
+                    </label>
+                  )}
                 </div>
 
                 <div className="mt-8 flex justify-end">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || (!orgId && !termsPreAccepted && !agreeTerms)}
                     onClick={() => void handleStep1Next()}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--k-accent)] px-5 py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
                   >

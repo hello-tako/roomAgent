@@ -811,7 +811,13 @@ describe("M1 Gate E FE fixes", () => {
     // OnboardingPage preserves plan/seats/ref from handoff even after createOAuthWorkspace clears it.
     clearSession();
     rememberOAuthProvider("google");
-    saveAuthHandoff({ plan: "team_yearly", seats: 7, ref: "ref_onb_7", source: "signup" });
+    saveAuthHandoff({
+      plan: "team_yearly",
+      seats: 7,
+      ref: "ref_onb_7",
+      source: "signup",
+      termsAccepted: true,
+    });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/oauth/google/workspace")) {
@@ -887,6 +893,69 @@ describe("M1 Gate E FE fixes", () => {
 
     expect(byTestId("checkout-landed")).toBeTruthy();
     expect(latestPath).toBe("/app/checkout?plan=team_yearly&seats=7&ref=ref_onb_7");
+  });
+
+  it("REG-2: OnboardingPage shows unchecked Terms checkbox for new OAuth users without prior consent (e.g. from /app/login) and submits terms_accepted", async () => {
+    clearSession();
+    rememberOAuthProvider("google");
+    saveAuthHandoff({ source: "login" });
+    let submittedBody: Record<string, unknown> | null = null;
+    let created = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/oauth/google/workspace")) {
+        submittedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        created = true;
+        return jsonRes({
+          workspace_id: ORG_ID,
+          session_id: "ses_1",
+          token: "",
+          expires_at: "2099-01-01T00:00:00Z",
+          token_type: "Cookie",
+        });
+      }
+      if (url.endsWith("/auth/me")) {
+        if (!created)
+          return jsonRes({ error: { code: "UNAUTHORIZED", message: "No session" } }, 401);
+        return jsonRes({
+          org_id: ORG_ID,
+          expires_at: "2099-01-01T00:00:00Z",
+          totp_required: false,
+          user: {
+            id: "usr_1",
+            email: "owner@test.example",
+            display_name: "Owner",
+            provider: "google",
+          },
+          workspaces: [
+            { id: ORG_ID, name: "Login Org", slug: "login-org", status: "active", role: "owner" },
+          ],
+        });
+      }
+      return jsonRes({ items: [] });
+    });
+
+    await renderEl(
+      <Providers initialEntries={["/app/onboarding"]}>
+        <Routes>
+          <Route path="/app/onboarding" element={<OnboardingPage />} />
+        </Routes>
+      </Providers>,
+    );
+
+    const wsInput = host.container.all().find((n) => n.attributes.id === "onb-workspace-name")!;
+    await setInput(wsInput, "Login Org");
+    const checkbox = byTestId("onboarding-terms-checkbox") as Host & { checked: boolean };
+    expect(checkbox.checked).toBe(false);
+    const continueBtn = host.container.button("Continue");
+    expect("disabled" in continueBtn.attributes).toBe(true);
+
+    await toggleCheckbox(checkbox, true);
+    const enabledContinue = host.container.button("Continue");
+    expect("disabled" in enabledContinue.attributes).toBe(false);
+    await clickNode(enabledContinue);
+
+    expect(submittedBody).toMatchObject({ name: "Login Org", terms_accepted: true });
   });
 
   it("M3: AuthCallbackPage does not auto-accept invite when user already has workspaces, and decline returns to workspace", async () => {

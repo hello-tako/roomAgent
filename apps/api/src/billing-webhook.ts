@@ -2111,11 +2111,20 @@ async function handleDisputeEvent(ctx: {
         env.DB.prepare(
           `UPDATE billing_subscriptions
            SET dispute_status = 'opened',
-               status = 'disputed',
-               provider_status = 'disputed',
+               status = CASE
+                 WHEN status IN ('canceled', 'cancelled') OR lower(COALESCE(entitlement_status, '')) = 'revoked'
+                   THEN status
+                 ELSE 'disputed'
+               END,
+               provider_status = CASE
+                 WHEN status IN ('canceled', 'cancelled') OR lower(COALESCE(entitlement_status, '')) = 'revoked'
+                   THEN provider_status
+                 ELSE 'disputed'
+               END,
                updated_at = ?
            WHERE dodo_subscription_id = ? AND org_id = ?
              AND status != 'refunded'
+             AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
              AND lower(COALESCE(dispute_status, 'none')) != 'lost'`,
         ).bind(nowIso, targetSub.dodo_subscription_id, orgId),
       );
@@ -2124,9 +2133,27 @@ async function handleDisputeEvent(ctx: {
         env.DB.prepare(
           `UPDATE billing_subscriptions
            SET dispute_status = ?,
-               status = CASE WHEN status = 'disputed' THEN 'active' ELSE status END,
-               provider_status = CASE WHEN status = 'disputed' THEN 'active' ELSE provider_status END,
-               entitlement_status = CASE WHEN status = 'disputed' THEN 'active' ELSE entitlement_status END,
+               status = CASE
+                 WHEN status = 'disputed'
+                   AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
+                   AND lower(COALESCE(entitlement_status, '')) != 'revoked'
+                   THEN 'active'
+                 ELSE status
+               END,
+               provider_status = CASE
+                 WHEN status = 'disputed'
+                   AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
+                   AND lower(COALESCE(entitlement_status, '')) != 'revoked'
+                   THEN 'active'
+                 ELSE provider_status
+               END,
+               entitlement_status = CASE
+                 WHEN status = 'disputed'
+                   AND lower(COALESCE(refund_status, 'none')) != 'succeeded'
+                   AND lower(COALESCE(entitlement_status, '')) != 'revoked'
+                   THEN 'active'
+                 ELSE entitlement_status
+               END,
                updated_at = ?
            WHERE dodo_subscription_id = ? AND org_id = ?
              AND status != 'refunded'

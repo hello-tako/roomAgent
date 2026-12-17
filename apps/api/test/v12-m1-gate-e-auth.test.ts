@@ -11,6 +11,7 @@ import {
   resolveHumanCookieSession,
 } from "../src/http-principal";
 import worker from "../src/index";
+import { resolvePublicOAuthOrigin } from "../src/mcp-oauth-route";
 import { redirectUriFor } from "../src/oauth-route";
 import { base32Decode, generateTotpCode } from "../src/w1-security";
 import prodWranglerRaw from "../wrangler.kumiro.jsonc?raw";
@@ -309,6 +310,39 @@ describe("M1 Gate E Auth / BFF / Session / Invite / CORS fixes", () => {
     expect(
       redirectUriFor(makeEnv(), "google", { bff: true, forwardedHost: "evil.example.test" }),
     ).toBe("https://console.kumiro.dev/api/oauth/google/callback");
+    // LOW-1: configured BFF OAUTH_REDIRECT_BASE wins over spoofed sibling staging x-forwarded-host
+    expect(
+      redirectUriFor(makeEnv(), "google", {
+        bff: true,
+        forwardedHost: "console-staging.kumiro.dev",
+      }),
+    ).toBe("https://console.kumiro.dev/api/oauth/google/callback");
+
+    // REG-1: MCP OAuth discovery uses API_ORIGIN (never strips /api off BFF OAUTH_REDIRECT_BASE)
+    const prodEnv = makeEnv({ ...prod.vars, V7_GATEWAY_ENABLED: "1" });
+    const stagingEnv = makeEnv(staging.vars);
+    expect(resolvePublicOAuthOrigin(prodEnv, "https://api.kumiro.dev/mcp")).toBe(
+      "https://api.kumiro.dev",
+    );
+    expect(resolvePublicOAuthOrigin(stagingEnv, "https://api-staging.kumiro.dev/mcp")).toBe(
+      "https://api-staging.kumiro.dev",
+    );
+    expect(
+      resolvePublicOAuthOrigin(
+        makeEnv({ API_ORIGIN: undefined, OAUTH_REDIRECT_BASE: "https://console.kumiro.dev/api" }),
+        "https://api.kumiro.dev/mcp",
+      ),
+    ).toBe("https://api.kumiro.dev");
+    const prmRes = await callApi("/.well-known/oauth-protected-resource/mcp", {}, prodEnv);
+    expect(prmRes.status).toBe(200);
+    const prm = (await prmRes.json()) as { resource: string; authorization_servers: string[] };
+    expect(prm.resource).toBe("https://api.kumiro.dev/mcp");
+    expect(prm.authorization_servers).toEqual(["https://api.kumiro.dev"]);
+    const asmRes = await callApi("/.well-known/oauth-authorization-server", {}, prodEnv);
+    expect(asmRes.status).toBe(200);
+    const asm = (await asmRes.json()) as { issuer: string; token_endpoint: string };
+    expect(asm.issuer).toBe("https://api.kumiro.dev");
+    expect(asm.token_endpoint).toBe("https://api.kumiro.dev/oauth/mcp/token");
 
     const misconfiguredStart = await callApi(
       "/oauth/google/start",
@@ -1283,5 +1317,57 @@ describe("M1 Gate E Auth / BFF / Session / Invite / CORS fixes", () => {
       .bind(okBody.user_id)
       .first<{ org_id: string | null; source: string }>();
     expect(saved).toEqual({ org_id: null, source: "signup" });
+  });
+
+  it("LOW-2: open-dispute Pro/Team org retains paid workspace cap until dispute.lost", async () => {
+    const testEnv = makeEnv({ BILLING_ENABLED: "1", W7_ENTITLEMENTS_V2_ENABLED: "1" });
+    const sub = `goog-disp-${randomHex(6)}`;
+    const email = `disp-${randomHex(4)}@example.invalid`;
+    const first = await runOAuthFlow(testEnv, "google", sub, email);
+    const create1 = await callApi(
+      "/oauth/google/workspace",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: `oauth_pending_google=${first.pending}`,
+          origin: WEB,
+        },
+        body: JSON.stringify({ name: "Disputed Org 1", terms_accepted: true, source: "signup" }),
+      },
+      testEnv,
+    );
+    expect(create1.status).toBe(201);
+    const body1 = (await create1.json()) as { workspace: { id: string } };
+    const orgRow = await env.DB.prepare(`SELECT created_by_user_id FROM organizations WHERE id = ?`)
+      .bind(body1.workspace.id)
+      .first<{ created_by_user_id: string }>();
+    const nowIso = new Date().toISOString();
+    const futureIso = new Date(Date.now() + 20 * 86_400_000).toISOString();
+    const dodoId = `sub_disp_ws_${randomHex(6)}`;
+    await env.DB.prepare(
+      `INSERT INTO billing_subscriptions
+         (dodo_subscription_id, user_id, org_id, plan_code, plan_tier, provider_status, entitlement_status, status, current_period_end, refund_status, dispute_status, created_at, updated_at)
+       VALUES (?, ?, ?, 'pro_monthly', 'pro', 'disputed', 'active', 'disputed', ?, 'none', 'opened', ?, ?)`,
+    )
+      .bind(dodoId, orgRow!.created_by_user_id, body1.workspace.id, futureIso, nowIso, nowIso)
+      .run();
+
+    // Pro allows >1 workspace; with an active open dispute, creating workspace #2 must still succeed.
+    const second = await runOAuthFlow(testEnv, "google", sub, email);
+    const create2 = await callApi(
+      "/oauth/google/workspace",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: `oauth_pending_google=${second.pending}`,
+          origin: WEB,
+        },
+        body: JSON.stringify({ name: "Disputed Org 2", terms_accepted: true }),
+      },
+      testEnv,
+    );
+    expect(create2.status).toBe(201);
   });
 });

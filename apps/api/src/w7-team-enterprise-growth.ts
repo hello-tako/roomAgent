@@ -3962,8 +3962,8 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       "contact-sales-v1";
     const rateKey = `sales:${await digest(`${rateSalt}:${clientIp}`)}`;
     if (
-      (await bumped(c.env.DB, "contact-sales:global", 200, 60)) ||
-      (await bumped(c.env.DB, rateKey, 10, 60))
+      (await bumped(c.env.DB, rateKey, 10, 60)) ||
+      (await bumped(c.env.DB, "contact-sales:global", 200, 60))
     ) {
       const minute = Math.floor(Date.now() / 60_000);
       const remainingMinutes = Math.max(1, 60 - (minute % 60));
@@ -4092,11 +4092,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
         const respHostname =
           typeof data.hostname === "string" ? data.hostname.trim().toLowerCase() : "";
         const hostnameOk = respHostname.length > 0 && allowedHostnames.has(respHostname);
-        const hasAction =
-          data.action !== undefined &&
-          data.action !== null &&
-          !(typeof data.action === "string" && data.action.trim() === "");
-        const actionOk = !hasAction || data.action === "contact_sales";
+        const actionOk = data.action === "contact_sales";
         verified = data.success === true && hostnameOk && actionOk;
       } catch {
         return w7Err(c, 503, "VERIFICATION_UNAVAILABLE", "Verification unavailable.");

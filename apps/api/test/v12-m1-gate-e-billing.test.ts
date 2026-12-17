@@ -1418,4 +1418,59 @@ describe("v12 M1 Gate E billing regressions", () => {
       ),
     ).toBe(false);
   });
+
+  it("LOW-3: dispute.opened followed by dispute.won never reactivates a previously canceled subscription", async () => {
+    const { testEnv } = makeEnv();
+    const { org } = await createStudio("GateE Dispute Canceled");
+    const subId = uid("sub_disp_canc");
+    await insertSub({
+      id: subId,
+      orgId: org.id,
+      userId: org.createdByUserId,
+      status: "canceled",
+      entitlementStatus: "revoked",
+    });
+
+    const opened = await sendWebhook(testEnv, {
+      type: "dispute.opened",
+      timestamp: new Date().toISOString(),
+      data: {
+        subscription_id: subId,
+        dispute_id: uid("dp"),
+        metadata: { org_id: org.id },
+      },
+    });
+    expect(opened.status).toBe(200);
+    const afterOpen = await env.DB.prepare(
+      `SELECT status, entitlement_status, dispute_status FROM billing_subscriptions WHERE dodo_subscription_id = ?`,
+    )
+      .bind(subId)
+      .first<{ status: string; entitlement_status: string; dispute_status: string }>();
+    expect(afterOpen).toEqual({
+      status: "canceled",
+      entitlement_status: "revoked",
+      dispute_status: "opened",
+    });
+
+    const won = await sendWebhook(testEnv, {
+      type: "dispute.won",
+      timestamp: new Date(Date.now() + 1_000).toISOString(),
+      data: {
+        subscription_id: subId,
+        dispute_id: uid("dp"),
+        metadata: { org_id: org.id },
+      },
+    });
+    expect(won.status).toBe(200);
+    const afterWon = await env.DB.prepare(
+      `SELECT status, entitlement_status, dispute_status FROM billing_subscriptions WHERE dodo_subscription_id = ?`,
+    )
+      .bind(subId)
+      .first<{ status: string; entitlement_status: string; dispute_status: string }>();
+    expect(afterWon).toEqual({
+      status: "canceled",
+      entitlement_status: "revoked",
+      dispute_status: "won",
+    });
+  });
 });

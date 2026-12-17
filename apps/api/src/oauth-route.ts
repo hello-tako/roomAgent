@@ -152,16 +152,16 @@ export function redirectUriFor(
   opts?: { bff?: boolean; forwardedHost?: string | null },
 ): string | null {
   if (opts?.bff === true) {
+    const configured = (env.OAUTH_REDIRECT_BASE || "").trim().replace(/\/+$/, "");
+    if (configured.endsWith("/api") && OAUTH_REDIRECT_BASES.has(configured)) {
+      return `${configured}/oauth/${provider}/callback`;
+    }
     const rawHost = opts.forwardedHost?.split(",", 1)[0]?.trim().toLowerCase() ?? "";
     if (rawHost && /^[a-z0-9.-]+$/.test(rawHost)) {
       const candidate = `https://${rawHost}/api`;
       if (OAUTH_REDIRECT_BASES.has(candidate)) {
         return `${candidate}/oauth/${provider}/callback`;
       }
-    }
-    const configured = (env.OAUTH_REDIRECT_BASE || "").trim().replace(/\/+$/, "");
-    if (configured.endsWith("/api") && OAUTH_REDIRECT_BASES.has(configured)) {
-      return `${configured}/oauth/${provider}/callback`;
     }
     return null;
   }
@@ -453,6 +453,9 @@ function isWorkspaceSubscriptionEntitled(row: WorkspaceSubRow, now: Date): boole
     effective = provider === "trialing" ? "trialing" : "active";
   } else if (unified === "past_due" || unified === "dunning") {
     effective = "grace";
+  } else if (unified === "disputed") {
+    if (legacy === "revoked") return false;
+    effective = legacy === "grace" ? "grace" : provider === "trialing" ? "trialing" : "active";
   } else if (
     (unified === "canceled" || unified === "cancelled") &&
     row.cancel_at_period_end === 1 &&
@@ -515,7 +518,7 @@ async function resolveWorkspaceEntitlementForUser(
              )
            )
            AND (
-             bs.status IN ('active', 'trialing', 'past_due', 'dunning')
+             bs.status IN ('active', 'trialing', 'past_due', 'dunning', 'disputed')
              OR (bs.status IN ('canceled', 'cancelled') AND bs.cancel_at_period_end = 1)
              OR bs.entitlement_status IN ('active', 'grace')
            )`,

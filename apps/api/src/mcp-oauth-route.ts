@@ -319,6 +319,7 @@ function forbiddenCimdHostnames(env: Env, reqUrl: string, publicOrigin: string):
     ADMIN_ORIGIN?: unknown;
     LANDING_ORIGIN?: unknown;
     API_ORIGIN?: unknown;
+    OAUTH_REDIRECT_BASE?: unknown;
   };
   addOriginHostname(hosts, publicOrigin);
   addOriginHostname(hosts, reqUrl);
@@ -326,6 +327,7 @@ function forbiddenCimdHostnames(env: Env, reqUrl: string, publicOrigin: string):
   addOriginHostname(hosts, vars.ADMIN_ORIGIN);
   addOriginHostname(hosts, vars.LANDING_ORIGIN);
   addOriginHostname(hosts, vars.API_ORIGIN);
+  addOriginHostname(hosts, vars.OAUTH_REDIRECT_BASE);
   return hosts;
 }
 
@@ -944,13 +946,33 @@ async function pkceS256(verifier: string): Promise<string> {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-/** Returns the configured OAUTH_REDIRECT_BASE origin when valid, else the request URL origin. */
+/**
+ * Returns the public API origin for MCP OAuth 2.1 discovery and RFC 8707 resource checks.
+ * Prefers `API_ORIGIN` when configured because `OAUTH_REDIRECT_BASE` points at the console
+ * same-origin BFF proxy (`/api`) for human OAuth cookies, while MCP endpoints live on the API host.
+ */
 export function resolvePublicOAuthOrigin(env: Env, reqUrl: string): string {
-  const configured = (env as Env & { OAUTH_REDIRECT_BASE?: unknown }).OAUTH_REDIRECT_BASE;
+  const vars = env as Env & { API_ORIGIN?: unknown; OAUTH_REDIRECT_BASE?: unknown };
+  const apiOrigin = vars.API_ORIGIN;
+  if (typeof apiOrigin === "string" && apiOrigin.trim().length > 0) {
+    try {
+      const parsed = new URL(apiOrigin.trim());
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed API_ORIGIN and continue to fallback.
+    }
+  }
+  const configured = vars.OAUTH_REDIRECT_BASE;
   if (typeof configured === "string" && configured.trim().length > 0) {
     try {
       const parsed = new URL(configured.trim());
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+      if (
+        (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+        normalizedPath !== "/api"
+      ) {
         return parsed.origin;
       }
     } catch {

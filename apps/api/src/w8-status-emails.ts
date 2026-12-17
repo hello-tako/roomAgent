@@ -1385,7 +1385,12 @@ function orgHistoryDaysSql(orgIdExpr: string): string {
       WHERE bs.org_id = ${orgIdExpr}
         AND (
           bs.status IN ('active', 'trialing')
-          OR (bs.status = 'past_due' AND bs.grace_until IS NOT NULL AND bs.grace_until > ?)
+          OR (
+            bs.status = 'disputed'
+            AND lower(COALESCE(bs.dispute_status, 'none')) != 'lost'
+            AND lower(COALESCE(bs.entitlement_status, '')) != 'revoked'
+          )
+          OR (bs.status IN ('past_due', 'dunning') AND bs.grace_until IS NOT NULL AND bs.grace_until > ?)
         )
         AND (bs.plan_tier = 'team' OR bs.plan_code LIKE 'team%')
     ) THEN ?
@@ -1394,7 +1399,12 @@ function orgHistoryDaysSql(orgIdExpr: string): string {
       WHERE bs.org_id = ${orgIdExpr}
         AND (
           bs.status IN ('active', 'trialing')
-          OR (bs.status = 'past_due' AND bs.grace_until IS NOT NULL AND bs.grace_until > ?)
+          OR (
+            bs.status = 'disputed'
+            AND lower(COALESCE(bs.dispute_status, 'none')) != 'lost'
+            AND lower(COALESCE(bs.entitlement_status, '')) != 'revoked'
+          )
+          OR (bs.status IN ('past_due', 'dunning') AND bs.grace_until IS NOT NULL AND bs.grace_until > ?)
         )
         AND (bs.plan_tier = 'pro' OR bs.plan_code LIKE 'pro%')
     ) THEN ?

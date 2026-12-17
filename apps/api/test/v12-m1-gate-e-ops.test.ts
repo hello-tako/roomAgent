@@ -897,6 +897,9 @@ describe("M1 Gate E: Backend Ops / Email / SCIM / ContactSales / History / Princ
       { success: true, hostname: "localhost", action: "contact_sales" },
       { success: true, hostname: "kumiro.dev", action: "waitlist" },
       { success: true, action: "contact_sales" },
+      { success: true, hostname: "kumiro.dev" },
+      { success: true, hostname: "kumiro.dev", action: null },
+      { success: true, hostname: "kumiro.dev", action: "   " },
     ]) {
       siteverifyPayload = badPayload;
       const res = await app.request(
@@ -926,10 +929,39 @@ describe("M1 Gate E: Backend Ops / Email / SCIM / ContactSales / History / Princ
     );
     expect(okRes.status).toBe(201);
 
-    // Global rate cap -> 429 (cleaned up in finally)
+    // BE-H13b: per-IP cap runs BEFORE global cap so one abusive IP cannot burn the global bucket
     const minute = Math.floor(Date.now() / 60_000);
     const window = minute - (minute % 60);
     try {
+      await env.DB.prepare(
+        `DELETE FROM platform_rate_window WHERE bucket = 'contact-sales:global' AND window = ?`,
+      )
+        .bind(window)
+        .run();
+      const noisyIp = "203.0.113.77";
+      const statuses: number[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        const r = await app.request(
+          "https://api.example.invalid/v1/public/contact-sales",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", "cf-connecting-ip": noisyIp },
+            body: JSON.stringify(payload),
+          },
+          prodTsEnv,
+        );
+        statuses.push(r.status);
+      }
+      expect(statuses.slice(0, 10).every((s) => s === 201)).toBe(true);
+      expect(statuses.slice(10)).toEqual([429, 429]);
+      const globalRow = await env.DB.prepare(
+        `SELECT hits FROM platform_rate_window WHERE bucket = 'contact-sales:global' AND window = ?`,
+      )
+        .bind(window)
+        .first<{ hits: number }>();
+      expect(globalRow?.hits).toBe(10);
+
+      // Global rate cap -> 429 (cleaned up in finally)
       await env.DB.prepare(
         `INSERT INTO platform_rate_window (bucket, window, hits) VALUES ('contact-sales:global', ?, 200)
          ON CONFLICT(bucket, window) DO UPDATE SET hits = 200`,
@@ -1038,5 +1070,38 @@ describe("M1 Gate E: Backend Ops / Email / SCIM / ContactSales / History / Princ
       bindings,
     );
     expect(goodOrigin.status).toBe(200);
+  });
+
+  it("LOW-2: sweepPlanHistoryRetention preserves Pro/Team history while dispute is opened (not lost/revoked)", async () => {
+    const { org } = await createStudio("GateE Disputed Retention");
+    const subId = `sub_disp_ret_${Date.now()}`;
+    const nowIso = new Date().toISOString();
+    const oldCreatedAt = new Date(Date.now() - 30 * 86_400_000).toISOString(); // older than Free 14d, newer than Pro 90d
+    await env.DB.prepare(
+      `INSERT INTO billing_subscriptions (
+         dodo_subscription_id, org_id, user_id, plan_code, plan_tier,
+         status, provider_status, entitlement_status, dispute_status, created_at, updated_at
+       ) VALUES (?, ?, ?, 'pro_monthly', 'pro', 'disputed', 'disputed', 'active', 'opened', ?, ?)`,
+    )
+      .bind(subId, org.id, org.createdByUserId, nowIso, nowIso)
+      .run();
+    const outboxId = `eml_disp_${Date.now()}`;
+    await env.DB.prepare(
+      `INSERT INTO w8_system_email_outbox (
+         id, org_id, template_code, locale, recipient_hash, delivery_mode, provider_name,
+         from_domain, subject, body_text, body_html, idempotency_key, error_code, created_at, claimed_at
+       ) VALUES (?, ?, 'welcome', 'en', 'hash_disp', 'cloudflare_sent', 'cloudflare', 'mail.kumiro.dev', 'Hi', 'Body', '<p>Body</p>', ?, NULL, ?, NULL)`,
+    )
+      .bind(outboxId, org.id, `disp_key_${Date.now()}`, oldCreatedAt)
+      .run();
+
+    await sweepPlanHistoryRetention(
+      makeBindings({ BILLING_ENABLED: "1", W7_ENTITLEMENTS_V2_ENABLED: "1" }),
+      Date.now(),
+    );
+    const stillThere = await env.DB.prepare(`SELECT id FROM w8_system_email_outbox WHERE id = ?`)
+      .bind(outboxId)
+      .first();
+    expect(stillThere).toEqual({ id: outboxId });
   });
 });
