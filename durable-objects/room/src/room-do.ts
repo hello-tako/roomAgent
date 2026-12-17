@@ -29,6 +29,7 @@ import {
   employeeFrom,
   envelope,
   humanActor,
+  humanSocketTicket,
   humanToken,
   idempotencyKey,
   isKnownClientType,
@@ -2997,6 +2998,61 @@ export class RoomDO extends DurableObject<RoomEnv> {
     );
   }
 
+  async issueHumanSocketTicket(input: {
+    orgId: string;
+    userId: string;
+    sessionId: string;
+    sessionExpiresAtMs?: number;
+  }): Promise<{ ticket: string; expiresAt: string } | null> {
+    const bound = this.bound();
+    if (
+      !bound ||
+      bound.orgId !== input.orgId ||
+      !isId(input.userId, "usr") ||
+      !isHumanSessionId(input.sessionId) ||
+      !(await this.roomExists(bound))
+    ) {
+      return null;
+    }
+    const opened = await this.open(
+      { orgId: bound.orgId, roomId: bound.roomId, actorType: "human", actorId: input.userId },
+      "room.read",
+    );
+    if (opened.decision === "DENY") {
+      return null;
+    }
+    const now = Date.now();
+    const ticketExpiresAt = now + 30_000;
+    const sessionExpiresAt =
+      typeof input.sessionExpiresAtMs === "number" &&
+      Number.isFinite(input.sessionExpiresAtMs) &&
+      input.sessionExpiresAtMs > now
+        ? Math.min(input.sessionExpiresAtMs, now + 7 * 86_400_000)
+        : now + 8 * 3_600_000;
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const ticket = "wst_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    const ticketHash = await sha256Hex(ticket);
+    this.ctx.storage.sql.exec(`DELETE FROM ws_tickets WHERE expires_at <= ?`, now);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO ws_tickets (ticket_hash, user_id, session_id, session_expires_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      ticketHash,
+      input.userId,
+      input.sessionId,
+      sessionExpiresAt,
+      ticketExpiresAt,
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM ws_tickets
+       WHERE ticket_hash IN (
+         SELECT ticket_hash FROM ws_tickets WHERE user_id = ? ORDER BY expires_at DESC LIMIT -1 OFFSET 16
+       )`,
+      input.userId,
+    );
+    return { ticket, expiresAt: new Date(ticketExpiresAt).toISOString() };
+  }
+
   private async helloHuman(
     ws: WebSocket,
     data: Record<string, unknown>,
@@ -3008,23 +3064,67 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return;
     }
     const token = humanToken(data);
-    if (!token) {
-      this.send(ws, this.errorEnvelope("SESSION_INVALID", "Session was rejected."));
-      return;
-    }
-    const checked = await this.env.ORGANIZATION.getByName(`org:${bound.orgId}`).verifyHumanSession({
-      orgId: bound.orgId,
-      token,
-    });
-    if (checked.decision !== "ALLOW" || !checked.userId || !checked.sessionId) {
-      this.send(ws, this.errorEnvelope("SESSION_INVALID", "Session was rejected."));
-      return;
+    let userId: string;
+    let sessionId: string;
+    let expiresAt = Date.now() + 8 * 3_600_000;
+    if (token) {
+      const checked = await this.env.ORGANIZATION.getByName(
+        `org:${bound.orgId}`,
+      ).verifyHumanSession({ orgId: bound.orgId, token });
+      if (checked.decision !== "ALLOW" || !checked.userId || !checked.sessionId) {
+        this.send(ws, this.errorEnvelope("SESSION_INVALID", "Session was rejected."));
+        return;
+      }
+      userId = checked.userId;
+      sessionId = checked.sessionId;
+      if (checked.expiresAt && Number.isFinite(Date.parse(checked.expiresAt))) {
+        expiresAt = Date.parse(checked.expiresAt);
+      }
+    } else {
+      const ticket = humanSocketTicket(data);
+      if (!ticket) {
+        this.send(ws, this.errorEnvelope("SESSION_INVALID", "Session was rejected."));
+        return;
+      }
+      const ticketHash = await sha256Hex(ticket);
+      const now = Date.now();
+      const row = this.ctx.storage.sql
+        .exec<{ user_id: string; session_id: string; session_expires_at: number }>(
+          `SELECT user_id, session_id, session_expires_at FROM ws_tickets
+           WHERE ticket_hash = ? AND expires_at > ? LIMIT 1`,
+          ticketHash,
+          now,
+        )
+        .toArray()[0];
+      this.ctx.storage.sql.exec(
+        `DELETE FROM ws_tickets WHERE ticket_hash = ? OR expires_at <= ?`,
+        ticketHash,
+        now,
+      );
+      if (!row) {
+        this.send(ws, this.errorEnvelope("SESSION_INVALID", "Session was rejected."));
+        return;
+      }
+      const live = await this.env.ORGANIZATION.getByName(`org:${bound.orgId}`).humanSessionOpen({
+        orgId: bound.orgId,
+        sessionId: row.session_id,
+        userId: row.user_id,
+      });
+      if (live.decision !== "ALLOW" || !live.userId) {
+        this.send(ws, this.errorEnvelope("SESSION_INVALID", "Session was rejected."));
+        return;
+      }
+      userId = row.user_id;
+      sessionId = row.session_id;
+      if (Number.isFinite(row.session_expires_at) && row.session_expires_at > now) {
+        expiresAt = row.session_expires_at;
+      }
     }
     const actor: ActorCommand = {
       orgId: bound.orgId,
       roomId: bound.roomId,
       actorType: "human",
-      actorId: checked.userId,
+      actorId: userId,
     };
     const opened = await this.open(actor, "room.read");
     if (opened.decision === "DENY") {
@@ -3049,17 +3149,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
       this.send(ws, this.errorEnvelope("RESYNC_REQUIRED", "Replay window was exceeded."));
       return;
     }
-    const expiresAt =
-      checked.expiresAt && Number.isFinite(Date.parse(checked.expiresAt))
-        ? Date.parse(checked.expiresAt)
-        : Date.now() + 8 * 3_600_000;
     ws.serializeAttachment({
       authenticated: true,
       authDeadlineAt: 0,
       expiresAt,
       actorType: "human",
-      userId: checked.userId,
-      sessionId: checked.sessionId,
+      userId,
+      sessionId,
     } satisfies SocketAttachment);
     await this.refreshAuthAlarm();
     for (const event of events) {
@@ -3069,7 +3165,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       ws,
       envelope("session.ready", createId("evt"), head, {
         actor_type: "human",
-        user_id: checked.userId,
+        user_id: userId,
         replayed: events.length,
       }),
     );
@@ -3579,6 +3675,15 @@ export class RoomDO extends DurableObject<RoomEnv> {
     for (const statement of statements) {
       this.ctx.storage.sql.exec(statement);
     }
+    this.ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS ws_tickets (
+        ticket_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        session_expires_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )`,
+    );
     for (const alter of [
       `last_heartbeat_at_ms INTEGER NOT NULL DEFAULT 0`,
       `active_work_count INTEGER NOT NULL DEFAULT 0`,
@@ -5188,6 +5293,10 @@ interface HumanSocketAttachment {
   sessionId: string;
 }
 
+function isHumanSessionId(value: unknown): value is string {
+  return typeof value === "string" && (isId(value, "ses") || /^[0-9a-f]{64}$/.test(value));
+}
+
 function readHumanAttachment(ws: WebSocket): HumanSocketAttachment | null {
   const attachment = readSocketAttachment(ws);
   if (!attachment?.authenticated || attachment.actorType !== "human") {
@@ -5196,7 +5305,7 @@ function readHumanAttachment(ws: WebSocket): HumanSocketAttachment | null {
   if (typeof attachment.userId !== "string" || !isId(attachment.userId, "usr")) {
     return null;
   }
-  if (typeof attachment.sessionId !== "string" || !isId(attachment.sessionId, "ses")) {
+  if (!isHumanSessionId(attachment.sessionId)) {
     return null;
   }
   return {

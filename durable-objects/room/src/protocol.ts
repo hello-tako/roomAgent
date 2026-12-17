@@ -149,6 +149,14 @@ export function humanToken(data: Record<string, unknown>): string | null {
   return token;
 }
 
+export function humanSocketTicket(data: Record<string, unknown>): string | null {
+  const token = data.token;
+  if (typeof token !== "string" || !/^wst_[0-9a-f]{48}$/.test(token)) {
+    return null;
+  }
+  return token;
+}
+
 export function employeeFrom(data: Record<string, unknown>): string | null {
   const employeeId = data.employee_id;
   if (typeof employeeId !== "string" || !isId(employeeId, "emp")) {

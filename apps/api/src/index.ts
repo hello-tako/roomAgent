@@ -17,7 +17,11 @@ import { registerGovernanceRoutes } from "./governance-route";
 import { registerHumanBootstrapRoutes } from "./human-bootstrap-route";
 import { registerStagingBootstrapRoutes } from "./staging-bootstrap-route";
 import { handleQueue } from "./events/consumer";
-import { resolveHttpPrincipal } from "./http-principal";
+import {
+  COOKIE_SESSION_MAX_AGE_MS,
+  resolveHttpPrincipal,
+  resolveHttpPrincipalDetails,
+} from "./http-principal";
 import { registerControlPlaneRoutes } from "./control-plane";
 import { registerMcpRoutes } from "./mcp-route";
 import { registerWorkflowStartRoutes } from "./workflow-start-route";
@@ -442,6 +446,117 @@ app.get("/orgs/:orgId/rooms/:roomId/socket", async (c) => {
   }
   const stub = c.env.ROOM.getByName(`room:${orgId}:${roomId}`);
   return stub.fetch(c.req.raw);
+});
+
+app.post("/orgs/:orgId/rooms/:roomId/socket-ticket", async (c) => {
+  const requestId = c.get("requestId");
+  const orgId = c.req.param("orgId");
+  const roomId = c.req.param("roomId");
+  if (!isId(orgId, "org") || !isId(roomId, "room")) {
+    return c.json(notFoundBody(requestId, "Room was not found."), 404);
+  }
+  if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "ws_ticket", 60)) {
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many socket ticket requests.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  const principal = await resolveHttpPrincipalDetails(
+    c.env,
+    orgId,
+    c.req.header("authorization"),
+    c.req.header("x-employee-id"),
+    "room.read",
+    {
+      cookieHeader: c.req.header("cookie"),
+      method: "POST",
+      csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
+    },
+  );
+  if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+    const status =
+      principal.reason === "TOTP_REQUIRED" || principal.reason === "CSRF_INVALID" ? 403 : 401;
+    return c.json(
+      {
+        error: {
+          code: principal.reason || "SESSION_INVALID",
+          message: "Human session is required.",
+          request_id: requestId,
+        },
+      },
+      status,
+    );
+  }
+  const sessionId = principal.tokenRecordId;
+  if (!sessionId || (!isId(sessionId, "ses") && !/^[0-9a-f]{64}$/.test(sessionId))) {
+    return c.json(
+      {
+        error: {
+          code: "SESSION_INVALID",
+          message: "Interactive human session is required.",
+          request_id: requestId,
+        },
+      },
+      403,
+    );
+  }
+  if (isUltraFlagEnabled(c.env, "W7_TEAM_RBAC_V2_ENABLED")) {
+    const w7Rbac = await enforceW7RoomRbacIfEnabled(
+      c.env,
+      orgId,
+      principal.actorId,
+      roomId,
+      "room.read",
+    );
+    if (!w7Rbac.allow) {
+      return c.json(
+        {
+          error: {
+            code: w7Rbac.reason,
+            message: "Room socket access was rejected.",
+            request_id: requestId,
+          },
+        },
+        403,
+      );
+    }
+  }
+  const roomExists = await c.env.DB.prepare(
+    `SELECT 1 AS ok FROM rooms WHERE org_id = ? AND id = ? AND status = 'active'`,
+  )
+    .bind(orgId, roomId)
+    .first<{ ok: number }>();
+  if (!roomExists) {
+    return c.json(notFoundBody(requestId, "Room was not found."), 404);
+  }
+  const stub = c.env.ROOM.getByName(`room:${orgId}:${roomId}`);
+  const issued = await stub.issueHumanSocketTicket({
+    orgId,
+    userId: principal.actorId,
+    sessionId,
+    sessionExpiresAtMs: Date.now() + COOKIE_SESSION_MAX_AGE_MS,
+  });
+  if (!issued) {
+    return c.json(
+      {
+        error: {
+          code: "ROOM_ACCESS_DENIED",
+          message: "Room socket access was rejected.",
+          request_id: requestId,
+        },
+      },
+      403,
+    );
+  }
+  c.header("cache-control", "no-store");
+  return c.json({ ticket: issued.ticket, expires_at: issued.expiresAt }, 200);
 });
 
 app.get("/orgs/:orgId/rooms/:roomId/snapshot", async (c) => {

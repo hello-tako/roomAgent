@@ -1408,9 +1408,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
 
   // Socket revalidation after hello. The raw bearer is not stored on the socket.
   async humanSessionOpen(command: { orgId: string; sessionId: string; userId: string }) {
+    const isBearerSession = isId(command.sessionId, "ses");
+    const isCookieSessionHash = !isBearerSession && /^[0-9a-f]{64}$/.test(command.sessionId);
     if (
       this.boundary(command.orgId) ||
-      !isId(command.sessionId, "ses") ||
+      (!isBearerSession && !isCookieSessionHash) ||
       !isId(command.userId, "usr")
     ) {
       return {
@@ -1418,6 +1420,46 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         reason: "SESSION_INVALID",
         userId: null,
       };
+    }
+    if (isCookieSessionHash) {
+      const minCreatedIso = new Date(Date.now() - 7 * 86_400 * 1000).toISOString();
+      let cookieRow: { user_id: string; created_at: string } | null;
+      try {
+        cookieRow = await this.env.DB.prepare(
+          `SELECT s.user_id, s.created_at FROM human_cookie_sessions s
+           JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+           WHERE s.org_id = ? AND s.session_id = ? AND s.user_id = ?
+             AND s.revoked_at IS NULL AND s.created_at >= ?
+             AND (
+               EXISTS (
+                 SELECT 1 FROM organization_human_memberships m
+                 WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
+               )
+               OR (
+                 o.created_by_user_id = s.user_id AND NOT EXISTS (
+                   SELECT 1 FROM organization_human_memberships m2
+                   WHERE m2.org_id = s.org_id AND m2.user_id = s.user_id
+                 )
+               )
+             )
+           LIMIT 1`,
+        )
+          .bind(command.orgId, command.sessionId, command.userId, minCreatedIso)
+          .first<{ user_id: string; created_at: string }>();
+      } catch {
+        return { decision: "DENY" as const, reason: "STORAGE_ERROR", userId: null };
+      }
+      if (
+        !cookieRow ||
+        this.isSessionSupersededByRevocation(
+          cookieRow.user_id,
+          command.sessionId,
+          cookieRow.created_at,
+        )
+      ) {
+        return { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null };
+      }
+      return { decision: "ALLOW" as const, reason: "ALLOWED", userId: cookieRow.user_id };
     }
     let row: { user_id: string; created_at: string } | null;
     try {
