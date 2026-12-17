@@ -508,6 +508,7 @@ describe("Wave N2: 1-Click IDE Deep-Link OAuth room_id Propagation & Auto-Employ
       headers: {
         cookie: cookieHeader,
         "x-csrf-token": rawCsrfCookie,
+        origin: WEB_ORIGIN,
       },
       json: {
         decision: "approve",

@@ -797,7 +797,7 @@ describe("Wave V11-1: MCP OAuth 2.1, PRM, CIMD, Device Flow, CORS & /j deprecati
       .run();
     const lockedRes = await apiFetch(e, "/oauth/mcp/device/approve", {
       method: "POST",
-      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf },
+      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf, origin: WEB_ORIGIN },
       json: {
         user_code: dev.user_code,
         org_id: ws.org.id,
@@ -853,7 +853,7 @@ describe("Wave V11-1: MCP OAuth 2.1, PRM, CIMD, Device Flow, CORS & /j deprecati
     // Device approve rejects omitted or mismatched room_id and flag-off when target_room_id is set
     const omitRoomRes = await apiFetch(e, "/oauth/mcp/device/approve", {
       method: "POST",
-      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf },
+      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf, origin: WEB_ORIGIN },
       json: { user_code: dev.user_code, org_id: ws.org.id, employee_id: "auto" },
     });
     expect(omitRoomRes.status).toBe(400);
@@ -861,7 +861,7 @@ describe("Wave V11-1: MCP OAuth 2.1, PRM, CIMD, Device Flow, CORS & /j deprecati
 
     const wrongRoomRes = await apiFetch(e, "/oauth/mcp/device/approve", {
       method: "POST",
-      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf },
+      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf, origin: WEB_ORIGIN },
       json: {
         user_code: dev.user_code,
         org_id: ws.org.id,
@@ -877,7 +877,7 @@ describe("Wave V11-1: MCP OAuth 2.1, PRM, CIMD, Device Flow, CORS & /j deprecati
       "/oauth/mcp/device/approve",
       {
         method: "POST",
-        headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf },
+        headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf, origin: WEB_ORIGIN },
         json: {
           user_code: dev.user_code,
           org_id: ws.org.id,
@@ -891,7 +891,7 @@ describe("Wave V11-1: MCP OAuth 2.1, PRM, CIMD, Device Flow, CORS & /j deprecati
     // Valid cookie + CSRF + employee_id: "auto" + matching room_id provisions employee and joins bound room
     const approvedRes = await apiFetch(e, "/oauth/mcp/device/approve", {
       method: "POST",
-      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf },
+      headers: { cookie: cookieHeader, "x-csrf-token": rawCsrf, origin: WEB_ORIGIN },
       json: {
         user_code: dev.user_code,
         org_id: ws.org.id,

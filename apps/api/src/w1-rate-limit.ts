@@ -88,34 +88,56 @@ interface CachedPolicyEntry {
 
 const POLICY_CACHE_TTL_MS = 30_000;
 const POLICY_SNAPSHOT_MAX_ROWS = 2_000;
+const POLICY_CACHE_MAX_ENTRIES = 16;
 let policyCacheGeneration = 0;
 
 interface PolicySnapshotCacheState {
   generation: number;
   expiresAt: number;
   complete: boolean;
-  byKey: Map<string, CachedPolicyEntry>;
-  inflight?: Promise<{ complete: boolean; byKey: Map<string, CachedPolicyEntry> }>;
+  byKey: Record<string, CachedPolicyEntry>;
 }
 
-const policySnapshotCache = new WeakMap<D1Database, PolicySnapshotCacheState>();
+const policySnapshotCache = new Map<string, PolicySnapshotCacheState>();
+
+function resolveCacheNamespace(env: unknown): string {
+  const rec = env && typeof env === "object" ? (env as Record<string, unknown>) : null;
+  const envName =
+    (typeof rec?.ENV === "string" && rec.ENV.trim()) ||
+    (typeof rec?.ENVIRONMENT === "string" && rec.ENVIRONMENT.trim()) ||
+    "default";
+  const dbName =
+    (typeof rec?.D1_DATABASE_NAME === "string" && rec.D1_DATABASE_NAME.trim()) ||
+    (typeof rec?.DATABASE_NAME === "string" && rec.DATABASE_NAME.trim()) ||
+    (typeof rec?.DB_NAME === "string" && rec.DB_NAME.trim()) ||
+    (typeof rec?.D1_DATABASE_ID === "string" && rec.D1_DATABASE_ID.trim()) ||
+    (typeof rec?.DATABASE_ID === "string" && rec.DATABASE_ID.trim()) ||
+    "DB";
+  return `${envName}:${dbName}`;
+}
 
 /** Immediately invalidates the 30-second in-isolate rate_limit_policies cache. */
 export function clearRateLimitPolicyCache(): void {
   policyCacheGeneration += 1;
+  policySnapshotCache.clear();
 }
 
 const ADMIN_TENANT_THROTTLE_CACHE_TTL_MS = 5_000;
 const ADMIN_TENANT_THROTTLE_CACHE_MAX_ENTRIES = 500;
 const adminTenantThrottleCache = new Map<
   string,
-  { db: D1Database; value: AdminTenantThrottleRow | null; expiresAtMs: number }
+  { value: AdminTenantThrottleRow | null; expiresAtMs: number }
 >();
 
 /** Immediately invalidates the 5-second in-isolate v9_admin_tenant_throttles cache. */
 export function clearAdminTenantThrottleCache(orgId?: string): void {
   if (orgId !== undefined) {
-    adminTenantThrottleCache.delete(orgId);
+    const suffix = `\0${orgId}`;
+    for (const key of [...adminTenantThrottleCache.keys()]) {
+      if (key.endsWith(suffix)) {
+        adminTenantThrottleCache.delete(key);
+      }
+    }
     return;
   }
   adminTenantThrottleCache.clear();
@@ -124,33 +146,37 @@ export function clearAdminTenantThrottleCache(orgId?: string): void {
 async function getCachedActiveAdminTenantThrottle(
   db: D1Database,
   orgId: string,
+  cacheNamespace: string,
   nowMs = Date.now(),
 ): Promise<AdminTenantThrottleRow | null> {
   const nowIso = new Date(nowMs).toISOString();
-  const cached = adminTenantThrottleCache.get(orgId);
-  if (cached && cached.db === db && cached.expiresAtMs > nowMs) {
+  const cacheKey = `${cacheNamespace}\0${orgId}`;
+  const cached = adminTenantThrottleCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > nowMs) {
     if (cached.value && cached.value.expires_at <= nowIso) {
-      adminTenantThrottleCache.delete(orgId);
+      adminTenantThrottleCache.delete(cacheKey);
     } else {
-      return cached.value;
+      return cached.value ? { ...cached.value } : null;
     }
+  } else if (cached) {
+    adminTenantThrottleCache.delete(cacheKey);
   }
   const active = await getActiveAdminTenantThrottle(db, orgId, nowIso).catch(() => null);
+  const snapshot = active ? { ...active } : null;
   if (
     adminTenantThrottleCache.size >= ADMIN_TENANT_THROTTLE_CACHE_MAX_ENTRIES &&
-    !adminTenantThrottleCache.has(orgId)
+    !adminTenantThrottleCache.has(cacheKey)
   ) {
     const oldestKey = adminTenantThrottleCache.keys().next().value;
     if (oldestKey !== undefined) {
       adminTenantThrottleCache.delete(oldestKey);
     }
   }
-  adminTenantThrottleCache.set(orgId, {
-    db,
-    value: active,
+  adminTenantThrottleCache.set(cacheKey, {
+    value: snapshot,
     expiresAtMs: nowMs + ADMIN_TENANT_THROTTLE_CACHE_TTL_MS,
   });
-  return active;
+  return snapshot ? { ...snapshot } : null;
 }
 
 async function lookupMatchedPolicies(
@@ -159,78 +185,64 @@ async function lookupMatchedPolicies(
   candidateIds: string[],
   useCache: boolean,
   nowMs: number,
+  cacheNamespace: string,
 ): Promise<CachedPolicyEntry[]> {
   if (useCache) {
-    let state = policySnapshotCache.get(db);
-    if (
-      !state ||
-      state.generation !== policyCacheGeneration ||
-      state.expiresAt <= nowMs ||
-      state.inflight
-    ) {
+    let state = policySnapshotCache.get(cacheNamespace);
+    if (state && (state.generation !== policyCacheGeneration || state.expiresAt <= nowMs)) {
+      policySnapshotCache.delete(cacheNamespace);
+      state = undefined;
+    }
+    if (!state) {
       const gen = policyCacheGeneration;
-      let loadPromise =
-        state && state.generation === gen && state.inflight ? state.inflight : undefined;
-      if (!loadPromise) {
-        loadPromise = (async () => {
-          const rows = await db
-            .prepare(
-              `SELECT scope_type, scope_id, rpm_limit, burst_limit, blocked_until
-               FROM rate_limit_policies
-               LIMIT ?`,
-            )
-            .bind(POLICY_SNAPSHOT_MAX_ROWS)
-            .all<CachedPolicyEntry>();
-          const list = rows.results ?? [];
-          const byKey = new Map<string, CachedPolicyEntry>();
-          for (const row of list) {
-            byKey.set(`${row.scope_type}:${row.scope_id}`, row);
-          }
-          return {
-            complete: list.length < POLICY_SNAPSHOT_MAX_ROWS,
-            byKey,
-          };
-        })();
-        policySnapshotCache.set(db, {
-          generation: gen,
-          expiresAt: 0,
-          complete: false,
-          byKey: new Map(),
-          inflight: loadPromise,
-        });
+      // Each request runs its own D1 query on cache miss so no pending I/O crosses requests.
+      const rows = await db
+        .prepare(
+          `SELECT scope_type, scope_id, rpm_limit, burst_limit, blocked_until
+           FROM rate_limit_policies
+           LIMIT ?`,
+        )
+        .bind(POLICY_SNAPSHOT_MAX_ROWS)
+        .all<CachedPolicyEntry>();
+      const list = rows.results ?? [];
+      const byKey = Object.create(null) as Record<string, CachedPolicyEntry>;
+      for (const row of list) {
+        byKey[`${row.scope_type}:${row.scope_id}`] = {
+          scope_type: row.scope_type,
+          scope_id: row.scope_id,
+          rpm_limit: row.rpm_limit,
+          burst_limit: row.burst_limit,
+          blocked_until: row.blocked_until,
+        };
       }
-      try {
-        const loaded = await loadPromise;
-        const current = policySnapshotCache.get(db);
-        if (policyCacheGeneration === gen) {
-          if (!current || current.inflight === loadPromise || current.generation !== gen) {
-            state = {
-              generation: gen,
-              expiresAt: nowMs + POLICY_CACHE_TTL_MS,
-              complete: loaded.complete,
-              byKey: loaded.byKey,
-            };
-            policySnapshotCache.set(db, state);
-          } else {
-            state = current;
+      const loaded: PolicySnapshotCacheState = {
+        generation: gen,
+        expiresAt: nowMs + POLICY_CACHE_TTL_MS,
+        complete: list.length < POLICY_SNAPSHOT_MAX_ROWS,
+        byKey,
+      };
+      if (policyCacheGeneration === gen) {
+        if (
+          policySnapshotCache.size >= POLICY_CACHE_MAX_ENTRIES &&
+          !policySnapshotCache.has(cacheNamespace)
+        ) {
+          const oldestKey = policySnapshotCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            policySnapshotCache.delete(oldestKey);
           }
-        } else {
-          state = undefined;
         }
-      } catch (err) {
-        const current = policySnapshotCache.get(db);
-        if (current?.inflight === loadPromise) {
-          policySnapshotCache.delete(db);
-        }
-        throw err;
+        policySnapshotCache.set(cacheNamespace, loaded);
+        state = loaded;
+      } else {
+        state = loaded;
       }
     }
-    if (state && state.complete) {
+    if (state.complete) {
       const matched: CachedPolicyEntry[] = [];
       for (const id of candidateIds) {
-        const hit = state.byKey.get(`${scopeType}:${id}`);
+        const hit = state.byKey[`${scopeType}:${id}`];
         if (hit) {
-          matched.push(hit);
+          matched.push({ ...hit });
         }
       }
       return matched;
@@ -332,12 +344,14 @@ export async function consumeRateLimit(
   }
 
   const edgePerf = isUltraFlagEnabled(env, "V9_EDGE_PERF_ENABLED");
+  const cacheNamespace = resolveCacheNamespace(env);
   const matchedPolicies = await lookupMatchedPolicies(
     db,
     opts.scopeType,
     candidateIds,
     edgePerf,
     nowMs,
+    cacheNamespace,
   );
   const policy =
     matchedPolicies.find((p) => p.scope_id === opts.scopeId) ?? matchedPolicies[0] ?? null;
@@ -709,8 +723,13 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
       return;
     }
 
+    const cacheNamespace = resolveCacheNamespace(c.env);
     const enforceSurgicalAdminThrottle = async (orgId: string): Promise<Response | null> => {
-      const activeThrottle = await getCachedActiveAdminTenantThrottle(c.env.DB, orgId);
+      const activeThrottle = await getCachedActiveAdminTenantThrottle(
+        c.env.DB,
+        orgId,
+        cacheNamespace,
+      );
       if (!activeThrottle) {
         return null;
       }
@@ -747,6 +766,7 @@ export function rateLimitMiddleware(defaultRpm = 120): MiddlewareHandler<EnvVars
         const candidateThrottle = await getCachedActiveAdminTenantThrottle(
           c.env.DB,
           requestedOrgId,
+          cacheNamespace,
         );
         if (candidateThrottle) {
           const resolved = await resolveAuthenticatedTokenAndOrg(c, requestedOrgId);

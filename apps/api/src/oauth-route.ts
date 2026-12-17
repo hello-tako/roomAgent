@@ -16,8 +16,9 @@ import type { Context, Hono } from "hono";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import { FoundationStore } from "@ai-company/db";
-import { bumped, digest } from "./platform-control";
+import { bumped, digest, limitedBody } from "./platform-control";
 import { configuredOrigin } from "./http-guard";
+import { isDeployedEnv, verifyCookieMutationOrigin } from "./http-principal";
 import { flagOn } from "./billing-plans";
 
 type Bindings = Env & {
@@ -48,11 +49,11 @@ type PendingRow = {
 const STATE_TTL_SECONDS = 300;
 const PENDING_TTL_SECONDS = 600;
 export const OAUTH_SESSION_TTL_SECONDS = 8 * 3600;
-const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+const MAX_OAUTH_BODY_BYTES = 16_384;
 
-function isDeployedEnv(envValue: string | undefined): boolean {
-  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
-  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+function isNoSuchTableError(err: unknown, tableName: string): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("no such table") && msg.includes(tableName.toLowerCase());
 }
 const COOKIE_PATH = "/oauth";
 const DEFAULT_RETURN_PATH = "/auth/callback";
@@ -323,6 +324,10 @@ async function ownedWorkspaces(c: Ctx, userId: string) {
 async function workspaces(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "workspaces", 30)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
   const pending = await readPending(c, provider);
   if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   c.header("cache-control", "no-store");
@@ -338,17 +343,40 @@ async function workspaces(c: Ctx) {
   });
 }
 
-async function readBodyObject(c: Ctx): Promise<Record<string, unknown> | null> {
-  const length = c.req.header("content-length");
-  if (length && (!/^\d+$/.test(length) || Number(length) > 2048)) return null;
+async function readRawBody(
+  c: Ctx,
+): Promise<{ ok: true; raw: string } | { ok: false; response: Response }> {
+  let raw: string | null;
   try {
-    const body = await c.req.json();
+    raw = await limitedBody(c.req.raw, MAX_OAUTH_BODY_BYTES);
+  } catch {
+    return { ok: false, response: error(c, "INVALID_INPUT", 400) };
+  }
+  if (raw === null) {
+    return { ok: false, response: error(c, "PAYLOAD_TOO_LARGE", 413) };
+  }
+  return { ok: true, raw };
+}
+
+function parseBodyObject(raw: string): Record<string, unknown> | null {
+  try {
+    const body: unknown = JSON.parse(raw);
     return body && typeof body === "object" && !Array.isArray(body)
       ? (body as Record<string, unknown>)
       : null;
   } catch {
     return null;
   }
+}
+
+async function readBodyObject(
+  c: Ctx,
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
+  const rawRes = await readRawBody(c);
+  if (!rawRes.ok) return rawRes;
+  const parsed = parseBodyObject(rawRes.raw);
+  if (!parsed) return { ok: false, response: error(c, "INVALID_INPUT", 400) };
+  return { ok: true, body: parsed };
 }
 
 async function linkAndIssue(
@@ -394,8 +422,13 @@ async function linkAndIssue(
       .bind(userId)
       .first<{ active: number }>();
     totpRequired = Boolean(factor?.active);
-  } catch {
-    totpRequired = false;
+  } catch (err) {
+    const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
+    if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
+      totpRequired = false;
+    } else {
+      return error(c, "TOTP_CHECK_FAILED", 503);
+    }
   }
   c.header("cache-control", "no-store");
   c.header("set-cookie", humanSessionCookie(workspaceId, issued.token), { append: true });
@@ -430,13 +463,16 @@ function clearHumanSessionCookie(): string {
 function readHumanSessionCredentials(
   c: Ctx,
   bodyFromOrgId: unknown,
-): { orgId: string; token: string } | null {
+): { orgId: string; token: string; source: "bearer" | "cookie" } | null {
   const auth = c.req.header("authorization") ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   const headerOrg = c.req.header("x-org-id")?.trim();
   const fromOrg = typeof bodyFromOrgId === "string" ? bodyFromOrgId.trim() : (headerOrg ?? "");
-  if (/^hum_[0-9a-f]{64}$/.test(bearer) && isId(fromOrg, "org")) {
-    return { orgId: fromOrg, token: bearer };
+  if (auth.trim().length > 0) {
+    if (/^hum_[0-9a-f]{64}$/.test(bearer) && isId(fromOrg, "org")) {
+      return { orgId: fromOrg, token: bearer, source: "bearer" };
+    }
+    return null;
   }
   const rawCookie = parseCookie(c.req.header("cookie"), HUMAN_SESSION_COOKIE);
   if (rawCookie) {
@@ -445,7 +481,7 @@ function readHumanSessionCredentials(
       const cOrg = rawCookie.slice(0, dot);
       const cTok = rawCookie.slice(dot + 1);
       if (isId(cOrg, "org") && /^hum_[0-9a-f]{64}$/.test(cTok)) {
-        return { orgId: cOrg, token: cTok };
+        return { orgId: cOrg, token: cTok, source: "cookie" };
       }
     }
   }
@@ -455,20 +491,38 @@ function readHumanSessionCredentials(
 const WORKSPACE_SWITCH_SESSION_TTL_SECONDS = 3600;
 
 async function switchWorkspace(c: Ctx) {
-  const body = await readBodyObject(c);
-  const targetOrgId = typeof body?.workspace_id === "string" ? body.workspace_id.trim() : "";
+  if (await overRateLimit(c, "auth", "switch-workspace", 30)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
+  const bodyRes = await readBodyObject(c);
+  if (!bodyRes.ok) return bodyRes.response;
+  const body = bodyRes.body;
+  const targetOrgId = typeof body.workspace_id === "string" ? body.workspace_id.trim() : "";
   if (!isId(targetOrgId, "org")) {
     return error(c, "INVALID_INPUT", 400);
   }
-  const creds = readHumanSessionCredentials(c, body?.from_org_id);
+  const creds = readHumanSessionCredentials(c, body.from_org_id);
   if (!creds) {
     return error(c, "SESSION_INVALID", 401);
+  }
+  if (
+    creds.source === "cookie" &&
+    !verifyCookieMutationOrigin(c.env, {
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+    })
+  ) {
+    return error(c, "CSRF_INVALID", 403);
   }
   const verified = await c.env.ORGANIZATION.getByName(`org:${creds.orgId}`).verifyHumanSession({
     orgId: creds.orgId,
     token: creds.token,
   });
   if (verified.decision !== "ALLOW" || !verified.userId) {
+    if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
+      return error(c, verified.reason, 503);
+    }
     return error(c, "SESSION_INVALID", 401);
   }
   const target = await c.env.DB.prepare(
@@ -509,8 +563,11 @@ async function switchWorkspace(c: Ctx) {
         userId: verified.userId,
       });
     }
-  } catch {
-    // Non-fatal when factor table is absent.
+  } catch (err) {
+    const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
+    if (deployed || !isNoSuchTableError(err, "human_totp_factors")) {
+      return error(c, "TOTP_CHECK_FAILED", 503);
+    }
   }
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId: targetOrgId,
@@ -540,6 +597,21 @@ async function switchWorkspace(c: Ctx) {
 }
 
 async function logoutHuman(c: Ctx) {
+  if (await overRateLimit(c, "auth", "logout", 30)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
+  const hasHumanCookie = Boolean(parseCookie(c.req.header("cookie"), HUMAN_SESSION_COOKIE));
+  if (
+    hasHumanCookie &&
+    !(c.req.header("authorization") ?? "").trim() &&
+    !verifyCookieMutationOrigin(c.env, {
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+    })
+  ) {
+    return error(c, "CSRF_INVALID", 403);
+  }
   c.header("cache-control", "no-store");
   c.header("set-cookie", clearHumanSessionCookie(), { append: true });
   return c.json({ ok: true }, 200);
@@ -548,11 +620,25 @@ async function logoutHuman(c: Ctx) {
 async function session(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "session", 20)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
+  const rawRes = await readRawBody(c);
+  if (!rawRes.ok) return rawRes.response;
+  if (
+    !verifyCookieMutationOrigin(c.env, {
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+    })
+  ) {
+    return error(c, "CSRF_INVALID", 403);
+  }
   const pending = await readPending(c, provider);
   if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   if (pending.link_required || !pending.user_id || !pending.oauth_identity_id)
     return error(c, "LINK_REQUIRED", 409);
-  const body = await readBodyObject(c);
+  const body = parseBodyObject(rawRes.raw);
   const workspaceId = body?.workspace_id;
   if (typeof workspaceId !== "string" || !isId(workspaceId, "org"))
     return error(c, "INVALID_INPUT", 400);
@@ -569,11 +655,25 @@ async function session(c: Ctx) {
 async function onboard(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "workspace", 10)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
+  const rawRes = await readRawBody(c);
+  if (!rawRes.ok) return rawRes.response;
+  if (
+    !verifyCookieMutationOrigin(c.env, {
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+    })
+  ) {
+    return error(c, "CSRF_INVALID", 403);
+  }
   const pending = await readPending(c, provider);
   if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   if (pending.link_required || !pending.user_id || !pending.oauth_identity_id)
     return error(c, "LINK_REQUIRED", 409);
-  const body = await readBodyObject(c);
+  const body = parseBodyObject(rawRes.raw);
   const name = typeof body?.name === "string" ? body.name.trim() : "";
   if (!name || name.length > 80) return error(c, "INVALID_INPUT", 400);
   // Free plan: one workspace per person. Existing owners pick it via /session instead.
@@ -598,9 +698,23 @@ async function onboard(c: Ctx) {
 async function link(c: Ctx) {
   const provider = asProvider(c.req.param("provider"));
   if (!provider || !oauthEnabled(c.env)) return error(c, "OAUTH_DISABLED", 404);
+  if (await overRateLimit(c, provider, "link", 15)) {
+    c.header("retry-after", "60");
+    return error(c, "RATE_LIMITED", 429);
+  }
+  const rawRes = await readRawBody(c);
+  if (!rawRes.ok) return rawRes.response;
+  if (
+    !verifyCookieMutationOrigin(c.env, {
+      origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+    })
+  ) {
+    return error(c, "CSRF_INVALID", 403);
+  }
   const pending = await readPending(c, provider);
   if (!pending) return error(c, "OAUTH_SESSION_REQUIRED", 401);
-  const body = await readBodyObject(c);
+  const body = parseBodyObject(rawRes.raw);
   const workspaceId = body?.workspace_id;
   if (typeof workspaceId !== "string" || !isId(workspaceId, "org"))
     return error(c, "INVALID_INPUT", 400);
@@ -651,8 +765,8 @@ async function link(c: Ctx) {
 
 async function overRateLimit(
   c: Ctx,
-  provider: Provider,
-  phase: "start" | "callback",
+  namespace: string,
+  phase: string,
   cap: number,
 ): Promise<boolean> {
   const deployed = isDeployedEnv((c.env as Bindings & { ENV?: string }).ENV);
@@ -660,8 +774,8 @@ async function overRateLimit(
     ? c.req.header("cf-connecting-ip") || "unknown"
     : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
   const ip = forwarded.split(",", 1)[0]?.trim() || "unknown";
-  const key = await digest(`oauth:${phase}:${provider}:${ip}`);
-  return bumped(c.env.DB, `oauth:${phase}:${provider}:${key}`, cap);
+  const key = await digest(`oauth:${phase}:${namespace}:${ip}`);
+  return bumped(c.env.DB, `oauth:${phase}:${namespace}:${key}`, cap);
 }
 
 function asProvider(value: string): Provider | null {
@@ -894,7 +1008,7 @@ function cookie(name: string, value: string, maxAge: number): string {
 function clearCookie(name: string): string {
   return `${name}=; Path=${COOKIE_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 }
-function error(c: Ctx, code: string, status: 400 | 401 | 403 | 404 | 409 | 429 | 502 | 503) {
+function error(c: Ctx, code: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 429 | 502 | 503) {
   return c.json(
     { error: { code, message: "OAuth request rejected.", request_id: c.get("requestId") } },
     status,

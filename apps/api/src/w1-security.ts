@@ -1,26 +1,24 @@
 import { createId, isId, sameSecret, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
-import {
-  generateGatewayToken,
-  isGatewayBearerToken,
-  randomHex,
-  resolveGatewayPrincipal,
-} from "./gateway-auth";
+import { generateGatewayToken, isGatewayBearerToken, randomHex } from "./gateway-auth";
 import {
   COOKIE_SESSION_NAME,
   CSRF_COOKIE_NAME,
   extractCookieSessionToken,
   extractCsrfCookieToken,
+  isDeployedEnv,
   resolveHttpPrincipal,
   resolveHumanCookieSession,
+  verifyCookieMutationOrigin,
   verifyDoubleSubmitCsrf,
 } from "./http-principal";
+import { bumped, digest as sha256Digest, limitedBody } from "./platform-control";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
 
 type EnvVars = { Bindings: Env; Variables: { requestId: string } };
 type ApiApp = Hono<EnvVars>;
 type Ctx = Context<EnvVars>;
-type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 503;
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const TOTP_STEP_SECONDS = 30;
@@ -35,6 +33,80 @@ const COOKIE_SESSION_MAX_AGE_SEC = 86_400;
 const COOKIE_SESSION_PREFIX = "cses_";
 const CSRF_PREFIX = "csrf_";
 const DEFAULT_ROTATE_EXPIRES_DAYS = 90;
+const MAX_SECURITY_BODY_BYTES = 16_384;
+const HUMAN_BEARER_RE = /^hum_[0-9a-f]{64}$/;
+const RUNTIME_HEX_BEARER_RE = /^[0-9a-f]{64}$/;
+
+function isNoSuchTableError(err: unknown, tableName: string): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("no such table") && msg.includes(tableName.toLowerCase());
+}
+
+function isDisallowedGatewayOrDpopAuth(authorization: string | undefined): boolean {
+  if (!authorization) return false;
+  const trimmed = authorization.trim();
+  if (!trimmed) return false;
+  if (/^dpop\s+/i.test(trimmed)) return true;
+  if (trimmed.startsWith("Bearer ")) {
+    const cred = trimmed.slice(7).trim();
+    if (
+      isGatewayBearerToken(cred) ||
+      cred.startsWith("kmr_at_") ||
+      cred.startsWith("kmr_bot_") ||
+      cred.startsWith("kmr_oa_") ||
+      cred.startsWith("kmr_rt_") ||
+      cred.startsWith("kmr_ett_")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function securityClientIp(c: Ctx): string {
+  const deployed = isDeployedEnv((c.env as Env & { ENV?: unknown }).ENV);
+  const raw = deployed
+    ? c.req.header("cf-connecting-ip") || "unknown"
+    : c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for") || "unknown";
+  return raw.split(",", 1)[0]?.trim() || "unknown";
+}
+
+async function overAuthRateLimit(c: Ctx, bucket: string, cap: number): Promise<boolean> {
+  if (!c.env?.DB) return false;
+  const ipKey = await sha256Digest(`sec:${bucket}:${securityClientIp(c)}`);
+  return bumped(c.env.DB, `sec:${bucket}:${ipKey}`, cap);
+}
+
+async function readBoundedJsonObject(
+  c: Ctx,
+  opts?: { allowEmpty?: boolean },
+): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
+  let raw: string | null;
+  try {
+    raw = await limitedBody(c.req.raw, MAX_SECURITY_BODY_BYTES);
+  } catch {
+    return { ok: false, response: errorJson(c, 400, "INVALID_INPUT", "Invalid request body.") };
+  }
+  if (raw === null) {
+    return {
+      ok: false,
+      response: errorJson(c, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds 16 KiB limit."),
+    };
+  }
+  if (opts?.allowEmpty && raw.trim().length === 0) {
+    return { ok: true, value: {} };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, response: errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.") };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, response: errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.") };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
 
 class TotpEncryptionKeyMissingError extends Error {
   constructor() {
@@ -132,37 +204,37 @@ async function checkTotpUserLockout(
   return { locked: false, retryAfterSeconds: 0 };
 }
 
-async function recordTotpUserFailure(
-  env: Env,
-  orgId: string,
+async function claimTotpAttempt(
+  db: D1Database,
   userId: string,
-  reason: string,
   nowMs: number = Date.now(),
-): Promise<{ locked: boolean; retryAfterSeconds: number; attempts: number }> {
+): Promise<
+  | { claimed: true; attempts: number; anchorIso: string }
+  | { claimed: false; retryAfterSeconds: number }
+> {
   const scopeId = `totp_user:${userId}`;
   const nowIso = new Date(nowMs).toISOString();
   const expiredCutoffIso = new Date(nowMs - TOTP_LOCKOUT_MS).toISOString();
 
-  const updated = await env.DB.prepare(
-    `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
-     VALUES (?, 'token', ?, 1, 0, ?)
-     ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
-       hits = CASE
-         WHEN rate_limit_events.updated_at <= ? THEN 1
-         ELSE rate_limit_events.hits + 1
-       END,
-       blocked_hits = CASE
-         WHEN (CASE WHEN rate_limit_events.updated_at <= ? THEN 1 ELSE rate_limit_events.hits + 1 END) >= ?
-           THEN 1
-         ELSE 0
-       END,
-       updated_at = CASE
-         WHEN rate_limit_events.updated_at > ? AND rate_limit_events.hits >= ?
-           THEN rate_limit_events.updated_at
-         ELSE excluded.updated_at
-       END
-     RETURNING hits, updated_at`,
-  )
+  // Atomically claim an attempt slot BEFORE running secret decryption or code verification.
+  const updated = await db
+    .prepare(
+      `INSERT INTO rate_limit_events (window_key, scope_type, scope_id, hits, blocked_hits, updated_at)
+       VALUES (?, 'token', ?, 1, 0, ?)
+       ON CONFLICT(window_key, scope_type, scope_id) DO UPDATE SET
+         hits = CASE
+           WHEN rate_limit_events.updated_at <= ? THEN 1
+           ELSE rate_limit_events.hits + 1
+         END,
+         blocked_hits = CASE
+           WHEN rate_limit_events.updated_at <= ? THEN 0
+           WHEN rate_limit_events.hits + 1 >= ? THEN 1
+           ELSE 0
+         END,
+         updated_at = excluded.updated_at
+       WHERE rate_limit_events.updated_at <= ? OR rate_limit_events.hits < ?
+       RETURNING hits, updated_at`,
+    )
     .bind(
       TOTP_LOCKOUT_WINDOW_KEY,
       scopeId,
@@ -175,9 +247,42 @@ async function recordTotpUserFailure(
     )
     .first<{ hits: number; updated_at: string }>();
 
-  const nextHits = updated?.hits ?? 1;
-  const anchorIso = updated?.updated_at ?? nowIso;
+  if (!updated) {
+    const lock = await checkTotpUserLockout(db, userId, nowMs);
+    return {
+      claimed: false,
+      retryAfterSeconds: lock.retryAfterSeconds || Math.ceil(TOTP_LOCKOUT_MS / 1000),
+    };
+  }
 
+  return {
+    claimed: true,
+    attempts: updated.hits,
+    anchorIso: updated.updated_at ?? nowIso,
+  };
+}
+
+async function releaseTotpAttemptSlot(db: D1Database, userId: string): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE rate_limit_events
+       SET hits = CASE WHEN hits > 0 THEN hits - 1 ELSE 0 END,
+           blocked_hits = CASE WHEN hits - 1 >= ? THEN 1 ELSE 0 END
+       WHERE window_key = ? AND scope_type = 'token' AND scope_id = ?`,
+    )
+    .bind(TOTP_MAX_FAILURES, TOTP_LOCKOUT_WINDOW_KEY, `totp_user:${userId}`)
+    .run();
+}
+
+async function recordTotpClaimedFailure(
+  env: Env,
+  orgId: string,
+  userId: string,
+  reason: string,
+  attempts: number,
+  anchorIso: string,
+  nowMs: number = Date.now(),
+): Promise<{ locked: boolean; retryAfterSeconds: number; attempts: number }> {
   await recordSensitiveAuditIfEnabled(env, {
     orgId,
     actorType: "human",
@@ -186,10 +291,10 @@ async function recordTotpUserFailure(
     action: "totp.failure",
     targetType: "user",
     targetId: userId,
-    metadata: { reason, attempts: nextHits },
+    metadata: { reason, attempts },
   });
 
-  if (nextHits >= TOTP_MAX_FAILURES) {
+  if (attempts >= TOTP_MAX_FAILURES) {
     const anchorMs = Date.parse(anchorIso);
     const retryAfterSeconds = Math.max(
       1,
@@ -203,12 +308,12 @@ async function recordTotpUserFailure(
       action: "totp.lockout",
       targetType: "user",
       targetId: userId,
-      metadata: { reason, attempts: nextHits, retry_after_seconds: retryAfterSeconds },
+      metadata: { reason, attempts, retry_after_seconds: retryAfterSeconds },
     });
-    return { locked: true, retryAfterSeconds, attempts: nextHits };
+    return { locked: true, retryAfterSeconds, attempts };
   }
 
-  return { locked: false, retryAfterSeconds: 0, attempts: nextHits };
+  return { locked: false, retryAfterSeconds: 0, attempts };
 }
 
 async function clearTotpUserFailures(db: D1Database, userId: string): Promise<void> {
@@ -373,7 +478,13 @@ async function resolveHumanBearerGlobal(
   c: Ctx,
   opts?: { allowTotpPending?: boolean },
 ): Promise<
-  | { ok: true; userId: string; orgId: string; sessionId: string | null }
+  | {
+      ok: true;
+      userId: string;
+      orgId: string;
+      sessionId: string | null;
+      cookieSessionHash: string | null;
+    }
   | { ok: false; response: Response }
 > {
   const authorization = c.req.header("authorization") ?? "";
@@ -415,7 +526,8 @@ async function resolveHumanBearerGlobal(
     const cookiePrincipal = await resolveHumanCookieSession(c.env, cookieRow.org_id, {
       cookieHeader,
       method: c.req.method,
-      csrfHeader: c.req.header("x-csrf-token"),
+      csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+      request: c.req.raw,
     });
     if (cookiePrincipal.decision !== "ALLOW" || !cookiePrincipal.actorId) {
       return {
@@ -426,39 +538,28 @@ async function resolveHumanBearerGlobal(
             : errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid."),
       };
     }
-    return { ok: true, userId: cookiePrincipal.actorId, orgId: cookieRow.org_id, sessionId: null };
-  }
-
-  if (!bearer) {
     return {
-      ok: false,
-      response: errorJson(c, 401, "SESSION_INVALID", "Human bearer session is required."),
+      ok: true,
+      userId: cookiePrincipal.actorId,
+      orgId: cookieRow.org_id,
+      sessionId: null,
+      cookieSessionHash: sessionTokenHash,
     };
   }
 
-  if (isGatewayBearerToken(bearer)) {
-    const gw = await resolveGatewayPrincipal(c.env, authorization, undefined, "org.manage");
-    if (gw.decision !== "ALLOW") {
-      return {
-        ok: false,
-        response: errorJson(
-          c,
-          gw.reason === "NO_SCOPE" || gw.reason === "SUSPENDED_AGENT_DENY" ? 403 : 401,
-          gw.reason,
-          "Human bearer session with org.manage scope is required.",
-        ),
-      };
-    }
-    if (gw.actorType !== "human") {
-      return {
-        ok: false,
-        response: errorJson(c, 403, "NO_PERMISSION", "Human account is required."),
-      };
-    }
-    return { ok: true, userId: gw.actorId, orgId: gw.orgId, sessionId: null };
+  if (isDisallowedGatewayOrDpopAuth(authorization)) {
+    return {
+      ok: false,
+      response: errorJson(
+        c,
+        403,
+        "HUMAN_SESSION_REQUIRED",
+        "Gateway tokens, OAuth access tokens, and DPoP tokens are not permitted here.",
+      ),
+    };
   }
 
-  if (!/^hum_[0-9a-f]{64}$/.test(bearer)) {
+  if (!bearer || !HUMAN_BEARER_RE.test(bearer)) {
     return {
       ok: false,
       response: errorJson(c, 401, "SESSION_INVALID", "Human bearer session is required."),
@@ -485,6 +586,17 @@ async function resolveHumanBearerGlobal(
     allowTotpPending: opts?.allowTotpPending === true,
   });
   if (verified.decision !== "ALLOW" || !verified.userId) {
+    if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
+      return {
+        ok: false,
+        response: errorJson(
+          c,
+          503,
+          verified.reason,
+          "Unable to verify human session against storage.",
+        ),
+      };
+    }
     return {
       ok: false,
       response: errorJson(
@@ -503,6 +615,7 @@ async function resolveHumanBearerGlobal(
     userId: verified.userId,
     orgId: row.org_id,
     sessionId: verified.sessionId,
+    cookieSessionHash: null,
   };
 }
 
@@ -523,7 +636,8 @@ async function requireHumanForTokens(
     const cookiePrincipal = await resolveHumanCookieSession(c.env, orgId, {
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
-      csrfHeader: c.req.header("x-csrf-token"),
+      csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+      request: c.req.raw,
     });
     if (cookiePrincipal.decision !== "ALLOW" || !cookiePrincipal.actorId) {
       return {
@@ -536,8 +650,19 @@ async function requireHumanForTokens(
     }
     userId = cookiePrincipal.actorId;
   } else {
+    if (isDisallowedGatewayOrDpopAuth(auth)) {
+      return {
+        ok: false,
+        response: errorJson(
+          c,
+          403,
+          "HUMAN_SESSION_REQUIRED",
+          "Gateway tokens, OAuth access tokens, and DPoP tokens are not permitted here.",
+        ),
+      };
+    }
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (!/^hum_[0-9a-f]{64}$/.test(token)) {
+    if (!HUMAN_BEARER_RE.test(token)) {
       return {
         ok: false,
         response: errorJson(c, 401, "SESSION_INVALID", "Human session is required."),
@@ -548,6 +673,17 @@ async function requireHumanForTokens(
       token,
     });
     if (verified.decision !== "ALLOW" || !verified.userId) {
+      if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
+        return {
+          ok: false,
+          response: errorJson(
+            c,
+            503,
+            verified.reason,
+            "Unable to verify human session against storage.",
+          ),
+        };
+      }
       return {
         ok: false,
         response: errorJson(c, 401, "SESSION_INVALID", "Human session is not valid."),
@@ -583,6 +719,10 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
   app.post("/me/2fa/totp/setup", async (c) => {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
+    }
+    if (await overAuthRateLimit(c, "totp:setup", 30)) {
+      c.header("retry-after", "60");
+      return errorJson(c, 429, "RATE_LIMITED", "Too many requests. Try again shortly.");
     }
     const caller = await resolveHumanBearerGlobal(c);
     if (!caller.ok) return caller.response;
@@ -666,6 +806,10 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
     }
+    if (await overAuthRateLimit(c, "totp:verify", 60)) {
+      c.header("retry-after", "60");
+      return errorJson(c, 429, "RATE_LIMITED", "Too many requests. Try again shortly.");
+    }
     const caller = await resolveHumanBearerGlobal(c, { allowTotpPending: true });
     if (!caller.ok) return caller.response;
 
@@ -689,16 +833,9 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       );
     }
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
-    }
-    const recBody = body as Record<string, unknown>;
+    const bodyRes = await readBoundedJsonObject(c);
+    if (!bodyRes.ok) return bodyRes.response;
+    const recBody = bodyRes.value;
     const code = typeof recBody.code === "string" ? recBody.code.trim() : "";
     const recoveryCode =
       typeof recBody.recovery_code === "string" ? recBody.recovery_code.trim() : "";
@@ -734,6 +871,40 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (factor.status === "disabled") {
       return errorJson(c, 409, "TOTP_DISABLED", "TOTP factor is disabled; run setup again.");
     }
+    const normalizedRecovery = code ? "" : normalizeRecoveryCode(recoveryCode);
+    if (!code) {
+      if (factor.status !== "active") {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "Initial TOTP activation requires a 6-digit authenticator code.",
+        );
+      }
+      if (!normalizedRecovery) {
+        return errorJson(c, 400, "INVALID_INPUT", "Valid recovery_code is required.");
+      }
+    }
+
+    const claim = await claimTotpAttempt(c.env.DB, caller.userId);
+    if (!claim.claimed) {
+      c.header("retry-after", String(claim.retryAfterSeconds));
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: caller.orgId,
+        actorType: "human",
+        actorId: caller.userId,
+        category: "auth.login",
+        action: "totp.locked_reject",
+        targetType: "user",
+        targetId: caller.userId,
+      });
+      return errorJson(
+        c,
+        429,
+        "TOTP_LOCKED",
+        "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+      );
+    }
 
     const nowIso = new Date().toISOString();
     const verifiedAt = factor.verified_at ?? nowIso;
@@ -744,6 +915,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         secretBase32 = await revealTotpSecret(c.env, factor.secret_enc);
       } catch (err) {
         if (err instanceof TotpEncryptionKeyMissingError) {
+          await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
           return errorJson(
             c,
             503,
@@ -762,11 +934,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         1,
       );
       if (matchedStep === null) {
-        const fail = await recordTotpUserFailure(
+        const fail = await recordTotpClaimedFailure(
           c.env,
           caller.orgId,
           caller.userId,
           "totp_invalid",
+          claim.attempts,
+          claim.anchorIso,
         );
         if (fail.locked) {
           c.header("retry-after", String(fail.retryAfterSeconds));
@@ -781,6 +955,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       }
 
       if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
+        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         await recordSensitiveAuditIfEnabled(c.env, {
           orgId: caller.orgId,
           actorType: "human",
@@ -812,6 +987,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .run();
 
       if ((updated.meta?.changes ?? 0) !== 1) {
+        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         await recordSensitiveAuditIfEnabled(c.env, {
           orgId: caller.orgId,
           actorType: "human",
@@ -829,18 +1005,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         );
       }
     } else {
-      if (factor.status !== "active") {
-        return errorJson(
-          c,
-          400,
-          "INVALID_INPUT",
-          "Initial TOTP activation requires a 6-digit authenticator code.",
-        );
-      }
-      const normalized = normalizeRecoveryCode(recoveryCode);
-      if (!normalized) {
-        return errorJson(c, 400, "INVALID_INPUT", "Valid recovery_code is required.");
-      }
       let hashes: string[] = [];
       try {
         const parsedHashes: unknown = JSON.parse(factor.recovery_codes_hash_json);
@@ -850,7 +1014,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       } catch {
         hashes = [];
       }
-      const candidateHash = await sha256Hex(normalized);
+      const candidateHash = await sha256Hex(normalizedRecovery);
       let matchIdx = -1;
       for (let i = 0; i < hashes.length; i += 1) {
         if (sameSecret(hashes[i]!, candidateHash) && matchIdx === -1) {
@@ -858,11 +1022,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         }
       }
       if (matchIdx === -1) {
-        const fail = await recordTotpUserFailure(
+        const fail = await recordTotpClaimedFailure(
           c.env,
           caller.orgId,
           caller.userId,
           "recovery_invalid",
+          claim.attempts,
+          claim.anchorIso,
         );
         if (fail.locked) {
           c.header("retry-after", String(fail.retryAfterSeconds));
@@ -886,21 +1052,93 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .bind(JSON.stringify(remaining), nowIso, caller.userId, factor.recovery_codes_hash_json)
         .run();
       if ((updated.meta?.changes ?? 0) !== 1) {
+        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         return errorJson(c, 409, "RECOVERY_CODE_ALREADY_USED", "Recovery code was already used.");
       }
     }
 
     await clearTotpUserFailures(c.env.DB, caller.userId);
     if (factor.status === "pending") {
-      const activeCookieRaw = extractCookieSessionToken(c.req.header("cookie"));
-      const activeCookieHash = activeCookieRaw ? await sha256Hex(activeCookieRaw) : "";
-      await c.env.DB.prepare(
-        `UPDATE human_cookie_sessions
-         SET revoked_at = ?
-         WHERE user_id = ? AND revoked_at IS NULL AND session_id != ?`,
-      )
-        .bind(nowIso, caller.userId, activeCookieHash)
-        .run();
+      const keepSessionId = caller.sessionId ?? "";
+      const keepCookieHash = caller.cookieSessionHash ?? "";
+      const [otherSessionsRes, otherCookieOrgsRes] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT id, org_id FROM human_sessions
+           WHERE user_id = ? AND revoked_at IS NULL AND id != ?
+           LIMIT 500`,
+        )
+          .bind(caller.userId, keepSessionId)
+          .all<{ id: string; org_id: string }>(),
+        c.env.DB.prepare(
+          `SELECT DISTINCT org_id FROM human_cookie_sessions
+           WHERE user_id = ? AND revoked_at IS NULL AND session_id != ?
+           LIMIT 200`,
+        )
+          .bind(caller.userId, keepCookieHash)
+          .all<{ org_id: string }>(),
+      ]);
+      const otherSessions = otherSessionsRes.results ?? [];
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE human_sessions
+           SET revoked_at = ?
+           WHERE user_id = ? AND revoked_at IS NULL AND id != ?`,
+        ).bind(nowIso, caller.userId, keepSessionId),
+        c.env.DB.prepare(
+          `UPDATE human_cookie_sessions
+           SET revoked_at = ?
+           WHERE user_id = ? AND revoked_at IS NULL AND session_id != ?`,
+        ).bind(nowIso, caller.userId, keepCookieHash),
+      ]);
+      const affectedOrgs = new Set<string>([caller.orgId]);
+      const revokedByOrg = new Map<string, string[]>();
+      for (const s of otherSessions) {
+        affectedOrgs.add(s.org_id);
+        const list = revokedByOrg.get(s.org_id) ?? [];
+        list.push(s.id);
+        revokedByOrg.set(s.org_id, list);
+      }
+      for (const row of otherCookieOrgsRes.results ?? []) {
+        affectedOrgs.add(row.org_id);
+      }
+      await Promise.all(
+        [...affectedOrgs].map((targetOrgId) =>
+          c.env.ORGANIZATION.getByName(`org:${targetOrgId}`).revokeOtherHumanSessions({
+            orgId: targetOrgId,
+            userId: caller.userId,
+            keepSessionId: targetOrgId === caller.orgId ? caller.sessionId : null,
+            revokedAt: nowIso,
+          }),
+        ),
+      );
+      if (c.env.ROOM && revokedByOrg.size > 0) {
+        const socketCloses: Array<Promise<unknown>> = [];
+        for (const [targetOrgId, sessionIds] of revokedByOrg.entries()) {
+          const roomsRes = await c.env.DB.prepare(
+            `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' LIMIT 200`,
+          )
+            .bind(targetOrgId)
+            .all<{ id: string }>()
+            .catch(() => ({ results: [] as { id: string }[] }));
+          for (const room of roomsRes.results ?? []) {
+            for (const revokedSessionId of sessionIds) {
+              socketCloses.push(
+                c.env.ROOM.getByName(`room:${targetOrgId}:${room.id}`).revokeActorSockets({
+                  orgId: targetOrgId,
+                  roomId: room.id,
+                  actorType: "human",
+                  actorId: caller.userId,
+                  sessionId: revokedSessionId,
+                  reason: "SESSION_REVOKED",
+                }),
+              );
+            }
+          }
+        }
+        if (socketCloses.length > 0) {
+          await Promise.allSettled(socketCloses);
+        }
+      }
     }
     if (caller.sessionId) {
       await c.env.ORGANIZATION.getByName(`org:${caller.orgId}`).markHumanSessionTotpVerified({
@@ -960,6 +1198,10 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
     }
+    if (await overAuthRateLimit(c, "totp:disable", 30)) {
+      c.header("retry-after", "60");
+      return errorJson(c, 429, "RATE_LIMITED", "Too many requests. Try again shortly.");
+    }
     const caller = await resolveHumanBearerGlobal(c, { allowTotpPending: true });
     if (!caller.ok) return caller.response;
 
@@ -983,17 +1225,9 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       );
     }
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
-    }
-
-    const rec = body as Record<string, unknown>;
+    const bodyRes = await readBoundedJsonObject(c);
+    if (!bodyRes.ok) return bodyRes.response;
+    const rec = bodyRes.value;
     const totpCode = typeof rec.code === "string" ? rec.code.trim() : "";
     const recoveryCode = typeof rec.recovery_code === "string" ? rec.recovery_code.trim() : "";
 
@@ -1026,6 +1260,31 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       return errorJson(c, 409, "TOTP_NOT_ACTIVE", "TOTP two-factor authentication is not active.");
     }
 
+    const normalizedRecovery = totpCode ? "" : normalizeRecoveryCode(recoveryCode);
+    if (!totpCode && !normalizedRecovery) {
+      return errorJson(c, 400, "INVALID_INPUT", "Valid recovery_code is required.");
+    }
+
+    const claim = await claimTotpAttempt(c.env.DB, caller.userId);
+    if (!claim.claimed) {
+      c.header("retry-after", String(claim.retryAfterSeconds));
+      await recordSensitiveAuditIfEnabled(c.env, {
+        orgId: caller.orgId,
+        actorType: "human",
+        actorId: caller.userId,
+        category: "auth.login",
+        action: "totp.locked_reject",
+        targetType: "user",
+        targetId: caller.userId,
+      });
+      return errorJson(
+        c,
+        429,
+        "TOTP_LOCKED",
+        "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+      );
+    }
+
     const nowIso = new Date().toISOString();
 
     if (totpCode) {
@@ -1034,6 +1293,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         secretBase32 = await revealTotpSecret(c.env, factor.secret_enc);
       } catch (err) {
         if (err instanceof TotpEncryptionKeyMissingError) {
+          await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
           return errorJson(
             c,
             503,
@@ -1051,11 +1311,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         1,
       );
       if (matchedStep === null) {
-        const fail = await recordTotpUserFailure(
+        const fail = await recordTotpClaimedFailure(
           c.env,
           caller.orgId,
           caller.userId,
           "totp_disable_invalid",
+          claim.attempts,
+          claim.anchorIso,
         );
         if (fail.locked) {
           c.header("retry-after", String(fail.retryAfterSeconds));
@@ -1069,6 +1331,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         return errorJson(c, 401, "TOTP_INVALID", "Invalid TOTP verification code.");
       }
       if (factor.last_used_step !== null && matchedStep <= factor.last_used_step) {
+        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         await recordSensitiveAuditIfEnabled(c.env, {
           orgId: caller.orgId,
           actorType: "human",
@@ -1092,13 +1355,10 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .run();
 
       if ((updated.meta?.changes ?? 0) !== 1) {
+        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         return errorJson(c, 409, "TOTP_REPLAY", "TOTP code has already been used.");
       }
     } else {
-      const normalized = normalizeRecoveryCode(recoveryCode);
-      if (!normalized) {
-        return errorJson(c, 400, "INVALID_INPUT", "Valid recovery_code is required.");
-      }
       let hashes: string[] = [];
       try {
         const parsed: unknown = JSON.parse(factor.recovery_codes_hash_json);
@@ -1109,7 +1369,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         hashes = [];
       }
 
-      const candidateHash = await sha256Hex(normalized);
+      const candidateHash = await sha256Hex(normalizedRecovery);
       let matchIdx = -1;
       for (let i = 0; i < hashes.length; i += 1) {
         if (sameSecret(hashes[i]!, candidateHash) && matchIdx === -1) {
@@ -1117,11 +1377,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         }
       }
       if (matchIdx === -1) {
-        const fail = await recordTotpUserFailure(
+        const fail = await recordTotpClaimedFailure(
           c.env,
           caller.orgId,
           caller.userId,
           "recovery_disable_invalid",
+          claim.attempts,
+          claim.anchorIso,
         );
         if (fail.locked) {
           c.header("retry-after", String(fail.retryAfterSeconds));
@@ -1147,6 +1409,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         .run();
 
       if ((updated.meta?.changes ?? 0) !== 1) {
+        await releaseTotpAttemptSlot(c.env.DB, caller.userId).catch(() => undefined);
         return errorJson(c, 409, "RECOVERY_CODE_ALREADY_USED", "Recovery code was already used.");
       }
     }
@@ -1181,34 +1444,24 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     }
 
     let expiresInDays = DEFAULT_ROTATE_EXPIRES_DAYS;
-    const rawBody = await c.req.text().catch(() => "");
-    if (rawBody.trim().length > 0) {
-      let body: unknown;
-      try {
-        body = JSON.parse(rawBody);
-      } catch {
-        return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
+    const bodyRes = await readBoundedJsonObject(c, { allowEmpty: true });
+    if (!bodyRes.ok) return bodyRes.response;
+    const reqDays = bodyRes.value.expires_in_days;
+    if (reqDays !== undefined && reqDays !== null) {
+      if (
+        typeof reqDays !== "number" ||
+        !Number.isInteger(reqDays) ||
+        reqDays < 1 ||
+        reqDays > 365
+      ) {
+        return errorJson(
+          c,
+          400,
+          "INVALID_INPUT",
+          "expires_in_days must be an integer between 1 and 365.",
+        );
       }
-      if (!body || typeof body !== "object" || Array.isArray(body)) {
-        return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
-      }
-      const reqDays = (body as Record<string, unknown>).expires_in_days;
-      if (reqDays !== undefined && reqDays !== null) {
-        if (
-          typeof reqDays !== "number" ||
-          !Number.isInteger(reqDays) ||
-          reqDays < 1 ||
-          reqDays > 365
-        ) {
-          return errorJson(
-            c,
-            400,
-            "INVALID_INPUT",
-            "expires_in_days must be an integer between 1 and 365.",
-          );
-        }
-        expiresInDays = reqDays;
-      }
+      expiresInDays = reqDays;
     }
 
     const existing = await c.env.DB.prepare(
@@ -1397,105 +1650,112 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
     }
+    if (await overAuthRateLimit(c, "cookie:issue", 60)) {
+      c.header("retry-after", "60");
+      return errorJson(c, 429, "RATE_LIMITED", "Too many requests. Try again shortly.");
+    }
 
     const orgId = c.req.param("orgId");
     if (!isId(orgId, "org")) {
       return errorJson(c, 404, "NOT_FOUND", "Organization was not found.");
     }
 
-    const authHeader = c.req.header("authorization");
-    const principal = await resolveHttpPrincipal(
-      c.env,
+    const authHeader = c.req.header("authorization") ?? "";
+    if (isDisallowedGatewayOrDpopAuth(authHeader)) {
+      return errorJson(
+        c,
+        403,
+        "HUMAN_SESSION_REQUIRED",
+        "Gateway tokens, OAuth access tokens, and DPoP tokens cannot mint cookie sessions.",
+      );
+    }
+    const rawBearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!HUMAN_BEARER_RE.test(rawBearer)) {
+      if (RUNTIME_HEX_BEARER_RE.test(rawBearer)) {
+        return errorJson(c, 403, "NO_PERMISSION", "Cookie sessions are restricted to human users.");
+      }
+      return errorJson(c, 401, "SESSION_INVALID", "A valid human session is required.");
+    }
+
+    const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
+    const verifiedSession = await orgStub.verifyHumanSession({
       orgId,
-      authHeader,
-      c.req.header("x-employee-id"),
-      "",
-      { allowTotpPending: true },
-    );
-    if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
+      token: rawBearer,
+      allowTotpPending: true,
+    });
+    if (verifiedSession.decision !== "ALLOW" || !verifiedSession.userId) {
       const status: ErrorStatus =
-        principal.reason === "TENANT_BOUNDARY"
-          ? 404
-          : principal.reason === "NO_SCOPE" || principal.reason === "SUSPENDED_AGENT_DENY"
-            ? 403
-            : 401;
+        verifiedSession.reason === "TOTP_CHECK_FAILED" || verifiedSession.reason === "STORAGE_ERROR"
+          ? 503
+          : verifiedSession.reason === "TENANT_BOUNDARY"
+            ? 404
+            : verifiedSession.reason === "NO_SCOPE" ||
+                verifiedSession.reason === "SUSPENDED_AGENT_DENY"
+              ? 403
+              : 401;
       return errorJson(
         c,
         status,
-        principal.reason === "SESSION_INVALID" ? "SESSION_INVALID" : principal.reason,
+        verifiedSession.reason === "SESSION_INVALID" ? "SESSION_INVALID" : verifiedSession.reason,
         "A valid human session is required.",
       );
     }
-    if (principal.actorType !== "human") {
-      return errorJson(c, 403, "NO_PERMISSION", "Cookie sessions are restricted to human users.");
+    const userId = verifiedSession.userId;
+
+    const bodyRes = await readBoundedJsonObject(c, { allowEmpty: true });
+    if (!bodyRes.ok) return bodyRes.response;
+
+    let activeFactor: {
+      secret_enc: string;
+      recovery_codes_hash_json: string;
+      status: string;
+      last_used_step: number | null;
+    } | null;
+    try {
+      activeFactor = await c.env.DB.prepare(
+        `SELECT secret_enc, recovery_codes_hash_json, status, last_used_step
+         FROM human_totp_factors
+         WHERE user_id = ? AND status = 'active'`,
+      )
+        .bind(userId)
+        .first<{
+          secret_enc: string;
+          recovery_codes_hash_json: string;
+          status: string;
+          last_used_step: number | null;
+        }>();
+    } catch (err) {
+      const deployed = isDeployedEnv((c.env as Env & { ENV?: unknown }).ENV);
+      if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
+        activeFactor = null;
+      } else {
+        return errorJson(c, 503, "TOTP_CHECK_FAILED", "Unable to verify two-factor status.");
+      }
     }
 
-    const activeFactor = await c.env.DB.prepare(
-      `SELECT secret_enc, recovery_codes_hash_json, status, last_used_step
-       FROM human_totp_factors
-       WHERE user_id = ? AND status = 'active'`,
-    )
-      .bind(principal.actorId)
-      .first<{
-        secret_enc: string;
-        recovery_codes_hash_json: string;
-        status: string;
-        last_used_step: number | null;
-      }>();
-
     if (activeFactor) {
-      const lock = await checkTotpUserLockout(c.env.DB, principal.actorId);
-      if (lock.locked) {
-        c.header("retry-after", String(lock.retryAfterSeconds));
-        await recordSensitiveAuditIfEnabled(c.env, {
-          orgId,
-          actorType: "human",
-          actorId: principal.actorId,
-          category: "auth.login",
-          action: "totp.locked_reject",
-          targetType: "user",
-          targetId: principal.actorId,
-        });
-        return errorJson(
-          c,
-          429,
-          "TOTP_LOCKED",
-          "Too many failed two-factor verification attempts. Try again in 15 minutes.",
-        );
-      }
-
-      let totpCode = "";
-      let recoveryCode = "";
-      const rawBody = await c.req.text().catch(() => "");
-      if (rawBody.trim().length > 0) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(rawBody);
-        } catch {
-          return errorJson(c, 400, "INVALID_INPUT", "Invalid JSON body.");
-        }
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return errorJson(c, 400, "INVALID_INPUT", "Expected JSON object.");
-        }
-        const rec = parsed as Record<string, unknown>;
-        totpCode =
-          typeof rec.totp_code === "string"
-            ? rec.totp_code.trim()
-            : typeof rec.code === "string"
-              ? rec.code.trim()
-              : "";
-        recoveryCode = typeof rec.recovery_code === "string" ? rec.recovery_code.trim() : "";
-      }
+      const rec = bodyRes.value;
+      const totpCode =
+        typeof rec.totp_code === "string"
+          ? rec.totp_code.trim()
+          : typeof rec.code === "string"
+            ? rec.code.trim()
+            : "";
+      const recoveryCode = typeof rec.recovery_code === "string" ? rec.recovery_code.trim() : "";
 
       if (!totpCode && !recoveryCode) {
-        const alreadyVerified = await resolveHttpPrincipal(
-          c.env,
+        const alreadyVerified = await orgStub.verifyHumanSession({
           orgId,
-          authHeader,
-          c.req.header("x-employee-id"),
-          "",
-        );
+          token: rawBearer,
+          allowTotpPending: false,
+        });
         if (alreadyVerified.decision !== "ALLOW") {
+          if (
+            alreadyVerified.reason === "TOTP_CHECK_FAILED" ||
+            alreadyVerified.reason === "STORAGE_ERROR"
+          ) {
+            return errorJson(c, 503, alreadyVerified.reason, "Unable to verify two-factor status.");
+          }
           return errorJson(
             c,
             401,
@@ -1504,14 +1764,61 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
           );
         }
       } else {
+        const lock = await checkTotpUserLockout(c.env.DB, userId);
+        if (lock.locked) {
+          c.header("retry-after", String(lock.retryAfterSeconds));
+          await recordSensitiveAuditIfEnabled(c.env, {
+            orgId,
+            actorType: "human",
+            actorId: userId,
+            category: "auth.login",
+            action: "totp.locked_reject",
+            targetType: "user",
+            targetId: userId,
+          });
+          return errorJson(
+            c,
+            429,
+            "TOTP_LOCKED",
+            "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+          );
+        }
+
+        const normalizedRecovery = totpCode ? "" : normalizeRecoveryCode(recoveryCode);
+        if (!totpCode && !normalizedRecovery) {
+          return errorJson(c, 401, "TOTP_INVALID", "Invalid recovery code.");
+        }
+
+        const claim = await claimTotpAttempt(c.env.DB, userId);
+        if (!claim.claimed) {
+          c.header("retry-after", String(claim.retryAfterSeconds));
+          await recordSensitiveAuditIfEnabled(c.env, {
+            orgId,
+            actorType: "human",
+            actorId: userId,
+            category: "auth.login",
+            action: "totp.locked_reject",
+            targetType: "user",
+            targetId: userId,
+          });
+          return errorJson(
+            c,
+            429,
+            "TOTP_LOCKED",
+            "Too many failed two-factor verification attempts. Try again in 15 minutes.",
+          );
+        }
+
         const factorNowIso = new Date().toISOString();
         if (totpCode) {
           if (!TOTP_CODE_RE.test(totpCode)) {
-            const fail = await recordTotpUserFailure(
+            const fail = await recordTotpClaimedFailure(
               c.env,
               orgId,
-              principal.actorId,
+              userId,
               "cookie_totp_format",
+              claim.attempts,
+              claim.anchorIso,
             );
             if (fail.locked) {
               c.header("retry-after", String(fail.retryAfterSeconds));
@@ -1529,6 +1836,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             secretBase32 = await revealTotpSecret(c.env, activeFactor.secret_enc);
           } catch (err) {
             if (err instanceof TotpEncryptionKeyMissingError) {
+              await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
               return errorJson(
                 c,
                 503,
@@ -1545,11 +1853,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             1,
           );
           if (matchedStep === null) {
-            const fail = await recordTotpUserFailure(
+            const fail = await recordTotpClaimedFailure(
               c.env,
               orgId,
-              principal.actorId,
+              userId,
               "cookie_totp_invalid",
+              claim.attempts,
+              claim.anchorIso,
             );
             if (fail.locked) {
               c.header("retry-after", String(fail.retryAfterSeconds));
@@ -1563,14 +1873,15 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             return errorJson(c, 401, "TOTP_INVALID", "Invalid or replayed TOTP verification code.");
           }
           if (activeFactor.last_used_step !== null && matchedStep <= activeFactor.last_used_step) {
+            await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
             await recordSensitiveAuditIfEnabled(c.env, {
               orgId,
               actorType: "human",
-              actorId: principal.actorId,
+              actorId: userId,
               category: "auth.login",
               action: "totp.replay_blocked",
               targetType: "user",
-              targetId: principal.actorId,
+              targetId: userId,
             });
             return errorJson(c, 401, "TOTP_INVALID", "Invalid or replayed TOTP verification code.");
           }
@@ -1581,16 +1892,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
              AND status = 'active'
              AND (last_used_step IS NULL OR last_used_step < ?)`,
           )
-            .bind(matchedStep, factorNowIso, principal.actorId, matchedStep)
+            .bind(matchedStep, factorNowIso, userId, matchedStep)
             .run();
           if ((stepUpdate.meta?.changes ?? 0) !== 1) {
+            await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
             return errorJson(c, 401, "TOTP_INVALID", "TOTP code has already been used.");
           }
         } else {
-          const normalized = normalizeRecoveryCode(recoveryCode);
-          if (!normalized) {
-            return errorJson(c, 401, "TOTP_INVALID", "Invalid recovery code.");
-          }
           let hashes: string[] = [];
           try {
             const parsedHashes: unknown = JSON.parse(activeFactor.recovery_codes_hash_json);
@@ -1600,7 +1908,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
           } catch {
             hashes = [];
           }
-          const candidateHash = await sha256Hex(normalized);
+          const candidateHash = await sha256Hex(normalizedRecovery);
           let matchIdx = -1;
           for (let i = 0; i < hashes.length; i += 1) {
             if (sameSecret(hashes[i]!, candidateHash) && matchIdx === -1) {
@@ -1608,11 +1916,13 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             }
           }
           if (matchIdx === -1) {
-            const fail = await recordTotpUserFailure(
+            const fail = await recordTotpClaimedFailure(
               c.env,
               orgId,
-              principal.actorId,
+              userId,
               "cookie_recovery_invalid",
+              claim.attempts,
+              claim.anchorIso,
             );
             if (fail.locked) {
               c.header("retry-after", String(fail.retryAfterSeconds));
@@ -1636,31 +1946,23 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             .bind(
               JSON.stringify(remaining),
               factorNowIso,
-              principal.actorId,
+              userId,
               activeFactor.recovery_codes_hash_json,
             )
             .run();
           if ((recoveryUpdate.meta?.changes ?? 0) !== 1) {
+            await releaseTotpAttemptSlot(c.env.DB, userId).catch(() => undefined);
             return errorJson(c, 401, "TOTP_INVALID", "Recovery code was already used.");
           }
         }
 
-        await clearTotpUserFailures(c.env.DB, principal.actorId);
-        const rawBearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        if (/^hum_[0-9a-f]{64}$/.test(rawBearer)) {
-          const orgStub = c.env.ORGANIZATION.getByName(`org:${orgId}`);
-          const verifiedBearer = await orgStub.verifyHumanSession({
+        await clearTotpUserFailures(c.env.DB, userId);
+        if (verifiedSession.sessionId) {
+          await orgStub.markHumanSessionTotpVerified({
             orgId,
-            token: rawBearer,
-            allowTotpPending: true,
+            sessionId: verifiedSession.sessionId,
+            userId,
           });
-          if (verifiedBearer.decision === "ALLOW" && verifiedBearer.sessionId) {
-            await orgStub.markHumanSessionTotpVerified({
-              orgId,
-              sessionId: verifiedBearer.sessionId,
-              userId: principal.actorId,
-            });
-          }
         }
       }
     }
@@ -1673,7 +1975,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         `SELECT session_id FROM human_cookie_sessions
          WHERE session_id = ? AND org_id = ? AND user_id = ? AND revoked_at IS NULL`,
       )
-        .bind(prevSessionHash, orgId, principal.actorId)
+        .bind(prevSessionHash, orgId, userId)
         .first<{ session_id: string }>();
       if (prevRow) {
         rotatedFromId = prevRow.session_id;
@@ -1701,14 +2003,14 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         `INSERT INTO human_cookie_sessions (
            session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at
          ) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-      ).bind(sessionTokenHash, orgId, principal.actorId, csrfTokenHash, rotatedFromId, nowIso),
+      ).bind(sessionTokenHash, orgId, userId, csrfTokenHash, rotatedFromId, nowIso),
     );
     await c.env.DB.batch(stmts);
 
     await recordSensitiveAuditIfEnabled(c.env, {
       orgId,
       actorType: "human",
-      actorId: principal.actorId,
+      actorId: userId,
       category: "auth.login",
       action: "human_session.cookie_issue",
       targetType: "session",
@@ -1738,19 +2040,43 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     if (!isId(orgId, "org")) {
       return errorJson(c, 404, "NOT_FOUND", "Organization was not found.");
     }
+    const authHeader = c.req.header("authorization") ?? "";
+    if (isDisallowedGatewayOrDpopAuth(authHeader)) {
+      return errorJson(
+        c,
+        403,
+        "HUMAN_SESSION_REQUIRED",
+        "Gateway tokens, OAuth access tokens, and DPoP tokens are not permitted here.",
+      );
+    }
+    if (authHeader.trim().length > 0) {
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!HUMAN_BEARER_RE.test(bearer)) {
+        return errorJson(
+          c,
+          401,
+          "SESSION_INVALID",
+          "Valid human cookie or bearer session required.",
+        );
+      }
+    }
     const principal = await resolveHttpPrincipal(
       c.env,
       orgId,
-      c.req.header("authorization"),
+      authHeader || undefined,
       c.req.header("x-employee-id"),
       "",
       {
         cookieHeader: c.req.header("cookie"),
         method: c.req.method,
-        csrfHeader: c.req.header("x-csrf-token"),
+        csrfHeader: c.req.header("x-csrf-token") ?? c.req.header("x-kumiro-csrf"),
+        request: c.req.raw,
       },
     );
     if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
+      if (principal.reason === "TOTP_CHECK_FAILED" || principal.reason === "STORAGE_ERROR") {
+        return errorJson(c, 503, principal.reason, "Unable to verify human session.");
+      }
       return errorJson(c, 401, principal.reason, "Valid human cookie or bearer session required.");
     }
     c.header("cache-control", "no-store");
@@ -1760,6 +2086,10 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
   app.post("/orgs/:orgId/human-sessions/cookie/logout", async (c) => {
     if (!isW1SecurityHardeningEnabled(c.env)) {
       return errorJson(c, 404, "FEATURE_DISABLED", "Security hardening feature is disabled.");
+    }
+    if (await overAuthRateLimit(c, "cookie:logout", 60)) {
+      c.header("retry-after", "60");
+      return errorJson(c, 429, "RATE_LIMITED", "Too many requests. Try again shortly.");
     }
 
     const orgId = c.req.param("orgId");
@@ -1786,32 +2116,55 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     const hasCookieCredentials = Boolean(sessionToken || csrfCookie);
     const nowIso = new Date().toISOString();
 
-    if (c.req.header("authorization")) {
-      const principal = await resolveHttpPrincipal(
-        c.env,
-        orgId,
-        c.req.header("authorization"),
-        c.req.header("x-employee-id"),
-        "",
+    const authHeader = c.req.header("authorization") ?? "";
+    if (isDisallowedGatewayOrDpopAuth(authHeader)) {
+      return errorJson(
+        c,
+        403,
+        "HUMAN_SESSION_REQUIRED",
+        "Gateway tokens, OAuth access tokens, and DPoP tokens are not permitted here.",
       );
-      if (principal.decision === "ALLOW" && principal.actorType === "human" && principal.actorId) {
-        await c.env.DB.prepare(
-          `UPDATE human_cookie_sessions
-           SET revoked_at = ?
-           WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
-        )
-          .bind(nowIso, orgId, principal.actorId)
-          .run();
-        appendClearCookies();
-        return c.json({ ok: true, revoked: true }, 200);
+    }
+    if (authHeader.trim().length > 0) {
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!HUMAN_BEARER_RE.test(bearer)) {
+        return errorJson(c, 401, "SESSION_INVALID", "A valid human session is required.");
       }
+      const verified = await c.env.ORGANIZATION.getByName(`org:${orgId}`).verifyHumanSession({
+        orgId,
+        token: bearer,
+      });
+      if (verified.decision !== "ALLOW" || !verified.userId) {
+        if (verified.reason === "TOTP_CHECK_FAILED" || verified.reason === "STORAGE_ERROR") {
+          return errorJson(c, 503, verified.reason, "Unable to verify human session.");
+        }
+        return errorJson(c, 401, verified.reason, "A valid human session is required.");
+      }
+      await c.env.DB.prepare(
+        `UPDATE human_cookie_sessions
+         SET revoked_at = ?
+         WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL`,
+      )
+        .bind(nowIso, orgId, verified.userId)
+        .run();
+      appendClearCookies();
+      return c.json({ ok: true, revoked: true }, 200);
     }
 
     const sessionTokenHash = sessionToken ? await sha256Hex(sessionToken) : null;
 
+    if (
+      hasCookieCredentials &&
+      !verifyCookieMutationOrigin(c.env, {
+        origin: c.req.header("origin"),
+        referer: c.req.header("referer"),
+      })
+    ) {
+      return errorJson(c, 403, "CSRF_INVALID", "Valid Origin or Referer header is required.");
+    }
+
     if (hasCookieCredentials || headerCsrf !== undefined) {
       if (!verifyDoubleSubmitCsrf(cookieHeader, headerCsrf)) {
-        appendClearCookies();
         return errorJson(c, 403, "CSRF_INVALID", "Valid CSRF double-submit token is required.");
       }
       if (sessionTokenHash) {
@@ -1823,7 +2176,6 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         if (cookieRow) {
           const headerHash = await sha256Hex((headerCsrf ?? "").trim());
           if (!sameSecret(headerHash, cookieRow.csrf_token_hash)) {
-            appendClearCookies();
             return errorJson(c, 403, "CSRF_INVALID", "CSRF token does not match session.");
           }
         }

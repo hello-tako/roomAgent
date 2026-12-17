@@ -8,7 +8,8 @@
 import type { Context, Hono } from "hono";
 import { createId, isId } from "@ai-company/domain";
 import { flagOn } from "./billing-plans";
-import { bumped, digest } from "./platform-control";
+import { isDeployedEnv } from "./http-principal";
+import { bumped, digest, limitedBody } from "./platform-control";
 
 type OtpBindings = Env & {
   ENV?: string;
@@ -28,11 +29,11 @@ const OTP_SESSION_TTL_SECONDS = 8 * 3600;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const OTP_CODE_RE = /^[0-9]{6}$/;
 const HUMAN_SESSION_COOKIE = "kumiro_human_session";
-const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+const MAX_OTP_BODY_BYTES = 16_384;
 
-function isDeployedEnv(envValue: string | undefined): boolean {
-  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
-  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+function isNoSuchTableError(err: unknown, tableName: string): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("no such table") && msg.includes(tableName.toLowerCase());
 }
 
 type TestDeliveryHook = (payload: {
@@ -138,14 +139,32 @@ function otpError(
   c: Ctx,
   code: string,
   message: string,
-  status: 400 | 401 | 403 | 404 | 409 | 429 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 413 | 429 | 503,
 ) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
 }
 
-async function readJsonObject(c: Ctx): Promise<Record<string, unknown> | null> {
+async function readBoundedRawBody(
+  c: Ctx,
+): Promise<{ ok: true; raw: string } | { ok: false; response: Response }> {
+  let raw: string | null;
   try {
-    const body = await c.req.json();
+    raw = await limitedBody(c.req.raw, MAX_OTP_BODY_BYTES);
+  } catch {
+    return { ok: false, response: otpError(c, "INVALID_INPUT", "Invalid request body.", 400) };
+  }
+  if (raw === null) {
+    return {
+      ok: false,
+      response: otpError(c, "PAYLOAD_TOO_LARGE", "Request body exceeds 16 KiB limit.", 413),
+    };
+  }
+  return { ok: true, raw };
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const body: unknown = JSON.parse(raw);
     return body && typeof body === "object" && !Array.isArray(body)
       ? (body as Record<string, unknown>)
       : null;
@@ -159,6 +178,8 @@ export function registerEmailOtpRoutes(app: App): void {
     if (!flagOn(c.env.EMAIL_OTP_ENABLED)) {
       return otpError(c, "EMAIL_OTP_DISABLED", "Email OTP login is disabled.", 404);
     }
+    const rawBody = await readBoundedRawBody(c);
+    if (!rawBody.ok) return rawBody.response;
     const secret = getValidatedSecret(c.env);
     if (!secret) {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
@@ -198,20 +219,20 @@ export function registerEmailOtpRoutes(app: App): void {
         );
       }
     }
-    const body = await readJsonObject(c);
+    const ipDig = await digest(`otp:ip:${clientIp(c)}`);
+    if (await bumped(c.env.DB, `otp:req:ip:${ipDig}`, 10)) {
+      c.header("retry-after", "60");
+      return otpError(c, "RATE_LIMITED", "Too many OTP requests. Try again shortly.", 429);
+    }
+    const body = parseJsonObject(rawBody.raw);
     const rawEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!rawEmail || rawEmail.length > 254 || !EMAIL_RE.test(rawEmail)) {
       return otpError(c, "INVALID_INPUT", "A valid email address is required.", 400);
     }
     const purpose = body?.purpose === "invite_accept" ? "invite_accept" : "login";
 
-    const ipDig = await digest(`otp:ip:${clientIp(c)}`);
     const emailDig = await digest(`otp:email:${rawEmail}`);
-    const [ipLimited, emailLimited] = await Promise.all([
-      bumped(c.env.DB, `otp:req:ip:${ipDig}`, 10),
-      bumped(c.env.DB, `otp:req:email:${emailDig}`, 5),
-    ]);
-    if (ipLimited || emailLimited) {
+    if (await bumped(c.env.DB, `otp:req:email:${emailDig}`, 5)) {
       c.header("retry-after", "60");
       return otpError(c, "RATE_LIMITED", "Too many OTP requests. Try again shortly.", 429);
     }
@@ -327,6 +348,8 @@ export function registerEmailOtpRoutes(app: App): void {
     if (!flagOn(c.env.EMAIL_OTP_ENABLED)) {
       return otpError(c, "EMAIL_OTP_DISABLED", "Email OTP login is disabled.", 404);
     }
+    const rawBody = await readBoundedRawBody(c);
+    if (!rawBody.ok) return rawBody.response;
     const secret = getValidatedSecret(c.env);
     if (!secret) {
       return otpError(c, "OTP_NOT_CONFIGURED", "Email OTP secret is not configured.", 503);
@@ -366,7 +389,17 @@ export function registerEmailOtpRoutes(app: App): void {
         );
       }
     }
-    const body = await readJsonObject(c);
+    const ipDig = await digest(`otp:ip:${clientIp(c)}`);
+    if (await bumped(c.env.DB, `otp:verify:ip:${ipDig}`, 30)) {
+      c.header("retry-after", "60");
+      return otpError(
+        c,
+        "OTP_RATE_LIMITED",
+        "Too many verification attempts. Try again later.",
+        429,
+      );
+    }
+    const body = parseJsonObject(rawBody.raw);
     const challengeId = typeof body?.challenge_id === "string" ? body.challenge_id.trim() : "";
     const rawEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     const code = typeof body?.code === "string" ? body.code.trim() : "";
@@ -390,12 +423,10 @@ export function registerEmailOtpRoutes(app: App): void {
     const nowIso = now.toISOString();
     const hourAgoIso = new Date(now.getTime() - 3_600_000).toISOString();
     const dayAgoIso = new Date(now.getTime() - 86_400_000).toISOString();
-    const ipDig = await digest(`otp:ip:${clientIp(c)}`);
     const emailDig = await digest(`otp:email:${rawEmail}`);
 
-    // H3: Per-IP rate limit + rolling per-email failure limits (10/hour and 20/day, never reset per-minute).
-    const [ipLimited, emailHourCount, emailDayCount] = await Promise.all([
-      bumped(c.env.DB, `otp:verify:ip:${ipDig}`, 30),
+    // H3: Rolling per-email failure limits (10/hour and 20/day, never reset per-minute).
+    const [emailHourCount, emailDayCount] = await Promise.all([
       c.env.DB.prepare(
         `SELECT COUNT(*) AS cnt FROM email_otp_failures WHERE email_hash = ? AND created_at > ?`,
       )
@@ -407,7 +438,7 @@ export function registerEmailOtpRoutes(app: App): void {
         .bind(emailDig, dayAgoIso)
         .first<{ cnt: number }>(),
     ]);
-    if (ipLimited || (emailHourCount?.cnt ?? 0) >= 10 || (emailDayCount?.cnt ?? 0) >= 20) {
+    if ((emailHourCount?.cnt ?? 0) >= 10 || (emailDayCount?.cnt ?? 0) >= 20) {
       c.header("retry-after", "3600");
       return otpError(
         c,
@@ -601,8 +632,12 @@ export function registerEmailOtpRoutes(app: App): void {
         .bind(userId)
         .first<{ active: number }>();
       totpRequired = Boolean(factor?.active);
-    } catch {
-      totpRequired = false;
+    } catch (err) {
+      if (!deployed && isNoSuchTableError(err, "human_totp_factors")) {
+        totpRequired = false;
+      } else {
+        return otpError(c, "TOTP_CHECK_FAILED", "Unable to verify two-factor status.", 503);
+      }
     }
 
     c.header("cache-control", "no-store");

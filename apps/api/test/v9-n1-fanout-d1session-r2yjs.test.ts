@@ -996,7 +996,7 @@ describe("Wave N1: O(M) Room Fan-Out, D1 Read Replication Sessions, W7 Metering 
     expect(res.headers.get("x-d1-bookmark")).toBe("bmk_recovered_unconstrained");
   });
 
-  it("coalesces concurrent rate_limit_policies lookups via singleflight under V9_EDGE_PERF_ENABLED='1'", async () => {
+  it("does not share pending rate_limit_policies Promises across concurrent calls and caches resolved snapshots under V9_EDGE_PERF_ENABLED='1'", async () => {
     clearRateLimitPolicyCache();
     let policyQueries = 0;
 
@@ -1054,7 +1054,14 @@ describe("Wave N1: O(M) Room Fan-Out, D1 Read Replication Sessions, W7 Metering 
       ),
     );
     expect(results.every((r) => r.allowed)).toBe(true);
-    expect(policyQueries).toBe(1);
+    expect(policyQueries).toBe(12);
+    const warm = await consumeRateLimit(
+      delayedDb,
+      { scopeType: "ip", scopeId: "ip_hash_warm", defaultRpm: 120 },
+      rlEnv,
+    );
+    expect(warm.allowed).toBe(true);
+    expect(policyQueries).toBe(12);
   });
 
   it("w3-crdt-collab fails closed (503) and rolls back RoomDO on ARTIFACTS.put failure, missing ARTIFACTS, missing hash, or >2MB gunzip", async () => {

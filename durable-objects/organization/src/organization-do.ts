@@ -25,7 +25,29 @@ import {
 interface OrganizationEnv {
   DB: D1Database;
   V7_GATEWAY_ENABLED?: string;
+  ENV?: string;
+  W7_TEAM_RBAC_V2_ENABLED?: string;
 }
+
+const LOCAL_TEST_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+function isLocalTestEnv(env: OrganizationEnv): boolean {
+  const normalized = typeof env.ENV === "string" ? env.ENV.trim().toLowerCase() : "";
+  return normalized.length > 0 && LOCAL_TEST_ENVS.has(normalized);
+}
+
+function isNoSuchTableError(error: unknown, tableName: string): boolean {
+  const message = storageText(error).toLowerCase();
+  return message.includes("no such table") && message.includes(tableName.toLowerCase());
+}
+
+export type OrganizationAuthorizeDecision =
+  | AuthorityDecision
+  | {
+      decision: "DENY";
+      reason: "RBAC_CHECK_FAILED" | "STORAGE_ERROR";
+      policy_version: number;
+    };
 
 export async function isRoomReadonly(
   env: OrganizationEnv,
@@ -226,7 +248,7 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     return true;
   }
 
-  async authorize(command: AuthorizeCommand): Promise<AuthorityDecision> {
+  async authorize(command: AuthorizeCommand): Promise<OrganizationAuthorizeDecision> {
     const boundary = this.boundary(command.orgId);
     if (boundary) {
       return boundary;
@@ -254,14 +276,30 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     if (
       actorType === "human" &&
       actorId !== snap.ownerHumanId &&
-      (this.env as unknown as { W7_TEAM_RBAC_V2_ENABLED?: string }).W7_TEAM_RBAC_V2_ENABLED === "1"
+      this.env.W7_TEAM_RBAC_V2_ENABLED === "1"
     ) {
-      const w7Row = await this.env.DB.prepare(
-        "SELECT role, room_scope_json FROM w7_org_role_bindings WHERE org_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
-      )
-        .bind(orgId, actorId)
-        .first<{ role: string; room_scope_json: string }>()
-        .catch(() => null);
+      let w7Row: { role: string; room_scope_json: string } | null;
+      try {
+        w7Row = await this.env.DB.prepare(
+          `SELECT role, room_scope_json
+           FROM w7_org_role_bindings
+           WHERE org_id = ? AND user_id = ? AND status = 'active'
+           ORDER BY updated_at DESC, id ASC
+           LIMIT 1`,
+        )
+          .bind(orgId, actorId)
+          .first<{ role: string; room_scope_json: string }>();
+      } catch (error) {
+        if (isLocalTestEnv(this.env) && isNoSuchTableError(error, "w7_org_role_bindings")) {
+          w7Row = null;
+        } else {
+          return {
+            decision: "DENY",
+            reason: "RBAC_CHECK_FAILED",
+            policy_version: snap.policyVersion,
+          };
+        }
+      }
       if (w7Row?.role === "billing") {
         return deny("NO_PERMISSION", snap.policyVersion);
       }
@@ -282,18 +320,40 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           targetRoomId = resourceId;
         }
         if (!targetRoomId && resourceType === "task" && resourceId) {
-          targetRoomId =
-            (await this.env.DB.prepare("SELECT room_id FROM tasks WHERE org_id=? AND id=?")
-              .bind(orgId, resourceId)
-              .first<string>("room_id")
-              .catch(() => null)) ?? null;
+          try {
+            targetRoomId =
+              (await this.env.DB.prepare("SELECT room_id FROM tasks WHERE org_id=? AND id=?")
+                .bind(orgId, resourceId)
+                .first<string>("room_id")) ?? null;
+          } catch (error) {
+            if (isLocalTestEnv(this.env) && isNoSuchTableError(error, "tasks")) {
+              targetRoomId = null;
+            } else {
+              return {
+                decision: "DENY",
+                reason: "RBAC_CHECK_FAILED",
+                policy_version: snap.policyVersion,
+              };
+            }
+          }
         }
         if (!targetRoomId && resourceType === "artifact" && resourceId) {
-          targetRoomId =
-            (await this.env.DB.prepare("SELECT room_id FROM artifacts WHERE org_id=? AND id=?")
-              .bind(orgId, resourceId)
-              .first<string>("room_id")
-              .catch(() => null)) ?? null;
+          try {
+            targetRoomId =
+              (await this.env.DB.prepare("SELECT room_id FROM artifacts WHERE org_id=? AND id=?")
+                .bind(orgId, resourceId)
+                .first<string>("room_id")) ?? null;
+          } catch (error) {
+            if (isLocalTestEnv(this.env) && isNoSuchTableError(error, "artifacts")) {
+              targetRoomId = null;
+            } else {
+              return {
+                decision: "DENY",
+                reason: "RBAC_CHECK_FAILED",
+                policy_version: snap.policyVersion,
+              };
+            }
+          }
         }
         let roomScope: string[] = [];
         try {
@@ -1030,26 +1090,37 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         expiresAt: null as string | null,
       };
     }
-    const row = await this.env.DB.prepare(
-      `SELECT s.id, s.user_id, s.expires_at FROM human_sessions s
-       JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
-       LEFT JOIN human_identities i ON i.id = s.identity_id
-       WHERE s.org_id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-         AND (o.created_by_user_id = s.user_id OR EXISTS (
-           SELECT 1 FROM organization_human_memberships m
-           WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
-         ))
-         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
-         AND (s.oauth_identity_id IS NULL OR EXISTS (
-           SELECT 1 FROM oauth_workspace_links l
-           JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
-           WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
-             AND oi.user_id = s.user_id
-         ))`,
-    )
-      .bind(command.orgId, await sha256Hex(command.token), this.now())
-      .first<{ id: string; user_id: string; expires_at: string }>();
-    if (!row) {
+    let row: { id: string; user_id: string; expires_at: string; created_at: string } | null;
+    try {
+      row = await this.env.DB.prepare(
+        `SELECT s.id, s.user_id, s.expires_at, s.created_at FROM human_sessions s
+         JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+         LEFT JOIN human_identities i ON i.id = s.identity_id
+         WHERE s.org_id = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND (o.created_by_user_id = s.user_id OR EXISTS (
+             SELECT 1 FROM organization_human_memberships m
+             WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
+           ))
+           AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+           AND (s.oauth_identity_id IS NULL OR EXISTS (
+             SELECT 1 FROM oauth_workspace_links l
+             JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+             WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
+               AND oi.user_id = s.user_id
+           ))`,
+      )
+        .bind(command.orgId, await sha256Hex(command.token), this.now())
+        .first<{ id: string; user_id: string; expires_at: string; created_at: string }>();
+    } catch {
+      return {
+        decision: "DENY" as const,
+        reason: "STORAGE_ERROR",
+        userId: null,
+        sessionId: null,
+        expiresAt: null as string | null,
+      };
+    }
+    if (!row || this.isSessionSupersededByRevocation(row.user_id, row.id, row.created_at)) {
       return {
         decision: "DENY" as const,
         reason: "SESSION_INVALID",
@@ -1068,8 +1139,18 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
           .bind(row.user_id)
           .first<{ active: number }>();
         hasActiveTotp = Boolean(factor?.active);
-      } catch {
-        hasActiveTotp = false;
+      } catch (error) {
+        if (isLocalTestEnv(this.env) && isNoSuchTableError(error, "human_totp_factors")) {
+          hasActiveTotp = false;
+        } else {
+          return {
+            decision: "DENY" as const,
+            reason: "TOTP_CHECK_FAILED",
+            userId: null,
+            sessionId: null,
+            expiresAt: null as string | null,
+          };
+        }
       }
       if (hasActiveTotp) {
         const verifiedRow =
@@ -1120,6 +1201,83 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
       this.now(),
     );
     return { ok: true };
+  }
+
+  private getUserRevocation(
+    userId: string,
+  ): { revoked_before: string; exempt_session_id: string | null } | null {
+    return (
+      this.ctx.storage.sql
+        .exec<{ revoked_before: string; exempt_session_id: string | null }>(
+          `SELECT revoked_before, exempt_session_id
+           FROM user_session_revocations
+           WHERE user_id = ?
+           LIMIT 1`,
+          userId,
+        )
+        .toArray()[0] ?? null
+    );
+  }
+
+  private isSessionSupersededByRevocation(
+    userId: string,
+    sessionId: string,
+    createdAt: string,
+  ): boolean {
+    const revocation = this.getUserRevocation(userId);
+    if (!revocation) return false;
+    if (revocation.exempt_session_id && revocation.exempt_session_id === sessionId) {
+      return false;
+    }
+    return createdAt <= revocation.revoked_before;
+  }
+
+  // Revokes all other human sessions' TOTP verification state and bumps the per-user revocation timestamp.
+  async revokeOtherHumanSessions(command: {
+    orgId: string;
+    userId: string;
+    keepSessionId?: string | null;
+    revokedAt?: string;
+  }): Promise<{ ok: boolean; revokedBefore: string | null }> {
+    if (this.boundary(command.orgId) || !isId(command.userId, "usr")) {
+      return { ok: false, revokedBefore: null };
+    }
+    const requestedMs = command.revokedAt ? Date.parse(command.revokedAt) : Number.NaN;
+    const baseMs = Number.isFinite(requestedMs) ? requestedMs : Date.now();
+    const keepSessionId =
+      typeof command.keepSessionId === "string" && command.keepSessionId.trim().length > 0
+        ? command.keepSessionId.trim()
+        : null;
+    let effectiveIso = new Date(baseMs).toISOString();
+    this.ctx.storage.transactionSync(() => {
+      const existing = this.getUserRevocation(command.userId);
+      const prevMs = existing ? Date.parse(existing.revoked_before) : Number.NaN;
+      const nextMs = Number.isFinite(prevMs) && prevMs >= baseMs ? prevMs + 1 : baseMs;
+      effectiveIso = new Date(nextMs).toISOString();
+      if (keepSessionId) {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM totp_verified_sessions WHERE user_id = ? AND session_id != ?`,
+          command.userId,
+          keepSessionId,
+        );
+      } else {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM totp_verified_sessions WHERE user_id = ?`,
+          command.userId,
+        );
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO user_session_revocations (user_id, revoked_before, exempt_session_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           revoked_before = excluded.revoked_before,
+           exempt_session_id = excluded.exempt_session_id`,
+        command.userId,
+        effectiveIso,
+        keepSessionId,
+      );
+    });
+    return { ok: true, revokedBefore: effectiveIso };
   }
 
   async revokeHumanSession(command: ActorCommand & { sessionId: string }) {
@@ -1253,28 +1411,37 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         userId: null,
       };
     }
-    const row = await this.env.DB.prepare(
-      `SELECT s.user_id FROM human_sessions s
-       JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
-       LEFT JOIN human_identities i ON i.id = s.identity_id
-       WHERE s.org_id = ? AND s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-         AND (o.created_by_user_id = s.user_id OR EXISTS (
-           SELECT 1 FROM organization_human_memberships m
-           WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
-         ))
-         AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
-         AND (s.oauth_identity_id IS NULL OR EXISTS (
-           SELECT 1 FROM oauth_workspace_links l
-           JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
-           WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
-             AND oi.user_id = s.user_id
-         ))`,
-    )
-      .bind(command.orgId, command.sessionId, command.userId, this.now())
-      .first<{ user_id: string }>();
-    return row
-      ? { decision: "ALLOW" as const, reason: "ALLOWED", userId: row.user_id }
-      : { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null };
+    let row: { user_id: string; created_at: string } | null;
+    try {
+      row = await this.env.DB.prepare(
+        `SELECT s.user_id, s.created_at FROM human_sessions s
+         JOIN organizations o ON o.id = s.org_id AND o.status = 'active'
+         LEFT JOIN human_identities i ON i.id = s.identity_id
+         WHERE s.org_id = ? AND s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND (o.created_by_user_id = s.user_id OR EXISTS (
+             SELECT 1 FROM organization_human_memberships m
+             WHERE m.org_id = s.org_id AND m.user_id = s.user_id AND m.status = 'active'
+           ))
+           AND (s.identity_id IS NULL OR (i.status = 'active' AND i.user_id = s.user_id))
+           AND (s.oauth_identity_id IS NULL OR EXISTS (
+             SELECT 1 FROM oauth_workspace_links l
+             JOIN oauth_identities oi ON oi.id = l.oauth_identity_id
+             WHERE l.org_id = s.org_id AND l.oauth_identity_id = s.oauth_identity_id
+               AND oi.user_id = s.user_id
+           ))`,
+      )
+        .bind(command.orgId, command.sessionId, command.userId, this.now())
+        .first<{ user_id: string; created_at: string }>();
+    } catch {
+      return { decision: "DENY" as const, reason: "STORAGE_ERROR", userId: null };
+    }
+    if (
+      !row ||
+      this.isSessionSupersededByRevocation(row.user_id, command.sessionId, row.created_at)
+    ) {
+      return { decision: "DENY" as const, reason: "SESSION_INVALID", userId: null };
+    }
+    return { decision: "ALLOW" as const, reason: "ALLOWED", userId: row.user_id };
   }
 
   // Self description for the authenticated actor. Callers must pass the session actor.
@@ -1639,8 +1806,12 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
     }
     const token = `hum_${randomSecret()}`;
     const sessionId = createId("ses");
-    const createdAt = this.now();
-    const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+    const revocation = this.getUserRevocation(actor.actorId);
+    const nowMs = Date.now();
+    const revokedMs = revocation ? Date.parse(revocation.revoked_before) : Number.NaN;
+    const effectiveNowMs = Number.isFinite(revokedMs) && nowMs <= revokedMs ? revokedMs + 1 : nowMs;
+    const createdAt = new Date(effectiveNowMs).toISOString();
+    const expiresAt = new Date(effectiveNowMs + ttlSeconds * 1000).toISOString();
     await this.env.DB.batch([
       this.env.DB.prepare(
         `INSERT INTO human_sessions
@@ -2332,6 +2503,11 @@ export class OrganizationDO extends DurableObject<OrganizationEnv> {
         session_id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
         verified_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS user_session_revocations (
+        user_id TEXT PRIMARY KEY,
+        revoked_before TEXT NOT NULL,
+        exempt_session_id TEXT
       )`,
       `CREATE UNIQUE INDEX IF NOT EXISTS join_codes_hash ON join_codes (code_hash)`,
       `CREATE TABLE IF NOT EXISTS join_redemption_failures (

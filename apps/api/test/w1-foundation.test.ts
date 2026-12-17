@@ -1460,12 +1460,32 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     );
     expect(cookieRotateOk.status).toBe(201);
 
-    // Active TOTP blocks POST /orgs/:orgId/human-sessions/cookie without totp_code (401 TOTP_REQUIRED),
+    // Active TOTP enablement via cookieHeader1 revokes prior bearer session secSession;
+    // a freshly issued bearer session is blocked without totp_code (401 TOTP_REQUIRED),
     // blocks invalid/replayed code (401 TOTP_INVALID), and succeeds with current step totp_code and single-use recovery_code!
-    const cookieMissingTotp = await worker.fetch(
+    const revokedPriorBearer = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
         method: "POST",
         headers: { authorization: `Bearer ${secSession.token}` },
+      }),
+      onEnv,
+      ctx,
+    );
+    expect(revokedPriorBearer.status).toBe(401);
+    expect(((await revokedPriorBearer.json()) as { error?: { code?: string } }).error?.code).toBe(
+      "SESSION_INVALID",
+    );
+
+    const postTotpSession = await secStub.issueHumanSession({
+      orgId: secOrg.id,
+      actorType: "human",
+      actorId: secOrg.createdByUserId,
+      ttlSeconds: 3600,
+    });
+    const cookieMissingTotp = await worker.fetch(
+      new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${postTotpSession.token}` },
       }),
       onEnv,
       ctx,
@@ -1479,7 +1499,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${secSession.token}`,
+          authorization: `Bearer ${postTotpSession.token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ totp_code: stepMinusOneCode }),
@@ -1497,7 +1517,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${secSession.token}`,
+          authorization: `Bearer ${postTotpSession.token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ totp_code: currentStepCode }),
@@ -1511,7 +1531,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${secSession.token}`,
+          authorization: `Bearer ${postTotpSession.token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ recovery_code: setupData.recovery_codes[0] }),
@@ -1527,7 +1547,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${secSession.token}`,
+          authorization: `Bearer ${postTotpSession.token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ recovery_code: setupData.recovery_codes[0] }),
@@ -1537,7 +1557,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
     );
     expect(cookieRecoveryReuse.status).toBe(401);
 
-    // Logout without CSRF returns 403 AND sends Max-Age=0 clear-cookie headers so trapped clients clear cookies.
+    // Logout without CSRF returns 403 and preserves session cookies (prevents cross-site logout DoS).
     const trappedLogout = await worker.fetch(
       new Request(`https://placeholder-api.test/orgs/${secOrg.id}/human-sessions/cookie/logout`, {
         method: "POST",
@@ -1547,13 +1567,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ctx,
     );
     expect(trappedLogout.status).toBe(403);
-    const clearCookies = (
-      trappedLogout.headers.getSetCookie?.() ?? [trappedLogout.headers.get("set-cookie") ?? ""]
-    ).join("; ");
-    expect(clearCookies).toContain(
-      "__Host-kumiro_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
-    );
-    expect(clearCookies).toContain("__Host-kumiro_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0");
+    expect(trappedLogout.headers.getSetCookie?.() ?? []).toEqual([]);
 
     // Suspended org immediately denies cookie session even when membership row is active.
     await env.DB.prepare(`UPDATE organizations SET status = 'suspended' WHERE id = ?`)
@@ -1775,6 +1789,7 @@ describe("Wave W1 foundation (observability, rate-limit, immutable audit, privac
       ttlSeconds: 3600,
     });
     const onEnv = w1Env({
+      ENV: "test",
       W1_RATE_LIMIT_ENABLED: "0",
       TOTP_ENCRYPTION_KEY: "placeholder-w1-totp-encryption-key-32",
       AUDIT_CHAIN_KEY: "placeholder-w1-audit-chain-key-32",

@@ -148,7 +148,7 @@ describe("A2/H1 + A10 sign-in flow", () => {
     expect(cookies.some((c) => c.startsWith("oauth_tx=;") && c.includes("Max-Age=0"))).toBe(true);
     const pending = cookieValue(cookies, "oauth_pending")!;
     expect(pending).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    const jar = { cookie: `oauth_pending=${pending}` };
+    const jar = { cookie: `oauth_pending=${pending}`, origin: WEB };
 
     const list = await app.request("/oauth/github/workspaces", { headers: jar }, settings);
     expect(await list.json()).toMatchObject({
@@ -190,7 +190,11 @@ describe("A2/H1 + A10 sign-in flow", () => {
     // Second sign-in with the same identity: picks the existing workspace (no duplicate).
     const again = await signIn(424201, "new-user@example.invalid");
     const pending2 = cookieValue(again.headers.getSetCookie(), "oauth_pending")!;
-    const jar2 = { cookie: `oauth_pending=${pending2}`, "content-type": "application/json" };
+    const jar2 = {
+      cookie: `oauth_pending=${pending2}`,
+      origin: WEB,
+      "content-type": "application/json",
+    };
     const ws = (await (
       await app.request("/oauth/github/workspaces", { headers: jar2 }, settings)
     ).json()) as { workspaces: { id: string }[]; can_create: boolean };
@@ -234,7 +238,11 @@ describe("A2/H1 + A10 sign-in flow", () => {
       "/oauth/github/session",
       {
         method: "POST",
-        headers: { cookie: `oauth_pending=${pending}`, "content-type": "application/json" },
+        headers: {
+          cookie: `oauth_pending=${pending}`,
+          origin: WEB,
+          "content-type": "application/json",
+        },
         body: JSON.stringify({ workspace_id: org.id }),
       },
       settings,
@@ -254,7 +262,11 @@ describe("A2/H1 + A10 sign-in flow", () => {
     const back = await signIn(424204, "access-owner@example.invalid");
     expect(new URL(back.headers.get("location")!).searchParams.get("oauth")).toBe("link_required");
     const pending = cookieValue(back.headers.getSetCookie(), "oauth_pending")!;
-    const jar = { cookie: `oauth_pending=${pending}`, "content-type": "application/json" };
+    const jar = {
+      cookie: `oauth_pending=${pending}`,
+      origin: WEB,
+      "content-type": "application/json",
+    };
     expect(
       await (await app.request("/oauth/github/workspaces", { headers: jar }, settings)).json(),
     ).toMatchObject({ link_required: true });

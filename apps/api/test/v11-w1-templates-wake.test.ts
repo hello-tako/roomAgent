@@ -751,6 +751,7 @@ describe("V11 W1-C: Bot templates, quick-connect URLs/cookies, playbook assignme
         W1_SECURITY_HARDENING_ENABLED: "1",
         V11_KNOCK_PAIR_ENABLED: knockPair,
         ENV: "staging-kumiro",
+        WEB_ORIGIN: "https://console.example.test",
         WEBHOOK_ENCRYPTION_KEY: encKey,
         BILLING_ENABLED: "0",
         AGENT_DELIVERY: { send: async () => {} },
@@ -782,7 +783,11 @@ describe("V11 W1-C: Bot templates, quick-connect URLs/cookies, playbook assignme
 
     const putRes = await apiFetch(envOn, `/orgs/${org.id}/agents/${runner.id}/runner`, {
       method: "PUT",
-      headers: { cookie: cookieHeader, "x-csrf-token": csrfToken },
+      headers: {
+        cookie: cookieHeader,
+        "x-csrf-token": csrfToken,
+        origin: "https://console.example.test",
+      },
       json: {
         provider: "anthropic",
         model: "claude-3-5-haiku",

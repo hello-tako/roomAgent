@@ -1,10 +1,58 @@
 import { isId, sameSecret, sha256Hex } from "@ai-company/domain";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
+import { configuredOrigin } from "./http-guard";
 import {
   isDpopTaskTokenAuthorization,
   tryResolveDpopTaskTokenPrincipal,
   type DpopTaskTokenBinding,
 } from "./v10-protocol-mesh";
+
+const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+
+/**
+ * Returns true whenever ENV is unset, blank, or outside the explicit local/test allowlist.
+ * Only "local", "test", "development", and "vitest" are treated as non-deployed.
+ */
+export function isDeployedEnv(envValue: unknown): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return !LOCAL_DEV_ENVS.has(normalized);
+}
+
+function isExplicitDeployedEnv(envValue: unknown): boolean {
+  const normalized = typeof envValue === "string" ? envValue.trim().toLowerCase() : "";
+  return normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized);
+}
+
+/**
+ * Enforces Origin === WEB_ORIGIN (or matching Referer origin when Origin is absent) on
+ * cookie-authenticated mutations. Rejects absent Origin+Referer whenever WEB_ORIGIN is configured
+ * or an explicit deployed ENV is set.
+ */
+export function verifyCookieMutationOrigin(
+  env: Env,
+  headers: { origin?: string | null; referer?: string | null },
+): boolean {
+  const webOrigin = configuredOrigin(env);
+  const rawOrigin = typeof headers.origin === "string" ? headers.origin.trim() : "";
+  if (rawOrigin.length > 0) {
+    return webOrigin !== null && rawOrigin === webOrigin;
+  }
+  const rawReferer = typeof headers.referer === "string" ? headers.referer.trim() : "";
+  if (rawReferer.length > 0) {
+    if (webOrigin === null) {
+      return false;
+    }
+    try {
+      return new URL(rawReferer).origin === webOrigin;
+    } catch {
+      return false;
+    }
+  }
+  if (webOrigin !== null) {
+    return false;
+  }
+  return !isExplicitDeployedEnv((env as unknown as { ENV?: unknown }).ENV);
+}
 
 export const COOKIE_SESSION_NAME = "__Host-kumiro_session";
 export const CSRF_COOKIE_NAME = "__Host-kumiro_csrf";
@@ -63,6 +111,8 @@ export interface HttpCookieContext {
   cookieHeader?: string;
   method?: string;
   csrfHeader?: string;
+  origin?: string;
+  referer?: string;
   allowTotpPending?: boolean;
   request?: Request;
   roomId?: string;
@@ -154,6 +204,19 @@ async function resolveHumanCookieSessionInternal(
 
   const method = (cookieCtx?.method ?? "GET").toUpperCase();
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    const req = cookieCtx?.request;
+    const originHeader = cookieCtx?.origin ?? req?.headers.get("origin");
+    const refererHeader = cookieCtx?.referer ?? req?.headers.get("referer");
+    if (!verifyCookieMutationOrigin(env, { origin: originHeader, referer: refererHeader })) {
+      return {
+        decision: "DENY",
+        reason: "CSRF_INVALID",
+        actorType: null,
+        actorId: null,
+        tokenRecordId: row.session_id,
+        verifiedOrgId: row.org_id,
+      };
+    }
     if (!verifyDoubleSubmitCsrf(cookieCtx?.cookieHeader, cookieCtx?.csrfHeader)) {
       return {
         decision: "DENY",
@@ -327,6 +390,8 @@ export async function resolveHttpPrincipalDetails(
             cookieCtx.headers.get("x-csrf-token") ??
             cookieCtx.headers.get("x-kumiro-csrf") ??
             undefined,
+          origin: cookieCtx.headers.get("origin") ?? undefined,
+          referer: cookieCtx.headers.get("referer") ?? undefined,
           request: cookieCtx,
         }
       : cookieCtx
@@ -339,6 +404,9 @@ export async function resolveHttpPrincipalDetails(
               req?.headers.get("x-csrf-token") ??
               req?.headers.get("x-kumiro-csrf") ??
               undefined,
+            origin: cookieCtx.origin ?? req?.headers.get("origin") ?? undefined,
+            referer: cookieCtx.referer ?? req?.headers.get("referer") ?? undefined,
+            request: cookieCtx.request ?? req,
           }
         : req
           ? {
@@ -346,6 +414,8 @@ export async function resolveHttpPrincipalDetails(
               method: req.method,
               csrfHeader:
                 req.headers.get("x-csrf-token") ?? req.headers.get("x-kumiro-csrf") ?? undefined,
+              origin: req.headers.get("origin") ?? undefined,
+              referer: req.headers.get("referer") ?? undefined,
               request: req,
             }
           : undefined;
@@ -358,7 +428,7 @@ export async function resolveHttpPrincipalDetails(
   const expectedOrgKey = orgId || "*";
   const credKey = token
     ? `b:${token}`
-    : `c:${normalizedCtx?.cookieHeader ?? ""}|x:${normalizedCtx?.csrfHeader ?? ""}|m:${method}`;
+    : `c:${normalizedCtx?.cookieHeader ?? ""}|x:${normalizedCtx?.csrfHeader ?? ""}|o:${normalizedCtx?.origin ?? ""}|r:${normalizedCtx?.referer ?? ""}|m:${method}`;
   const baseCacheKey = isRuntimeEmployeeBearer
     ? `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}:emp:${employeeId ?? ""}:${scope || "*"}:${credKey}`
     : `${expectedOrgKey}:${requireCsrfForCookie ? 1 : 0}${allowTotpPending ? ":totp1" : ""}:${credKey}`;

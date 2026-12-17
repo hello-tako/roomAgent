@@ -28,6 +28,7 @@ const otpEnv = {
   ...env,
   DB: env.DB,
   ORGANIZATION: env.ORGANIZATION,
+  ENV: "test",
   EMAIL_OTP_ENABLED: "1",
   EMAIL_OTP_HMAC_SECRET: "placeholder-wave6-hmac-secret-0123456789abcdef",
 };
