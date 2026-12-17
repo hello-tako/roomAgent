@@ -493,6 +493,9 @@ function isCopyModule(rel) {
     rel === "apps/web/src/landing/w8/w8-copy.ts" ||
     rel === "apps/web/src/console/room/room-i18n.ts" ||
     rel === "apps/web/src/console/agents/agent-catalog.ts" ||
+    rel === "apps/web/src/console/agents/drawer-copy.ts" ||
+    rel === "apps/web/src/console/tasks-agents-copy.ts" ||
+    rel === "apps/web/src/console/overview-copy.ts" ||
     rel === "apps/web/src/console/OmniBarSearch.ts" ||
     rel === "apps/web/src/landing/seo.ts"
   );

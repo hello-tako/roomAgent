@@ -1056,11 +1056,11 @@ export async function executeHostedRunnerJob(
     const threadRows = await env.DB.prepare(
       `SELECT id, author_type, author_id, body
        FROM w3_thread_messages
-       WHERE org_id = ? AND thread_id = ?
+       WHERE org_id = ? AND room_id = ? AND thread_id = ?
        ORDER BY created_at DESC, rowid DESC
        LIMIT 12`,
     )
-      .bind(job.org_id, threadId)
+      .bind(job.org_id, job.room_id, threadId)
       .all<{ id: string; author_type: string; author_id: string; body: string }>()
       .catch(() => ({
         results: [] as Array<{ id: string; author_type: string; author_id: string; body: string }>,

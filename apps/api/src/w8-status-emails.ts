@@ -1517,6 +1517,7 @@ export async function sweepPlanHistoryRetention(
          UNION
          SELECT DISTINCT org_id, room_id FROM room_message_reactions
        ) u
+       ORDER BY RANDOM()
        LIMIT 50`,
     )
       .bind(nowIso, teamDays, nowIso, proDays, freeDays)
@@ -1565,7 +1566,7 @@ export async function sweepPlanHistoryRetention(
           `DELETE FROM room_message_reactions
            WHERE rowid IN (
              SELECT rowid FROM room_message_reactions
-             WHERE org_id = ? AND room_id = ? AND CAST(seq AS INTEGER) < ?
+             WHERE org_id = ? AND room_id = ? AND seq < ?
              LIMIT ?
            )`,
         )

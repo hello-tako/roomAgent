@@ -10,7 +10,8 @@ import { formatFileSize, isFountainName, type NormalizedMemoryNote } from "./roo
 function safeShareHref(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  return /^\/(?!\/)/.test(trimmed) || isSafeHttpUrl(trimmed) ? trimmed : null;
+  if (trimmed.includes("\\")) return null;
+  return /^\/(?![/\\])/.test(trimmed) || isSafeHttpUrl(trimmed) ? trimmed : null;
 }
 
 export function StageDocsTab({

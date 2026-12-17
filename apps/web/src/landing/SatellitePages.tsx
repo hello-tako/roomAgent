@@ -48,6 +48,7 @@ import { useSafeTheme } from "../shared/theme";
 import { Badge, navigateWithTransition } from "../shared/ui";
 import { LegalMarkdown } from "./legal-markdown";
 import { PricingCards } from "./PricingCards";
+import { usePricingPrivate } from "./pricing-probe";
 
 /** Reviewed legal texts (docs/legal) are the single source for these pages. */
 const LEGAL_SOURCES = {
@@ -805,60 +806,12 @@ export function PricingPage() {
   const [yearly, setYearly] = useState(true);
   const [teamSeats, setTeamSeats] = useState(() => PLANS.team.minSeats);
   const [salesOpen, setSalesOpen] = useState(false);
-  const [pricingPrivate, setPricingPrivate] = useState(false);
+  const pricingPrivate = usePricingPrivate();
 
   useEffect(() => {
     const refParam = new URLSearchParams(location.search).get("ref");
     if (refParam) rememberReferralCode(refParam);
   }, [location.search]);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof fetch !== "function") {
-      return;
-    }
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    let active = true;
-    void fetch(`${BRAND_URLS.API_URL}/billing/plans`, {
-      method: "GET",
-      signal: controller?.signal,
-    })
-      .then(async (res) => {
-        type PlansProbeResponse = {
-          pricing_public?: unknown;
-          code?: unknown;
-          error?: { code?: unknown } | string;
-        };
-        let data: PlansProbeResponse | null = null;
-        try {
-          data = (await res.json()) as PlansProbeResponse;
-        } catch {
-          // Ignore non-JSON bodies; status check still applies.
-        }
-        if (!active) return;
-        const errCode =
-          typeof data?.error === "object" &&
-          data.error !== null &&
-          typeof data.error.code === "string"
-            ? data.error.code
-            : typeof data?.code === "string"
-              ? data.code
-              : null;
-        const isPrivate =
-          data?.pricing_public === false ||
-          ((res.status === 404 || res.status === 403) &&
-            (errCode === "PRICING_PRIVATE" || errCode === "FEATURE_DISABLED"));
-        if (isPrivate) {
-          setPricingPrivate(true);
-        }
-      })
-      .catch(() => {
-        // Keep canonical PLANS visible on offline/CORS failures.
-      });
-    return () => {
-      active = false;
-      controller?.abort();
-    };
-  }, []);
 
   const signupOpen = isSignupEnabled();
   const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
@@ -1386,41 +1339,43 @@ export function PricingPage() {
           </p>
 
           {/* Monthly / Yearly Segmented Pill */}
-          <div className="mt-4 inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1 shadow-[var(--k-shadow-xs)]">
-            <button
-              type="button"
-              aria-pressed={!yearly}
-              onClick={() => setYearly(false)}
-              className={`k-btn-compact min-h-[36px] rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors sm:px-5 ${
-                !yearly
-                  ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
-                  : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
-              }`}
-            >
-              {t.pricing.monthly}
-            </button>
-            <button
-              type="button"
-              aria-pressed={yearly}
-              onClick={() => setYearly(true)}
-              className={`k-btn-compact inline-flex min-h-[36px] items-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors sm:px-5 ${
-                yearly
-                  ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
-                  : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
-              }`}
-            >
-              <span>{t.pricing.yearly}</span>
-              <span
-                className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
-                  yearly
-                    ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]"
-                    : "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+          {!pricingPrivate && (
+            <div className="mt-4 inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1 shadow-[var(--k-shadow-xs)]">
+              <button
+                type="button"
+                aria-pressed={!yearly}
+                onClick={() => setYearly(false)}
+                className={`k-btn-compact min-h-[36px] rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors sm:px-5 ${
+                  !yearly
+                    ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
+                    : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
                 }`}
               >
-                {t.pricing.saveBadge}
-              </span>
-            </button>
-          </div>
+                {t.pricing.monthly}
+              </button>
+              <button
+                type="button"
+                aria-pressed={yearly}
+                onClick={() => setYearly(true)}
+                className={`k-btn-compact inline-flex min-h-[36px] items-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors sm:px-5 ${
+                  yearly
+                    ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
+                    : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
+                }`}
+              >
+                <span>{t.pricing.yearly}</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
+                    yearly
+                      ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]"
+                      : "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                  }`}
+                >
+                  {t.pricing.saveBadge}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       </section>
 

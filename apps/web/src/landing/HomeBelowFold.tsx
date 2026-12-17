@@ -22,6 +22,7 @@ import {
 } from "../shared/kumiro-icons";
 import { navigateWithTransition } from "../shared/ui";
 import { PricingCards } from "./PricingCards";
+import { usePricingPrivate } from "./pricing-probe";
 
 const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
 type Loc = readonly [en: string, vi: string, ja: string];
@@ -216,6 +217,9 @@ const COPY = {
     pTit: "Simple plans for personal and team rooms",
     pSub: `Personal assistants and coding agents on one plan. Paid plans include a ${DONE_TRIAL}-day trial and 100% ${DONE_REFUND}-day refund.`,
     cmp: "Compare full plan limits",
+    privTitle: "Pricing is available by invitation",
+    privBody: "Public self-serve plans are currently paused. Contact our team for access details.",
+    privCta: "Contact sales",
   },
   vi: {
     cEye: "KẾT NỐI",
@@ -229,6 +233,9 @@ const COPY = {
     pTit: "Bảng giá gọn nhẹ cho phòng cá nhân và nhóm",
     pSub: `Trợ lý cá nhân và agent lập trình chung một gói. Gói trả phí có ${DONE_TRIAL} ngày dùng thử và hoàn tiền 100% trong ${DONE_REFUND} ngày.`,
     cmp: "Xem bảng so sánh đầy đủ",
+    privTitle: "Bảng giá hiện mở theo lời mời",
+    privBody: "Gói tự đăng ký công khai đang tạm đóng. Liên hệ đội ngũ để nhận thông tin truy cập.",
+    privCta: "Liên hệ kinh doanh",
   },
   ja: {
     cEye: "接続方法",
@@ -242,6 +249,10 @@ const COPY = {
     pTit: "個人からチームまでシンプルな料金",
     pSub: `パーソナルAIもコーディングエージェントも同じプラン。有料プランは${DONE_TRIAL}日間トライアル・${DONE_REFUND}日間返金保証付き。`,
     cmp: "全プラン比較を見る",
+    privTitle: "料金プランは招待制でご案内しています",
+    privBody:
+      "現在、一般向けのセルフサーブ料金は一時停止中です。詳細は担当チームまでお問い合わせください。",
+    privCta: "営業に問い合わせる",
   },
 } as const;
 
@@ -302,6 +313,7 @@ export default function HomeBelowFold() {
   const location = useLocation();
   const [yearly, setYearly] = useState(true);
   const [teamSeats, setTeamSeats] = useState(() => PLANS.team.minSeats);
+  const pricingPrivate = usePricingPrivate();
 
   useEffect(() => {
     const refParam = new URLSearchParams(location.search).get("ref");
@@ -419,58 +431,88 @@ export default function HomeBelowFold() {
             <p className="mt-2 max-w-2xl text-[14.5px] leading-relaxed text-[var(--k-text-secondary)]">
               {cp.pSub}
             </p>
-            <div className="mt-5 inline-flex items-center gap-1 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1 shadow-[var(--k-shadow-xs)]">
-              <button
-                type="button"
-                aria-pressed={!yearly}
-                onClick={() => setYearly(false)}
-                className={`k-btn-compact rounded-xl px-4 py-1.5 text-[13px] font-semibold transition-colors ${!yearly ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]" : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"}`}
-              >
-                {t.pricing.monthly}
-              </button>
-              <button
-                type="button"
-                aria-pressed={yearly}
-                onClick={() => setYearly(true)}
-                className={`k-btn-compact inline-flex items-center gap-2 rounded-xl px-4 py-1.5 text-[13px] font-semibold transition-colors ${yearly ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]" : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"}`}
-              >
-                {t.pricing.yearly}
-                <span
-                  className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] ${yearly ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]" : "bg-[var(--k-active)] text-[var(--k-accent)]"}`}
+            {!pricingPrivate && (
+              <div className="mt-5 inline-flex items-center gap-1 rounded-2xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1 shadow-[var(--k-shadow-xs)]">
+                <button
+                  type="button"
+                  aria-pressed={!yearly}
+                  onClick={() => setYearly(false)}
+                  className={`k-btn-compact rounded-xl px-4 py-1.5 text-[13px] font-semibold transition-colors ${!yearly ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]" : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"}`}
                 >
-                  {t.pricing.saveBadge}
-                </span>
-              </button>
-            </div>
+                  {t.pricing.monthly}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={yearly}
+                  onClick={() => setYearly(true)}
+                  className={`k-btn-compact inline-flex items-center gap-2 rounded-xl px-4 py-1.5 text-[13px] font-semibold transition-colors ${yearly ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]" : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"}`}
+                >
+                  {t.pricing.yearly}
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] ${yearly ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]" : "bg-[var(--k-active)] text-[var(--k-accent)]"}`}
+                  >
+                    {t.pricing.saveBadge}
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
 
-          <div role="status" className="sr-only">
-            {yearly
-              ? `${t.pricing.yearly}: Pro ${formatUsd(PLANS.pro.yearlyPriceUsd)}${t.pricing.perYear}, Team ${formatUsd(PLANS.team.yearlyPriceUsd)}${t.pricing.perSeatYear}`
-              : `${t.pricing.monthly}: Pro ${formatUsd(PLANS.pro.monthlyPriceUsd)}${t.pricing.perMonth}, Team ${formatUsd(PLANS.team.monthlyPriceUsd)}${t.pricing.perSeatMonth}`}
-          </div>
-
-          <PricingCards
-            variant="compact"
-            yearly={yearly}
-            teamSeats={teamSeats}
-            onTeamSeatsChange={setTeamSeats}
-            signupOpen={signupOpen}
-            buildHref={authHref}
-            onSelect={go}
-          />
-
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[12.5px] text-[var(--k-text-muted)]">
-            <span>{t.pricing.dodoNote}</span>
-            <Link
-              to="/pricing"
-              data-testid="home-pricing-full-link"
-              className="inline-flex items-center gap-1 font-semibold text-[var(--k-accent)] hover:underline"
+          {pricingPrivate ? (
+            <div
+              role="status"
+              data-testid="home-pricing-private-notice"
+              className="k-specular-card mx-auto mt-6 flex max-w-2xl flex-col items-center gap-3 rounded-[20px] px-6 py-8 text-center"
             >
-              <span>{cp.cmp}</span>
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </Link>
-          </div>
+              <span
+                aria-hidden="true"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+              >
+                <Mail className="h-4 w-4" />
+              </span>
+              <h3 className="text-[17px] font-semibold text-[var(--k-text)]">{cp.privTitle}</h3>
+              <p className="text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                {cp.privBody}
+              </p>
+              <Link
+                to="/pricing"
+                className="k-btn-primary mt-1 inline-flex items-center gap-1.5 px-5 py-2.5 text-[13px]"
+              >
+                <span>{cp.privCta}</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+          ) : (
+            <>
+              <div role="status" className="sr-only">
+                {yearly
+                  ? `${t.pricing.yearly}: Pro ${formatUsd(PLANS.pro.yearlyPriceUsd)}${t.pricing.perYear}, Team ${formatUsd(PLANS.team.yearlyPriceUsd)}${t.pricing.perSeatYear}`
+                  : `${t.pricing.monthly}: Pro ${formatUsd(PLANS.pro.monthlyPriceUsd)}${t.pricing.perMonth}, Team ${formatUsd(PLANS.team.monthlyPriceUsd)}${t.pricing.perSeatMonth}`}
+              </div>
+
+              <PricingCards
+                variant="compact"
+                yearly={yearly}
+                teamSeats={teamSeats}
+                onTeamSeatsChange={setTeamSeats}
+                signupOpen={signupOpen}
+                buildHref={authHref}
+                onSelect={go}
+              />
+
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[12.5px] text-[var(--k-text-muted)]">
+                <span>{t.pricing.dodoNote}</span>
+                <Link
+                  to="/pricing"
+                  data-testid="home-pricing-full-link"
+                  className="inline-flex items-center gap-1 font-semibold text-[var(--k-accent)] hover:underline"
+                >
+                  <span>{cp.cmp}</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+            </>
+          )}
         </div>
       </section>
 

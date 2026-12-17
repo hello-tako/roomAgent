@@ -205,6 +205,7 @@ export function RoomThreadPanel({
           root_event_seq: rootEvent.seq > 0 ? rootEvent.seq : null,
           body,
         });
+        activeThreadIdRef.current = created.id;
         setThread(created);
         setMessages(created.messages ?? []);
         onThreadUpdated(created);

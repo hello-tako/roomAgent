@@ -350,7 +350,6 @@ export function RoomComposer({
       },
     });
     if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
-    if (controller.signal.aborted || result.aborted) return;
     if (result.ok) {
       for (const att of snapshot) {
         if (att.previewUrl) {
@@ -363,6 +362,8 @@ export function RoomComposer({
       setAttachments([]);
       setFileError(null);
       textareaRef.current?.focus?.();
+    } else if (controller.signal.aborted || result.aborted) {
+      return;
     } else if (result.error) {
       setFileError(result.error);
     }
@@ -544,7 +545,7 @@ export function RoomComposer({
           <ComposerToolbar
             isPaused={isPaused}
             sending={sending}
-            canCancelUpload={sending && attachments.length > 0}
+            canCancelUpload={sending && attachments.some((a) => !a.uploadedReference)}
             canSend={Boolean(draft.trim() || attachments.length > 0)}
             mentionOpen={mentionMatches.length > 0}
             broadcastCount={broadcastCount}
