@@ -109,7 +109,7 @@ function FeatureDisabledBanner({ moduleLabel }: { moduleLabel: string }) {
       <div className="min-w-0">
         <div className="font-medium text-[var(--k-text)]">{moduleLabel}</div>
         <p className="mt-0.5 mb-0 text-[13px] text-[var(--k-text-muted)]">
-          This W2 runtime module is disabled by workspace feature flags.
+          This runtime module is disabled by workspace feature flags.
         </p>
       </div>
     </div>
@@ -967,7 +967,7 @@ export function W2RuntimePage({ initialTab = "directory" }: { initialTab?: W2Tab
       {/* Tab Navigation */}
       <div
         role="tablist"
-        aria-label="W2 runtime modules"
+        aria-label="Runtime modules"
         className="flex flex-wrap gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
       >
         {TAB_OPTIONS.map((tab) => {

@@ -397,13 +397,28 @@ export async function postRoomMessage(orgId: string, roomId: string, body: strin
   return { event: normalizeRoomEvent(res.event, roomId), duplicate: res.duplicate };
 }
 
-export async function listRoomEvents(orgId: string, roomId: string, afterSeq: number) {
-  const res = await requestJson<{ head_seq: number; events: RawRoomEvent[] }>(
-    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/events?after=${afterSeq}`,
+export async function listRoomEvents(
+  orgId: string,
+  roomId: string,
+  afterSeq: number,
+  options?: { before?: number; limit?: number },
+): Promise<{ head_seq: number; events: RoomEvent[]; has_more: boolean }> {
+  const params = new URLSearchParams();
+  if (options?.before !== undefined) {
+    params.set("before", String(options.before));
+    if (options.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+  } else {
+    params.set("after", String(afterSeq));
+  }
+  const res = await requestJson<{ head_seq: number; events: RawRoomEvent[]; has_more?: boolean }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/events?${params.toString()}`,
   );
   return {
     head_seq: res.head_seq,
     events: (res.events ?? []).map((e) => normalizeRoomEvent(e, roomId)),
+    has_more: Boolean(res.has_more),
   };
 }
 
@@ -1724,16 +1739,78 @@ export async function deleteWorkspace(orgId: string): Promise<void> {
   throw new FeatureUnavailableError("Contact support to delete a workspace.");
 }
 
-/** Task details for the PR and approval views (one request per task, at most 50). */
+interface HydratedTaskListItem extends TaskListItem {
+  objective?: string;
+  creator_type?: string;
+  creator_id?: string;
+  completion_policy?: string;
+  human_review_required?: number;
+  created_at?: string;
+  work_kind?: "coding" | "media" | "support";
+  typed_handoff_required?: boolean;
+  artifact_expectation?: "reviewed_code" | "approved_media_file" | "support_draft_only";
+  artifact_handoff?: TaskDetailResponse["task"]["artifact_handoff"];
+  artifacts?: TaskDetailResponse["artifacts"];
+  approvals?: TaskDetailResponse["approvals"];
+  reviews?: TaskDetailResponse["reviews"];
+  dependencies?: string[];
+}
+
+function toTaskDetailResponse(item: HydratedTaskListItem): TaskDetailResponse {
+  return {
+    task: {
+      id: item.id,
+      title: item.title,
+      objective: item.objective ?? "",
+      state: item.state,
+      creator_type: item.creator_type ?? "",
+      creator_id: item.creator_id ?? "",
+      assignee_id: item.assignee_id ?? null,
+      room_id: item.room_id ?? null,
+      completion_policy: item.completion_policy ?? "",
+      handoff_count: item.handoff_count ?? 0,
+      human_review_required: item.human_review_required ?? 0,
+      pause_reason: item.pause_reason ?? null,
+      created_at: item.created_at ?? item.updated_at ?? "",
+      updated_at: item.updated_at ?? "",
+      ...(item.work_kind !== undefined ? { work_kind: item.work_kind } : {}),
+      ...(item.typed_handoff_required !== undefined
+        ? { typed_handoff_required: item.typed_handoff_required }
+        : {}),
+      ...(item.artifact_expectation !== undefined
+        ? { artifact_expectation: item.artifact_expectation }
+        : {}),
+      ...(item.artifact_handoff !== undefined ? { artifact_handoff: item.artifact_handoff } : {}),
+    },
+    dependencies: Array.isArray(item.dependencies) ? item.dependencies : [],
+    artifacts: item.artifacts ?? [],
+    reviews: Array.isArray(item.reviews) ? item.reviews : [],
+    approvals: Array.isArray(item.approvals) ? item.approvals : [],
+  };
+}
+
+/** Task details for the PR and approval views (single batched request, at most 50). */
 export async function listAllTaskDetails(orgId: string): Promise<TaskDetailResponse[]> {
-  const list = await listTasks(orgId);
-  const details = await Promise.all(list.items.map((t) => getTask(orgId, t.id).catch(() => null)));
+  const list = await requestJson<{ items: HydratedTaskListItem[]; next_cursor: string | null }>(
+    `/orgs/${encodeURIComponent(orgId)}/tasks?limit=50&include=artifacts,approvals,details`,
+  );
+  const items = Array.isArray(list.items) ? list.items : [];
+  if (items.every((item) => item.artifacts !== undefined)) {
+    return items.map(toTaskDetailResponse);
+  }
+  const details = await Promise.all(
+    items.map((item) =>
+      item.artifacts !== undefined
+        ? Promise.resolve(toTaskDetailResponse(item))
+        : getTask(orgId, item.id).catch(() => null),
+    ),
+  );
   return details.filter((d): d is TaskDetailResponse => d !== null);
 }
 
 /* ---------- Room events ---------- */
 
-interface RawRoomEvent {
+export interface RawRoomEvent {
   v?: number;
   type: string;
   event_id: string;

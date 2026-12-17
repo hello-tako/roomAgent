@@ -694,9 +694,9 @@ export function W5IntegrationsPage() {
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <div className="font-medium text-[var(--k-text)]">W5 Integrations Disabled</div>
+            <div className="font-medium text-[var(--k-text)]">Integrations Disabled</div>
             <p className="mt-0.5 mb-0 text-[13px] text-[var(--k-text-muted)]">
-              Enable W5 integration feature flags to activate room connectors and public webhooks.
+              Enable integration feature flags to activate room connectors and public webhooks.
             </p>
           </div>
         </div>
@@ -981,7 +981,7 @@ export function W5IntegrationsPage() {
                       minLength={chatOutboundCredential.trim().length > 0 ? 8 : undefined}
                       value={chatOutboundCredential}
                       onChange={(e) => setChatOutboundCredential(e.target.value)}
-                      placeholder="placeholder-outbound-bot-token"
+                      placeholder="Enter bot token"
                       className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
@@ -1223,7 +1223,7 @@ export function W5IntegrationsPage() {
                       minLength={toolSecret.trim().length > 0 ? 8 : undefined}
                       value={toolSecret}
                       onChange={(e) => setToolSecret(e.target.value)}
-                      placeholder="placeholder-tool-secret"
+                      placeholder="Enter connector secret"
                       className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                     />
                   </div>
@@ -1467,7 +1467,7 @@ export function W5IntegrationsPage() {
                     minLength={webhookSecret.trim().length > 0 ? 16 : undefined}
                     value={webhookSecret}
                     onChange={(e) => setWebhookSecret(e.target.value)}
-                    placeholder="placeholder-webhook-secret"
+                    placeholder="Enter signing secret"
                     className="min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-accent)] focus:bg-[var(--k-surface)]"
                   />
                 </div>

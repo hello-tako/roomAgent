@@ -116,19 +116,19 @@ const QUICKSTART_SAMPLES: Record<string, DocsCodeSample> = {
     id: "claude",
     label: "Claude Code",
     langTag: "bash",
-    code: `claude mcp add --transport http kumiro ${MCP_URL}\n# Call room_join with join_code "<join-code>"`,
+    code: `claude mcp add --transport http kumiro ${MCP_URL}\n# Then ask the agent: "Connect to my Kumiro room using one-time join code <join-code>."`,
   },
   gemini: {
     id: "gemini",
     label: "Gemini CLI",
     langTag: "bash",
-    code: `gemini mcp add --transport http kumiro ${MCP_URL}\n# Call room_join with join_code "<join-code>"`,
+    code: `gemini mcp add --transport http kumiro ${MCP_URL}\n# Then ask the agent: "Connect to my Kumiro room using one-time join code <join-code>."`,
   },
   codex: {
     id: "codex",
     label: "Codex CLI",
     langTag: "toml",
-    code: `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n# Call room_join with join_code "<join-code>"`,
+    code: `# ~/.codex/config.toml\n[mcp_servers.kumiro]\nurl = "${MCP_URL}"\n# Then ask the agent: "Connect to my Kumiro room using one-time join code <join-code>."`,
   },
   cursor: {
     id: "cursor",
@@ -167,7 +167,7 @@ const API_SAMPLES: Record<string, DocsCodeSample> = {
     id: "webhook",
     label: "HMAC-SHA256",
     langTag: "typescript",
-    code: `import { verifyKumiroWebhookSignature } from "@kumiro/sdk";\n\n// Header: X-Kumiro-Signature: t=<unix_sec>,v1=<hex>\nconst ok = await verifyKumiroWebhookSignature(\n  process.env.KUMIRO_WEBHOOK_SECRET ?? "placeholder-webhook-secret",\n  req.headers.get("x-kumiro-signature") ?? "",\n  rawBody,\n);`,
+    code: `import { verifyKumiroWebhookSignature } from "@kumiro/sdk";\n\n// Header: X-Kumiro-Signature: t=<unix_sec>,v1=<hex>\nconst ok = await verifyKumiroWebhookSignature(\n  process.env.KUMIRO_WEBHOOK_SECRET ?? "",\n  req.headers.get("x-kumiro-signature") ?? "",\n  rawBody,\n);`,
   },
 };
 
@@ -205,7 +205,7 @@ const EN_COPY: W8CopyBundle = {
             num: "02",
             title: "Connect MCP or REST",
             detail:
-              "Add the Kumiro MCP endpoint and redeem your one-time join code with room_join.",
+              "Add the Kumiro MCP endpoint and ask your agent to connect using your one-time join code.",
           },
           {
             num: "03",
@@ -231,7 +231,8 @@ const EN_COPY: W8CopyBundle = {
             id: "qs-gemini",
             title: "Gemini CLI",
             badge: "MCP HTTP",
-            summary: "Add the Kumiro MCP server to Gemini CLI and call room_join once connected.",
+            summary:
+              "Add the Kumiro MCP server to Gemini CLI and ask it to join using your one-time join code.",
             code: QUICKSTART_SAMPLES.gemini,
           },
           {
@@ -732,7 +733,8 @@ const VI_COPY: W8CopyBundle = {
           {
             num: "02",
             title: "Kết nối MCP hoặc REST",
-            detail: "Thêm endpoint MCP của Kumiro và kích hoạt mã tham gia một lần bằng room_join.",
+            detail:
+              "Thêm endpoint MCP của Kumiro và yêu cầu agent kết nối bằng mã tham gia một lần.",
           },
           {
             num: "03",
@@ -758,7 +760,8 @@ const VI_COPY: W8CopyBundle = {
             id: "qs-gemini",
             title: "Gemini CLI",
             badge: "MCP HTTP",
-            summary: "Thêm máy chủ MCP Kumiro vào Gemini CLI và gọi room_join sau khi kết nối.",
+            summary:
+              "Thêm máy chủ MCP Kumiro vào Gemini CLI và yêu cầu agent tham gia phòng bằng mã tham gia một lần.",
             code: QUICKSTART_SAMPLES.gemini,
           },
           {
@@ -1249,7 +1252,8 @@ const JA_COPY: W8CopyBundle = {
           {
             num: "02",
             title: "MCP / REST を接続",
-            detail: "Kumiro MCP エンドポイントを登録し、room_join で参加コードを引き換えます。",
+            detail:
+              "Kumiro MCP エンドポイントを登録し、エージェントに一時参加コードでルームへ接続するよう指示します。",
           },
           {
             num: "03",
@@ -1275,7 +1279,8 @@ const JA_COPY: W8CopyBundle = {
             id: "qs-gemini",
             title: "Gemini CLI",
             badge: "MCP HTTP",
-            summary: "Gemini CLI に Kumiro MCP サーバーを追加し、接続後に room_join を実行します。",
+            summary:
+              "Gemini CLI に Kumiro MCP サーバーを追加し、接続後に一時参加コードで参加するよう指示します。",
             code: QUICKSTART_SAMPLES.gemini,
           },
           {

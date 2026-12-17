@@ -169,7 +169,12 @@ function patchEnv(reducedMotion = true) {
 function getMobileHubLinks(container: Host): Array<{ href: string; label: string }> {
   const nav = container
     .all()
-    .find((n) => n.tagName === "nav" && n.attributes["aria-label"] === "Mobile hub navigation");
+    .find(
+      (n) =>
+        n.tagName === "nav" &&
+        (n.attributes["data-testid"] === "mobile-bottom-nav" ||
+          n.attributes["aria-label"] === "Mobile hub navigation"),
+    );
   expect(nav, "missing mobile hub navigation").toBeDefined();
   return nav!
     .all()
@@ -302,25 +307,25 @@ describe("V12 M0 T007/T008 shell, CSP, and layout architecture", () => {
 
     const enLinks = getMobileHubLinks(host.container);
     expect(enLinks).toHaveLength(5);
-    expect(enLinks[3]?.href).toBe("/app/packs");
-    expect(enLinks[4]).toEqual({ href: "/app/settings", label: "Workspace" });
+    expect(enLinks[3]).toEqual({ href: "/app/tasks", label: "Tasks" });
+    expect(enLinks[4]).toEqual({ href: "/app/settings", label: "Settings" });
 
     await act(async () => {
       latestSetLocale!("vi");
     });
     await flushUi(6);
     const viLinks = getMobileHubLinks(host.container);
-    expect(viLinks[0]?.label).toBe("Hộp thư");
-    expect(viLinks[3]?.label).toBe("Gói ngành");
-    expect(viLinks[4]).toEqual({ href: "/app/settings", label: "Không gian" });
+    expect(viLinks[0]?.label).toBe("Tổng quan");
+    expect(viLinks[3]).toEqual({ href: "/app/tasks", label: "Việc" });
+    expect(viLinks[4]).toEqual({ href: "/app/settings", label: "Cài đặt" });
 
     await act(async () => {
       latestSetLocale!("ja");
     });
     await flushUi(6);
     const jaLinks = getMobileHubLinks(host.container);
-    expect(jaLinks[0]?.label).toBe("受信箱");
-    expect(jaLinks[3]?.label).toBe("パック");
+    expect(jaLinks[0]?.label).toBe("概要");
+    expect(jaLinks[3]).toEqual({ href: "/app/tasks", label: "タスク" });
     expect(jaLinks[4]).toEqual({ href: "/app/settings", label: "設定" });
 
     const layoutSrc = readFileSync(
@@ -389,7 +394,7 @@ describe("V12 M0 T007/T008 shell, CSP, and layout architecture", () => {
     expect(adminHtml).not.toContain("·");
   });
 
-  it("uses overflow-x-clip on ConsoleLayout, opacity-only k-page-enter, animated .k-skeleton, and dark cursor-black inversion", () => {
+  it("uses overflow-x-clip on ConsoleLayout, opacity-only k-page-enter, and animated .k-skeleton", () => {
     const layoutSrc = readFileSync(
       join(ROOT_DIR, "apps/web/src/console/ConsoleLayout.tsx"),
       "utf8",
@@ -407,9 +412,5 @@ describe("V12 M0 T007/T008 shell, CSP, and layout architecture", () => {
     expect(skeletonRule).toContain("k-skeleton");
     expect(skeletonRule).not.toContain("animation: none");
     expect(motionCss).toMatch(/\[data-reduced-motion="true"\]\s+\.k-skeleton/);
-
-    const studioCss = readFileSync(join(ROOT_DIR, "apps/web/src/v7/studio.css"), "utf8");
-    expect(studioCss).toContain('img[src*="cursor-black"]');
-    expect(studioCss).toContain('img[src*="openai-black"]');
   });
 });

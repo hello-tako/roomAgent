@@ -1179,7 +1179,7 @@ export function W4PacksPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
-          aria-label="W4 Packs sections"
+          aria-label="Packs sections"
           className="inline-flex flex-wrap items-center gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
         >
           <button
@@ -1271,7 +1271,7 @@ export function W4PacksPage() {
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <div className="font-medium text-[var(--k-text)]">W4 Packs Engine Disabled</div>
+            <div className="font-medium text-[var(--k-text)]">Packs Engine Disabled</div>
             <p className="mt-0.5 mb-0 text-[13px] text-[var(--k-text-muted)]">
               Pack installations are not enabled for this workspace.
             </p>

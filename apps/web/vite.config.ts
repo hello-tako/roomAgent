@@ -123,12 +123,11 @@ function lazyI18nLocales(): Plugin {
 /**
  * One source tree, two deployable surfaces. `VITE_SURFACE=landing` builds kumiro.dev
  * (marketing + legal), anything else builds the console (console.kumiro.dev). The other
- * surface is dropped at build time, so the console never ships the Three.js hero.
+ * surface is dropped at build time, so the console never ships marketing landing code.
  */
 /** The console is private: keep it out of search indexes. */
 function consoleNoIndex(): Plugin {
   let tags = "";
-  let studio = false;
   return {
     name: "kumiro-console-noindex",
     configResolved({ env }) {
@@ -137,8 +136,6 @@ function consoleNoIndex(): Plugin {
       if (["1", "true"].includes(env.VITE_W6_PWA_PUSH_ENABLED ?? "0")) {
         tags += '\n    <link rel="manifest" href="/manifest.webmanifest" />';
       }
-      studio = ["1", "true"].includes(env.VITE_V7_UI_ENABLED ?? "");
-      if (studio) tags += '\n    <meta name="kumiro-ui" content="v7" />';
     },
     transformIndexHtml(html) {
       return tags ? html.replace("<head>", `<head>\n    ${tags}`) : html;

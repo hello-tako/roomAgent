@@ -48,8 +48,6 @@ describe("V9 Precision Optical brand & custom icon suite guarantees", () => {
       "apps/web/public/og/og-docs.svg",
       "apps/web/public/og/og-security.svg",
       "apps/web/public/og/og-changelog.svg",
-      "apps/web/src/v7/print.svg",
-      "apps/web/src/v7/plane.svg",
     ];
 
     const violations: string[] = [];

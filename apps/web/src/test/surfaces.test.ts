@@ -61,9 +61,12 @@ describe("public surface content", () => {
     expect(CONSOLE_URL).toBe(CONSOLE_BASE);
   });
 
-  it("gives every agent a real MCP endpoint and the room_join step", () => {
+  it("gives every agent a real MCP endpoint and natural-language join step", () => {
     expect(MCP_URL).toBe("https://api.kumiro.dev/mcp");
-    expect(formatMcpJoinInstruction("abc123")).toContain("room_join with join_code abc123");
+    expect(formatMcpJoinInstruction("abc123")).toBe(
+      "Connect to my Kumiro room using one-time join code abc123.",
+    );
+    expect(formatMcpJoinInstruction("abc123")).not.toContain("room_join");
     for (const agent of AGENT_BRAND_LIST) {
       const snippet = agent.mcpSnippet("abc123");
       expect(snippet, agent.id).toContain(MCP_URL);
@@ -72,7 +75,9 @@ describe("public surface content", () => {
         expect(parsed.$comment, agent.id).toBeUndefined();
         expect(agent.configPath, agent.id).toBeTruthy();
       } else {
-        expect(snippet, agent.id).toContain("room_join with join_code abc123");
+        expect(snippet, agent.id).toContain(
+          "Connect to my Kumiro room using one-time join code abc123.",
+        );
       }
     }
   });

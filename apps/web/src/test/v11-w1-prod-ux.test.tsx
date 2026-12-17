@@ -344,7 +344,9 @@ describe("V11-W1-D: RoomPage Connect Modal production UX", () => {
       "joincode-next-step",
     );
     expect(nextStep.text()).toContain(".cursor/mcp.json");
-    expect(nextStep.text()).toContain("Call room_join with join_code JOIN-VALID-01");
+    expect(nextStep.text()).toContain(
+      "Connect to my Kumiro room using one-time join code JOIN-VALID-01.",
+    );
 
     // Switch to Existing Bot PAT and trigger 404 FEATURE_DISABLED -> honest message, no role-permission blame.
     const patTab = findNode(
@@ -711,7 +713,9 @@ describe("V11-W1-D: agent-logos JSON snippet validity", () => {
         expect(parsed).toEqual({ mcpServers: { kumiro: { url: MCP_URL } } });
       }
     }
-    expect(formatMcpJoinInstruction("JOIN-777")).toContain("room_join with join_code JOIN-777");
+    expect(formatMcpJoinInstruction("JOIN-777")).toBe(
+      "Connect to my Kumiro room using one-time join code JOIN-777.",
+    );
   });
 });
 

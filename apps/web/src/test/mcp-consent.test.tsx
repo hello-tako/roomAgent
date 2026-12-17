@@ -5,13 +5,6 @@ import { clearSession, saveSession } from "../api/session";
 import { McpOAuthConsentPage } from "../console/McpOAuthConsentPage";
 import { mountHost } from "./react-host";
 
-const ui = vi.hoisted(() => ({ v7: false }));
-vi.mock(import("../shared/constants"), async (original) => ({
-  ...(await original()),
-  get V7_UI() {
-    return ui.v7;
-  },
-}));
 const path = "/app/oauth/mcp/consent?client_id=placeholder-client&redirect_uri=placeholder-uri";
 const agent = { id: "placeholder-id", display_name: "placeholder-agent" };
 const page = (next_cursor: string | null = null) => Response.json({ items: [agent], next_cursor });
@@ -64,10 +57,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe.each([false, true])("MCP consent with V7 %s", (v7) => {
-  beforeEach(() => {
-    ui.v7 = v7;
-  });
+describe("MCP consent", () => {
   it("reads items through the final page and verifies the client once", async () => {
     employees.mockReturnValueOnce(page("placeholder-a/b")).mockReturnValueOnce(
       Response.json({
@@ -83,7 +73,8 @@ describe.each([false, true])("MCP consent with V7 %s", (v7) => {
       expect.stringContaining("after=placeholder-a%2Fb"),
       expect.anything(),
     );
-    expect("disabled" in view.button("Allow").attributes).toBe(v7);
+    // With multiple agents, Allow remains disabled until the user selects one explicitly.
+    expect("disabled" in view.button("Allow").attributes).toBe(true);
   });
   it("discards incomplete results, shows a retry, and restores single-agent approval", async () => {
     employees

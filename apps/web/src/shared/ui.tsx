@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Info, Keyboard, X, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
 import {
   Component,
   createContext,
@@ -310,49 +310,6 @@ export function SkeletonRows({ rows = 4 }: { rows?: number }) {
         />
       ))}
     </div>
-  );
-}
-
-export function KeyboardShortcutsModal({
-  open,
-  onClose,
-  title,
-}: {
-  open: boolean;
-  onClose: () => void;
-  title: string;
-}) {
-  const rows = [
-    ["⌘K / Ctrl+K", "Open command palette"],
-    ["Alt+Shift+T", "Toggle Dark / Light theme"],
-    ["Alt+Shift+O", "Toggle Room Focus / Operator mode"],
-    ["?", "Show keyboard shortcuts"],
-    ["G then R", "Go to active room"],
-    ["G then T", "Go to Tasks"],
-    ["G then P", "Go to Pull requests"],
-    ["C", "Create a new task"],
-    ["Esc", "Close active modal or drawer"],
-  ];
-
-  return (
-    <Modal open={open} onClose={onClose} title={title} maxWidth="max-w-md">
-      <div className="space-y-2">
-        {rows.map(([keyCombo, desc]) => (
-          <div
-            key={keyCombo}
-            className="flex items-center justify-between rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-2.5 text-[13px]"
-          >
-            <span className="flex items-center gap-2 text-[var(--k-text-secondary)]">
-              <Keyboard className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-              {desc}
-            </span>
-            <kbd className="rounded-md border border-[var(--k-border)] bg-[var(--k-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)]">
-              {keyCombo}
-            </kbd>
-          </div>
-        ))}
-      </div>
-    </Modal>
   );
 }
 

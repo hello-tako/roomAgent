@@ -616,7 +616,7 @@ describe("W5 Integrations & Marketplace UI", () => {
     expect(host.container.text()).toContain("Triage Helper");
   });
 
-  it("hides /app/integrations and /app/marketplace nav links when W5 flags are default-OFF", async () => {
+  it("keeps /app/marketplace hidden from the 7-item sidebar while exposing core /app/integrations", async () => {
     delete (globalThis as { __KUMIRO_ULTRA_FLAGS__?: Record<string, boolean> })
       .__KUMIRO_ULTRA_FLAGS__;
 
@@ -632,17 +632,15 @@ describe("W5 Integrations & Marketplace UI", () => {
     await renderInConsole("/app/overview", fetchMock as unknown as typeof fetch);
     await flushUi();
 
-    const w5NavLinks = host.container
+    const marketplaceLinks = host.container
       .all()
-      .filter(
-        (node) =>
-          node.tagName === "a" &&
-          (node.attributes.href === "/app/integrations" ||
-            node.attributes.href === "/app/marketplace"),
-      );
-    expect(w5NavLinks).toHaveLength(0);
-    expect(host.container.text()).not.toContain("Integrations");
+      .filter((node) => node.tagName === "a" && node.attributes.href === "/app/marketplace");
+    expect(marketplaceLinks).toHaveLength(0);
     expect(host.container.text()).not.toContain("Marketplace");
+    const integrationLinks = host.container
+      .all()
+      .filter((node) => node.tagName === "a" && node.attributes.href === "/app/integrations");
+    expect(integrationLinks.length).toBeGreaterThanOrEqual(1);
   });
 
   it("isolates featureDisabled per tab and only treats 404 FEATURE_DISABLED as feature-disabled", async () => {

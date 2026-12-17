@@ -513,21 +513,21 @@ describe("W3CollabPage", () => {
     await renderW3Page("doc");
     await flushUi();
     expect(host.container.text()).toContain(
-      "This W3 collaboration module is disabled by workspace feature flags.",
+      "This collaboration module is disabled by workspace feature flags.",
     );
 
     await act(async () => {
       await host.container.click("Rich Artifacts");
     });
     expect(host.container.text()).toContain(
-      "This W3 collaboration module is disabled by workspace feature flags.",
+      "This collaboration module is disabled by workspace feature flags.",
     );
 
     await act(async () => {
       await host.container.click("Threads");
     });
     expect(host.container.text()).toContain(
-      "This W3 collaboration module is disabled by workspace feature flags.",
+      "This collaboration module is disabled by workspace feature flags.",
     );
   });
 
@@ -1183,7 +1183,7 @@ describe("W3CollabPage", () => {
 
     // Share tab remains active (NOT disabled) and displays Room B's expired share badge without Revoke button
     expect(host.container.text()).not.toContain(
-      "This W3 collaboration module is disabled by workspace feature flags.",
+      "This collaboration module is disabled by workspace feature flags.",
     );
     expect(host.container.text()).toContain("Room B Incident Postmortem (doc)");
     expect(host.container.text()).toContain("Expired");

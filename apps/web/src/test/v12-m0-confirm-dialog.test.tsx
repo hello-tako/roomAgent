@@ -1,9 +1,9 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, type ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ConfirmDialog } from "../../../../packages/ui/src/index";
+import { ConfirmDialog } from "@ai-company/ui";
 import { clearSession, saveSession } from "../api/session";
 import {
   BillingPage,
@@ -578,13 +578,10 @@ describe("Billing status badge tones & destructive confirmation wiring", () => {
       resolve(ROOT_DIR, "apps/web/src/console/W7CommercialPage.tsx"),
       "utf8",
     );
-    const connectSrc = readFileSync(resolve(ROOT_DIR, "apps/web/src/v7/Connect.tsx"), "utf8");
-
     expect(billingSrc).not.toMatch(/font-\[var\(/);
     expect(w7Src).not.toMatch(/font-\[var\(/);
     expect(billingSrc).toContain("font-(family-name:--k-font-display)");
     expect(w7Src).toContain("font-(family-name:--k-font-display)");
-    expect(connectSrc).not.toContain("cursor-black");
-    expect(connectSrc).toContain("id={logoId}");
+    expect(existsSync(resolve(ROOT_DIR, "apps/web/src/v7"))).toBe(false);
   });
 });

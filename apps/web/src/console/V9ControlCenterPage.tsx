@@ -889,7 +889,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
               <ZeroTrustHitlIcon size={18} />
             </span>
             <span className="font-mono text-[11px] font-semibold tracking-wider text-[var(--k-accent)] uppercase">
-              Kumiro V9 · Commercial Control Plane
+              Kumiro · Commercial Control Plane
             </span>
             <Badge tone="cyan">{activeWorkspace.name}</Badge>
           </div>
@@ -932,7 +932,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       {/* 5-Tab Bar with URL ?tab= sync and Arrow/Home/End keyboard navigation */}
       <div
         role="tablist"
-        aria-label="V9 and V10 Control Center sections"
+        aria-label="Control Center sections"
         onKeyDown={handleTabListKeyDown}
         className="grid grid-cols-2 gap-2 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5 sm:grid-cols-3 lg:grid-cols-5"
       >

@@ -785,8 +785,8 @@ export function V10ComplianceWatchdogTab({
               {lastScan && <Badge tone="success">Resilience {lastScan.resilience_score}/100</Badge>}
             </div>
             <p className="mt-1 mb-0 text-[12.5px] text-[var(--k-text-secondary)]">
-              Continuously detects DAG cycles (Tarjan SCC), expired path leases, orphaned tasks, and
-              stuck agent turns with automated fencing &amp; token revocation.
+              Continuously detects dependency cycles, expired path leases, orphaned tasks, and stuck
+              agent turns with automated fencing &amp; token revocation.
             </p>
           </div>
 

@@ -90,8 +90,8 @@ const COLLAB_CURSOR_PALETTE = [
 const CURSOR_HEX_TO_TOKEN = new Map<string, string>([
   [themes.light.accent.toUpperCase(), "var(--k-accent)"],
   [themes.dark.accent.toUpperCase(), "var(--k-accent)"],
-  [themes.light.coralText.toUpperCase(), "var(--k-cyan-text)"],
-  [themes.dark.coralText.toUpperCase(), "var(--k-cyan-text)"],
+  [themes.light.cyanText.toUpperCase(), "var(--k-cyan-text)"],
+  [themes.dark.cyanText.toUpperCase(), "var(--k-cyan-text)"],
   [themes.light.violet.toUpperCase(), "var(--k-violet)"],
   [themes.dark.violet.toUpperCase(), "var(--k-violet)"],
   [themes.light.success.toUpperCase(), "var(--k-success)"],
@@ -172,7 +172,7 @@ function FeatureDisabledBanner({ moduleLabel }: { moduleLabel: string }) {
       <div className="min-w-0">
         <div className="font-medium text-[var(--k-text)]">{moduleLabel}</div>
         <p className="mt-0.5 mb-0 text-[13px] text-[var(--k-text-muted)]">
-          This W3 collaboration module is disabled by workspace feature flags.
+          This collaboration module is disabled by workspace feature flags.
         </p>
       </div>
     </div>
@@ -1986,7 +1986,7 @@ export function W3CollabPage({ initialTab = "doc" }: { initialTab?: W3TabId }) {
       {/* 4-Tab Switcher */}
       <div
         role="tablist"
-        aria-label="W3 collaboration modules"
+        aria-label="Collaboration modules"
         className="flex flex-wrap gap-1.5 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1.5"
       >
         {TAB_OPTIONS.map((tab) => {

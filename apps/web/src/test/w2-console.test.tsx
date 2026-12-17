@@ -213,28 +213,28 @@ describe("W2RuntimePage", () => {
     await renderW2Page("directory");
     await flushUi();
     expect(host.container.text()).toContain(
-      "This W2 runtime module is disabled by workspace feature flags.",
+      "This runtime module is disabled by workspace feature flags.",
     );
 
     await act(async () => {
       await host.container.click("DAG Planner");
     });
     expect(host.container.text()).toContain(
-      "This W2 runtime module is disabled by workspace feature flags.",
+      "This runtime module is disabled by workspace feature flags.",
     );
 
     await act(async () => {
       await host.container.click("Cost Guard & Approvals");
     });
     expect(host.container.text()).toContain(
-      "This W2 runtime module is disabled by workspace feature flags.",
+      "This runtime module is disabled by workspace feature flags.",
     );
 
     await act(async () => {
       await host.container.click("Schedules");
     });
     expect(host.container.text()).toContain(
-      "This W2 runtime module is disabled by workspace feature flags.",
+      "This runtime module is disabled by workspace feature flags.",
     );
   });
 
@@ -795,7 +795,7 @@ describe("W2RuntimePage", () => {
     // Business 404 NOT_FOUND surfaces an inline error without disabling the W2 Schedules UI
     expect(host.container.text()).toContain("Schedule not found");
     expect(host.container.text()).not.toContain(
-      "This W2 runtime module is disabled by workspace feature flags.",
+      "This runtime module is disabled by workspace feature flags.",
     );
     expect(host.container.text()).toContain("Morning standup");
   });

@@ -19,9 +19,6 @@ export const SURFACE: "landing" | "console" =
 /** Origins of this build's environment, stamped by vite.config.ts from packages/domain/brand. */
 export const BRAND_URLS = __KUMIRO_ORIGINS__;
 
-const uiFlag = import.meta.env.VITE_V7_UI_ENABLED;
-export const V7_UI = uiFlag === "1" || uiFlag === "true";
-
 export type UltraUiFlagKey =
   | "W6_CONSOLE_V2_ENABLED"
   | "W6_PACK_ONBOARDING_ENABLED"

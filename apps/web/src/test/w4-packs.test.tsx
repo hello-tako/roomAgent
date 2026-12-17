@@ -423,9 +423,11 @@ describe("W4 Packs Gallery & Operations UI", () => {
     await renderInConsole("/app/packs", fetchMock as unknown as typeof fetch);
     await flushUi();
 
-    // 1. All 8 packs rendered with real pack names + nav link visible
+    // 1. All 8 packs rendered on direct /app/packs route (Pack Gallery stays hidden from the 7-item default sidebar per M2 T026)
     const text = host.container.text();
-    expect(text).toContain("Pack Gallery");
+    expect(
+      host.container.all().filter((n) => n.tagName === "a" && n.attributes.href === "/app/packs"),
+    ).toHaveLength(0);
     for (const pack of BUILTIN_PACKS) {
       expect(text).toContain(pack.name);
     }

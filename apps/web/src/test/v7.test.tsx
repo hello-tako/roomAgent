@@ -2,12 +2,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it } from "vitest";
 import ConsoleRoutes from "../console/ConsoleRoutes";
-import { V7_UI } from "../shared/constants";
 import { I18nProvider } from "../shared/i18n";
 import { ToastProvider } from "../shared/ui";
 
-it("keeps the classic console sign-in route when V7 is not enabled", () => {
-  expect(V7_UI).toBe(false);
+it("renders the single unified console sign-in route without legacy v7 shell markup", () => {
   const html = renderToStaticMarkup(
     <MemoryRouter initialEntries={["/login"]}>
       <I18nProvider>

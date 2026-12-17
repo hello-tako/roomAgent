@@ -514,9 +514,9 @@ export function W5MarketplacePage() {
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <div className="font-medium text-[var(--k-text)]">W5 Marketplace Disabled</div>
+            <div className="font-medium text-[var(--k-text)]">Marketplace Disabled</div>
             <p className="mt-0.5 mb-0 text-[13px] text-[var(--k-text-muted)]">
-              Enable W5 marketplace flags to browse, moderate, and install community listings.
+              Enable marketplace flags to browse, moderate, and install community listings.
             </p>
           </div>
         </div>

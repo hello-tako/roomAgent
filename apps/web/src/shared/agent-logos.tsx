@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { MCP_URL } from "./constants";
 
 interface IconGlyph {
@@ -45,13 +46,45 @@ const SIWINDSURF: IconGlyph = {
   title: "Windsurf",
   path: "M23.55 5.067c-1.2038-.002-2.1806.973-2.1806 2.1765v4.8676c0 .972-.8035 1.7594-1.7597 1.7594-.568 0-1.1352-.286-1.4718-.7659l-4.9713-7.1003c-.4125-.5896-1.0837-.941-1.8103-.941-1.1334 0-2.1533.9635-2.1533 2.153v4.8957c0 .972-.7969 1.7594-1.7596 1.7594-.57 0-1.1363-.286-1.4728-.7658L.4076 5.1598C.2822 4.9798 0 5.0688 0 5.2882v4.2452c0 .2147.0656.4228.1884.599l5.4748 7.8183c.3234.462.8006.8052 1.3509.9298 1.3771.313 2.6446-.747 2.6446-2.0977v-4.893c0-.972.7875-1.7593 1.7596-1.7593h.003a1.798 1.798 0 0 1 1.4718.7658l4.9723 7.0994c.4135.5905 1.05.941 1.8093.941 1.1587 0 2.1515-.9645 2.1515-2.153v-4.8948c0-.972.7875-1.7594 1.7596-1.7594h.194a.22.22 0 0 0 .2204-.2202v-4.622a.22.22 0 0 0-.2203-.2203Z",
 };
+const SIVSCODE: IconGlyph = {
+  title: "Visual Studio Code",
+  path: "M23.15 2.587 18.21.21a1.494 1.494 0 0 0-1.705.29l-9.46 8.63-4.12-3.128a.999.999 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .326 8.74L3.899 12 .326 15.26a1 1 0 0 0 .001 1.479L1.65 17.94a.999.999 0 0 0 1.276.057l4.12-3.128 9.46 8.63a1.492 1.492 0 0 0 1.704.29l4.942-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352zm-5.146 14.861L10.826 12l7.178-5.448v10.896z",
+};
+const SIMETA: IconGlyph = {
+  title: "Meta Muse",
+  path: "M6.915 4.03c-1.968 0-3.683 1.28-4.871 3.113C.704 9.208 0 11.883 0 14.449c0 .706.07 1.369.21 1.973a6.624 6.624 0 0 0 .265.86 5.297 5.297 0 0 0 .371.761c.696 1.159 1.818 1.927 3.593 1.927 1.497 0 2.633-.671 3.965-2.444.76-1.012 1.144-1.626 2.663-4.32l.756-1.339.186-.325c.061.1.121.196.183.3l2.152 3.595c.724 1.21 1.665 2.556 2.47 3.314 1.046.987 1.992 1.22 3.06 1.22 1.075 0 1.876-.355 2.455-.843a3.743 3.743 0 0 0 .81-.973c.542-.939.861-2.127.861-3.745 0-2.72-.681-5.357-2.084-7.45-1.282-1.912-2.957-2.93-4.716-2.93-1.047 0-2.088.467-3.053 1.308-.652.57-1.257 1.29-1.82 2.05-.69-.875-1.335-1.547-1.958-2.056-1.182-.966-2.315-1.303-3.454-1.303zm10.16 2.053c1.147 0 2.188.758 2.992 1.999 1.132 1.748 1.647 4.195 1.647 6.4 0 1.548-.368 2.9-1.839 2.9-.58 0-1.027-.23-1.664-1.004-.496-.601-1.343-1.878-2.832-4.358l-.617-1.028a44.908 44.908 0 0 0-1.255-1.98c.07-.109.141-.224.211-.327 1.12-1.667 2.118-2.602 3.358-2.602zm-10.201.553c1.265 0 2.058.791 2.675 1.446.307.327.737.871 1.234 1.557l-1.39 2.17c-.96 1.501-1.594 2.416-2.164 3.09-.851 1.004-1.529 1.411-2.299 1.411-1.396 0-1.883-1.163-1.883-2.685 0-2.023.516-4.101 1.477-5.573.713-1.094 1.529-1.416 2.35-1.416z",
+};
+const SITELEGRAM: IconGlyph = {
+  title: "Telegram",
+  path: "M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z",
+};
+const SISLACK: IconGlyph = {
+  title: "Slack",
+  path: "M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z",
+};
+const SIDISCORD: IconGlyph = {
+  title: "Discord",
+  path: "M20.317 4.3698a19.7913 19.7913 0 0 0-4.8851-1.5152.0741.0741 0 0 0-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 0 0-.0785-.037 19.7363 19.7363 0 0 0-4.8852 1.515.0699.0699 0 0 0-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 0 0 .0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 0 0 .0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 0 0-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 0 1-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 0 1 .0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 0 1 .0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 0 1-.0066.1276 12.2986 12.2986 0 0 1-1.873.8914.0766.0766 0 0 0-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 0 0 .0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 0 0 .0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 0 0-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z",
+};
+const SILINE: IconGlyph = {
+  title: "LINE",
+  path: "M19.365 9.863c.349 0 .63.285.63.631 0 .345-.281.63-.63.63H17.61v1.125h1.755c.349 0 .63.283.63.63 0 .344-.281.629-.63.629h-2.386c-.345 0-.627-.285-.627-.629V8.108c0-.345.282-.63.63-.63h2.386c.346 0 .627.285.627.63 0 .349-.281.63-.63.63H17.61v1.125h1.755zm-3.855 3.016c0 .27-.174.51-.432.596-.064.021-.133.031-.199.031-.211 0-.391-.09-.51-.25l-2.443-3.317v2.94c0 .344-.279.629-.631.629-.346 0-.626-.285-.626-.629V8.108c0-.27.173-.51.43-.595.06-.023.136-.033.194-.033.195 0 .375.104.495.254l2.462 3.33V8.108c0-.345.282-.63.63-.63.345 0 .63.285.63.63v4.771zm-5.741 0c0 .344-.282.629-.631.629-.345 0-.627-.285-.627-.629V8.108c0-.345.282-.63.63-.63.346 0 .628.285.628.63v4.771zm-2.466.629H4.917c-.345 0-.63-.285-.63-.629V8.108c0-.345.285-.63.63-.63.348 0 .63.285.63.63v4.141h1.756c.348 0 .629.283.629.63 0 .344-.282.629-.629.629M24 10.314C24 4.943 18.615.572 12 .572S0 4.943 0 10.314c0 4.811 4.27 8.842 10.035 9.608.391.082.923.258 1.058.59.12.301.079.766.038 1.08l-.164 1.02c-.045.301-.24 1.186 1.049.645 1.291-.539 6.916-4.078 9.436-6.975C23.176 14.393 24 12.458 24 10.314",
+};
+const SIPERPLEXITY: IconGlyph = {
+  title: "Perplexity Computer",
+  path: "M12 1v22M4.5 5.2 12 10l7.5-4.8M4.5 18.8 12 14l7.5 4.8M3 10h18M7 3v7m10-7v7M7 14v7m10-7v7",
+};
+const SIXAI: IconGlyph = {
+  title: "Grok Bot",
+  path: "M9.2 14.9 19.6 2h2.7L12.7 14l2.1 2.8-1.4 1.7-3-4-4.7 5.8A9 9 0 0 1 16.5 4.2l-1.3 1.6a7 7 0 0 0-8.9 10.1l2.9-3.6zm9.5-7.4a7 7 0 0 1-11 8.8l-1.3 1.6a9 9 0 0 0 13.7-12l-1.4 1.6z",
+};
 
 /** Human-readable prompt telling the agent how to redeem a one-time join code. */
 export function formatMcpJoinInstruction(code: string): string {
-  return `Call room_join with join_code ${code}`;
+  return `Connect to my Kumiro room using one-time join code ${code}.`;
 }
 
-/** Second step for shell/TOML clients: redeem the one-time code with the `room_join` tool. */
+/** Second step for shell/TOML clients: ask the agent to redeem the one-time join code. */
 const joinStep = (code: string) => `# Then ask the agent: "${formatMcpJoinInstruction(code)}"`;
 
 export type AgentBrandId =
@@ -129,11 +162,15 @@ export function buildVscodeDeepLink(roomId?: string): string {
 }
 
 export function buildOneClickConnectCommand(
-  brandId: AgentBrandId,
+  brandId: AgentBrandId | "vscode",
   options?: ConnectCliCommandOptions,
 ): string {
   const clientFlag =
-    brandId === "copilot" ? "--client vscode" : brandId === "mcp" ? "--all" : `--client ${brandId}`;
+    brandId === "copilot" || brandId === "vscode"
+      ? "--client vscode"
+      : brandId === "mcp"
+        ? "--all"
+        : `--client ${brandId}`;
   const parts = ["npx @kumiro/connect", clientFlag];
   const cleanRoomId = sanitizeRoomIdParam(options?.roomId);
   if (cleanRoomId) {
@@ -257,14 +294,144 @@ export function resolveAgentBrandId(nameOrId: string): AgentBrandId {
   return "mcp";
 }
 
+export type CatalogAgentIconId =
+  | AgentBrandId
+  | "muse"
+  | "cue"
+  | "hark"
+  | "grokbot"
+  | "dots"
+  | "claude-duet"
+  | "openclaw"
+  | "hermes"
+  | "poke"
+  | "perplexity"
+  | "gemini-agent"
+  | "claude-ai"
+  | "chatgpt"
+  | "email"
+  | "telegram"
+  | "slack"
+  | "discord"
+  | "zalo"
+  | "line"
+  | "teams"
+  | "automation"
+  | "vscode"
+  | "cline"
+  | "muse-code"
+  | "a2a"
+  | "acp"
+  | "rest"
+  | "manual"
+  | "fpt-neo"
+  | "deepseek"
+  | "openrouter"
+  | "groq"
+  | "starter";
+
+export function resolveCatalogIconId(
+  nameOrId: string,
+  templateId?: string | null,
+  clientKind?: string | null,
+): CatalogAgentIconId {
+  const s = `${templateId ?? ""} ${clientKind ?? ""} ${nameOrId}`.toLowerCase();
+  if (s.includes("muse-code") || s.includes("muse code")) return "muse-code";
+  if (s.includes("muse")) return "muse";
+  if (s.includes("cue")) return "cue";
+  if (s.includes("hark")) return "hark";
+  if (s.includes("grok") || s.includes("xai")) return "grokbot";
+  if (s.includes("dots")) return "dots";
+  if (s.includes("duet")) return "claude-duet";
+  if (s.includes("openclaw")) return "openclaw";
+  if (s.includes("hermes")) return "hermes";
+  if (s.includes("poke")) return "poke";
+  if (s.includes("perplexity")) return "perplexity";
+  if (s.includes("fpt") || s.includes("neo")) return "fpt-neo";
+  if (s.includes("deepseek")) return "deepseek";
+  if (s.includes("openrouter")) return "openrouter";
+  if (s.includes("groq")) return "groq";
+  if (s.includes("vscode") || s.includes("vs code")) return "vscode";
+  if (s.includes("cline")) return "cline";
+  if (s.includes("telegram")) return "telegram";
+  if (s.includes("slack")) return "slack";
+  if (s.includes("discord")) return "discord";
+  if (s.includes("zalo")) return "zalo";
+  if (s.includes("line")) return "line";
+  if (s.includes("teams")) return "teams";
+  if (s.includes("chatgpt")) return "chatgpt";
+  if (s.includes("claude.ai") || s.includes("claude-ai")) return "claude-ai";
+  if (s.includes("starter")) return "starter";
+  if (s.includes("a2a")) return "a2a";
+  if (s.includes("acp")) return "acp";
+  if (s.includes("email")) return "email";
+  return resolveAgentBrandId(nameOrId);
+}
+
+export function getCatalogIconTone(id: CatalogAgentIconId): { accent: string; soft: string } {
+  switch (id) {
+    case "claude":
+    case "claude-duet":
+    case "claude-ai":
+    case "hermes":
+    case "fpt-neo":
+      return { accent: "var(--k-agent-claude)", soft: "var(--k-agent-claude-soft)" };
+    case "codex":
+    case "dots":
+    case "chatgpt":
+    case "line":
+    case "starter":
+      return { accent: "var(--k-agent-codex)", soft: "var(--k-agent-codex-soft)" };
+    case "gemini":
+    case "gemini-agent":
+    case "vscode":
+    case "telegram":
+    case "zalo":
+    case "deepseek":
+      return { accent: "var(--k-agent-gemini)", soft: "var(--k-agent-gemini-soft)" };
+    case "cursor":
+    case "hark":
+    case "discord":
+    case "teams":
+    case "openrouter":
+      return { accent: "var(--k-agent-cursor)", soft: "var(--k-agent-cursor-soft)" };
+    case "muse":
+    case "muse-code":
+    case "slack":
+    case "a2a":
+    case "mcp":
+      return { accent: "var(--k-agent-custom)", soft: "var(--k-agent-custom-soft)" };
+    case "cue":
+    case "windsurf":
+    case "openclaw":
+    case "perplexity":
+    case "acp":
+      return { accent: "var(--k-cyan-text)", soft: "var(--k-cyan-soft)" };
+    case "poke":
+    case "automation":
+    case "groq":
+      return { accent: "var(--k-warning)", soft: "var(--k-warning-soft)" };
+    case "grokbot":
+    case "copilot":
+    case "cline":
+    case "rest":
+    case "email":
+    case "manual":
+    default:
+      return { accent: "var(--k-agent-grok)", soft: "var(--k-agent-grok-soft)" };
+  }
+}
+
 function SimpleIconSvg({
   icon,
   size,
   className,
+  iconId,
 }: {
   icon: IconGlyph;
   size: number;
   className?: string;
+  iconId?: string;
 }) {
   return (
     <svg
@@ -274,9 +441,91 @@ function SimpleIconSvg({
       fill="currentColor"
       role="img"
       aria-label={icon.title}
+      data-icon={iconId}
       className={className}
     >
       <path d={icon.path} />
+    </svg>
+  );
+}
+
+function StrokeIconSvg({
+  title,
+  iconId,
+  size,
+  className,
+  children,
+}: {
+  title: string;
+  iconId: string;
+  size: number;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      role="img"
+      aria-label={title}
+      data-icon={iconId}
+      className={className}
+    >
+      {children}
+    </svg>
+  );
+}
+
+function MonogramSvg({
+  title,
+  iconId,
+  label,
+  size,
+  className,
+}: {
+  title: string;
+  iconId: string;
+  label: string;
+  size: number;
+  className?: string;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      role="img"
+      aria-label={title}
+      data-icon={iconId}
+      className={className}
+    >
+      <rect
+        x="2.5"
+        y="2.5"
+        width="19"
+        height="19"
+        rx="5.5"
+        stroke="currentColor"
+        strokeWidth="1.8"
+      />
+      <text
+        x="12"
+        y="15.5"
+        textAnchor="middle"
+        fill="currentColor"
+        fontSize={label.length > 1 ? "9" : "11.5"}
+        fontWeight="700"
+        fontFamily="var(--k-font-sans, sans-serif)"
+      >
+        {label}
+      </text>
     </svg>
   );
 }
@@ -305,47 +554,292 @@ export function AgentLogo({
   size = 20,
   className,
 }: {
-  id: AgentBrandId | "github" | "google" | "anthropic" | "claudecode";
+  id: AgentBrandId | "vscode" | "github" | "google" | "anthropic" | "claudecode";
   size?: number;
   className?: string;
 }) {
   switch (id) {
     case "claude":
-      return <SimpleIconSvg icon={SICLAUDE} size={size} className={className} />;
+      return <SimpleIconSvg icon={SICLAUDE} iconId="claude" size={size} className={className} />;
     case "claudecode":
-      return <SimpleIconSvg icon={SICLAUDECODE} size={size} className={className} />;
+      return (
+        <SimpleIconSvg icon={SICLAUDECODE} iconId="claudecode" size={size} className={className} />
+      );
     case "anthropic":
-      return <SimpleIconSvg icon={SIANTHROPIC} size={size} className={className} />;
+      return (
+        <SimpleIconSvg icon={SIANTHROPIC} iconId="anthropic" size={size} className={className} />
+      );
     case "codex":
       return <OpenAiBlossomMark size={size} className={className} />;
     case "gemini":
-      return <SimpleIconSvg icon={SIGOOGLEGEMINI} size={size} className={className} />;
+      return (
+        <SimpleIconSvg icon={SIGOOGLEGEMINI} iconId="gemini" size={size} className={className} />
+      );
     case "cursor":
-      return <SimpleIconSvg icon={SICURSOR} size={size} className={className} />;
+      return <SimpleIconSvg icon={SICURSOR} iconId="cursor" size={size} className={className} />;
+    case "vscode":
+      return <SimpleIconSvg icon={SIVSCODE} iconId="vscode" size={size} className={className} />;
     case "copilot":
-      return <SimpleIconSvg icon={SIGITHUBCOPILOT} size={size} className={className} />;
+      return (
+        <SimpleIconSvg icon={SIGITHUBCOPILOT} iconId="copilot" size={size} className={className} />
+      );
     case "windsurf":
-      return <SimpleIconSvg icon={SIWINDSURF} size={size} className={className} />;
+      return (
+        <SimpleIconSvg icon={SIWINDSURF} iconId="windsurf" size={size} className={className} />
+      );
     case "github":
-      return <SimpleIconSvg icon={SIGITHUB} size={size} className={className} />;
+      return <SimpleIconSvg icon={SIGITHUB} iconId="github" size={size} className={className} />;
     case "google":
-      return <SimpleIconSvg icon={SIGOOGLE} size={size} className={className} />;
+      return <SimpleIconSvg icon={SIGOOGLE} iconId="google" size={size} className={className} />;
     case "mcp":
     default:
-      return <SimpleIconSvg icon={SIMODELCONTEXTPROTOCOL} size={size} className={className} />;
+      return (
+        <SimpleIconSvg
+          icon={SIMODELCONTEXTPROTOCOL}
+          iconId="mcp"
+          size={size}
+          className={className}
+        />
+      );
+  }
+}
+
+export function CatalogAgentIcon({
+  id,
+  size = 20,
+  className,
+}: {
+  id: CatalogAgentIconId;
+  size?: number;
+  className?: string;
+}) {
+  switch (id) {
+    case "claude":
+    case "claude-ai":
+    case "codex":
+    case "chatgpt":
+    case "gemini":
+    case "gemini-agent":
+    case "cursor":
+    case "vscode":
+    case "copilot":
+    case "windsurf":
+    case "mcp": {
+      const mapped: AgentBrandId | "vscode" =
+        id === "claude-ai"
+          ? "claude"
+          : id === "chatgpt"
+            ? "codex"
+            : id === "gemini-agent"
+              ? "gemini"
+              : id;
+      return <AgentLogo id={mapped} size={size} className={className} />;
+    }
+    case "muse":
+      return <SimpleIconSvg icon={SIMETA} iconId="muse" size={size} className={className} />;
+    case "muse-code":
+      return (
+        <StrokeIconSvg title="Muse Code" iconId="muse-code" size={size} className={className}>
+          <polyline points="8 7 3 12 8 17" />
+          <polyline points="16 7 21 12 16 17" />
+          <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+        </StrokeIconSvg>
+      );
+    case "cue":
+      return (
+        <StrokeIconSvg title="Manus Cue" iconId="cue" size={size} className={className}>
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 7.5v4.5l3 2" />
+          <circle cx="18.2" cy="5.8" r="1.8" fill="currentColor" stroke="none" />
+        </StrokeIconSvg>
+      );
+    case "hark":
+      return (
+        <StrokeIconSvg title="Hark" iconId="hark" size={size} className={className}>
+          <path d="M5 12a7 7 0 0 1 14 0" />
+          <path d="M8.5 12a3.5 3.5 0 0 1 7 0" />
+          <line x1="12" y1="12" x2="12" y2="19.5" />
+          <circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none" />
+        </StrokeIconSvg>
+      );
+    case "grokbot":
+      return <SimpleIconSvg icon={SIXAI} iconId="grokbot" size={size} className={className} />;
+    case "dots":
+      return (
+        <StrokeIconSvg title="OpenAI Dots" iconId="dots" size={size} className={className}>
+          <circle cx="7" cy="8" r="2.3" fill="currentColor" stroke="none" />
+          <circle cx="17" cy="8" r="2.3" fill="currentColor" stroke="none" />
+          <circle cx="7" cy="16" r="2.3" fill="currentColor" stroke="none" />
+          <circle cx="17" cy="16" r="2.3" />
+        </StrokeIconSvg>
+      );
+    case "claude-duet":
+      return (
+        <StrokeIconSvg title="Claude Duet" iconId="claude-duet" size={size} className={className}>
+          <circle cx="9" cy="12" r="5" />
+          <circle cx="15" cy="12" r="5" />
+        </StrokeIconSvg>
+      );
+    case "openclaw":
+      return (
+        <StrokeIconSvg title="OpenClaw" iconId="openclaw" size={size} className={className}>
+          <path d="M6 17.5C6 11 9.5 6.5 14 5" />
+          <path d="M10.5 18.5C11 13 14 8.5 18.5 7" />
+          <path d="M4.5 12.5C6.5 9.5 9 7.5 12 6.5" />
+        </StrokeIconSvg>
+      );
+    case "hermes":
+      return (
+        <StrokeIconSvg title="Hermes Agent" iconId="hermes" size={size} className={className}>
+          <path d="M3 16c4.5 0 7.5-3 10-8 2.5 1 5.5 0 8-2-1 4.5-3.5 8-8 9.5L8 20H3z" />
+        </StrokeIconSvg>
+      );
+    case "poke":
+      return (
+        <StrokeIconSvg title="Poke" iconId="poke" size={size} className={className}>
+          <path d="M12 3v4M12 17v4M3 12h4M17 12h4" />
+          <circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none" />
+        </StrokeIconSvg>
+      );
+    case "perplexity":
+      return (
+        <StrokeIconSvg
+          title={SIPERPLEXITY.title}
+          iconId="perplexity"
+          size={size}
+          className={className}
+        >
+          <path d={SIPERPLEXITY.path} />
+        </StrokeIconSvg>
+      );
+    case "telegram":
+      return (
+        <SimpleIconSvg icon={SITELEGRAM} iconId="telegram" size={size} className={className} />
+      );
+    case "slack":
+      return <SimpleIconSvg icon={SISLACK} iconId="slack" size={size} className={className} />;
+    case "discord":
+      return <SimpleIconSvg icon={SIDISCORD} iconId="discord" size={size} className={className} />;
+    case "line":
+      return <SimpleIconSvg icon={SILINE} iconId="line" size={size} className={className} />;
+    case "zalo":
+      return (
+        <MonogramSvg title="Zalo OA" iconId="zalo" label="Z" size={size} className={className} />
+      );
+    case "teams":
+      return (
+        <MonogramSvg
+          title="Microsoft Teams"
+          iconId="teams"
+          label="T"
+          size={size}
+          className={className}
+        />
+      );
+    case "email":
+      return (
+        <StrokeIconSvg title="Email" iconId="email" size={size} className={className}>
+          <rect x="3" y="5" width="18" height="14" rx="2.5" />
+          <path d="m4 7 8 6 8-6" />
+        </StrokeIconSvg>
+      );
+    case "automation":
+      return (
+        <StrokeIconSvg title="Automation" iconId="automation" size={size} className={className}>
+          <circle cx="6" cy="7" r="2.2" />
+          <circle cx="18" cy="7" r="2.2" />
+          <circle cx="12" cy="17" r="2.2" />
+          <path d="M8 8.2 10.7 15M16 8.2 13.3 15M8.2 7h7.6" />
+        </StrokeIconSvg>
+      );
+    case "cline":
+      return (
+        <StrokeIconSvg title="Cline" iconId="cline" size={size} className={className}>
+          <rect x="3" y="4" width="18" height="16" rx="3" />
+          <path d="m8 9.5 3 2.5-3 2.5M13 14.5h3" />
+        </StrokeIconSvg>
+      );
+    case "a2a":
+      return (
+        <StrokeIconSvg title="A2A" iconId="a2a" size={size} className={className}>
+          <circle cx="6" cy="12" r="2.5" />
+          <circle cx="18" cy="12" r="2.5" />
+          <path d="M9 10h6m-2-2 2 2-2 2M15 14H9m2 2-2-2 2-2" />
+        </StrokeIconSvg>
+      );
+    case "acp":
+      return (
+        <StrokeIconSvg title="ACP" iconId="acp" size={size} className={className}>
+          <path d="M12 3 4 7.5v9L12 21l8-4.5v-9z" />
+          <path d="M12 12 4 7.5M12 12l8-4.5M12 12v9" />
+        </StrokeIconSvg>
+      );
+    case "rest":
+      return (
+        <StrokeIconSvg title="REST / Webhook" iconId="rest" size={size} className={className}>
+          <path d="M8 6C6 6 5 7 5 9v1c0 1.2-.8 2-2 2 1.2 0 2 .8 2 2v1c0 2 1 3 3 3" />
+          <path d="M16 6c2 0 3 1 3 3v1c0 1.2.8 2 2 2-1.2 0-2 .8-2 2v1c0 2-1 3-3 3" />
+        </StrokeIconSvg>
+      );
+    case "manual":
+      return (
+        <StrokeIconSvg title="Manual Copy-Paste" iconId="manual" size={size} className={className}>
+          <rect x="8" y="8" width="12" height="12" rx="2" />
+          <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+        </StrokeIconSvg>
+      );
+    case "fpt-neo":
+      return (
+        <StrokeIconSvg title="FPT AI / Neo" iconId="fpt-neo" size={size} className={className}>
+          <path d="M12 3 19.5 7.5v9L12 21 4.5 16.5v-9z" />
+          <path d="M9.5 15.5v-7l5 7v-7" />
+        </StrokeIconSvg>
+      );
+    case "deepseek":
+      return (
+        <MonogramSvg
+          title="DeepSeek"
+          iconId="deepseek"
+          label="DS"
+          size={size}
+          className={className}
+        />
+      );
+    case "openrouter":
+      return (
+        <StrokeIconSvg title="OpenRouter" iconId="openrouter" size={size} className={className}>
+          <circle cx="5" cy="12" r="2" />
+          <circle cx="19" cy="6" r="2" />
+          <circle cx="19" cy="18" r="2" />
+          <path d="M7 12h4l6-6M11 12l6 6" />
+        </StrokeIconSvg>
+      );
+    case "groq":
+      return <MonogramSvg title="Groq" iconId="groq" label="G" size={size} className={className} />;
+    case "starter":
+    default:
+      return (
+        <StrokeIconSvg title="Starter Agent" iconId="starter" size={size} className={className}>
+          <path d="m12 3 2.4 5.6L20 11l-5.6 2.4L12 19l-2.4-5.6L4 11l5.6-2.4z" />
+        </StrokeIconSvg>
+      );
   }
 }
 
 export function AgentBadgeAvatar({
   brandId,
+  iconId,
   size = 32,
   status,
 }: {
   brandId: AgentBrandId;
+  iconId?: CatalogAgentIconId;
   size?: number;
   status?: "online" | "working" | "idle" | "offline" | "tripped";
 }) {
-  const meta = AGENT_BRANDS[brandId];
+  const tone = iconId
+    ? getCatalogIconTone(iconId)
+    : { accent: AGENT_BRANDS[brandId].accent, soft: AGENT_BRANDS[brandId].accentSoft };
   const dotColor =
     status === "online"
       ? "var(--k-success)"
@@ -360,13 +854,17 @@ export function AgentBadgeAvatar({
       style={{
         width: size,
         height: size,
-        backgroundColor: meta.accentSoft,
-        borderColor: `color-mix(in srgb, ${meta.accent} 28%, var(--k-border))`,
-        color: meta.accent,
+        backgroundColor: tone.soft,
+        borderColor: `color-mix(in srgb, ${tone.accent} 28%, var(--k-border))`,
+        color: tone.accent,
       }}
       className="relative inline-flex shrink-0 items-center justify-center rounded-[10px] border shadow-[var(--k-shadow-xs)]"
     >
-      <AgentLogo id={brandId} size={Math.round(size * 0.56)} />
+      {iconId ? (
+        <CatalogAgentIcon id={iconId} size={Math.round(size * 0.56)} />
+      ) : (
+        <AgentLogo id={brandId} size={Math.round(size * 0.56)} />
+      )}
       {status && (
         <span
           title={status}

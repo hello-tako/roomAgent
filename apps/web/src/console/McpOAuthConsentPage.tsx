@@ -11,7 +11,7 @@ import {
 import { apiHref } from "../api/origin";
 import { getStoredSession, subscribeSession, type StoredSession } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_URL, V7_UI } from "../shared/constants";
+import { CONSOLE_URL } from "../shared/constants";
 import { ConvergenceRoomIcon, ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge } from "../shared/ui";
 
@@ -101,7 +101,8 @@ function useHydratedConsoleSession(): {
 
 async function loadConsentEmployees(orgId: string, signal: AbortSignal) {
   const employees = await allItems((after) => listEmployees(orgId, after), signal);
-  const selected = !V7_UI || employees.length === 1 ? (employees[0]?.id ?? "") : "";
+  // Require explicit agent choice whenever multiple agents exist so the user never approves the wrong one.
+  const selected = employees.length === 1 ? (employees[0]?.id ?? "") : "";
   return { employees, selected };
 }
 
@@ -497,11 +498,9 @@ export function McpOAuthConsentPage() {
                     onChange={(e) => setEmployeeId(e.target.value)}
                     className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[13px] text-[var(--k-text)] outline-none transition-colors focus:border-[var(--k-focus-ring)] focus:bg-[var(--k-surface)]"
                   >
-                    {V7_UI && (
-                      <option value="" disabled>
-                        Select an agent
-                      </option>
-                    )}
+                    <option value="" disabled>
+                      Select an agent
+                    </option>
                     {employees.map((emp) => (
                       <option key={emp.id} value={emp.id} translate="no" className="notranslate">
                         {emp.display_name} (

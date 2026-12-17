@@ -1,26 +1,18 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { getStoredSession, onTotpRequired, subscribeSession } from "../api/session";
-import { LanguageSwitcher } from "../shared/i18n";
-import { ThemeToggle } from "../shared/theme";
 import {
   CONSOLE_URL,
   isSignupEnabled,
   isW4GalleryEnabled,
   isW4PacksEnabled,
-  isW5IntegrationsEnabled,
   isW5MarketplaceEnabled,
-  isW6ConsoleV2Enabled,
-  isW6PackOnboardingEnabled,
-  isW7BillingV2Enabled,
-  isW7EnterpriseEnabled,
-  isW7ReferralsEnabled,
-  isW7TeamRbacV2Enabled,
-  V7_UI,
 } from "../shared/constants";
+import { LanguageSwitcher, useOptionalLocale, type Locale } from "../shared/i18n";
+import { ThemeToggle } from "../shared/theme";
 import { ConsoleLayout } from "./ConsoleLayout";
 
-// All 9 core console pages are lazy-split so ConsoleApp initial JS stays ultra-lean (< 145 KB gz).
+// All core console pages are lazy-split so the console bundle stays lean.
 const AuthPage = lazy(() => import("./AuthFlowPages").then((m) => ({ default: m.AuthPage })));
 const AuthCallbackPage = lazy(() =>
   import("./AuthFlowPages").then((m) => ({ default: m.AuthCallbackPage })),
@@ -72,37 +64,118 @@ const AgentsPage = lazy(() =>
   import("./TasksAndAgentsPages").then((m) => ({ default: m.AgentsPage })),
 );
 
-const W2RuntimePage = lazy(() => import("./W2RuntimePage"));
 const W3CollabPage = lazy(() => import("./W3CollabPage"));
-const W6DesignSystemPage = lazy(() => import("./W6DesignSystemPage"));
-const W6WorkspaceHubPage = lazy(() => import("./W6WorkspaceHubPage"));
-const W6PackOnboardingPage = lazy(() => import("./W6PackOnboardingPage"));
 const W4PacksPage = lazy(() => import("./W4PacksPage"));
 const W5IntegrationsPage = lazy(() => import("./W5IntegrationsPage"));
 const W5MarketplacePage = lazy(() => import("./W5MarketplacePage"));
-const W7CommercialPage = lazy(() => import("./W7CommercialPage"));
 const V9ControlCenterPage = lazy(() => import("./V9ControlCenterPage"));
 const RoomReplayPage = lazy(() => import("../replay/RoomReplayPage"));
-const Studio = V7_UI ? lazy(() => import("../v7/Studio")) : null;
-const studio = Studio && (
-  <Suspense>
-    <Studio />
-  </Suspense>
-);
+
+const LOADING_COPY = {
+  en: {
+    authCallback: "Completing sign-in…",
+    authTotp: "Loading two-factor verification…",
+    authLink: "Loading account link…",
+    onboarding: "Loading onboarding…",
+    checkout: "Loading checkout…",
+    mcpConsent: "Loading MCP authorization…",
+    device: "Loading device verification…",
+    invite: "Loading invitation…",
+    overview: "Loading overview…",
+    room: "Loading room…",
+    tasks: "Loading tasks…",
+    agents: "Loading agents…",
+    prs: "Loading pull requests…",
+    approvals: "Loading approvals…",
+    audit: "Loading audit log…",
+    billing: "Loading billing…",
+    settings: "Loading settings…",
+    advancedControls: "Loading advanced controls…",
+    replay: "Loading room replay…",
+    collab: "Loading workspace docs…",
+    packs: "Loading starter packs…",
+    integrations: "Loading integrations…",
+    marketplace: "Loading marketplace…",
+    loadingSignIn: "Loading sign-in…",
+    loadingSignUp: "Loading sign-up…",
+    createAccount: "Create an account",
+    signIn: "Sign in",
+  },
+  vi: {
+    authCallback: "Đang hoàn tất đăng nhập…",
+    authTotp: "Đang tải xác thực 2 bước…",
+    authLink: "Đang tải liên kết tài khoản…",
+    onboarding: "Đang tải thiết lập ban đầu…",
+    checkout: "Đang tải thanh toán…",
+    mcpConsent: "Đang tải cấp quyền MCP…",
+    device: "Đang tải xác minh thiết bị…",
+    invite: "Đang tải lời mời…",
+    overview: "Đang tải tổng quan…",
+    room: "Đang tải phòng…",
+    tasks: "Đang tải công việc…",
+    agents: "Đang tải agent…",
+    prs: "Đang tải pull request…",
+    approvals: "Đang tải phê duyệt…",
+    audit: "Đang tải nhật ký kiểm tra…",
+    billing: "Đang tải gói và thanh toán…",
+    settings: "Đang tải cài đặt…",
+    advancedControls: "Đang tải điều khiển nâng cao…",
+    replay: "Đang tải bản phát lại phòng…",
+    collab: "Đang tải tài liệu cộng tác…",
+    packs: "Đang tải gói khởi tạo…",
+    integrations: "Đang tải tích hợp…",
+    marketplace: "Đang tải kho tiện ích…",
+    loadingSignIn: "Đang tải đăng nhập…",
+    loadingSignUp: "Đang tải đăng ký…",
+    createAccount: "Tạo tài khoản",
+    signIn: "Đăng nhập",
+  },
+  ja: {
+    authCallback: "サインインを完了しています…",
+    authTotp: "2段階認証を読み込んでいます…",
+    authLink: "アカウント連携を読み込んでいます…",
+    onboarding: "初期設定を読み込んでいます…",
+    checkout: "チェックアウトを読み込んでいます…",
+    mcpConsent: "MCP認可を読み込んでいます…",
+    device: "デバイス確認を読み込んでいます…",
+    invite: "招待を読み込んでいます…",
+    overview: "概要を読み込んでいます…",
+    room: "ルームを読み込んでいます…",
+    tasks: "タスクを読み込んでいます…",
+    agents: "エージェントを読み込んでいます…",
+    prs: "プルリクエストを読み込んでいます…",
+    approvals: "承認を読み込んでいます…",
+    audit: "監査ログを読み込んでいます…",
+    billing: "プランと請求を読み込んでいます…",
+    settings: "設定を読み込んでいます…",
+    advancedControls: "詳細コントロールを読み込んでいます…",
+    replay: "ルームリプレイを読み込んでいます…",
+    collab: "コラボドキュメントを読み込んでいます…",
+    packs: "スターターパックを読み込んでいます…",
+    integrations: "連携を読み込んでいます…",
+    marketplace: "マーケットプレイスを読み込んでいます…",
+    loadingSignIn: "サインインを読み込んでいます…",
+    loadingSignUp: "サインアップを読み込んでいます…",
+    createAccount: "アカウントを作成",
+    signIn: "サインイン",
+  },
+} as const satisfies Record<Locale, Record<string, string>>;
 
 function RouteLoading({ label }: { label: string }) {
   return <div className="p-6 text-[13px] text-[var(--k-text-muted)]">{label}</div>;
 }
 
 function AuthRouteFallback({ mode }: { mode: "login" | "signup" }) {
+  const locale = useOptionalLocale();
+  const copy = LOADING_COPY[locale] ?? LOADING_COPY.en;
   const showAlternate = mode === "signup" || isSignupEnabled();
   const alternateHref = mode === "login" ? `${CONSOLE_URL}/signup` : `${CONSOLE_URL}/login`;
-  const alternateLabel = mode === "login" ? "Create an account" : "Sign in";
+  const alternateLabel = mode === "login" ? copy.createAccount : copy.signIn;
   return (
     <div className="k-mesh-bg flex min-h-screen items-center justify-center bg-[var(--k-bg)] p-6">
       <div className="w-full max-w-md rounded-[22px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 text-center shadow-[var(--k-shadow-card)]">
         <div className="text-[14px] font-semibold text-[var(--k-text)]">
-          {mode === "login" ? "Loading sign-in…" : "Loading sign-up…"}
+          {mode === "login" ? copy.loadingSignIn : copy.loadingSignUp}
         </div>
         {showAlternate && (
           <p className="mt-2 text-[12.5px] text-[var(--k-text-muted)]">
@@ -166,7 +239,14 @@ function StandaloneThemeShell({ children }: { children: ReactNode }) {
   );
 }
 
+function lazyRoute(element: ReactNode, label: string) {
+  return <Suspense fallback={<RouteLoading label={label} />}>{element}</Suspense>;
+}
+
 export default function ConsoleRoutes() {
+  const locale = useOptionalLocale();
+  const copy = LOADING_COPY[locale] ?? LOADING_COPY.en;
+
   return (
     <>
       <TotpRedirectBridge />
@@ -174,77 +254,29 @@ export default function ConsoleRoutes() {
         <Route
           path="signup"
           element={
-            isSignupEnabled() && studio ? (
-              studio
-            ) : (
-              <Suspense fallback={<AuthRouteFallback mode="signup" />}>
-                <AuthPage mode="signup" />
-              </Suspense>
-            )
+            <Suspense fallback={<AuthRouteFallback mode="signup" />}>
+              <AuthPage mode="signup" />
+            </Suspense>
           }
         />
         <Route
           path="login"
           element={
-            studio ?? (
-              <Suspense fallback={<AuthRouteFallback mode="login" />}>
-                <AuthPage mode="login" />
-              </Suspense>
-            )
-          }
-        />
-        <Route
-          path="auth/callback"
-          element={
-            <Suspense fallback={<RouteLoading label="Completing sign-in…" />}>
-              <AuthCallbackPage />
+            <Suspense fallback={<AuthRouteFallback mode="login" />}>
+              <AuthPage mode="login" />
             </Suspense>
           }
         />
-        <Route
-          path="auth/totp"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading two-factor verification…" />}>
-              <AuthTotpPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="auth/link"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading account link…" />}>
-              <AuthLinkPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="onboarding"
-          element={
-            studio ?? (
-              <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
-                <OnboardingPage />
-              </Suspense>
-            )
-          }
-        />
-        {studio && <Route index element={studio} />}
-        {studio && <Route path="rooms/:roomId?" element={studio} />}
-        {studio && <Route path="rooms/:roomId/connect" element={studio} />}
-        <Route
-          path="checkout"
-          element={
-            <Suspense fallback={<RouteLoading label="Loading checkout…" />}>
-              <CheckoutPage />
-            </Suspense>
-          }
-        />
+        <Route path="auth/callback" element={lazyRoute(<AuthCallbackPage />, copy.authCallback)} />
+        <Route path="auth/totp" element={lazyRoute(<AuthTotpPage />, copy.authTotp)} />
+        <Route path="auth/link" element={lazyRoute(<AuthLinkPage />, copy.authLink)} />
+        <Route path="onboarding" element={lazyRoute(<OnboardingPage />, copy.onboarding)} />
+        <Route path="checkout" element={lazyRoute(<CheckoutPage />, copy.checkout)} />
         <Route
           path="oauth/mcp/consent"
           element={
             <StandaloneThemeShell>
-              <Suspense fallback={<RouteLoading label="Loading MCP authorization…" />}>
-                <McpOAuthConsentPage />
-              </Suspense>
+              {lazyRoute(<McpOAuthConsentPage />, copy.mcpConsent)}
             </StandaloneThemeShell>
           }
         />
@@ -252,9 +284,7 @@ export default function ConsoleRoutes() {
           path="device"
           element={
             <StandaloneThemeShell>
-              <Suspense fallback={<RouteLoading label="Loading device verification…" />}>
-                <McpDeviceApprovePage />
-              </Suspense>
+              {lazyRoute(<McpDeviceApprovePage />, copy.device)}
             </StandaloneThemeShell>
           }
         />
@@ -262,194 +292,45 @@ export default function ConsoleRoutes() {
           path="invite/:token"
           element={
             <StandaloneThemeShell>
-              <Suspense fallback={<RouteLoading label="Loading invitation…" />}>
-                <InviteAcceptPage />
-              </Suspense>
+              {lazyRoute(<InviteAcceptPage />, copy.invite)}
             </StandaloneThemeShell>
           }
         />
 
         <Route element={<ConsoleLayout />}>
-          {!studio && <Route index element={<Navigate to="overview" replace />} />}
+          <Route index element={<Navigate to="overview" replace />} />
+          <Route path="overview" element={lazyRoute(<OverviewPage />, copy.overview)} />
+          <Route path="rooms" element={lazyRoute(<RoomPage />, copy.room)} />
+          <Route path="rooms/:roomId" element={lazyRoute(<RoomPage />, copy.room)} />
+          <Route path="tasks" element={lazyRoute(<TasksPage />, copy.tasks)} />
+          <Route path="agents" element={lazyRoute(<AgentsPage />, copy.agents)} />
           <Route
-            path="overview"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading overview…" />}>
-                <OverviewPage />
-              </Suspense>
-            }
+            path="integrations"
+            element={lazyRoute(<W5IntegrationsPage />, copy.integrations)}
           />
-          {!studio && (
-            <Route
-              path="rooms"
-              element={
-                <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
-                  <RoomPage />
-                </Suspense>
-              }
-            />
-          )}
-          <Route
-            path={studio ? "rooms/:roomId/classic" : "rooms/:roomId"}
-            element={
-              <Suspense fallback={<RouteLoading label="Loading room studio…" />}>
-                <RoomPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="tasks"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading tasks…" />}>
-                <TasksPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="agents"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading agents…" />}>
-                <AgentsPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="prs"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading pull requests…" />}>
-                <PullRequestsPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="approvals"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading approvals…" />}>
-                <ApprovalsPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="audit"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading audit log…" />}>
-                <AuditPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="billing"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading billing…" />}>
-                <BillingPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="settings"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading settings…" />}>
-                <SettingsPage />
-              </Suspense>
-            }
-          />
+          <Route path="billing" element={lazyRoute(<BillingPage />, copy.billing)} />
+          <Route path="settings" element={lazyRoute(<SettingsPage />, copy.settings)} />
+
+          {/* Secondary routes retained for direct links and flags */}
+          <Route path="prs" element={lazyRoute(<PullRequestsPage />, copy.prs)} />
+          <Route path="approvals" element={lazyRoute(<ApprovalsPage />, copy.approvals)} />
+          <Route path="audit" element={lazyRoute(<AuditPage />, copy.audit)} />
+          <Route path="collab" element={lazyRoute(<W3CollabPage />, copy.collab)} />
           <Route
             path="v9-control"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading V9/V10 Control Center…" />}>
-                <V9ControlCenterPage />
-              </Suspense>
-            }
+            element={lazyRoute(<V9ControlCenterPage />, copy.advancedControls)}
           />
           <Route
             path="replays/:slug"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading room replay…" />}>
-                <RoomReplayPage inConsole />
-              </Suspense>
-            }
-          />
-          <Route
-            path="runtime"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading runtime…" />}>
-                <W2RuntimePage initialTab="directory" />
-              </Suspense>
-            }
-          />
-          <Route
-            path="directory"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading directory…" />}>
-                <W2RuntimePage initialTab="directory" />
-              </Suspense>
-            }
-          />
-          <Route
-            path="collab"
-            element={
-              <Suspense fallback={<RouteLoading label="Loading collab…" />}>
-                <W3CollabPage />
-              </Suspense>
-            }
-          />
-          <Route
-            path="hub"
-            element={
-              isW6ConsoleV2Enabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading hub…" />}>
-                  <W6WorkspaceHubPage />
-                </Suspense>
-              ) : (
-                <Navigate to="overview" replace />
-              )
-            }
-          />
-          <Route
-            path="onboarding-v2"
-            element={
-              isW6PackOnboardingEnabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading onboarding…" />}>
-                  <W6PackOnboardingPage />
-                </Suspense>
-              ) : (
-                <Navigate to="overview" replace />
-              )
-            }
-          />
-          <Route
-            path="design-system"
-            element={
-              isW6ConsoleV2Enabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading design system…" />}>
-                  <W6DesignSystemPage />
-                </Suspense>
-              ) : (
-                <Navigate to="overview" replace />
-              )
-            }
+            element={lazyRoute(<RoomReplayPage inConsole />, copy.replay)}
           />
           <Route
             path="packs"
             element={
               isW4GalleryEnabled() || isW4PacksEnabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading pack gallery…" />}>
-                  <W4PacksPage />
-                </Suspense>
+                lazyRoute(<W4PacksPage />, copy.packs)
               ) : (
-                <Navigate to="overview" replace />
-              )
-            }
-          />
-          <Route
-            path="integrations"
-            element={
-              isW5IntegrationsEnabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading integrations…" />}>
-                  <W5IntegrationsPage />
-                </Suspense>
-              ) : (
-                <Navigate to="overview" replace />
+                <Navigate to="../overview" replace />
               )
             }
           />
@@ -457,29 +338,20 @@ export default function ConsoleRoutes() {
             path="marketplace"
             element={
               isW5MarketplaceEnabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading marketplace…" />}>
-                  <W5MarketplacePage />
-                </Suspense>
+                lazyRoute(<W5MarketplacePage />, copy.marketplace)
               ) : (
-                <Navigate to="overview" replace />
+                <Navigate to="../overview" replace />
               )
             }
           />
-          <Route
-            path="commercial"
-            element={
-              isW7BillingV2Enabled() ||
-              isW7TeamRbacV2Enabled() ||
-              isW7EnterpriseEnabled() ||
-              isW7ReferralsEnabled() ? (
-                <Suspense fallback={<RouteLoading label="Loading commercial…" />}>
-                  <W7CommercialPage />
-                </Suspense>
-              ) : (
-                <Navigate to="overview" replace />
-              )
-            }
-          />
+
+          {/* Legacy route redirects */}
+          <Route path="hub" element={<Navigate to="../overview" replace />} />
+          <Route path="design-system" element={<Navigate to="../overview" replace />} />
+          <Route path="directory" element={<Navigate to="../agents?tab=directory" replace />} />
+          <Route path="runtime" element={<Navigate to="../agents?tab=runtime" replace />} />
+          <Route path="commercial" element={<Navigate to="../billing" replace />} />
+          <Route path="onboarding-v2" element={<Navigate to="../onboarding" replace />} />
         </Route>
 
         <Route path="*" element={<Navigate to="overview" replace />} />

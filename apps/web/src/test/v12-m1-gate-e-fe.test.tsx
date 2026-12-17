@@ -16,7 +16,6 @@ vi.hoisted(() => {
 
 const envFlags = vi.hoisted(() => ({
   emailAuth: false,
-  v7Ui: false,
 }));
 
 vi.mock(import("../shared/constants"), async (original) => {
@@ -25,9 +24,6 @@ vi.mock(import("../shared/constants"), async (original) => {
     ...mod,
     get EMAIL_AUTH_ENABLED() {
       return envFlags.emailAuth;
-    },
-    get V7_UI() {
-      return envFlags.v7Ui;
     },
   };
 });
@@ -351,7 +347,6 @@ function sampleSession(bearer = "") {
 
 beforeEach(() => {
   envFlags.emailAuth = false;
-  envFlags.v7Ui = false;
   setupDom();
   clearSession();
   clearAuthHandoff();
@@ -1181,9 +1176,8 @@ describe("M1 Gate E FE fixes", () => {
     expect(host.container.text().toLowerCase()).toContain("email verification code");
   });
 
-  it("M7 & L6: closed signup renders AuthPage even with V7_UI, InviteAcceptPage hides signup & retries on network error, LanguageSwitcher present without duplicates, clean copy", async () => {
+  it("M7 & L6: closed signup renders AuthPage, InviteAcceptPage hides signup & retries on network error, LanguageSwitcher present without duplicates, clean copy", async () => {
     vi.stubEnv("VITE_ENABLE_SIGNUP", "false");
-    envFlags.v7Ui = true;
     vi.resetModules();
     const { default: FreshConsoleRoutes } = await import("../console/ConsoleRoutes");
     const { I18nProvider: FreshI18n } = await import("../shared/i18n");
@@ -1253,7 +1247,6 @@ describe("M1 Gate E FE fixes", () => {
 
     // AuthTotpPage & AuthLinkPage include LanguageSwitcher; AuthPage has single copy-cleaned switcher.
     vi.unstubAllEnvs();
-    envFlags.v7Ui = false;
     for (const el of [<AuthTotpPage key="t" />, <AuthLinkPage key="l" />]) {
       remount();
       vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonRes({}, 401));
