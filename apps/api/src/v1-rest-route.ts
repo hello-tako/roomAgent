@@ -1,5 +1,6 @@
 import { isId, type TaskCommandName } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { assertEntitlement, historyCutoffIso, planLimitResponse } from "./entitlements";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import {
   clampSseDurationMs,
@@ -245,6 +246,11 @@ function buildOpenApiSpec(baseUrl: string): Record<string, unknown> {
 
 function v1Err(c: Ctx, status: 400 | 401 | 403 | 404 | 409, code: string, message: string) {
   return c.json({ error: { code, message, request_id: c.get("requestId") } }, status);
+}
+
+async function requireToolCallQuota(c: Ctx, orgId: string): Promise<Response | null> {
+  const check = await assertEntitlement(c.env, orgId, { kind: "tool_calls", consume: true });
+  return check.ok ? null : planLimitResponse(c, check.denial);
 }
 
 async function resolveV1GatewayPrincipal(
@@ -533,6 +539,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
       },
     );
     if (principal.decision !== "ALLOW") return denyResponse(c, principal.reason);
+    const roomsQuota = await requireToolCallQuota(c, principal.orgId);
+    if (roomsQuota) return roomsQuota;
 
     if (principal.actorType === "employee") {
       const boundRoomId = principal.dpopBinding?.roomId ?? null;
@@ -655,12 +663,16 @@ export function registerV1RestRoutes(app: ApiApp): void {
           400,
         );
       }
+      const msgQuota = await requireToolCallQuota(c, principal.orgId);
+      if (msgQuota) return msgQuota;
+      const minCreatedAt = await historyCutoffIso(c.env, principal.orgId);
       const sinceLog = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).eventsSince({
         orgId: principal.orgId,
         roomId,
         actorType: principal.actorType,
         actorId: principal.actorId,
         afterSeq,
+        ...(minCreatedAt ? { minCreatedAt } : {}),
       });
       if (sinceLog.decision !== "ALLOW") {
         if (sinceLog.reason === "INVALID_SEQUENCE" && afterSeq > sinceLog.seq) {
@@ -684,6 +696,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
       return c.json({ room_id: roomId, events: sinceLog.events.slice(0, limit) });
     }
 
+    const msgQuota = await requireToolCallQuota(c, principal.orgId);
+    if (msgQuota) return msgQuota;
+    const minCreatedAt = await historyCutoffIso(c.env, principal.orgId);
     const log = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).history({
       orgId: principal.orgId,
       roomId,
@@ -691,6 +706,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       actorId: principal.actorId,
       beforeSeq: null,
       limit,
+      ...(minCreatedAt ? { minCreatedAt } : {}),
     });
     if (log.decision !== "ALLOW") {
       return c.json(
@@ -781,6 +797,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
     }
     const effectiveTaskId =
       rawTaskId && isId(rawTaskId, "task") ? rawTaskId : (principal.dpopBinding?.taskId ?? null);
+    const sendQuota = await requireToolCallQuota(c, principal.orgId);
+    if (sendQuota) return sendQuota;
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1msg_${randomHex(10)}`;
     const posted = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).postMessage({
       orgId: principal.orgId,
@@ -861,6 +879,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
         return v1Err(c, 403, w7Rbac.reason, "W7 role policy forbids access to this room.");
       }
     }
+    const memoryQuota = await requireToolCallQuota(c, principal.orgId);
+    if (memoryQuota) return memoryQuota;
     const memory = await c.env.ROOM.getByName(`room:${principal.orgId}:${roomId}`).memory({
       orgId: principal.orgId,
       roomId,
@@ -1060,6 +1080,9 @@ export function registerV1RestRoutes(app: ApiApp): void {
         400,
       );
     }
+    const taskListQuota = await requireToolCallQuota(c, principal.orgId);
+    if (taskListQuota) return taskListQuota;
+    const historyCutoff = (await historyCutoffIso(c.env, principal.orgId)) ?? null;
     if (principal.dpopBinding) {
       const rows = await c.env.DB.prepare(
         `SELECT id, room_id, title, objective, state, assignee_id, updated_at
@@ -1110,6 +1133,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
            WHERE org_id = ?
              AND room_id IN (${placeholders})
              AND (? IS NULL OR state = ?)
+             AND (? IS NULL OR created_at >= ?)
            ORDER BY updated_at DESC
            LIMIT 50`,
         )
@@ -1118,6 +1142,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
             ...effectiveIds,
             state ? state.toUpperCase() : null,
             state ? state.toUpperCase() : null,
+            historyCutoff,
+            historyCutoff,
           )
           .all<{
             id: string;
@@ -1137,6 +1163,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
        WHERE org_id = ?
          AND (? IS NULL OR room_id = ?)
          AND (? IS NULL OR state = ?)
+         AND (? IS NULL OR created_at >= ?)
        ORDER BY updated_at DESC
        LIMIT 50`,
     )
@@ -1146,6 +1173,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
         roomId ?? null,
         state ? state.toUpperCase() : null,
         state ? state.toUpperCase() : null,
+        historyCutoff,
+        historyCutoff,
       )
       .all<{
         id: string;
@@ -1249,6 +1278,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
         );
       }
     }
+    const taskCreateQuota = await requireToolCallQuota(c, principal.orgId);
+    if (taskCreateQuota) return taskCreateQuota;
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1tsk_${randomHex(10)}`;
     const res = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({
       orgId: principal.orgId,
@@ -1346,6 +1377,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
       }
     }
 
+    // In-flight task transitions (ack/start/submit/complete/cancel/fail) are never blocked by plan limits.
     const idempotencyKey = c.req.header("x-idempotency-key")?.trim() || `v1cmd_${randomHex(10)}`;
     const res = await c.env.TASK.getByName(`tasks:${principal.orgId}`).execute({
       orgId: principal.orgId,

@@ -12,6 +12,7 @@ import {
   isId,
 } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { resolveHttpPrincipal } from "./http-principal";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { enforceW7RoomRbacIfEnabled, resolveW7HumanRole } from "./w7-team-enterprise-growth";
@@ -37,6 +38,13 @@ export function registerArtifactRoutes(app: App): void {
     const uploaded = await readUpload(c);
     if (!uploaded.ok) {
       return uploaded.response;
+    }
+    const storageCheck = await assertEntitlement(c.env, orgId, {
+      kind: "storage_bytes",
+      bytes: uploaded.bytes.byteLength,
+    });
+    if (!storageCheck.ok) {
+      return planLimitResponse(c, storageCheck.denial);
     }
     const result = await c.env.ARTIFACT.getByName(`artifacts:${orgId}`).put({
       orgId,
@@ -68,6 +76,13 @@ export function registerArtifactRoutes(app: App): void {
     const uploaded = await readUpload(c);
     if (!uploaded.ok) {
       return uploaded.response;
+    }
+    const storageCheck = await assertEntitlement(c.env, orgId, {
+      kind: "storage_bytes",
+      bytes: uploaded.bytes.byteLength,
+    });
+    if (!storageCheck.ok) {
+      return planLimitResponse(c, storageCheck.denial);
     }
     const result = await c.env.ARTIFACT.getByName(`artifacts:${orgId}`).put({
       orgId,
@@ -388,6 +403,13 @@ async function reserveDirectUpload(
   if (!parsed.ok) {
     return parsed.response;
   }
+  const storageCheck = await assertEntitlement(c.env, actor.orgId, {
+    kind: "storage_bytes",
+    bytes: parsed.value.size,
+  });
+  if (!storageCheck.ok) {
+    return planLimitResponse(c, storageCheck.denial);
+  }
   const command: ArtifactUploadReserve = {
     ...actor,
     ...parsed.value,
@@ -428,6 +450,13 @@ async function streamReservedUpload(c: ArtifactContext): Promise<Response> {
   const body = c.req.raw.body;
   if (!checksum || !body) {
     return c.json(errorBody(requestId, "INVALID_INPUT", "Artifact body is empty."), 400);
+  }
+  const storageCheck = await assertEntitlement(c.env, orgId, {
+    kind: "storage_bytes",
+    bytes: size,
+  });
+  if (!storageCheck.ok) {
+    return planLimitResponse(c, storageCheck.denial);
   }
   try {
     const created = await c.env.ARTIFACTS.put(target.r2Key, body, {

@@ -123,11 +123,35 @@ export interface RoomLimitsCommand extends ActorCommand {
 export interface RoomReadCommand extends ActorCommand {
   afterSeq: number;
   minCreatedAt?: string;
+  sinceIso?: string;
+  historyDays?: number;
 }
 
 export interface RoomHistoryCommand extends ActorCommand {
   beforeSeq?: number | null;
   limit?: number;
+  minCreatedAt?: string;
+  sinceIso?: string;
+  historyDays?: number;
+}
+
+export interface RoomTasksCommand extends ActorCommand {
+  state?: string | null;
+  limit?: number;
+  minCreatedAt?: string;
+  sinceIso?: string;
+  historyDays?: number;
+}
+
+export interface RoomTasksResult extends RoomDecision {
+  tasks: Array<{
+    id: string;
+    title: string;
+    state: string;
+    assigneeId: string | null;
+    createdAt: string;
+    updatedAt: string;
+  }>;
 }
 
 export interface RoomWaitCommand extends ActorCommand {
@@ -354,6 +378,27 @@ function deny(reason: string, seq: number): RoomDecision {
 
 function allow(seq: number): RoomDecision {
   return { decision: "ALLOW", reason: "ALLOWED", seq };
+}
+
+function resolveHistoryCutoff(input: {
+  minCreatedAt?: string;
+  sinceIso?: string;
+  historyDays?: number;
+}): string | undefined {
+  if (typeof input.minCreatedAt === "string" && input.minCreatedAt.length > 0) {
+    return input.minCreatedAt;
+  }
+  if (typeof input.sinceIso === "string" && input.sinceIso.length > 0) {
+    return input.sinceIso;
+  }
+  if (
+    typeof input.historyDays === "number" &&
+    Number.isFinite(input.historyDays) &&
+    input.historyDays > 0
+  ) {
+    return new Date(Date.now() - input.historyDays * 86_400_000).toISOString();
+  }
+  return undefined;
 }
 
 // The caller owns the V7 gate. No event body, address or bearer capability in jobs.
@@ -2045,7 +2090,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (readSequence(command.afterSeq) === null || command.afterSeq > opened.seq) {
       return { ...deny("INVALID_SEQUENCE", opened.seq), events: [] };
     }
-    const events = this.replay(command.afterSeq, command.minCreatedAt);
+    const events = this.replay(command.afterSeq, resolveHistoryCutoff(command));
     if (events === null) {
       return { decision: "DENY", reason: "RESYNC_REQUIRED", seq: opened.seq, events: [] };
     }
@@ -2074,25 +2119,97 @@ export class RoomDO extends DurableObject<RoomEnv> {
     if (beforeSeq !== null && (!Number.isInteger(beforeSeq) || beforeSeq < 0)) {
       return { ...deny("INVALID_SEQUENCE", opened.seq), events: [] };
     }
+    const cutoff = resolveHistoryCutoff(command);
     const rows =
       beforeSeq === null
-        ? this.ctx.storage.sql
-            .exec<StoredEvent>(
-              `SELECT seq, event_id, type, body FROM events ORDER BY seq DESC LIMIT ?`,
-              limit,
-            )
-            .toArray()
-        : this.ctx.storage.sql
-            .exec<StoredEvent>(
-              `SELECT seq, event_id, type, body FROM events WHERE seq < ? ORDER BY seq DESC LIMIT ?`,
-              beforeSeq,
-              limit,
-            )
-            .toArray();
+        ? cutoff
+          ? this.ctx.storage.sql
+              .exec<StoredEvent>(
+                `SELECT seq, event_id, type, body FROM events WHERE created_at >= ? ORDER BY seq DESC LIMIT ?`,
+                cutoff,
+                limit,
+              )
+              .toArray()
+          : this.ctx.storage.sql
+              .exec<StoredEvent>(
+                `SELECT seq, event_id, type, body FROM events ORDER BY seq DESC LIMIT ?`,
+                limit,
+              )
+              .toArray()
+        : cutoff
+          ? this.ctx.storage.sql
+              .exec<StoredEvent>(
+                `SELECT seq, event_id, type, body FROM events WHERE seq < ? AND created_at >= ? ORDER BY seq DESC LIMIT ?`,
+                beforeSeq,
+                cutoff,
+                limit,
+              )
+              .toArray()
+          : this.ctx.storage.sql
+              .exec<StoredEvent>(
+                `SELECT seq, event_id, type, body FROM events WHERE seq < ? ORDER BY seq DESC LIMIT ?`,
+                beforeSeq,
+                limit,
+              )
+              .toArray();
     const events = rows
       .reverse()
       .map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
     return { ...allow(opened.seq), events };
+  }
+
+  async tasks(command: RoomTasksCommand): Promise<RoomTasksResult> {
+    const opened = await this.open(command, "task.read");
+    if (opened.decision === "DENY") {
+      return { ...opened, tasks: [] };
+    }
+    const member = await this.requireMember(command);
+    if (member) {
+      return { ...member, tasks: [] };
+    }
+    const limit =
+      command.limit === undefined
+        ? 50
+        : Number.isInteger(command.limit) && command.limit >= 1 && command.limit <= MAX_REPLAY
+          ? command.limit
+          : null;
+    if (limit === null) {
+      return { ...deny("INVALID_INPUT", opened.seq), tasks: [] };
+    }
+    const state =
+      typeof command.state === "string" && command.state.trim()
+        ? command.state.trim().toUpperCase()
+        : null;
+    const cutoff = resolveHistoryCutoff(command) ?? null;
+    const rows = await this.env.DB.prepare(
+      `SELECT id, title, state, assignee_id, created_at, updated_at
+       FROM tasks
+       WHERE org_id = ? AND room_id = ?
+         AND (? IS NULL OR state = ?)
+         AND (? IS NULL OR created_at >= ?)
+       ORDER BY updated_at DESC, id DESC
+       LIMIT ?`,
+    )
+      .bind(command.orgId, command.roomId, state, state, cutoff, cutoff, limit)
+      .all<{
+        id: string;
+        title: string;
+        state: string;
+        assignee_id: string | null;
+        created_at: string;
+        updated_at: string;
+      }>();
+    return {
+      ...allow(opened.seq),
+      tasks: rows.results.map((row) => ({
+        id: row.id,
+        title: row.title,
+        state: row.state,
+        assigneeId: row.assignee_id,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      })),
+    };
   }
 
   async waitEvents(command: RoomWaitCommand): Promise<RoomWaitResult> {

@@ -1,5 +1,6 @@
 import { isId } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
+import { assertEntitlement, denialBody, historyCutoffIso } from "./entitlements";
 import { randomHex, resolveGatewayPrincipal } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { limitedBody } from "./platform-control";
@@ -15,6 +16,14 @@ type Ctx = Context<EnvVars>;
 export const ACP_PROTOCOL_VERSION = "2026-01";
 const MAX_ACP_BODY_BYTES = 65_536;
 const ACP_MODES = new Set(["code", "architect", "ask", "daily"]);
+// `initialize` (handshake) and `session/cancel` (in-flight task cancellation) are exempt.
+const METERED_ACP_METHODS = new Set([
+  "session/new",
+  "session/prompt",
+  "session/events",
+  "fs/list_leases",
+  "fs/read_artifact",
+]);
 
 type ResolvedAcpPrincipal = {
   ok: true;
@@ -196,6 +205,29 @@ export function registerAcpRoutes(app: ApiApp): void {
     });
     if (!principal.ok) {
       return rpcErr(rpcId, -32001, `Unauthorized: ${principal.code}`, principal.status);
+    }
+
+    if (METERED_ACP_METHODS.has(method)) {
+      const toolCheck = await assertEntitlement(c.env, orgId, {
+        kind: "tool_calls",
+        consume: true,
+      });
+      if (!toolCheck.ok) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId,
+            ...denialBody(c.get("requestId") ?? "", toolCheck.denial),
+          }),
+          {
+            status: 402,
+            headers: {
+              "content-type": "application/json; charset=UTF-8",
+              "cache-control": "no-store",
+            },
+          },
+        );
+      }
     }
 
     if (method === "initialize") {
@@ -399,12 +431,14 @@ export function registerAcpRoutes(app: ApiApp): void {
       if (!isId(roomId, "room")) {
         return rpcErr(rpcId, -32602, "Valid room_id is required.", 400);
       }
+      const minCreatedAt = await historyCutoffIso(c.env, orgId);
       const log = await c.env.ROOM.getByName(`room:${orgId}:${roomId}`).eventsSince({
         orgId,
         roomId,
         actorType: principal.actorType,
         actorId: principal.actorId,
         afterSeq,
+        ...(minCreatedAt ? { minCreatedAt } : {}),
       });
       if (log.decision !== "ALLOW") {
         return rpcErr(

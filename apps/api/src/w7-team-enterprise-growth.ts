@@ -1,5 +1,6 @@
 import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono, MiddlewareHandler } from "hono";
+import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { resolveHttpPrincipal } from "./http-principal";
 import { verifyPlatformAdmin } from "./platform-admin";
@@ -2950,6 +2951,13 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       .first<{ created_by_user_id: string }>();
     if (!orgRow) {
       return scimError(c, 404, "Organization not found.");
+    }
+
+    if (active) {
+      const seatCheck = await assertEntitlement(c.env, scim.orgId, { kind: "seats" });
+      if (!seatCheck.ok) {
+        return planLimitResponse(c, seatCheck.denial);
+      }
     }
 
     const userId = createId("usr");

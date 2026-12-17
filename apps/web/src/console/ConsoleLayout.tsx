@@ -97,6 +97,7 @@ import "../shared/task-board.css";
 import { ThemeToggle, useSafeTheme } from "../shared/theme";
 import { Badge, KeyboardShortcutsModal, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { toggleStoredRoomMode } from "./room-mode";
+import { UpgradeRequiredModal } from "./UpgradeRequiredModal";
 
 export interface ConsoleContextValue {
   orgId: string;
@@ -1713,6 +1714,8 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         onClose={() => setShortcutsOpen(false)}
         title={t.console.shortcutsTitle}
       />
+
+      <UpgradeRequiredModal />
     </ConsoleContext.Provider>
   );
 }

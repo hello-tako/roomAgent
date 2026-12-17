@@ -1,4 +1,4 @@
-import { checkFeature, checkResourceLimit, meterToolCall } from "./entitlements";
+import { assertEntitlement, checkFeature, denialBody, enforcementEnabled } from "./entitlements";
 import { isGatewayBearerToken, resolveGatewayPrincipal } from "./gateway-auth";
 import {
   cancelWaiterSafely,
@@ -1042,11 +1042,15 @@ function buildMcpServer(
         const joinPolicy = await controls(env.DB, join.org_id, env);
         if (joinPolicy.locked || !joinPolicy.signup)
           return toolErr("FORBIDDEN", "New agent invitations are disabled.");
-        const agentLimit = await checkResourceLimit(env, join.org_id, "agents", {
+        const agentCheck = await assertEntitlement(env, join.org_id, {
+          kind: "agents",
           excludeEmployeeId: join.employee_id,
         });
-        if (agentLimit) {
-          return toolErr("PLAN_LIMIT_REACHED", "The workspace active agent limit was reached.");
+        if (!agentCheck.ok) {
+          const payload = denialBody("", agentCheck.denial);
+          return toolErr("PLAN_LIMIT_REACHED", payload.error.message, undefined, {
+            details: payload.error.details,
+          });
         }
         const redeemed = await env.AGENT.getByName(
           `agent:${join.org_id}:${join.employee_id}`,
@@ -1412,13 +1416,18 @@ function buildMcpServer(
               waited.events.length === 0
             ) {
               if (filtered.length > 0) {
-                const metered = await meterToolCall(env, employee.orgId);
+                const metered = await assertEntitlement(env, employee.orgId, {
+                  kind: "tool_calls",
+                  consume: true,
+                });
                 if (!metered.ok) {
-                  return toolErr("BUDGET_EXCEEDED", "quota_exceeded", undefined, {
-                    plan: metered.plan_code,
-                    limit: metered.limit,
-                    used: metered.used,
-                    reset_at: metered.reset_at,
+                  const payload = denialBody("", metered.denial);
+                  return toolErr("PLAN_LIMIT_REACHED", payload.error.message, undefined, {
+                    plan: metered.denial.plan_code,
+                    limit: metered.denial.limit,
+                    used: metered.denial.used,
+                    reset_at: metered.denial.reset_at,
+                    details: payload.error.details,
                   });
                 }
               }
@@ -4988,6 +4997,43 @@ export function registerMcpRoutes(
           headers: { "content-type": "application/json" },
         });
       }
+      if (toolName === "room_join" && enforcementEnabled(c.env)) {
+        const rawCode = typeof callArgs?.join_code === "string" ? callArgs.join_code : "";
+        if (HEX_64_RE.test(rawCode)) {
+          const join = await c.env.DB.prepare(
+            `SELECT org_id, employee_id FROM join_codes
+             WHERE code_hash = ? AND status = 'active' AND used_at IS NULL
+               AND revoked_at IS NULL AND expires_at > ?`,
+          )
+            .bind(await sha256Hex(rawCode), new Date().toISOString())
+            .first<{ org_id: string; employee_id: string }>();
+          if (join) {
+            const joinPolicy = await controls(c.env.DB, join.org_id, c.env);
+            if (!joinPolicy.locked && joinPolicy.signup) {
+              const agentCheck = await assertEntitlement(c.env, join.org_id, {
+                kind: "agents",
+                excludeEmployeeId: join.employee_id,
+              });
+              if (!agentCheck.ok) {
+                return new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: rpcId,
+                    ...denialBody(c.get("requestId") ?? "", agentCheck.denial),
+                  }),
+                  {
+                    status: 402,
+                    headers: {
+                      "content-type": "application/json; charset=UTF-8",
+                      "cache-control": "no-store",
+                    },
+                  },
+                );
+              }
+            }
+          }
+        }
+      }
       if (
         employee &&
         toolName &&
@@ -5006,7 +5052,8 @@ export function registerMcpRoutes(
             );
           }
         }
-        // B3: active MCP tool calls are metered per workspace and period; idle/lifecycle tools are exempt.
+        // B3: active MCP tool calls are metered per workspace and period; idle/lifecycle tools
+        // and in-flight task transitions (task_update/task_handoff) are exempt.
         if (
           ![
             "room_whoami",
@@ -5018,17 +5065,40 @@ export function registerMcpRoutes(
             "room_emit_activity",
             "kumiro_identity",
             "room_get_elicitation",
+            "task_update",
+            "task_handoff",
           ].includes(toolName)
         ) {
-          const metered = await meterToolCall(c.env, employee.orgId);
+          const metered = await assertEntitlement(c.env, employee.orgId, {
+            kind: "tool_calls",
+            consume: true,
+          });
           if (!metered.ok) {
-            return jsonRpcError(rpcId, -32029, "quota_exceeded", 200, {
-              code: "quota_exceeded",
-              plan: metered.plan_code,
-              limit: metered.limit,
-              used: metered.used,
-              reset_at: metered.reset_at,
-            });
+            const payload = denialBody(c.get("requestId") ?? "", metered.denial);
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpcId,
+                error: {
+                  ...payload.error,
+                  rpc_code: -32029,
+                  data: {
+                    ...payload.error.details,
+                    code: "PLAN_LIMIT_REACHED",
+                    plan: metered.denial.plan_code,
+                    used: metered.denial.used,
+                    ...(metered.denial.reset_at ? { reset_at: metered.denial.reset_at } : {}),
+                  },
+                },
+              }),
+              {
+                status: 402,
+                headers: {
+                  "content-type": "application/json; charset=UTF-8",
+                  "cache-control": "no-store",
+                },
+              },
+            );
           }
         }
       }

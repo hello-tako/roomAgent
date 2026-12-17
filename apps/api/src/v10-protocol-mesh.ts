@@ -12,6 +12,7 @@ import {
 import { isPermissionCode } from "@ai-company/policy";
 import type { RoomEnvelope } from "@ai-company/room";
 import type { Context, Hono } from "hono";
+import { historyCutoffIso } from "./entitlements";
 import { resolveGatewayPrincipal, randomHex, type GatewayPrincipal } from "./gateway-auth";
 import { controls, limitedBody } from "./platform-control";
 import { recordRoomActivity, type RoomActor } from "./room-access";
@@ -6255,6 +6256,7 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
 
     // Preload pending elicitations (`input-required`), recent glass-box/artifacts for immediate A2A catchup.
     const nowIso = new Date().toISOString();
+    const minCreatedAt = await historyCutoffIso(c.env, auth.actor.orgId);
     const [pendingElics, recentArtifacts, recentWorktrees, historyRes] = await Promise.all([
       c.env.DB.prepare(
         `SELECT id, question, options_json, allow_free_text, request_seq, expires_at
@@ -6309,7 +6311,7 @@ export function registerV10ProtocolMeshRoutes(app: ApiApp): void {
           verified_receipt_sha256: string;
           created_at: string;
         }>(),
-      stub.eventsSince({ ...base, afterSeq: sinceSeq }),
+      stub.eventsSince({ ...base, afterSeq: sinceSeq, ...(minCreatedAt ? { minCreatedAt } : {}) }),
     ]);
 
     const enc = new TextEncoder();

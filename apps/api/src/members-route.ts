@@ -4,6 +4,7 @@
 import type { Context, Hono } from "hono";
 import { isId, sha256Hex } from "@ai-company/domain";
 import { isHumanWorkspaceRole, type HumanWorkspaceRole } from "@ai-company/policy";
+import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { randomHex } from "./gateway-auth";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { resolveW7HumanRole, syncW7RoleBindingFromMembership } from "./w7-team-enterprise-growth";
@@ -298,6 +299,11 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
+    const seatCheck = await assertEntitlement(c.env, orgId, { kind: "seats" });
+    if (!seatCheck.ok) {
+      return planLimitResponse(c, seatCheck.denial);
+    }
+
     const inviteId = `hinv_${randomHex(16)}`;
     const rawToken = `kmr_inv_${randomHex(24)}`;
     const now = new Date();
@@ -495,6 +501,15 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
+    const seatCheck = await assertEntitlement(c.env, invite.org_id, {
+      kind: "seats",
+      excludeInviteId: invite.id,
+      targetUserId: userId,
+    });
+    if (!seatCheck.ok) {
+      return planLimitResponse(c, seatCheck.denial);
+    }
+
     const consumed = await c.env.DB.prepare(
       `UPDATE organization_human_invites
        SET status = 'accepted', accepted_by_user_id = ?, accepted_at = ?
@@ -648,6 +663,10 @@ export function registerHumanMemberRoutes(app: App): void {
           403,
         );
       }
+      const inviteSeatCheck = await assertEntitlement(c.env, orgId, { kind: "seats" });
+      if (!inviteSeatCheck.ok) {
+        return planLimitResponse(c, inviteSeatCheck.denial);
+      }
       const inviteId = `hinv_${randomHex(16)}`;
       const rawToken = `kmr_inv_${randomHex(24)}`;
       const now = new Date();
@@ -695,6 +714,14 @@ export function registerHumanMemberRoutes(app: App): void {
         },
         400,
       );
+    }
+
+    const memberSeatCheck = await assertEntitlement(c.env, orgId, {
+      kind: "seats",
+      targetUserId,
+    });
+    if (!memberSeatCheck.ok) {
+      return planLimitResponse(c, memberSeatCheck.denial);
     }
 
     const res = await c.env.ORGANIZATION.getByName(`org:${orgId}`).upsertHumanMember({
