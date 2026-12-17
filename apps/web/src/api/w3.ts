@@ -1,5 +1,6 @@
 import { themes } from "../../../../packages/brand/src/tokens";
-import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
+import { inspectApiErrorResponse } from "./errors";
+import { ApiError, makeIdempotencyKey, readCsrfCookie, requestJson } from "./kumiro";
 import { apiHref } from "./origin";
 import { getHuman } from "./session";
 
@@ -243,9 +244,10 @@ async function parseFetchError(
   const errText = await res.text().catch(() => "");
   let code = fallbackCode;
   let message = errText || fallbackMessage;
+  let parsed: unknown = null;
   if (errText.trim()) {
     try {
-      const parsed: unknown = JSON.parse(errText);
+      parsed = JSON.parse(errText);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const root = parsed as Record<string, unknown>;
         const errObj =
@@ -260,9 +262,11 @@ async function parseFetchError(
         }
       }
     } catch {
+      parsed = null;
       // Keep fallbackCode and raw errText || fallbackMessage
     }
   }
+  inspectApiErrorResponse(res.status, parsed);
   return new ApiError(res.status, code, message);
 }
 
@@ -933,6 +937,10 @@ export async function uploadArtifactMedia(
   };
   if (human?.token) {
     headers.authorization = `Bearer ${human.token}`;
+  }
+  const csrf = readCsrfCookie();
+  if (csrf) {
+    headers["x-csrf-token"] = csrf;
   }
   let body: BodyInit;
   if (fileOrBytes instanceof Blob || fileOrBytes instanceof ArrayBuffer) {

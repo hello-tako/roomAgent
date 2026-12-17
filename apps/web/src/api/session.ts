@@ -117,9 +117,17 @@ export function getStoredSession(now = Date.now()): StoredSession | null {
         }
       } else {
         current = null;
+        if (raw !== null && raw !== undefined) {
+          storage()?.removeItem(KEY);
+        }
       }
     } catch {
       current = null;
+      try {
+        storage()?.removeItem(KEY);
+      } catch {
+        // ignore
+      }
     }
   }
   if (current && sessionExpired(current, now)) {

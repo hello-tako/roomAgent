@@ -1,14 +1,19 @@
 import { AlertTriangle, CheckCircle2, KeyRound, Link2, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { allItems, ApiError, listEmployees } from "../api/kumiro";
-import { getStoredSession } from "../api/session";
+import {
+  allItems,
+  ApiError,
+  hydrateSessionFromCookie,
+  listEmployees,
+  readCsrfCookie,
+} from "../api/kumiro";
+import { apiHref } from "../api/origin";
+import { getStoredSession, subscribeSession, type StoredSession } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
-import { BRAND_URLS, CONSOLE_URL, V7_UI } from "../shared/constants";
+import { CONSOLE_URL, V7_UI } from "../shared/constants";
 import { ConvergenceRoomIcon, ProtocolMcpIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge } from "../shared/ui";
-
-const API_URL = BRAND_URLS.API_URL;
 
 type TargetRoomInfo = {
   id: string;
@@ -51,24 +56,47 @@ async function readJsonSafely<T>(res: Response): Promise<T | null> {
   }
 }
 
-// Note: T019 same-origin BFF proxy handles __Host-kumiro_csrf directly in M1;
-// the web client does not currently invoke /human-sessions/cookie to cache a CSRF token.
-function readCsrfCookie(): string {
-  if (typeof document === "undefined" || !document.cookie) return "";
-  for (const rawPart of document.cookie.split(";")) {
-    const part = rawPart.trim();
-    if (part.startsWith("__Host-kumiro_csrf=")) {
-      const eq = part.indexOf("=");
-      if (eq > 0) {
-        try {
-          return decodeURIComponent(part.slice(eq + 1).trim());
-        } catch {
-          return "";
-        }
-      }
+function useHydratedConsoleSession(): {
+  session: StoredSession | null;
+  authChecked: boolean;
+  startedSignedIn: boolean;
+} {
+  const [session, setSession] = useState<StoredSession | null>(() => getStoredSession());
+  const [startedSignedIn] = useState(() => session !== null);
+  const [authChecked, setAuthChecked] = useState(() => session !== null);
+
+  useEffect(() => {
+    const unsub = subscribeSession(() => {
+      const next = getStoredSession();
+      setSession(next);
+      if (next) setAuthChecked(true);
+    });
+    const stored = getStoredSession();
+    if (stored) {
+      setSession(stored);
+      setAuthChecked(true);
+      return unsub;
     }
-  }
-  return "";
+    let active = true;
+    void hydrateSessionFromCookie()
+      .then((hydrated) => {
+        if (!active) return;
+        setSession(hydrated);
+      })
+      .catch(() => {
+        if (!active) return;
+        setSession(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  return { session, authChecked, startedSignedIn };
 }
 
 async function loadConsentEmployees(orgId: string, signal: AbortSignal) {
@@ -101,18 +129,17 @@ export function McpOAuthConsentPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = getStoredSession();
-  const [startedSignedIn] = useState(!!session);
+  const { session, authChecked, startedSignedIn } = useHydratedConsoleSession();
   const returnTarget = `${location.pathname}${location.search}`;
 
   useEffect(() => {
-    if (!session) {
+    if (authChecked && !session) {
       const reason = startedSignedIn ? "reason=expired&" : "";
       void navigate(`${CONSOLE_URL}/login?${reason}next=${encodeURIComponent(returnTarget)}`, {
         replace: true,
       });
     }
-  }, [session, startedSignedIn, navigate, returnTarget]);
+  }, [authChecked, session, startedSignedIn, navigate, returnTarget]);
 
   useEffect(() => {
     if (!session) return;
@@ -131,11 +158,11 @@ export function McpOAuthConsentPage() {
         ? `&room_id=${encodeURIComponent(roomId)}&org_id=${encodeURIComponent(session.orgId)}`
         : "");
     const infoRequest = roomId
-      ? fetch(`${API_URL}/oauth/mcp/client-info?${infoQuery}`, {
+      ? fetch(apiHref(`/oauth/mcp/client-info?${infoQuery}`), {
           credentials: "include",
           headers: session.token ? { authorization: `Bearer ${session.token}` } : undefined,
         })
-      : fetch(`${API_URL}/oauth/mcp/client-info?${infoQuery}`);
+      : fetch(apiHref(`/oauth/mcp/client-info?${infoQuery}`));
     infoRequest
       .then(async (r) => {
         if (!r.ok) return null;
@@ -239,7 +266,7 @@ export function McpOAuthConsentPage() {
         />
         <div className="relative z-10 flex items-center gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-card)]">
           <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
-          <span>Redirecting to sign in...</span>
+          <span>{authChecked ? "Redirecting to sign in..." : "Checking session..."}</span>
         </div>
       </div>
     );
@@ -264,7 +291,7 @@ export function McpOAuthConsentPage() {
     setError(null);
     try {
       const csrfToken = readCsrfCookie();
-      const res = await fetch(`${API_URL}/oauth/mcp/consent`, {
+      const res = await fetch(apiHref("/oauth/mcp/consent"), {
         method: "POST",
         credentials: "include",
         headers: {
@@ -553,20 +580,19 @@ export function McpDeviceApprovePage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const session = getStoredSession();
+  const { session, authChecked, startedSignedIn } = useHydratedConsoleSession();
   const sessionOrgId = session?.orgId ?? "";
   const authBearer = session ? session.token : "";
-  const [startedSignedIn] = useState(!!session);
   const returnTarget = `${location.pathname}${location.search}`;
 
   useEffect(() => {
-    if (!session) {
+    if (authChecked && !session) {
       const reason = startedSignedIn ? "reason=expired&" : "";
       void navigate(`${CONSOLE_URL}/login?${reason}next=${encodeURIComponent(returnTarget)}`, {
         replace: true,
       });
     }
-  }, [session, startedSignedIn, navigate, returnTarget]);
+  }, [authChecked, session, startedSignedIn, navigate, returnTarget]);
 
   const fetchDeviceInfo = useCallback(
     async (rawCode: string) => {
@@ -581,7 +607,9 @@ export function McpDeviceApprovePage() {
       setDeviceLookup({ status: "loading", code: normalized });
       try {
         const res = await fetch(
-          `${API_URL}/oauth/mcp/device/info?user_code=${encodeURIComponent(normalized)}&org_id=${encodeURIComponent(sessionOrgId)}`,
+          apiHref(
+            `/oauth/mcp/device/info?user_code=${encodeURIComponent(normalized)}&org_id=${encodeURIComponent(sessionOrgId)}`,
+          ),
           {
             credentials: "include",
             headers: authBearer ? { authorization: `Bearer ${authBearer}` } : undefined,
@@ -728,7 +756,7 @@ export function McpDeviceApprovePage() {
         />
         <div className="relative z-10 flex items-center gap-3 rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] px-6 py-5 text-[13.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-card)]">
           <Loader2 className="h-4 w-4 animate-spin text-[var(--k-accent)]" />
-          <span>Redirecting to sign in...</span>
+          <span>{authChecked ? "Redirecting to sign in..." : "Checking session..."}</span>
         </div>
       </div>
     );
@@ -771,7 +799,7 @@ export function McpDeviceApprovePage() {
     setStatus(null);
     try {
       const csrfToken = readCsrfCookie();
-      const res = await fetch(`${API_URL}/oauth/mcp/device/approve`, {
+      const res = await fetch(apiHref("/oauth/mcp/device/approve"), {
         method: "POST",
         credentials: "include",
         headers: {

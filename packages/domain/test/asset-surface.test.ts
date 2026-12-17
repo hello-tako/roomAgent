@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { themes } from "../../brand/src/tokens";
 import { assetSurface } from "../src/asset-surface";
 import { origins } from "../src/brand";
@@ -259,5 +259,126 @@ describe("native asset Workers", () => {
     expect(notModified.status).toBe(304);
     expect(notModified.body).toBeNull();
     expect(canceledBody).toBe(true);
+  });
+
+  it("rejects malformed/traversal BFF paths with 400 and blocks admin/webhook routes with 404", async () => {
+    const forwarded: string[] = [];
+    const env = {
+      ...fixture,
+      API: {
+        fetch: async (req: Request) => {
+          forwarded.push(req.url);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    };
+    const consoleWorker = assetSurface("console");
+
+    for (const badPath of ["/api//evil.com/x", "/api//evil.com:99999", "/api/\\evil"]) {
+      const res = await consoleWorker.fetch(new Request(urls.CONSOLE_URL + badPath), env);
+      expect(res.status, `expected 400 for ${badPath}`).toBe(400);
+      expect(res.headers.get("cache-control")).toContain("no-store");
+      expect(await res.json()).toEqual({
+        error: { code: "INVALID_PATH", message: "Invalid API path." },
+      });
+    }
+
+    // Literal backslash or control char inside parsed pathname is also rejected with 400.
+    const RealURL = globalThis.URL;
+    for (const rawPathname of ["/api/foo\\bar", "/api/foo\x00bar", "/api/foo\r\nbar"]) {
+      vi.stubGlobal(
+        "URL",
+        class MockURL extends RealURL {
+          override get pathname() {
+            return this.href.startsWith(urls.CONSOLE_URL + "/api/probe")
+              ? rawPathname
+              : super.pathname;
+          }
+        },
+      );
+      try {
+        const res = await consoleWorker.fetch(new Request(urls.CONSOLE_URL + "/api/probe"), env);
+        expect(res.status, `expected 400 for ${JSON.stringify(rawPathname)}`).toBe(400);
+        expect(res.headers.get("cache-control")).toContain("no-store");
+        expect(await res.json()).toEqual({
+          error: { code: "INVALID_PATH", message: "Invalid API path." },
+        });
+      } finally {
+        vi.stubGlobal("URL", RealURL);
+      }
+    }
+
+    for (const blockedPath of [
+      "/api/admin",
+      "/api/admin/orgs",
+      "/api/billing/webhook",
+      "/api/billing/v2/webhook",
+      "/api/billing/webhook/",
+      "/api/foo/../admin/orgs",
+    ]) {
+      const res = await consoleWorker.fetch(new Request(urls.CONSOLE_URL + blockedPath), env);
+      expect(res.status, `expected 404 for ${blockedPath}`).toBe(404);
+      expect(res.headers.get("cache-control")).toContain("no-store");
+      expect(await res.json()).toEqual({
+        error: { code: "NOT_FOUND", message: "Not found." },
+      });
+    }
+    expect(forwarded).toEqual([]);
+
+    const okRes = await consoleWorker.fetch(new Request(urls.CONSOLE_URL + "/api/health?a=1"), env);
+    expect(okRes.status).toBe(200);
+    expect(forwarded).toEqual([urls.API_URL + "/health?a=1"]);
+  });
+
+  it("allows Cloudflare Turnstile on landing CSP only and adds explicit wss:// console host to console CSP", async () => {
+    const plainAssets = {
+      ASSETS: {
+        fetch: async () =>
+          new Response("<!doctype html><div>ok</div>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
+      },
+    };
+    const parseDirectives = (csp: string) =>
+      Object.fromEntries(
+        csp.split(";").map((part) => {
+          const [name, ...rest] = part.trim().split(/\s+/);
+          return [name ?? "", rest.join(" ")];
+        }),
+      );
+
+    const landingRes = await assetSurface("landing").fetch(
+      new Request(urls.SITE_URL + "/"),
+      plainAssets,
+    );
+    const landingCsp = parseDirectives(landingRes.headers.get("content-security-policy") ?? "");
+    expect(landingCsp["script-src"]).toContain("https://challenges.cloudflare.com");
+    expect(landingCsp["connect-src"]).toContain("https://challenges.cloudflare.com");
+    expect(landingCsp["frame-src"]).toContain("https://challenges.cloudflare.com");
+
+    const consoleRes = await assetSurface("console").fetch(
+      new Request(urls.CONSOLE_URL + "/"),
+      plainAssets,
+    );
+    const consoleCsp = parseDirectives(consoleRes.headers.get("content-security-policy") ?? "");
+    expect(consoleCsp["frame-src"]).toBe("'none'");
+    expect(consoleCsp["script-src"]).not.toContain("challenges.cloudflare.com");
+    expect(consoleCsp["connect-src"]).toContain("'self'");
+    expect(consoleCsp["connect-src"]).toContain(urls.API_URL);
+    expect(consoleCsp["connect-src"]).toContain(urls.API_URL.replace(/^https:/, "wss:"));
+    expect(consoleCsp["connect-src"]).toContain(urls.CONSOLE_URL.replace(/^https:/, "wss:"));
+
+    const adminRes = await assetSurface("admin").fetch(
+      new Request(urls.ADMIN_URL + "/"),
+      plainAssets,
+    );
+    const adminCsp = parseDirectives(adminRes.headers.get("content-security-policy") ?? "");
+    expect(adminCsp["frame-src"]).toBe("'none'");
+    expect(adminCsp["script-src"]).not.toContain("challenges.cloudflare.com");
+    expect(adminCsp["connect-src"]).not.toContain("challenges.cloudflare.com");
   });
 });

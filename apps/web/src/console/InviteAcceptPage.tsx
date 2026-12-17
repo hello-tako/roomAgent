@@ -1,8 +1,9 @@
-import { AlertTriangle, CheckCircle2, Clock, Loader2, MailCheck } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Loader2, MailCheck, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   acceptInvite,
+  ApiError,
   errorText,
   hydrateSessionFromCookie,
   previewInvite,
@@ -11,7 +12,7 @@ import {
 } from "../api/kumiro";
 import { getStoredSession, type StoredSession } from "../api/session";
 import { KumiroWordmark } from "../shared/brand";
-import { CONSOLE_BASE, CONSOLE_URL } from "../shared/constants";
+import { CONSOLE_BASE, CONSOLE_URL, isSignupEnabled } from "../shared/constants";
 import { Badge } from "../shared/ui";
 
 function displayRole(role: string): string {
@@ -41,12 +42,15 @@ export function InviteAcceptPage() {
   const [preview, setPreview] = useState<InvitePreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(true);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewRetryable, setPreviewRetryable] = useState(false);
+  const [previewRetry, setPreviewRetry] = useState(0);
 
   const [session, setSession] = useState<StoredSession | null>(() => getStoredSession());
   const [authChecked, setAuthChecked] = useState<boolean>(() => getStoredSession() !== null);
 
   const [accepting, setAccepting] = useState(false);
   const [acceptError, setAcceptError] = useState<string | null>(null);
+  const signupOpen = isSignupEnabled();
 
   useEffect(() => {
     document.title = "Workspace invitation · Kumiro";
@@ -56,44 +60,60 @@ export function InviteAcceptPage() {
     if (!trimmed) {
       setPreview(null);
       setPreviewError("This invitation link is missing a token.");
+      setPreviewRetryable(false);
       setPreviewLoading(false);
-    } else {
-      setPreviewLoading(true);
-      setPreviewError(null);
-      void previewInvite(trimmed)
-        .then((data) => {
-          if (!active) return;
-          setPreview(data);
-        })
-        .catch((err: unknown) => {
-          if (!active) return;
-          setPreview(null);
-          setPreviewError(errorText(err, "This invitation link is invalid or unavailable."));
-        })
-        .finally(() => {
-          if (active) setPreviewLoading(false);
-        });
+      return;
     }
 
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setPreviewRetryable(false);
+    void previewInvite(trimmed)
+      .then((data) => {
+        if (!active) return;
+        setPreview(data);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setPreview(null);
+        if (err instanceof ApiError) {
+          setPreviewRetryable(err.status >= 500);
+          setPreviewError(err.message);
+        } else {
+          setPreviewRetryable(true);
+          setPreviewError("Could not load invitation. Check your connection and try again.");
+        }
+      })
+      .finally(() => {
+        if (active) setPreviewLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [token, previewRetry]);
+
+  useEffect(() => {
+    let active = true;
     const stored = getStoredSession();
     if (stored) {
       setSession(stored);
       setAuthChecked(true);
-    } else {
-      setAuthChecked(false);
-      void hydrateSessionFromCookie()
-        .then((hydrated) => {
-          if (!active) return;
-          setSession(hydrated);
-        })
-        .catch(() => {
-          if (!active) return;
-          setSession(null);
-        })
-        .finally(() => {
-          if (active) setAuthChecked(true);
-        });
+      return;
     }
+    setAuthChecked(false);
+    void hydrateSessionFromCookie()
+      .then((hydrated) => {
+        if (!active) return;
+        setSession(hydrated);
+      })
+      .catch(() => {
+        if (!active) return;
+        setSession(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
 
     return () => {
       active = false;
@@ -161,6 +181,17 @@ export function InviteAcceptPage() {
               {previewError ?? "This invitation link is invalid or has expired."}
             </p>
             <div className="mt-6 flex flex-col gap-2.5">
+              {previewRetryable && trimmedToken && (
+                <button
+                  type="button"
+                  data-testid="invite-retry-button"
+                  onClick={() => setPreviewRetry((n) => n + 1)}
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)]"
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  Retry
+                </button>
+              )}
               <Link
                 to={session ? `${CONSOLE_BASE}/overview` : `${CONSOLE_URL}/login`}
                 className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)]"
@@ -274,13 +305,15 @@ export function InviteAcceptPage() {
                 >
                   Sign in to accept
                 </Link>
-                <Link
-                  to={signupHref}
-                  data-testid="invite-signup-link"
-                  className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-hover)]"
-                >
-                  Create account to accept
-                </Link>
+                {signupOpen && (
+                  <Link
+                    to={signupHref}
+                    data-testid="invite-signup-link"
+                    className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-4 py-2 text-[13.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-hover)]"
+                  >
+                    Create account to accept
+                  </Link>
+                )}
               </div>
             )}
           </div>

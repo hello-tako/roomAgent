@@ -81,8 +81,22 @@ function asNullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function sanitizeUpgradeUrl(raw: string | undefined): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) {
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function sanitizeUpgradeUrl(raw: string | undefined): string {
+  if (
+    !raw ||
+    !raw.startsWith("/") ||
+    raw.startsWith("//") ||
+    raw.includes("\\") ||
+    hasControlChar(raw)
+  ) {
     return DEFAULT_UPGRADE_URL;
   }
   return raw;

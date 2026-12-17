@@ -275,12 +275,14 @@ async function fetchPackExportText(path: string, jsonKey: string): Promise<strin
   if (!human) {
     throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
   }
+  const headers: Record<string, string> = {};
+  if (human.token) {
+    headers.authorization = `Bearer ${human.token}`;
+  }
   const res = await fetch(apiHref(path), {
     credentials: "include",
     method: "GET",
-    headers: {
-      authorization: `Bearer ${human.token}`,
-    },
+    headers,
   });
   const text = await res.text();
   if (!res.ok) {

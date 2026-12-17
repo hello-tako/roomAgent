@@ -1,3 +1,4 @@
+import { assertSafeDodoRedirectUrl } from "./billing";
 import { ApiError, makeIdempotencyKey, requestJson } from "./kumiro";
 
 export type UsageMetricKey =
@@ -440,12 +441,14 @@ export async function startBillingV2Trial(
     idempotencyKey: makeIdempotencyKey("w7trial"),
     idempotencyHeader: "idempotency-key",
   });
+  const rawCheckoutUrl = typeof res.checkout_url === "string" ? res.checkout_url.trim() : "";
+  const checkoutUrl = rawCheckoutUrl ? assertSafeDodoRedirectUrl(rawCheckoutUrl) : null;
   return {
     subscription: normalizeSubscription(orgId, res.subscription),
     invoices: Array.isArray(res.invoices) ? res.invoices : res.invoice ? [res.invoice] : [],
     extended_plans: Array.isArray(res.extended_plans) ? res.extended_plans : [],
     latest_invoice: res.invoice ?? null,
-    checkout_url: typeof res.checkout_url === "string" ? res.checkout_url : null,
+    checkout_url: checkoutUrl,
     status: typeof res.status === "string" ? res.status : undefined,
   };
 }

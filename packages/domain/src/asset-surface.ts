@@ -6,6 +6,15 @@ export const ACCESS_ASSERTION_PATH = "/__access/assertion";
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const STATIC_FILE_EXT_RE = /\/[^/]+\.[a-z0-9]{1,16}$/i;
 const STATIC_ASSET_PREFIX_RE = /^\/(?:assets|brand|og)(?:\/|$)/i;
+const BLOCKED_BFF_PATHS = new Set(["/billing/webhook", "/billing/v2/webhook", "/admin"]);
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 export function renderLightNotFoundHtml(homeHref = "/"): string {
   const safeHref = homeHref
@@ -73,8 +82,11 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
         : surface === "console"
           ? urls.CONSOLE_URL
           : urls.ADMIN_URL;
+  const apiOrigin = new URL(urls.API_URL).origin;
   const websocket = new URL(urls.API_URL);
   websocket.protocol = "wss:";
+  const consoleWebsocket = new URL(urls.CONSOLE_URL);
+  consoleWebsocket.protocol = "wss:";
   const base = {
     "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
     "referrer-policy": "strict-origin-when-cross-origin",
@@ -83,22 +95,36 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
     "permissions-policy": "camera=(), microphone=(), geolocation=()",
     "cross-origin-opener-policy": "same-origin",
   };
-  const analyticsScript = surface === "landing" ? " https://static.cloudflareinsights.com" : "";
-  const analyticsConnect = surface === "landing" ? " https://cloudflareinsights.com" : "";
+  const landingScript =
+    surface === "landing"
+      ? " https://static.cloudflareinsights.com https://challenges.cloudflare.com"
+      : "";
+  const landingConnect =
+    surface === "landing"
+      ? " https://cloudflareinsights.com https://challenges.cloudflare.com"
+      : "";
+  const consoleWsConnect = surface === "console" ? " " + consoleWebsocket.origin : "";
+  const frameSrc =
+    surface === "landing" ? "frame-src https://challenges.cloudflare.com" : "frame-src 'none'";
   const cspDirectives = [
     "default-src 'self'",
     "base-uri 'none'",
     "frame-ancestors 'none'",
     "object-src 'none'",
-    // Cloudflare Web Analytics (only on public landing).
-    "script-src 'self'" + analyticsScript,
+    // Cloudflare Web Analytics & Turnstile (only on public landing).
+    "script-src 'self'" + landingScript,
     "style-src 'self'",
     "style-src-attr 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
-    "connect-src 'self' " + urls.API_URL + " " + websocket.origin + analyticsConnect,
+    "connect-src 'self' " +
+      urls.API_URL +
+      " " +
+      websocket.origin +
+      consoleWsConnect +
+      landingConnect,
     "form-action 'self'",
-    "frame-src 'none'",
+    frameSrc,
   ];
   const csp = cspDirectives.join("; ");
   return {
@@ -141,26 +167,44 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
         );
       }
       if (surface === "console" && (url.pathname === "/api" || url.pathname.startsWith("/api/"))) {
-        if (!env.API) {
-          return new Response(
-            JSON.stringify({
-              error: {
-                code: "API_BINDING_UNCONFIGURED",
-                message: "API service binding is not configured.",
-              },
-            }),
-            {
-              status: 503,
-              headers: {
-                ...base,
-                "content-type": "application/json; charset=utf-8",
-                "cache-control": "private, no-store",
-              },
+        const bffJsonError = (status: number, code: string, message: string) =>
+          new Response(JSON.stringify({ error: { code, message } }), {
+            status,
+            headers: {
+              ...base,
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "private, no-store",
             },
+          });
+        const upstreamPath = url.pathname.slice(4) || "/";
+        if (
+          upstreamPath.startsWith("//") ||
+          upstreamPath.includes("\\") ||
+          hasControlChar(upstreamPath)
+        ) {
+          return bffJsonError(400, "INVALID_PATH", "Invalid API path.");
+        }
+        let upstreamUrl: URL;
+        try {
+          upstreamUrl = new URL(upstreamPath + url.search, urls.API_URL);
+        } catch {
+          return bffJsonError(400, "INVALID_PATH", "Invalid API path.");
+        }
+        if (upstreamUrl.origin !== apiOrigin) {
+          return bffJsonError(400, "INVALID_PATH", "Invalid API path.");
+        }
+        const normalizedUpstream =
+          upstreamUrl.pathname.length > 1 ? upstreamUrl.pathname.replace(/\/+$/, "") || "/" : "/";
+        if (BLOCKED_BFF_PATHS.has(normalizedUpstream) || normalizedUpstream.startsWith("/admin/")) {
+          return bffJsonError(404, "NOT_FOUND", "Not found.");
+        }
+        if (!env.API) {
+          return bffJsonError(
+            503,
+            "API_BINDING_UNCONFIGURED",
+            "API service binding is not configured.",
           );
         }
-        const upstreamPath = url.pathname.slice(4) || "/";
-        const upstreamUrl = new URL(upstreamPath + url.search, urls.API_URL);
         const forwardHeaders = new Headers(request.headers);
         forwardHeaders.delete("host");
         forwardHeaders.delete("x-kumiro-bff");

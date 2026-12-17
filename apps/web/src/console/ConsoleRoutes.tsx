@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { getStoredSession, onTotpRequired, subscribeSession } from "../api/session";
+import { LanguageSwitcher } from "../shared/i18n";
 import { ThemeToggle } from "../shared/theme";
 import {
   CONSOLE_URL,
@@ -156,7 +157,8 @@ function TotpRedirectBridge() {
 function StandaloneThemeShell({ children }: { children: ReactNode }) {
   return (
     <div className="relative min-h-screen">
-      <div className="fixed top-4 right-4 z-30">
+      <div className="fixed top-4 right-4 z-30 flex items-center gap-2">
+        <LanguageSwitcher compact />
         <ThemeToggle compact />
       </div>
       {children}
@@ -172,7 +174,9 @@ export default function ConsoleRoutes() {
         <Route
           path="signup"
           element={
-            studio ?? (
+            isSignupEnabled() && studio ? (
+              studio
+            ) : (
               <Suspense fallback={<AuthRouteFallback mode="signup" />}>
                 <AuthPage mode="signup" />
               </Suspense>

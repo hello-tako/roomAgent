@@ -860,14 +860,15 @@ export async function exportFountain(orgId: string, roomId: string): Promise<str
   if (!human) {
     throw new ApiError(401, "SESSION_INVALID", "Not signed in.");
   }
+  const headers: Record<string, string> = {};
+  if (human.token) {
+    headers.authorization = `Bearer ${human.token}`;
+  }
   const res = await fetch(apiHref(roomPath(orgId, roomId, "/creator/screenplay/export.fountain")), {
     credentials: "include",
     method: "GET",
-    headers: { authorization: `Bearer ${human.token}` },
+    headers,
   });
-  if (res.status === 401) {
-    notifyUnauthorized();
-  }
   const text = await res.text();
   if (!res.ok) {
     let code = "REQUEST_FAILED";
@@ -878,6 +879,9 @@ export async function exportFountain(orgId: string, roomId: string): Promise<str
       if (parsed.error?.message) message = parsed.error.message;
     } catch {
       // plain text response
+    }
+    if (res.status === 401 && code !== "TOTP_REQUIRED" && code !== "TOTP_INVALID") {
+      notifyUnauthorized();
     }
     throw new ApiError(res.status, code, message);
   }

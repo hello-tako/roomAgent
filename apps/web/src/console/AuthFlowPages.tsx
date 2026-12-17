@@ -12,7 +12,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   ApiError,
   createOAuthSession,
@@ -23,6 +23,7 @@ import {
   linkOAuthAccount,
   listOAuthWorkspaces,
   logout,
+  previewInvite,
   requestJson,
   safeNext,
   safePlan,
@@ -30,6 +31,7 @@ import {
   safeSeats,
   startOAuth,
   verifyTotpChallenge,
+  type InvitePreviewResponse,
   type OAuthProvider,
   type OAuthSessionResponse,
 } from "../api/kumiro";
@@ -57,6 +59,7 @@ import {
   EMAIL_AUTH_ENABLED,
   isSignupEnabled,
   SITE_URL,
+  SUPPORT_EMAIL,
 } from "../shared/constants";
 import { LanguageSwitcher, useI18n } from "../shared/i18n";
 import {
@@ -69,10 +72,14 @@ import { Badge, useToast } from "../shared/ui";
 import { ThemeToggle } from "../shared/theme";
 
 const SECURITY_PILLARS = [
-  { icon: ZeroTrustHitlIcon, label: "Zero-Trust PKCE" },
-  { icon: DeterministicLeaseIcon, label: "Deterministic Leases" },
+  { icon: ZeroTrustHitlIcon, label: "Encrypted sessions" },
+  { icon: DeterministicLeaseIcon, label: "Human approvals" },
   { icon: MerkleAuditIcon, label: "14-day Trial" },
 ] as const;
+
+function displayInviteRole(role: string): string {
+  return role === "viewer" ? "guest" : role;
+}
 
 const INVITE_NEXT_RE = /^\/app\/invite\/([^/?#]+)$/;
 const MAX_INVITE_TOKEN_LENGTH = 256;
@@ -262,19 +269,45 @@ function buildCarryParams(carry: {
   return qs;
 }
 
-function buildPostAuthDestination(carry: {
+function extractCheckoutCarryFromNext(nextPath: string | null): {
+  seats: number | null;
+  ref: string | null;
+} {
+  if (!nextPath) return { seats: null, ref: null };
+  try {
+    const parsed = new URL(nextPath, "https://console.kumiro.dev");
+    if (parsed.pathname !== `${CONSOLE_BASE}/checkout`) return { seats: null, ref: null };
+    return {
+      seats: safeSeats(parsed.searchParams.get("seats")),
+      ref: safeRef(parsed.searchParams.get("ref")),
+    };
+  } catch {
+    return { seats: null, ref: null };
+  }
+}
+
+export function buildPostAuthDestination(carry: {
   plan?: string | null;
   seats?: number | null;
   ref?: string | null;
   next?: string | null;
 }): string {
-  if (carry.plan) {
-    const qs = new URLSearchParams({ plan: carry.plan });
-    if (carry.seats !== null && carry.seats !== undefined) qs.set("seats", String(carry.seats));
-    if (carry.ref) qs.set("ref", carry.ref);
+  const nextPath = safeNext(carry.next);
+  const nextCheckout = extractCheckoutCarryFromNext(nextPath);
+  const plan = safePlan(carry.plan);
+  const seats = safeSeats(carry.seats) ?? nextCheckout.seats;
+  const ref = safeRef(carry.ref) ?? nextCheckout.ref ?? readReferralCode();
+  if (ref) rememberReferralCode(ref);
+  if (nextPath && nextPath.startsWith(`${CONSOLE_BASE}/auth/link`)) {
+    return nextPath;
+  }
+  if (plan) {
+    const qs = new URLSearchParams({ plan });
+    if (seats !== null) qs.set("seats", String(seats));
+    if (ref) qs.set("ref", ref);
     return `${CONSOLE_URL}/checkout?${qs.toString()}`;
   }
-  return safeNext(carry.next) ?? CONSOLE_URL;
+  return nextPath ?? CONSOLE_URL;
 }
 
 export function AuthPage({ mode }: { mode: "signup" | "login" }) {
@@ -295,12 +328,15 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   const [email, setEmail] = useState("");
   // Must default to unchecked so acceptance of Terms & Privacy is explicit.
   const [agreeTerms, setAgreeTerms] = useState(false);
-  const [step, setStep] = useState<"email" | "otp">("email");
+  const [step, setStep] = useState<"email" | "otp" | "no_workspace">("email");
   const [otpChallengeId, setOtpChallengeId] = useState("");
   const [otpDigits, setOtpDigits] = useState<string[]>(["", "", "", "", "", ""]);
   const [resendSec, setResendSec] = useState(60);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [invitePreview, setInvitePreview] = useState<InvitePreviewResponse | null>(null);
+  const [invitePreviewLoading, setInvitePreviewLoading] = useState(false);
+  const [confirmInviteAccept, setConfirmInviteAccept] = useState(false);
   const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
 
   useEffect(() => {
@@ -310,6 +346,30 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
   useEffect(() => {
     if (ref) rememberReferralCode(ref);
   }, [ref]);
+
+  useEffect(() => {
+    setConfirmInviteAccept(false);
+    if (!inviteToken) {
+      setInvitePreview(null);
+      setInvitePreviewLoading(false);
+      return;
+    }
+    let active = true;
+    setInvitePreviewLoading(true);
+    void previewInvite(inviteToken)
+      .then((data) => {
+        if (active) setInvitePreview(data);
+      })
+      .catch(() => {
+        if (active) setInvitePreview(null);
+      })
+      .finally(() => {
+        if (active) setInvitePreviewLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [inviteToken]);
 
   useEffect(() => {
     if (!inviteToken || !next) return;
@@ -417,12 +477,15 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
     }
     setLoading(true);
     setErrorMsg(null);
+    const acceptInviteOnVerify = Boolean(
+      inviteToken && confirmInviteAccept && (!invitePreview || invitePreview.status === "pending"),
+    );
     try {
       const verified = await submitEmailOtpVerify({
         challengeId: otpChallengeId,
         email,
         code,
-        inviteToken: inviteToken || undefined,
+        inviteToken: acceptInviteOnVerify ? inviteToken : undefined,
         termsAccepted: mode === "signup" && agreeTerms,
         source: mode,
       });
@@ -443,7 +506,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
           joinedWorkspace?.name,
           joinedWorkspace?.role,
         );
-        const dest = inviteToken
+        const dest = acceptInviteOnVerify
           ? `${CONSOLE_BASE}/overview`
           : buildPostAuthDestination({ plan, seats, ref, next });
         clearAuthHandoff();
@@ -455,18 +518,18 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
         }
         pushToast({
           tone: "success",
-          title: inviteToken ? "Invitation accepted" : "Signed in to Kumiro",
+          title: acceptInviteOnVerify ? "Invitation accepted" : "Signed in to Kumiro",
         });
         void navigate(dest, { replace: true });
         return;
       }
-      clearAuthHandoff();
-      pushToast({ tone: "success", title: "Signed in to Kumiro" });
-      if (mode === "signup") {
-        void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`, { replace: true });
-      } else {
-        void navigate(buildPostAuthDestination({ plan, seats, ref, next }), { replace: true });
+      if (verified.workspaces.length === 0) {
+        setStep("no_workspace");
+        return;
       }
+      setErrorMsg(
+        "Your email was verified, but no active workspace session could be started. Try signing in again.",
+      );
     } catch (err) {
       setErrorMsg(errorText(err, "Verification failed."));
     } finally {
@@ -548,7 +611,7 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--k-text-secondary)]">
                 <ZeroTrustHitlIcon size={13} className="text-[var(--k-accent)]" />
-                {mode === "signup" ? "Workspace Provisioning" : "Zero-Trust Sign-In"}
+                {mode === "signup" ? "Create workspace" : "Secure sign-in"}
               </span>
               {plan && <Badge tone="accent">Selected plan: {plan.replace("_", " ")}</Badge>}
             </div>
@@ -586,6 +649,32 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                 <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
                   {mode === "signup" ? t.auth.signupSubtitle : t.auth.loginSubtitle}
                 </p>
+
+                {inviteToken && (invitePreview || !invitePreviewLoading) && (
+                  <div
+                    data-testid="auth-invite-banner"
+                    className="mt-4 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--k-text)]"
+                  >
+                    {invitePreview?.status === "pending" ? (
+                      <>
+                        You were invited to join{" "}
+                        <strong className="font-semibold">{invitePreview.org_name}</strong> as{" "}
+                        <strong className="font-semibold">
+                          {displayInviteRole(invitePreview.role)}
+                        </strong>
+                        . You will be asked to confirm before joining.
+                      </>
+                    ) : invitePreview ? (
+                      <>
+                        This invitation to join{" "}
+                        <strong className="font-semibold">{invitePreview.org_name}</strong> is{" "}
+                        {invitePreview.status}.
+                      </>
+                    ) : (
+                      "Sign in to review and confirm your workspace invitation."
+                    )}
+                  </div>
+                )}
 
                 {mode === "signup" && (
                   <label className="mt-5 flex items-start gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
@@ -747,6 +836,70 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                   )}
                 </div>
               </>
+            ) : step === "no_workspace" ? (
+              <div data-testid="email-otp-no-workspace" className="space-y-4">
+                <h1 className="text-[23px] leading-tight font-semibold tracking-[-0.03em] text-[var(--k-text)]">
+                  Email verified
+                </h1>
+                <p className="text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                  Your email{" "}
+                  <span className="font-mono font-medium text-[var(--k-text)]">{email.trim()}</span>{" "}
+                  was verified, but no workspace is attached to it yet. Continue with Google or
+                  GitHub to create a workspace, or return to sign in.
+                </p>
+                <div className="grid gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={termsBlocking}
+                    onClick={() => handleOAuth("google")}
+                    className="group flex min-h-[46px] w-full items-center justify-between rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <span className="inline-flex items-center gap-3">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text)]">
+                        <AgentLogo id="google" size={15} />
+                      </span>
+                      <span>{t.auth.continueGoogle}</span>
+                    </span>
+                    <ArrowRight className="h-4 w-4 text-[var(--k-text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--k-accent)]" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={termsBlocking}
+                    onClick={() => handleOAuth("github")}
+                    className="group flex min-h-[46px] w-full items-center justify-between rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2.5 text-[13.5px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <span className="inline-flex items-center gap-3">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text)]">
+                        <AgentLogo id="github" size={15} />
+                      </span>
+                      <span>{t.auth.continueGithub}</span>
+                    </span>
+                    <ArrowRight className="h-4 w-4 text-[var(--k-text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--k-accent)]" />
+                  </button>
+                  {inviteToken && (
+                    <Link
+                      to={`${CONSOLE_BASE}/invite/${encodeURIComponent(inviteToken)}`}
+                      className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] py-2.5 text-[13px] font-semibold text-[var(--k-accent)] transition-colors hover:bg-[var(--k-hover)]"
+                    >
+                      Review invitation
+                    </Link>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStep("email");
+                      setErrorMsg(null);
+                      setOtpDigits(["", "", "", "", "", ""]);
+                      if (mode !== "login") {
+                        void navigate(`${CONSOLE_URL}/login${carrySuffix}`, { replace: true });
+                      }
+                    }}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] py-2.5 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                  >
+                    Return to sign in
+                  </button>
+                </div>
+              </div>
             ) : (
               <>
                 <h1 className="text-[23px] leading-tight font-semibold tracking-[-0.03em] text-[var(--k-text)]">
@@ -756,6 +909,32 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                   {t.auth.otpSubtitle}{" "}
                   <span className="font-mono font-medium text-[var(--k-text)]">{email}</span>
                 </p>
+
+                {inviteToken && (invitePreview || !invitePreviewLoading) && (
+                  <div
+                    data-testid="auth-invite-banner"
+                    className="mt-4 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--k-text)]"
+                  >
+                    {invitePreview?.status === "pending" ? (
+                      <>
+                        You were invited to join{" "}
+                        <strong className="font-semibold">{invitePreview.org_name}</strong> as{" "}
+                        <strong className="font-semibold">
+                          {displayInviteRole(invitePreview.role)}
+                        </strong>
+                        .
+                      </>
+                    ) : invitePreview ? (
+                      <>
+                        This invitation to join{" "}
+                        <strong className="font-semibold">{invitePreview.org_name}</strong> is{" "}
+                        {invitePreview.status}.
+                      </>
+                    ) : (
+                      "You have a pending workspace invitation."
+                    )}
+                  </div>
+                )}
 
                 <form onSubmit={(e) => void handleVerifyOtp(e)} className="mt-6 space-y-5">
                   <div className="grid grid-cols-6 gap-2">
@@ -777,6 +956,26 @@ export function AuthPage({ mode }: { mode: "signup" | "login" }) {
                       />
                     ))}
                   </div>
+
+                  {inviteToken && (!invitePreview || invitePreview.status === "pending") && (
+                    <label className="flex items-start gap-2.5 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                      <input
+                        type="checkbox"
+                        name="accept_invite_confirm"
+                        data-testid="auth-invite-confirm-checkbox"
+                        checked={confirmInviteAccept}
+                        onChange={(e) => setConfirmInviteAccept(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--k-accent)]"
+                      />
+                      <span>
+                        Accept invitation to join{" "}
+                        <strong className="font-semibold text-[var(--k-text)]">
+                          {invitePreview?.org_name ?? "this workspace"}
+                        </strong>{" "}
+                        after verifying
+                      </span>
+                    </label>
+                  )}
 
                   {errorMsg && (
                     <div
@@ -897,6 +1096,11 @@ export function AuthCallbackPage() {
   const [canCreate, setCanCreate] = useState(false);
   const [selectingId, setSelectingId] = useState<string | null>(null);
   const [acceptingInvite, setAcceptingInvite] = useState(false);
+  const [invitePreview, setInvitePreview] = useState<InvitePreviewResponse | null>(null);
+  const [invitePreviewLoading, setInvitePreviewLoading] = useState(false);
+  const [invitePreviewError, setInvitePreviewError] = useState<string | null>(null);
+  const [inviteDeclined, setInviteDeclined] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [retryWorkspaceId, setRetryWorkspaceId] = useState<string | null>(null);
   const [retryInvite, setRetryInvite] = useState(false);
@@ -907,7 +1111,10 @@ export function AuthCallbackPage() {
 
   const carryParams = buildCarryParams({ plan, seats, ref, next });
   const carrySuffix = carryParams.toString() ? `?${carryParams.toString()}` : "";
-  const destination = () => buildPostAuthDestination({ plan, seats, ref, next });
+  const noNextCarry = buildCarryParams({ plan, seats, ref });
+  const noNextSuffix = noNextCarry.toString() ? `?${noNextCarry.toString()}` : "";
+  const destination = (skipNext = false) =>
+    buildPostAuthDestination({ plan, seats, ref, next: skipNext ? null : next });
 
   const linkRoute = (p: OAuthProvider) => {
     const qs = buildCarryParams({ plan, seats, ref, next });
@@ -915,7 +1122,7 @@ export function AuthCallbackPage() {
     return `${CONSOLE_URL}/auth/link?${qs.toString()}`;
   };
 
-  const handleSelectWorkspace = async (workspaceId: string) => {
+  const handleSelectWorkspace = async (workspaceId: string, skipNext = false) => {
     if (!provider || consumed.current) return;
     consumed.current = true;
     setErrorMsg(null);
@@ -923,7 +1130,7 @@ export function AuthCallbackPage() {
     setSelectingId(workspaceId);
     try {
       const issued = await createOAuthSession(provider, workspaceId);
-      const dest = destination();
+      const dest = destination(skipNext || inviteDeclined);
       clearAuthHandoff();
       if (issued.totp_required) {
         void navigate(`${CONSOLE_URL}/auth/totp?next=${encodeURIComponent(dest)}`, {
@@ -1034,8 +1241,12 @@ export function AuthCallbackPage() {
     setErrorMsg(null);
     setRetryWorkspaceId(null);
     setRetryInvite(false);
+    setInviteDeclined(false);
+    setInvitePreview(null);
+    setInvitePreviewError(null);
+    setInvitePreviewLoading(false);
     void listOAuthWorkspaces(provider)
-      .then((res) => {
+      .then(async (res) => {
         if (!active) return;
         if (res.link_required) {
           void navigate(linkRoute(provider), { replace: true });
@@ -1044,7 +1255,22 @@ export function AuthCallbackPage() {
         setWorkspaces(res.workspaces);
         setCanCreate(res.can_create);
         if (inviteToken) {
-          void handleAcceptInvite(provider, inviteToken);
+          setInvitePreviewLoading(true);
+          try {
+            const preview = await previewInvite(inviteToken);
+            if (!active) return;
+            setInvitePreview(preview);
+          } catch (err) {
+            if (!active) return;
+            setInvitePreview(null);
+            setInvitePreviewError(
+              err instanceof ApiError
+                ? err.message
+                : "Could not load invitation details. Check your connection or confirm below.",
+            );
+          } finally {
+            if (active) setInvitePreviewLoading(false);
+          }
         } else if (res.workspaces.length === 0 && res.can_create) {
           void navigate(`${CONSOLE_URL}/onboarding${carrySuffix}`, { replace: true });
         } else if (res.workspaces.length === 1 && res.workspaces[0]) {
@@ -1076,13 +1302,42 @@ export function AuthCallbackPage() {
     // The query string and explicit retry counter are the only inputs.
   }, [params.toString(), retryNonce]);
 
+  const handleDeclineInvite = () => {
+    setInviteDeclined(true);
+    if (workspaces.length > 0) {
+      clearAuthHandoff();
+      if (workspaces.length === 1 && workspaces[0]) {
+        void handleSelectWorkspace(workspaces[0].id, true);
+      }
+      return;
+    }
+    if (canCreate) {
+      void navigate(`${CONSOLE_URL}/onboarding${noNextSuffix}`, { replace: true });
+      return;
+    }
+    clearAuthHandoff();
+    void navigate(`${CONSOLE_URL}/login`, { replace: true });
+  };
+
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logout();
+      void navigate(`${CONSOLE_URL}/login`, { replace: true });
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
   return (
     <div className="k-mesh-bg relative flex min-h-screen items-center justify-center overflow-x-clip bg-[var(--k-bg)] p-4">
       <div
         aria-hidden="true"
         className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
       />
-      <div className="fixed top-4 right-4 z-20">
+      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+        <LanguageSwitcher compact />
         <ThemeToggle compact />
       </div>
 
@@ -1133,7 +1388,16 @@ export function AuthCallbackPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    if (retryWorkspaceId) {
+                    if (outcome === "error") {
+                      const currentHandoff = readAuthHandoff();
+                      startOAuth(provider, next || undefined, {
+                        plan: plan || undefined,
+                        seats,
+                        ref: ref || undefined,
+                        source: currentHandoff?.source,
+                        termsAccepted: currentHandoff?.termsAccepted,
+                      });
+                    } else if (retryWorkspaceId) {
                       void handleSelectWorkspace(retryWorkspaceId);
                     } else if (retryInvite && inviteToken) {
                       void handleAcceptInvite(provider, inviteToken);
@@ -1153,6 +1417,123 @@ export function AuthCallbackPage() {
               >
                 Return to sign in
               </Link>
+            </div>
+          ) : inviteToken && !inviteDeclined ? (
+            invitePreviewLoading ? (
+              <div className="flex flex-col items-center py-10 text-center">
+                <Loader2 className="h-6 w-6 animate-spin text-[var(--k-accent)]" />
+                <p className="mt-3 text-[13.5px] text-[var(--k-text-muted)]">
+                  Loading invitation details…
+                </p>
+              </div>
+            ) : invitePreview && invitePreview.status !== "pending" ? (
+              <div data-testid="oauth-invite-confirm" className="space-y-4">
+                <h1 className="text-[21px] font-semibold tracking-[-0.025em] text-[var(--k-text)]">
+                  {invitePreview.status === "accepted"
+                    ? "Invitation already accepted"
+                    : invitePreview.status === "revoked"
+                      ? "Invitation cancelled"
+                      : "Invitation expired"}
+                </h1>
+                <p className="text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                  {invitePreview.status === "accepted"
+                    ? `This invitation to join ${invitePreview.org_name} has already been used.`
+                    : `This invitation to join ${invitePreview.org_name} is no longer valid. Ask a workspace admin for a new link.`}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleDeclineInvite}
+                  className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                >
+                  {workspaces.length > 0
+                    ? "Continue to my workspace"
+                    : canCreate
+                      ? "Create a workspace"
+                      : "Return to sign in"}
+                </button>
+              </div>
+            ) : (
+              <div data-testid="oauth-invite-confirm" className="space-y-4">
+                <h1 className="text-[21px] font-semibold tracking-[-0.025em] text-[var(--k-text)]">
+                  Accept invitation to join?
+                </h1>
+                {invitePreview ? (
+                  <div className="rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4 text-[13.5px] leading-relaxed text-[var(--k-text)]">
+                    <p className="m-0">
+                      You were invited to join{" "}
+                      <strong className="font-semibold">{invitePreview.org_name}</strong> as{" "}
+                      <strong className="font-semibold">
+                        {displayInviteRole(invitePreview.role)}
+                      </strong>
+                      .
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                    {invitePreviewError ??
+                      "Confirm that you want to accept this workspace invitation."}
+                  </p>
+                )}
+                <div className="space-y-2.5 pt-1">
+                  {provider && (
+                    <button
+                      type="button"
+                      data-testid="oauth-invite-accept-button"
+                      disabled={acceptingInvite}
+                      onClick={() => void handleAcceptInvite(provider, inviteToken)}
+                      className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-60"
+                    >
+                      {workspaces.length > 0 ? "Accept invitation" : "Accept invitation & continue"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="oauth-invite-decline-button"
+                    onClick={handleDeclineInvite}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-text)]"
+                  >
+                    {workspaces.length > 0
+                      ? "Decline / go to my workspace"
+                      : canCreate
+                        ? "Decline and create workspace"
+                        : "Decline / back to sign in"}
+                  </button>
+                </div>
+              </div>
+            )
+          ) : workspaces.length === 0 && !canCreate ? (
+            <div data-testid="oauth-no-workspace" className="space-y-4">
+              <h1 className="text-[21px] font-semibold tracking-[-0.025em] text-[var(--k-text)]">
+                No workspace available
+              </h1>
+              <p className="text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                Your account does not belong to any workspace yet, and self-serve workspace creation
+                is currently disabled. Ask a workspace admin for an invitation or contact support.
+              </p>
+              <div className="space-y-2.5 pt-1">
+                <a
+                  href={`mailto:${SUPPORT_EMAIL}`}
+                  data-testid="oauth-contact-support"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] no-underline shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
+                >
+                  <Mail className="h-4 w-4" aria-hidden="true" />
+                  Contact support
+                </a>
+                <button
+                  type="button"
+                  disabled={signingOut}
+                  onClick={() => void handleSignOut()}
+                  className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] py-2.5 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-text)] disabled:opacity-60"
+                >
+                  Sign out
+                </button>
+                <Link
+                  to={`${CONSOLE_URL}/login`}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center text-[13px] font-medium text-[var(--k-accent)] hover:underline"
+                >
+                  Back to sign in
+                </Link>
+              </div>
             </div>
           ) : (
             <div>
@@ -1269,7 +1650,8 @@ export function AuthTotpPage() {
         aria-hidden="true"
         className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
       />
-      <div className="fixed top-4 right-4 z-20">
+      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+        <LanguageSwitcher compact />
         <ThemeToggle compact />
       </div>
 
@@ -1380,6 +1762,7 @@ export function AuthTotpPage() {
 
 export function AuthLinkPage() {
   const { pushToast } = useToast();
+  const location = useLocation();
   const navigate = useNavigate();
   const [params] = useSearchParams();
 
@@ -1390,14 +1773,20 @@ export function AuthLinkPage() {
   const seats = safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats);
   const ref = safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "";
   const { next } = resolveInviteCarry(params, handoff?.next);
-  const carrySuffix = buildCarryParams({ plan, seats, ref, next }).toString()
-    ? `?${buildCarryParams({ plan, seats, ref, next }).toString()}`
-    : "";
+  const carryQuery = buildCarryParams({ plan, seats, ref, next }).toString();
+  const carrySuffix = carryQuery ? `?${carryQuery}` : "";
+  const returnToLink = `${location.pathname}${location.search}`;
+  const signInQuery = buildCarryParams({ plan, seats, ref, next: returnToLink }).toString();
+  const signInHref = `${CONSOLE_URL}/login?${signInQuery}`;
 
   const [session, setSession] = useState<StoredSession | null>(() => getStoredSession());
   const [checking, setChecking] = useState(() => !getStoredSession());
   const [linking, setLinking] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (ref) rememberReferralCode(ref);
+  }, [ref]);
 
   useEffect(() => {
     document.title = "Link account · Kumiro";
@@ -1450,7 +1839,8 @@ export function AuthLinkPage() {
         aria-hidden="true"
         className="k-grid-bg pointer-events-none absolute inset-0 opacity-70"
       />
-      <div className="fixed top-4 right-4 z-20">
+      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+        <LanguageSwitcher compact />
         <ThemeToggle compact />
       </div>
 
@@ -1520,12 +1910,17 @@ export function AuthLinkPage() {
           ) : (
             <div className="mt-6 space-y-3">
               <Link
-                to={`${CONSOLE_URL}/login${carrySuffix}`}
+                to={signInHref}
+                data-testid="auth-link-signin"
                 className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--k-accent)] py-2.5 text-[13.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)]"
               >
                 Sign in with existing provider
                 <ArrowRight className="h-4 w-4" />
               </Link>
+              <p className="m-0 text-center text-[12px] leading-relaxed text-[var(--k-text-muted)]">
+                You can sign in with your existing session or an email verification code to complete
+                linking.
+              </p>
             </div>
           )}
         </div>

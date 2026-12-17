@@ -10,6 +10,7 @@ import {
   type PlanTier,
 } from "../../../../packages/domain/src/plans";
 import {
+  sanitizeUpgradeUrl,
   subscribeOrgLocked,
   subscribeUpgradeRequired,
   type OrgLockedDetail,
@@ -121,7 +122,7 @@ function comparisonRows(
 }
 
 function safeBillingUrl(raw: string): string {
-  return raw && raw.startsWith("/") && !raw.startsWith("//") ? raw : "/app/billing";
+  return sanitizeUpgradeUrl(raw);
 }
 
 function resolveRecommendedTier(currentTier: PlanTier, rawRecommended: string): PlanTier {

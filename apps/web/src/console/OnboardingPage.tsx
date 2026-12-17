@@ -27,8 +27,11 @@ import {
   prepareOnboardingAgent,
   rememberedOAuthProvider,
   safePlan,
+  safeRef,
+  safeSeats,
   updateWorkspaceProfile,
 } from "../api/kumiro";
+import { readAuthHandoff, readReferralCode, rememberReferralCode } from "../api/session";
 import {
   AGENT_BRAND_LIST,
   AGENT_BRANDS,
@@ -121,7 +124,24 @@ export function OnboardingPage() {
   const { pushToast } = useToast();
   const navigate = useNavigate();
   const [params] = useSearchParams();
-  const plan = safePlan(params.get("plan")) ?? "";
+  const [initialCarry] = useState(() => {
+    const handoff = readAuthHandoff();
+    return {
+      plan: safePlan(params.get("plan")) ?? safePlan(handoff?.plan) ?? "",
+      seats: safeSeats(params.get("seats")) ?? safeSeats(handoff?.seats),
+      ref: safeRef(params.get("ref")) ?? safeRef(handoff?.ref) ?? readReferralCode() ?? "",
+    };
+  });
+  const plan = safePlan(params.get("plan")) ?? initialCarry.plan;
+  const seats = safeSeats(params.get("seats")) ?? initialCarry.seats;
+  const ref = safeRef(params.get("ref")) ?? (initialCarry.ref || readReferralCode() || "");
+  const buildCarrySuffix = () => {
+    const qs = new URLSearchParams();
+    if (plan) qs.set("plan", plan);
+    if (seats !== null && seats !== undefined) qs.set("seats", String(seats));
+    if (ref) qs.set("ref", ref);
+    return qs.toString() ? `?${qs.toString()}` : "";
+  };
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [workspaceName, setWorkspaceName] = useState("");
@@ -144,6 +164,10 @@ export function OnboardingPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (ref) rememberReferralCode(ref);
+  }, [ref]);
+
+  useEffect(() => {
     document.title = "Workspace Onboarding · Kumiro";
     // Ensure a session exists if user jumped straight to onboarding
     void getSession().then((s) => {
@@ -159,11 +183,15 @@ export function OnboardingPage() {
         }
         setStep((cur) => (cur === 1 ? (saved && saved.step > 1 ? saved.step : 2) : cur));
       } else if (!rememberedOAuthProvider()) {
-        const qs = plan ? `?plan=${encodeURIComponent(plan)}` : "";
-        void navigate(`${CONSOLE_URL}/signup${qs}`, { replace: true });
+        const qs = new URLSearchParams();
+        if (plan) qs.set("plan", plan);
+        if (seats !== null && seats !== undefined) qs.set("seats", String(seats));
+        if (ref) qs.set("ref", ref);
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        void navigate(`${CONSOLE_URL}/signup${suffix}`, { replace: true });
       }
     });
-  }, [navigate, plan]);
+  }, [navigate, plan, seats, ref]);
 
   useEffect(() => {
     if (!orgId) return;
@@ -320,7 +348,7 @@ export function OnboardingPage() {
       // ignore
     }
     if (plan) {
-      void navigate(`${CONSOLE_URL}/checkout?plan=${encodeURIComponent(plan)}`, { replace: true });
+      void navigate(`${CONSOLE_URL}/checkout${buildCarrySuffix()}`, { replace: true });
     } else if (roomId) {
       void navigate(`${CONSOLE_URL}/rooms/${roomId}`, { replace: true });
     } else {

@@ -536,7 +536,7 @@ describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () 
     }
   });
 
-  it("AuthCallbackPage accepts invite for a zero-workspace OAuth user with consent and shows errors cleanly", async () => {
+  it("AuthCallbackPage requires explicit confirmation before accepting invite for a zero-workspace OAuth user with consent and shows errors cleanly", async () => {
     const store = new Map<string, string>();
     const storage: Storage = {
       get length() {
@@ -590,6 +590,14 @@ describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () 
 
         if (method === "GET" && url.pathname.endsWith("/oauth/google/workspaces")) {
           return jsonResponse({ link_required: false, workspaces: [], can_create: true });
+        }
+        if (method === "GET" && url.pathname.endsWith("/v1/invites/preview")) {
+          return jsonResponse({
+            org_name: "Invited Space",
+            role: "member",
+            expires_at: "2099-05-01T00:00:00Z",
+            status: "pending",
+          });
         }
         if (method === "POST" && url.pathname.endsWith("/oauth/google/accept-invite")) {
           return jsonResponse({
@@ -655,6 +663,17 @@ describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () 
     );
     await flushMicrotasks(12);
 
+    // Must NOT auto-accept before explicit user confirmation.
+    expect(
+      calls.some((c) => c.method === "POST" && c.path.endsWith("/oauth/google/accept-invite")),
+    ).toBe(false);
+    const confirmCard = findByTestId(host.container, "oauth-invite-confirm");
+    expect(confirmCard.text()).toContain("Invited Space");
+    expect(confirmCard.text()).toContain("member");
+
+    await clickNode(host.container, findByTestId(host.container, "oauth-invite-accept-button"));
+    await flushMicrotasks(12);
+
     const acceptCall = calls.find(
       (c) => c.method === "POST" && c.path.endsWith("/oauth/google/accept-invite"),
     );
@@ -682,6 +701,14 @@ describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () 
         if (method === "GET" && url.pathname.endsWith("/oauth/google/workspaces")) {
           return jsonResponse({ link_required: false, workspaces: [], can_create: false });
         }
+        if (method === "GET" && url.pathname.endsWith("/v1/invites/preview")) {
+          return jsonResponse({
+            org_name: "Invited Space",
+            role: "member",
+            expires_at: "2099-05-01T00:00:00Z",
+            status: "pending",
+          });
+        }
         if (method === "POST" && url.pathname.endsWith("/oauth/google/accept-invite")) {
           return jsonResponse(
             {
@@ -700,6 +727,8 @@ describe("M1 T022: TeamTab, InviteAcceptPage & requestJson 402 interceptor", () 
     await renderEl(
       wrap(`/app/auth/callback?oauth=ready&provider=google&invite=${SAMPLE_INVITE_TOKEN}`),
     );
+    await flushMicrotasks(12);
+    await clickNode(host.container, findByTestId(host.container, "oauth-invite-accept-button"));
     await flushMicrotasks(12);
 
     expect(findByTestId(host.container, "oauth-callback-error").text()).toContain(

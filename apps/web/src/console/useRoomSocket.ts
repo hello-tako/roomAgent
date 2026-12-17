@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ApiError,
   issueRoomSocketTicket,
   listRoomEvents,
   normalizeRoomEvent,
   roomSocketUrl,
   type RoomEvent,
 } from "../api/kumiro";
-import { getHuman } from "../api/session";
+import { getHuman, notifyUnauthorized } from "../api/session";
 
 export type RoomSocketStatus = "connecting" | "live" | "reconnecting" | "fallback";
 
@@ -219,6 +220,23 @@ export function useRoomSocket({
       }
     };
 
+    const handleDisconnect = () => {
+      if (closed) return;
+      clearTimers();
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 3) {
+        setStatus("fallback");
+        startFallbackPoll();
+      } else {
+        setStatus("reconnecting");
+      }
+      const delay = backoffMs;
+      backoffMs = Math.min(backoffMs * 2, 15_000);
+      reconnectTimer = window.setTimeout(() => {
+        void connect();
+      }, delay);
+    };
+
     const connect = async () => {
       if (closed) return;
       const human = getHuman();
@@ -233,13 +251,23 @@ export function useRoomSocket({
       if (!helloToken) {
         try {
           helloToken = await issueRoomSocketTicket(orgId, roomId);
-        } catch {
+        } catch (err: unknown) {
           if (closed) return;
-          setStatus("fallback");
-          startFallbackPoll();
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            closed = true;
+            clearTimers();
+            stopFallbackPoll();
+            setStatus("fallback");
+            return;
+          }
+          handleDisconnect();
           return;
         }
-        if (closed || !helloToken) return;
+        if (closed) return;
+        if (!helloToken) {
+          handleDisconnect();
+          return;
+        }
       }
 
       let ws: WebSocket;
@@ -296,30 +324,21 @@ export function useRoomSocket({
           return;
         }
         if (parsed.kind === "revoked") {
+          closed = true;
+          clearTimers();
+          stopFallbackPoll();
           ws.close();
           setStatus("fallback");
-          startFallbackPoll();
+          notifyUnauthorized();
+          return;
         }
       });
 
-      const handleDisconnect = () => {
-        if (closed) return;
-        clearTimers();
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= 3) {
-          setStatus("fallback");
-          startFallbackPoll();
-        } else {
-          setStatus("reconnecting");
+      ws.addEventListener("close", () => {
+        if (socket === ws) {
+          handleDisconnect();
         }
-        const delay = backoffMs;
-        backoffMs = Math.min(backoffMs * 2, 15_000);
-        reconnectTimer = window.setTimeout(() => {
-          void connect();
-        }, delay);
-      };
-
-      ws.addEventListener("close", handleDisconnect);
+      });
       ws.addEventListener("error", () => {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close();

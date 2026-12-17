@@ -3,7 +3,12 @@ import { resolve } from "node:path";
 import { act, type ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inspectApiErrorResponse, isFeatureDisabledError } from "../api/errors";
+import {
+  emitUpgradeRequired,
+  inspectApiErrorResponse,
+  isFeatureDisabledError,
+  sanitizeUpgradeUrl,
+} from "../api/errors";
 import { UpgradeRequiredModal } from "../console/UpgradeRequiredModal";
 import { SUPPORT_EMAIL } from "../shared/constants";
 import { Host, mountHost } from "./react-host";
@@ -162,6 +167,35 @@ describe("M1 T018: UpgradeRequiredModal & global 402/403 error bus", () => {
     });
     expect(findByTestId(host.container, "upgrade-modal-cta").attributes.href).toBe("/app/billing");
     expect(allText(findByTestId(host.container, "upgrade-modal-usage"))).toContain("100 MB");
+    await pressEscape();
+
+    for (const unsafe of [
+      "/\\evil.example/phish",
+      "\\evil.example",
+      "/app/billing\r\nx",
+      "/app/billing\nfoo",
+      "/app/billing\0bar",
+      "/app/billing\x1fbaz",
+      "/app/billing\x7fqux",
+    ]) {
+      expect(sanitizeUpgradeUrl(unsafe)).toBe("/app/billing");
+      await act(async () => {
+        emitUpgradeRequired({
+          code: "UPGRADE_REQUIRED",
+          message: "Upgrade needed.",
+          resource: "rooms",
+          current: 3,
+          limit: 3,
+          current_plan: "free",
+          recommended_plan: "pro_yearly",
+          upgrade_url: unsafe,
+        });
+      });
+      expect(findByTestId(host.container, "upgrade-modal-cta").attributes.href).toBe(
+        "/app/billing",
+      );
+      await pressEscape();
+    }
   });
 
   it("shows locked dialog with support link on 403 ORG_ABUSE_LOCKED and dismisses on Esc", async () => {

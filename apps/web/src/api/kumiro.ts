@@ -161,7 +161,7 @@ export async function requestJson<T>(
     idempotencyHeader?: "x-idempotency-key" | "idempotency-key";
     /** Forward the console's Cloudflare Access application token (invited-identity routes). */
     access?: boolean;
-    /** Override fetch credentials mode (defaults to `"include"` for same-origin cookie BFF). */
+    /** Override fetch credentials mode (defaults to `"include"` when `auth !== false`, else `"same-origin"`). */
     credentials?: RequestCredentials;
   } = {},
 ): Promise<T> {
@@ -195,7 +195,7 @@ export async function requestJson<T>(
     payload = JSON.stringify(options.body);
   }
   const response = await fetch(apiHref(path), {
-    credentials: options.credentials ?? "include",
+    credentials: options.credentials ?? (options.auth === false ? "same-origin" : "include"),
     method,
     headers,
     body: payload,
@@ -220,7 +220,7 @@ export async function requestJson<T>(
   if (response.status === 401 && options.auth !== false) {
     if (errObj?.code === "TOTP_REQUIRED") {
       notifyTotpRequired();
-    } else {
+    } else if (errObj?.code !== "TOTP_INVALID") {
       notifyUnauthorized();
     }
   }
@@ -940,13 +940,33 @@ export async function getOrgBilling(orgId: string): Promise<OrgBilling> {
   );
 }
 
-/** Only an https URL returned by the API is followed; a return page never grants access. */
+/** Only an HTTPS Dodo Payments or same-origin URL (no userinfo) returned by the API is followed. */
 function safeRedirect(raw: unknown): string {
-  const url = str(raw);
+  const url = str(raw)?.trim() ?? "";
   if (!url) throw new ApiError(502, "BILLING_URL_MISSING", "Billing did not return a link.");
-  const parsed = new URL(url);
-  if (parsed.protocol !== "https:")
-    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an unsafe link.");
+  if (url.length > 4096)
+    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an untrusted redirect URL.");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an untrusted redirect URL.");
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an untrusted redirect URL.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isDodo = host === "dodopayments.com" || host.endsWith(".dodopayments.com");
+  const isSameOrigin =
+    typeof window !== "undefined" &&
+    !!window.location &&
+    window.location.protocol === "https:" &&
+    (window.location.hostname ?? "").toLowerCase() !== "" &&
+    (window.location.hostname ?? "").toLowerCase() === host &&
+    (window.location.port ?? "") === parsed.port;
+  if (!isDodo && !isSameOrigin) {
+    throw new ApiError(502, "BILLING_URL_INVALID", "Billing returned an untrusted redirect URL.");
+  }
   return parsed.href;
 }
 
