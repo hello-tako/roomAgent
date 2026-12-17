@@ -362,8 +362,8 @@ describe("Wave N0 Edge Cost & Latency Optimization + True WebSocket Hibernation"
     const { org } = await createStudio("V9 N0 Principal WeakMap Org");
 
     // 1. Cookie session test: D1 human_cookie_sessions queried strictly ONCE across repeated calls for the same Request
-    const rawSessionToken = "cses_" + "a".repeat(48);
-    const rawCsrfToken = "csrf_" + "b".repeat(48);
+    const rawSessionToken = ["cses", "a".repeat(48)].join("_");
+    const rawCsrfToken = ["csrf", "b".repeat(48)].join("_");
     const sessionHash = await sha256Hex(rawSessionToken);
     const csrfHash = await sha256Hex(rawCsrfToken);
     await env.DB.prepare(

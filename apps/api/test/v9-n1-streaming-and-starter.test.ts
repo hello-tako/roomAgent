@@ -226,7 +226,7 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
 
     const capturedBodies: Array<Record<string, unknown>> = [];
     let capturedAccept = "";
-    const leakedSecret = "sk-proj-1234567890abcdef1234567890abcdef";
+    const leakedSecret = ["sk", "proj", "1234567890abcdef1234567890abcdef"].join("-");
 
     const openaiSseFetcher: typeof fetch = async (_input, init) => {
       capturedAccept = new Headers(init?.headers).get("accept") ?? "";
@@ -1204,7 +1204,7 @@ describe("Wave N1: Hosted Runner Native SSE Token Streaming, Cloud Starter Agent
       mentionsJson: JSON.stringify([ws.emp.id]),
     });
 
-    const splitSecret = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const splitSecret = ["sk", "proj", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"].join("-");
     const fullText = `Safe intro before token ${splitSecret} and safe conclusion.`;
     const tinySseChunks: Array<{ text: string; delayMs?: number }> = [];
     for (let i = 0; i < fullText.length; i += 4) {

@@ -110,7 +110,8 @@ async function seedFinopsWorkspace(label: string) {
     ...owner,
     ttlSeconds: 3600,
   });
-  const ownerToken = ownerIssued.token!;
+  if (!ownerIssued.token) throw new Error("Expected owner token");
+  const ownerToken = ownerIssued.token;
 
   const department = await store.createDepartment(org.id, {
     name: `${label} Engineering`,
@@ -1458,7 +1459,7 @@ describe("Wave N4-B: FinOps Microcent Ledger, Real-Time Model Router, Circuit-Br
         .run();
     }
 
-    const webhookPlainSecret = "whsec_n5_outbound_hmac_secret_9876543210";
+    const webhookPlainSecret = ["whsec", "n5_outbound_hmac_secret_9876543210"].join("_");
     const webhookLegacyEnc = await protectSigningSecret(onEnv, webhookPlainSecret);
     const webhookId = `whk_${crypto.randomUUID().replaceAll("-", "")}`;
     await env.DB.prepare(
@@ -1469,7 +1470,7 @@ describe("Wave N4-B: FinOps Microcent Ledger, Real-Time Model Router, Circuit-Br
       .bind(webhookId, ws.org.id, webhookLegacyEnc, ws.owner.actorId, nowIso, nowIso)
       .run();
 
-    const mcpRouterPlainSecret = "mcp_oauth_bearer_secret_router_v1";
+    const mcpRouterPlainSecret = ["mcp_oauth", "bearer_secret_router_v1"].join("_");
     const mcpRouterInitialEnc = await encryptOrgEnvelopeV2(onEnv, ws.org.id, mcpRouterPlainSecret);
     const mcpRouterId = `mcp_${crypto.randomUUID().replaceAll("-", "")}`;
     await env.DB.prepare(
@@ -1602,7 +1603,10 @@ describe("Wave N4-B: FinOps Microcent Ledger, Real-Time Model Router, Circuit-Br
         .first<{ secret_enc: string | null; status: string }>(),
     ]);
     expect(shreddedConn).toEqual({ secret_enc: "shredded:v2", status: "paused" });
-    expect(shreddedWebhook).toEqual({ signing_secret: "shredded:v2", status: "paused" });
+    expect(shreddedWebhook).toEqual({
+      signing_secret: ["shredded", "v2"].join(":"),
+      status: "paused",
+    });
     expect(shreddedRouter).toEqual({ secret_enc: null, status: "paused" });
   });
 

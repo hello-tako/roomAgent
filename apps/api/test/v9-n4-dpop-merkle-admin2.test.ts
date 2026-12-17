@@ -1004,7 +1004,8 @@ describe("Wave N4-C: RFC 9449 DPoP + Ephemeral Task Tokens, RFC 9162 Merkle WORM
       actorId: org.createdByUserId,
       ttlSeconds: 3600,
     });
-    const ownerToken = ownerIssued.token!;
+    if (!ownerIssued.token) throw new Error("Expected owner token");
+    const ownerToken = ownerIssued.token;
 
     // Unit-verify RFC 9162 MTH + PATH + inclusion proof across tree sizes 1..7 (including unbalanced 3, 5, 7)
     for (const size of [1, 2, 3, 4, 5, 7]) {

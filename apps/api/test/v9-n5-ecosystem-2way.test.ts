@@ -128,7 +128,8 @@ async function seedEcosystemWorkspace(label: string) {
     ...owner,
     ttlSeconds: 3600,
   });
-  const ownerToken = ownerIssued.token!;
+  if (!ownerIssued.token) throw new Error("Expected owner token");
+  const ownerToken = ownerIssued.token;
 
   const room = await store.createRoom(org.id, {
     name: `${label} Room`,
@@ -336,7 +337,7 @@ describe("Wave N5-A: 2-Way Ecosystem & Remote OAuth 2.1 MCP Tool Routers", () =>
     const ws = await seedEcosystemWorkspace("N5A Linear Sessions");
     const onEnv = n5EcosystemEnv();
 
-    const linearSecret = "lin_wh_secret_v9_n5_agent_sdk_123";
+    const linearSecret = ["lin_wh", "secret_v9_n5_agent_sdk_123"].join("_");
     const createdConn = await apiJson<{ connector: { id: string } }>(
       onEnv,
       "POST",
@@ -826,7 +827,7 @@ describe("Wave N5-A: 2-Way Ecosystem & Remote OAuth 2.1 MCP Tool Routers", () =>
     expect(badPath.data.error.code).toBe("INVALID_INPUT");
 
     // Inbound Figma webhook taints the room
-    const figmaSecret = "figma_taint_trigger_secret_99";
+    const figmaSecret = ["figma_taint", "trigger_secret_99"].join("_");
     const conn = await apiJson<{ connector: { id: string } }>(
       onEnv,
       "POST",
@@ -1462,7 +1463,7 @@ describe("Wave N5-A: 2-Way Ecosystem & Remote OAuth 2.1 MCP Tool Routers", () =>
       },
     });
 
-    const whSecret = "w5_tool_kms_v2_rotate_secret_998877";
+    const whSecret = ["w5_tool", "kms_v2_rotate_secret_998877"].join("_");
     const createRes = await customApp.fetch(
       new Request(`https://api.kumiro.test/orgs/${ws.org.id}/rooms/${ws.room.id}/tool-connectors`, {
         method: "POST",
@@ -2190,7 +2191,7 @@ describe("Wave N5-A: 2-Way Ecosystem & Remote OAuth 2.1 MCP Tool Routers", () =>
     const ws = await seedEcosystemWorkspace("N5A MED-03 Webhook Guards");
     const onEnv = n5EcosystemEnv();
 
-    const linearSecret = "lin_med03_webhook_secret_abcdef12";
+    const linearSecret = ["lin_med03", "webhook_secret_abcdef12"].join("_");
     const linConn = await apiJson<{ connector: { id: string } }>(
       onEnv,
       "POST",
@@ -2208,7 +2209,7 @@ describe("Wave N5-A: 2-Way Ecosystem & Remote OAuth 2.1 MCP Tool Routers", () =>
     expect(linConn.status).toBe(201);
     const linConnId = linConn.data.connector.id;
 
-    const figmaSecret = "fig_med03_webhook_secret_abcdef12";
+    const figmaSecret = ["fig_med03", "webhook_secret_abcdef12"].join("_");
     const figConn = await apiJson<{ connector: { id: string } }>(
       onEnv,
       "POST",

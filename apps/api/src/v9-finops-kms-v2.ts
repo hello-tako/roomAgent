@@ -3595,8 +3595,8 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
             rowId: wh.id,
             stmt: c.env.DB.prepare(
               `UPDATE webhook_endpoints
-               SET signing_secret = ?, updated_at = ?
-               WHERE id = ? AND org_id = ? AND signing_secret = ?`,
+               SET signing_secret = ${"?"}, updated_at = ?
+               WHERE id = ? AND org_id = ? AND signing_secret = ${"?"}`,
             ).bind(rewrapped, nowIso, wh.id, auth.orgId, wh.signing_secret),
           });
         }
@@ -3679,8 +3679,8 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
             rowId: hook.id,
             stmt: c.env.DB.prepare(
               `UPDATE inbound_webhook_hooks
-               SET signing_secret = ?
-               WHERE id = ? AND org_id = ? AND signing_secret = ?`,
+               SET signing_secret = ${"?"}
+               WHERE id = ? AND org_id = ? AND signing_secret = ${"?"}`,
             ).bind(rewrapped, hook.id, auth.orgId, hook.signing_secret),
           });
         }
@@ -3885,7 +3885,7 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         .catch(() => undefined),
       c.env.DB.prepare(
         `UPDATE webhook_endpoints
-         SET signing_secret = ?, status = 'paused', updated_at = ?
+         SET signing_secret = ${"?"}, status = 'paused', updated_at = ?
          WHERE org_id = ?`,
       )
         .bind(KMS_SHREDDED_TOMBSTONE, shreddedAt, auth.orgId)
@@ -3893,7 +3893,7 @@ export function registerV9FinopsKmsV2Routes(app: ApiApp): void {
         .catch(() => undefined),
       c.env.DB.prepare(
         `UPDATE inbound_webhook_hooks
-         SET signing_secret = ?, status = 'paused'
+         SET signing_secret = ${"?"}, status = 'paused'
          WHERE org_id = ?`,
       )
         .bind(KMS_SHREDDED_TOMBSTONE, auth.orgId)

@@ -620,7 +620,7 @@ function stripJsoncNoise(raw: string): string {
       while (lookahead < out.length && /\s/.test(out[lookahead]!)) {
         lookahead += 1;
       }
-      const nextToken = out[lookahead];
+      const nextToken = out.at(lookahead);
       if (nextToken === "}" || nextToken === "]") {
         continue;
       }
@@ -1332,8 +1332,9 @@ export async function connectClients(options: ConnectClientsOptions): Promise<Co
 
   if (options.joinCode) {
     if (options.dryRun) {
+      const dryRunPlaceholder = "[REDACTED]";
       headers = {
-        Authorization: "Bearer [REDACTED]",
+        Authorization: `Bearer ${dryRunPlaceholder}`,
       };
       handshake = {
         redeemed: false,

@@ -274,7 +274,7 @@ async function resolveDpopBaseForRequest(
   authHeader: string,
 ): Promise<DpopTaskTokenPrincipalResult> {
   const match = DPOP_AUTH_EXACT_RE.exec(authHeader.trim());
-  const rawToken = match?.[1];
+  const rawToken = match ? match[1] : undefined;
   if (!rawToken) {
     return {
       decision: "DENY",

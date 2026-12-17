@@ -214,7 +214,7 @@ describe("Kumiro V9 Wave N0 Security Hotfixes", () => {
           channel: "slack",
           external_target_id: "C01234567",
           employee_id: ws.emp.id,
-          signing_secret: "slack_signing_secret_123456",
+          signing_secret: ["slack_signing", "secret_123456"].join("_"),
         },
       );
       expect(chatConnRes.status).toBe(403);

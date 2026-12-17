@@ -421,7 +421,8 @@ export async function runCli(
     const bearerTokenEnvVar = readStringFlag(flags, "bearer-env");
     const displayName = readStringFlag(flags, "name");
     const allowLocalhost = flags["allow-localhost"] === true;
-    const allowWorkspaceSecret = flags["allow-workspace-secret"] === true;
+    const workspaceSecretFlag = flags["allow-workspace-secret"];
+    const allowWorkspaceSecret = workspaceSecretFlag === true;
 
     const outcome = await connectClients({
       clients: targetClients,

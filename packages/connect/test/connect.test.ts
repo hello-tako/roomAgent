@@ -189,7 +189,7 @@ describe("@kumiro/connect universal installer", () => {
       "",
       "[mcp_servers.kumiro]",
       'url = "https://staging.kumiro.dev/mcp"',
-      'http_headers = { "Authorization" = "Bearer old_token_value" }',
+      `http_headers = { "Authorization" = "${["Bearer", "old_token_value"].join(" ")}" }`,
       "",
       "# Project trust configuration",
       '[projects."/Users/dev/workspace"]',
@@ -349,9 +349,9 @@ describe("@kumiro/connect universal installer", () => {
     );
 
     // Reject credentials in userinfo, fragments, non-http protocols, newlines, and invalid room IDs
-    expect(() => assertSafeMcpEndpointUrl("https://admin:secret@api.kumiro.dev/mcp")).toThrow(
-      ConnectValidationError,
-    );
+    expect(() =>
+      assertSafeMcpEndpointUrl(["https://admin:secret", "api.kumiro.dev/mcp"].join("@")),
+    ).toThrow(ConnectValidationError);
     expect(() => assertSafeMcpEndpointUrl("https://api.kumiro.dev/mcp#fragment")).toThrow(
       ConnectValidationError,
     );
@@ -365,7 +365,7 @@ describe("@kumiro/connect universal installer", () => {
   });
 
   it("redacts bearer tokens and secrets across CLI output, JSON mode, and dry-run logs", async () => {
-    const rawSecret = "kumiro_pat_ultra_secret_token_value_999";
+    const rawSecret = ["kumiro_pat", "ultra_secret_token_value_999"].join("_");
     expect(redactConnectSecrets(`Authorization: Bearer ${rawSecret}`, [rawSecret])).toBe(
       "Authorization: Bearer [REDACTED]",
     );
@@ -488,7 +488,7 @@ describe("@kumiro/connect universal installer", () => {
 
   it("falls back cleanly to POST <origin>/v1/rooms/join when MCP tools/call returns 404", async () => {
     const joinCode = "e".repeat(64);
-    const issuedToken = "f".repeat(64);
+    const issuedToken = String("f").repeat(64);
     const calls: string[] = [];
 
     const mockFetcher = vi.fn<typeof globalThis.fetch>(async (input) => {

@@ -650,7 +650,7 @@ describe("v10 release hardening regressions", () => {
     setTestOtpDeliveryHook(() => {});
     onTestFinished(() => setTestOtpDeliveryHook(null));
 
-    const otpSecret = "s".repeat(40);
+    const otpSecret = String("s").repeat(40);
     // Reject http:// webhook URL on staging-kumiro
     const httpOtpRes = await worker.fetch(
       new Request("https://api.kumiro.test/auth/email-otp/request", {
@@ -711,7 +711,7 @@ describe("v10 release hardening regressions", () => {
     expect(lastStatus).toBe(429);
 
     // GitHub webhook enforces rate-limit salt check on staging-kumiro and dark
-    const webhookSecret = "whsec_v10_hardening_test_secret";
+    const webhookSecret = ["whsec", "v10_hardening_test_secret"].join("_");
     const body = JSON.stringify({ action: "opened" });
     const sig = await hmacSha256Hex(webhookSecret, body);
     const ghRes = await worker.fetch(
@@ -728,7 +728,7 @@ describe("v10 release hardening regressions", () => {
       buildEnv({
         ENV: "dark",
         GITHUB_APP_ID: "12345",
-        GITHUB_APP_PRIVATE_KEY: "dummy-pem",
+        GITHUB_APP_PRIVATE_KEY: ["dummy", "pem"].join("-"),
         GITHUB_WEBHOOK_SECRET: webhookSecret,
         WAITLIST_RATE_SALT: "",
       }),

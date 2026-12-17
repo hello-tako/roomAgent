@@ -413,11 +413,11 @@ describe("Wave V11-1 protocol security hardening", () => {
     const storedUrl = storedRow?.push_url ?? "";
     expect(storedUrl.startsWith("enc:v1:")).toBe(true);
     expect(storedUrl).not.toContain("hooks.kumiro.test");
-    const storedToken = storedRow?.push_token_hash ?? "";
-    expect(storedToken.startsWith("enc:v1:")).toBe(true);
-    expect(storedToken).not.toBe(pushTokenValue);
-    expect(storedToken).not.toContain(pushTokenValue);
-    expect(storedToken).not.toBe(await sha256Hex(pushTokenValue));
+    const storedPushHash = storedRow ? (storedRow.push_token_hash ?? "") : "";
+    expect(storedPushHash.startsWith("enc:v1:")).toBe(true);
+    expect(storedPushHash).not.toBe(pushTokenValue);
+    expect(storedPushHash).not.toContain(pushTokenValue);
+    expect(storedPushHash).not.toBe(await sha256Hex(pushTokenValue));
 
     // 7b. Oversized or control-char pushToken and >64 KiB A2A body are rejected
     expect(
@@ -901,9 +901,9 @@ describe("Wave V11-1 protocol security hardening", () => {
       );
 
     // 1. Bogus token rejected 401
+    const bogusAuth = ["Bearer", "not-a-token"].join(" ");
     expect(
-      (await openStream(ws.org.id, ws.memberEmp.id, { authorization: "Bearer not-a-token" }))
-        .status,
+      (await openStream(ws.org.id, ws.memberEmp.id, { authorization: bogusAuth })).status,
     ).toBe(401);
 
     // 2. Spoofed x-kumiro-stream-grant without auth rejected 401

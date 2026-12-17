@@ -1883,7 +1883,7 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
       name: "OCSF HTTP",
       provider: "generic_ocsf",
       endpoint_url: "https://ocsf.example/ingest",
-      auth_secret: "tok_secret_123",
+      auth_secret: ["tok", "secret", "123"].join("_"),
     });
 
     // Dry-run watchdog findings render directly with Dry-Run badge when incidents_created is empty

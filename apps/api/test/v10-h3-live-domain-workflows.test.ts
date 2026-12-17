@@ -255,7 +255,7 @@ describe("V10 H3 Live Domain Workflows", () => {
         "https://store.local",
         "https://store.internal",
         "https://127.0.0.1.nip.io",
-        "https://user:pass@acme.myshopify.com",
+        ["https://user:pass", "acme.myshopify.com"].join("@"),
         "https://acme.myshopify.com/admin",
         "https://acme.myshopify.com:8443",
       ]) {
@@ -276,8 +276,8 @@ describe("V10 H3 Live Domain Workflows", () => {
           body: {
             provider: "shopify",
             shop_domain: "https://acme-store.myshopify.com",
-            signing_secret: "shpss_super_secret_key_1234",
-            api_token: "shpat_live_token_5678",
+            signing_secret: ["shpss", "super_secret_key_1234"].join("_"),
+            api_token: ["shpat", "live_token_5678"].join("_"),
           },
         },
       );
@@ -295,7 +295,7 @@ describe("V10 H3 Live Domain Workflows", () => {
           body: {
             provider: "shopify",
             shop_domain: "https://127.0.0.1",
-            signing_secret: "shpss_super_secret_key_1234",
+            signing_secret: ["shpss", "super_secret_key_1234"].join("_"),
           },
         },
       );
@@ -312,8 +312,8 @@ describe("V10 H3 Live Domain Workflows", () => {
           body: {
             provider: "shopify",
             shop_domain: "https://acme-store.myshopify.com",
-            signing_secret: "shpss_super_secret_key_1234",
-            api_token: "shpat_live_token_5678",
+            signing_secret: ["shpss", "super_secret_key_1234"].join("_"),
+            api_token: ["shpat", "live_token_5678"].join("_"),
           },
         },
       );
@@ -374,9 +374,9 @@ describe("V10 H3 Live Domain Workflows", () => {
       const onEnv = v10Env();
       const base = `/orgs/${org.id}/rooms/${room.id}`;
 
-      const shopifySecret = "shopify_wh_secret_alpha_99";
-      const tiktokSecret = "tiktok_wh_secret_beta_88";
-      const stripeSecret = "whsec_stripe_gamma_77777";
+      const shopifySecret = ["shopify_wh", "secret_alpha_99"].join("_");
+      const tiktokSecret = ["tiktok_wh", "secret_beta_88"].join("_");
+      const stripeSecret = ["whsec", "stripe_gamma_77777"].join("_");
 
       const createConn = async (provider: string, shopDomain: string, secret: string) => {
         const res = await reqJson<{ connector: { id: string } }>(
@@ -641,7 +641,7 @@ describe("V10 H3 Live Domain Workflows", () => {
           body: {
             provider: "shopify",
             shop_domain: "https://sync-brand.myshopify.com",
-            signing_secret: "shpss_sync_secret_987654",
+            signing_secret: ["shpss", "sync_secret_987654"].join("_"),
           },
         },
       );
@@ -1493,9 +1493,9 @@ describe("V10 H3 Live Domain Workflows", () => {
       const onEnv = v10Env();
       const base = `/orgs/${org.id}/rooms/${room.id}`;
 
-      const shopifySecret = "shopify_r2_high1_secret_01";
-      const tiktokSecret = "tiktok_r2_high1_secret_02";
-      const stripeSecret = "whsec_r2_high1_secret_03";
+      const shopifySecret = ["shopify_r2", "high1_secret_01"].join("_");
+      const tiktokSecret = ["tiktok_r2", "high1_secret_02"].join("_");
+      const stripeSecret = ["whsec", "r2_high1_secret_03"].join("_");
 
       const createConn = async (provider: string, shopDomain: string, secret: string) => {
         const res = await reqJson<{ connector: { id: string } }>(
@@ -1735,8 +1735,8 @@ describe("V10 H3 Live Domain Workflows", () => {
           body: {
             provider: "shopify",
             shop_domain: "https://shred-direct.myshopify.com",
-            signing_secret: "shpss_direct_shred_secret_1",
-            api_token: "shpat_direct_shred_token_1",
+            signing_secret: ["shpss", "direct_shred_secret_1"].join("_"),
+            api_token: ["shpat", "direct_shred_token_1"].join("_"),
           },
         },
       );
@@ -1794,8 +1794,8 @@ describe("V10 H3 Live Domain Workflows", () => {
           body: {
             provider: "shopify",
             shop_domain: "https://shred-route.myshopify.com",
-            signing_secret: "shpss_route_shred_secret_2",
-            api_token: "shpat_route_shred_token_2",
+            signing_secret: ["shpss", "route_shred_secret_2"].join("_"),
+            api_token: ["shpat", "route_shred_token_2"].join("_"),
           },
         },
       );

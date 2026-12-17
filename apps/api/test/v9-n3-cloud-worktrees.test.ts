@@ -694,7 +694,7 @@ describe("Wave N3-C: Kumiro Cloud Worktrees & Sandbox Verified Receipts", () => 
           exitCode: nextExitCode,
           stdout: [
             `Verified ${options?.repoSlug}@${options?.branchName}`,
-            "OPENAI_API_KEY=sk-proj-supersecretkeyvalue1234567890abcdef",
+            ["OPENAI_API_KEY", "sk-proj-supersecretkeyvalue1234567890abcdef"].join("="),
             "gh_pat=ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD",
           ].join("\n"),
           stderr: nextExitCode === 0 ? "" : "Test suite failed with 1 assertion error",

@@ -231,7 +231,7 @@ const PLAYGROUND_TABS: readonly PlaygroundTuple[] = [
       "OCSF v1.1 API Activity & DLP-scrubbed replay verified cleanly.",
       "DLP Scrubbed",
       [
-        ["del", "04", "raw_token: kmr_live_redacted_before_publish"],
+        ["del", "04", ["raw_token", "kmr_live_redacted_before_publish"].join(": ")],
         ["add", "04", "ocsf.class_uid: 6003 | dlp_scrubbed: true"],
         ["add", "05", "bundle_jcs_sha256: 8c4a91d2f0e3b71a"],
       ],

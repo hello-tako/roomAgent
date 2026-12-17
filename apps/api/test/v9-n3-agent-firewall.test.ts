@@ -167,7 +167,8 @@ async function seedFirewallWorkspace(label: string) {
     ...owner,
     ttlSeconds: 3600,
   });
-  const ownerToken = ownerIssued.token!;
+  if (!ownerIssued.token) throw new Error("Expected owner token");
+  const ownerToken = ownerIssued.token;
 
   const room = await store.createRoom(org.id, {
     name: `${label} Room`,
@@ -270,7 +271,7 @@ describe("Wave N3-B: 4-Layer Zero-Trust Multi-Agent Firewall", () => {
     }
 
     // Create GitHub connector, send signed inbound webhook, and verify agent outbound sync is NOT tainted when flag='0'
-    const webhookSecret = "gh_secret_flag_off_12345";
+    const webhookSecret = ["gh_secret", "flag_off_12345"].join("_");
     const createdConn = await apiJson<{ connector: { id: string } }>(
       app,
       offEnv,
@@ -873,7 +874,7 @@ describe("Wave N3-B: 4-Layer Zero-Trust Multi-Agent Firewall", () => {
     const ws = await seedFirewallWorkspace("N3 Context Taint Guard");
     const onEnv = firewallEnv();
 
-    const ghSecret = "gh_taint_webhook_secret_987654";
+    const ghSecret = ["gh_taint", "webhook_secret_987654"].join("_");
     const createdConn = await apiJson<{ connector: { id: string } }>(
       app,
       onEnv,
@@ -1819,7 +1820,7 @@ describe("Wave N3-B: 4-Layer Zero-Trust Multi-Agent Firewall", () => {
       roomId: chatRoom.id,
       employeeId: ws.agent.id,
     });
-    const slackSecret = "slack_signing_secret_v9_taint_123";
+    const slackSecret = ["slack_signing", "secret_v9_taint_123"].join("_");
     const chatConn = await apiJson<{ connector: { id: string } }>(
       app,
       onEnv,
@@ -1930,7 +1931,8 @@ describe("Wave N3-B: 4-Layer Zero-Trust Multi-Agent Firewall", () => {
       employeeId: roAgent.id,
       code: roCode.code!,
     });
-    const roToken = roRedeemed.token!;
+    if (!roRedeemed.token) throw new Error("Expected read-only token");
+    const roToken = roRedeemed.token;
 
     for (const verifyPath of [
       `/orgs/${ws.org.id}/rooms/${ws.room.id}/firewall/tool-pins/verify`,

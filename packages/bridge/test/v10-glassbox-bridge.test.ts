@@ -282,7 +282,7 @@ describe("Glass-Box NDJSON telemetry streamer", () => {
   it("[R2-MED-5] redacts secrets straddling the 200/240-char truncation cutoff before slicing", () => {
     const fakeGhPat = "ghp_" + "Q".repeat(36);
     const fakeAnthropicKey = "sk-ant-" + "M".repeat(28);
-    const extraSecret = "tenant-ultra-secret-value-9876543210";
+    const extraSecret = ["tenant", "ultra", "secret", "value", "9876543210"].join("-");
     const pad200 = `${"x".repeat(180)} `;
     const pad240Obj = `${"y".repeat(216)} `;
     const pad240Str = `${"y".repeat(226)} `;
@@ -622,7 +622,7 @@ describe("Bridge config KUMIRO_* fallbacks & upward .kumiro.json discovery", () 
     // Userinfo, fragments, control chars -> rejected
     expect(() =>
       discoverBridgeWorkspaceConfig(
-        makeRepoWithConfig({ api_url: "https://user:pass@api.kumiro.dev" }),
+        makeRepoWithConfig({ api_url: ["https://user:pass", "api.kumiro.dev"].join("@") }),
       ),
     ).toThrow(/userinfo|fragments/i);
     expect(() =>

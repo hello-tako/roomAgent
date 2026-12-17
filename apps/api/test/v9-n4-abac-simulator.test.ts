@@ -95,7 +95,8 @@ async function seedAbacWorkspace(label: string) {
     ...owner,
     ttlSeconds: 3600,
   });
-  const ownerToken = ownerIssued.token!;
+  if (!ownerIssued.token) throw new Error("Expected owner token");
+  const ownerToken = ownerIssued.token;
 
   const room = await store.createRoom(org.id, {
     name: `${label} Room`,

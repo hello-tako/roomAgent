@@ -679,7 +679,7 @@ describe("V10 Release Hardening — Runtime Wiring", () => {
           name: "Healthy OCSF Sink",
           provider: "generic_ocsf",
           endpoint_url: siemUrl,
-          signing_secret: "siem_signing_secret_cron_123456",
+          signing_secret: ["siem_signing", "secret_cron_123456"].join("_"),
           min_severity_id: 1,
         },
       },

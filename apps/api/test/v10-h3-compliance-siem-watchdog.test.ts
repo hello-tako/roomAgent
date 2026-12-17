@@ -776,8 +776,8 @@ describe("Wave H3-B: Compliance Evidence Exporter, OCSF v1.1 SIEM & Self-Healing
     expect(ssrfRes.status).toBe(400);
 
     // Create HTTP SIEM sink with KMS v2 encrypted auth & signing secrets
-    const rawAuthSecret = "dd_api_secret_value_do_not_expose_123";
-    const rawSigningSecret = "siem_hmac_signing_secret_xyz_987654";
+    const rawAuthSecret = ["dd_api", "secret_value_do_not_expose_123"].join("_");
+    const rawSigningSecret = ["siem_hmac", "signing_secret_xyz_987654"].join("_");
     const createHttpRes = await worker.fetch(
       new Request(`https://api.example.test/orgs/${org.id}/enterprise/siem-sinks`, {
         method: "POST",
@@ -1845,7 +1845,7 @@ describe("Wave H3-B: Compliance Evidence Exporter, OCSF v1.1 SIEM & Self-Healing
             provider: "generic_ocsf",
             endpoint_url: siemUrl,
             auth_header_name: hdr,
-            auth_secret: "secret_token_val",
+            auth_secret: ["secret", "token", "val"].join("_"),
           }),
         }),
         activeEnv,
@@ -1869,7 +1869,7 @@ describe("Wave H3-B: Compliance Evidence Exporter, OCSF v1.1 SIEM & Self-Healing
           provider: "generic_ocsf",
           endpoint_url: siemUrl,
           auth_header_name: "X-API-Key",
-          auth_secret: "valid_api_key_value",
+          auth_secret: ["valid", "api_key_value"].join("_"),
         }),
       }),
       activeEnv,

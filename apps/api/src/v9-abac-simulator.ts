@@ -1671,7 +1671,7 @@ async function isCrossTenantActiveCredential(
       .catch(() => null);
     if (foreign) return true;
   }
-  const cookieToken = !bearer ? extractCookieSessionToken(cookieHeader) : null;
+  const cookieToken = bearer ? null : extractCookieSessionToken(cookieHeader);
   if (cookieToken && isUltraFlagEnabled(env, "W1_SECURITY_HARDENING_ENABLED")) {
     const cookieHash = await sha256Hex(cookieToken);
     const foreignCookie = await env.DB.prepare(

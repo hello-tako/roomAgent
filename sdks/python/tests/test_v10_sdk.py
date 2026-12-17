@@ -202,7 +202,7 @@ class KumiroV10PythonSdkTests(unittest.TestCase):
         proof_calls: List[Tuple[str, str, Optional[str]]] = []
         attempts = 0
 
-        def dpop_provider(htm: str, htu: str, access_token: Optional[str]) -> str:
+        def dpop_provider(htm: str, htu: str, access_token: str | None) -> str:
             proof_calls.append((htm, htu, access_token))
             return f"proof_{len(proof_calls)}_{htm}"
 
@@ -470,7 +470,7 @@ class KumiroV10PythonSdkTests(unittest.TestCase):
                 self.assertEqual(swarm.id, "swm_py_1")
 
             # 2. Pluggable native async_transport + async_stream_transport + async DPoP hook
-            async def async_dpop(htm: str, htu: str, _token: Optional[str]) -> str:
+            async def async_dpop(htm: str, htu: str, _token: str | None) -> str:
                 await asyncio.sleep(0)
                 return f"async_dpop_{htm}_{htu}"
 

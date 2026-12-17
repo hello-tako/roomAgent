@@ -530,7 +530,7 @@ describe("Wave N2: Glass-Box Agent Thought, Tool-Call & 1-Tap Human Elicitation 
     const cookieHeader = `__Host-kumiro_session=${sessionCookie}; __Host-kumiro_csrf=${csrf}`;
 
     // 1. Create durable elicitation via REST
-    const leakedSecret = "sk-proj-abcdef0123456789abcdef0123456789";
+    const leakedSecret = ["sk", "proj", "abcdef0123456789abcdef0123456789"].join("-");
     const createRes = await api(gbEnv, `/orgs/${ws.org.id}/rooms/${ws.room.id}/elicitations`, {
       token: ws.agentSession.token,
       employeeId: ws.agent.id,

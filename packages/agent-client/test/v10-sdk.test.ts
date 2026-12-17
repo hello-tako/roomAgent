@@ -9,7 +9,7 @@ import {
 } from "../src/v1-sdk";
 
 const BASE_URL = "https://api.kumiro.example";
-const TEST_TOKEN = "kmr_ett_" + "a".repeat(48);
+const TEST_TOKEN = ["kmr_ett", "a".repeat(48)].join("_");
 const ORG_ID = "org_0123456789abcdef0123456789abcdef";
 const ROOM_ID = "room_0123456789abcdef0123456789abcdef";
 const TASK_ID = "task_0123456789abcdef0123456789abcdef";

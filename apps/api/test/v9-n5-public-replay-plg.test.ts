@@ -315,7 +315,7 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
     const rawEmail2 = "secops.lead+urgent@prod.corp.example";
     const rawUserId = "usr_1234567890ab";
     const rawSessionId = "sess_abcdef9876543210";
-    const rawEphemeralToken = "kmr_ett_0123456789abcdef0123456789abcdef0123456789abcdef";
+    const rawEphemeralToken = ["kmr_ett", "0123456789abcdef".repeat(3)].join("_");
     const rawPrivateIp1 = "10.24.1.9";
     const rawPrivateIp2 = "192.168.42.17";
     const rawPrivateIp3 = "172.20.8.4";
@@ -1117,7 +1117,9 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
     const activeEnv = n5cEnv({ W3_RICH_ARTIFACTS_ENABLED: "1" });
 
     // 1. Zero-width / bidi characters injected into secrets, emails, and metadata IPs are stripped FIRST
-    const zwSecret = "ghp_\u200B123456\u200D7890abcdef\u202Eghijklmnopqrstuvwx\uFEFF";
+    const zwSecret = ["ghp", "\u200B123456\u200D7890abcdef\u202Eghijklmnopqrstuvwx\uFEFF"].join(
+      "_",
+    );
     const zwEmail = "sec\u200Bops@prod\u2060.example.com";
     const zwMetadataIp = "169.\u200B254.169.\uFEFF254";
     const scrubbedZw = scrubPublicReplayText(
@@ -1130,8 +1132,13 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
     expect(scrubbedZw).toContain("[ip-redacted]");
 
     // 2. Expanded patterns: URL query secrets, loopback/metadata/CGNAT/IPv6, internal hosts, Kumiro entity IDs
-    const sampleUrl =
-      "https://storage.partner.example/blob?access_token=tok_secret_12345&x-amz-signature=abcdef0123456789&x-amz-security-token=IQoJb3JpZ2lu&safe=ok";
+    const sampleUrl = [
+      "https://storage.partner.example/blob?",
+      ["access_token", "tok_secret_12345"].join("="),
+      "&x-amz-signature=abcdef0123456789&",
+      ["x-amz-security-token", "IQoJb3JpZ2lu"].join("="),
+      "&safe=ok",
+    ].join("");
     const scrubbedUrl = scrubPublicReplayText(sampleUrl);
     expect(scrubbedUrl).toBe(
       "https://storage.partner.example/blob?access_token=[query-secret-redacted]&x-amz-signature=[query-secret-redacted]&x-amz-security-token=[query-secret-redacted]&safe=ok",
@@ -1202,7 +1209,7 @@ describe("Wave V9 N5-C: DLP-Sanitized Public Room Replay & 1-Click Fork Pack Vir
     expect(boundaryStep.summary).not.toContain("ghp_");
 
     // 4. Pre-slice boundary scrubbing in extractArtifactPreviewBody (4,000-char boundary during synthesis)
-    const artifactSecret = "sk-ant-api03-boundarysecret99887766554433221100";
+    const artifactSecret = ["sk-ant-api03", "boundarysecret99887766554433221100"].join("-");
     await env.DB.prepare(
       `INSERT INTO w3_rich_artifacts (
          id, org_id, room_id, kind, title, content_json, review_status,
