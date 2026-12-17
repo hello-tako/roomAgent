@@ -165,26 +165,71 @@ export async function revokeSessionFamily(
     humanSessionId?: string | null;
     humanSessionOrgId?: string | null;
     cookieSessionHash?: string | null;
+    orgId?: string | null;
     userId?: string | null;
+    reason?: string;
     nowIso?: string;
   },
 ): Promise<void> {
   if (!env?.DB) return;
   const nowIso = opts.nowIso ?? new Date().toISOString();
+  const reason = opts.reason ?? "SESSION_REVOKED";
   const affected = new Map<string, { orgId: string; userId: string }>();
   if (opts.familyId) {
-    const familyRows = await env.DB.prepare(
-      `SELECT id, org_id, user_id FROM human_sessions WHERE family_id = ? AND revoked_at IS NULL`,
-    )
-      .bind(opts.familyId)
-      .all<{ id: string; org_id: string; user_id: string }>()
-      .catch(() => ({ results: [] as { id: string; org_id: string; user_id: string }[] }));
+    const [familyRows, cookieFamilyRows] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, org_id, user_id FROM human_sessions WHERE family_id = ? AND revoked_at IS NULL`,
+      )
+        .bind(opts.familyId)
+        .all<{ id: string; org_id: string; user_id: string }>()
+        .catch(() => ({ results: [] as { id: string; org_id: string; user_id: string }[] })),
+      env.DB.prepare(
+        `SELECT session_id, org_id, user_id FROM human_cookie_sessions WHERE family_id = ? ORDER BY created_at DESC LIMIT 100`,
+      )
+        .bind(opts.familyId)
+        .all<{ session_id: string; org_id: string; user_id: string }>()
+        .catch(() => ({
+          results: [] as { session_id: string; org_id: string; user_id: string }[],
+        })),
+    ]);
     for (const row of familyRows.results ?? []) {
-      affected.set(row.id, { orgId: row.org_id, userId: row.user_id });
+      if (row.org_id) {
+        affected.set(row.id, { orgId: row.org_id, userId: row.user_id });
+      }
+    }
+    for (const row of cookieFamilyRows.results ?? []) {
+      if (row.org_id) {
+        affected.set(row.session_id, { orgId: row.org_id, userId: row.user_id });
+      }
     }
   }
-  if (opts.humanSessionId && opts.humanSessionOrgId && opts.userId) {
-    affected.set(opts.humanSessionId, { orgId: opts.humanSessionOrgId, userId: opts.userId });
+  const explicitOrgId = opts.orgId ?? opts.humanSessionOrgId ?? null;
+  if (opts.humanSessionId && (opts.humanSessionOrgId ?? explicitOrgId)) {
+    affected.set(opts.humanSessionId, {
+      orgId: (opts.humanSessionOrgId ?? explicitOrgId)!,
+      userId: opts.userId ?? "",
+    });
+  }
+  if (opts.cookieSessionHash && !affected.has(opts.cookieSessionHash)) {
+    if (explicitOrgId) {
+      affected.set(opts.cookieSessionHash, {
+        orgId: explicitOrgId,
+        userId: opts.userId ?? "",
+      });
+    } else {
+      const cookieRow = await env.DB.prepare(
+        `SELECT org_id, user_id FROM human_cookie_sessions WHERE session_id = ? LIMIT 1`,
+      )
+        .bind(opts.cookieSessionHash)
+        .first<{ org_id: string; user_id: string }>()
+        .catch(() => null);
+      if (cookieRow?.org_id) {
+        affected.set(opts.cookieSessionHash, {
+          orgId: cookieRow.org_id,
+          userId: cookieRow.user_id,
+        });
+      }
+    }
   }
 
   const stmts: D1PreparedStatement[] = [];
@@ -245,7 +290,7 @@ export async function revokeSessionFamily(
                 roomId: room.id,
                 actorType: "human",
                 sessionId,
-                reason: "SESSION_REVOKED",
+                reason,
               })
               .catch(() => null),
           );
@@ -292,6 +337,7 @@ export interface ResolvedHttpPrincipal {
 export interface ResolvedHttpPrincipalDetails extends ResolvedHttpPrincipal {
   tokenRecordId: string | null;
   verifiedOrgId: string | null;
+  sessionExpiresAtMs?: number | null;
   effectivePermissions?: Set<string>;
   dpopBinding?: DpopTaskTokenBinding;
 }
@@ -329,7 +375,7 @@ async function resolveHumanCookieSessionInternal(
   }
   const sessionTokenHash = await sha256Hex(sessionToken);
   const row = await env.DB.prepare(
-    `SELECT session_id, org_id, user_id, csrf_token_hash, created_at, revoked_at
+    `SELECT session_id, org_id, user_id, csrf_token_hash, created_at, revoked_at, family_id
      FROM human_cookie_sessions
      WHERE session_id = ? AND org_id = ?
      LIMIT 1`,
@@ -342,9 +388,19 @@ async function resolveHumanCookieSessionInternal(
       csrf_token_hash: string;
       created_at: string;
       revoked_at: string | null;
+      family_id: string | null;
     }>();
 
   if (!row || row.revoked_at) {
+    if (row?.revoked_at) {
+      await revokeSessionFamily(env, {
+        userId: row.user_id,
+        familyId: row.family_id ?? null,
+        cookieSessionHash: row.session_id,
+        orgId: row.org_id,
+        reason: "SESSION_REPLAY",
+      });
+    }
     return {
       decision: "DENY",
       reason: "SESSION_INVALID",
@@ -459,6 +515,7 @@ async function resolveHumanCookieSessionInternal(
     actorId: row.user_id,
     tokenRecordId: row.session_id,
     verifiedOrgId: row.org_id,
+    sessionExpiresAtMs: createdMs + COOKIE_SESSION_MAX_AGE_MS,
   };
 }
 
@@ -656,6 +713,7 @@ export async function resolveHttpPrincipalDetails(
         token,
         allowTotpPending,
       });
+      const parsedExpiresMs = verified.expiresAt ? Date.parse(verified.expiresAt) : Number.NaN;
       return {
         decision: verified.decision,
         reason: verified.reason,
@@ -663,6 +721,10 @@ export async function resolveHttpPrincipalDetails(
         actorId: verified.userId,
         tokenRecordId: verified.sessionId ?? null,
         verifiedOrgId: verified.decision === "ALLOW" ? orgId : null,
+        sessionExpiresAtMs:
+          verified.decision === "ALLOW" && Number.isFinite(parsedExpiresMs)
+            ? parsedExpiresMs
+            : null,
       };
     }
     if (!orgId || !employeeId || !isId(employeeId, "emp") || !/^[0-9a-f]{64}$/.test(token)) {

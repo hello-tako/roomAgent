@@ -469,6 +469,14 @@ export function registerEmailOtpRoutes(app: App): void {
       return otpError(c, "INVALID_INPUT", "Invalid invite_token.", 400);
     }
 
+    const source =
+      typeof body?.source === "string" && body.source.trim()
+        ? body.source.trim().slice(0, 64)
+        : "email_otp";
+    if (source === "signup" && body?.terms_accepted !== true) {
+      return otpError(c, "TERMS_REQUIRED", "Terms of Service must be accepted.", 400);
+    }
+
     const now = new Date();
     const nowIso = now.toISOString();
     const hourAgoIso = new Date(now.getTime() - 3_600_000).toISOString();
@@ -630,43 +638,6 @@ export function registerEmailOtpRoutes(app: App): void {
       requestedWorkspaceId = accepted.orgId;
     }
 
-    if (body?.terms_accepted === true) {
-      const termsVersion =
-        typeof body.terms_version === "string" && body.terms_version.trim()
-          ? body.terms_version.trim().slice(0, 64)
-          : "2026-12-17";
-      const privacyVersion =
-        typeof body.privacy_version === "string" && body.privacy_version.trim()
-          ? body.privacy_version.trim().slice(0, 64)
-          : "2026-12-17";
-      const source =
-        typeof body.source === "string" && body.source.trim()
-          ? body.source.trim().slice(0, 64)
-          : "email_otp";
-      const ipRaw = (c.req.header("cf-connecting-ip") ?? "").trim();
-      const ipHash = ipRaw ? await sha256Hex(ipRaw) : null;
-      const consentId = `ulc_${crypto.randomUUID().replaceAll("-", "")}`;
-      await c.env.DB.batch([
-        c.env.DB.prepare(
-          `INSERT INTO user_legal_consents
-             (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(
-          consentId,
-          userId,
-          requestedWorkspaceId,
-          termsVersion,
-          privacyVersion,
-          source,
-          ipHash,
-          nowIso,
-        ),
-        c.env.DB.prepare(
-          `UPDATE human_users SET terms_version = ?, privacy_version = ?, consented_at = ? WHERE id = ?`,
-        ).bind(termsVersion, privacyVersion, nowIso, userId),
-      ]);
-    }
-
     const workspacesRes = await c.env.DB.prepare(
       `SELECT DISTINCT o.id, o.name, o.status,
               CASE WHEN o.created_by_user_id = ? THEN 'owner' ELSE COALESCE(m.role, 'viewer') END AS role
@@ -689,6 +660,39 @@ export function registerEmailOtpRoutes(app: App): void {
       return otpError(c, "WORKSPACE_FORBIDDEN", "User is not a member of this workspace.", 403);
     }
 
+    if (body?.terms_accepted === true) {
+      const termsVersion =
+        typeof body.terms_version === "string" && body.terms_version.trim()
+          ? body.terms_version.trim().slice(0, 64)
+          : "2026-12-17";
+      const privacyVersion =
+        typeof body.privacy_version === "string" && body.privacy_version.trim()
+          ? body.privacy_version.trim().slice(0, 64)
+          : "2026-12-17";
+      const ipRaw = (c.req.header("cf-connecting-ip") ?? "").trim();
+      const ipHash = ipRaw ? await sha256Hex(ipRaw) : null;
+      const consentId = `ulc_${crypto.randomUUID().replaceAll("-", "")}`;
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `INSERT INTO user_legal_consents
+             (id, user_id, org_id, terms_version, privacy_version, source, ip_hash, accepted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          consentId,
+          userId,
+          targetOrgId ?? null,
+          termsVersion,
+          privacyVersion,
+          source,
+          ipHash,
+          nowIso,
+        ),
+        c.env.DB.prepare(
+          `UPDATE human_users SET terms_version = ?, privacy_version = ?, consented_at = ? WHERE id = ?`,
+        ).bind(termsVersion, privacyVersion, nowIso, userId),
+      ]);
+    }
+
     let totpRequired: boolean;
     try {
       const factor = await c.env.DB.prepare(
@@ -705,12 +709,14 @@ export function registerEmailOtpRoutes(app: App): void {
       }
     }
 
+    const isBff = c.req.header("x-kumiro-bff") === "1";
     let sessionPayload: {
       workspace_id: string;
       session_id: string;
       token: string;
       expires_at: string | null;
-      token_type: "Bearer";
+      token_type?: "Bearer";
+      auth_mode?: "cookie";
     } | null = null;
 
     if (targetOrgId) {
@@ -730,9 +736,9 @@ export function registerEmailOtpRoutes(app: App): void {
       sessionPayload = {
         workspace_id: targetOrgId,
         session_id: issued.sessionId,
-        token: issued.token,
+        token: isBff ? "" : issued.token,
         expires_at: issued.expiresAt ?? null,
-        token_type: "Bearer",
+        ...(isBff ? { auth_mode: "cookie" as const } : { token_type: "Bearer" as const }),
       };
       const familyId = crypto.randomUUID();
       const sessionPrefix = totpRequired ? COOKIE_SESSION_PENDING_PREFIX : "cses_";

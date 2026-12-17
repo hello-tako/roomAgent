@@ -44,7 +44,9 @@ import {
   verifyDoubleSubmitCsrf,
 } from "./http-principal";
 import { flagOn } from "./billing-plans";
+import { planLimitResponse, recommendedPlanFor, upgradeUrlFor } from "./entitlements";
 import { acceptInviteForVerifiedUser } from "./members-route";
+import { isUltraFlagEnabled } from "./ultra-flags";
 
 type Bindings = Env & {
   OAUTH_ENABLED?: string;
@@ -79,6 +81,8 @@ const MAX_OAUTH_BODY_BYTES = 16_384;
 const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
 const DEFAULT_LEGAL_VERSION = "2026-12-17";
 const TIER_RANK: Record<PlanTier, number> = { free: 0, pro: 1, team: 2 };
+const WEBHOOK_LAG_MS = 48 * 60 * 60 * 1000;
+const DEFAULT_WEB_ORIGIN = "https://console.kumiro.dev";
 
 function isNoSuchTableError(err: unknown, tableName: string): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -142,7 +146,25 @@ export function oauthEnabled(env: Bindings): boolean {
   return flagOn(env.OAUTH_ENABLED);
 }
 
-export function redirectUriFor(env: Bindings, provider: Provider): string | null {
+export function redirectUriFor(
+  env: Bindings,
+  provider: Provider,
+  opts?: { bff?: boolean; forwardedHost?: string | null },
+): string | null {
+  if (opts?.bff === true) {
+    const rawHost = opts.forwardedHost?.split(",", 1)[0]?.trim().toLowerCase() ?? "";
+    if (rawHost && /^[a-z0-9.-]+$/.test(rawHost)) {
+      const candidate = `https://${rawHost}/api`;
+      if (OAUTH_REDIRECT_BASES.has(candidate)) {
+        return `${candidate}/oauth/${provider}/callback`;
+      }
+    }
+    const configured = (env.OAUTH_REDIRECT_BASE || "").trim().replace(/\/+$/, "");
+    if (configured.endsWith("/api") && OAUTH_REDIRECT_BASES.has(configured)) {
+      return `${configured}/oauth/${provider}/callback`;
+    }
+    return null;
+  }
   const base = (env.OAUTH_REDIRECT_BASE || "https://api.kumiro.dev").trim().replace(/\/+$/, "");
   if (!OAUTH_REDIRECT_BASES.has(base)) return null;
   return `${base}/oauth/${provider}/callback`;
@@ -174,7 +196,10 @@ async function start(c: Ctx) {
   const config = PROVIDERS[provider];
   const clientId = config.clientId(c.env);
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
-  const redirectUri = redirectUriFor(c.env, provider);
+  const redirectUri = redirectUriFor(c.env, provider, {
+    bff: isBffRequest(c),
+    forwardedHost: c.req.header("x-forwarded-host"),
+  });
   if (!clientId || !secret || !redirectUri) return error(c, "OAUTH_NOT_CONFIGURED", 503);
   const returnTo = returnToFor(c.env, c.req.query("return_to"));
   if (!returnTo) return error(c, "OAUTH_RETURN_INVALID", 400);
@@ -230,7 +255,10 @@ async function callback(c: Ctx) {
   if (!state || state.length > 512) return error(c, "OAUTH_CALLBACK_INVALID", 400);
   const config = PROVIDERS[provider];
   const secret = c.env.OAUTH_STATE_HMAC_KEY;
-  const redirectUri = redirectUriFor(c.env, provider);
+  const redirectUri = redirectUriFor(c.env, provider, {
+    bff: isBffRequest(c),
+    forwardedHost: c.req.header("x-forwarded-host"),
+  });
   if (!config.clientId(c.env) || !config.clientSecret(c.env) || !secret || !redirectUri) {
     return error(c, "OAUTH_NOT_CONFIGURED", 503);
   }
@@ -312,14 +340,22 @@ async function callback(c: Ctx) {
       new Date(now.getTime() + PENDING_TTL_SECONDS * 1000).toISOString(),
     )
     .run();
-  c.header("set-cookie", cookie(c, "oauth_pending", pendingToken, PENDING_TTL_SECONDS), {
-    append: true,
-  });
+  c.header(
+    "set-cookie",
+    cookie(c, pendingCookieName(provider), pendingToken, PENDING_TTL_SECONDS),
+    { append: true },
+  );
   return back(identity.kind === "link_required" ? "link_required" : "ready");
 }
 
+function pendingCookieName(provider: Provider): string {
+  return `oauth_pending_${provider}`;
+}
+
 async function readPending(c: Ctx, provider: Provider): Promise<PendingRow | null> {
-  const raw = parseCookie(c.req.header("cookie"), "oauth_pending");
+  const header = c.req.header("cookie");
+  const raw =
+    parseCookie(header, pendingCookieName(provider)) ?? parseCookie(header, "oauth_pending");
   if (!raw || !/^[A-Za-z0-9_-]{43}$/.test(raw)) return null;
   const row = await c.env.DB.prepare(
     `SELECT token_digest, provider, provider_subject, email, profile_name, oauth_identity_id,
@@ -341,7 +377,12 @@ async function consumePending(c: Ctx, row: PendingRow): Promise<boolean> {
   )
     .bind(now, row.token_digest, now)
     .run();
-  c.header("set-cookie", clearCookie(c, "oauth_pending"), { append: true });
+  const providerCookie = pendingCookieName(row.provider);
+  const header = c.req.header("cookie");
+  c.header("set-cookie", clearCookie(c, providerCookie), { append: true });
+  if (!parseCookie(header, providerCookie) && parseCookie(header, "oauth_pending")) {
+    c.header("set-cookie", clearCookie(c, "oauth_pending"), { append: true });
+  }
   return (result.meta?.changes ?? 0) === 1;
 }
 
@@ -371,11 +412,98 @@ async function ownedWorkspaces(c: Ctx, userId: string): Promise<WorkspaceRow[]> 
   return rows.results ?? [];
 }
 
-async function resolveMaxWorkspacesForUser(db: D1Database, userId: string): Promise<number> {
+type WorkspaceSubRow = {
+  plan_tier: string | null;
+  plan_code: string | null;
+  status: string | null;
+  provider_status: string | null;
+  entitlement_status: string | null;
+  grace_until: string | null;
+  trial_ends_at: string | null;
+  current_period_end: string | null;
+  cancel_at_period_end: number | null;
+  refund_status: string | null;
+  dispute_status: string | null;
+};
+
+function isWorkspaceSubscriptionEntitled(row: WorkspaceSubRow, now: Date): boolean {
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+  const unified = (row.status ?? "").trim().toLowerCase();
+  const provider = (row.provider_status ?? "").trim().toLowerCase();
+  const legacy = (row.entitlement_status ?? "").trim().toLowerCase();
+  const refund = (row.refund_status ?? "none").trim().toLowerCase();
+  const dispute = (row.dispute_status ?? "none").trim().toLowerCase();
+
+  if (refund === "succeeded" || unified === "refunded" || dispute === "lost") {
+    return false;
+  }
+  if (
+    legacy === "revoked" &&
+    (provider === "cancelled" || provider === "canceled" || provider === "expired") &&
+    row.cancel_at_period_end !== 1
+  ) {
+    return false;
+  }
+
+  let effective: "active" | "trialing" | "grace";
+  if (unified === "trialing") {
+    effective = "trialing";
+  } else if (unified === "active") {
+    effective = provider === "trialing" ? "trialing" : "active";
+  } else if (unified === "past_due" || unified === "dunning") {
+    effective = "grace";
+  } else if (
+    (unified === "canceled" || unified === "cancelled") &&
+    row.cancel_at_period_end === 1 &&
+    legacy !== "revoked" &&
+    row.current_period_end &&
+    row.current_period_end > nowIso
+  ) {
+    effective = "active";
+  } else if (legacy === "active" && (provider === "active" || provider === "trialing")) {
+    effective = provider === "trialing" ? "trialing" : "active";
+  } else if (legacy === "grace") {
+    effective = "grace";
+  } else {
+    return false;
+  }
+
+  if (effective === "grace") {
+    return Boolean(row.grace_until && row.grace_until > nowIso);
+  }
+  if (effective === "trialing") {
+    const anchor = row.trial_ends_at ?? row.current_period_end;
+    if (
+      anchor &&
+      Number.isFinite(Date.parse(anchor)) &&
+      Date.parse(anchor) + WEBHOOK_LAG_MS < nowMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (
+    row.current_period_end &&
+    Number.isFinite(Date.parse(row.current_period_end)) &&
+    Date.parse(row.current_period_end) + WEBHOOK_LAG_MS < nowMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function resolveWorkspaceEntitlementForUser(
+  db: D1Database,
+  userId: string,
+): Promise<{ tier: PlanTier; maxWorkspaces: number }> {
   try {
     const subs = await db
       .prepare(
-        `SELECT bs.plan_tier, bs.plan_code
+        `SELECT bs.plan_tier, bs.plan_code, bs.status, bs.provider_status,
+                bs.entitlement_status, bs.grace_until, bs.trial_ends_at,
+                bs.current_period_end, bs.cancel_at_period_end,
+                bs.refund_status, bs.dispute_status
          FROM billing_subscriptions bs
          JOIN organizations o ON o.id = bs.org_id
          WHERE o.status = 'active'
@@ -387,26 +515,26 @@ async function resolveMaxWorkspacesForUser(db: D1Database, userId: string): Prom
              )
            )
            AND (
-             bs.status IN ('active', 'trialing')
-             OR (
-               bs.entitlement_status = 'active'
-               AND lower(COALESCE(bs.provider_status, '')) IN ('active', 'trialing')
-             )
+             bs.status IN ('active', 'trialing', 'past_due', 'dunning')
+             OR (bs.status IN ('canceled', 'cancelled') AND bs.cancel_at_period_end = 1)
+             OR bs.entitlement_status IN ('active', 'grace')
            )`,
       )
       .bind(userId, userId)
-      .all<{ plan_tier: string | null; plan_code: string | null }>();
+      .all<WorkspaceSubRow>();
+    const now = new Date();
     let highest: PlanTier = "free";
     for (const row of subs.results ?? []) {
+      if (!isWorkspaceSubscriptionEntitled(row, now)) continue;
       const tier = normalizePlanTier(row.plan_tier || row.plan_code);
       if (TIER_RANK[tier] > TIER_RANK[highest]) {
         highest = tier;
       }
     }
-    return PLANS[highest].maxWorkspacesPerUser;
+    return { tier: highest, maxWorkspaces: PLANS[highest].maxWorkspacesPerUser };
   } catch (err) {
     if (isNoSuchTableError(err, "billing_subscriptions")) {
-      return PLANS.free.maxWorkspacesPerUser;
+      return { tier: "free", maxWorkspaces: PLANS.free.maxWorkspacesPerUser };
     }
     throw err;
   }
@@ -435,11 +563,12 @@ async function workspaces(c: Ctx) {
   if (pending.link_required || !pending.user_id) {
     return c.json({ link_required: true, workspaces: [], can_create: false });
   }
-  const [list, createdCount, maxWorkspaces] = await Promise.all([
+  const [list, createdCount, workspaceEntitlement] = await Promise.all([
     ownedWorkspaces(c, pending.user_id),
     countCreatedWorkspaces(c.env.DB, pending.user_id),
-    resolveMaxWorkspacesForUser(c.env.DB, pending.user_id),
+    resolveWorkspaceEntitlementForUser(c.env.DB, pending.user_id),
   ]);
+  const maxWorkspaces = workspaceEntitlement.maxWorkspaces;
   return c.json({
     link_required: false,
     display_name: pending.profile_name,
@@ -504,8 +633,12 @@ async function issueUnifiedCookieSession(
     familyId: string;
     totpPending: boolean;
     rotatedFromId?: string | null;
+    rotatedFromOrgId?: string | null;
   },
-): Promise<{ csrfToken: string; expiresAt: string }> {
+): Promise<
+  | { ok: true; sessionHash: string; csrfToken: string; expiresAt: string }
+  | { ok: false; code: "SESSION_INVALID" }
+> {
   const prefix = opts.totpPending ? COOKIE_SESSION_PENDING_PREFIX : "cses_";
   const sessionToken = `${prefix}${randomHex(24)}`;
   const sessionTokenHash = await sha256Hex(sessionToken);
@@ -515,21 +648,31 @@ async function issueUnifiedCookieSession(
   const nowIso = now.toISOString();
   const expiresAt = new Date(now.getTime() + OAUTH_COOKIE_MAX_AGE_SECONDS * 1000).toISOString();
 
-  const stmts: D1PreparedStatement[] = [];
   if (opts.rotatedFromId) {
-    stmts.push(
-      c.env.DB.prepare(
-        `UPDATE human_cookie_sessions SET revoked_at = ?
-         WHERE session_id = ? AND revoked_at IS NULL`,
-      ).bind(nowIso, opts.rotatedFromId),
-    );
+    const revoked = await c.env.DB.prepare(
+      `UPDATE human_cookie_sessions SET revoked_at = ?
+       WHERE session_id = ? AND revoked_at IS NULL`,
+    )
+      .bind(nowIso, opts.rotatedFromId)
+      .run();
+    if ((revoked.meta?.changes ?? 0) !== 1) {
+      await revokeSessionFamily(c.env, {
+        familyId: opts.familyId,
+        cookieSessionHash: opts.rotatedFromId,
+        orgId: opts.rotatedFromOrgId ?? opts.orgId,
+        userId: opts.userId,
+        reason: "SESSION_REPLAY",
+        nowIso,
+      });
+      return { ok: false, code: "SESSION_INVALID" };
+    }
   }
-  stmts.push(
-    c.env.DB.prepare(
-      `INSERT INTO human_cookie_sessions (
-         session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
-       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
-    ).bind(
+  await c.env.DB.prepare(
+    `INSERT INTO human_cookie_sessions (
+       session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+  )
+    .bind(
       sessionTokenHash,
       opts.orgId,
       opts.userId,
@@ -537,9 +680,8 @@ async function issueUnifiedCookieSession(
       opts.rotatedFromId ?? null,
       nowIso,
       opts.familyId,
-    ),
-  );
-  await c.env.DB.batch(stmts);
+    )
+    .run();
 
   c.header(
     "set-cookie",
@@ -560,7 +702,7 @@ async function issueUnifiedCookieSession(
   if (hint) {
     c.header("set-cookie", hint, { append: true });
   }
-  return { csrfToken, expiresAt };
+  return { ok: true, sessionHash: sessionTokenHash, csrfToken, expiresAt };
 }
 
 async function resolveActiveCookieSession(
@@ -579,6 +721,9 @@ async function resolveActiveCookieSession(
     }
   | { ok: false; code: "MISSING" | "SESSION_INVALID" | "CSRF_INVALID" | "TOTP_REQUIRED" }
 > {
+  if ((c.env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED !== "1") {
+    return { ok: false, code: "SESSION_INVALID" };
+  }
   const cookieHeader = c.req.header("cookie");
   const rawToken = extractCookieSessionToken(cookieHeader);
   if (!rawToken) return { ok: false, code: "MISSING" };
@@ -720,12 +865,15 @@ async function linkAndIssue(
   await c.env.DB.prepare(`UPDATE human_sessions SET family_id = ? WHERE id = ? AND org_id = ?`)
     .bind(familyId, issued.sessionId, workspaceId)
     .run();
-  await issueUnifiedCookieSession(c, {
+  const cookieIssued = await issueUnifiedCookieSession(c, {
     orgId: workspaceId,
     userId,
     familyId,
     totpPending: totpRequired,
   });
+  if (!cookieIssued.ok) {
+    return error(c, "SESSION_INVALID", 401);
+  }
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId: workspaceId,
     actorType: "human",
@@ -903,6 +1051,75 @@ async function switchWorkspace(c: Ctx) {
   }
 
   const effectiveFamilyId = familyId ?? crypto.randomUUID();
+  const socketsToCloseByOrg = new Map<string, Set<string>>();
+  const addSocketToClose = (orgIdForSocket: string | null | undefined, sid: string | null) => {
+    if (!orgIdForSocket || !sid || sid === issued.sessionId) return;
+    let set = socketsToCloseByOrg.get(orgIdForSocket);
+    if (!set) {
+      set = new Set<string>();
+      socketsToCloseByOrg.set(orgIdForSocket, set);
+    }
+    set.add(sid);
+  };
+  addSocketToClose(sourceOrgId, sourceHumanSessionId);
+  addSocketToClose(sourceOrgId, sourceCookieHash);
+
+  let bearerCookieHash: string | null = null;
+  if (sourceBearerToken) {
+    const rawReqCookie = extractCookieSessionToken(c.req.header("cookie"));
+    if (rawReqCookie) {
+      const candidateHash = await sha256Hex(rawReqCookie);
+      const reqCookieRow = await c.env.DB.prepare(
+        `SELECT session_id, org_id FROM human_cookie_sessions
+         WHERE session_id = ? AND user_id = ? AND revoked_at IS NULL LIMIT 1`,
+      )
+        .bind(candidateHash, userId)
+        .first<{ session_id: string; org_id: string }>()
+        .catch(() => null);
+      if (reqCookieRow) {
+        bearerCookieHash = reqCookieRow.session_id;
+        addSocketToClose(reqCookieRow.org_id, reqCookieRow.session_id);
+      }
+    }
+  }
+  if (familyId) {
+    const [sibHumans, sibCookies] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id, org_id FROM human_sessions
+         WHERE family_id = ? AND org_id = ? AND id != ? AND revoked_at IS NULL`,
+      )
+        .bind(familyId, sourceOrgId, issued.sessionId)
+        .all<{ id: string; org_id: string }>()
+        .catch(() => ({ results: [] as { id: string; org_id: string }[] })),
+      c.env.DB.prepare(
+        `SELECT session_id, org_id FROM human_cookie_sessions
+         WHERE family_id = ? AND revoked_at IS NULL`,
+      )
+        .bind(familyId)
+        .all<{ session_id: string; org_id: string }>()
+        .catch(() => ({ results: [] as { session_id: string; org_id: string }[] })),
+    ]);
+    for (const row of sibHumans.results ?? []) {
+      addSocketToClose(row.org_id, row.id);
+    }
+    for (const row of sibCookies.results ?? []) {
+      addSocketToClose(row.org_id, row.session_id);
+    }
+  }
+
+  const cookieIssued = await issueUnifiedCookieSession(c, {
+    orgId: targetOrgId,
+    userId,
+    familyId: effectiveFamilyId,
+    totpPending: false,
+    rotatedFromId: sourceCookieHash,
+    rotatedFromOrgId: sourceOrgId,
+  });
+  if (!cookieIssued.ok) {
+    await revokeMinted();
+    return error(c, "SESSION_INVALID", 401);
+  }
+
   const revokeNowIso = new Date().toISOString();
   const updateStmts: D1PreparedStatement[] = [
     c.env.DB.prepare(`UPDATE human_sessions SET family_id = ? WHERE id = ? AND org_id = ?`).bind(
@@ -925,6 +1142,18 @@ async function switchWorkspace(c: Ctx) {
         `UPDATE human_sessions SET revoked_at = ?
          WHERE family_id = ? AND org_id = ? AND id != ? AND revoked_at IS NULL`,
       ).bind(revokeNowIso, familyId, sourceOrgId, issued.sessionId),
+      c.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ?
+         WHERE family_id = ? AND session_id != ? AND revoked_at IS NULL`,
+      ).bind(revokeNowIso, familyId, cookieIssued.sessionHash),
+    );
+  }
+  if (bearerCookieHash && bearerCookieHash !== cookieIssued.sessionHash) {
+    updateStmts.push(
+      c.env.DB.prepare(
+        `UPDATE human_cookie_sessions SET revoked_at = ?
+         WHERE session_id = ? AND revoked_at IS NULL`,
+      ).bind(revokeNowIso, bearerCookieHash),
     );
   }
   await c.env.DB.batch(updateStmts);
@@ -935,13 +1164,42 @@ async function switchWorkspace(c: Ctx) {
       .catch(() => null);
   }
 
-  await issueUnifiedCookieSession(c, {
-    orgId: targetOrgId,
-    userId,
-    familyId: effectiveFamilyId,
-    totpPending: false,
-    rotatedFromId: sourceCookieHash,
-  });
+  const roomNs = (c.env as unknown as { ROOM?: Env["ROOM"] }).ROOM;
+  if (roomNs && typeof roomNs.getByName === "function" && socketsToCloseByOrg.size > 0) {
+    const closes: Array<Promise<unknown>> = [];
+    for (const [orgIdForClose, sessionIds] of socketsToCloseByOrg) {
+      const ids = [...sessionIds].filter(
+        (sid) => sid !== issued.sessionId && sid !== cookieIssued.sessionHash,
+      );
+      if (ids.length === 0) continue;
+      const roomsRes = await c.env.DB.prepare(
+        `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' LIMIT 200`,
+      )
+        .bind(orgIdForClose)
+        .all<{ id: string }>()
+        .catch(() => ({ results: [] as { id: string }[] }));
+      for (const room of roomsRes.results ?? []) {
+        for (const sid of ids) {
+          closes.push(
+            roomNs
+              .getByName(`room:${orgIdForClose}:${room.id}`)
+              .revokeActorSockets({
+                orgId: orgIdForClose,
+                roomId: room.id,
+                actorType: "human",
+                sessionId: sid,
+                excludeSessionId: cookieIssued.sessionHash,
+                reason: "SESSION_REVOKED",
+              })
+              .catch(() => null),
+          );
+        }
+      }
+    }
+    if (closes.length > 0) {
+      await Promise.allSettled(closes);
+    }
+  }
 
   await recordSensitiveAuditIfEnabled(c.env, {
     orgId: targetOrgId,
@@ -1014,6 +1272,7 @@ async function logoutHuman(c: Ctx) {
   let humanSessionId: string | null = null;
   let humanSessionOrgId: string | null = null;
   let cookieSessionHash: string | null = null;
+  let cookieSessionOrgId: string | null = null;
   let userId: string | null = null;
 
   if (auth.trim()) {
@@ -1039,6 +1298,7 @@ async function logoutHuman(c: Ctx) {
       .bind(cookieSessionHash)
       .first<{ org_id: string; user_id: string; family_id: string | null }>();
     if (row) {
+      cookieSessionOrgId = row.org_id;
       userId = row.user_id;
       familyId = row.family_id ?? null;
     }
@@ -1049,6 +1309,7 @@ async function logoutHuman(c: Ctx) {
     humanSessionId,
     humanSessionOrgId,
     cookieSessionHash,
+    orgId: humanSessionOrgId ?? cookieSessionOrgId,
     userId,
   });
 
@@ -1103,10 +1364,13 @@ async function authMe(c: Ctx) {
   } else {
     const cookieRes = await resolveActiveCookieSession(c, { allowTotpPending: true });
     if (!cookieRes.ok) return error(c, "SESSION_INVALID", 401);
+    if (cookieRes.totpPending) {
+      return c.json({ authenticated: false, totp_required: true, org_id: cookieRes.orgId }, 200);
+    }
     orgId = cookieRes.orgId;
     userId = cookieRes.userId;
     expiresAt = cookieRes.expiresAt;
-    totpRequired = cookieRes.totpPending;
+    totpRequired = false;
   }
 
   const [userRow, oauthRow, emailRow, accessRow, workspacesList] = await Promise.all([
@@ -1275,17 +1539,28 @@ async function onboard(c: Ctx) {
   if (!name || name.length > 80) return error(c, "INVALID_INPUT", 400);
   const source = typeof body?.source === "string" ? body.source.trim().slice(0, 64) : "";
   const termsAccepted = body?.terms_accepted === true;
-  if (source === "signup" && !termsAccepted) {
-    return error(c, "TERMS_REQUIRED", 400);
-  }
-  const [createdCount, maxWorkspaces, firstWsRow] = await Promise.all([
+  const [createdCount, workspaceEntitlement, firstWsRow] = await Promise.all([
     countCreatedWorkspaces(c.env.DB, pending.user_id),
-    resolveMaxWorkspacesForUser(c.env.DB, pending.user_id),
+    resolveWorkspaceEntitlementForUser(c.env.DB, pending.user_id),
     c.env.DB.prepare(`SELECT 1 AS ok FROM platform_first_workspaces WHERE user_id = ? LIMIT 1`)
       .bind(pending.user_id)
       .first<{ ok: number }>(),
   ]);
-  if (createdCount >= maxWorkspaces) return error(c, "WORKSPACE_EXISTS", 409);
+  const { tier: currentPlan, maxWorkspaces } = workspaceEntitlement;
+  if (createdCount >= maxWorkspaces) {
+    const recommendedPlan = recommendedPlanFor(currentPlan, "workspaces");
+    return planLimitResponse(c, {
+      resource: "workspaces",
+      current: createdCount,
+      limit: maxWorkspaces,
+      current_plan: currentPlan,
+      recommended_plan: recommendedPlan,
+      upgrade_url: upgradeUrlFor(recommendedPlan, "workspaces"),
+    });
+  }
+  if ((createdCount === 0 || source === "signup") && !termsAccepted) {
+    return error(c, "TERMS_REQUIRED", 400);
+  }
   if (!(await consumePending(c, pending))) return error(c, "OAUTH_SESSION_REQUIRED", 401);
   const useFirstWorkspaceGuard = maxWorkspaces === 1 || (!firstWsRow && createdCount === 0);
   let orgId: string;
@@ -1313,6 +1588,39 @@ async function onboard(c: Ctx) {
         `UPDATE organizations SET referred_by_code = ? WHERE id = ? AND referred_by_code IS NULL`,
       ).bind(refCode, orgId),
     );
+    const refRow = await c.env.DB.prepare(
+      `SELECT rc.code, rc.owner_org_id, rc.owner_user_id, o.created_by_user_id AS owner_org_creator
+       FROM w7_referral_codes rc
+       LEFT JOIN organizations o ON o.id = rc.owner_org_id
+       WHERE rc.code = ? AND rc.status = 'active'
+       LIMIT 1`,
+    )
+      .bind(refCode)
+      .first<{
+        code: string;
+        owner_org_id: string;
+        owner_user_id: string;
+        owner_org_creator: string | null;
+      }>()
+      .catch((err) => {
+        if (isNoSuchTableError(err, "w7_referral_codes")) return null;
+        throw err;
+      });
+    if (
+      refRow &&
+      refRow.owner_user_id !== pending.user_id &&
+      refRow.owner_org_creator !== pending.user_id &&
+      refRow.owner_org_id !== orgId
+    ) {
+      const attrId = `ref_${crypto.randomUUID().replaceAll("-", "")}`;
+      postCreateStmts.push(
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO w7_referral_attributions
+             (id, code, referred_org_id, stage, reward_note, payout_status, created_at, updated_at)
+           VALUES (?, ?, ?, 'signed_up', '', 'recorded_only', ?, ?)`,
+        ).bind(attrId, refRow.code, orgId, nowIso, nowIso),
+      );
+    }
   }
   if (termsAccepted) {
     postCreateStmts.push(
@@ -1328,8 +1636,14 @@ async function onboard(c: Ctx) {
   if (postCreateStmts.length > 0) {
     await c.env.DB.batch(postCreateStmts);
   }
-  if (createdCount === 0 && c.env.DOMAIN_EVENTS?.send && pending.email) {
+  if (
+    createdCount === 0 &&
+    isUltraFlagEnabled(c.env, "W8_SYSTEM_EMAILS_ENABLED") &&
+    c.env.DOMAIN_EVENTS?.send &&
+    pending.email
+  ) {
     const displayName = pending.profile_name || pending.email.split("@")[0] || "there";
+    const webOrigin = (configuredOrigin(c.env) ?? DEFAULT_WEB_ORIGIN).replace(/\/+$/, "");
     await c.env.DOMAIN_EVENTS.send({
       kind: "v12_system_email",
       org_id: orgId,
@@ -1337,7 +1651,12 @@ async function onboard(c: Ctx) {
       to_email: pending.email,
       locale: "en",
       idempotency_key: `welcome:${orgId}`,
-      vars: { org_name: name, display_name: displayName },
+      vars: {
+        org_name: name,
+        display_name: displayName,
+        console_url: `${webOrigin}/app`,
+        action_url: `${webOrigin}/app`,
+      },
     }).catch(() => undefined);
   }
   return linkAndIssue(c, pending.oauth_identity_id, pending.user_id, orgId, 201, {

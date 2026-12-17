@@ -91,7 +91,9 @@ async function runOAuthCallback(
   envOverride: object = baseEnv,
   bff = false,
 ): Promise<{ pending: string; location: URL; setCookies: string[] }> {
-  const extra: Record<string, string> = bff ? { "x-kumiro-bff": "1" } : {};
+  const extra: Record<string, string> = bff
+    ? { "x-kumiro-bff": "1", "x-forwarded-host": "console.kumiro.dev" }
+    : {};
   const started = await app.request(
     `/oauth/${provider}/start?return_to=${encodeURIComponent(`${WEB}/app/auth/callback`)}`,
     { headers: ipHeaders(extra) },
@@ -112,7 +114,7 @@ async function runOAuthCallback(
   vi.restoreAllMocks();
   expect(back.status).toBe(302);
   return {
-    pending: readSetCookie(back.headers, "oauth_pending")!,
+    pending: readSetCookie(back.headers, `oauth_pending_${provider}`)!,
     location: new URL(back.headers.get("location")!),
     setCookies: back.headers.getSetCookie(),
   };
@@ -182,7 +184,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
 
     const wsRes = await app.request(
       "/oauth/github/workspaces",
-      { headers: ipHeaders({ cookie: `oauth_pending=${first.pending}` }) },
+      { headers: ipHeaders({ cookie: `oauth_pending_github=${first.pending}` }) },
       baseEnv,
     );
     expect(wsRes.status).toBe(200);
@@ -199,7 +201,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${first.pending}`,
+          cookie: `oauth_pending_github=${first.pending}`,
           origin: WEB,
           "content-type": "application/json",
         }),
@@ -256,7 +258,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${back.pending}`,
+          cookie: `oauth_pending_github=${back.pending}`,
           origin: WEB,
           "x-kumiro-bff": "1",
           "x-forwarded-host": "console.kumiro.dev",
@@ -394,7 +396,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${back2.pending}`,
+          cookie: `oauth_pending_github=${back2.pending}`,
           origin: WEB,
           "x-kumiro-bff": "1",
           "content-type": "application/json",
@@ -438,17 +440,24 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
     const verifiedCookie = readSetCookie(verify2.headers, COOKIE_SESSION_NAME)!;
     expect(verifiedCookie).toMatch(/^cses_[0-9a-f]{48}$/);
 
+    const afterVerify = await resolveHumanCookieSession(baseEnv as Env, body.workspace_id, {
+      cookieHeader: `${COOKIE_SESSION_NAME}=${verifiedCookie}`,
+      method: "GET",
+    });
+    expect(afterVerify.decision).toBe("ALLOW");
+
+    // Replaying the revoked pending cookie is denied and revokes the session family (BE-M7).
     const oldPending = await resolveHumanCookieSession(baseEnv as Env, body.workspace_id, {
       cookieHeader: `${COOKIE_SESSION_NAME}=${pendingCookie}`,
       method: "GET",
     });
     expect(oldPending.decision).toBe("DENY");
 
-    const afterVerify = await resolveHumanCookieSession(baseEnv as Env, body.workspace_id, {
+    const afterReplay = await resolveHumanCookieSession(baseEnv as Env, body.workspace_id, {
       cookieHeader: `${COOKIE_SESSION_NAME}=${verifiedCookie}`,
       method: "GET",
     });
-    expect(afterVerify.decision).toBe("ALLOW");
+    expect(afterReplay.decision).toBe("DENY");
   });
 
   it("revokes old session on switch-workspace and revokes entire family_id on logout", async () => {
@@ -561,6 +570,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
     const queued: unknown[] = [];
     const queueEnv = {
       ...baseEnv,
+      W8_SYSTEM_EMAILS_ENABLED: "1",
       DOMAIN_EVENTS: {
         send: async (msg: unknown) => {
           queued.push(msg);
@@ -578,7 +588,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${cb1.pending}`,
+          cookie: `oauth_pending_github=${cb1.pending}`,
           origin: WEB,
           "content-type": "application/json",
         }),
@@ -598,7 +608,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
         method: "POST",
         headers: {
           "cf-connecting-ip": clientIp,
-          cookie: `oauth_pending=${cb1.pending}`,
+          cookie: `oauth_pending_github=${cb1.pending}`,
           origin: WEB,
           "content-type": "application/json",
         },
@@ -656,7 +666,12 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       to_email: email,
       locale: "en",
       idempotency_key: `welcome:${ws1.workspace.id}`,
-      vars: { org_name: "WS One", display_name: "Plan Owner" },
+      vars: {
+        org_name: "WS One",
+        display_name: "Plan Owner",
+        console_url: `${WEB}/app`,
+        action_url: `${WEB}/app`,
+      },
     });
 
     // Free plan: capped at 1 workspace.
@@ -666,7 +681,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${cbFree2.pending}`,
+          cookie: `oauth_pending_github=${cbFree2.pending}`,
           origin: WEB,
           "content-type": "application/json",
         }),
@@ -674,7 +689,20 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       },
       queueEnv,
     );
-    expect(freeBlocked.status).toBe(409);
+    expect(freeBlocked.status).toBe(402);
+    expect(await freeBlocked.json()).toMatchObject({
+      error: {
+        code: "PLAN_LIMIT_REACHED",
+        details: {
+          resource: "workspaces",
+          current: 1,
+          limit: 1,
+          current_plan: "free",
+          recommended_plan: "pro_yearly",
+          upgrade_url: "/app/billing?upgrade=pro_yearly&reason=workspaces",
+        },
+      },
+    });
 
     // Upgrade ws1 to active Pro subscription -> allowed up to 3 workspaces total.
     const nowIso = new Date().toISOString();
@@ -692,7 +720,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${cbPro2.pending}`,
+          cookie: `oauth_pending_github=${cbPro2.pending}`,
           origin: WEB,
           "content-type": "application/json",
         }),
@@ -708,7 +736,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${cbPro3.pending}`,
+          cookie: `oauth_pending_github=${cbPro3.pending}`,
           origin: WEB,
           "content-type": "application/json",
         }),
@@ -724,7 +752,7 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       {
         method: "POST",
         headers: ipHeaders({
-          cookie: `oauth_pending=${cbPro4.pending}`,
+          cookie: `oauth_pending_github=${cbPro4.pending}`,
           origin: WEB,
           "content-type": "application/json",
         }),
@@ -732,7 +760,20 @@ describe("M1 T019/T020 — Unified Cookie Auth, family_id, BFF Proxy & OAuth T02
       },
       queueEnv,
     );
-    expect(pro4.status).toBe(409);
+    expect(pro4.status).toBe(402);
+    expect(await pro4.json()).toMatchObject({
+      error: {
+        code: "PLAN_LIMIT_REACHED",
+        details: {
+          resource: "workspaces",
+          current: 3,
+          limit: 3,
+          current_plan: "pro",
+          recommended_plan: "team_yearly",
+          upgrade_url: "/app/billing?upgrade=team_yearly&reason=workspaces",
+        },
+      },
+    });
   });
 
   it("assetSurface('console') proxies /api/* with X-Kumiro-BFF, strips /api, preserves Set-Cookie, and returns 503 without API binding", async () => {

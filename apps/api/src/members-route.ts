@@ -29,7 +29,7 @@ import {
   verifyDoubleSubmitCsrf,
   type HttpCookieContext,
 } from "./http-principal";
-import { bumped, digest } from "./platform-control";
+import { bumped, digest, limitedBody } from "./platform-control";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { resolveW7HumanRole, syncW7RoleBindingFromMembership } from "./w7-team-enterprise-growth";
 
@@ -46,7 +46,106 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const HUM_BEARER_RE = /^hum_[0-9a-f]{64}$/;
 const INVITE_TOKEN_RE = /^kmr_inv_[0-9a-f]{48}$/;
 const INVITE_ID_RE = /^hinv_[0-9a-f]{32}$/;
+const MAX_MEMBERS_BODY_BYTES = 16_384;
+const INVITE_ORG_PER_MIN_CAP = 30;
+const INVITE_ORG_PER_HOUR_CAP = 60;
+const INVITE_RECIPIENT_PER_HOUR_CAP = 5;
 const TEAM_ROLE_SET = new Set<string>(["owner", "admin", "billing", "member", "guest"]);
+
+async function readBoundedJsonObject(
+  c: Ctx,
+  requestId: string,
+): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
+  let raw: string | null;
+  try {
+    raw = await limitedBody(c.req.raw, MAX_MEMBERS_BODY_BYTES);
+  } catch {
+    return {
+      ok: false,
+      response: c.json(
+        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
+        400,
+      ),
+    };
+  }
+  if (raw === null) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: {
+            code: "PAYLOAD_TOO_LARGE",
+            message: "Request body exceeds 16 KiB limit.",
+            request_id: requestId,
+          },
+        },
+        413,
+      ),
+    };
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return {
+      ok: false,
+      response: c.json(
+        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
+        400,
+      ),
+    };
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
+        },
+        400,
+      ),
+    };
+  }
+  return { ok: true, value: body as Record<string, unknown> };
+}
+
+async function enforceInviteCreateRateLimit(
+  c: Ctx,
+  orgId: string,
+  emailHash: string,
+  requestId: string,
+): Promise<Response | null> {
+  if (await bumped(c.env.DB, `invites:org:1m:${orgId}`, INVITE_ORG_PER_MIN_CAP, 1)) {
+    c.header("retry-after", "60");
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many invitations sent. Try again shortly.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  if (
+    (await bumped(c.env.DB, `invites:org:1h:${orgId}`, INVITE_ORG_PER_HOUR_CAP, 60)) ||
+    (await bumped(c.env.DB, `invites:rcpt:1h:${emailHash}`, INVITE_RECIPIENT_PER_HOUR_CAP, 60))
+  ) {
+    c.header("retry-after", "3600");
+    return c.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many invitations sent. Try again later.",
+          request_id: requestId,
+        },
+      },
+      429,
+    );
+  }
+  return null;
+}
 
 function isTeamMemberRole(value: string): value is TeamMemberRole {
   return TEAM_ROLE_SET.has(value);
@@ -239,6 +338,9 @@ async function enqueueMemberInviteEmail(
     expiresAt: string;
   },
 ): Promise<boolean> {
+  if (!isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED")) {
+    return false;
+  }
   const queue = (env as Partial<Pick<Env, "DOMAIN_EVENTS">> | undefined)?.DOMAIN_EVENTS;
   if (!queue || typeof queue.send !== "function") {
     return false;
@@ -896,24 +998,9 @@ export function registerHumanMemberRoutes(app: App): void {
     const mgr = await requireMemberManager(c, orgId, caller.userId);
     if (!mgr.ok) return mgr.response;
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json(
-        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
-        400,
-      );
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json(
-        {
-          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
-        },
-        400,
-      );
-    }
-    const rec = body as Record<string, unknown>;
+    const parsed = await readBoundedJsonObject(c, requestId);
+    if (!parsed.ok) return parsed.response;
+    const rec = parsed.value;
     const rawEmail = typeof rec.email === "string" ? rec.email.trim().toLowerCase() : "";
     const rawRoleInput = typeof rec.role === "string" ? rec.role.trim() : "member";
     const storedRole = parseInviteRole(rawRoleInput);
@@ -959,6 +1046,10 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
 
+    const emailHash = await sha256Hex(rawEmail);
+    const rateLimited = await enforceInviteCreateRateLimit(c, orgId, emailHash, requestId);
+    if (rateLimited) return rateLimited;
+
     const seatCheck = await assertEntitlement(c.env, orgId, { kind: "seats" });
     if (!seatCheck.ok) {
       return planLimitResponse(c, seatCheck.denial);
@@ -978,7 +1069,7 @@ export function registerHumanMemberRoutes(app: App): void {
       .bind(
         inviteId,
         orgId,
-        await sha256Hex(rawEmail),
+        emailHash,
         storedRole,
         caller.userId,
         await sha256Hex(rawToken),
@@ -1182,6 +1273,18 @@ export function registerHumanMemberRoutes(app: App): void {
       );
     }
     if (rawCookieToken) {
+      if ((c.env as unknown as Record<string, unknown>).W1_SECURITY_HARDENING_ENABLED !== "1") {
+        return c.json(
+          {
+            error: {
+              code: "SESSION_INVALID",
+              message: "Human session is not valid.",
+              request_id: requestId,
+            },
+          },
+          401,
+        );
+      }
       if (
         !verifyCookieMutationOrigin(c.env, {
           origin: c.req.header("origin"),
@@ -1214,24 +1317,9 @@ export function registerHumanMemberRoutes(app: App): void {
       }
     }
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json(
-        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
-        400,
-      );
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json(
-        {
-          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
-        },
-        400,
-      );
-    }
-    const rec = body as Record<string, unknown>;
+    const parsed = await readBoundedJsonObject(c, requestId);
+    if (!parsed.ok) return parsed.response;
+    const rec = parsed.value;
     const rawToken =
       typeof rec.invite_token === "string"
         ? rec.invite_token.trim()
@@ -1613,24 +1701,9 @@ export function registerHumanMemberRoutes(app: App): void {
     const mgr = await requireMemberManager(c, orgId, caller.userId);
     if (!mgr.ok) return mgr.response;
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json(
-        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
-        400,
-      );
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json(
-        {
-          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
-        },
-        400,
-      );
-    }
-    const rec = body as Record<string, unknown>;
+    const parsed = await readBoundedJsonObject(c, requestId);
+    if (!parsed.ok) return parsed.response;
+    const rec = parsed.value;
     const rawRole = typeof rec.role === "string" ? rec.role.trim() : "";
     if (!isHumanWorkspaceRole(rawRole)) {
       return c.json(
@@ -1687,6 +1760,9 @@ export function registerHumanMemberRoutes(app: App): void {
           403,
         );
       }
+      const emailHash = await sha256Hex(rawEmail);
+      const rateLimited = await enforceInviteCreateRateLimit(c, orgId, emailHash, requestId);
+      if (rateLimited) return rateLimited;
       const inviteSeatCheck = await assertEntitlement(c.env, orgId, { kind: "seats" });
       if (!inviteSeatCheck.ok) {
         return planLimitResponse(c, inviteSeatCheck.denial);
@@ -1704,7 +1780,7 @@ export function registerHumanMemberRoutes(app: App): void {
         .bind(
           inviteId,
           orgId,
-          await sha256Hex(rawEmail),
+          emailHash,
           role,
           caller.userId,
           await sha256Hex(rawToken),
@@ -1832,24 +1908,9 @@ export function registerHumanMemberRoutes(app: App): void {
     const mgr = await requireMemberManager(c, orgId, caller.userId);
     if (!mgr.ok) return mgr.response;
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json(
-        { error: { code: "INVALID_INPUT", message: "Invalid JSON body.", request_id: requestId } },
-        400,
-      );
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json(
-        {
-          error: { code: "INVALID_INPUT", message: "Expected JSON object.", request_id: requestId },
-        },
-        400,
-      );
-    }
-    const rec = body as Record<string, unknown>;
+    const parsed = await readBoundedJsonObject(c, requestId);
+    if (!parsed.ok) return parsed.response;
+    const rec = parsed.value;
     const rawRole = typeof rec.role === "string" ? rec.role.trim() : "";
     if (!isTeamMemberRole(rawRole)) {
       return c.json(

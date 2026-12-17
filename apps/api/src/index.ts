@@ -17,11 +17,7 @@ import { registerGovernanceRoutes } from "./governance-route";
 import { registerHumanBootstrapRoutes } from "./human-bootstrap-route";
 import { registerStagingBootstrapRoutes } from "./staging-bootstrap-route";
 import { handleQueue } from "./events/consumer";
-import {
-  COOKIE_SESSION_MAX_AGE_MS,
-  resolveHttpPrincipal,
-  resolveHttpPrincipalDetails,
-} from "./http-principal";
+import { resolveHttpPrincipal, resolveHttpPrincipalDetails } from "./http-principal";
 import { registerControlPlaneRoutes } from "./control-plane";
 import { registerMcpRoutes } from "./mcp-route";
 import { registerWorkflowStartRoutes } from "./workflow-start-route";
@@ -70,6 +66,7 @@ import {
   assertAgentSeatAvailable,
   checkResourceLimit,
   denialBody,
+  enforcementEnabled,
   planLimitResponse,
 } from "./entitlements";
 import { evaluateAndDispatchW1Alerts, registerW1ObservabilityRoutes } from "./w1-observability";
@@ -542,7 +539,7 @@ app.post("/orgs/:orgId/rooms/:roomId/socket-ticket", async (c) => {
     orgId,
     userId: principal.actorId,
     sessionId,
-    sessionExpiresAtMs: Date.now() + COOKIE_SESSION_MAX_AGE_MS,
+    sessionExpiresAtMs: principal.sessionExpiresAtMs ?? Date.now() + 3_600_000,
   });
   if (!issued) {
     return c.json(
@@ -1506,12 +1503,14 @@ export default {
         ),
       );
       ctx.waitUntil(
+        sweepDodoCancelPending(env).catch((err) => logCronError("v12_dodo_cancel_pending", err)),
+      );
+    }
+    if (enforcementEnabled(env)) {
+      ctx.waitUntil(
         sweepPlanHistoryRetention(env, event.scheduledTime).catch((err) =>
           logCronError("v12_history_retention", err),
         ),
-      );
-      ctx.waitUntil(
-        sweepDodoCancelPending(env).catch((err) => logCronError("v12_dodo_cancel_pending", err)),
       );
     }
   },

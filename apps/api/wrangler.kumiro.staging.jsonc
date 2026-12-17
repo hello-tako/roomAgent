@@ -13,7 +13,7 @@
   "routes": [{ "pattern": "api-staging.kumiro.dev", "custom_domain": true }],
   "vars": {
     "ENV": "staging-kumiro",
-    "OAUTH_REDIRECT_BASE": "https://api-staging.kumiro.dev",
+    "OAUTH_REDIRECT_BASE": "https://console-staging.kumiro.dev/api",
     "API_ORIGIN": "https://api-staging.kumiro.dev",
     "WEB_ORIGIN": "https://console-staging.kumiro.dev",
     "ADMIN_ORIGIN": "https://admin-staging.kumiro.dev",

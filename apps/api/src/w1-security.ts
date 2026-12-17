@@ -4,6 +4,7 @@ import { generateGatewayToken, isGatewayBearerToken, randomHex } from "./gateway
 import {
   buildClearAllAuthCookies,
   buildSignedInHintCookie,
+  COOKIE_SESSION_MAX_AGE_MS,
   COOKIE_SESSION_NAME,
   COOKIE_SESSION_PENDING_PREFIX,
   CSRF_COOKIE_NAME,
@@ -33,8 +34,7 @@ const TOTP_MAX_FAILURES = 5;
 const TOTP_LOCKOUT_MS = 15 * 60 * 1000;
 const TOTP_LOCKOUT_WINDOW_KEY = "totp_lockout_v1";
 const TOTP_ENC_PREFIX = "totp:enc:v1:";
-const COOKIE_SESSION_MAX_AGE_SEC = 86_400;
-const OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC = 604_800;
+const COOKIE_SESSION_MAX_AGE_SEC = Math.floor(COOKIE_SESSION_MAX_AGE_MS / 1000);
 const COOKIE_SESSION_PREFIX = "cses_";
 const CSRF_PREFIX = "csrf_";
 const DEFAULT_ROTATE_EXPIRES_DAYS = 90;
@@ -1085,9 +1085,12 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
     }
 
     await clearTotpUserFailures(c.env.DB, caller.userId);
-    if (factor.status === "pending") {
+    const finalizingPending = factor.status === "pending";
+    let callerRevokedBeforeIso: string | null = null;
+    if (finalizingPending) {
       const keepSessionId = caller.sessionId ?? "";
       const keepCookieHash = caller.cookieSessionHash ?? "";
+      const preserveSessionId = caller.sessionId ?? caller.cookieSessionHash;
       const revokeNowIso = new Date().toISOString();
       await c.env.DB.batch([
         c.env.DB.prepare(
@@ -1117,14 +1120,19 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         if (row.org_id) affectedOrgs.add(row.org_id);
       }
       await Promise.all(
-        [...affectedOrgs].map((targetOrgId) =>
-          c.env.ORGANIZATION.getByName(`org:${targetOrgId}`).revokeOtherHumanSessions({
+        [...affectedOrgs].map(async (targetOrgId) => {
+          const res = await c.env.ORGANIZATION.getByName(
+            `org:${targetOrgId}`,
+          ).revokeOtherHumanSessions({
             orgId: targetOrgId,
             userId: caller.userId,
-            keepSessionId: targetOrgId === caller.orgId ? caller.sessionId : null,
+            keepSessionId: targetOrgId === caller.orgId ? preserveSessionId : null,
             revokedAt: revokeNowIso,
-          }),
-        ),
+          });
+          if (targetOrgId === caller.orgId) {
+            callerRevokedBeforeIso = res?.revokedBefore ?? revokeNowIso;
+          }
+        }),
       );
       if (c.env.ROOM) {
         const MAX_ROOMS_PER_ORG = 200;
@@ -1157,7 +1165,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
                 roomId: room.id,
                 actorType: "human",
                 actorId: caller.userId,
-                excludeSessionId: targetOrgId === caller.orgId ? caller.sessionId : null,
+                excludeSessionId: targetOrgId === caller.orgId ? preserveSessionId : null,
                 reason: "SESSION_REVOKED",
               }),
             );
@@ -1201,23 +1209,45 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
           });
         }
       }
-      if (caller.cookieTotpPending) {
-        const nextFamilyId = familyId ?? crypto.randomUUID();
+      const isPureCookieEnable = finalizingPending && !caller.cookieTotpPending;
+      if (caller.cookieTotpPending || isPureCookieEnable) {
+        const nextFamilyId = isPureCookieEnable
+          ? crypto.randomUUID()
+          : (familyId ?? crypto.randomUUID());
         const nextSessionToken = `${COOKIE_SESSION_PREFIX}${randomHex(24)}`;
         const nextSessionHash = await sha256Hex(nextSessionToken);
         const nextCsrfToken = `${CSRF_PREFIX}${randomHex(24)}`;
         const nextCsrfHash = await sha256Hex(nextCsrfToken);
-        const rotateNowIso = new Date().toISOString();
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `UPDATE human_cookie_sessions SET revoked_at = ?
-             WHERE session_id = ? AND org_id = ? AND revoked_at IS NULL`,
-          ).bind(rotateNowIso, caller.cookieSessionHash, caller.orgId),
-          c.env.DB.prepare(
-            `INSERT INTO human_cookie_sessions (
-               session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
-             ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
-          ).bind(
+        const revokedBeforeMs = callerRevokedBeforeIso
+          ? Date.parse(callerRevokedBeforeIso)
+          : Number.NaN;
+        const rotateNowMs = Number.isFinite(revokedBeforeMs)
+          ? Math.max(Date.now(), revokedBeforeMs + 1)
+          : Date.now();
+        const rotateNowIso = new Date(rotateNowMs).toISOString();
+        const revokedOld = await c.env.DB.prepare(
+          `UPDATE human_cookie_sessions SET revoked_at = ?
+           WHERE session_id = ? AND org_id = ? AND revoked_at IS NULL`,
+        )
+          .bind(rotateNowIso, caller.cookieSessionHash, caller.orgId)
+          .run();
+        if ((revokedOld.meta?.changes ?? 0) !== 1) {
+          await revokeSessionFamily(c.env, {
+            familyId,
+            cookieSessionHash: caller.cookieSessionHash,
+            orgId: caller.orgId,
+            userId: caller.userId,
+            reason: "SESSION_REPLAY",
+            nowIso: rotateNowIso,
+          });
+          return errorJson(c, 401, "SESSION_INVALID", "Human cookie session is not valid.");
+        }
+        await c.env.DB.prepare(
+          `INSERT INTO human_cookie_sessions (
+             session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
+           ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+        )
+          .bind(
             nextSessionHash,
             caller.orgId,
             caller.userId,
@@ -1225,22 +1255,22 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
             caller.cookieSessionHash,
             rotateNowIso,
             nextFamilyId,
-          ),
-        ]);
+          )
+          .run();
         rotatedCsrfToken = nextCsrfToken;
         c.header(
           "set-cookie",
-          `${COOKIE_SESSION_NAME}=${nextSessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC}`,
+          `${COOKIE_SESSION_NAME}=${nextSessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${COOKIE_SESSION_MAX_AGE_SEC}`,
           { append: true },
         );
         c.header(
           "set-cookie",
-          `${CSRF_COOKIE_NAME}=${nextCsrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC}`,
+          `${CSRF_COOKIE_NAME}=${nextCsrfToken}; Secure; SameSite=Lax; Path=/; Max-Age=${COOKIE_SESSION_MAX_AGE_SEC}`,
           { append: true },
         );
         const hintCookie = buildSignedInHintCookie(
           c.env,
-          OAUTH_VERIFIED_COOKIE_MAX_AGE_SEC,
+          COOKIE_SESSION_MAX_AGE_SEC,
           c.req.url,
           c.req.header("x-forwarded-host"),
         );
@@ -2290,6 +2320,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
         familyId: humanFamily?.family_id ?? null,
         humanSessionId: verified.sessionId,
         humanSessionOrgId: orgId,
+        orgId,
         userId: verified.userId,
         nowIso,
       });
@@ -2338,6 +2369,7 @@ export function registerW1SecurityRoutes(app: ApiApp): void {
       await revokeSessionFamily(c.env, {
         familyId: cookieRow?.family_id ?? null,
         cookieSessionHash: sessionTokenHash,
+        orgId,
         userId: cookieRow?.user_id ?? null,
         nowIso,
       });

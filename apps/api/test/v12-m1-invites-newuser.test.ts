@@ -149,7 +149,9 @@ async function runGoogleOAuthCallback(
   name: string,
   bff = false,
 ): Promise<{ pendingCookie: string; location: URL }> {
-  const extra: Record<string, string> = bff ? { "x-kumiro-bff": "1" } : {};
+  const extra: Record<string, string> = bff
+    ? { "x-kumiro-bff": "1", "x-forwarded-host": "console.kumiro.dev" }
+    : {};
   const started = await callApi(
     `/oauth/google/start?return_to=${encodeURIComponent(`${WEB_ORIGIN}/app/auth/callback`)}`,
     { headers: extra },
@@ -179,7 +181,7 @@ async function runGoogleOAuthCallback(
   );
   vi.restoreAllMocks();
   expect(callbackRes.status).toBe(302);
-  const pendingCookie = readSetCookie(callbackRes.headers, "oauth_pending")!;
+  const pendingCookie = readSetCookie(callbackRes.headers, "oauth_pending_google")!;
   expect(pendingCookie).toBeTruthy();
   return { pendingCookie, location: new URL(callbackRes.headers.get("location")!) };
 }
@@ -317,7 +319,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
 
     const wsRes = await callApi(
       "/oauth/google/workspaces",
-      { headers: { cookie: `oauth_pending=${cb.pendingCookie}`, "x-kumiro-bff": "1" } },
+      { headers: { cookie: `oauth_pending_google=${cb.pendingCookie}`, "x-kumiro-bff": "1" } },
       testEnv,
     );
     expect(wsRes.status).toBe(200);
@@ -328,7 +330,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${cb.pendingCookie}`,
+          cookie: `oauth_pending_google=${cb.pendingCookie}`,
           origin: WEB_ORIGIN,
           "x-kumiro-bff": "1",
           "content-type": "application/json",
@@ -365,7 +367,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
     const csrfCookie = readSetCookie(acceptRes.headers, CSRF_COOKIE_NAME);
     expect(sessionCookie).toBeTruthy();
     expect(csrfCookie).toBeTruthy();
-    expect(hasClearedCookie(acceptRes.headers, "oauth_pending")).toBe(true);
+    expect(hasClearedCookie(acceptRes.headers, "oauth_pending_google")).toBe(true);
 
     const cookieRow = await env.DB.prepare(
       `SELECT org_id, user_id, revoked_at FROM human_cookie_sessions WHERE session_id = ?`,
@@ -442,7 +444,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${cbOwner.pendingCookie}`,
+          cookie: `oauth_pending_google=${cbOwner.pendingCookie}`,
           origin: WEB_ORIGIN,
           "content-type": "application/json",
         },
@@ -516,7 +518,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${googCb.pendingCookie}`,
+          cookie: `oauth_pending_google=${googCb.pendingCookie}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ invite_token: validInvite.rawToken }),
@@ -550,7 +552,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${googCb.pendingCookie}`,
+          cookie: `oauth_pending_google=${googCb.pendingCookie}`,
           origin: WEB_ORIGIN,
           "content-type": "application/json",
         },
@@ -560,7 +562,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
     );
     expect(googWrongRes.status).toBe(403);
     expect(readSetCookie(googWrongRes.headers, COOKIE_SESSION_NAME)).toBeNull();
-    expect(hasClearedCookie(googWrongRes.headers, "oauth_pending")).toBe(false);
+    expect(hasClearedCookie(googWrongRes.headers, "oauth_pending_google")).toBe(false);
 
     // Unknown token -> 404 (both OTP and OAuth).
     const otpUnknown = await requestOtp(testEnv, wrongOtpEmail);
@@ -586,7 +588,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${googCb.pendingCookie}`,
+          cookie: `oauth_pending_google=${googCb.pendingCookie}`,
           origin: WEB_ORIGIN,
           "content-type": "application/json",
         },
@@ -621,7 +623,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${googCb.pendingCookie}`,
+          cookie: `oauth_pending_google=${googCb.pendingCookie}`,
           origin: WEB_ORIGIN,
           "content-type": "application/json",
         },
@@ -673,7 +675,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${googCb.pendingCookie}`,
+          cookie: `oauth_pending_google=${googCb.pendingCookie}`,
           origin: WEB_ORIGIN,
           "content-type": "application/json",
         },
@@ -758,7 +760,7 @@ describe("M1 T022: brand-new zero-workspace user invite acceptance (real D1 FK)"
       {
         method: "POST",
         headers: {
-          cookie: `oauth_pending=${capGoogCb.pendingCookie}`,
+          cookie: `oauth_pending_google=${capGoogCb.pendingCookie}`,
           origin: WEB_ORIGIN,
           "content-type": "application/json",
         },

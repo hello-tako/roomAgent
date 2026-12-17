@@ -208,6 +208,7 @@ async function revoke(c: BootstrapContext): Promise<Response> {
     await revokeSessionFamily(c.env, {
       familyId: cookieRow?.family_id ?? null,
       cookieSessionHash: cookiePrincipal.tokenRecordId,
+      orgId,
       userId: cookiePrincipal.actorId,
     });
     for (const header of buildClearAllAuthCookies(
@@ -232,23 +233,20 @@ async function revoke(c: BootstrapContext): Promise<Response> {
   if (revoked.decision !== "ALLOW") {
     return c.json(errorBody(requestId, "SESSION_INVALID", "Session is not valid."), 401);
   }
-  const rooms = await c.env.DB.prepare(
-    `SELECT id FROM rooms WHERE org_id = ? AND status = 'active' LIMIT 200`,
-  )
-    .bind(orgId)
-    .all<{ id: string }>()
-    .catch(() => ({ results: [] as { id: string }[] }));
-  await Promise.allSettled(
-    rooms.results.map((r) =>
-      c.env.ROOM.getByName(`room:${orgId}:${r.id}`).revokeActorSockets({
-        orgId,
-        roomId: r.id,
-        actorType: "human",
-        sessionId: revoked.sessionId ?? undefined,
-        reason: "SESSION_REVOKED",
-      }),
-    ),
-  );
+  const sessionRow = revoked.sessionId
+    ? await c.env.DB.prepare(
+        `SELECT family_id, user_id FROM human_sessions WHERE id = ? AND org_id = ? LIMIT 1`,
+      )
+        .bind(revoked.sessionId, orgId)
+        .first<{ family_id: string | null; user_id: string }>()
+    : null;
+  await revokeSessionFamily(c.env, {
+    familyId: sessionRow?.family_id ?? null,
+    humanSessionId: revoked.sessionId ?? null,
+    humanSessionOrgId: orgId,
+    orgId,
+    userId: sessionRow?.user_id ?? null,
+  });
   audit(requestId, "revoked", "ALLOWED");
   return c.json({ session_id: revoked.sessionId, revoked: true });
 }

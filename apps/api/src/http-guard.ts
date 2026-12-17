@@ -123,6 +123,15 @@ export function originDecision(c: GuardContext): OriginDecision {
     return isValidPublicBrowserOrigin(origin) ? "match" : "reject";
   }
   if (path === "/billing/plans" && origin === vars.LANDING_ORIGIN && origin) return "match";
+  if (
+    path === "/auth/hint" &&
+    (c.req.method === "GET" || c.req.method === "OPTIONS") &&
+    typeof vars.LANDING_ORIGIN === "string" &&
+    vars.LANDING_ORIGIN.length > 0 &&
+    origin === vars.LANDING_ORIGIN
+  ) {
+    return "match";
+  }
   if (isPublicLandingReadPath(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
     const webOrigin = configuredOrigin(c.env);
     if (
@@ -249,12 +258,18 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
     typeof vars.LANDING_ORIGIN === "string" &&
     vars.LANDING_ORIGIN.length > 0 &&
     origin === vars.LANDING_ORIGIN;
+  const isLandingBillingPlans =
+    c.req.path === "/billing/plans" &&
+    typeof vars.LANDING_ORIGIN === "string" &&
+    vars.LANDING_ORIGIN.length > 0 &&
+    origin === vars.LANDING_ORIGIN;
   c.header("access-control-allow-origin", origin);
   if (
     c.req.path !== "/public/waitlist" &&
     !isPublicLandingReadPath(c.req.path) &&
     !c.req.path.startsWith("/v1/shares/") &&
     !isLandingPublicW7 &&
+    !isLandingBillingPlans &&
     !PUBLIC_DISCOVERY_PATHS.has(c.req.path) &&
     !isMcpCimdOpenCorsPath(c.env, c.req.path)
   ) {

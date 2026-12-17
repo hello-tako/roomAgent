@@ -113,6 +113,7 @@ describe("M1 T022: team invites, cookie auth, preview, accept, seat cap & RBAC",
   it("enqueues v12_system_email member_invite on invite creation and stays resilient if queue fails", async () => {
     const queued: unknown[] = [];
     const testEnv = makeEnv({
+      W8_SYSTEM_EMAILS_ENABLED: "1",
       DOMAIN_EVENTS: {
         send: async (msg: unknown) => {
           queued.push(msg);
@@ -198,6 +199,7 @@ describe("M1 T022: team invites, cookie auth, preview, accept, seat cap & RBAC",
 
     // Queue failure never breaks invite creation -> 201 with email_queued: false
     const failingEnv = makeEnv({
+      W8_SYSTEM_EMAILS_ENABLED: "1",
       DOMAIN_EVENTS: {
         send: async () => {
           throw new Error("queue down");
