@@ -42,6 +42,7 @@ import {
   recordSpeculativeShadowOutbound,
 } from "../v10-time-travel-branching";
 import { isV7GatewayEnabled } from "../v7-flag";
+import { recordSensitiveAuditIfEnabled } from "../w1-audit-log";
 import { dispatchW5PublicApiWebhooks } from "../w5-public-api-sdk";
 import { recordServerUsageMeters } from "../w7-metering-billing";
 import {
@@ -79,14 +80,39 @@ async function processDodoCancelRetryJob(
   if (!orgId || !subId || /[\r\n\0/]/.test(subId) || subId.length > 160) {
     return;
   }
-  const isLocalOrLegacy = subId.startsWith("sub_local_") || subId.startsWith("legacy_v2:");
-  if (!isLocalOrLegacy && !isRealUpstreamDodoSubId(subId)) {
+  const isSynthetic =
+    subId.startsWith("admin_trial:") ||
+    subId.startsWith("admin_override:") ||
+    subId.startsWith("legacy_v2:") ||
+    subId.startsWith("sub_local_") ||
+    subId.startsWith("sub_local:");
+  if (isSynthetic || !isRealUpstreamDodoSubId(subId)) {
+    if (isSynthetic) {
+      const nowIso = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE billing_subscriptions
+           SET dodo_cancel_pending = 0, updated_at = ?
+           WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+        ).bind(nowIso, orgId, subId),
+        env.DB.prepare(
+          `UPDATE organizations
+           SET deletion_status = 'ready', updated_at = ?
+           WHERE id = ?
+             AND deletion_status = 'deletion_retry_pending'
+             AND NOT EXISTS (
+               SELECT 1 FROM billing_subscriptions
+               WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
+             )`,
+        ).bind(nowIso, orgId, orgId, subId),
+      ]);
+    }
     return;
   }
 
   const res = await cancelDodoSubscriptionForRetry(env, orgId, subId);
+  const nowIso = new Date().toISOString();
   if (res.ok) {
-    const nowIso = new Date().toISOString();
     await env.DB.prepare(
       `UPDATE organizations
        SET deletion_status = 'ready', updated_at = ?
@@ -101,8 +127,62 @@ async function processDodoCancelRetryJob(
       .run();
     return;
   }
-  if (res.status >= 500 || res.status === 429 || res.status === 408) {
+  if (res.status === 0 || res.status >= 500 || res.status === 429 || res.status === 408) {
+    // Bump updated_at so ORDER BY updated_at ASC LIMIT 20 rotates fairly across pending orgs.
+    await env.DB.prepare(
+      `UPDATE billing_subscriptions
+       SET updated_at = ?
+       WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+    )
+      .bind(nowIso, orgId, subId)
+      .run()
+      .catch(() => {});
     throw new EventDeliveryError(`DODO_CANCEL_HTTP_${res.status}`);
+  }
+  const isPermanentClientError =
+    res.status === 400 || res.status === 404 || res.status === 410 || res.status === 422;
+  if (isPermanentClientError) {
+    const nextProviderStatus =
+      res.status === 404 || res.status === 410 ? "cancelled" : `cancel_rejected_${res.status}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE billing_subscriptions
+         SET dodo_cancel_pending = 0,
+             provider_status = CASE WHEN lower(status) = 'refunded' THEN provider_status ELSE ? END,
+             updated_at = ?
+         WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+      ).bind(nextProviderStatus, nowIso, orgId, subId),
+      env.DB.prepare(
+        `UPDATE organizations
+         SET deletion_status = 'ready', updated_at = ?
+         WHERE id = ?
+           AND deletion_status = 'deletion_retry_pending'
+           AND NOT EXISTS (
+             SELECT 1 FROM billing_subscriptions
+             WHERE org_id = ? AND dodo_cancel_pending = 1 AND dodo_subscription_id != ?
+           )`,
+      ).bind(nowIso, orgId, orgId, subId),
+    ]);
+    await recordSensitiveAuditIfEnabled(env, {
+      orgId,
+      actorType: "system",
+      actorId: "v12_dodo_cancel_retry",
+      category: "billing.event",
+      action: "billing.dodo_cancel_retry.permanent_error",
+      targetType: "subscription",
+      targetId: subId,
+      metadata: { status: res.status, provider_status: nextProviderStatus },
+    }).catch(() => {});
+  } else {
+    // Non-permanent 4xx (e.g. 401/403 credential issue): rotate updated_at so other orgs are not starved.
+    await env.DB.prepare(
+      `UPDATE billing_subscriptions
+       SET updated_at = ?
+       WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+    )
+      .bind(nowIso, orgId, subId)
+      .run()
+      .catch(() => {});
   }
   console.error(
     JSON.stringify({
@@ -110,6 +190,7 @@ async function processDodoCancelRetryJob(
       scope: "v12_dodo_cancel_retry",
       org_id: orgId,
       status: res.status,
+      cleared: isPermanentClientError,
     }),
   );
 }

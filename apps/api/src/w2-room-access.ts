@@ -34,6 +34,7 @@ export async function w2RoomAccess(c: Ctx, scope = "room.read"): Promise<Respons
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   const { actorType, actorId } = auth;

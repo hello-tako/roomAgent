@@ -904,11 +904,20 @@ describe("T021: Cron sweeps & v12_dodo_cancel_retry consumer", () => {
       grace_until: null,
     });
 
-    // Second cron tick is idempotent for trial_expiring and dunning_d5 emails
+    expect(
+      enqueued.filter(
+        (m) =>
+          m.kind === "v12_system_email" &&
+          m.template_code === "payment_failed_dunning" &&
+          m.idempotency_key === `grace_expired:${expiredOrg.id}:sub_t021_exp_1`,
+      ),
+    ).toHaveLength(1);
+
+    // Second cron tick is idempotent for trial_expiring, dunning_d5, and grace_expired emails
     const run2 = makeExecCtx();
     worker.scheduled(controller, cronEnv, run2.ctx);
     await run2.flush();
-    expect(enqueued.filter((m) => m.kind === "v12_system_email")).toHaveLength(2);
+    expect(enqueued.filter((m) => m.kind === "v12_system_email")).toHaveLength(3);
 
     // History retention sweep prunes 30-day-old Free outbox row while keeping 30-day-old Pro outbox row
     const thirtyDaysAgo = new Date(nowMs - 30 * 86_400_000).toISOString();

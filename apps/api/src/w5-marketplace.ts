@@ -257,6 +257,7 @@ async function resolveMarketplaceActor(
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (auth.decision !== "ALLOW" || !auth.actorType || !auth.actorId) {

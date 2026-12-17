@@ -221,6 +221,7 @@ export function registerArtifactRoutes(app: App): void {
           cookieHeader: c.req.header("cookie"),
           method: c.req.method,
           csrfHeader: c.req.header("x-csrf-token"),
+          request: c.req.raw,
         },
       );
       if (principal.decision === "ALLOW" && principal.actorType === "human" && principal.actorId) {
@@ -280,6 +281,7 @@ async function openSession(
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (principal.decision === "DENY" || !principal.actorType || !principal.actorId) {

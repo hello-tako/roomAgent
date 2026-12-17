@@ -1089,6 +1089,7 @@ export function registerV1RestRoutes(app: ApiApp): void {
          FROM tasks
          WHERE org_id = ? AND room_id = ? AND id = ?
            AND (? IS NULL OR state = ?)
+           AND (? IS NULL OR created_at >= ?)
          ORDER BY updated_at DESC
          LIMIT 50`,
       )
@@ -1098,6 +1099,8 @@ export function registerV1RestRoutes(app: ApiApp): void {
           principal.dpopBinding.taskId,
           state ? state.toUpperCase() : null,
           state ? state.toUpperCase() : null,
+          historyCutoff,
+          historyCutoff,
         )
         .all<{
           id: string;

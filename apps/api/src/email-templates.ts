@@ -49,6 +49,69 @@ export interface RenderEmailOptions {
 
 const TEMPLATE_SET = new Set<string>(SYSTEM_EMAIL_TEMPLATES);
 const LOCALE_SET = new Set<string>(SYSTEM_EMAIL_LOCALES);
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF",
+  "CLP",
+  "DJF",
+  "GNF",
+  "JPY",
+  "KMF",
+  "KRW",
+  "MGA",
+  "PYG",
+  "RWF",
+  "UGX",
+  "VND",
+  "VUV",
+  "XAF",
+  "XOF",
+  "XPF",
+]);
+
+/** Formats numeric minor currency units (e.g. `8000, "USD"` -> `"$80.00"`, `1000, "JPY"` -> `"¥1,000"`). */
+export function formatCurrencyMinorUnits(cents: number, currency = "USD"): string {
+  if (!Number.isFinite(cents)) {
+    return "";
+  }
+  const trimmed = typeof currency === "string" ? currency.trim().toUpperCase() : "";
+  const code = /^[A-Z]{3}$/.test(trimmed) ? trimmed : "USD";
+  const decimals = ZERO_DECIMAL_CURRENCIES.has(code) ? 0 : 2;
+  const major = decimals === 0 ? cents : cents / 10 ** decimals;
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: code,
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }).format(major);
+  } catch {
+    const sign = major < 0 ? "-" : "";
+    return `${sign}${Math.abs(major).toFixed(decimals)} ${code}`;
+  }
+}
+
+function parseMinorUnits(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+  }
+  return null;
+}
+
+function firstNonEmptyValue(...values: unknown[]): unknown {
+  for (const value of values) {
+    if (typeof value === "string") {
+      if (value.trim().length > 0) return value;
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
+}
 
 /** Strips CR/LF and control characters from values placed in email headers or summaries. */
 export function sanitizeHeaderInput(value: unknown, fallback = "", maxLen = 240): string {
@@ -197,18 +260,34 @@ export function renderSystemEmailTemplate(
     "there",
     120,
   );
-  const planName = sanitizeHeaderInput(vars.plan_name, "Pro ($8/mo or $80/yr)", 120);
+  const explicitPlanName = sanitizeHeaderInput(vars.plan_name, "", 120);
+  const planName = explicitPlanName || "Pro ($8/mo or $80/yr)";
   const daysLeft = sanitizeHeaderInput(vars.days_left ?? vars.days_remaining, "3", 16);
   const trialEndsAt = sanitizeHeaderInput(vars.trial_ends_at, "", 64);
   const invoiceId = sanitizeHeaderInput(vars.invoice_id, "inv_kumiro_001", 64);
-  const amountDisplay = sanitizeHeaderInput(vars.amount_display, "$8.00", 40);
-  const taxDisplay = sanitizeHeaderInput(vars.tax_display, "$0.00", 40);
+  const currency = sanitizeHeaderInput(vars.currency, "USD", 12).toUpperCase();
+  const rawAmountDisplay = sanitizeHeaderInput(vars.amount_display, "", 40);
+  const rawTaxDisplay = sanitizeHeaderInput(vars.tax_display, "", 40);
+  const totalCents = parseMinorUnits(vars.total_cents ?? vars.amount_cents);
+  const taxCents = parseMinorUnits(vars.tax_cents);
+  const amountDisplay =
+    rawAmountDisplay ||
+    (totalCents !== null ? formatCurrencyMinorUnits(totalCents, currency) : "See invoice");
+  const taxDisplay =
+    rawTaxDisplay ||
+    (taxCents !== null
+      ? formatCurrencyMinorUnits(taxCents, currency)
+      : formatCurrencyMinorUnits(0, currency));
   const invoiceDate = sanitizeHeaderInput(vars.invoice_date, "", 64);
   const billingPeriod = sanitizeHeaderInput(vars.billing_period, "monthly", 64);
   const inviterName = sanitizeHeaderInput(vars.inviter_name, "Workspace Admin", 120);
   const roleName = sanitizeHeaderInput(vars.role, "member", 40);
   const expiresAt = sanitizeHeaderInput(vars.expires_at, "", 64);
-  const attempt = sanitizeHeaderInput(vars.attempt, "1", 16);
+  const attempt = sanitizeHeaderInput(
+    firstNonEmptyValue(vars.attempt, vars.dunning_attempt),
+    "1",
+    16,
+  );
   const graceUntil = sanitizeHeaderInput(vars.grace_until, "", 64);
   const scheduledFor = sanitizeHeaderInput(vars.scheduled_for, "", 64);
   const deletedAt = sanitizeHeaderInput(vars.deleted_at, "", 64);
@@ -218,32 +297,32 @@ export function renderSystemEmailTemplate(
   const thresholdPct = sanitizeHeaderInput(vars.threshold_pct, "90%", 16);
 
   const consoleUrl = sanitizeSafeActionUrl(
-    vars.console_url ?? vars.action_url,
+    firstNonEmptyValue(vars.console_url, vars.action_url),
     "https://kumiro.dev",
     { deployed },
   );
   const inviteUrl = sanitizeSafeActionUrl(
-    vars.invite_url ?? vars.action_url,
+    firstNonEmptyValue(vars.invite_url, vars.action_url),
     "https://kumiro.dev",
     { deployed },
   );
   const billingUrl = sanitizeSafeActionUrl(
-    vars.billing_url ?? vars.action_url,
+    firstNonEmptyValue(vars.billing_url, vars.action_url),
     "https://kumiro.dev",
     { deployed },
   );
   const receiptUrl = sanitizeSafeActionUrl(
-    vars.receipt_url ?? vars.action_url,
+    firstNonEmptyValue(vars.receipt_url, vars.action_url),
     "https://kumiro.dev",
     { deployed, allowReceiptHost: true },
   );
   const settingsUrl = sanitizeSafeActionUrl(
-    vars.settings_url ?? vars.action_url,
+    firstNonEmptyValue(vars.settings_url, vars.action_url),
     "https://kumiro.dev",
     { deployed },
   );
   const actionUrl = sanitizeSafeActionUrl(
-    vars.action_url ?? vars.console_url,
+    firstNonEmptyValue(vars.action_url, vars.console_url),
     "https://kumiro.dev",
     { deployed },
   );
@@ -400,22 +479,25 @@ export function renderSystemEmailTemplate(
       const rows: ReadonlyArray<readonly [string, string]> = (
         {
           en: [
-            ["Workspace", orgName],
-            ["Total paid", amountDisplay],
-            ["Tax", taxDisplay],
-            ["Invoice date", dateLabel],
+            ["Workspace", orgName] as const,
+            ...(explicitPlanName ? ([["Plan", explicitPlanName]] as const) : []),
+            ["Total paid", amountDisplay] as const,
+            ["Tax", taxDisplay] as const,
+            ["Invoice date", dateLabel] as const,
           ],
           vi: [
-            ["Không gian làm việc", orgName],
-            ["Tổng thanh toán", amountDisplay],
-            ["Thuế", taxDisplay],
-            ["Ngày hóa đơn", dateLabel],
+            ["Không gian làm việc", orgName] as const,
+            ...(explicitPlanName ? ([["Gói dịch vụ", explicitPlanName]] as const) : []),
+            ["Tổng thanh toán", amountDisplay] as const,
+            ["Thuế", taxDisplay] as const,
+            ["Ngày hóa đơn", dateLabel] as const,
           ],
           ja: [
-            ["ワークスペース", orgName],
-            ["お支払い合計", amountDisplay],
-            ["税額", taxDisplay],
-            ["発行日", dateLabel],
+            ["ワークスペース", orgName] as const,
+            ...(explicitPlanName ? ([["プラン", explicitPlanName]] as const) : []),
+            ["お支払い合計", amountDisplay] as const,
+            ["税額", taxDisplay] as const,
+            ["発行日", dateLabel] as const,
           ],
         } as const
       )[locale];
@@ -423,19 +505,19 @@ export function renderSystemEmailTemplate(
         en: [
           `Hello ${displayName},`,
           `Thank you for your payment for ${orgName}.`,
-          `Total paid: ${amountDisplay} | Tax: ${taxDisplay} | Date: ${dateLabel}`,
+          `${explicitPlanName ? `Plan: ${explicitPlanName} | ` : ""}Total paid: ${amountDisplay} | Tax: ${taxDisplay} | Date: ${dateLabel}`,
           `View receipt: ${receiptUrl}`,
         ].join("\n\n"),
         vi: [
           `Xin chào ${displayName},`,
           `Cảm ơn bạn đã thanh toán cho không gian làm việc ${orgName}.`,
-          `Tổng thanh toán: ${amountDisplay} | Thuế: ${taxDisplay} | Ngày hóa đơn: ${dateLabel}`,
+          `${explicitPlanName ? `Gói dịch vụ: ${explicitPlanName} | ` : ""}Tổng thanh toán: ${amountDisplay} | Thuế: ${taxDisplay} | Ngày hóa đơn: ${dateLabel}`,
           `Xem biên lai: ${receiptUrl}`,
         ].join("\n\n"),
         ja: [
           `${displayName} 様`,
           `${orgName} のお支払いありがとうございます。`,
-          `お支払い合計: ${amountDisplay} / 税額: ${taxDisplay} / 発行日: ${dateLabel}`,
+          `${explicitPlanName ? `プラン: ${explicitPlanName} / ` : ""}お支払い合計: ${amountDisplay} / 税額: ${taxDisplay} / 発行日: ${dateLabel}`,
           `領収書を確認する: ${receiptUrl}`,
         ].join("\n\n"),
       }[locale];

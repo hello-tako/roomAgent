@@ -778,6 +778,7 @@ async function resolveRoomA2APrincipal(
         cookieHeader: c.req.header("cookie"),
         method: c.req.method,
         csrfHeader: c.req.header("x-csrf-token"),
+        request: c.req.raw,
       },
     );
     if (http.decision !== "ALLOW" || !http.actorType || !http.actorId) {

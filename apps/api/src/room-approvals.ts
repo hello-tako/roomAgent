@@ -276,6 +276,7 @@ async function cookieAwareRoomAccess(
     cookieHeader,
     method: c.req.method,
     csrfHeader: c.req.header("x-csrf-token"),
+    request: c.req.raw,
   });
   if (auth.decision !== "ALLOW" || auth.actorType !== "human" || !auth.actorId) {
     if (auth.reason === "TENANT_BOUNDARY") return missing();

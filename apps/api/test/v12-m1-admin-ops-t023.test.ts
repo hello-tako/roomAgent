@@ -65,6 +65,7 @@ function makeBindings(overrides: Record<string, unknown> = {}): Env {
     W7_ENTERPRISE_ENABLED: "0",
     KMS_MASTER_KEK: TEST_KMS_MATERIAL,
     WAITLIST_RATE_SALT: TEST_RATE_SALT,
+    LANDING_ORIGIN: "https://kumiro.dev",
   };
   for (const [k, v] of Object.entries(overrides)) {
     if (v === undefined) delete base[k];
@@ -101,7 +102,11 @@ beforeAll(async () => {
       if (turnstileMode === "error") {
         return new Response("upstream failure", { status: 502 });
       }
-      return Response.json({ success: turnstileMode === "allow" });
+      return Response.json({
+        success: turnstileMode === "allow",
+        hostname: "kumiro.dev",
+        action: "contact_sales",
+      });
     }
     throw new Error(`Unexpected outbound fetch: ${url}`);
   });
@@ -209,10 +214,12 @@ describe("T023: Public Contact Sales, Commercial Ops, Abuse Lock & Funnel", () =
           contact_email: "nokey@kumiro.example",
           contact_name: "No Key",
           message: "Hello without key.",
+          turnstile_token: "placeholder-good-token",
         }),
       },
       makeBindings({
         ENV: "prod-kumiro",
+        TURNSTILE_SECRET_KEY: TEST_TURNSTILE_MATERIAL,
         KMS_MASTER_KEK: undefined,
         WEBHOOK_ENCRYPTION_KEY: undefined,
       }),

@@ -304,6 +304,7 @@ async function requireOrgPrincipal(
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (principal.decision !== "ALLOW" || !principal.actorType || !principal.actorId) {

@@ -5,6 +5,7 @@ import {
   denialBody,
   effectiveLimit,
   enforcementEnabled,
+  historyCutoffIso,
   planLimitResponse,
   resolveEntitlement,
 } from "./entitlements";
@@ -1535,6 +1536,10 @@ async function tasks(c: Ctx): Promise<Response> {
   }
   const placeholders = states ? states.map(() => "?").join(", ") : "";
   const stateSql = states ? `AND state IN (${placeholders})` : "";
+  const historyCutoff = (await historyCutoffIso(c.env, actor.orgId)) ?? null;
+  const historySql = historyCutoff
+    ? "AND (created_at >= ? OR state NOT IN ('COMPLETED', 'CANCELLED', 'FAILED', 'EXPIRED'))"
+    : "";
   if (actor.w7Role === "guest") {
     const scopedRoomIds = [...new Set(actor.w7RoomScope ?? [])];
     if (scopedRoomIds.length === 0 || (roomId && !scopedRoomIds.includes(roomId))) {
@@ -1545,7 +1550,7 @@ async function tasks(c: Ctx): Promise<Response> {
     const rows = await c.env.DB.prepare(
       `SELECT id, title, state, assignee_id, room_id, handoff_count, pause_reason, updated_at
        FROM tasks
-       WHERE org_id = ? AND (? IS NULL OR id > ?) AND room_id IN (${roomPlaceholders}) ${stateSql}
+       WHERE org_id = ? AND (? IS NULL OR id > ?) AND room_id IN (${roomPlaceholders}) ${stateSql} ${historySql}
        ORDER BY id ASC LIMIT ?`,
     )
       .bind(
@@ -1554,6 +1559,7 @@ async function tasks(c: Ctx): Promise<Response> {
         page.after,
         ...effectiveRooms,
         ...(states ?? []),
+        ...(historyCutoff ? [historyCutoff] : []),
         page.limit + 1,
       )
       .all<{
@@ -1571,7 +1577,7 @@ async function tasks(c: Ctx): Promise<Response> {
   const rows = await c.env.DB.prepare(
     `SELECT id, title, state, assignee_id, room_id, handoff_count, pause_reason, updated_at
      FROM tasks
-     WHERE org_id = ? AND (? IS NULL OR id > ?) AND (? IS NULL OR room_id = ?) ${stateSql}
+     WHERE org_id = ? AND (? IS NULL OR id > ?) AND (? IS NULL OR room_id = ?) ${stateSql} ${historySql}
      ORDER BY id ASC LIMIT ?`,
   )
     .bind(
@@ -1581,6 +1587,7 @@ async function tasks(c: Ctx): Promise<Response> {
       roomId ?? null,
       roomId ?? null,
       ...(states ?? []),
+      ...(historyCutoff ? [historyCutoff] : []),
       page.limit + 1,
     )
     .all<{

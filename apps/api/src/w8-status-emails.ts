@@ -1,4 +1,11 @@
-import { PLANS, flagOn, isId, redactSecrets, sha256Hex } from "@ai-company/domain";
+import {
+  PLANS,
+  flagOn,
+  isId,
+  normalizePlanTier,
+  redactSecrets,
+  sha256Hex,
+} from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import changelogEntriesJson from "../../../docs/changelog/entries.json";
 import {
@@ -6,6 +13,7 @@ import {
   SYSTEM_EMAIL_TEMPLATES,
   TRANSACTIONAL_EMAIL_TEMPLATES,
   escapeHtml,
+  formatCurrencyMinorUnits,
   renderSystemEmailTemplate,
   renderTransactionalEmail,
   sanitizeHeaderInput,
@@ -41,6 +49,7 @@ export {
   SYSTEM_EMAIL_TEMPLATES,
   TRANSACTIONAL_EMAIL_TEMPLATES,
   escapeHtml,
+  formatCurrencyMinorUnits,
   renderSystemEmailTemplate,
   renderTransactionalEmail,
   sanitizeSafeActionUrl,
@@ -87,6 +96,88 @@ const COMPONENT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INCIDENT_ID_RE = /^[A-Za-z0-9_-]{3,80}$/;
 const EMAIL_CLAIM_LEASE_MS = 120_000;
 const ORG_EMAIL_HOURLY_LIMIT = 60;
+const REAL_DODO_SUB_ID_RE = /^sub_[A-Za-z0-9_-]{4,128}$/;
+
+function isSyntheticDodoSubId(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    trimmed.startsWith("admin_trial:") ||
+    trimmed.startsWith("admin_override:") ||
+    trimmed.startsWith("legacy_v2:") ||
+    trimmed.startsWith("sub_local_") ||
+    trimmed.startsWith("sub_local:")
+  );
+}
+
+function isRealUpstreamDodoSubIdLocal(value: string | null | undefined): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (isSyntheticDodoSubId(trimmed)) return false;
+  return REAL_DODO_SUB_ID_RE.test(trimmed);
+}
+
+function formatPlanLabel(planCode: string | null | undefined): string {
+  const tier = normalizePlanTier(planCode);
+  const plan = PLANS[tier];
+  if (plan.seatBased) {
+    return `${plan.name} ($${plan.monthlyPriceUsd}/seat/mo or $${plan.yearlyPriceUsd}/seat/yr)`;
+  }
+  if (plan.monthlyPriceUsd === 0 && plan.yearlyPriceUsd === 0) {
+    return `${plan.name} ($0)`;
+  }
+  return `${plan.name} ($${plan.monthlyPriceUsd}/mo or $${plan.yearlyPriceUsd}/yr)`;
+}
+
+function webOriginForEnv(env: W8Bindings): string {
+  return (env.WEB_ORIGIN?.trim() || "https://console.kumiro.dev").replace(/\/+$/, "");
+}
+
+function defaultTemplateVarsForEnv(
+  env: W8Bindings,
+  templateCode: SystemEmailTemplateCode,
+  vars: Record<string, unknown>,
+): Record<string, unknown> {
+  const webOrigin = webOriginForEnv(env);
+  const out: Record<string, unknown> = { ...vars };
+  const hasNonEmpty = (val: unknown) => typeof val === "string" && val.trim().length > 0;
+  if (
+    (templateCode === "payment_failed_dunning" || templateCode === "trial_expiring") &&
+    !hasNonEmpty(out.billing_url) &&
+    !hasNonEmpty(out.action_url)
+  ) {
+    out.billing_url = `${webOrigin}/app/billing`;
+  }
+  if (templateCode === "welcome" && !hasNonEmpty(out.console_url) && !hasNonEmpty(out.action_url)) {
+    out.console_url = `${webOrigin}/app`;
+  }
+  if (
+    (templateCode === "invoice_receipt" || templateCode === "trial_expiring") &&
+    !hasNonEmpty(out.plan_name) &&
+    hasNonEmpty(out.plan_code)
+  ) {
+    out.plan_name = formatPlanLabel(out.plan_code as string);
+  }
+  return out;
+}
+
+async function countOrgSentEmailsLastHour(
+  db: D1Database,
+  orgId: string,
+  nowMs: number,
+): Promise<number> {
+  const sinceIso = new Date(nowMs - 3_600_000).toISOString();
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS n
+       FROM w8_system_email_outbox
+       WHERE org_id = ?
+         AND created_at > ?
+         AND delivery_mode IN ('sent','cloudflare','cloudflare_sent','resend','resend_sent','webhook_dispatched')`,
+    )
+    .bind(orgId, sinceIso)
+    .first<{ n: number }>();
+  return Number(row?.n ?? 0);
+}
 const ADMIN_SENDABLE_TEMPLATES = new Set<SystemEmailTemplateCode>([
   "welcome",
   "member_invite",
@@ -516,7 +607,11 @@ export async function enqueueTransactionalEmail(
     orgName = orgRow?.name || "Kumiro Workspace";
   }
 
-  const mergedVars = mergeEmailVars(payload.vars, payload.variables);
+  const mergedVars = defaultTemplateVarsForEnv(
+    env,
+    payload.templateCode,
+    mergeEmailVars(payload.vars, payload.variables),
+  );
   const deployed = isDeployedEnv(env.ENV);
   const rendered = renderSystemEmailTemplate(
     payload.templateCode,
@@ -634,6 +729,20 @@ export async function processTransactionalEmailJob(
   payload: TransactionalEmailQueueJob,
   options?: { fetcher?: typeof fetch; nowMs?: number },
 ): Promise<ProcessTransactionalEmailResult> {
+  if (!isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED")) {
+    const outboxId =
+      typeof payload.outbox_id === "string" && payload.outbox_id.trim()
+        ? payload.outbox_id.trim()
+        : undefined;
+    return {
+      ok: false,
+      retryable: false,
+      code: "FEATURE_DISABLED",
+      status: 404,
+      message: "System emails disabled.",
+      ...(outboxId ? { outboxId } : {}),
+    };
+  }
   const orgId = typeof payload.org_id === "string" ? payload.org_id.trim() : "";
   const toEmail = typeof payload.to_email === "string" ? payload.to_email.trim() : "";
   const idempotencyKey =
@@ -700,13 +809,58 @@ export async function processTransactionalEmailJob(
     existing = await findOrgOutboxByIdempotency(env.DB, orgId, idempotencyKey);
   }
 
+  if (existing) {
+    if (SENT_DELIVERY_MODES.has(existing.delivery_mode)) {
+      return { ok: true, status: "deduplicated", outboxId: existing.id };
+    }
+    if (
+      existing.delivery_mode === "pending" &&
+      isLeaseActive(existing.claimed_at, staleBeforeIso)
+    ) {
+      return {
+        ok: false,
+        retryable: true,
+        code: "EMAIL_CLAIM_IN_PROGRESS",
+        status: 409,
+        message: "Email delivery is currently leased by another worker.",
+        outboxId: existing.id,
+      };
+    }
+  }
+
+  const sentLastHour = await countOrgSentEmailsLastHour(env.DB, orgId, nowMs);
+  if (sentLastHour >= ORG_EMAIL_HOURLY_LIMIT) {
+    if (existing && existing.delivery_mode === "pending") {
+      await env.DB.prepare(
+        `UPDATE w8_system_email_outbox
+         SET delivery_mode = 'failed', claimed_at = NULL, error_code = 'RATE_LIMITED'
+         WHERE id = ? AND org_id = ? AND delivery_mode = 'pending'`,
+      )
+        .bind(existing.id, orgId)
+        .run()
+        .catch(() => {});
+    }
+    return {
+      ok: false,
+      retryable: false,
+      code: "RATE_LIMITED",
+      status: 429,
+      message: `Organization email rate limit exceeded (${ORG_EMAIL_HOURLY_LIMIT}/hour).`,
+      ...(existing ? { outboxId: existing.id } : {}),
+    };
+  }
+
   let outboxId: string;
   let subject: string;
   let text: string;
   let html: string;
 
   if (!existing) {
-    const mergedVars = mergeEmailVars(payload.vars, payload.variables);
+    const mergedVars = defaultTemplateVarsForEnv(
+      env,
+      payload.template_code,
+      mergeEmailVars(payload.vars, payload.variables),
+    );
     const orgRow = await env.DB.prepare(`SELECT name FROM organizations WHERE id = ? LIMIT 1`)
       .bind(orgId)
       .first<{ name: string }>();
@@ -950,7 +1104,7 @@ async function resolveOrgOwnerEmail(
 }
 
 function billingUrlForEnv(env: W8Bindings): string {
-  const origin = (env.WEB_ORIGIN?.trim() || "https://console.kumiro.dev").replace(/\/+$/, "");
+  const origin = webOriginForEnv(env);
   return sanitizeSafeActionUrl(`${origin}/app/billing`, "https://kumiro.dev", {
     deployed: isDeployedEnv(env.ENV),
   });
@@ -1003,8 +1157,15 @@ export async function sweepTrialExpiringEmails(
   let enqueued = 0;
   let skipped = 0;
   for (const row of rows.results ?? []) {
+    const idempotencyKey = `trial_3d:${row.org_id}:${row.dodo_subscription_id}`;
     const contact = await resolveOrgOwnerEmail(env.DB, row.created_by_user_id, row.user_id);
     if (!contact) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+         VALUES (?, ?, 'no_recipient', ?)`,
+      )
+        .bind(row.org_id, idempotencyKey, nowIso)
+        .run();
       skipped += 1;
       continue;
     }
@@ -1018,11 +1179,12 @@ export async function sweepTrialExpiringEmails(
       templateCode: "trial_expiring",
       locale: "en",
       orgName: row.org_name,
-      idempotencyKey: `trial_3d:${row.org_id}:${row.dodo_subscription_id}`,
+      idempotencyKey,
       variables: {
         display_name: contact.displayName,
         days_left: daysLeft,
         trial_ends_at: row.trial_ends_at,
+        plan_name: formatPlanLabel(row.plan_code),
         billing_url: billingUrl,
       },
       nowMs,
@@ -1081,8 +1243,15 @@ export async function sweepPaymentFailedDunningEmails(
   let enqueued = 0;
   let skipped = 0;
   for (const row of rows.results ?? []) {
+    const idempotencyKey = `dunning_d5:${row.org_id}:${row.dodo_subscription_id}:${row.grace_until}`;
     const contact = await resolveOrgOwnerEmail(env.DB, row.created_by_user_id, row.user_id);
     if (!contact) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO w8_email_idempotency (org_id, idempotency_key, outbox_id, created_at)
+         VALUES (?, ?, 'no_recipient', ?)`,
+      )
+        .bind(row.org_id, idempotencyKey, nowIso)
+        .run();
       skipped += 1;
       continue;
     }
@@ -1092,7 +1261,7 @@ export async function sweepPaymentFailedDunningEmails(
       templateCode: "payment_failed_dunning",
       locale: "en",
       orgName: row.org_name,
-      idempotencyKey: `dunning_d5:${row.org_id}:${row.dodo_subscription_id}:${row.grace_until}`,
+      idempotencyKey,
       variables: {
         display_name: contact.displayName,
         attempt: Math.max(2, (row.dunning_attempt ?? 0) + 1),
@@ -1117,27 +1286,96 @@ export async function sweepExpiredGraceSubscriptions(
 ): Promise<{ downgraded: number }> {
   if (!env?.DB) return { downgraded: 0 };
   const nowIso = new Date(nowMs).toISOString();
-  const res = await env.DB.prepare(
-    `UPDATE billing_subscriptions
-     SET status = 'free',
-         plan_code = 'free',
-         plan_tier = 'free',
-         entitlement_status = 'revoked',
-         grace_until = NULL,
-         updated_at = ?
-     WHERE dodo_subscription_id IN (
-       SELECT dodo_subscription_id
-       FROM billing_subscriptions
-       WHERE status = 'past_due'
-         AND grace_until IS NOT NULL
-         AND grace_until <= ?
-       ORDER BY grace_until ASC
-       LIMIT 100
-     )`,
+  const candidates = await env.DB.prepare(
+    `SELECT bs.dodo_subscription_id, bs.org_id, bs.user_id, bs.plan_code, bs.grace_until,
+            o.name AS org_name, o.created_by_user_id, o.status AS org_status
+     FROM billing_subscriptions bs
+     LEFT JOIN organizations o ON o.id = bs.org_id
+     WHERE bs.status = 'past_due'
+       AND bs.grace_until IS NOT NULL
+       AND bs.grace_until <= ?
+     ORDER BY bs.grace_until ASC
+     LIMIT 100`,
   )
-    .bind(nowIso, nowIso)
-    .run();
-  return { downgraded: res.meta?.changes ?? 0 };
+    .bind(nowIso)
+    .all<{
+      dodo_subscription_id: string;
+      org_id: string | null;
+      user_id: string;
+      plan_code: string;
+      grace_until: string;
+      org_name: string | null;
+      created_by_user_id: string | null;
+      org_status: string | null;
+    }>();
+
+  const billingUrl = billingUrlForEnv(env);
+  const emailsEnabled = isUltraFlagEnabled(env, "W8_SYSTEM_EMAILS_ENABLED");
+  let downgraded = 0;
+
+  for (const row of candidates.results ?? []) {
+    const isRealUpstream = isRealUpstreamDodoSubIdLocal(row.dodo_subscription_id);
+    const upd = await env.DB.prepare(
+      `UPDATE billing_subscriptions
+       SET status = 'free',
+           plan_code = 'free',
+           plan_tier = 'free',
+           entitlement_status = 'revoked',
+           grace_until = NULL,
+           seats = 1,
+           seat_quantity = 1,
+           dunning_attempt = 0,
+           next_retry_at = NULL,
+           cancel_at_period_end = 0,
+           pending_plan_change_json = NULL,
+           dodo_cancel_pending = ?,
+           updated_at = ?
+       WHERE dodo_subscription_id = ?
+         AND status = 'past_due'
+         AND grace_until IS NOT NULL
+         AND grace_until <= ?`,
+    )
+      .bind(isRealUpstream ? 1 : 0, nowIso, row.dodo_subscription_id, nowIso)
+      .run();
+    if ((upd.meta?.changes ?? 0) === 0) continue;
+    downgraded += 1;
+
+    if (
+      isRealUpstream &&
+      row.org_id &&
+      env.DOMAIN_EVENTS &&
+      typeof env.DOMAIN_EVENTS.send === "function"
+    ) {
+      await env.DOMAIN_EVENTS.send({
+        kind: "v12_dodo_cancel_retry",
+        org_id: row.org_id,
+        dodo_subscription_id: row.dodo_subscription_id,
+      }).catch(() => {});
+    }
+
+    if (emailsEnabled && row.org_id && row.org_status === "active") {
+      const contact = await resolveOrgOwnerEmail(env.DB, row.created_by_user_id, row.user_id);
+      if (contact) {
+        await enqueueTransactionalEmail(env, {
+          orgId: row.org_id,
+          toEmail: contact.email,
+          templateCode: "payment_failed_dunning",
+          locale: "en",
+          ...(row.org_name ? { orgName: row.org_name } : {}),
+          idempotencyKey: `grace_expired:${row.org_id}:${row.dodo_subscription_id}`,
+          variables: {
+            display_name: contact.displayName,
+            attempt: 3,
+            grace_until: row.grace_until,
+            plan_name: formatPlanLabel(row.plan_code),
+            billing_url: billingUrl,
+          },
+          nowMs,
+        }).catch(() => {});
+      }
+    }
+  }
+  return { downgraded };
 }
 
 function orgHistoryDaysSql(orgIdExpr: string): string {
@@ -1209,12 +1447,20 @@ export async function sweepPlanHistoryRetention(
      WHERE rowid IN (
        SELECT ei.rowid
        FROM w8_email_idempotency ei
-       WHERE NOT EXISTS (
-         SELECT 1 FROM w8_system_email_outbox o WHERE o.id = ei.outbox_id
+       WHERE (
+         ei.outbox_id != 'no_recipient'
+         AND NOT EXISTS (
+           SELECT 1 FROM w8_system_email_outbox o WHERE o.id = ei.outbox_id
+         )
+       ) OR (
+         ei.outbox_id = 'no_recipient'
+         AND ei.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', ?, '-' || (${orgHistoryDaysSql("ei.org_id")}) || ' days')
        )
        LIMIT 500
      )`,
-  ).run();
+  )
+    .bind(nowIso, nowIso, teamDays, nowIso, proDays, freeDays)
+    .run();
 
   const activityRes = await env.DB.prepare(
     `DELETE FROM room_activity
@@ -1255,7 +1501,40 @@ export async function sweepPlanHistoryRetention(
  * (`dodo_cancel_pending = 1`) onto `env.DOMAIN_EVENTS`.
  */
 export async function sweepDodoCancelPending(env: W8Bindings): Promise<{ enqueued: number }> {
-  if (!env?.DB || !env.DOMAIN_EVENTS || typeof env.DOMAIN_EVENTS.send !== "function") {
+  if (!env?.DB) {
+    return { enqueued: 0 };
+  }
+  const nowIso = new Date().toISOString();
+  // Immediately clear synthetic/local subscription IDs so they cannot clog the LIMIT 20 batch (BE-M1).
+  const clearRes = await env.DB.prepare(
+    `UPDATE billing_subscriptions
+     SET dodo_cancel_pending = 0, updated_at = ?
+     WHERE dodo_cancel_pending = 1
+       AND (
+         substr(dodo_subscription_id, 1, 12) = 'admin_trial:'
+         OR substr(dodo_subscription_id, 1, 15) = 'admin_override:'
+         OR substr(dodo_subscription_id, 1, 10) = 'legacy_v2:'
+         OR substr(dodo_subscription_id, 1, 10) = 'sub_local_'
+         OR substr(dodo_subscription_id, 1, 10) = 'sub_local:'
+       )`,
+  )
+    .bind(nowIso)
+    .run();
+  if ((clearRes.meta?.changes ?? 0) > 0) {
+    await env.DB.prepare(
+      `UPDATE organizations
+       SET deletion_status = 'ready', updated_at = ?
+       WHERE deletion_status = 'deletion_retry_pending'
+         AND NOT EXISTS (
+           SELECT 1 FROM billing_subscriptions bs
+           WHERE bs.org_id = organizations.id AND bs.dodo_cancel_pending = 1
+         )`,
+    )
+      .bind(nowIso)
+      .run()
+      .catch(() => {});
+  }
+  if (!env.DOMAIN_EVENTS || typeof env.DOMAIN_EVENTS.send !== "function") {
     return { enqueued: 0 };
   }
   const rows = await env.DB.prepare(
@@ -1274,6 +1553,15 @@ export async function sweepDodoCancelPending(env: W8Bindings): Promise<{ enqueue
       org_id: row.org_id,
       dodo_subscription_id: row.dodo_subscription_id,
     });
+    // Bump updated_at so subsequent sweeps rotate fairly across orgs when > 20 are pending.
+    await env.DB.prepare(
+      `UPDATE billing_subscriptions
+       SET updated_at = ?
+       WHERE org_id = ? AND dodo_subscription_id = ? AND dodo_cancel_pending = 1`,
+    )
+      .bind(new Date().toISOString(), row.org_id, row.dodo_subscription_id)
+      .run()
+      .catch(() => {});
     enqueued += 1;
   }
   return { enqueued };
@@ -1356,6 +1644,7 @@ async function requireHumanOrgAdmin(
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
 
@@ -2088,7 +2377,11 @@ export function registerW8StatusEmailRoutes(
     }
 
     const variables: Record<string, unknown> = {
-      ...((rawVars as Record<string, unknown> | undefined) ?? {}),
+      ...defaultTemplateVarsForEnv(
+        c.env,
+        templateCode as SystemEmailTemplateCode,
+        (rawVars as Record<string, unknown> | undefined) ?? {},
+      ),
       org_name: auth.orgName,
     };
 
@@ -2205,7 +2498,11 @@ export function registerW8StatusEmailRoutes(
       typedTemplate,
       typedLocale,
       {
-        ...((rawVars as Record<string, unknown> | undefined) ?? {}),
+        ...defaultTemplateVarsForEnv(
+          c.env,
+          typedTemplate,
+          (rawVars as Record<string, unknown> | undefined) ?? {},
+        ),
         org_name: auth.orgName,
       },
       { deployed: isDeployedEnv(c.env.ENV) },

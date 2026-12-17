@@ -306,6 +306,7 @@ async function requireHumanForTokens(
       cookieHeader,
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {

@@ -2,7 +2,7 @@ import { createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import { assertEntitlement, planLimitResponse } from "./entitlements";
 import { randomHex } from "./gateway-auth";
-import { resolveHttpPrincipal } from "./http-principal";
+import { isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import {
   LeadEncryptionKeyMissingError,
   encryptLeadEmail,
@@ -599,6 +599,7 @@ async function requireHumanOrgMember(
       cookieHeader: c.req.header("cookie"),
       method: c.req.method,
       csrfHeader: c.req.header("x-csrf-token"),
+      request: c.req.raw,
     },
   );
   if (principal.decision !== "ALLOW" || !principal.actorId || !principal.actorType) {
@@ -3242,6 +3243,15 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (nextActive === false && orgRow?.created_by_user_id === userId) {
       return scimError(c, 403, "Cannot deactivate primary organization owner via SCIM.");
     }
+    if (nextActive === true && existing.status !== "active") {
+      const seatCheck = await assertEntitlement(c.env, scim.orgId, {
+        kind: "seats",
+        targetUserId: userId,
+      });
+      if (!seatCheck.ok) {
+        return planLimitResponse(c, seatCheck.denial);
+      }
+    }
 
     const nowIso = new Date().toISOString();
     const finalStatus =
@@ -3935,8 +3945,11 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     }
 
     const pubEnv = c.env as Env & {
+      ENV?: unknown;
       TURNSTILE_SECRET_KEY?: unknown;
       TURNSTILE_ENABLED?: unknown;
+      LANDING_ORIGIN?: unknown;
+      WEB_ORIGIN?: unknown;
       WAITLIST_RATE_SALT?: unknown;
       WEBHOOK_ENCRYPTION_KEY?: unknown;
       OWNER_NOTIFICATION_EMAIL?: unknown;
@@ -3948,7 +3961,10 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       (typeof pubEnv.WEBHOOK_ENCRYPTION_KEY === "string" && pubEnv.WEBHOOK_ENCRYPTION_KEY.trim()) ||
       "contact-sales-v1";
     const rateKey = `sales:${await digest(`${rateSalt}:${clientIp}`)}`;
-    if (await bumped(c.env.DB, rateKey, 10, 60)) {
+    if (
+      (await bumped(c.env.DB, "contact-sales:global", 200, 60)) ||
+      (await bumped(c.env.DB, rateKey, 10, 60))
+    ) {
       const minute = Math.floor(Date.now() / 60_000);
       const remainingMinutes = Math.max(1, 60 - (minute % 60));
       c.header("retry-after", String(remainingMinutes * 60));
@@ -4028,6 +4044,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
       }
     }
 
+    const deployed = isDeployedEnv(pubEnv.ENV);
     const turnstileSecret =
       typeof pubEnv.TURNSTILE_SECRET_KEY === "string" ? pubEnv.TURNSTILE_SECRET_KEY.trim() : "";
     const turnstileEnabled =
@@ -4035,6 +4052,22 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
     if (turnstileSecret.length > 0) {
       if (!turnstileToken) {
         return w7Err(c, 403, "VERIFICATION_REQUIRED", "Verification required.");
+      }
+      const allowedHostnames = new Set<string>();
+      for (const rawOrigin of [pubEnv.LANDING_ORIGIN, pubEnv.WEB_ORIGIN]) {
+        if (typeof rawOrigin !== "string" || !rawOrigin.trim()) continue;
+        try {
+          const parsedOrigin = new URL(rawOrigin.trim());
+          if (parsedOrigin.hostname) {
+            allowedHostnames.add(parsedOrigin.hostname.toLowerCase());
+          }
+        } catch {
+          // Ignore malformed origin values.
+        }
+      }
+      if (!deployed) {
+        allowedHostnames.add("localhost");
+        allowedHostnames.add("127.0.0.1");
       }
       let verified: boolean;
       try {
@@ -4051,15 +4084,27 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
           await res.body?.cancel().catch(() => {});
           return w7Err(c, 503, "VERIFICATION_UNAVAILABLE", "Verification unavailable.");
         }
-        const data = (await res.json()) as { success?: boolean };
-        verified = data.success === true;
+        const data = (await res.json()) as {
+          success?: boolean;
+          hostname?: unknown;
+          action?: unknown;
+        };
+        const respHostname =
+          typeof data.hostname === "string" ? data.hostname.trim().toLowerCase() : "";
+        const hostnameOk = respHostname.length > 0 && allowedHostnames.has(respHostname);
+        const hasAction =
+          data.action !== undefined &&
+          data.action !== null &&
+          !(typeof data.action === "string" && data.action.trim() === "");
+        const actionOk = !hasAction || data.action === "contact_sales";
+        verified = data.success === true && hostnameOk && actionOk;
       } catch {
         return w7Err(c, 503, "VERIFICATION_UNAVAILABLE", "Verification unavailable.");
       }
       if (!verified) {
         return w7Err(c, 403, "VERIFICATION_FAILED", "Verification failed.");
       }
-    } else if (turnstileEnabled === "1") {
+    } else if (deployed || turnstileEnabled === "1") {
       return w7Err(c, 503, "TURNSTILE_UNCONFIGURED", "Verification is not configured.");
     }
 
@@ -4241,6 +4286,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
             cookieHeader: c.req.header("cookie"),
             method: c.req.method,
             csrfHeader: c.req.header("x-csrf-token"),
+            request: c.req.raw,
           },
         );
         if (authCheck.decision !== "ALLOW") {
@@ -4900,6 +4946,7 @@ export function registerW7TeamEnterpriseGrowthRoutes(app: ApiApp): void {
           cookieHeader: c.req.header("cookie"),
           method: c.req.method,
           csrfHeader: c.req.header("x-csrf-token"),
+          request: c.req.raw,
         },
       );
       if (principal.decision !== "ALLOW") {

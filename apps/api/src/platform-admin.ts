@@ -1,4 +1,4 @@
-import { isId, normalizePlanTier, redactSecrets } from "@ai-company/domain";
+import { PLANS, isId, normalizePlanTier, redactSecrets } from "@ai-company/domain";
 import { RECOVERY } from "@ai-company/policy";
 import type { Context, Hono } from "hono";
 import { accessConfig, verifyAccessJwt } from "./access-jwt";
@@ -104,6 +104,24 @@ const COMMERCIAL_STATUS_FILTERS = new Set(["all", "active", "trialing", "past_du
 const LEAD_STATUSES = new Set(["new", "contacted", "qualified", "closed"]);
 const OVERRIDE_TIERS = new Set(["free", "pro", "team"]);
 const TRIAL_TIERS = new Set(["pro", "team"]);
+const ISO_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+const REAL_DODO_SUB_ID_RE = /^sub_[A-Za-z0-9_-]{4,128}$/;
+
+function isRealUpstreamDodoSubIdLocal(value: string | null | undefined): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (
+    trimmed.startsWith("admin_trial:") ||
+    trimmed.startsWith("admin_override:") ||
+    trimmed.startsWith("legacy_v2:") ||
+    trimmed.startsWith("sub_local_") ||
+    trimmed.startsWith("sub_local:")
+  ) {
+    return false;
+  }
+  return REAL_DODO_SUB_ID_RE.test(trimmed);
+}
 
 const UNIFIED_SUB_COLS = `
   dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status,
@@ -728,9 +746,18 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         abuse_locked: number;
         owner_name: string | null;
         owner_email: string | null;
+        email_matched: number;
       };
 
       const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+      const selectArgs: string[] = qRaw ? [likeArg, likeArg, likeArg] : [];
+      const emailMatchedSql = qRaw
+        ? `CASE WHEN (
+            EXISTS (SELECT 1 FROM email_verified_identities e WHERE e.user_id = o.created_by_user_id AND e.email IS NOT NULL AND LOWER(e.email) LIKE ? ESCAPE '\\')
+            OR EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = o.created_by_user_id AND oi.email IS NOT NULL AND LOWER(oi.email) LIKE ? ESCAPE '\\')
+            OR EXISTS (SELECT 1 FROM human_identities hi WHERE hi.user_id = o.created_by_user_id AND hi.status = 'active' AND hi.email IS NOT NULL AND LOWER(hi.email) LIKE ? ESCAPE '\\')
+          ) THEN 1 ELSE 0 END`
+        : "0";
       const scanCap = Math.min(offset + limit + 250, 1000);
       const [orgRes] = await db.batch<OrgSearchRow>([
         db
@@ -743,7 +770,8 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
                       (SELECT e.email FROM email_verified_identities e WHERE e.user_id = o.created_by_user_id AND e.email IS NOT NULL ORDER BY e.verified_at DESC LIMIT 1),
                       (SELECT oi.email FROM oauth_identities oi WHERE oi.user_id = o.created_by_user_id AND oi.email IS NOT NULL ORDER BY oi.last_login_at DESC LIMIT 1),
                       (SELECT hi.email FROM human_identities hi WHERE hi.user_id = o.created_by_user_id AND hi.status = 'active' AND hi.email IS NOT NULL ORDER BY hi.created_at DESC LIMIT 1)
-                    ) AS owner_email
+                    ) AS owner_email,
+                    ${emailMatchedSql} AS email_matched
              FROM organizations o
              LEFT JOIN human_users u ON u.id = o.created_by_user_id
              LEFT JOIN platform_org_controls c ON c.org_id = o.id
@@ -752,7 +780,7 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
              ORDER BY o.created_at DESC, o.id ASC
              LIMIT ?`,
           )
-          .bind(...args, scanCap),
+          .bind(...selectArgs, ...args, scanCap),
         readAudit(db, actor.email, "commercial.orgs", qRaw || statusRaw),
       ]);
 
@@ -760,6 +788,7 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         if (!qRaw) return true;
         const slug = deriveOrgSlug(row.name);
         return (
+          row.email_matched === 1 ||
           row.id.toLowerCase().includes(qLower) ||
           row.name.toLowerCase().includes(qLower) ||
           slug.includes(qLower) ||
@@ -1089,15 +1118,24 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         return json({ error: "plan_tier must be free, pro, or team" }, 400);
       }
       const planTier = planTierRaw as "free" | "pro" | "team";
-      let seats = planTier === "team" ? 2 : 1;
+      const planDef = PLANS[planTier];
+      let seats = planDef.minSeats;
       if (body.seats !== undefined) {
         if (
           typeof body.seats !== "number" ||
           !Number.isInteger(body.seats) ||
-          body.seats < 1 ||
-          body.seats > 200
+          body.seats < planDef.minSeats ||
+          body.seats > planDef.maxSeats
         ) {
-          return json({ error: "seats must be an integer between 1 and 200" }, 400);
+          return json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message: `seats for ${planTier} must be an integer between ${planDef.minSeats} and ${planDef.maxSeats}`,
+              },
+            },
+            400,
+          );
         }
         seats = body.seats;
       }
@@ -1113,12 +1151,31 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
       let expiresAt: string | null = null;
       if (body.expires_at !== undefined && body.expires_at !== null && body.expires_at !== "") {
         if (typeof body.expires_at !== "string") {
-          return json({ error: "expires_at must be an ISO timestamp string" }, 400);
+          return json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message: "expires_at must be an ISO timestamp string",
+              },
+            },
+            400,
+          );
         }
         const trimmedExp = body.expires_at.trim();
         const ms = Date.parse(trimmedExp);
-        if (!Number.isFinite(ms)) {
-          return json({ error: "expires_at must be a valid ISO timestamp" }, 400);
+        if (!ISO_TIMESTAMP_RE.test(trimmedExp) || !Number.isFinite(ms) || ms <= Date.now()) {
+          return json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message:
+                  !ISO_TIMESTAMP_RE.test(trimmedExp) || !Number.isFinite(ms)
+                    ? "expires_at must be a valid ISO timestamp"
+                    : "expires_at must be strictly in the future",
+              },
+            },
+            400,
+          );
         }
         expiresAt = new Date(ms).toISOString();
       }
@@ -1136,7 +1193,13 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
       if (!idem.ok) return idem.response;
       if (idem.replay) {
         const current = await loadPrimaryOrgSubscription(db, orgId);
-        return json({ ok: true, org_id: orgId, subscription: current, audit_id: idem.auditId });
+        return json({
+          ok: true,
+          org_id: orgId,
+          subscription: current,
+          queued_cancellations: 0,
+          audit_id: idem.auditId,
+        });
       }
 
       const org = await db
@@ -1157,7 +1220,7 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
       const idemKey = idem.key ?? `override-plan:${receipt}`;
       const wrote = "EXISTS(SELECT 1 FROM platform_audit WHERE id = ?)";
 
-      await db.batch([
+      const [, , , supersededRes] = await db.batch<{ dodo_subscription_id: string }>([
         db
           .prepare(
             `INSERT INTO platform_audit(id, org_id, actor, action, target, reason, created_at, idem, payload_hash)
@@ -1181,8 +1244,18 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         db
           .prepare(
             `UPDATE billing_subscriptions
-             SET entitlement_status = 'revoked', status = 'canceled', provider_status = 'superseded',
-                 cancel_at_period_end = 0, updated_at = ?
+             SET entitlement_status = 'revoked',
+                 status = 'canceled',
+                 provider_status = 'superseded',
+                 cancel_at_period_end = 0,
+                 dodo_cancel_pending = CASE
+                   WHEN substr(dodo_subscription_id, 1, 4) = 'sub_'
+                     AND substr(dodo_subscription_id, 1, 10) != 'sub_local_'
+                     AND substr(dodo_subscription_id, 1, 10) != 'sub_local:'
+                   THEN 1
+                   ELSE 0
+                 END,
+                 updated_at = ?
              WHERE org_id = ? AND dodo_subscription_id != ?
                AND (entitlement_status IN ('active', 'grace') OR status IN ('trialing', 'active', 'past_due', 'dunning'))
                AND ${wrote}`,
@@ -1245,6 +1318,16 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
             planTier,
             receipt,
           ),
+        db
+          .prepare(
+            `SELECT dodo_subscription_id
+             FROM billing_subscriptions
+             WHERE org_id = ? AND dodo_subscription_id != ?
+               AND provider_status = 'superseded'
+               AND dodo_cancel_pending = 1
+               AND updated_at = ?`,
+          )
+          .bind(orgId, dodoSubId, nowIso),
       ]);
 
       const verified = await db
@@ -1253,26 +1336,59 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         .first<IdemRow>();
       if (!verified || verified.payload_hash !== hash) return conflict();
 
-      await appendOrgImmutableAudit(c.env, {
-        orgId,
-        actorId: actor.email,
-        category: "billing.event",
-        action: "admin.plan_overridden",
-        targetType: "organization",
-        targetId: orgId,
-        metadata: {
-          plan_tier: planTier,
-          plan_code: planCode,
-          seats,
-          expires_at: expiresAt,
-          reason,
-          dodo_subscription_id: dodoSubId,
-          audit_id: verified.id,
-        },
-      });
+      const realUpstreamToCancel =
+        verified.id === receipt
+          ? (supersededRes?.results ?? [])
+              .map((r) => r.dodo_subscription_id)
+              .filter((id) => isRealUpstreamDodoSubIdLocal(id))
+          : [];
+      let queuedCancellations = 0;
+      const queue = (c.env as Partial<Pick<Env, "DOMAIN_EVENTS">>).DOMAIN_EVENTS;
+      if (realUpstreamToCancel.length > 0 && queue && typeof queue.send === "function") {
+        for (const subId of realUpstreamToCancel) {
+          try {
+            await queue.send({
+              kind: "v12_dodo_cancel_retry",
+              org_id: orgId,
+              dodo_subscription_id: subId,
+            });
+            queuedCancellations += 1;
+          } catch {
+            // dodo_cancel_pending = 1 remains persisted for cron sweepDodoCancelPending retry.
+          }
+        }
+      }
+
+      if (verified.id === receipt) {
+        await appendOrgImmutableAudit(c.env, {
+          orgId,
+          actorId: actor.email,
+          category: "billing.event",
+          action: "admin.plan_overridden",
+          targetType: "organization",
+          targetId: orgId,
+          metadata: {
+            plan_tier: planTier,
+            plan_code: planCode,
+            seats,
+            expires_at: expiresAt,
+            reason,
+            dodo_subscription_id: dodoSubId,
+            superseded_subscription_ids: realUpstreamToCancel,
+            queued_cancellations: queuedCancellations,
+            audit_id: verified.id,
+          },
+        });
+      }
 
       const subscription = await loadPrimaryOrgSubscription(db, orgId);
-      return json({ ok: true, org_id: orgId, subscription, audit_id: verified.id });
+      return json({
+        ok: true,
+        org_id: orgId,
+        subscription,
+        queued_cancellations: queuedCancellations,
+        audit_id: verified.id,
+      });
     } catch {
       return json({ error: "Operations unavailable" }, 503);
     }
@@ -1346,6 +1462,50 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         });
       }
 
+      const receipt = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+      const idemKey = idem.key ?? `retry-dodo-cancel:${receipt}`;
+      // Persist the durable audit receipt BEFORE emitting onto DOMAIN_EVENTS so a D1 failure
+      // can never produce an unaudited queue message (BE-L6).
+      const [, verifiedRes] = await db.batch<IdemRow>([
+        db
+          .prepare(
+            `INSERT INTO platform_audit(id, org_id, actor, action, target, reason, created_at, idem, payload_hash)
+             SELECT ?, ?, ?, 'admin.dodo_cancel_retry_requested', ?, ?, ?, ?, ?
+             WHERE EXISTS(SELECT 1 FROM platform_admins WHERE email = ?)
+               AND EXISTS(SELECT 1 FROM organizations WHERE id = ?)
+             ON CONFLICT(actor, idem) DO NOTHING`,
+          )
+          .bind(
+            receipt,
+            orgId,
+            actor.email,
+            subIds[0] ?? orgId,
+            reason,
+            nowIso,
+            idemKey,
+            hash,
+            actor.email,
+            orgId,
+          ),
+        db
+          .prepare("SELECT id, payload_hash FROM platform_audit WHERE actor = ? AND idem = ?")
+          .bind(actor.email, idemKey),
+      ]);
+      const verified = verifiedRes?.results?.[0];
+      if (!verified || verified.payload_hash !== hash) return conflict();
+      if (verified.id !== receipt) {
+        return json({
+          ok: true,
+          queued: true,
+          org_id: orgId,
+          dodo_subscription_id: subIds[0],
+          dodo_subscription_ids: subIds,
+          retried_count: subIds.length,
+          audit_id: verified.id,
+        });
+      }
+
       for (const subId of subIds) {
         await queue.send({
           kind: "v12_dodo_cancel_retry",
@@ -1354,18 +1514,6 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         });
       }
 
-      const receipt = crypto.randomUUID();
-      const nowIso = new Date().toISOString();
-      const idemKey = idem.key ?? `retry-dodo-cancel:${receipt}`;
-      await db
-        .prepare(
-          `INSERT INTO platform_audit(id, org_id, actor, action, target, reason, created_at, idem, payload_hash)
-           VALUES (?, ?, ?, 'admin.dodo_cancel_retry_requested', ?, ?, ?, ?, ?)
-           ON CONFLICT(actor, idem) DO NOTHING`,
-        )
-        .bind(receipt, orgId, actor.email, subIds[0] ?? orgId, reason, nowIso, idemKey, hash)
-        .run();
-
       await appendOrgImmutableAudit(c.env, {
         orgId,
         actorId: actor.email,
@@ -1373,7 +1521,7 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         action: "admin.dodo_cancel_retry_requested",
         targetType: "subscription",
         targetId: subIds[0] ?? orgId,
-        metadata: { dodo_subscription_ids: subIds, reason, audit_id: receipt },
+        metadata: { dodo_subscription_ids: subIds, reason, audit_id: verified.id },
       });
 
       return json({
@@ -1383,7 +1531,7 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
         dodo_subscription_id: subIds[0],
         dodo_subscription_ids: subIds,
         retried_count: subIds.length,
-        audit_id: receipt,
+        audit_id: verified.id,
       });
     } catch {
       return json({ error: "Operations unavailable" }, 503);
@@ -1629,6 +1777,9 @@ function registerCommercialOpsRoutes(app: Hono<Vars>) {
             `SELECT COUNT(DISTINCT org_id) AS n
              FROM billing_subscriptions
              WHERE org_id IS NOT NULL
+               AND lower(COALESCE(provider_status, '')) != 'admin_override'
+               AND dodo_subscription_id NOT LIKE 'admin\\_override:%' ESCAPE '\\'
+               AND dodo_subscription_id NOT LIKE 'admin\\_trial:%' ESCAPE '\\'
                AND (
                  first_paid_at IS NOT NULL
                  OR (
