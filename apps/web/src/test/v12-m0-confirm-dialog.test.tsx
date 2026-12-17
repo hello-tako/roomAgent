@@ -569,7 +569,7 @@ describe("Billing status badge tones & destructive confirmation wiring", () => {
     expect(suspendCalls).toBe(1);
   });
 
-  it("removes T008 font-[var(...)] and cursor-black leftovers in owned files", () => {
+  it("removes T008 arbitrary font-var and cursor-black leftovers in owned files", () => {
     const billingSrc = readFileSync(
       resolve(ROOT_DIR, "apps/web/src/console/BillingAndSettingsPages.tsx"),
       "utf8",

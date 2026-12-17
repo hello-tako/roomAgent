@@ -19,6 +19,7 @@ const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 
 function withEnv(overrides: Record<string, unknown> = {}): Env {
   const base: Record<string, unknown> = {
+    ENV: "test",
     V7_GATEWAY_ENABLED: "1",
     WEB_ORIGIN,
     LANDING_ORIGIN,
@@ -1570,6 +1571,491 @@ describe("Wave V11-1: MCP OAuth 2.1, PRM, CIMD, Device Flow, CORS & /j deprecati
       jsonrpc: "2.0",
       id: 42,
       error: { code: -32001 },
+    });
+  });
+
+  it("enforces Gate E regressions (H3 unset ENV rate limit, H6 device deny isolation & cap, M4/M5/L7 CIMD, M6 legacy refresh, L12 human session codes, M13 MCP auth)", async () => {
+    const wsA = await setupWorkspace("GateE Org A");
+    const wsB = await setupWorkspace("GateE Org B");
+    const e = withEnv({
+      ENV: "test",
+      V9_ONECLICK_CONNECT_ENABLED: "1",
+      V11_MCP_2_CIMD_ENABLED: "1",
+      OAUTH_REDIRECT_BASE: "https://api.kumiro.dev",
+      API_ORIGIN: "https://internal-api.example.test",
+    });
+
+    // H3: unset or blank ENV still enforces IP rate limits when cf-connecting-ip is absent
+    await env.DB.prepare(`DELETE FROM platform_rate_window WHERE bucket LIKE 'revoke:%'`).run();
+    const unsetEnv = withEnv({ ENV: undefined, ENVIRONMENT: undefined });
+    const probeRevokeVal = ["kmr", "at", "5".repeat(64)].join("_");
+    for (let i = 0; i < 30; i += 1) {
+      const r = await apiFetch(unsetEnv, "/oauth/mcp/revoke", {
+        method: "POST",
+        json: { token: probeRevokeVal },
+      });
+      expect(r.status).toBe(200);
+    }
+    const unsetBlocked = await apiFetch(unsetEnv, "/oauth/mcp/revoke", {
+      method: "POST",
+      json: { token: probeRevokeVal },
+    });
+    expect(unsetBlocked.status).toBe(429);
+    const blankBlocked = await apiFetch(withEnv({ ENV: "   " }), "/oauth/mcp/revoke", {
+      method: "POST",
+      json: { token: probeRevokeVal },
+    });
+    expect(blankBlocked.status).toBe(429);
+
+    // M4: trailing-dot publicOrigin, raw request host, and sibling first-party origins are rejected with 0 fetches
+    const m4Spy = mockCimdFetch({});
+    const m4Challenge = await pkceChallenge("k".repeat(48));
+    for (const blockedClientId of [
+      "https://api.kumiro.dev./client.json",
+      `${API_ORIGIN}/client.json`,
+      `${WEB_ORIGIN}/client.json`,
+      `${WEB_ORIGIN}./client.json`,
+      `${ADMIN_ORIGIN}/client.json`,
+      `${LANDING_ORIGIN}/client.json`,
+      "https://internal-api.example.test/client.json",
+    ]) {
+      const res = await apiFetch(
+        e,
+        `/oauth/mcp/authorize?${new URLSearchParams({
+          response_type: "code",
+          client_id: blockedClientId,
+          redirect_uri: REDIRECT_URI,
+          code_challenge: m4Challenge,
+          code_challenge_method: "S256",
+        }).toString()}`,
+      );
+      expect(res.status, `expected 400 for ${blockedClientId}`).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_client" });
+    }
+    expect(m4Spy).not.toHaveBeenCalled();
+
+    // L7: CIMD document with device_code-only grant_types omitting redirect_uris succeeds
+    vi.restoreAllMocks();
+    clearCimdCacheForTests();
+    const deviceOnlyCimd = "https://headless-cimd.example.test/oauth/client.json";
+    const seenDohSignals: Array<AbortSignal | null | undefined> = [];
+    const l7Spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+        seenDohSignals.push(init?.signal);
+        return Response.json({
+          Answer: url.endsWith("type=A") ? [{ type: 1, data: "203.0.113.22" }] : [],
+        });
+      }
+      if (url === deviceOnlyCimd) {
+        return Response.json({
+          client_id: deviceOnlyCimd,
+          client_name: "Headless CIMD",
+          grant_types: [DEVICE_GRANT],
+          token_endpoint_auth_method: "none",
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const l7DevRes = await apiFetch(e, "/oauth/mcp/device", {
+      method: "POST",
+      json: { client_id: deviceOnlyCimd, room_id: wsB.room.id, scope: "room.read" },
+    });
+    expect(l7DevRes.status).toBe(200);
+    const l7Dev = (await l7DevRes.json()) as { device_code: string; user_code: string };
+    expect(l7Spy.mock.calls.filter(([input]) => String(input) === deviceOnlyCimd)).toHaveLength(1);
+    expect(seenDohSignals.length).toBeGreaterThan(0);
+    expect(seenDohSignals.every((s) => s instanceof AbortSignal)).toBe(true);
+
+    // M5: cold isolate (after clearCimdCacheForTests) reads valid fresh D1 CIMD row with 0 outbound fetches
+    vi.restoreAllMocks();
+    clearCimdCacheForTests();
+    const coldSpy = mockCimdFetch({});
+    const coldDevRes = await apiFetch(e, "/oauth/mcp/device", {
+      method: "POST",
+      json: { client_id: deviceOnlyCimd, scope: "room.read" },
+    });
+    expect(coldDevRes.status).toBe(200);
+    expect(coldSpy).not.toHaveBeenCalled();
+
+    // Stale D1 CIMD row (>5 min old) re-fetches on cold isolate
+    clearCimdCacheForTests();
+    const staleIso = new Date(Date.now() - 6 * 60_000).toISOString();
+    await env.DB.prepare(`UPDATE mcp_oauth_clients SET created_at = ? WHERE client_id = ?`)
+      .bind(staleIso, deviceOnlyCimd)
+      .run();
+    const staleSpy = mockCimdFetch({
+      [deviceOnlyCimd]: () =>
+        Response.json({
+          client_id: deviceOnlyCimd,
+          client_name: "Headless CIMD Refreshed",
+          grant_types: [DEVICE_GRANT],
+          token_endpoint_auth_method: "none",
+        }),
+    });
+    const staleDevRes = await apiFetch(e, "/oauth/mcp/device", {
+      method: "POST",
+      json: { client_id: deviceOnlyCimd, scope: "room.read" },
+    });
+    expect(staleDevRes.status).toBe(200);
+    expect(staleSpy.mock.calls.filter(([input]) => String(input) === deviceOnlyCimd)).toHaveLength(
+      1,
+    );
+
+    // H6: Org A user with runtime.bind cannot deny Org B's room-bound device grant, and /device/approve is rate-limited
+    const flagOffDeny = await apiFetch(
+      withEnv({ ENV: "test", V9_ONECLICK_CONNECT_ENABLED: "0" }),
+      "/oauth/mcp/device/approve",
+      {
+        method: "POST",
+        token: wsA.ownerToken,
+        json: { user_code: l7Dev.user_code, org_id: wsA.org.id, decision: "deny" },
+      },
+    );
+    expect(flagOffDeny.status).toBe(403);
+
+    const crossOrgDeny = await apiFetch(e, "/oauth/mcp/device/approve", {
+      method: "POST",
+      token: wsA.ownerToken,
+      json: { user_code: l7Dev.user_code, org_id: wsA.org.id, decision: "deny" },
+    });
+    expect([403, 404]).toContain(crossOrgDeny.status);
+    const grantAfterDeny = await env.DB.prepare(
+      `SELECT status FROM mcp_oauth_grants WHERE grant_kind = 'device_code' AND user_code_hash = ?`,
+    )
+      .bind(await sha256Hex(l7Dev.user_code))
+      .first<{ status: string }>();
+    expect(grantAfterDeny?.status).toBe("pending");
+
+    const approveIp = "198.51.100.88";
+    for (let i = 0; i < 30; i += 1) {
+      const r = await apiFetch(e, "/oauth/mcp/device/approve", {
+        method: "POST",
+        headers: { "cf-connecting-ip": approveIp },
+        json: {},
+      });
+      expect(r.status).toBe(401);
+    }
+    const approveLimited = await apiFetch(e, "/oauth/mcp/device/approve", {
+      method: "POST",
+      headers: { "cf-connecting-ip": approveIp },
+      json: {},
+    });
+    expect(approveLimited.status).toBe(429);
+    expect(await approveLimited.json()).toMatchObject({ error: "too_many_requests" });
+
+    // M6a: revoking a legacy oauth_refresh token (without [grantId]) also revokes its sibling oauth_access token
+    const legacyDcr = await registerClient(e, {
+      client_name: "Legacy Refresh Client",
+      redirect_uris: [REDIRECT_URI],
+    });
+    expect(legacyDcr.status).toBe(201);
+    const { client_id: legacyClientId } = (await legacyDcr.json()) as { client_id: string };
+    const nowIso = new Date().toISOString();
+    const futureIso = new Date(Date.now() + 3600_000).toISOString();
+    const legAt = ["kmr", "at", "1".repeat(64)].join("_");
+    const legRt = ["kmr", "rt", "2".repeat(64)].join("_");
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO gateway_tokens
+           (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+            scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+         VALUES (?, ?, 'employee', ?, 'oauth_access', ?, ?, ?, ?, 'MCP OAuth Access', ?, ?, ?)`,
+      ).bind(
+        `tok_${"1".repeat(32)}`,
+        wsA.org.id,
+        wsA.emp.id,
+        legAt.slice(0, 16),
+        await sha256Hex(legAt),
+        JSON.stringify(["room.read"]),
+        legacyClientId,
+        futureIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO gateway_tokens
+           (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+            scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+         VALUES (?, ?, 'employee', ?, 'oauth_refresh', ?, ?, ?, ?, 'MCP OAuth Refresh', ?, ?, ?)`,
+      ).bind(
+        `tok_${"2".repeat(32)}`,
+        wsA.org.id,
+        wsA.emp.id,
+        legRt.slice(0, 16),
+        await sha256Hex(legRt),
+        JSON.stringify(["room.read"]),
+        legacyClientId,
+        futureIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      ),
+    ]);
+    expect((await apiFetch(e, "/v1/me", { token: legAt })).status).toBe(200);
+    const legRevRes = await apiFetch(e, "/oauth/mcp/revoke", {
+      method: "POST",
+      json: { token: legRt, client_id: legacyClientId },
+    });
+    expect(legRevRes.status).toBe(200);
+    expect((await apiFetch(e, "/v1/me", { token: legAt })).status).toBe(401);
+
+    // M6b: expired refresh token cannot rotate (neither already expired nor expired mid-flight)
+    const expRt = ["kmr", "rt", "3".repeat(64)].join("_");
+    const pastIso = new Date(Date.now() - 10_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, 'employee', ?, 'oauth_refresh', ?, ?, ?, ?, 'MCP OAuth Refresh', ?, ?, ?)`,
+    )
+      .bind(
+        `tok_${"3".repeat(32)}`,
+        wsA.org.id,
+        wsA.emp.id,
+        expRt.slice(0, 16),
+        await sha256Hex(expRt),
+        JSON.stringify(["room.read"]),
+        legacyClientId,
+        pastIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      )
+      .run();
+    const countBeforeExp = (
+      await env.DB.prepare(`SELECT COUNT(*) AS n FROM gateway_tokens WHERE org_id = ?`)
+        .bind(wsA.org.id)
+        .first<{ n: number }>()
+    )?.n;
+    const expRes = await apiFetch(e, "/oauth/mcp/token", {
+      method: "POST",
+      json: { grant_type: "refresh_token", refresh_token: expRt, client_id: legacyClientId },
+    });
+    expect(expRes.status).toBe(400);
+    expect(await expRes.json()).toMatchObject({ error: "invalid_grant" });
+
+    // Simulate mid-flight expiry right before atomic rotation batch executes
+    const raceRtId = `tok_${"4".repeat(32)}`;
+    const raceRt = ["kmr", "rt", "4".repeat(64)].join("_");
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, 'employee', ?, 'oauth_refresh', ?, ?, ?, ?, 'MCP OAuth Refresh [grt_race1234]', ?, ?, ?)`,
+    )
+      .bind(
+        raceRtId,
+        wsA.org.id,
+        wsA.emp.id,
+        raceRt.slice(0, 16),
+        await sha256Hex(raceRt),
+        JSON.stringify(["room.read"]),
+        legacyClientId,
+        futureIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      )
+      .run();
+    let expiredInFlight = false;
+    const realDb = env.DB;
+    const racingDb = new Proxy(realDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!expiredInFlight && stmts.length === 3) {
+              expiredInFlight = true;
+              await target
+                .prepare(`UPDATE gateway_tokens SET expires_at = ? WHERE id = ?`)
+                .bind(pastIso, raceRtId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const raceRes = await apiFetch(
+      withEnv({ ENV: "test", V11_MCP_2_CIMD_ENABLED: "1", DB: racingDb }),
+      "/oauth/mcp/token",
+      {
+        method: "POST",
+        json: { grant_type: "refresh_token", refresh_token: raceRt, client_id: legacyClientId },
+      },
+    );
+    expect(raceRes.status).toBe(400);
+    expect(await raceRes.json()).toMatchObject({ error: "invalid_grant" });
+    const countAfterExp = (
+      await env.DB.prepare(`SELECT COUNT(*) AS n FROM gateway_tokens WHERE org_id = ?`)
+        .bind(wsA.org.id)
+        .first<{ n: number }>()
+    )?.n;
+    expect(countAfterExp).toBe((countBeforeExp ?? 0) + 1);
+
+    // M6c: NULL client_id rotated child preserves NULL and is revoked on replay of parent refresh token
+    const nullCidRt = ["kmr", "rt", "6".repeat(64)].join("_");
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, 'employee', ?, 'oauth_refresh', ?, ?, ?, NULL, 'MCP OAuth Refresh', ?, ?, ?)`,
+    )
+      .bind(
+        `tok_${"6".repeat(32)}`,
+        wsA.org.id,
+        wsA.emp.id,
+        nullCidRt.slice(0, 16),
+        await sha256Hex(nullCidRt),
+        JSON.stringify(["room.read"]),
+        futureIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      )
+      .run();
+    const legacyModeEnv = withEnv({ ENV: "test", V11_MCP_2_CIMD_ENABLED: "0" });
+    const nullRotRes = await apiFetch(legacyModeEnv, "/oauth/mcp/token", {
+      method: "POST",
+      json: { grant_type: "refresh_token", refresh_token: nullCidRt },
+    });
+    expect(nullRotRes.status).toBe(200);
+    const nullChild = (await nullRotRes.json()) as { access_token: string; refresh_token: string };
+    const childRow = await env.DB.prepare(
+      `SELECT client_id FROM gateway_tokens WHERE token_hash = ?`,
+    )
+      .bind(await sha256Hex(nullChild.refresh_token))
+      .first<{ client_id: string | null }>();
+    expect(childRow?.client_id).toBeNull();
+    expect(
+      (await apiFetch(legacyModeEnv, "/v1/me", { token: nullChild.access_token })).status,
+    ).toBe(200);
+    const nullReplay = await apiFetch(legacyModeEnv, "/oauth/mcp/token", {
+      method: "POST",
+      json: { grant_type: "refresh_token", refresh_token: nullCidRt },
+    });
+    expect(nullReplay.status).toBe(400);
+    expect(
+      (await apiFetch(legacyModeEnv, "/v1/me", { token: nullChild.access_token })).status,
+    ).toBe(401);
+
+    // L12: authenticateOAuthHumanSession preserves 503 for TOTP_CHECK_FAILED/STORAGE_ERROR and reason on 401
+    const stubbedHum = ["hum", "7".repeat(64)].join("_");
+    for (const [reason, expectedStatus] of [
+      ["TOTP_CHECK_FAILED", 503],
+      ["STORAGE_ERROR", 503],
+      ["TOTP_REQUIRED", 401],
+    ] as const) {
+      const fakeOrgNs = {
+        getByName: () => ({
+          verifyHumanSession: async () => ({
+            decision: "DENY" as const,
+            reason,
+            userId: null,
+            sessionId: null,
+          }),
+        }),
+      };
+      const l12Res = await apiFetch(
+        withEnv({ ENV: "test", ORGANIZATION: fakeOrgNs }),
+        "/oauth/mcp/device/approve",
+        {
+          method: "POST",
+          token: stubbedHum,
+          json: { user_code: "ABCD-EFGH", org_id: wsA.org.id, decision: "deny" },
+        },
+      );
+      expect(l12Res.status).toBe(expectedStatus);
+      expect(await l12Res.json()).toMatchObject({ code: reason });
+    }
+
+    // M13: GET /mcp omits WWW-Authenticate when V7_GATEWAY_ENABLED=0; human gateway PAT -> 403; modern POST suspended employee -> 403 without emp.id
+    const getOff = await apiFetch(withEnv({ ENV: "test", V7_GATEWAY_ENABLED: "0" }), "/mcp", {
+      headers: { accept: "text/event-stream" },
+    });
+    expect(getOff.headers.get("www-authenticate")).toBeNull();
+
+    const humanPat = ["kmr", "bot", "8".repeat(64)].join("_");
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, 'human', ?, 'bot_pat', ?, ?, ?, NULL, 'Human PAT', ?, ?, ?)`,
+    )
+      .bind(
+        `tok_${"8".repeat(32)}`,
+        wsA.org.id,
+        wsA.org.createdByUserId,
+        humanPat.slice(0, 16),
+        await sha256Hex(humanPat),
+        JSON.stringify(["room.read"]),
+        futureIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      )
+      .run();
+    const humanMcpPost = await apiFetch(e, "/mcp", {
+      method: "POST",
+      token: humanPat,
+      json: { jsonrpc: "2.0", id: 51, method: "tools/list", params: {} },
+    });
+    expect(humanMcpPost.status).toBe(403);
+    expect(await humanMcpPost.json()).toMatchObject({
+      error: { code: -32003, data: { code: "EMPLOYEE_TOKEN_REQUIRED" } },
+    });
+    const humanMcpModern = await apiFetch(e, "/mcp", {
+      method: "POST",
+      token: humanPat,
+      headers: { "mcp-protocol-version": "2026-07-28", "mcp-method": "server/discover" },
+      json: {
+        jsonrpc: "2.0",
+        id: 52,
+        method: "server/discover",
+        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+      },
+    });
+    expect(humanMcpModern.status).toBe(403);
+    expect(await humanMcpModern.json()).toMatchObject({
+      error: { code: -32003, data: { code: "EMPLOYEE_TOKEN_REQUIRED" } },
+    });
+
+    const empPat = ["kmr", "bot", "9".repeat(64)].join("_");
+    await env.DB.prepare(
+      `INSERT INTO gateway_tokens
+         (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
+          scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
+       VALUES (?, ?, 'employee', ?, 'bot_pat', ?, ?, ?, NULL, 'Emp PAT', ?, ?, ?)`,
+    )
+      .bind(
+        `tok_${"9".repeat(32)}`,
+        wsA.org.id,
+        wsA.emp.id,
+        empPat.slice(0, 16),
+        await sha256Hex(empPat),
+        JSON.stringify(["room.read"]),
+        futureIso,
+        nowIso,
+        wsA.org.createdByUserId,
+      )
+      .run();
+    await env.DB.prepare(`UPDATE employees SET status = 'suspended' WHERE id = ?`)
+      .bind(wsA.emp.id)
+      .run();
+    const suspendedModern = await apiFetch(e, "/mcp", {
+      method: "POST",
+      token: empPat,
+      headers: { "mcp-protocol-version": "2026-07-28", "mcp-method": "server/discover" },
+      json: {
+        jsonrpc: "2.0",
+        id: 53,
+        method: "server/discover",
+        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+      },
+    });
+    expect(suspendedModern.status).toBe(403);
+    const suspendedText = await suspendedModern.text();
+    expect(suspendedText).not.toContain(wsA.emp.id);
+    expect(JSON.parse(suspendedText)).toMatchObject({
+      error: { code: -32003, data: { code: "SUSPENDED_AGENT_DENY" } },
     });
   });
 });

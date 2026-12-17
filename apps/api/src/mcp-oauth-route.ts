@@ -3,7 +3,7 @@ import { DomainError, createId, isId, sha256Hex } from "@ai-company/domain";
 import type { Context, Hono } from "hono";
 import { checkResourceLimit, denialBody } from "./entitlements";
 import { generateGatewayToken, isGatewayRefreshToken, randomHex } from "./gateway-auth";
-import { extractCookieSessionToken, resolveHttpPrincipal } from "./http-principal";
+import { extractCookieSessionToken, isDeployedEnv, resolveHttpPrincipal } from "./http-principal";
 import { bumped, digest, limitedBody } from "./platform-control";
 import { isUltraFlagEnabled } from "./ultra-flags";
 import { recordSensitiveAuditIfEnabled } from "./w1-audit-log";
@@ -32,7 +32,7 @@ const CIMD_NEGATIVE_CACHE_TTL_MS = 30_000;
 const CIMD_CACHE_MAX_ENTRIES = 200;
 const CIMD_RATE_LIMIT_PER_MIN = 60;
 const TOKEN_RATE_LIMIT_PER_MIN = 120;
-const LOCAL_DEV_ENVS = new Set(["local", "test", "development", "vitest"]);
+const DEVICE_APPROVE_RATE_LIMIT_PER_MIN = 30;
 const AUTH_CODE_TTL_SEC = 300;
 const DEVICE_CODE_TTL_SEC = 600;
 const ACCESS_TOKEN_TTL_SEC = 3600;
@@ -298,7 +298,38 @@ function setCimdCacheEntry(clientId: string, entry: CimdCacheEntry): void {
   cimdCache.set(clientId, entry);
 }
 
-function isValidCimdClientIdUrl(clientId: string, publicOrigin: string): boolean {
+function normalizeHostname(hostname: string): string {
+  return hostname.trim().toLowerCase().replace(/\.+$/, "");
+}
+
+function addOriginHostname(target: Set<string>, rawOrigin: unknown): void {
+  if (typeof rawOrigin !== "string" || rawOrigin.trim().length === 0) return;
+  try {
+    const host = normalizeHostname(new URL(rawOrigin.trim()).hostname);
+    if (host.length > 0) target.add(host);
+  } catch {
+    // Ignore malformed configured origin values.
+  }
+}
+
+function forbiddenCimdHostnames(env: Env, reqUrl: string, publicOrigin: string): Set<string> {
+  const hosts = new Set<string>();
+  const vars = env as Env & {
+    WEB_ORIGIN?: unknown;
+    ADMIN_ORIGIN?: unknown;
+    LANDING_ORIGIN?: unknown;
+    API_ORIGIN?: unknown;
+  };
+  addOriginHostname(hosts, publicOrigin);
+  addOriginHostname(hosts, reqUrl);
+  addOriginHostname(hosts, vars.WEB_ORIGIN);
+  addOriginHostname(hosts, vars.ADMIN_ORIGIN);
+  addOriginHostname(hosts, vars.LANDING_ORIGIN);
+  addOriginHostname(hosts, vars.API_ORIGIN);
+  return hosts;
+}
+
+function isValidCimdClientIdUrl(clientId: string, blockedHostnames: ReadonlySet<string>): boolean {
   if (
     typeof clientId !== "string" ||
     !clientId.startsWith("https://") ||
@@ -335,10 +366,12 @@ function isValidCimdClientIdUrl(clientId: string, publicOrigin: string): boolean
   } catch {
     return false;
   }
+  const normalizedHost = normalizeHostname(parsed.hostname);
   return (
     parsed.protocol === "https:" &&
     parsed.port === "" &&
-    parsed.origin !== publicOrigin &&
+    normalizedHost.length > 0 &&
+    !blockedHostnames.has(normalizedHost) &&
     parsed.pathname.length > 0 &&
     parsed.pathname !== "/" &&
     !parsed.username &&
@@ -425,19 +458,25 @@ async function readBoundedResponseText(
 
 async function fetchAndValidateCimdMetadata(
   clientId: string,
-  publicOrigin: string,
+  blockedHostnames: ReadonlySet<string>,
 ): Promise<ResolvedOAuthClient | null> {
-  if (!isValidCimdClientIdUrl(clientId, publicOrigin)) return null;
-  const fetcher: typeof fetch = (input, init) => globalThis.fetch(input, init);
-  const pinned = await resolveAndPinSafeEgressTarget(clientId, fetcher, {
-    requireDnsAnswer: true,
-  });
-  if (!pinned.ok || pinned.pinnedIps.length === 0) return null;
-  const pinnedFetch = createIpPinnedFetch(fetcher, pinned.hostname, pinned.pinnedIps, fetcher);
+  if (!isValidCimdClientIdUrl(clientId, blockedHostnames)) return null;
 
   const controller = new AbortController();
+  const signalAwareFetch: typeof fetch = (input, init) => {
+    if (controller.signal.aborted) {
+      return Promise.reject(new Error("CIMD_TIMEOUT"));
+    }
+    const existingSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const signal =
+      existingSignal && existingSignal !== controller.signal
+        ? AbortSignal.any([existingSignal, controller.signal])
+        : controller.signal;
+    return globalThis.fetch(input, { ...init, signal });
+  };
+
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let text: string | null = null;
+  let text: string | null;
   try {
     let onAbort: (() => void) | undefined;
     const fetchAbort = new Promise<never>((_, reject) => {
@@ -447,36 +486,55 @@ async function fetchAndValidateCimdMetadata(
     void fetchAbort.catch(() => {});
     timer = setTimeout(() => controller.abort(), CIMD_FETCH_TIMEOUT_MS);
 
-    const fetchPromise = pinnedFetch(clientId, {
-      method: "GET",
-      headers: { accept: "application/json" },
-      redirect: "error",
-      signal: controller.signal,
-    });
-    let res: Response;
     try {
-      res = await Promise.race([fetchPromise, fetchAbort]);
-    } catch {
-      void fetchPromise.then(
-        (r) => r.body?.cancel().catch(() => {}),
-        () => {},
+      const pinPromise = resolveAndPinSafeEgressTarget(clientId, signalAwareFetch, {
+        requireDnsAnswer: true,
+      });
+      void pinPromise.catch(() => {});
+      const pinned = await Promise.race([pinPromise, fetchAbort]);
+      if (!pinned.ok || pinned.pinnedIps.length === 0 || controller.signal.aborted) return null;
+      const pinnedFetch = createIpPinnedFetch(
+        signalAwareFetch,
+        pinned.hostname,
+        pinned.pinnedIps,
+        signalAwareFetch,
       );
-      return null;
+
+      const fetchPromise = pinnedFetch(clientId, {
+        method: "GET",
+        headers: { accept: "application/json" },
+        redirect: "error",
+        signal: controller.signal,
+      });
+      let res: Response;
+      try {
+        res = await Promise.race([fetchPromise, fetchAbort]);
+      } catch {
+        void fetchPromise.then(
+          (r) => r.body?.cancel().catch(() => {}),
+          () => {},
+        );
+        return null;
+      }
+      if (onAbort) {
+        controller.signal.removeEventListener("abort", onAbort);
+        onAbort = undefined;
+      }
+
+      if (!res.ok || controller.signal.aborted) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const rawContentType = res.headers.get("content-type") ?? "";
+      const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      if (mediaType !== "application/json") {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      text = await readBoundedResponseText(res, CIMD_MAX_BODY_BYTES, controller.signal);
     } finally {
       if (onAbort) controller.signal.removeEventListener("abort", onAbort);
     }
-
-    if (!res.ok || controller.signal.aborted) {
-      await res.body?.cancel().catch(() => {});
-      return null;
-    }
-    const rawContentType = res.headers.get("content-type") ?? "";
-    const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-    if (mediaType !== "application/json") {
-      await res.body?.cancel().catch(() => {});
-      return null;
-    }
-    text = await readBoundedResponseText(res, CIMD_MAX_BODY_BYTES, controller.signal);
   } catch {
     return null;
   } finally {
@@ -515,10 +573,12 @@ async function fetchAndValidateCimdMetadata(
   }
   const requiresRedirectUri = grantTypes.includes("authorization_code");
 
-  if (!Array.isArray(doc.redirect_uris) || doc.redirect_uris.length > 5) return null;
-  if (doc.redirect_uris.length === 0 && requiresRedirectUri) return null;
+  if (doc.redirect_uris !== undefined && !Array.isArray(doc.redirect_uris)) return null;
+  const rawRedirectUris = Array.isArray(doc.redirect_uris) ? doc.redirect_uris : [];
+  if (rawRedirectUris.length > 5) return null;
+  if (rawRedirectUris.length === 0 && requiresRedirectUri) return null;
   if (
-    !doc.redirect_uris.every((u): u is string => typeof u === "string" && isAllowedRedirectUri(u))
+    !rawRedirectUris.every((u): u is string => typeof u === "string" && isAllowedRedirectUri(u))
   ) {
     return null;
   }
@@ -526,7 +586,7 @@ async function fetchAndValidateCimdMetadata(
   return {
     client_id: clientId,
     client_name: clientName,
-    redirect_uris: [...doc.redirect_uris],
+    redirect_uris: [...rawRedirectUris],
     grant_types: grantTypes,
   };
 }
@@ -548,23 +608,13 @@ type ResolveOAuthClientResult =
   | { ok: true; client: ResolvedOAuthClient; fromCache: boolean }
   | { ok: false; reason: "not_found" | "rate_limited" };
 
-function isDeployedEnv(env: Env): boolean {
-  const vars = env as Env & { ENV?: unknown; ENVIRONMENT?: unknown };
-  for (const candidate of [vars.ENV, vars.ENVIRONMENT]) {
-    const normalized = typeof candidate === "string" ? candidate.trim().toLowerCase() : "";
-    if (normalized.length > 0 && !LOCAL_DEV_ENVS.has(normalized)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function extractRateLimitIp(c: Ctx): string | null {
   const cfIp = c.req.header("cf-connecting-ip");
   if (cfIp && cfIp.trim().length > 0) {
     return cfIp.split(",", 1)[0]?.trim() || "unknown";
   }
-  return isDeployedEnv(c.env) ? "unknown" : null;
+  const vars = c.env as Env & { ENV?: unknown; ENVIRONMENT?: unknown };
+  return isDeployedEnv(vars.ENV ?? vars.ENVIRONMENT) ? "unknown" : null;
 }
 
 async function checkIpRateLimit(
@@ -605,7 +655,8 @@ async function upsertCimdClientRow(
        client_name = excluded.client_name,
        redirect_uris_json = excluded.redirect_uris_json,
        grant_types_json = excluded.grant_types_json,
-       expires_at = excluded.expires_at`,
+       expires_at = excluded.expires_at,
+       created_at = excluded.created_at`,
   )
     .bind(
       meta.client_id,
@@ -616,6 +667,61 @@ async function upsertCimdClientRow(
       nowIso,
     )
     .run();
+}
+
+async function readFreshCimdClientFromDb(
+  env: Env,
+  clientId: string,
+  nowMs: number,
+): Promise<{ client: ResolvedOAuthClient; cacheExpiresAt: number } | null> {
+  const row = await env.DB.prepare(
+    `SELECT client_id, client_name, client_type, redirect_uris_json, grant_types_json,
+            is_dcr, expires_at, created_at
+     FROM mcp_oauth_clients
+     WHERE client_id = ?
+     LIMIT 1`,
+  )
+    .bind(clientId)
+    .first<{
+      client_id: string;
+      client_name: string;
+      client_type: string;
+      redirect_uris_json: string;
+      grant_types_json: string | null;
+      is_dcr: number;
+      expires_at: string | null;
+      created_at: string;
+    }>();
+  if (!row || row.is_dcr !== 0 || row.client_type !== "public") return null;
+  const createdMs = Date.parse(row.created_at);
+  if (!Number.isFinite(createdMs) || createdMs + CIMD_CACHE_TTL_MS <= nowMs) return null;
+  let cacheExpiresAt = Math.min(nowMs + CIMD_CACHE_TTL_MS, createdMs + CIMD_CACHE_TTL_MS);
+  if (row.expires_at !== null) {
+    const expiresMs = Date.parse(row.expires_at);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
+    cacheExpiresAt = Math.min(cacheExpiresAt, expiresMs);
+  }
+  const clientName = stripControlChars(row.client_name).trim();
+  if (!clientName || clientName.length > 120) return null;
+  const rawGrants = parseJsonStringArray(row.grant_types_json, [...DEFAULT_GRANT_TYPES]);
+  const grantTypes = [...new Set(rawGrants.filter((g) => ALLOWED_GRANT_TYPES.has(g)))];
+  if (grantTypes.length === 0) return null;
+  const redirectUris = parseJsonStringArray(row.redirect_uris_json, []);
+  if (redirectUris.length > 5 || !redirectUris.every((u) => isAllowedRedirectUri(u))) {
+    return null;
+  }
+  if (grantTypes.includes("authorization_code") && redirectUris.length === 0) {
+    return null;
+  }
+  return {
+    client: {
+      client_id: row.client_id,
+      client_name: clientName,
+      redirect_uris: redirectUris,
+      grant_types: grantTypes,
+    },
+    cacheExpiresAt,
+  };
 }
 
 async function ensureCimdClientPersisted(
@@ -682,7 +788,8 @@ async function resolveOAuthClient(
       return { ok: false, reason: "not_found" };
     }
     const publicOrigin = originOf(c);
-    if (!isValidCimdClientIdUrl(clientId, publicOrigin)) {
+    const blockedHostnames = forbiddenCimdHostnames(env, c.req.url, publicOrigin);
+    if (!isValidCimdClientIdUrl(clientId, blockedHostnames)) {
       return { ok: false, reason: "not_found" };
     }
     const now = Date.now();
@@ -695,26 +802,37 @@ async function resolveOAuthClient(
       fromCache = true;
     } else {
       if (cached) cimdCache.delete(clientId);
-      const ip = extractRateLimitIp(c);
-      if (ip) {
-        const ipHash = await digest(`cimd:${ip}`);
-        if (await bumped(env.DB, `cimd:${ipHash}`, CIMD_RATE_LIMIT_PER_MIN, 1)) {
-          return { ok: false, reason: "rate_limited" };
-        }
-      }
-      meta = await fetchAndValidateCimdMetadata(clientId, publicOrigin);
-      if (!meta) {
+      const dbHit = await readFreshCimdClientFromDb(env, clientId, now);
+      if (dbHit) {
+        meta = dbHit.client;
+        fromCache = true;
         setCimdCacheEntry(clientId, {
-          negative: true,
-          expiresAt: Date.now() + CIMD_NEGATIVE_CACHE_TTL_MS,
+          negative: false,
+          value: dbHit.client,
+          expiresAt: dbHit.cacheExpiresAt,
         });
-        return { ok: false, reason: "not_found" };
+      } else {
+        const ip = extractRateLimitIp(c);
+        if (ip) {
+          const ipHash = await digest(`cimd:${ip}`);
+          if (await bumped(env.DB, `cimd:${ipHash}`, CIMD_RATE_LIMIT_PER_MIN, 1)) {
+            return { ok: false, reason: "rate_limited" };
+          }
+        }
+        meta = await fetchAndValidateCimdMetadata(clientId, blockedHostnames);
+        if (!meta) {
+          setCimdCacheEntry(clientId, {
+            negative: true,
+            expiresAt: Date.now() + CIMD_NEGATIVE_CACHE_TTL_MS,
+          });
+          return { ok: false, reason: "not_found" };
+        }
+        setCimdCacheEntry(clientId, {
+          negative: false,
+          value: meta,
+          expiresAt: now + CIMD_CACHE_TTL_MS,
+        });
       }
-      setCimdCacheEntry(clientId, {
-        negative: false,
-        value: meta,
-        expiresAt: now + CIMD_CACHE_TTL_MS,
-      });
     }
     if (options.persist && !fromCache) {
       await upsertCimdClientRow(env, meta, now);
@@ -762,6 +880,39 @@ function extractGrantIdFromTokenName(name: string | null | undefined): string | 
   return match?.[1] ?? null;
 }
 
+function revokeGrantTokenFamilyStatement(
+  env: Env,
+  row: {
+    org_id: string;
+    actor_type: "human" | "employee";
+    actor_id: string;
+    client_id: string | null;
+    name: string;
+  },
+  nowIso: string,
+): D1PreparedStatement {
+  const grantId = extractGrantIdFromTokenName(row.name);
+  return env.DB.prepare(
+    `UPDATE gateway_tokens
+     SET revoked_at = ?
+     WHERE org_id = ?
+       AND actor_type = ?
+       AND actor_id = ?
+       AND COALESCE(client_id, '') = COALESCE(?, '')
+       AND token_kind IN ('oauth_access', 'oauth_refresh')
+       AND name IN (?, ?)
+       AND revoked_at IS NULL`,
+  ).bind(
+    nowIso,
+    row.org_id,
+    row.actor_type,
+    row.actor_id,
+    row.client_id,
+    oauthTokenName("access", grantId),
+    oauthTokenName("refresh", grantId),
+  );
+}
+
 async function revokeGrantTokenFamily(
   env: Env,
   row: {
@@ -773,44 +924,7 @@ async function revokeGrantTokenFamily(
   },
   nowIso: string,
 ): Promise<number> {
-  const grantId = extractGrantIdFromTokenName(row.name);
-  if (grantId) {
-    const res = await env.DB.prepare(
-      `UPDATE gateway_tokens
-       SET revoked_at = ?
-       WHERE org_id = ?
-         AND actor_type = ?
-         AND actor_id = ?
-         AND COALESCE(client_id, '') = COALESCE(?, '')
-         AND token_kind IN ('oauth_access', 'oauth_refresh')
-         AND name IN (?, ?)
-         AND revoked_at IS NULL`,
-    )
-      .bind(
-        nowIso,
-        row.org_id,
-        row.actor_type,
-        row.actor_id,
-        row.client_id,
-        oauthTokenName("access", grantId),
-        oauthTokenName("refresh", grantId),
-      )
-      .run();
-    return res.meta.changes ?? 0;
-  }
-  const res = await env.DB.prepare(
-    `UPDATE gateway_tokens
-     SET revoked_at = ?
-     WHERE org_id = ?
-       AND actor_type = ?
-       AND actor_id = ?
-       AND COALESCE(client_id, '') = COALESCE(?, '')
-       AND token_kind IN ('oauth_access', 'oauth_refresh')
-       AND name IN ('MCP OAuth Access', 'MCP OAuth Refresh')
-       AND revoked_at IS NULL`,
-  )
-    .bind(nowIso, row.org_id, row.actor_type, row.actor_id, row.client_id)
-    .run();
+  const res = await revokeGrantTokenFamilyStatement(env, row, nowIso).run();
   return res.meta.changes ?? 0;
 }
 
@@ -1401,23 +1515,47 @@ async function authenticateOAuthHumanSession(
     },
   );
   if (principal.decision !== "ALLOW" || principal.actorType !== "human" || !principal.actorId) {
-    if (principal.reason === "CSRF_INVALID") {
-      return {
-        ok: false,
-        response: c.json(
-          {
-            error: "csrf_invalid",
-            code: "CSRF_INVALID",
-            error_description: "CSRF verification failed.",
-          },
-          403,
-        ),
-      };
+    if (principal.decision !== "ALLOW") {
+      if (principal.reason === "CSRF_INVALID") {
+        return {
+          ok: false,
+          response: c.json(
+            {
+              error: "csrf_invalid",
+              code: "CSRF_INVALID",
+              error_description: "CSRF verification failed.",
+            },
+            403,
+          ),
+        };
+      }
+      if (principal.reason === "TOTP_CHECK_FAILED" || principal.reason === "STORAGE_ERROR") {
+        return {
+          ok: false,
+          response: c.json(
+            {
+              error: "temporarily_unavailable",
+              code: principal.reason,
+              error_description: "Unable to verify human session against storage.",
+            },
+            503,
+          ),
+        };
+      }
     }
+    const code =
+      principal.decision !== "ALLOW" && principal.reason ? principal.reason : "SESSION_INVALID";
     return {
       ok: false,
       response: c.json(
-        { error: "access_denied", error_description: "Human session is invalid." },
+        {
+          error: "access_denied",
+          code,
+          error_description:
+            code === "TOTP_REQUIRED"
+              ? "Two-factor TOTP verification is required for this session."
+              : "Human session is invalid.",
+        },
         401,
       ),
     };
@@ -2544,6 +2682,14 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
 
   // Human approval for RFC 8628 Device Flow (authenticated by human bearer or cookie+CSRF)
   app.post("/oauth/mcp/device/approve", async (c) => {
+    const approveLimited = await checkIpRateLimit(
+      c,
+      "devapprove",
+      DEVICE_APPROVE_RATE_LIMIT_PER_MIN,
+      "Device approval rate limit exceeded.",
+    );
+    if (approveLimited) return approveLimited;
+
     const requestLogId = c.get("requestId");
     if (!hasValidHumanCredentialHeader(c)) {
       return c.json(
@@ -2664,6 +2810,28 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       );
     }
 
+    const targetRoomId = grant.target_room_id;
+    if (targetRoomId !== null) {
+      if (!oneClickEnabled) {
+        return c.json(
+          {
+            error: "access_denied",
+            code: "FEATURE_DISABLED",
+            error_description: "Room-bound device authorization is disabled.",
+          },
+          403,
+        );
+      }
+      const roomAccess = await verifyHumanTargetRoomAccess(
+        c,
+        orgStub,
+        orgId,
+        humanUserId,
+        targetRoomId,
+      );
+      if (!roomAccess.ok) return roomAccess.response;
+    }
+
     if (decision === "deny") {
       const denied = await c.env.DB.prepare(
         `UPDATE mcp_oauth_grants SET status = 'denied' WHERE id = ? AND status = 'pending'`,
@@ -2674,19 +2842,9 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       return c.json({ ok: true, status: "denied" });
     }
 
-    if (grant.target_room_id !== null && !oneClickEnabled) {
-      return c.json(
-        {
-          error: "access_denied",
-          code: "FEATURE_DISABLED",
-          error_description: "Room-bound device authorization is disabled.",
-        },
-        403,
-      );
-    }
     if (
-      (grant.target_room_id !== null && requestedRoomId !== grant.target_room_id) ||
-      (oneClickEnabled && grant.target_room_id === null && requestedRoomId !== null)
+      (targetRoomId !== null && requestedRoomId !== targetRoomId) ||
+      (oneClickEnabled && targetRoomId === null && requestedRoomId !== null)
     ) {
       return c.json(
         {
@@ -2697,7 +2855,6 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
         400,
       );
     }
-    const targetRoomId = grant.target_room_id;
 
     if (await checkOrgAbuseLocked(c.env.DB, orgId)) {
       return c.json(
@@ -2737,17 +2894,6 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
     if (!original) return c.json({ error: "invalid_grant" }, 400);
     const selectedScopes = selectConsentScopes(rec, original);
     if (!selectedScopes.length) return invalidScope(c);
-
-    if (targetRoomId) {
-      const roomAccess = await verifyHumanTargetRoomAccess(
-        c,
-        orgStub,
-        orgId,
-        humanUserId,
-        targetRoomId,
-      );
-      if (!roomAccess.ok) return roomAccess.response;
-    }
 
     const provState: ProvisioningState = {
       resolvedEmployeeId: employeeId,
@@ -2935,35 +3081,12 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const results = await c.env.DB.batch(statements);
       revokedAny = results.some((r) => (r.meta.changes ?? 0) > 0);
     } else {
-      const statements: D1PreparedStatement[] = [
+      const results = await c.env.DB.batch([
         c.env.DB.prepare(
           `UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
         ).bind(nowIso, row.id),
-      ];
-      if (grantId) {
-        statements.push(
-          c.env.DB.prepare(
-            `UPDATE gateway_tokens
-             SET revoked_at = ?
-             WHERE org_id = ?
-               AND actor_type = ?
-               AND actor_id = ?
-               AND COALESCE(client_id, '') = COALESCE(?, '')
-               AND token_kind IN ('oauth_access', 'oauth_refresh')
-               AND name IN (?, ?)
-               AND revoked_at IS NULL`,
-          ).bind(
-            nowIso,
-            row.org_id,
-            row.actor_type,
-            row.actor_id,
-            row.client_id,
-            oauthTokenName("access", grantId),
-            oauthTokenName("refresh", grantId),
-          ),
-        );
-      }
-      const results = await c.env.DB.batch(statements);
+        revokeGrantTokenFamilyStatement(c.env, row, nowIso),
+      ]);
       revokedAny = results.some((r) => (r.meta.changes ?? 0) > 0);
     }
 
@@ -3383,7 +3506,7 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
       const accessExp = new Date(rotatedAt.getTime() + ACCESS_TOKEN_TTL_SEC * 1000).toISOString();
       const refreshExp = new Date(rotatedAt.getTime() + REFRESH_TOKEN_TTL_SEC * 1000).toISOString();
       const scopesJson = JSON.stringify(scopes);
-      const clientIdVal = row.client_id ?? "unknown";
+      const clientIdVal = row.client_id ?? null;
       const accessName = oauthTokenName("access", refreshGrantId);
       const refreshName = oauthTokenName("refresh", refreshGrantId);
 
@@ -3393,7 +3516,10 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
              (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
               scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
            SELECT ?, ?, ?, ?, 'oauth_access', ?, ?, ?, ?, ?, ?, ?, ?
-           WHERE EXISTS (SELECT 1 FROM gateway_tokens WHERE id = ? AND revoked_at IS NULL)`,
+           WHERE EXISTS (
+             SELECT 1 FROM gateway_tokens
+             WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+           )`,
         ).bind(
           accessId,
           row.org_id,
@@ -3408,13 +3534,17 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           createdAt,
           row.created_by_user_id,
           row.id,
+          createdAt,
         ),
         c.env.DB.prepare(
           `INSERT INTO gateway_tokens
              (id, org_id, actor_type, actor_id, token_kind, token_prefix, token_hash,
               scopes_json, client_id, name, expires_at, created_at, created_by_user_id)
            SELECT ?, ?, ?, ?, 'oauth_refresh', ?, ?, ?, ?, ?, ?, ?, ?
-           WHERE EXISTS (SELECT 1 FROM gateway_tokens WHERE id = ? AND revoked_at IS NULL)`,
+           WHERE EXISTS (
+             SELECT 1 FROM gateway_tokens
+             WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+           )`,
         ).bind(
           refreshId,
           row.org_id,
@@ -3429,12 +3559,21 @@ export function registerMcpOAuthRoutes(app: ApiApp): void {
           createdAt,
           row.created_by_user_id,
           row.id,
+          createdAt,
         ),
         c.env.DB.prepare(
-          `UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
-        ).bind(nowIso, row.id),
+          `UPDATE gateway_tokens
+           SET revoked_at = ?
+           WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+        ).bind(createdAt, row.id, createdAt),
       ]);
       if ((rotated[2]?.meta.changes ?? 0) !== 1) {
+        if (row.expires_at && row.expires_at <= createdAt) {
+          return c.json(
+            { error: "invalid_grant", error_description: "Refresh token is expired." },
+            400,
+          );
+        }
         await handleRefreshReuse();
         return c.json(
           { error: "invalid_grant", error_description: "Refresh token already rotated." },

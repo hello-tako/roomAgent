@@ -615,6 +615,13 @@ async function resolveMcpEmployee(
   if (isGatewayBearerToken(bearerCandidate)) {
     const gw = await resolveGatewayPrincipal(env, authorization);
     if (gw.decision !== "ALLOW" || gw.actorType !== "employee") {
+      if (gw.decision === "ALLOW" && gw.actorType === "human") {
+        return {
+          state: "forbidden",
+          code: "EMPLOYEE_TOKEN_REQUIRED",
+          message: "MCP requires an employee credential.",
+        };
+      }
       if (
         gw.decision !== "ALLOW" &&
         (gw.reason === "SUSPENDED_AGENT_DENY" ||
@@ -688,6 +695,13 @@ async function resolveMcpEmployee(
     scope: "",
   });
   if (verified.decision !== "ALLOW" || !verified.sessionId) {
+    if (verified.reason === "SUSPENDED_AGENT_DENY" || verified.reason === "NO_SCOPE") {
+      return {
+        state: "forbidden",
+        code: verified.reason,
+        message: "Agent session is not permitted.",
+      };
+    }
     return { state: "invalid" };
   }
 
@@ -4261,7 +4275,9 @@ export function registerMcpRoutes(
           401,
           auth.state === "invalid" && auth.code ? { code: auth.code } : undefined,
         );
-        res.headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+        if (isV7GatewayEnabled(c.env)) {
+          res.headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+        }
         return res;
       }
       const actor = auth.employee;
@@ -4438,6 +4454,9 @@ export function registerMcpRoutes(
         !c.req.header("x-employee-id") ||
         isGatewayBearerToken(rawBearer) ||
         isDpopTaskTokenAuthorization(rawAuth);
+      if (auth.state === "forbidden") {
+        return jsonRpcError(rpcId, -32003, auth.message, 403, { code: auth.code });
+      }
       if (auth.state === "invalid" && isV7GatewayEnabled(c.env) && isOAuthOrGatewayChallenge) {
         const res = jsonRpcError(
           rpcId,

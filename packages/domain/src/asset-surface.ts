@@ -169,12 +169,11 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       if (surface === "landing" && /^\/(?:vi\/|ja\/)?404\/?$/.test(url.pathname)) status = 404;
       const isHtmlContent =
         headers.get("content-type")?.toLowerCase().includes("text/html") ?? false;
-      if (surface !== "landing") {
-        const isHashedAsset = status === 200 && /^\/assets\//.test(url.pathname) && !isHtmlContent;
-        headers.set(
-          "cache-control",
-          isHashedAsset ? "public, max-age=31536000, immutable" : "private, no-store",
-        );
+      const isHashedAsset = status === 200 && /^\/assets\//.test(url.pathname) && !isHtmlContent;
+      if (isHashedAsset) {
+        headers.set("cache-control", "public, max-age=31536000, immutable");
+      } else if (surface !== "landing") {
+        headers.set("cache-control", "private, no-store");
       }
       const allowConsoleOfflineHtml =
         surface === "console" && status === 200 && url.pathname === "/offline.html";
