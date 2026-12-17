@@ -80,6 +80,8 @@ export interface BillingV2Summary {
   invoices: BillingV2Invoice[];
   extended_plans: BillingV2ExtendedPlan[];
   latest_invoice?: BillingV2Invoice | null;
+  checkout_url?: string | null;
+  status?: string;
 }
 
 export type RbacRole = "owner" | "admin" | "member" | "guest" | "billing";
@@ -270,36 +272,55 @@ export async function getUsageMeters(orgId: string): Promise<UsageMeterSnapshot>
   };
 }
 
+function normalizeV2PlanCode(raw: unknown): BillingV2PlanCode {
+  if (typeof raw !== "string") return "free";
+  const value = raw.trim().toLowerCase();
+  if (value === "business" || value.startsWith("business_")) return "business";
+  if (value === "enterprise" || value.startsWith("enterprise_")) return "enterprise";
+  if (value === "team" || value.startsWith("team_")) return "team";
+  if (value === "pro" || value.startsWith("pro_")) return "pro";
+  return "free";
+}
+
+function normalizeV2Status(raw: unknown): BillingV2Status {
+  if (raw === "canceled") return "cancelled";
+  if (
+    raw === "trialing" ||
+    raw === "active" ||
+    raw === "past_due" ||
+    raw === "dunning" ||
+    raw === "cancelled" ||
+    raw === "refunded"
+  ) {
+    return raw;
+  }
+  return "free";
+}
+
 function normalizeSubscription(
   orgId: string,
   raw: Record<string, unknown> | undefined,
 ): BillingV2Subscription {
   const r = raw ?? {};
+  const intervalRaw = r.billing_interval ?? r.interval;
+  const planRaw = r.plan_tier ?? r.tier ?? r.plan_code ?? r.code;
+  const seatsRaw = r.seat_quantity ?? r.seats;
   return {
     org_id: typeof r.org_id === "string" ? r.org_id : orgId,
     dodo_subscription_id:
       typeof r.dodo_subscription_id === "string" ? r.dodo_subscription_id : null,
-    plan_code:
-      r.plan_code === "pro" ||
-      r.plan_code === "team" ||
-      r.plan_code === "business" ||
-      r.plan_code === "enterprise"
-        ? r.plan_code
-        : "free",
-    billing_interval: r.billing_interval === "yearly" ? "yearly" : "monthly",
-    seat_quantity: Math.max(1, asNumber(r.seat_quantity, 1)),
-    status:
-      r.status === "trialing" ||
-      r.status === "active" ||
-      r.status === "past_due" ||
-      r.status === "dunning" ||
-      r.status === "cancelled" ||
-      r.status === "refunded"
-        ? r.status
-        : "free",
+    plan_code: normalizeV2PlanCode(planRaw),
+    billing_interval: intervalRaw === "yearly" || intervalRaw === "year" ? "yearly" : "monthly",
+    seat_quantity: Math.max(1, asNumber(seatsRaw, 1)),
+    status: normalizeV2Status(r.status),
     trial_started_at: typeof r.trial_started_at === "string" ? r.trial_started_at : null,
     trial_ends_at: typeof r.trial_ends_at === "string" ? r.trial_ends_at : null,
-    paid_started_at: typeof r.paid_started_at === "string" ? r.paid_started_at : null,
+    paid_started_at:
+      typeof r.paid_started_at === "string"
+        ? r.paid_started_at
+        : typeof r.first_paid_at === "string"
+          ? r.first_paid_at
+          : null,
     refundable_until: typeof r.refundable_until === "string" ? r.refundable_until : null,
     current_period_start:
       typeof r.current_period_start === "string" ? r.current_period_start : null,
@@ -359,13 +380,35 @@ function extractExtendedPlans(res: Record<string, unknown>): BillingV2ExtendedPl
 }
 
 export async function getBillingV2Summary(orgId: string): Promise<BillingV2Summary> {
-  const res = await requestJson<Record<string, unknown>>(orgPath(orgId, "/billing/v2"));
+  const res = await requestJson<Record<string, unknown>>(orgPath(orgId, "/billing"));
+  const subRaw =
+    res.subscription && typeof res.subscription === "object"
+      ? (res.subscription as Record<string, unknown>)
+      : res.plan && typeof res.plan === "object"
+        ? (res.plan as Record<string, unknown>)
+        : undefined;
+  let invoices: BillingV2Invoice[] = Array.isArray(res.invoices)
+    ? (res.invoices as BillingV2Invoice[])
+    : [];
+  if (!Array.isArray(res.invoices)) {
+    const invSummary =
+      res.invoices_summary && typeof res.invoices_summary === "object"
+        ? (res.invoices_summary as Record<string, unknown>)
+        : null;
+    if (asNumber(invSummary?.count, 0) > 0) {
+      try {
+        const invRes = await requestJson<{ invoices?: BillingV2Invoice[] }>(
+          orgPath(orgId, "/billing/invoices"),
+        );
+        if (Array.isArray(invRes.invoices)) invoices = invRes.invoices;
+      } catch {
+        invoices = [];
+      }
+    }
+  }
   return {
-    subscription: normalizeSubscription(
-      orgId,
-      res.subscription as Record<string, unknown> | undefined,
-    ),
-    invoices: Array.isArray(res.invoices) ? (res.invoices as BillingV2Invoice[]) : [],
+    subscription: normalizeSubscription(orgId, subRaw),
+    invoices,
     extended_plans: extractExtendedPlans(res),
   };
 }
@@ -381,24 +424,29 @@ export async function startBillingV2Trial(
   const planCode = input.plan_code === "free" ? "pro" : input.plan_code;
   const seatQuantity = planCode === "pro" ? 1 : Math.max(1, input.seat_quantity);
   const res = await requestJson<{
+    status?: string;
+    checkout_url?: string | null;
     subscription?: Record<string, unknown>;
     invoices?: BillingV2Invoice[];
     invoice?: BillingV2Invoice | null;
     extended_plans?: BillingV2ExtendedPlan[];
-  }>(orgPath(orgId, "/billing/v2/trial"), {
+  }>(orgPath(orgId, "/billing/checkout"), {
     method: "POST",
     body: {
       plan_code: planCode,
-      billing_interval: input.billing_interval,
-      seat_quantity: seatQuantity,
+      interval: input.billing_interval,
+      seats: seatQuantity,
     },
     idempotencyKey: makeIdempotencyKey("w7trial"),
+    idempotencyHeader: "idempotency-key",
   });
   return {
     subscription: normalizeSubscription(orgId, res.subscription),
     invoices: Array.isArray(res.invoices) ? res.invoices : res.invoice ? [res.invoice] : [],
     extended_plans: Array.isArray(res.extended_plans) ? res.extended_plans : [],
     latest_invoice: res.invoice ?? null,
+    checkout_url: typeof res.checkout_url === "string" ? res.checkout_url : null,
+    status: typeof res.status === "string" ? res.status : undefined,
   };
 }
 
@@ -414,25 +462,28 @@ export async function changeBillingV2Plan(
   const seatQuantity =
     input.plan_code === "free" || input.plan_code === "pro" ? 1 : Math.max(1, input.seat_quantity);
   const res = await requestJson<{
+    status?: string;
     subscription?: Record<string, unknown>;
     invoices?: BillingV2Invoice[];
     invoice?: BillingV2Invoice | null;
     extended_plans?: BillingV2ExtendedPlan[];
-  }>(orgPath(orgId, "/billing/v2/subscription"), {
+  }>(orgPath(orgId, "/billing/change-plan"), {
     method: "POST",
     body: {
       plan_code: input.plan_code,
-      billing_interval: input.billing_interval,
-      seat_quantity: seatQuantity,
+      interval: input.billing_interval,
+      seats: seatQuantity,
       action: input.action ?? "change_plan",
     },
     idempotencyKey: makeIdempotencyKey("w7plan"),
+    idempotencyHeader: "idempotency-key",
   });
   return {
     subscription: normalizeSubscription(orgId, res.subscription),
     invoices: Array.isArray(res.invoices) ? res.invoices : res.invoice ? [res.invoice] : [],
     extended_plans: Array.isArray(res.extended_plans) ? res.extended_plans : [],
     latest_invoice: res.invoice ?? null,
+    status: typeof res.status === "string" ? res.status : undefined,
   };
 }
 
@@ -441,11 +492,12 @@ export async function cancelBillingV2(
   cancelAtPeriodEnd = true,
 ): Promise<BillingV2Subscription> {
   const res = await requestJson<{ subscription?: Record<string, unknown> }>(
-    orgPath(orgId, "/billing/v2/cancel"),
+    orgPath(orgId, "/billing/cancel"),
     {
       method: "POST",
       body: { cancel_at_period_end: cancelAtPeriodEnd },
       idempotencyKey: makeIdempotencyKey("w7cancel"),
+      idempotencyHeader: "idempotency-key",
     },
   );
   return normalizeSubscription(orgId, res.subscription);
@@ -458,10 +510,11 @@ export async function refundBillingV2(
   const res = await requestJson<{
     subscription?: Record<string, unknown>;
     invoice?: BillingV2Invoice | null;
-  }>(orgPath(orgId, "/billing/v2/refund"), {
+  }>(orgPath(orgId, "/billing/refund"), {
     method: "POST",
     body: input,
     idempotencyKey: makeIdempotencyKey("w7refund"),
+    idempotencyHeader: "idempotency-key",
   });
   return {
     subscription: normalizeSubscription(orgId, res.subscription),

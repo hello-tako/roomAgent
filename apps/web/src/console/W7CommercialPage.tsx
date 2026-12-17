@@ -11,53 +11,41 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState, type ComponentType, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
+import { ConfirmDialog, type ConfirmDialogTone } from "../../../../packages/ui/src/ConfirmDialog";
+import type { UnifiedBillingSummary } from "../api/billing";
 import { errorText } from "../api/kumiro";
 import {
   acceptOwnershipTransfer,
   addOrgGroupMember,
-  assignRbacRole,
   attributeReferralCode,
-  cancelBillingV2,
   cancelOwnershipTransfer,
-  changeBillingV2Plan,
   createAuditExport,
   createOrgGroup,
   createReferralCode,
   DATA_RESIDENCY_REGIONS,
   deleteAuditExport,
-  getBillingV2Summary,
   getDataResidency,
   getSsoConfig,
   getTeamV2Snapshot,
-  getUsageMeters,
   initiateOwnershipTransfer,
   isW7FeatureDisabledError,
   issueScimToken,
   listAuditExports,
   listReferrals,
   listScimTokens,
-  RBAC_ROLES,
-  refundBillingV2,
   removeGroupMember,
   revokeScimToken,
   runAuditExport,
   saveSsoConfig,
-  startBillingV2Trial,
   submitEnterpriseContactSales,
   updateAuditExport,
-  USAGE_METRIC_KEYS,
   updateDataResidency,
   type AuditExportCadence,
   type AuditExportFormat,
-  type BillingV2Interval,
-  type BillingV2PlanCode,
-  type BillingV2Status,
-  type BillingV2Summary,
   type DataResidencyRecord,
   type DataResidencyRegion,
   type OrgGroupRecord,
   type OwnershipTransferRecord,
-  type RbacRole,
   type ReferralAttributionRecord,
   type ReferralCodeRecord,
   type RoleBindingRecord,
@@ -65,15 +53,12 @@ import {
   type ScimTokenRecord,
   type SsoConfigRecord,
   type SsoProtocol,
-  type UsageMeterSnapshot,
-  type UsageMetricKey,
 } from "../api/w7";
 import {
   isW7BillingV2Enabled,
   isW7EnterpriseEnabled,
   isW7ReferralsEnabled,
   isW7TeamRbacV2Enabled,
-  PRICING_NUMBERS,
 } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import {
@@ -82,31 +67,14 @@ import {
   MerkleAuditIcon,
   ZeroTrustHitlIcon,
 } from "../shared/kumiro-icons";
-import { ConfirmDialog, type ConfirmDialogTone } from "../../../../packages/ui/src/ConfirmDialog";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
+import { billingStatusTone } from "./billing/BillingStatusBanner";
+import { UnifiedBillingPage } from "./billing/UnifiedBillingPage";
 import { useConsole } from "./ConsoleLayout";
 
+export { billingStatusTone };
+
 type CommercialTab = "billing" | "rbac" | "enterprise" | "referrals";
-
-const METER_LABELS: Record<UsageMetricKey, string> = {
-  agent_messages: "Agent messages",
-  tasks_completed: "Tasks completed",
-  runner_minutes: "Runner minutes",
-  storage_bytes: "Storage",
-  packs_installed: "Packs installed",
-  integrations_active: "Active integrations",
-};
-
-function formatMeterValue(key: UsageMetricKey, val: number): string {
-  if (key === "storage_bytes") {
-    if (val >= 1024 * 1024 * 1024) return `${(val / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-    if (val >= 1024 * 1024) return `${(val / (1024 * 1024)).toFixed(1)} MB`;
-    if (val >= 1024) return `${(val / 1024).toFixed(1)} KB`;
-    return `${val} B`;
-  }
-  if (key === "runner_minutes") return `${val.toLocaleString("en-US")} min`;
-  return val.toLocaleString("en-US");
-}
 
 interface PendingConfirmAction {
   title: string;
@@ -115,56 +83,6 @@ interface PendingConfirmAction {
   tone?: ConfirmDialogTone;
   requireText?: string;
   run: () => Promise<void>;
-}
-
-const PLAN_TIER_RANK: Record<string, number> = {
-  free: 0,
-  pro: 1,
-  team: 2,
-  business: 3,
-  enterprise: 4,
-};
-
-export function billingStatusTone(
-  status: BillingV2Status | (string & {}),
-): "neutral" | "accent" | "warning" | "success" | "danger" {
-  switch (status.trim().toLowerCase()) {
-    case "active":
-    case "paid":
-      return "success";
-    case "trialing":
-    case "on_trial":
-      return "accent";
-    case "grace":
-    case "grace_period":
-    case "canceling":
-    case "cancelling":
-    case "pending_cancel":
-    case "dunning":
-    case "paused":
-      return "warning";
-    case "past_due":
-    case "unpaid":
-    case "canceled":
-    case "cancelled":
-    case "expired":
-    case "failed":
-    case "error":
-    case "payment_failed":
-    case "locked":
-    case "suspended":
-    case "refunded":
-    case "revoked":
-    case "removed":
-    case "deleted":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
-
-function formatCentsUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)} USD`;
 }
 
 function initialTabFromFlags(requested: string | null): CommercialTab {
@@ -184,12 +102,11 @@ function initialTabFromFlags(requested: string | null): CommercialTab {
 }
 
 export function W7CommercialPage() {
-  const { orgId, rooms } = useConsole();
+  const { orgId } = useConsole();
   const { t } = useI18n();
   const { pushToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const billingFlag = isW7BillingV2Enabled();
   const rbacFlag = isW7TeamRbacV2Enabled();
   const enterpriseFlag = isW7EnterpriseEnabled();
   const referralsFlag = isW7ReferralsEnabled();
@@ -198,17 +115,9 @@ export function W7CommercialPage() {
     initialTabFromFlags(searchParams.get("tab")),
   );
 
-  // Billing & Usage state
-  const [billingLoading, setBillingLoading] = useState(false);
-  const [billingDisabled, setBillingDisabled] = useState(false);
-  const [meteringDisabled, setMeteringDisabled] = useState(false);
-  const [billingV2Disabled, setBillingV2Disabled] = useState(false);
-  const [usage, setUsage] = useState<UsageMeterSnapshot | null>(null);
-  const [billing, setBilling] = useState<BillingV2Summary | null>(null);
-  const [selectedPlan, setSelectedPlan] = useState<BillingV2PlanCode>("pro");
-  const [selectedInterval, setSelectedInterval] = useState<BillingV2Interval>("monthly");
-  const [seatQuantity, setSeatQuantity] = useState("2");
-  const [billingBusy, setBillingBusy] = useState(false);
+  // Unified billing header summary & refresh trigger
+  const [billingSummary, setBillingSummary] = useState<UnifiedBillingSummary | null>(null);
+  const [billingRefreshKey, setBillingRefreshKey] = useState(0);
 
   // Team & RBAC state
   const [rbacLoading, setRbacLoading] = useState(false);
@@ -216,9 +125,6 @@ export function W7CommercialPage() {
   const [bindings, setBindings] = useState<RoleBindingRecord[]>([]);
   const [groups, setGroups] = useState<OrgGroupRecord[]>([]);
   const [transfers, setTransfers] = useState<OwnershipTransferRecord[]>([]);
-  const [rbacUserId, setRbacUserId] = useState("");
-  const [rbacRole, setRbacRole] = useState<RbacRole>("member");
-  const [rbacRoomScope, setRbacRoomScope] = useState("");
   const [groupName, setGroupName] = useState("");
   const [groupDesc, setGroupDesc] = useState("");
   const [groupMemberInputs, setGroupMemberInputs] = useState<Record<string, string>>({});
@@ -235,7 +141,6 @@ export function W7CommercialPage() {
   const [ssoProtocol, setSsoProtocol] = useState<SsoProtocol>("oidc");
   const [ssoIssuer, setSsoIssuer] = useState("");
   const [ssoDomains, setSsoDomains] = useState("");
-  const [ssoEnabled, setSsoEnabled] = useState(false);
   const [scimTokens, setScimTokens] = useState<ScimTokenRecord[]>([]);
   const [scimName, setScimName] = useState("");
   const [issuedScimToken, setIssuedScimToken] = useState<string | null>(null);
@@ -273,54 +178,6 @@ export function W7CommercialPage() {
     setActiveTab(tab);
     setSearchParams({ tab }, { replace: true });
   };
-
-  const loadBillingTab = useCallback(async () => {
-    if (!orgId || !billingFlag) {
-      setBillingDisabled(!billingFlag);
-      setMeteringDisabled(!billingFlag);
-      setBillingV2Disabled(!billingFlag);
-      return;
-    }
-    setBillingLoading(true);
-    setBillingDisabled(false);
-    setMeteringDisabled(false);
-    setBillingV2Disabled(false);
-    try {
-      const [usageRes, billRes] = await Promise.allSettled([
-        getUsageMeters(orgId),
-        getBillingV2Summary(orgId),
-      ]);
-      const usageOff = usageRes.status === "rejected" && isW7FeatureDisabledError(usageRes.reason);
-      const billOff = billRes.status === "rejected" && isW7FeatureDisabledError(billRes.reason);
-      setMeteringDisabled(usageOff);
-      setBillingV2Disabled(billOff);
-      if (usageOff && billOff) {
-        setBillingDisabled(true);
-        setUsage(null);
-        setBilling(null);
-        return;
-      }
-      if (usageRes.status === "fulfilled") {
-        setUsage(usageRes.value);
-      } else if (usageOff) {
-        setUsage(null);
-      } else {
-        pushToast({ tone: "error", title: errorText(usageRes.reason, "Failed to load usage") });
-      }
-      if (billRes.status === "fulfilled") {
-        setBilling(billRes.value);
-        setSelectedPlan(billRes.value.subscription.plan_code);
-        setSelectedInterval(billRes.value.subscription.billing_interval);
-        setSeatQuantity(String(billRes.value.subscription.seat_quantity));
-      } else if (billOff) {
-        setBilling(null);
-      } else {
-        pushToast({ tone: "error", title: errorText(billRes.reason, "Failed to load billing") });
-      }
-    } finally {
-      setBillingLoading(false);
-    }
-  }, [billingFlag, orgId, pushToast]);
 
   const loadRbacTab = useCallback(
     async (opts?: { background?: boolean }) => {
@@ -381,7 +238,6 @@ export function W7CommercialPage() {
         setSsoProtocol(cfg.protocol);
         setSsoIssuer(cfg.issuer);
         setSsoDomains(cfg.domain_allowlist.join(", "));
-        setSsoEnabled(cfg.enabled);
       } else if (ssoRes.status === "rejected" && !isW7FeatureDisabledError(ssoRes.reason)) {
         pushToast({ tone: "error", title: errorText(ssoRes.reason, "Failed to load SSO config") });
       }
@@ -441,167 +297,12 @@ export function W7CommercialPage() {
   }, [orgId, pushToast, referralsFlag]);
 
   useEffect(() => {
-    if (activeTab === "billing") void loadBillingTab();
-    else if (activeTab === "rbac") void loadRbacTab();
+    if (activeTab === "rbac") void loadRbacTab();
     else if (activeTab === "enterprise") void loadEnterpriseTab();
     else if (activeTab === "referrals") void loadReferralsTab();
-  }, [activeTab, loadBillingTab, loadEnterpriseTab, loadRbacTab, loadReferralsTab]);
-
-  // Billing handlers
-  const parsedSeats = Math.min(1000, Math.max(1, Number.parseInt(seatQuantity, 10) || 1));
-
-  const handleStartTrial = async () => {
-    if (!orgId) return;
-    setBillingBusy(true);
-    try {
-      const next = await startBillingV2Trial(orgId, {
-        plan_code: selectedPlan === "free" ? "pro" : selectedPlan,
-        billing_interval: selectedInterval,
-        seat_quantity: parsedSeats,
-      });
-      setBilling((prev) => ({
-        ...next,
-        invoices: next.latest_invoice
-          ? [next.latest_invoice, ...(prev?.invoices ?? [])]
-          : next.invoices.length > 0
-            ? next.invoices
-            : (prev?.invoices ?? []),
-        extended_plans:
-          next.extended_plans.length > 0 ? next.extended_plans : (prev?.extended_plans ?? []),
-      }));
-      pushToast({ tone: "success", title: "14-day trial started" });
-    } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Failed to start trial") });
-    } finally {
-      setBillingBusy(false);
-    }
-  };
-
-  const handleChangePlan = async () => {
-    if (!orgId) return;
-    setBillingBusy(true);
-    try {
-      const currentStatus = billing?.subscription.status ?? "free";
-      const action: "activate" | "change_plan" =
-        currentStatus === "active" || currentStatus === "dunning" || currentStatus === "past_due"
-          ? "change_plan"
-          : "activate";
-      const next = await changeBillingV2Plan(orgId, {
-        plan_code: selectedPlan,
-        billing_interval: selectedInterval,
-        seat_quantity: parsedSeats,
-        action,
-      });
-      setBilling((prev) => ({
-        ...next,
-        invoices: next.latest_invoice
-          ? [next.latest_invoice, ...(prev?.invoices ?? [])]
-          : next.invoices.length > 0
-            ? next.invoices
-            : (prev?.invoices ?? []),
-        extended_plans:
-          next.extended_plans.length > 0 ? next.extended_plans : (prev?.extended_plans ?? []),
-      }));
-      pushToast({ tone: "success", title: "Subscription updated" });
-    } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Failed to update subscription") });
-    } finally {
-      setBillingBusy(false);
-    }
-  };
-
-  const requestChangePlanConfirm = (e: FormEvent) => {
-    e.preventDefault();
-    if (!orgId || billingBusy) return;
-    const currentPlan = billing?.subscription.plan_code ?? "free";
-    const currentInterval = billing?.subscription.billing_interval ?? "monthly";
-    const currentSeats = billing?.subscription.seat_quantity ?? 1;
-    const isDowngrade = (PLAN_TIER_RANK[selectedPlan] ?? 2) < (PLAN_TIER_RANK[currentPlan] ?? 0);
-    const isSeatDecrease = parsedSeats < currentSeats;
-    const isSeatChange = parsedSeats !== currentSeats;
-    setPendingConfirm({
-      tone: isDowngrade || isSeatDecrease ? "warning" : "default",
-      title: isDowngrade
-        ? "Downgrade subscription plan?"
-        : isSeatChange
-          ? "Confirm plan and seat change?"
-          : "Confirm subscription update?",
-      description: `Change subscription from ${currentPlan} (${currentInterval}, ${currentSeats} seat${currentSeats === 1 ? "" : "s"}) to ${selectedPlan} (${selectedInterval}, ${parsedSeats} seat${parsedSeats === 1 ? "" : "s"}). Billing changes apply via Dodo Payments.`,
-      confirmLabel: isDowngrade ? "Confirm downgrade" : "Confirm update",
-      run: handleChangePlan,
-    });
-  };
-
-  const handleCancelBilling = async () => {
-    if (!orgId) return;
-    setBillingBusy(true);
-    try {
-      const sub = await cancelBillingV2(orgId, true);
-      setBilling((prev) => (prev ? { ...prev, subscription: sub } : prev));
-      pushToast({ tone: "info", title: "Cancellation scheduled" });
-    } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Failed to cancel subscription") });
-    } finally {
-      setBillingBusy(false);
-    }
-  };
-
-  const handleRefundBilling = async () => {
-    if (!orgId) return;
-    setBillingBusy(true);
-    try {
-      const res = await refundBillingV2(orgId, { reason: "14_day_guarantee" });
-      setBilling((prev) =>
-        prev
-          ? {
-              ...prev,
-              subscription: res.subscription,
-              invoices: res.invoice
-                ? prev.invoices.map((inv) => (inv.id === res.invoice!.id ? res.invoice! : inv))
-                : prev.invoices,
-            }
-          : prev,
-      );
-      pushToast({ tone: "success", title: "100% 14-day refund processed" });
-    } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Refund request failed") });
-    } finally {
-      setBillingBusy(false);
-    }
-  };
+  }, [activeTab, loadEnterpriseTab, loadRbacTab, loadReferralsTab]);
 
   // RBAC handlers
-  const handleAssignRole = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!orgId || !rbacUserId.trim()) return;
-    setRbacBusy(true);
-    try {
-      const scope =
-        rbacRole === "guest"
-          ? rbacRoomScope
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-      const created = await assignRbacRole(orgId, {
-        user_id: rbacUserId.trim(),
-        role: rbacRole,
-        room_scope: scope,
-      });
-      setBindings((prev) => [
-        created,
-        ...prev.filter((b) => b.user_id !== created.user_id && b.id !== created.id),
-      ]);
-      setRbacUserId("");
-      setRbacRoomScope("");
-      pushToast({ tone: "success", title: `Assigned ${created.role} role` });
-    } catch (err) {
-      pushToast({ tone: "error", title: errorText(err, "Failed to assign role") });
-    } finally {
-      setRbacBusy(false);
-    }
-  };
-
   const handleCreateGroup = async (e: FormEvent) => {
     e.preventDefault();
     if (!orgId || !groupName.trim()) return;
@@ -741,13 +442,12 @@ export function W7CommercialPage() {
         protocol: ssoProtocol,
         issuer: ssoIssuer.trim(),
         domain_allowlist: domains,
-        enabled: ssoEnabled,
+        enabled: false,
       });
       setSsoProtocol(saved.protocol);
       setSsoIssuer(saved.issuer);
       setSsoDomains(saved.domain_allowlist.join(", "));
-      setSsoEnabled(saved.enabled);
-      pushToast({ tone: "success", title: "SSO configuration saved" });
+      pushToast({ tone: "success", title: "Draft SSO configuration saved" });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Failed to save SSO config") });
     } finally {
@@ -876,7 +576,7 @@ export function W7CommercialPage() {
       const updated = await updateDataResidency(orgId, residencyRegion);
       setResidency(updated);
       setResidencyRegion(updated.region);
-      pushToast({ tone: "success", title: "Data residency updated" });
+      pushToast({ tone: "info", title: "Data residency preference saved (not enforced)" });
     } catch (err) {
       pushToast({ tone: "error", title: errorText(err, "Failed to update data residency") });
     } finally {
@@ -955,7 +655,7 @@ export function W7CommercialPage() {
     icon: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
     enabled: boolean;
   }> = [
-    { id: "billing", label: t.w7.billingTab, icon: FinOpsBreakerIcon, enabled: billingFlag },
+    { id: "billing", label: t.w7.billingTab, icon: FinOpsBreakerIcon, enabled: true },
     { id: "rbac", label: t.w7.rbacTab, icon: ZeroTrustHitlIcon, enabled: rbacFlag },
     { id: "enterprise", label: t.w7.enterpriseTab, icon: MerkleAuditIcon, enabled: enterpriseFlag },
     { id: "referrals", label: t.w7.referralsTab, icon: Gift, enabled: referralsFlag },
@@ -973,7 +673,7 @@ export function W7CommercialPage() {
   const secondaryBtnCls =
     "inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[12px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-bg-elevated)] disabled:opacity-50";
 
-  const confirmBusy = billingBusy || rbacBusy || enterpriseBusy || referralBusy;
+  const confirmBusy = rbacBusy || enterpriseBusy || referralBusy;
 
   return (
     <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-6 p-4 sm:p-6">
@@ -992,9 +692,9 @@ export function W7CommercialPage() {
                 <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--k-accent)]">
                   Commercial &amp; Billing
                 </span>
-                {billing?.subscription && (
-                  <Badge tone={billingStatusTone(billing.subscription.status)}>
-                    {billing.subscription.plan_code} · {billing.subscription.status}
+                {billingSummary && (
+                  <Badge tone={billingStatusTone(billingSummary.status)}>
+                    {billingSummary.plan.tier} · {billingSummary.status}
                   </Badge>
                 )}
               </div>
@@ -1010,7 +710,7 @@ export function W7CommercialPage() {
           <button
             type="button"
             onClick={() => {
-              if (activeTab === "billing") void loadBillingTab();
+              if (activeTab === "billing") setBillingRefreshKey((k) => k + 1);
               else if (activeTab === "rbac") void loadRbacTab();
               else if (activeTab === "enterprise") void loadEnterpriseTab();
               else void loadReferralsTab();
@@ -1057,406 +757,12 @@ export function W7CommercialPage() {
       {/* TAB 1: BILLING & USAGE */}
       {activeTab === "billing" && (
         <div role="tabpanel" aria-label={t.w7.billingTab} className="space-y-6">
-          {billingLoading ? (
-            <SkeletonRows rows={4} />
-          ) : billingDisabled ? (
-            <div data-testid="w7-billing-gated" className={cardCls}>
-              <EmptyState
-                title="Billing V2 is disabled"
-                description="Billing is not enabled for this workspace."
-              />
-            </div>
-          ) : (
-            <>
-              {/* Usage Meters — Specular KPI Grid */}
-              {meteringDisabled ? (
-                <div data-testid="w7-metering-gated" className={cardCls}>
-                  <EmptyState
-                    title="Usage metering is disabled"
-                    description="Usage metering is not enabled for this workspace."
-                  />
-                </div>
-              ) : (
-                <section className={cardCls} aria-labelledby="w7-usage-heading">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <div
-                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                        aria-hidden="true"
-                      >
-                        <FinOpsBreakerIcon size={18} />
-                      </div>
-                      <div className="min-w-0">
-                        <h2
-                          id="w7-usage-heading"
-                          className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
-                        >
-                          Usage Meters
-                        </h2>
-                        <p className="text-[12.5px] text-[var(--k-text-muted)]">
-                          Active period:{" "}
-                          <span className="font-mono text-[var(--k-text-secondary)]">
-                            {usage?.period_ym || "current"}
-                          </span>
-                        </p>
-                      </div>
-                    </div>
-                    <Badge tone="neutral">
-                      {!usage || usage.overage_status === "disabled_off"
-                        ? "Overage Off"
-                        : usage.overage_status}
-                    </Badge>
-                  </div>
-
-                  {(!usage || usage.overage_status === "disabled_off") && (
-                    <div
-                      data-testid="w7-overage-notice"
-                      className="mt-4 flex items-start gap-2.5 rounded-[12px] border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] p-3 text-[12.5px] text-[var(--k-text-secondary)]"
-                    >
-                      <AlertTriangle
-                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--k-warning)]"
-                        aria-hidden="true"
-                      />
-                      <span className="min-w-0 break-words">{t.w7.overageOff}</span>
-                    </div>
-                  )}
-
-                  <div className="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
-                    {USAGE_METRIC_KEYS.map((metricKey) => {
-                      const used = usage?.meters[metricKey] ?? 0;
-                      const quota = usage?.quotas[metricKey] ?? null;
-                      const pct =
-                        typeof quota === "number" && quota > 0
-                          ? Math.min(100, Math.round((used / quota) * 100))
-                          : 0;
-                      const fillTone =
-                        pct >= 90
-                          ? "bg-[var(--k-danger)]"
-                          : pct >= 75
-                            ? "bg-[var(--k-warning)]"
-                            : "bg-[var(--k-accent)]";
-                      return (
-                        <div
-                          key={metricKey}
-                          data-testid={`w7-meter-${metricKey}`}
-                          className="group min-w-0 rounded-[14px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4 shadow-[var(--k-shadow-xs)] transition-all hover:border-[var(--k-accent-border)] hover:bg-[var(--k-surface)] hover:shadow-[var(--k-shadow-card)]"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--k-text-muted)]">
-                            <span className="truncate font-medium text-[var(--k-text-secondary)]">
-                              {METER_LABELS[metricKey]}
-                            </span>
-                            <span className="shrink-0 font-mono text-[11px] tabular-nums">
-                              {quota !== null && quota !== undefined
-                                ? `/ ${formatMeterValue(metricKey, quota)}`
-                                : "Unlimited"}
-                            </span>
-                          </div>
-                          <div className="mt-2 flex items-baseline justify-between gap-2">
-                            <div className="font-mono text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)] tabular-nums">
-                              {formatMeterValue(metricKey, used)}
-                            </div>
-                            {quota !== null && quota !== undefined && (
-                              <span className="font-mono text-[11px] font-medium text-[var(--k-text-muted)] tabular-nums">
-                                {pct}%
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full border border-[var(--k-border-subtle)] bg-[var(--k-surface)]">
-                            <div
-                              className={`h-full rounded-full transition-all ${fillTone}`}
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              {/* Dodo Billing V2 Status & Controls */}
-              {billingV2Disabled ? (
-                <div data-testid="w7-dodo-billing-gated" className={cardCls}>
-                  <EmptyState
-                    title="Dodo Billing V2 lifecycle is disabled"
-                    description="Subscription lifecycle management is not enabled for this workspace."
-                  />
-                </div>
-              ) : (
-                <>
-                  <section
-                    data-testid="w7-billing-status-card"
-                    className="min-w-0 overflow-hidden rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]"
-                    aria-labelledby="w7-dodo-heading"
-                  >
-                    {/* Specular Mesh Status Band */}
-                    <div className="k-mesh-bg border-b border-[var(--k-border)] p-4 sm:p-5">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h2
-                            id="w7-dodo-heading"
-                            className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
-                          >
-                            Dodo Billing Subscription
-                          </h2>
-                          <p className="mt-1 break-words text-[12.5px] text-[var(--k-text-secondary)]">
-                            Pro ${PRICING_NUMBERS.proMonthlyUsd}/mo or $
-                            {PRICING_NUMBERS.proYearlyUsd}
-                            /yr
-                            {" · "}Team ${PRICING_NUMBERS.teamMonthlyUsd}/seat/mo or $
-                            {PRICING_NUMBERS.teamYearlyUsd}/seat/yr · {PRICING_NUMBERS.trialDays}d
-                            trial · 100% {PRICING_NUMBERS.refundDays}d refund
-                          </p>
-                        </div>
-                        <Badge tone={billingStatusTone(billing?.subscription.status ?? "free")}>
-                          {billing?.subscription.status ?? "free"}
-                        </Badge>
-                      </div>
-
-                      <div className="mt-4 grid grid-cols-1 gap-3 text-[13px] sm:grid-cols-3">
-                        <div className="min-w-0 rounded-[12px] border border-[var(--k-border)] bg-[var(--k-surface)]/95 p-3.5 shadow-[var(--k-shadow-xs)]">
-                          <div className="text-[11.5px] font-medium text-[var(--k-text-muted)]">
-                            Current Plan
-                          </div>
-                          <div className="mt-1 font-semibold uppercase tracking-wide text-[var(--k-text)]">
-                            {billing?.subscription.plan_code ?? "free"} ·{" "}
-                            {billing?.subscription.billing_interval ?? "monthly"}
-                          </div>
-                        </div>
-                        <div className="min-w-0 rounded-[12px] border border-[var(--k-border)] bg-[var(--k-surface)]/95 p-3.5 shadow-[var(--k-shadow-xs)]">
-                          <div className="text-[11.5px] font-medium text-[var(--k-text-muted)]">
-                            Seats
-                          </div>
-                          <div className="mt-1 font-mono text-[16px] font-semibold text-[var(--k-text)] tabular-nums">
-                            {billing?.subscription.seat_quantity ?? 1}
-                          </div>
-                        </div>
-                        <div className="min-w-0 rounded-[12px] border border-[var(--k-border)] bg-[var(--k-surface)]/95 p-3.5 shadow-[var(--k-shadow-xs)]">
-                          <div className="text-[11.5px] font-medium text-[var(--k-text-muted)]">
-                            Trial / Refund Window
-                          </div>
-                          <div className="mt-1 truncate font-mono text-[12px] font-medium text-[var(--k-text)]">
-                            {billing?.subscription.status === "trialing" &&
-                            billing.subscription.trial_ends_at
-                              ? `Trial ends ${billing.subscription.trial_ends_at.slice(0, 10)}`
-                              : billing?.subscription.cancel_at_period_end
-                                ? "Cancels at period end"
-                                : billing?.subscription.refundable_until &&
-                                    billing.subscription.status !== "cancelled" &&
-                                    billing.subscription.status !== "refunded"
-                                  ? `Refundable until ${billing.subscription.refundable_until.slice(0, 10)}`
-                                  : "Standard"}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="p-4 sm:p-5">
-                      <form
-                        onSubmit={requestChangePlanConfirm}
-                        className="grid grid-cols-1 gap-3.5 sm:grid-cols-3"
-                      >
-                        <div className="min-w-0">
-                          <label htmlFor="w7-plan-select" className={labelCls}>
-                            Plan
-                          </label>
-                          <select
-                            id="w7-plan-select"
-                            value={selectedPlan}
-                            onChange={(e) => setSelectedPlan(e.target.value as BillingV2PlanCode)}
-                            className={inputCls}
-                          >
-                            <option value="free">Free ($0)</option>
-                            <option value="pro">
-                              Pro (${PRICING_NUMBERS.proMonthlyUsd}/mo · $
-                              {PRICING_NUMBERS.proYearlyUsd}
-                              /yr)
-                            </option>
-                            <option value="team">
-                              Team (${PRICING_NUMBERS.teamMonthlyUsd}/seat/mo · $
-                              {PRICING_NUMBERS.teamYearlyUsd}/seat/yr)
-                            </option>
-                            {(billing?.extended_plans ?? []).map((ext) => {
-                              const yearlyLabel =
-                                typeof ext.yearly_usd === "number" &&
-                                ext.yearly_usd > 0 &&
-                                ext.price_label &&
-                                !ext.price_label.includes("/yr") &&
-                                ext.price_label !== "Custom"
-                                  ? ` · $${Number.isInteger(ext.yearly_usd) ? ext.yearly_usd : ext.yearly_usd.toFixed(2)}/seat/yr`
-                                  : "";
-                              return (
-                                <option key={ext.code} value={ext.code}>
-                                  {ext.name}
-                                  {ext.price_label ? ` (${ext.price_label}${yearlyLabel})` : ""}
-                                </option>
-                              );
-                            })}
-                          </select>
-                        </div>
-
-                        <div className="min-w-0">
-                          <label htmlFor="w7-interval-select" className={labelCls}>
-                            Billing Interval
-                          </label>
-                          <select
-                            id="w7-interval-select"
-                            value={selectedInterval}
-                            onChange={(e) =>
-                              setSelectedInterval(e.target.value as BillingV2Interval)
-                            }
-                            className={inputCls}
-                          >
-                            <option value="monthly">Monthly</option>
-                            <option value="yearly">Yearly</option>
-                          </select>
-                        </div>
-
-                        <div className="min-w-0">
-                          <label htmlFor="w7-seats-input" className={labelCls}>
-                            Seats
-                          </label>
-                          <input
-                            id="w7-seats-input"
-                            type="number"
-                            min={1}
-                            max={1000}
-                            value={seatQuantity}
-                            onChange={(e) => setSeatQuantity(e.target.value)}
-                            className={inputCls}
-                          />
-                        </div>
-
-                        <div className="flex flex-wrap gap-2 pt-1 sm:col-span-3">
-                          <button
-                            type="submit"
-                            data-testid="w7-change-plan-btn"
-                            disabled={billingBusy}
-                            className={primaryBtnCls}
-                          >
-                            Update Plan / Seats
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="w7-start-trial-btn"
-                            disabled={billingBusy}
-                            onClick={() => void handleStartTrial()}
-                            className={secondaryBtnCls}
-                          >
-                            Start 14-day Trial
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="w7-cancel-btn"
-                            disabled={billingBusy}
-                            onClick={() =>
-                              setPendingConfirm({
-                                tone: "danger",
-                                title: "Cancel subscription?",
-                                description:
-                                  "Schedule your subscription to cancel at the end of the current billing period. Paid features will stop after renewal expires.",
-                                confirmLabel: "Cancel subscription",
-                                run: handleCancelBilling,
-                              })
-                            }
-                            className={secondaryBtnCls}
-                          >
-                            Cancel Subscription
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="w7-refund-btn"
-                            disabled={billingBusy}
-                            onClick={() =>
-                              setPendingConfirm({
-                                tone: "danger",
-                                requireText: "REFUND",
-                                title: "Request 14-day 100% refund?",
-                                description:
-                                  "Refund your eligible payment under the 14-day guarantee. Active paid subscription access will be reversed.",
-                                confirmLabel: "Confirm refund",
-                                run: handleRefundBilling,
-                              })
-                            }
-                            className={secondaryBtnCls}
-                          >
-                            Request 14d 100% Refund
-                          </button>
-                        </div>
-                      </form>
-                    </div>
-                  </section>
-
-                  {/* Invoices Table */}
-                  <section className={cardCls} aria-labelledby="w7-invoices-heading">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2
-                        id="w7-invoices-heading"
-                        className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
-                      >
-                        Invoices
-                      </h2>
-                      <Badge tone="neutral">{billing?.invoices.length ?? 0} total</Badge>
-                    </div>
-                    {!billing || billing.invoices.length === 0 ? (
-                      <p className="mt-3 text-[13px] text-[var(--k-text-muted)]">
-                        No billing v2 invoices recorded yet.
-                      </p>
-                    ) : (
-                      <div
-                        tabIndex={0}
-                        aria-label="Billing v2 invoices table"
-                        className="mt-3.5 w-full overflow-x-auto rounded-[12px] border border-[var(--k-border)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
-                      >
-                        <table
-                          data-testid="w7-invoices-table"
-                          className="w-full min-w-[540px] border-collapse text-left text-[13px]"
-                        >
-                          <thead>
-                            <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[11.5px] uppercase tracking-wider text-[var(--k-text-muted)]">
-                              <th className="px-3.5 py-2.5 font-semibold">Invoice</th>
-                              <th className="px-3.5 py-2.5 font-semibold">Plan</th>
-                              <th className="px-3.5 py-2.5 font-semibold">Seats</th>
-                              <th className="px-3.5 py-2.5 font-semibold">Amount</th>
-                              <th className="px-3.5 py-2.5 font-semibold">Status</th>
-                              <th className="px-3.5 py-2.5 font-semibold">Date</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[var(--k-border-subtle)] bg-[var(--k-surface)]">
-                            {billing.invoices.map((inv) => (
-                              <tr
-                                key={inv.id}
-                                className="text-[var(--k-text)] transition-colors hover:bg-[var(--k-bg-elevated)]/60"
-                              >
-                                <td className="px-3.5 py-2.5 font-mono text-[12px]">
-                                  {inv.dodo_invoice_id}
-                                </td>
-                                <td className="px-3.5 py-2.5">
-                                  {inv.plan_code} · {inv.billing_interval}
-                                </td>
-                                <td className="px-3.5 py-2.5 font-mono tabular-nums">
-                                  {inv.seat_quantity}
-                                </td>
-                                <td className="px-3.5 py-2.5 font-mono font-medium tabular-nums">
-                                  {formatCentsUsd(inv.amount_cents)}
-                                </td>
-                                <td className="px-3.5 py-2.5">
-                                  <Badge tone={billingStatusTone(inv.status)}>{inv.status}</Badge>
-                                </td>
-                                <td className="px-3.5 py-2.5 font-mono text-[12px] text-[var(--k-text-muted)] tabular-nums">
-                                  {inv.created_at.slice(0, 10)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </section>
-                </>
-              )}
-            </>
-          )}
+          <UnifiedBillingPage
+            embedded
+            orgId={orgId}
+            refreshKey={billingRefreshKey}
+            onSummaryLoaded={setBillingSummary}
+          />
         </div>
       )}
 
@@ -1474,12 +780,12 @@ export function W7CommercialPage() {
             </div>
           ) : (
             <>
-              {/* Row 1: 5-Role Member Bindings (Data First) + Compact Assign Role Rail */}
-              <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
-                <section
-                  className={`${cardCls} xl:col-span-8`}
-                  aria-labelledby="w7-rbac-roles-heading"
-                >
+              {/* Team member invitations slot (wired to TeamTab) */}
+              <div data-testid="team-tab-slot" data-org-id={orgId} className="min-w-0" />
+
+              {/* Row 1: 5-Role Member Bindings */}
+              <div className="grid grid-cols-1 items-start gap-5">
+                <section className={cardCls} aria-labelledby="w7-rbac-roles-heading">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-3">
                       <div
@@ -1551,71 +857,6 @@ export function W7CommercialPage() {
                     )}
                   </div>
                 </section>
-
-                <aside className={`${railCardCls} xl:col-span-4`} aria-label="Assign member role">
-                  <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
-                    Assign Role
-                  </h3>
-                  <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
-                    Bind a user to an org role or room-scoped guest grant.
-                  </p>
-                  <form onSubmit={(e) => void handleAssignRole(e)} className="mt-3.5 space-y-3">
-                    <div>
-                      <label htmlFor="w7-rbac-user-id" className={labelCls}>
-                        User ID
-                      </label>
-                      <input
-                        id="w7-rbac-user-id"
-                        type="text"
-                        required
-                        value={rbacUserId}
-                        onChange={(e) => setRbacUserId(e.target.value)}
-                        placeholder="usr_..."
-                        className={inputCls}
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="w7-rbac-role" className={labelCls}>
-                        Role
-                      </label>
-                      <select
-                        id="w7-rbac-role"
-                        value={rbacRole}
-                        onChange={(e) => setRbacRole(e.target.value as RbacRole)}
-                        className={inputCls}
-                      >
-                        {RBAC_ROLES.map((r) => (
-                          <option key={r} value={r}>
-                            {r}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {rbacRole === "guest" && (
-                      <div>
-                        <label htmlFor="w7-rbac-room-scope" className={labelCls}>
-                          Room Scope (comma-separated IDs)
-                        </label>
-                        <input
-                          id="w7-rbac-room-scope"
-                          type="text"
-                          value={rbacRoomScope}
-                          onChange={(e) => setRbacRoomScope(e.target.value)}
-                          placeholder={rooms[0]?.id ?? "room_..."}
-                          className={inputCls}
-                        />
-                      </div>
-                    )}
-                    <button
-                      type="submit"
-                      data-testid="w7-assign-role-btn"
-                      disabled={rbacBusy || !rbacUserId.trim()}
-                      className={`${primaryBtnCls} w-full`}
-                    >
-                      Assign Role
-                    </button>
-                  </form>
-                </aside>
               </div>
 
               {/* Row 2: User Groups (Data First) + Compact Create Group Rail */}
@@ -1714,7 +955,7 @@ export function W7CommercialPage() {
                                     [grp.id]: e.target.value,
                                   }))
                                 }
-                                placeholder="usr_..."
+                                placeholder="Member user ID"
                                 className={inputCls}
                               />
                             </div>
@@ -2002,13 +1243,12 @@ export function W7CommercialPage() {
                               SSO Configuration (OIDC / SAML)
                             </h2>
                             <p className="text-[12.5px] text-[var(--k-text-muted)]">
-                              Enforce federated identity sign-in for verified organization domains.
+                              Store draft identity provider metadata for verified organization
+                              domains.
                             </p>
                           </div>
                         </div>
-                        <Badge tone={ssoEnabled ? "success" : "neutral"}>
-                          {ssoEnabled ? "Enforced" : "Standby"}
-                        </Badge>
+                        <Badge tone="neutral">Not enforced</Badge>
                       </div>
 
                       <form
@@ -2056,20 +1296,11 @@ export function W7CommercialPage() {
                             className={inputCls}
                           />
                         </div>
-                        <div className="flex items-center gap-2.5">
-                          <input
-                            id="w7-sso-enabled"
-                            type="checkbox"
-                            checked={ssoEnabled}
-                            onChange={(e) => setSsoEnabled(e.target.checked)}
-                            className="h-5 w-5 shrink-0 rounded border-[var(--k-border-strong)] accent-[var(--k-accent)]"
-                          />
-                          <label
-                            htmlFor="w7-sso-enabled"
-                            className="text-[13px] font-medium text-[var(--k-text)]"
-                          >
-                            Enforce SSO for allowed domains
-                          </label>
+                        <div
+                          data-testid="w7-sso-enforcement-notice"
+                          className="flex items-center rounded-[12px] border border-[var(--k-warning-border)] bg-[var(--k-warning-soft)] px-3 py-2 text-[12.5px] text-[var(--k-text-secondary)]"
+                        >
+                          SSO enforcement is not yet available for this workspace.
                         </div>
                         <div className="flex justify-end">
                           <button
@@ -2394,6 +1625,9 @@ export function W7CommercialPage() {
                 {/* Data Residency */}
                 {residencyDisabled ? (
                   <div data-testid="w7-residency-gated" className={cardCls}>
+                    <div className="mb-2 flex justify-end">
+                      <Badge tone="neutral">Not enabled</Badge>
+                    </div>
                     <EmptyState
                       title="Data residency is disabled"
                       description="Data residency configuration is not enabled for this workspace."
@@ -2404,7 +1638,7 @@ export function W7CommercialPage() {
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="flex min-w-0 items-center gap-3">
                         <div
-                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-cyan-border)] bg-[var(--k-cyan-soft)] text-[var(--k-cyan-text)]"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
                           aria-hidden="true"
                         >
                           <Globe className="h-4 w-4" />
@@ -2426,9 +1660,20 @@ export function W7CommercialPage() {
                               {residency?.r2_prefix ?? `org-${orgId}/${residencyRegion || "auto"}/`}
                             </code>
                           </p>
+                          <p
+                            data-testid="w7-residency-notice"
+                            className="mt-1 text-[12px] text-[var(--k-text-muted)]"
+                          >
+                            Records a routing preference only; regional data isolation is not
+                            enforced.
+                          </p>
                         </div>
                       </div>
-                      <Badge tone="cyan">{residency?.region ?? residencyRegion}</Badge>
+                      <Badge tone="neutral">
+                        {residency && residency.region !== "auto"
+                          ? `${residency.region} (preference only)`
+                          : "Not enabled"}
+                      </Badge>
                     </div>
                     <form
                       onSubmit={(e) => void handleSaveResidency(e)}

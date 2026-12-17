@@ -1,44 +1,26 @@
-import {
-  Check,
-  Copy,
-  Download,
-  ExternalLink,
-  Loader2,
-  Plus,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
+import { Check, Copy, Download, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
 import {
   ApiError,
   cancelOrgDeletion,
   disableTotp,
   errorText,
   executeOrgDeletion,
-  getOrgBilling,
   getPrivacyRetention,
   getTotpStatus,
   linkRepo,
-  listBillingPlans,
-  listInvoices,
   listLinkedRepos,
   listPrivacyExports,
   listWorkspaceMembers,
   mergePrivacyPolicy,
-  openBillingPortal,
   requestOrgDeletion,
   requestPrivacyExport,
   setupTotp,
-  updateBillingSeats,
   updatePrivacyRetention,
   updateWorkspaceProfile,
   verifyTotp,
-  type BillingPlan,
-  type Invoice,
-  type OrgBilling,
   type OrgDataExportRecord,
   type OrgPrivacyPolicy,
   type TotpSetupResponse,
@@ -46,475 +28,21 @@ import {
   type WorkspaceMember,
 } from "../api/kumiro";
 import { AgentLogo } from "../shared/agent-logos";
-import { CONSOLE_URL, SUPPORT_EMAIL } from "../shared/constants";
-import {
-  CloudWorktreeIcon,
-  FinOpsBreakerIcon,
-  MerkleAuditIcon,
-  ZeroTrustHitlIcon,
-} from "../shared/kumiro-icons";
-import { useI18n, type Dictionary } from "../shared/i18n";
-import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
+import { SUPPORT_EMAIL } from "../shared/constants";
+import { useI18n } from "../shared/i18n";
+import { CloudWorktreeIcon, MerkleAuditIcon, ZeroTrustHitlIcon } from "../shared/kumiro-icons";
 import { Badge, SkeletonRows, useToast } from "../shared/ui";
+import { billingStatusTone } from "./billing/BillingStatusBanner";
+import { UnifiedBillingPage } from "./billing/UnifiedBillingPage";
 import { useConsole } from "./ConsoleLayout";
 import { triggerFileDownload } from "./PullRequestsAndGovernancePages";
 
-function formatLocalizedPlan(planCode: string, t: Dictionary): string {
-  const normalized = planCode.toLowerCase();
-  const tierName = normalized.startsWith("team")
-    ? t.pricing.plans.team.name
-    : normalized.startsWith("pro")
-      ? t.pricing.plans.pro.name
-      : t.pricing.plans.free.name;
-  if (normalized === "free") return tierName;
-  const cycleLabel = normalized.includes("year") ? t.pricing.yearly : t.pricing.monthly;
-  return `${tierName} · ${cycleLabel}`;
-}
-
-export function billingStatusTone(
-  status: string,
-): "neutral" | "accent" | "warning" | "success" | "danger" {
-  switch (status.trim().toLowerCase()) {
-    case "active":
-    case "paid":
-      return "success";
-    case "trialing":
-    case "on_trial":
-      return "accent";
-    case "grace":
-    case "grace_period":
-    case "canceling":
-    case "cancelling":
-    case "pending_cancel":
-    case "dunning":
-      return "warning";
-    case "past_due":
-    case "unpaid":
-    case "canceled":
-    case "cancelled":
-    case "expired":
-    case "failed":
-    case "payment_failed":
-    case "locked":
-    case "suspended":
-    case "refunded":
-    case "revoked":
-    case "removed":
-    case "deleted":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
+export { billingStatusTone };
 
 /* ---------- /app/billing ---------- */
 
 export function BillingPage() {
-  const { orgId } = useConsole();
-  const { t } = useI18n();
-  const { pushToast } = useToast();
-  const navigate = useNavigate();
-  const [params, setParams] = useSearchParams();
-
-  const statusParam =
-    params.get("status") === "success" || params.get("checkout") === "complete"
-      ? "success"
-      : params.get("checkout") === "cancelled"
-        ? "cancelled"
-        : null;
-  const targetPlanParam = params.get("plan");
-
-  const [billing, setBilling] = useState<OrgBilling | null>(null);
-  const [plans, setPlans] = useState<BillingPlan[]>([]);
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [yearly, setYearly] = useState(false);
-  const [intervalInitialized, setIntervalInitialized] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [activating, setActivating] = useState(statusParam === "success");
-  const [celebrating, setCelebrating] = useState(false);
-  const [pendingSeats, setPendingSeats] = useState<number | null>(null);
-  const [seatBusy, setSeatBusy] = useState(false);
-
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const load = useCallback(async () => {
-    if (!orgId) return;
-    let b: OrgBilling, p: BillingPlan[], inv: Invoice[];
-    try {
-      [b, p, inv] = await Promise.all([
-        getOrgBilling(orgId),
-        listBillingPlans(),
-        listInvoices(orgId),
-      ]);
-      setLoadError(null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "Could not load billing.");
-      setLoading(false);
-      return undefined;
-    }
-    setBilling(b);
-    if (!intervalInitialized) {
-      setYearly(b.plan_code.toLowerCase().includes("year"));
-      setIntervalInitialized(true);
-    }
-    setPlans(p);
-    setInvoices(inv);
-    setLoading(false);
-    return b;
-  }, [intervalInitialized, orgId]);
-
-  useEffect(() => {
-    document.title = "Billing · Kumiro Console";
-    void load();
-  }, [load]);
-
-  // Returning from Dodo: the page itself never grants access; poll the API until the
-  // signed webhook has activated the plan.
-  useEffect(() => {
-    if (statusParam === "cancelled") {
-      pushToast({
-        tone: "info",
-        title: "Checkout cancelled",
-        description: "No payment was taken.",
-      });
-      setParams({}, { replace: true });
-      return;
-    }
-    if (statusParam !== "success" || !orgId) return;
-    setActivating(true);
-    let attempts = 0;
-    const interval = window.setInterval(() => {
-      attempts += 1;
-      void load().then((b) => {
-        const paid =
-          !!b &&
-          b.plan_code !== "free" &&
-          (!targetPlanParam || b.plan_code === targetPlanParam) &&
-          ["active", "trialing", "on_trial"].includes(b.status);
-        if (paid && b) {
-          window.clearInterval(interval);
-          setActivating(false);
-          setCelebrating(true);
-          pushToast({
-            tone: "success",
-            title: t.checkout.activatedTitle,
-            description: formatLocalizedPlan(b.plan_code, t),
-          });
-          setParams({}, { replace: true });
-        } else if (attempts >= 20) {
-          window.clearInterval(interval);
-          setActivating(false);
-          pushToast({
-            tone: "info",
-            title: "Payment confirmation pending",
-            description: "Your plan updates here as soon as Dodo Payments confirms it.",
-          });
-          setParams({}, { replace: true });
-        }
-      });
-    }, 2000);
-    return () => window.clearInterval(interval);
-  }, [load, orgId, pushToast, setParams, statusParam, t, targetPlanParam]);
-
-  const trialDaysLeft = billing?.current_period_end
-    ? Math.max(0, Math.ceil((Date.parse(billing.current_period_end) - Date.now()) / 86_400_000))
-    : 0;
-
-  const requestSeatChange = (delta: number) => {
-    if (!billing || seatBusy) return;
-    const currentSeats = billing.seats ?? 2;
-    const nextSeats = Math.max(2, currentSeats + delta);
-    if (nextSeats === currentSeats) return;
-    setPendingSeats(nextSeats);
-  };
-
-  const handleConfirmSeatChange = async (nextSeats: number) => {
-    if (!billing || seatBusy) return;
-    setSeatBusy(true);
-    try {
-      await updateBillingSeats(orgId, nextSeats);
-      await load();
-      pushToast({ tone: "success", title: `Updated seats to ${nextSeats}` });
-    } catch (err) {
-      pushToast({
-        tone: "error",
-        title: err instanceof Error ? err.message : "Could not update seats",
-      });
-    } finally {
-      setSeatBusy(false);
-      setPendingSeats(null);
-    }
-  };
-
-  const handleOpenPortal = async () => {
-    try {
-      const url = await openBillingPortal(orgId);
-      window.location.assign(url);
-    } catch (err) {
-      pushToast({
-        tone: "error",
-        title: "Billing portal unavailable",
-        description: err instanceof Error ? err.message : undefined,
-      });
-    }
-  };
-
-  const visiblePlans = plans.filter(
-    (p) => p.code === "free" || p.interval === (yearly ? "year" : "month"),
-  );
-
-  return (
-    <div className="mx-auto max-w-[1040px] space-y-6 p-4 sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-4 shadow-[var(--k-shadow-card)] sm:p-5">
-        <div className="flex min-w-0 items-start gap-3.5">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
-            <FinOpsBreakerIcon size={20} />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
-              {t.console.nav.billing}
-            </h1>
-            <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">
-              Manage your Kumiro subscription, team seats, invoices, and Dodo Payments billing
-              portal.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {loadError && (
-        <div
-          role="alert"
-          className="rounded-2xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] p-4 text-[13px] text-[var(--k-danger)]"
-        >
-          {loadError}
-        </div>
-      )}
-
-      {activating && (
-        <div className="flex items-center gap-3 rounded-[18px] border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-4 shadow-[var(--k-shadow-xs)]">
-          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[var(--k-accent)]" />
-          <div className="min-w-0">
-            <div className="text-[14px] font-semibold text-[var(--k-text)]">
-              {t.checkout.activating}
-            </div>
-            <div className="font-mono text-[12px] text-[var(--k-text-secondary)]">
-              Waiting for Dodo Payments to confirm your subscription…
-            </div>
-          </div>
-        </div>
-      )}
-
-      {celebrating && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--k-success-border)] bg-[var(--k-success-soft)] p-4 shadow-[var(--k-shadow-xs)]">
-          <div className="flex items-center gap-3">
-            <Sparkles className="h-5 w-5 shrink-0 text-[var(--k-success)]" />
-            <div>
-              <div className="text-[14px] font-semibold text-[var(--k-success)]">
-                {t.checkout.activatedTitle}
-              </div>
-              <div className="text-[13px] text-[var(--k-text-secondary)]">
-                {t.checkout.activatedBody}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setCelebrating(false)}
-            className="text-[12px] font-medium text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {loading || !billing ? (
-        <SkeletonRows rows={5} />
-      ) : (
-        <>
-          {/* Current Plan Card */}
-          <div className="k-mesh-bg rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] p-6 shadow-[var(--k-shadow-card)]">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-[11px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
-                    Current subscription
-                  </span>
-                  <Badge tone={billingStatusTone(billing.status)}>
-                    {billing.status.toUpperCase()}
-                  </Badge>
-                </div>
-                <div className="mt-2 font-(family-name:--k-font-display) text-[26px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
-                  {formatLocalizedPlan(billing.plan_code, t)}
-                </div>
-                {billing.status === "trialing" && trialDaysLeft > 0 && (
-                  <p className="mt-1 text-[13px] font-medium text-[var(--k-accent)]">
-                    {trialDaysLeft} {t.console.trialDaysLeft} · 100% 14-day refund guarantee
-                  </p>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void handleOpenPortal()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
-              >
-                {t.console.openDodoPortal}
-                <ExternalLink className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {billing.tier === "team" && (
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--k-border)] pt-4">
-                <div>
-                  <div className="text-[13.5px] font-semibold text-[var(--k-text)]">Team seats</div>
-                  <div className="text-[12px] text-[var(--k-text-muted)]">
-                    Adjust seat count immediately with prorated Dodo billing.
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={seatBusy || (billing.seats ?? 2) <= 2}
-                    onClick={() => requestSeatChange(-1)}
-                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
-                  >
-                    -
-                  </button>
-                  <span className="w-8 text-center font-mono text-[14px] font-semibold">
-                    {billing.seats ?? 2}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={seatBusy}
-                    onClick={() => requestSeatChange(1)}
-                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Switch Plan */}
-          <div>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[16px] font-bold tracking-[-0.02em] text-[var(--k-text)]">
-                Available plans
-              </h2>
-              <div className="inline-flex rounded-[12px] border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-1">
-                <button
-                  type="button"
-                  onClick={() => setYearly(false)}
-                  className={`rounded-[9px] px-3 py-1 text-[12px] font-semibold transition-all ${
-                    !yearly
-                      ? "bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
-                      : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                  }`}
-                >
-                  {t.pricing.monthly}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setYearly(true)}
-                  className={`rounded-[9px] px-3 py-1 text-[12px] font-semibold transition-all ${
-                    yearly
-                      ? "bg-[var(--k-surface)] text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]"
-                      : "text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                  }`}
-                >
-                  {t.pricing.yearly} ({t.pricing.saveBadge})
-                </button>
-              </div>
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-3">
-              {visiblePlans.map((plan) => {
-                const isCurrent = billing.plan_code === plan.code;
-                const displayName = formatLocalizedPlan(plan.code, t);
-                return (
-                  <div
-                    key={plan.code}
-                    className={`flex flex-col justify-between rounded-[18px] border bg-[var(--k-surface)] p-5 shadow-[var(--k-shadow-card)] transition-all duration-[var(--k-motion)] ${
-                      isCurrent
-                        ? "border-[var(--k-accent)] ring-1 ring-[var(--k-accent-border)]"
-                        : "border-[var(--k-border)] hover:border-[var(--k-accent-border)] hover:shadow-[var(--k-shadow)]"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[15px] font-semibold text-[var(--k-text)]">
-                          {displayName}
-                        </span>
-                        {isCurrent && <Badge tone="accent">Current</Badge>}
-                      </div>
-                      <div className="mt-3 font-mono text-[24px] font-bold tracking-tight text-[var(--k-text)]">
-                        {plan.price_label}
-                      </div>
-                      <div className="mt-1 text-[12px] text-[var(--k-text-muted)]">
-                        {plan.trial_days > 0
-                          ? `${plan.trial_days}-day trial · 100% 14-day refund`
-                          : "Always free"}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isCurrent}
-                      onClick={() =>
-                        void navigate(
-                          `${CONSOLE_URL}/checkout?plan=${encodeURIComponent(plan.code)}`,
-                        )
-                      }
-                      className={`mt-5 w-full rounded-xl py-2.5 text-[12.5px] font-semibold transition-colors ${
-                        isCurrent
-                          ? "cursor-not-allowed border border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-muted)] opacity-70"
-                          : "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)]"
-                      }`}
-                    >
-                      {isCurrent ? "Current" : `Switch to ${displayName}`}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Invoices live in the Dodo customer portal */}
-          <div className="rounded-[18px] border border-[var(--k-border)] bg-[var(--k-surface)] px-5 py-4 shadow-[var(--k-shadow-card)]">
-            <div className="text-[14px] font-semibold text-[var(--k-text)]">Invoice history</div>
-            <p className="mt-1 text-[13px] text-[var(--k-text-muted)]">
-              {invoices.length === 0
-                ? "Invoices and receipts are available in the Dodo Payments billing portal."
-                : `${invoices.length} invoices`}
-            </p>
-          </div>
-        </>
-      )}
-
-      <ConfirmDialog
-        open={pendingSeats !== null && billing !== null}
-        tone={pendingSeats !== null && pendingSeats < (billing?.seats ?? 2) ? "warning" : "default"}
-        title={
-          pendingSeats !== null && pendingSeats < (billing?.seats ?? 2)
-            ? "Reduce team seats?"
-            : "Add team seats?"
-        }
-        description={
-          pendingSeats !== null && billing !== null
-            ? `Change team seats from ${billing.seats ?? 2} to ${pendingSeats}? Prorated Dodo billing applies immediately.`
-            : ""
-        }
-        confirmLabel="Update seats"
-        busy={seatBusy}
-        onCancel={() => setPendingSeats(null)}
-        onConfirm={async () => {
-          if (pendingSeats !== null) {
-            await handleConfirmSeatChange(pendingSeats);
-          }
-        }}
-      />
-    </div>
-  );
+  return <UnifiedBillingPage />;
 }
 
 /* ---------- /app/settings ---------- */
@@ -1022,7 +550,7 @@ export function SettingsPage() {
             <ZeroTrustHitlIcon size={20} />
           </div>
           <div className="min-w-0">
-            <h1 className="text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+            <h1 className="font-(family-name:--k-font-display) text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
               {t.console.nav.settings}
             </h1>
             <p className="mt-0.5 text-[13px] text-[var(--k-text-muted)]">

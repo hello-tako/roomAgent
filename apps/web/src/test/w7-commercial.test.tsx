@@ -256,17 +256,9 @@ afterEach(async () => {
 });
 
 describe("W7 Commercial Console UI", () => {
-  it("renders usage meters, disabled_off overage notice, Dodo Billing V2 lifecycle actions, and invoices", async () => {
-    let subscription = {
-      org_id: ORG_ID,
-      dodo_subscription_id: "sub_placeholder_01",
-      plan_code: "free",
-      billing_interval: "monthly",
-      seat_quantity: 1,
-      status: "free",
-      dunning_attempt: 0,
-      cancel_at_period_end: false,
-    };
+  it("renders unified billing page in Billing tab with usage meters, invoices, and refund ConfirmDialog", async () => {
+    let status: "active" | "refunded" = "active";
+    let refunded = false;
     const invoices = [
       {
         id: "inv_row_1",
@@ -276,10 +268,14 @@ describe("W7 Commercial Console UI", () => {
         billing_interval: "monthly",
         seat_quantity: 1,
         amount_cents: 800,
+        total_cents: 800,
+        tax_cents: 0,
         currency: "USD",
         status: "paid",
         reason: "subscription",
         refunded_cents: 0,
+        refund_status: "none",
+        dispute_status: "none",
         created_at: "2026-12-15T00:00:00Z",
       },
     ];
@@ -296,58 +292,52 @@ describe("W7 Commercial Console UI", () => {
       if (url.includes(`/orgs/${ORG_ID}/notifications`)) {
         return makeJsonResponse([]);
       }
-      if (url.includes(`/orgs/${ORG_ID}/metering`)) {
+      if (url.endsWith("/billing/plans")) {
+        return makeJsonResponse({ billing_enabled: true, pricing_public: true, plans: [] });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/billing`) && method === "GET") {
         return makeJsonResponse({
-          period_ym: "2026-12",
+          billing_enabled: true,
+          can_manage: true,
+          is_owner: true,
+          status,
+          portal_available: true,
+          refund_eligible: !refunded,
+          plan: {
+            code: status === "refunded" ? "free" : "pro_monthly",
+            tier: status === "refunded" ? "free" : "pro",
+            status,
+            interval: status === "refunded" ? "none" : "monthly",
+            seats: 1,
+          },
+          subscription: {
+            org_id: ORG_ID,
+            dodo_subscription_id: "sub_placeholder_01",
+            plan_code: "pro_monthly",
+            plan_tier: "pro",
+            billing_interval: "monthly",
+            seats: 1,
+            status,
+          },
           usage: {
-            agent_messages: 420,
-            tasks_completed: 18,
-            runner_minutes: 36,
+            rooms: 2,
+            agents: 3,
+            tool_calls: 420,
             storage_bytes: 204800,
-            packs_installed: 2,
-            integrations_active: 3,
-          },
-          quotas: {
-            agent_messages: 1000,
-            tasks_completed: 100,
-            runner_minutes: 120,
-            storage_bytes: 1048576,
-            packs_installed: 5,
-            integrations_active: 5,
-          },
-          overage: {
-            billed_status: "disabled_off",
-            overage_enabled: false,
           },
         });
       }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2`) && method === "GET") {
-        return makeJsonResponse({ subscription, invoices });
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/invoices`) && method === "GET") {
+        return makeJsonResponse({ invoices });
       }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/trial`) && method === "POST") {
-        subscription = { ...subscription, plan_code: "pro", status: "trialing" };
-        return makeJsonResponse({ subscription, invoices });
-      }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/subscription`) && method === "POST") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        subscription = {
-          ...subscription,
-          plan_code: String(body.plan_code ?? "team"),
-          billing_interval: String(body.billing_interval ?? "yearly"),
-          seat_quantity: Number(body.seat_quantity ?? 3),
-          status: "active",
-        };
-        return makeJsonResponse({ subscription, invoices });
-      }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/cancel`) && method === "POST") {
-        subscription = { ...subscription, cancel_at_period_end: true };
-        return makeJsonResponse({ subscription });
-      }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/refund`) && method === "POST") {
-        subscription = { ...subscription, status: "refunded" };
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/refund`) && method === "POST") {
+        status = "refunded";
+        refunded = true;
         return makeJsonResponse({
-          subscription,
-          invoice: { ...invoices[0], status: "refunded", refunded_cents: 800 },
+          refunded: true,
+          status: "refunded",
+          refunded_cents: 800,
+          currency: "USD",
         });
       }
       return makeJsonResponse({ ok: true });
@@ -357,30 +347,15 @@ describe("W7 Commercial Console UI", () => {
     await flushUi();
 
     const text = host.container.text();
-    expect(text).toContain("disabled_off");
-    expect(text).toContain("Pro $8/mo or $80/yr");
-    expect(text).toContain("Team $20/seat/mo or $200/seat/yr");
     expect(text).toContain("dodo_inv_01");
     expect(text).toContain("$8.00 USD");
-    expect(findByTestId(host.container, "w7-meter-agent_messages").text()).toContain("420");
-    expect(findByTestId(host.container, "w7-meter-integrations_active").text()).toContain("3");
+    expect(findByTestId(host.container, "billing-meter-tool_calls").text()).toContain("420");
+    expect(findByTestId(host.container, "billing-meter-storage").text()).toContain("5 GB");
 
-    await clickNode(host.container, findByTestId(host.container, "w7-start-trial-btn"));
-    await flushUi();
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("trialing");
-
-    await setControlValue(host.container, "w7-plan-select", "team", "change");
-    await setControlValue(host.container, "w7-interval-select", "yearly", "change");
-    await setControlValue(host.container, "w7-seats-input", "3", "input");
-    await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
-    await confirmPendingDialog(host.container);
-    await flushUi();
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("team");
-
-    await clickNode(host.container, findByTestId(host.container, "w7-refund-btn"));
+    await clickNode(host.container, findByTestId(host.container, "billing-refund-btn"));
     await confirmPendingDialog(host.container, "REFUND");
     await flushUi();
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("refunded");
+    expect(findByTestId(host.container, "billing-current-card").text()).toContain("REFUNDED");
   });
 
   it("manages 5-role RBAC bindings, groups, 2-step ownership transfer, enterprise controls, and recorded-only referrals", async () => {
@@ -594,15 +569,9 @@ describe("W7 Commercial Console UI", () => {
     await renderInConsole("/app/commercial?tab=rbac", fetchMock as unknown as typeof fetch);
     await flushUi();
 
-    // Assign guest role with room scope
-    await setControlValue(host.container, "w7-rbac-user-id", "usr_placeholder_guest", "input");
-    await setControlValue(host.container, "w7-rbac-role", "guest", "change");
-    await setControlValue(host.container, "w7-rbac-room-scope", ROOM_ID, "input");
-    await submitFormByButtonTestId(host.container, "w7-assign-role-btn");
-    await flushUi();
-    expect(findByTestId(host.container, "w7-binding-usr_placeholder_guest").text()).toContain(
-      "guest",
-    );
+    // Legacy manual usr_... assign-role input removed; team-tab-slot placeholder is mounted
+    expect(findByTestId(host.container, "team-tab-slot")).toBeDefined();
+    expect(host.container.all().some((n) => n.attributes.id === "w7-rbac-user-id")).toBe(false);
 
     // Create group and add member
     await setControlValue(host.container, "w7-group-name", "Release Reviewers", "input");
@@ -734,9 +703,10 @@ describe("W7 Commercial Console UI", () => {
     ]);
   });
 
-  it("distinguishes 404 FEATURE_DISABLED from business 404 NOT_FOUND, sends activate vs change_plan, gates trial label, allows 1000 seats, and formats fractional cents", async () => {
+  it("distinguishes 404 FEATURE_DISABLED from business 404 NOT_FOUND, routes w7 billing helpers to unified endpoints, and formats fractional cents", async () => {
     const { ApiError } = await import("../api/kumiro");
-    const { isW7FeatureDisabledError, getBillingV2Summary } = await import("../api/w7");
+    const { isW7FeatureDisabledError, getBillingV2Summary, changeBillingV2Plan } =
+      await import("../api/w7");
 
     expect(isW7FeatureDisabledError(new ApiError(404, "FEATURE_DISABLED", "Disabled"))).toBe(true);
     expect(isW7FeatureDisabledError(new ApiError(404, "NOT_FOUND", "Org missing"))).toBe(false);
@@ -785,18 +755,7 @@ describe("W7 Commercial Console UI", () => {
     ]);
 
     const recordedActions: string[] = [];
-    let subscription: Record<string, unknown> = {
-      org_id: ORG_ID,
-      dodo_subscription_id: "sub_placeholder_prev_trial",
-      plan_code: "pro",
-      billing_interval: "monthly",
-      seat_quantity: 1,
-      status: "trialing",
-      trial_ends_at: "2026-12-29T00:00:00Z",
-      refundable_until: null,
-      dunning_attempt: 0,
-      cancel_at_period_end: false,
-    };
+    let cancelAtPeriodEnd = false;
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -807,36 +766,40 @@ describe("W7 Commercial Console UI", () => {
       if (url.includes(`/orgs/${ORG_ID}/notifications`)) {
         return makeJsonResponse([]);
       }
-      if (url.includes(`/orgs/${ORG_ID}/metering`)) {
-        return makeJsonResponse(
-          { error: { code: "FEATURE_DISABLED", message: "Feature is disabled." } },
-          404,
-        );
+      if (url.endsWith("/billing/plans")) {
+        return makeJsonResponse({ billing_enabled: true, pricing_public: true, plans: [] });
       }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2`) && method === "GET") {
+      if (url.endsWith(`/orgs/${ORG_ID}/billing`) && method === "GET") {
         return makeJsonResponse({
-          subscription,
-          invoices: [],
-          available_plans: [{ plan_code: "business", monthly_cents: 4500, yearly_cents: 45000 }],
+          billing_enabled: true,
+          can_manage: true,
+          status: "trialing",
+          trial_ends_at: "2026-12-29T00:00:00Z",
+          cancel_at_period_end: cancelAtPeriodEnd,
+          portal_available: true,
+          refund_eligible: false,
+          plan: {
+            code: "pro_monthly",
+            tier: "pro",
+            status: "trialing",
+            interval: "monthly",
+            seats: 1,
+            trial_ends_at: "2026-12-29T00:00:00Z",
+          },
+          usage: {},
         });
       }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/subscription`) && method === "POST") {
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/invoices`) && method === "GET") {
+        return makeJsonResponse({ invoices: [] });
+      }
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/change-plan`) && method === "POST") {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         recordedActions.push(String(body.action));
-        subscription = {
-          ...subscription,
-          plan_code: String(body.plan_code),
-          billing_interval: String(body.billing_interval),
-          seat_quantity: Number(body.seat_quantity),
-          status: "active",
-          refundable_until: "2026-12-30T00:00:00Z",
-          cancel_at_period_end: false,
-        };
-        return makeJsonResponse({ subscription, invoices: [] });
+        return makeJsonResponse({ status: "pending_webhook" }, 202);
       }
-      if (url.endsWith(`/orgs/${ORG_ID}/billing/v2/cancel`) && method === "POST") {
-        subscription = { ...subscription, cancel_at_period_end: true };
-        return makeJsonResponse({ subscription });
+      if (url.endsWith(`/orgs/${ORG_ID}/billing/cancel`) && method === "POST") {
+        cancelAtPeriodEnd = true;
+        return makeJsonResponse({ ok: true, cancel_at_period_end: true, status: "trialing" });
       }
       if (url.endsWith(`/orgs/${ORG_ID}/referrals`) && method === "GET") {
         return makeJsonResponse(
@@ -847,57 +810,33 @@ describe("W7 Commercial Console UI", () => {
       return makeJsonResponse({ ok: true });
     });
 
+    vi.stubGlobal("fetch", fetchMock);
+    await changeBillingV2Plan(ORG_ID, {
+      plan_code: "team",
+      billing_interval: "monthly",
+      seat_quantity: 5,
+      action: "activate",
+    });
+    await changeBillingV2Plan(ORG_ID, {
+      plan_code: "team",
+      billing_interval: "yearly",
+      seat_quantity: 6,
+      action: "change_plan",
+    });
+    expect(recordedActions).toEqual(["activate", "change_plan"]);
+
     await renderInConsole("/app/commercial", fetchMock as unknown as typeof fetch);
     await flushUi();
 
-    // Metering 404 FEATURE_DISABLED shows metering-disabled notice instead of fake 0 / Unlimited meters
-    expect(findByTestId(host.container, "w7-metering-gated").text()).toContain(
-      "Usage metering is disabled",
-    );
-    expect(
-      host.container.all().some((n) => n.attributes["data-testid"] === "w7-meter-agent_messages"),
-    ).toBe(false);
+    // Trialing workspace renders trial countdown banner
+    expect(findByTestId(host.container, "billing-trial-banner").text()).toContain("Dec 29, 2026");
 
-    // Seat input max is 1000 and extended plan option renders yearly pricing
-    const seatsInput = findById(host.container, "w7-seats-input");
-    expect(seatsInput.attributes.max).toBe("1000");
-    expect(findById(host.container, "w7-plan-select").text()).toContain(
-      "Business ($45/seat/mo · $450/seat/yr)",
-    );
-
-    // Trialing workspace shows "Trial ends 2026-12-29"
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
-      "Trial ends 2026-12-29",
-    );
-
-    // Activating from trialing sends action="activate" and switches window label to "Refundable until 2026-12-30"
-    await setControlValue(host.container, "w7-plan-select", "team", "change");
-    await setControlValue(host.container, "w7-seats-input", "750", "input");
-    await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
+    // Scheduling cancellation at period end shows canceling banner
+    await clickNode(host.container, findByTestId(host.container, "billing-cancel-btn"));
     await confirmPendingDialog(host.container);
     await flushUi();
-    expect(recordedActions).toEqual(["activate"]);
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
-      "Refundable until 2026-12-30",
-    );
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).not.toContain(
-      "Trial ends 2026-12-29",
-    );
-
-    // Updating an active subscription sends action="change_plan"
-    await setControlValue(host.container, "w7-seats-input", "900", "input");
-    await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
-    await confirmPendingDialog(host.container);
-    await flushUi();
-    expect(recordedActions).toEqual(["activate", "change_plan"]);
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("900");
-
-    // Scheduling cancellation at period end shows "Cancels at period end" despite trial_ends_at & refundable_until
-    await clickNode(host.container, findByTestId(host.container, "w7-cancel-btn"));
-    await confirmPendingDialog(host.container);
-    await flushUi();
-    expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
-      "Cancels at period end",
+    expect(findByTestId(host.container, "billing-canceling-banner").text()).toContain(
+      "scheduled to cancel",
     );
 
     // Business 404 NOT_FOUND on referrals tab must NOT treat referrals as feature-disabled
@@ -1198,6 +1137,7 @@ describe("W7 Commercial Console UI", () => {
     expect(findByTestId(host.container, "w7-residency-gated").text()).toContain(
       "Data residency is disabled",
     );
+    expect(findByTestId(host.container, "w7-residency-gated").text()).toContain("Not enabled");
     expect(
       host.container.all().some((n) => n.attributes["data-testid"] === "w7-save-residency-btn"),
     ).toBe(false);
