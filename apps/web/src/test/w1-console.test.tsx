@@ -604,6 +604,15 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
         if (u.pathname.endsWith("/github/repos")) {
           return Response.json({ repositories: [] });
         }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/members`) {
+          return Response.json({
+            members: [],
+            seats: { used: 1, active: 1, pending: 0, limit: 1 },
+          });
+        }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/invites`) {
+          return Response.json({ invites: [] });
+        }
         return Response.json(
           { error: { code: "FEATURE_DISABLED", message: "Disabled" } },
           { status: 404 },
@@ -669,6 +678,15 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
         }
         if (u.pathname.endsWith("/github/repos")) {
           return Response.json({ repositories: [] });
+        }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/members`) {
+          return Response.json({
+            members: [],
+            seats: { used: 1, active: 1, pending: 0, limit: 1 },
+          });
+        }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/invites`) {
+          return Response.json({ invites: [] });
         }
         if (u.pathname.endsWith("/privacy/retention")) {
           if (method === "PUT") {
@@ -840,6 +858,15 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
         if (u.pathname.endsWith("/github/repos")) {
           return Response.json({ repositories: [] });
         }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/members`) {
+          return Response.json({
+            members: [],
+            seats: { used: 1, active: 1, pending: 0, limit: 1 },
+          });
+        }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/invites`) {
+          return Response.json({ invites: [] });
+        }
         if (u.pathname.endsWith("/privacy/retention")) {
           return Response.json(
             { error: { code: "FORBIDDEN", message: "Owner access required." } },
@@ -920,6 +947,15 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
         }
         if (u.pathname.endsWith("/github/repos")) {
           return Response.json({ repositories: [] });
+        }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/members`) {
+          return Response.json({
+            members: [],
+            seats: { used: 1, active: 1, pending: 0, limit: 1 },
+          });
+        }
+        if (u.pathname === `/v1/orgs/${ORG_ID}/invites`) {
+          return Response.json({ invites: [] });
         }
         if (u.pathname.endsWith("/privacy/retention")) {
           return Response.json({

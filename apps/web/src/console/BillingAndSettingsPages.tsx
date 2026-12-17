@@ -1,6 +1,7 @@
 import { Check, Copy, Download, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
 import {
   ApiError,
@@ -619,7 +620,12 @@ export function SettingsPage() {
             ))}
           </div>
           <p className="mt-3 text-[12.5px] text-[var(--k-text-muted)]">
-            Inviting teammates is coming soon.
+            <Link
+              to="/app/commercial?tab=rbac"
+              className="font-medium text-[var(--k-accent)] underline underline-offset-2 hover:opacity-80"
+            >
+              Manage members &amp; invitations
+            </Link>
           </p>
         </section>
       </div>

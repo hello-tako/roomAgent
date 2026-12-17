@@ -135,6 +135,7 @@ function requestIdFrom(header: string | undefined): string {
 function isPublicV1AccessExemptPath(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
+    path === "/v1/invites/preview" ||
     path === "/v1/status/public" ||
     path === "/v1/changelog/public" ||
     path === "/v1/openapi.json" ||
@@ -1170,6 +1171,9 @@ function isUltraOwnedV1Path(path: string, env: Env): boolean {
     (isUltraFlagEnabled(env, "W5_PUBLIC_API_SDK_ENABLED") && isW5PublicApiV1Path(path)) ||
     path.startsWith("/v1/scim/") ||
     path.startsWith("/v1/enterprise/") ||
+    path === "/v1/public/contact-sales" ||
+    path.startsWith("/v1/invites/") ||
+    /^\/v1\/orgs\/[^/]+\/(?:members|invites)(?:\/|$)/.test(path) ||
     path.startsWith("/v1/analytics/") ||
     path.startsWith("/v1/public/replays/") ||
     path.startsWith("/v1/linear/") ||

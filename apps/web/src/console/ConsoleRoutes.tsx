@@ -51,6 +51,9 @@ const McpOAuthConsentPage = lazy(() =>
 const McpDeviceApprovePage = lazy(() =>
   import("./McpOAuthConsentPage").then((m) => ({ default: m.McpDeviceApprovePage })),
 );
+const InviteAcceptPage = lazy(() =>
+  import("./InviteAcceptPage").then((m) => ({ default: m.InviteAcceptPage })),
+);
 const PullRequestsPage = lazy(() =>
   import("./PullRequestsAndGovernancePages").then((m) => ({ default: m.PullRequestsPage })),
 );
@@ -247,6 +250,16 @@ export default function ConsoleRoutes() {
             <StandaloneThemeShell>
               <Suspense fallback={<RouteLoading label="Loading device verification…" />}>
                 <McpDeviceApprovePage />
+              </Suspense>
+            </StandaloneThemeShell>
+          }
+        />
+        <Route
+          path="invite/:token"
+          element={
+            <StandaloneThemeShell>
+              <Suspense fallback={<RouteLoading label="Loading invitation…" />}>
+                <InviteAcceptPage />
               </Suspense>
             </StandaloneThemeShell>
           }

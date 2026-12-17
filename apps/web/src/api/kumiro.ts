@@ -1,4 +1,5 @@
 import { CONSOLE_BASE } from "../shared/constants";
+import { inspectApiErrorResponse } from "./errors";
 import { apiHref } from "./origin";
 import {
   clearAuthHandoff,
@@ -238,6 +239,7 @@ export async function requestJson<T>(
       }
       if (Object.keys(merged).length > 0) details = merged;
     }
+    inspectApiErrorResponse(response.status, parsed);
     throw new ApiError(
       response.status,
       errObj?.code ?? "REQUEST_FAILED",
@@ -1121,7 +1123,15 @@ export async function hydrateSessionFromCookie(): Promise<StoredSession | null> 
       auth: false,
       credentials: "include",
     });
-    if (!res?.org_id || !res.expires_at || !res.user || !Array.isArray(res.workspaces)) {
+    if (
+      !res ||
+      typeof res.org_id !== "string" ||
+      !res.expires_at ||
+      !res.user ||
+      typeof res.user.id !== "string" ||
+      !res.user.id ||
+      !Array.isArray(res.workspaces)
+    ) {
       return null;
     }
     const existing = getStoredSession();
@@ -1425,32 +1435,196 @@ export async function listInvoices(orgId: string): Promise<Invoice[]> {
   return [];
 }
 
-/**
- * The signed-in owner; member invitations are replaced by `members-route.ts` in T022 (Wave M1-3).
- * Keep these exports intact until T022 lands.
- */
-export async function listWorkspaceMembers(orgId: string): Promise<WorkspaceMember[]> {
-  const me = await fetchMe(orgId);
-  return [
-    {
-      id: me.user_id,
-      name: me.display_name,
-      email: "",
-      role: me.owner ? "owner" : "reviewer",
-      status: "active",
-    },
-  ];
+export type TeamMemberRole = "owner" | "admin" | "billing" | "member" | "guest";
+
+export interface TeamMember {
+  user_id: string;
+  display_name: string;
+  email: string;
+  role: TeamMemberRole | "viewer";
+  status: string;
+  is_primary_owner?: boolean;
+  invited_by_user_id?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
-export async function inviteWorkspaceMember(
+export interface TeamInvite {
+  invite_id: string;
+  org_id: string;
+  email: string | null;
+  role: TeamMemberRole | "viewer";
+  status: string;
+  invited_by_user_id?: string;
+  expires_at: string;
+  created_at: string;
+  invite_token?: string;
+}
+
+export interface TeamSeatUsage {
+  used: number;
+  active: number;
+  pending: number;
+  limit: number | null;
+}
+
+export interface WorkspaceTeamResponse {
+  members: TeamMember[];
+  invites: TeamInvite[];
+  seats: TeamSeatUsage | null;
+  canManageInvites: boolean;
+}
+
+export interface InviteMemberResponse {
+  invite_id: string;
+  org_id: string;
+  role: TeamMemberRole | "viewer";
+  status: string;
+  invite_token: string;
+  expires_at: string;
+  email_queued?: boolean;
+}
+
+export interface InvitePreviewResponse {
+  org_name: string;
+  role: TeamMemberRole | "viewer";
+  expires_at: string;
+  status: "pending" | "accepted" | "revoked" | "expired";
+}
+
+export interface AcceptInviteResponse {
+  ok: boolean;
+  org_id: string;
+  org_name: string;
+  role: TeamMemberRole | "viewer";
+  user_id?: string;
+  status?: string;
+}
+
+function toLegacyWorkspaceRole(role: string): WorkspaceMember["role"] {
+  if (role === "owner") return "owner";
+  if (role === "admin") return "admin";
+  return "reviewer";
+}
+
+/** Lists pending invitations for a workspace (`GET /v1/orgs/:orgId/invites`). */
+export async function listWorkspaceInvites(orgId: string): Promise<TeamInvite[]> {
+  const res = await requestJson<{ invites?: TeamInvite[] }>(
+    `/v1/orgs/${encodeURIComponent(orgId)}/invites`,
+  );
+  return Array.isArray(res.invites) ? res.invites : [];
+}
+
+/** Lists full workspace members, pending invitations (when permitted), and seat usage. */
+export async function listWorkspaceTeam(orgId: string): Promise<WorkspaceTeamResponse> {
+  const encoded = encodeURIComponent(orgId);
+  const [membersRes, invitesResult] = await Promise.all([
+    requestJson<{ members?: TeamMember[]; seats?: TeamSeatUsage }>(`/v1/orgs/${encoded}/members`),
+    requestJson<{ invites?: TeamInvite[] }>(`/v1/orgs/${encoded}/invites`).then(
+      (data) => ({ ok: true as const, invites: Array.isArray(data.invites) ? data.invites : [] }),
+      (err: unknown) => {
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          return { ok: false as const, invites: [] as TeamInvite[] };
+        }
+        throw err;
+      },
+    ),
+  ]);
+  return {
+    members: Array.isArray(membersRes.members) ? membersRes.members : [],
+    invites: invitesResult.invites,
+    seats: membersRes.seats ?? null,
+    canManageInvites: invitesResult.ok,
+  };
+}
+
+/** Lists active members and pending invitations in the compact `WorkspaceMember[]` shape. */
+export async function listWorkspaceMembers(orgId: string): Promise<WorkspaceMember[]> {
+  const { members, invites } = await listWorkspaceTeam(orgId);
+  const activeMembers: WorkspaceMember[] = members
+    .filter((m) => m.status !== "removed")
+    .map((m) => ({
+      id: m.user_id,
+      name: m.display_name,
+      email: m.email ?? "",
+      role: toLegacyWorkspaceRole(m.role),
+      status: "active",
+    }));
+  const pendingInvites: WorkspaceMember[] = invites.map((inv) => ({
+    id: inv.invite_id,
+    name: inv.email ?? "Pending invite",
+    email: inv.email ?? "",
+    role: toLegacyWorkspaceRole(inv.role),
+    status: "invited",
+  }));
+  return [...activeMembers, ...pendingInvites];
+}
+
+/** Creates an email workspace invitation (`POST /v1/orgs/:orgId/invites`). */
+export function inviteWorkspaceMember(
   orgId: string,
-  email: string,
-  role: WorkspaceMember["role"],
-): Promise<WorkspaceMember> {
-  void orgId;
-  void email;
-  void role;
-  throw new FeatureUnavailableError("Member invitations are coming soon.");
+  input: { email: string; role: TeamMemberRole | "viewer" },
+): Promise<InviteMemberResponse> {
+  return requestJson<InviteMemberResponse>(`/v1/orgs/${encodeURIComponent(orgId)}/invites`, {
+    method: "POST",
+    body: { email: input.email, role: input.role },
+  });
+}
+
+/** Revokes a pending workspace invitation (`DELETE /v1/orgs/:orgId/invites/:inviteId`). */
+export function revokeWorkspaceInvite(
+  orgId: string,
+  inviteId: string,
+): Promise<{ ok: boolean; invite_id: string; org_id: string; status: string }> {
+  return requestJson<{ ok: boolean; invite_id: string; org_id: string; status: string }>(
+    `/v1/orgs/${encodeURIComponent(orgId)}/invites/${encodeURIComponent(inviteId)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** Updates an active workspace member's role (`PATCH /v1/orgs/:orgId/members/:userId`). */
+export function updateWorkspaceMemberRole(
+  orgId: string,
+  userId: string,
+  role: TeamMemberRole,
+): Promise<{ ok: boolean; org_id: string; user_id: string; role: TeamMemberRole; status: string }> {
+  return requestJson<{
+    ok: boolean;
+    org_id: string;
+    user_id: string;
+    role: TeamMemberRole;
+    status: string;
+  }>(`/v1/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    body: { role },
+  });
+}
+
+/** Removes a workspace member (`DELETE /v1/orgs/:orgId/members/:userId`). */
+export function removeWorkspaceMember(
+  orgId: string,
+  userId: string,
+): Promise<{ ok: boolean; org_id: string; user_id: string; status: string }> {
+  return requestJson<{ ok: boolean; org_id: string; user_id: string; status: string }>(
+    `/v1/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** Previews a workspace invitation token without leaking inviter emails or member lists. */
+export function previewInvite(token: string): Promise<InvitePreviewResponse> {
+  return requestJson<InvitePreviewResponse>(
+    `/v1/invites/preview?token=${encodeURIComponent(token)}`,
+    { auth: false },
+  );
+}
+
+/** Accepts a pending workspace invitation for the currently authenticated user. */
+export function acceptInvite(token: string): Promise<AcceptInviteResponse> {
+  return requestJson<AcceptInviteResponse>("/v1/invites/accept", {
+    method: "POST",
+    body: { invite_token: token },
+  });
 }
 
 /** Agents authenticate with one-time join codes; long-lived MCP tokens are not issued. */
@@ -1653,6 +1827,15 @@ export function roomSocketUrl(orgId: string, roomId: string): string {
     `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket`,
   );
   return httpUrl.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+}
+
+/** Issues a single-use 30s RoomDO WebSocket ticket for cookie-authenticated sessions (M1/T019). */
+export async function issueRoomSocketTicket(orgId: string, roomId: string): Promise<string> {
+  const res = await requestJson<{ ticket: string; expires_at: string }>(
+    `/orgs/${encodeURIComponent(orgId)}/rooms/${encodeURIComponent(roomId)}/socket-ticket`,
+    { method: "POST" },
+  );
+  return res.ticket;
 }
 
 export interface RoomMemoryEntry {

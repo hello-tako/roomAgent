@@ -940,9 +940,11 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
     const nowIso = new Date().toISOString();
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO w7_billing_subscriptions_v2 (org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status, updated_at)
-         VALUES (?, ?, 'team', 'monthly', 5, 'active', ?)`,
-      ).bind(org.id, `sub_placeholder_${org.id}`, nowIso),
+        `INSERT INTO billing_subscriptions (
+           dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status,
+           status, plan_tier, seats, seat_quantity, billing_interval, created_at, updated_at
+         ) VALUES (?, ?, ?, 'team_monthly', 'active', 'active', 'active', 'team', 5, 5, 'monthly', ?, ?)`,
+      ).bind(`sub_placeholder_${org.id}`, org.createdByUserId, org.id, nowIso, nowIso),
       env.DB.prepare(
         `INSERT INTO w7_usage_meters (org_id, period_ym, agent_messages, tasks_completed, runner_minutes, storage_bytes, packs_installed, integrations_active, updated_at)
          VALUES (?, '2026-12', 420, 35, 18.5, 102400, 2, 1, ?)`,
@@ -3213,10 +3215,12 @@ describe("Wave 7: W7-4..W7-8 Team RBAC V2, Enterprise, Admin Ops, Analytics, Ref
 
     // Activate paid subscription for org (already has paid invoice inv_canon_${org.id}), then advance to paid
     await env.DB.prepare(
-      `INSERT INTO w7_billing_subscriptions_v2 (org_id, dodo_subscription_id, plan_code, billing_interval, seat_quantity, status, updated_at)
-       VALUES (?, ?, 'team', 'monthly', 3, 'active', ?)`,
+      `INSERT INTO billing_subscriptions (
+         dodo_subscription_id, user_id, org_id, plan_code, provider_status, entitlement_status,
+         status, plan_tier, seats, seat_quantity, billing_interval, created_at, updated_at
+       ) VALUES (?, ?, ?, 'team_monthly', 'active', 'active', 'active', 'team', 3, 3, 'monthly', ?, ?)`,
     )
-      .bind(org.id, `sub_placeholder_ref_${org.id}`, nowIso)
+      .bind(`sub_placeholder_ref_${org.id}`, org.createdByUserId, org.id, nowIso, nowIso)
       .run();
 
     const attr3 = await app.fetch(

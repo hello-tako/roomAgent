@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { listRoomEvents, normalizeRoomEvent, roomSocketUrl, type RoomEvent } from "../api/kumiro";
+import {
+  issueRoomSocketTicket,
+  listRoomEvents,
+  normalizeRoomEvent,
+  roomSocketUrl,
+  type RoomEvent,
+} from "../api/kumiro";
 import { getHuman } from "../api/session";
 
 export type RoomSocketStatus = "connecting" | "live" | "reconnecting" | "fallback";
@@ -213,16 +219,29 @@ export function useRoomSocket({
       }
     };
 
-    const connect = () => {
+    const connect = async () => {
       if (closed) return;
       const human = getHuman();
-      if (!human || human.orgId !== orgId || !human.token) {
+      if (!human || human.orgId !== orgId) {
         setStatus("fallback");
         startFallbackPoll();
         return;
       }
 
       setStatus(consecutiveFailures > 0 ? "reconnecting" : "connecting");
+      let helloToken = human.token;
+      if (!helloToken) {
+        try {
+          helloToken = await issueRoomSocketTicket(orgId, roomId);
+        } catch {
+          if (closed) return;
+          setStatus("fallback");
+          startFallbackPoll();
+          return;
+        }
+        if (closed || !helloToken) return;
+      }
+
       let ws: WebSocket;
       try {
         ws = new WebSocket(roomSocketUrl(orgId, roomId));
@@ -238,7 +257,7 @@ export function useRoomSocket({
           ws.close();
           return;
         }
-        ws.send(buildHumanHelloFrame(human.token, lastSeqRef.current));
+        ws.send(buildHumanHelloFrame(helloToken, lastSeqRef.current));
       });
 
       ws.addEventListener("message", (ev) => {
@@ -295,7 +314,9 @@ export function useRoomSocket({
         }
         const delay = backoffMs;
         backoffMs = Math.min(backoffMs * 2, 15_000);
-        reconnectTimer = window.setTimeout(connect, delay);
+        reconnectTimer = window.setTimeout(() => {
+          void connect();
+        }, delay);
       };
 
       ws.addEventListener("close", handleDisconnect);
@@ -306,7 +327,7 @@ export function useRoomSocket({
       });
     };
 
-    connect();
+    void connect();
 
     return () => {
       closed = true;

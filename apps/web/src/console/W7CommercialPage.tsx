@@ -12,6 +12,7 @@ import {
 import { useCallback, useEffect, useState, type ComponentType, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ConfirmDialog, type ConfirmDialogTone } from "../../../../packages/ui/src/ConfirmDialog";
+import { TeamTab } from "./billing/TeamTab";
 import type { UnifiedBillingSummary } from "../api/billing";
 import { errorText } from "../api/kumiro";
 import {
@@ -781,7 +782,9 @@ export function W7CommercialPage() {
           ) : (
             <>
               {/* Team member invitations slot (wired to TeamTab) */}
-              <div data-testid="team-tab-slot" data-org-id={orgId} className="min-w-0" />
+              <div data-testid="team-tab-slot" data-org-id={orgId} className="min-w-0">
+                <TeamTab orgId={orgId} />
+              </div>
 
               {/* Row 1: 5-Role Member Bindings */}
               <div className="grid grid-cols-1 items-start gap-5">

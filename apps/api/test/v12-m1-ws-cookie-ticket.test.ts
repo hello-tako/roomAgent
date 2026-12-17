@@ -1,5 +1,5 @@
 import type { RoomEnvelope } from "@ai-company/room";
-import { createId, sha256Hex } from "@ai-company/domain";
+import { sha256Hex } from "@ai-company/domain";
 import { env, exports } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
@@ -17,7 +17,7 @@ function makeEnv(): Env {
     ENV: "test",
     W1_SECURITY_HARDENING_ENABLED: "1",
     WEB_ORIGIN: ORIGIN,
-  };
+  } as unknown as Env;
 }
 
 function makeExecCtx(): ExecutionContext {
@@ -39,7 +39,7 @@ async function seedCookieSession(
        session_id, org_id, user_id, csrf_token_hash, rotated_from_id, created_at, revoked_at, family_id
      ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`,
   )
-    .bind(sessionHash, orgId, userId, csrfHash, new Date().toISOString(), createId("fam"))
+    .bind(sessionHash, orgId, userId, csrfHash, new Date().toISOString(), `fam_${orgId.slice(4)}`)
     .run();
   return sessionHash;
 }

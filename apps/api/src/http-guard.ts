@@ -136,7 +136,11 @@ export function originDecision(c: GuardContext): OriginDecision {
     }
     return "reject";
   }
-  if (path === "/v1/enterprise/contact-sales" || path === "/v1/analytics/funnel") {
+  if (
+    path === "/v1/enterprise/contact-sales" ||
+    path === "/v1/public/contact-sales" ||
+    path === "/v1/analytics/funnel"
+  ) {
     const webOrigin = configuredOrigin(c.env);
     const isPostOrOptions = c.req.method === "POST" || c.req.method === "OPTIONS";
     if (
@@ -239,7 +243,9 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
   const origin = c.req.header("origin") ?? "";
   const vars = c.env as Env & { LANDING_ORIGIN?: string };
   const isLandingPublicW7 =
-    (c.req.path === "/v1/enterprise/contact-sales" || c.req.path === "/v1/analytics/funnel") &&
+    (c.req.path === "/v1/enterprise/contact-sales" ||
+      c.req.path === "/v1/public/contact-sales" ||
+      c.req.path === "/v1/analytics/funnel") &&
     typeof vars.LANDING_ORIGIN === "string" &&
     vars.LANDING_ORIGIN.length > 0 &&
     origin === vars.LANDING_ORIGIN;
