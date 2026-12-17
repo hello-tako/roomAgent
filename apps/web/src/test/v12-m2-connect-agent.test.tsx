@@ -267,7 +267,16 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
       }),
     );
 
-    await render(<UniversalConnectAgentModal open orgId={ORG} roomId="room_1" onClose={vi.fn()} />);
+    const onAgentConnected = vi.fn();
+    await render(
+      <UniversalConnectAgentModal
+        open
+        orgId={ORG}
+        roomId="room_1"
+        onClose={vi.fn()}
+        onAgentConnected={onAgentConnected}
+      />,
+    );
     await click(byId(host.container, "agent-card-muse"));
     // Never auto-issues on card click
     expect(issuedCount).toBe(0);
@@ -277,6 +286,7 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     await flush();
     expect(byId(host.container, "copy-primary-payload").attributes).toHaveProperty("disabled");
     expect(hasId(host.container, "primary-payload-pre")).toBe(false);
+    expect(onAgentConnected).not.toHaveBeenCalled();
 
     presenceState = "online";
     await act(async () => {
@@ -318,13 +328,16 @@ describe("M2-T027 UniversalConnectAgentModal & agent-logos", () => {
     await flush();
     expect(byId(host.container, "copy-primary-payload").text()).toContain("Copied");
 
-    // Switch away to Cue and back to Muse -> connected state must persist
+    // Switch away to Cue and back to Muse -> connected state must persist & onAgentConnected fires once
     expect(byId(host.container, "connect-status-radar").text()).toContain("Connected!");
+    expect(onAgentConnected).toHaveBeenCalledTimes(1);
+    expect(onAgentConnected).toHaveBeenCalledWith({ id: "emp_1", display_name: "Meta Muse" });
     await click(host.container.button("All agents"));
     await click(byId(host.container, "agent-card-cue"));
     await click(host.container.button("All agents"));
     await click(byId(host.container, "agent-card-muse"));
     expect(byId(host.container, "connect-status-radar").text()).toContain("Connected!");
+    expect(onAgentConnected).toHaveBeenCalledTimes(1);
 
     // Second copy rejects -> stays "Copy" (not "Copied")
     await click(byId(host.container, "copy-primary-payload"));

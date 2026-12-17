@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -9,7 +9,12 @@ const require = createRequire(import.meta.url);
 const ts = require("typescript");
 
 const ROOT_DIR = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const I18N_PATH = resolve(ROOT_DIR, "apps/web/src/shared/i18n.tsx");
+const I18N_DIR = resolve(ROOT_DIR, "apps/web/src/shared/i18n");
+const LOCALE_FILES = [
+  ["EN", "en.ts"],
+  ["VI", "vi.ts"],
+  ["JA", "ja.ts"],
+];
 const W6_API_PATH = resolve(ROOT_DIR, "apps/web/src/api/w6.ts");
 const REQUIRED_W6_DEFAULT_SECTIONS = ["nav", "hub", "onboarding", "designSystem"];
 
@@ -54,21 +59,21 @@ function evalAstNode(node, sourceFile, pathLabel) {
   throw new Error(`Unsupported AST node at ${pathLabel}: ${ts.SyntaxKind[node.kind]}`);
 }
 
-export function extractDictionaries(filePath = I18N_PATH) {
+function collectDictionariesFromFile(filePath, found, expectedNames) {
   const sourceText = readFileSync(filePath, "utf8");
+  const scriptKind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sourceFile = ts.createSourceFile(
     filePath,
     sourceText,
     ts.ScriptTarget.Latest,
     true,
-    ts.ScriptKind.TSX,
+    scriptKind,
   );
-  const found = {};
 
   function visit(node) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
       const name = node.name.text;
-      if ((name === "EN" || name === "VI" || name === "JA") && node.initializer) {
+      if (expectedNames.has(name) && node.initializer) {
         found[name] = evalAstNode(node.initializer, sourceFile, name);
       }
     }
@@ -76,6 +81,21 @@ export function extractDictionaries(filePath = I18N_PATH) {
   }
 
   visit(sourceFile);
+}
+
+export function extractDictionaries(targetPath = I18N_DIR) {
+  const found = {};
+  if (existsSync(targetPath) && statSync(targetPath).isDirectory()) {
+    for (const [code, fileName] of LOCALE_FILES) {
+      const filePath = resolve(targetPath, fileName);
+      if (existsSync(filePath)) {
+        collectDictionariesFromFile(filePath, found, new Set([code]));
+      }
+    }
+    return found;
+  }
+
+  collectDictionariesFromFile(targetPath, found, new Set(["EN", "VI", "JA"]));
   return found;
 }
 
