@@ -1,27 +1,18 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="notranslate" translate="no">
   <head>
     <meta charset="UTF-8" />
+    <meta name="google" content="notranslate" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex,nofollow,noarchive" />
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#f6f8fc" />
-    <script>
-      (function () {
-        try {
-          if (localStorage.getItem("kumiro:theme") === "dark") {
-            document.documentElement.setAttribute("data-theme", "dark");
-            var cs = document.querySelector('meta[name="color-scheme"]');
-            if (cs) cs.setAttribute("content", "dark");
-          }
-        } catch (e) {}
-      })();
-    </script>
-    <title>Kumiro · Internal operations</title>
+    <script src="/theme-init.js"></script>
+    <title>Kumiro — Internal operations</title>
     <link rel="icon" type="image/svg+xml" href="../../packages/brand/assets/icon.svg" />
   </head>
-  <body>
-    <div id="root"></div>
+  <body translate="no" class="notranslate">
+    <div id="root" translate="no" class="notranslate"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

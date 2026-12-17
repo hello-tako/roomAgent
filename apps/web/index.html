@@ -6,17 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#f6f8fc" />
-    <script>
-      (function () {
-        try {
-          if (localStorage.getItem("kumiro:theme") === "dark") {
-            document.documentElement.setAttribute("data-theme", "dark");
-            var cs = document.querySelector('meta[name="color-scheme"]');
-            if (cs) cs.setAttribute("content", "dark");
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
     <meta
       name="description"
       content="Kumiro is the real-time multi-agent control room. Connect Claude Code, Codex, Gemini CLI, and Cursor over MCP to split tasks, lease files, and merge verified PRs."

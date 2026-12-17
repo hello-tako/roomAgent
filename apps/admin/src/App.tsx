@@ -95,32 +95,54 @@ export function AccessGate({
 
 export function App() {
   const [gate, setGate] = useState<Gate>("checking"),
-    [attempt, setAttempt] = useState(0);
+    [attempt, setAttempt] = useState({ seq: 0, silent: false }),
+    [reverifyError, setReverifyError] = useState(false);
   const { theme, toggleTheme } = useAdminTheme();
-  const revoke = useCallback(() => setGate("denied"), []);
-  const verify = useCallback(() => {
-    setGate("checking");
-    setAttempt((n) => n + 1);
+  const revoke = useCallback(() => {
+    setReverifyError(false);
+    setGate("denied");
   }, []);
+  const verify = useCallback((silent = false) => {
+    if (!silent) {
+      setReverifyError(false);
+      setGate("checking");
+    }
+    setAttempt((prev) => ({ seq: prev.seq + 1, silent }));
+  }, []);
+  const retry = useCallback(() => verify(false), [verify]);
   useEffect(() => {
     const c = new AbortController();
     void api
       .authorize(c.signal)
       .then(() => {
-        if (!c.signal.aborted) setGate("allowed");
+        if (!c.signal.aborted) {
+          setReverifyError(false);
+          setGate("allowed");
+        }
       })
       .catch((e: unknown) => {
-        if (!c.signal.aborted)
-          setGate(e instanceof ApiError && e.denied ? "denied" : "unavailable");
+        if (c.signal.aborted) return;
+        if (e instanceof ApiError && e.denied) {
+          setReverifyError(false);
+          setGate("denied");
+          return;
+        }
+        if (attempt.silent) {
+          setReverifyError(true);
+          setGate((prev) => (prev === "allowed" ? prev : "unavailable"));
+          return;
+        }
+        setReverifyError(false);
+        setGate("unavailable");
       });
     return () => c.abort();
   }, [attempt]);
   useEffect(() => {
     const visible = () => {
-      if (document.visibilityState === "visible") verify();
+      if (document.visibilityState === "visible") verify(true);
     };
     const shown = (e: PageTransitionEvent) => {
-      if (e.persisted) verify();
+      if (e.persisted) verify(true);
     };
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("pageshow", shown);
@@ -130,23 +152,42 @@ export function App() {
     };
   }, [verify]);
   return gate === "allowed" ? (
-    <Suspense
-      fallback={
-        <main className="gate">
-          <div className="gateHead">
-            <Identity />
-            <AdminThemeToggle theme={theme} onToggle={toggleTheme} />
-          </div>
-          <section className="panel">
-            <p className="eyebrow">PLATFORM OPERATIONS</p>
-            <p role="status">Loading admin workspace…</p>
-          </section>
-        </main>
-      }
-    >
-      <AdminWorkspace revoke={revoke} theme={theme} onToggleTheme={toggleTheme} />
-    </Suspense>
+    <>
+      {reverifyError && (
+        <div
+          role="status"
+          className="notice noticeError"
+          style={{
+            borderRadius: 0,
+            borderInline: 0,
+            borderTop: 0,
+            justifyContent: "space-between",
+          }}
+        >
+          <span>Could not re-verify your session. Unsaved work was kept.</span>
+          <button type="button" onClick={() => verify(true)}>
+            <RefreshCw size={14} /> Check again
+          </button>
+        </div>
+      )}
+      <Suspense
+        fallback={
+          <main className="gate">
+            <div className="gateHead">
+              <Identity />
+              <AdminThemeToggle theme={theme} onToggle={toggleTheme} />
+            </div>
+            <section className="panel">
+              <p className="eyebrow">PLATFORM OPERATIONS</p>
+              <p role="status">Loading admin workspace…</p>
+            </section>
+          </main>
+        }
+      >
+        <AdminWorkspace revoke={revoke} theme={theme} onToggleTheme={toggleTheme} />
+      </Suspense>
+    </>
   ) : (
-    <AccessGate gate={gate} retry={verify} theme={theme} onToggleTheme={toggleTheme} />
+    <AccessGate gate={gate} retry={retry} theme={theme} onToggleTheme={toggleTheme} />
   );
 }

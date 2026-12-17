@@ -452,7 +452,7 @@ function DataView({
           <ControlPlaneV2 revoke={revoke} refreshKey={version} />
         </Suspense>
       ) : res.kind === "overview" ? (
-        <Overview data={res.data} navigate={navigate} />
+        <Overview data={res.data} navigate={navigate} revoke={revoke} />
       ) : res.kind === "detail" ? (
         <Organization row={res.data} actions={actions} />
       ) : section !== "overview" && section !== "commercial" && section !== "control-plane" ? (

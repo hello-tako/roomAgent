@@ -710,7 +710,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         ? {
             id: "workspace",
             label: mCopy.workspace,
-            to: `${CONSOLE_URL}/tasks`,
+            to: `${CONSOLE_URL}/settings`,
             matchPrefixes: [
               `${CONSOLE_URL}/tasks`,
               `${CONSOLE_URL}/prs`,
@@ -776,6 +776,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     ];
   }, [
     firstRoomHref,
+    locale,
     t.console.nav.agents,
     t.console.nav.rooms,
     t.console.nav.tasks,
@@ -1239,7 +1240,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
     <ConsoleContext.Provider value={ctxValue}>
       <div
         translate="no"
-        className="notranslate v8-console flex min-h-screen overflow-x-hidden bg-[var(--k-bg)] text-[var(--k-text)]"
+        className="notranslate v8-console flex min-h-screen overflow-x-clip bg-[var(--k-bg)] text-[var(--k-text)]"
       >
         {/* Desktop Precision Cool Slate Rail */}
         <aside

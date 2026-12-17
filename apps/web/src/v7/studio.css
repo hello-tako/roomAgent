@@ -187,6 +187,7 @@
   .v7 .message { margin-block: 16px; font-size: 14.5px; }
 }
 
-:root[data-theme="dark"] .v7 .app-badge img[src*="openai-black"] {
+:root[data-theme="dark"] .v7 .app-badge img[src*="openai-black"],
+:root[data-theme="dark"] .v7 .app-badge img[src*="cursor-black"] {
   filter: invert(1) brightness(1.1);
 }

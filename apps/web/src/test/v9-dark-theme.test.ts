@@ -312,23 +312,35 @@ describe("V9 Optical Obsidian Dark Theme & Dual-Theme Switching", () => {
     }
   });
 
-  it("embeds zero-hex Zero-FOUC theme bootstrap scripts in web, admin, and offline HTML files", () => {
-    const htmlPaths = [
-      "apps/web/index.html",
-      "apps/admin/index.html",
-      "apps/web/public/offline.html",
+  it("loads zero-hex Zero-FOUC theme bootstrap scripts in web, admin, and offline HTML files without CSP-breaking inline scripts in app shells", () => {
+    const externalEntries: ReadonlyArray<readonly [string, string]> = [
+      ["apps/web/index.html", "apps/web/public/theme-init.js"],
+      ["apps/admin/index.html", "apps/admin/public/theme-init.js"],
     ];
-    for (const rel of htmlPaths) {
-      const html = readFileSync(join(ROOT_DIR, rel), "utf8");
-      const inlineScripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(
-        (m) => m[1] ?? "",
+    for (const [htmlRel, scriptRel] of externalEntries) {
+      const html = readFileSync(join(ROOT_DIR, htmlRel), "utf8");
+      expect(html, `${htmlRel} missing external /theme-init.js script`).toContain(
+        '<script src="/theme-init.js"></script>',
       );
-      const bootstrapScript = inlineScripts.find((body) => body.includes(THEME_STORAGE_KEY));
-      expect(bootstrapScript, `${rel} missing Zero-FOUC kumiro:theme script`).toBeDefined();
+      const nonEmptyInline = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].filter(
+        (m) => (m[1] ?? "").trim().length > 0,
+      );
+      expect(nonEmptyInline, `${htmlRel} must not contain inline scripts`).toHaveLength(0);
+      const bootstrapScript = readFileSync(join(ROOT_DIR, scriptRel), "utf8");
+      expect(bootstrapScript).toContain(THEME_STORAGE_KEY);
       expect(bootstrapScript).toContain('setAttribute("data-theme", "dark")');
       expect(bootstrapScript).toContain('meta[name="color-scheme"]');
       expect(bootstrapScript).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     }
+
+    const offlineHtml = readFileSync(join(ROOT_DIR, "apps/web/public/offline.html"), "utf8");
+    const offlineInline = [...offlineHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
+      .map((m) => m[1] ?? "")
+      .find((body) => body.includes(THEME_STORAGE_KEY));
+    expect(offlineInline, "apps/web/public/offline.html missing kumiro:theme script").toBeDefined();
+    expect(offlineInline).toContain('setAttribute("data-theme", "dark")');
+    expect(offlineInline).toContain('meta[name="color-scheme"]');
+    expect(offlineInline).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
   it("switches light <-> dark via ThemeToggle, persists kumiro:theme, syncs document meta, storage events, and Alt+Shift+T", async () => {
