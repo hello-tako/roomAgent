@@ -33,7 +33,7 @@ import {
 import { registerBillingRoutes } from "./billing-route";
 import { registerOAuthRoutes } from "./oauth-route";
 import { registerGatewayTokenRoutes } from "./gateway-auth";
-import { registerMcpOAuthRoutes } from "./mcp-oauth-route";
+import { purgeExpiredMcpOAuthClients, registerMcpOAuthRoutes } from "./mcp-oauth-route";
 import { registerWebhookRoutes } from "./webhooks-route";
 import { registerV1RestRoutes } from "./v1-rest-route";
 import { registerA2ARoutes } from "./a2a-route";
@@ -120,6 +120,7 @@ app.use("*", async (c, next) => {
   const requestId = requestIdFrom(c.req.header("x-request-id"));
   c.set("requestId", requestId);
   if (c.req.method === "OPTIONS") {
+    c.header("cache-control", "no-store");
     return applyCors(c, originDecision(c));
   }
   const origin = originDecision(c);
@@ -737,6 +738,19 @@ app.post("/join", async (c) => {
 
 app.post("/j/:token", async (c) => {
   const requestId = c.get("requestId");
+  if (isUltraFlagEnabled(c.env, "V11_KNOCK_PAIR_ENABLED")) {
+    return c.json(
+      {
+        error: {
+          code: "DEPRECATED_ENDPOINT",
+          message: "Path-embedded join tokens are disabled. Use POST /join with a JSON body.",
+          request_id: requestId,
+        },
+      },
+      410,
+    );
+  }
+  c.header("deprecation", "true");
   if (await rateLimitedByIp(c.env.DB, c.req.header("cf-connecting-ip"), "join", 20)) {
     return c.json(
       { error: { code: "THROTTLED", message: "Join was rejected.", request_id: requestId } },
@@ -957,6 +971,7 @@ for (const tokenPattern of ["/orgs/:orgId/tokens", "/orgs/:orgId/tokens/*"]) {
 
 for (const pattern of [
   "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
   "/.well-known/oauth-authorization-server",
   "/oauth/mcp/*",
   "/acp/*",
@@ -1193,6 +1208,7 @@ export default {
     if (isV7GatewayEnabled(env)) {
       ctx.waitUntil(dispatchRoomNotifications(env, event.scheduledTime));
       ctx.waitUntil(purgeDeletedRooms(env, event.scheduledTime));
+      ctx.waitUntil(purgeExpiredMcpOAuthClients(env, event.scheduledTime));
       ctx.waitUntil(runDailySummaries(env, event.scheduledTime));
     }
     if (isUltraFlagEnabled(env, "W1_OBSERVABILITY_ADMIN_ENABLED")) {

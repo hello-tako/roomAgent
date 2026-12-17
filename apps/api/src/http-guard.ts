@@ -1,10 +1,72 @@
 import type { Context } from "hono";
+import { isUltraFlagEnabled } from "./ultra-flags";
+import { isV7GatewayEnabled } from "./v7-flag";
 
 type GuardContext = Context<{ Bindings: Env; Variables: { requestId: string } }>;
 
 export type OriginDecision = "absent" | "match" | "reject";
 
 const LOOPBACK_ORIGINS = new Set(["http://127.0.0.1:5173", "http://localhost:5173"]);
+
+const PUBLIC_DISCOVERY_PATHS = new Set([
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/agent-card.json",
+  "/v1/openapi.json",
+  "/v1/openapi-gpt.json",
+  "/skill.md",
+  "/llms.txt",
+]);
+
+const MCP_CIMD_CORS_PATHS = new Set([
+  "/mcp",
+  "/oauth/mcp/register",
+  "/oauth/mcp/token",
+  "/oauth/mcp/device",
+  "/oauth/mcp/revoke",
+]);
+
+function isValidPublicBrowserOrigin(origin: string): boolean {
+  if (typeof origin !== "string" || origin.length === 0 || origin.length > 256) {
+    return false;
+  }
+  for (const ch of origin) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== origin || parsed.username || parsed.password) {
+    return false;
+  }
+  if (parsed.protocol === "https:") {
+    return parsed.hostname.length > 0;
+  }
+  if (
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "[::1]")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isMcpCimdOpenCorsPath(env: Env, path: string): boolean {
+  return (
+    MCP_CIMD_CORS_PATHS.has(path) &&
+    isV7GatewayEnabled(env) &&
+    isUltraFlagEnabled(env, "V11_MCP_2_CIMD_ENABLED")
+  );
+}
 
 export function configuredOrigin(env: Env): string | null {
   const value = (env as unknown as { WEB_ORIGIN?: unknown }).WEB_ORIGIN;
@@ -35,6 +97,12 @@ export function originDecision(c: GuardContext): OriginDecision {
   }
   const vars = c.env as Env & { LANDING_ORIGIN?: string; ADMIN_ORIGIN?: string };
   const path = c.req.path;
+  if (PUBLIC_DISCOVERY_PATHS.has(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
+    return isValidPublicBrowserOrigin(origin) ? "match" : "reject";
+  }
+  if (isMcpCimdOpenCorsPath(c.env, path)) {
+    return isValidPublicBrowserOrigin(origin) ? "match" : "reject";
+  }
   if (path === "/billing/plans" && origin === vars.LANDING_ORIGIN && origin) return "match";
   if (isPublicLandingReadPath(path) && (c.req.method === "GET" || c.req.method === "OPTIONS")) {
     const webOrigin = configuredOrigin(c.env);
@@ -117,23 +185,42 @@ export function applyCors(c: GuardContext, decision: OriginDecision): Response |
     vars.LANDING_ORIGIN.length > 0 &&
     origin === vars.LANDING_ORIGIN;
   c.header("access-control-allow-origin", origin);
-  c.header("vary", "origin");
+  const varyValues =
+    c.req.method === "OPTIONS"
+      ? ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"]
+      : ["Origin"];
+  const existingVary = c.finalized ? (c.res.headers.get("vary") ?? "") : "";
+  const seenVary = new Set(
+    existingVary
+      .split(",")
+      .map((v) => v.trim().toLowerCase())
+      .filter((v) => v.length > 0),
+  );
+  for (const value of varyValues) {
+    const lower = value.toLowerCase();
+    if (!seenVary.has(lower)) {
+      seenVary.add(lower);
+      c.header("vary", value, { append: true });
+    }
+  }
   if (
     c.req.path !== "/public/waitlist" &&
     !isPublicLandingReadPath(c.req.path) &&
     !c.req.path.startsWith("/v1/shares/") &&
-    !isLandingPublicW7
+    !isLandingPublicW7 &&
+    !PUBLIC_DISCOVERY_PATHS.has(c.req.path) &&
+    !isMcpCimdOpenCorsPath(c.env, c.req.path)
   ) {
     c.header("access-control-allow-credentials", "true");
   }
   c.header(
     "access-control-allow-headers",
-    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion",
+    "authorization, dpop, content-type, idempotency-key, x-idempotency-key, x-employee-id, x-request-id, x-csrf-token, x-org-id, x-correlation-id, x-filename, x-task-id, x-checksum-sha256, x-artifact-size, last-event-id, x-share-password, x-marketplace-moderator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, cf-access-jwt-assertion, x-mcp-subscription-id",
   );
   c.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   c.header(
     "access-control-expose-headers",
-    "content-disposition, x-checksum-sha256, x-request-id, retry-after, x-ratelimit-limit, x-ratelimit-remaining, mcp-session-id",
+    "content-disposition, x-checksum-sha256, x-request-id, retry-after, x-ratelimit-limit, x-ratelimit-remaining, mcp-session-id, www-authenticate",
   );
   c.header("access-control-max-age", "600");
   if (c.req.method === "OPTIONS") {

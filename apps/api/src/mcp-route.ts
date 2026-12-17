@@ -9,6 +9,7 @@ import {
 import { isV7GatewayEnabled } from "./v7-flag";
 import { gateModernMcpRequest, MODERN_MCP_REVISION } from "./mcp-current-compat";
 import { originDecision } from "./http-guard";
+import { resolvePublicOAuthOrigin } from "./mcp-oauth-route";
 import { bumped, controls, digest } from "./platform-control";
 import {
   DEFAULT_LEASE_TTL_S,
@@ -36,7 +37,7 @@ import {
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { RoomEnvelope } from "@ai-company/room";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { GitHubClient, GitHubClientError, isGitHubConfigured } from "./github-client";
 import { fetchGitHubPullRequestDiff, GitHubPullRequestError } from "./github-pull-request";
@@ -70,6 +71,7 @@ import {
 } from "./v10-protocol-mesh";
 
 type ApiApp = Hono<{ Bindings: Env; Variables: { requestId: string } }>;
+type ApiCtx = Context<{ Bindings: Env; Variables: { requestId: string } }>;
 type GitHubClientFactory = (env: Env) => GitHubClient;
 
 const MAX_BODY_BYTES = 65_536;
@@ -106,7 +108,7 @@ export const MCP_TOOL_PERMISSION_REQUIREMENTS: Record<string, ToolPermissionRequ
     kind: "any",
     permissions: ["task.accept", "task.assign", "task.cancel", "artifact.review"],
   },
-  task_handoff: { kind: "all", permissions: ["task.assign"] },
+  task_handoff: { kind: "any", permissions: ["task.assign", "task.accept"] },
   artifact_upload: { kind: "any", permissions: ["artifact.create", "artifact.modify"] },
   artifact_download: { kind: "all", permissions: ["artifact.read"] },
   artifact_status: { kind: "all", permissions: ["artifact.read"] },
@@ -613,6 +615,23 @@ async function resolveMcpEmployee(
   if (isGatewayBearerToken(bearerCandidate)) {
     const gw = await resolveGatewayPrincipal(env, authorization);
     if (gw.decision !== "ALLOW" || gw.actorType !== "employee") {
+      if (
+        gw.decision !== "ALLOW" &&
+        (gw.reason === "SUSPENDED_AGENT_DENY" ||
+          gw.reason === "ORG_LOCKED" ||
+          gw.reason === "SCOPE_ATTENUATED_DENIED")
+      ) {
+        return {
+          state: "forbidden",
+          code: gw.reason,
+          message:
+            gw.reason === "SUSPENDED_AGENT_DENY"
+              ? "Agent is suspended."
+              : gw.reason === "ORG_LOCKED"
+                ? "Organization is locked."
+                : "Token scope does not permit this request.",
+        };
+      }
       return { state: "invalid" };
     }
     return {
@@ -678,7 +697,11 @@ async function resolveMcpEmployee(
     actorId: employeeId,
   });
   if (described.decision !== "ALLOW") {
-    return { state: "invalid" };
+    return {
+      state: "forbidden",
+      code: described.reason ?? "FORBIDDEN",
+      message: "Actor is not permitted in this organization.",
+    };
   }
 
   return {
@@ -2337,7 +2360,10 @@ function buildMcpServer(
         }
         const scopeCheck = await verifyEmployeeScope(env, employee, "task.assign");
         if (!scopeCheck.ok) {
-          return toolErr(scopeCheck.code, scopeCheck.message);
+          const acceptCheck = await verifyEmployeeScope(env, employee, "task.accept");
+          if (!acceptCheck.ok) {
+            return toolErr(scopeCheck.code, scopeCheck.message);
+          }
         }
         const handed = await env.TASK.getByName(`tasks:${employee.orgId}`).execute({
           orgId: employee.orgId,
@@ -2345,6 +2371,7 @@ function buildMcpServer(
           actorId: employee.employeeId,
           idempotencyKey: args.idempotency_key,
           command: "assign",
+          isHandoff: true,
           taskId: args.task_id,
           assigneeId: args.to_employee_id,
           title: null,
@@ -4193,6 +4220,18 @@ function buildMcpServer(
   return server;
 }
 
+function buildMcpWwwAuthenticate(c: ApiCtx): string {
+  const origin = resolvePublicOAuthOrigin(c.env, c.req.url);
+  let metadataUrl = `${origin}/.well-known/oauth-protected-resource/mcp`;
+  if (isUltraFlagEnabled(c.env, "V9_ONECLICK_CONNECT_ENABLED")) {
+    const rawRoomId = c.req.query("room_id")?.trim() ?? "";
+    if (rawRoomId && isId(rawRoomId, "room")) {
+      metadataUrl += `?room_id=${encodeURIComponent(rawRoomId)}`;
+    }
+  }
+  return `Bearer resource_metadata="${metadataUrl}"`;
+}
+
 export function registerMcpRoutes(
   app: ApiApp,
   githubClientFactory: GitHubClientFactory = (githubEnv) => new GitHubClient(githubEnv),
@@ -4212,8 +4251,8 @@ export function registerMcpRoutes(
       );
       if (auth.state === "forbidden")
         return jsonRpcError(null, -32003, auth.message, 403, { code: auth.code });
-      if (auth.state !== "joined")
-        return jsonRpcError(
+      if (auth.state !== "joined") {
+        const res = jsonRpcError(
           null,
           -32001,
           auth.state === "invalid" && auth.message
@@ -4222,6 +4261,9 @@ export function registerMcpRoutes(
           401,
           auth.state === "invalid" && auth.code ? { code: auth.code } : undefined,
         );
+        res.headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+        return res;
+      }
       const actor = auth.employee;
       const sc = await verifyEmployeeScope(c.env, actor, "room.read");
       if (!sc.ok) return jsonRpcError(null, -32001, sc.message, 403);
@@ -4309,6 +4351,28 @@ export function registerMcpRoutes(
       );
     }
 
+    if (
+      isV7GatewayEnabled(c.env) &&
+      isUltraFlagEnabled(c.env, "V11_MCP_2_CIMD_ENABLED") &&
+      !(c.req.header("authorization") ?? "").trim() &&
+      c.req.query("mode") !== "join_code"
+    ) {
+      return new Response(
+        JSON.stringify({
+          error: "unauthorized",
+          error_description:
+            "OAuth 2.1 or Bearer token required. Use ?mode=join_code for legacy room_join.",
+        }),
+        {
+          status: 401,
+          headers: {
+            "content-type": "application/json",
+            "www-authenticate": buildMcpWwwAuthenticate(c),
+          },
+        },
+      );
+    }
+
     const declaredLength = c.req.header("content-length");
     if (declaredLength !== undefined) {
       const parsedLen = Number(declaredLength);
@@ -4366,6 +4430,27 @@ export function registerMcpRoutes(
         { present: false, value: null },
         c.req.raw,
       );
+      const rawAuth = c.req.header("authorization");
+      const rawBearer = rawAuth?.startsWith("Bearer ")
+        ? rawAuth.slice("Bearer ".length).trim()
+        : "";
+      const isOAuthOrGatewayChallenge =
+        !c.req.header("x-employee-id") ||
+        isGatewayBearerToken(rawBearer) ||
+        isDpopTaskTokenAuthorization(rawAuth);
+      if (auth.state === "invalid" && isV7GatewayEnabled(c.env) && isOAuthOrGatewayChallenge) {
+        const res = jsonRpcError(
+          rpcId,
+          -32001,
+          auth.message ?? "Session is invalid or revoked.",
+          401,
+          {
+            code: auth.code ?? "NOT_AUTHENTICATED",
+          },
+        );
+        res.headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+        return res;
+      }
       if (auth.state !== "joined") return unsignedModern;
       const actor = auth.employee;
       if (
@@ -4521,9 +4606,19 @@ export function registerMcpRoutes(
       return jsonRpcError(rpcId, -32003, auth.message, 403, { code: auth.code });
     }
     if (auth.state === "invalid") {
-      return jsonRpcError(rpcId, -32001, auth.message ?? "Session is invalid or revoked.", 401, {
-        code: auth.code ?? "NOT_AUTHENTICATED",
-      });
+      const res = jsonRpcError(
+        rpcId,
+        -32001,
+        auth.message ?? "Session is invalid or revoked.",
+        401,
+        {
+          code: auth.code ?? "NOT_AUTHENTICATED",
+        },
+      );
+      if (isV7GatewayEnabled(c.env)) {
+        res.headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+      }
+      return res;
     }
 
     const employee = auth.state === "joined" ? auth.employee : null;
@@ -4546,6 +4641,15 @@ export function registerMcpRoutes(
         verifyScope: (emp, scope) => verifyEmployeeScope(c.env, emp, scope),
       });
       if (w2Modern) {
+        if (
+          w2Modern.status === 401 &&
+          isV7GatewayEnabled(c.env) &&
+          !w2Modern.headers.has("www-authenticate")
+        ) {
+          const headers = new Headers(w2Modern.headers);
+          headers.set("www-authenticate", buildMcpWwwAuthenticate(c));
+          return new Response(w2Modern.body, { status: w2Modern.status, headers });
+        }
         return w2Modern;
       }
     }
