@@ -86,6 +86,7 @@ import {
   OrchestratorNodeIcon,
 } from "../shared/kumiro-icons";
 import { AgentState } from "../shared/motion/AgentState";
+import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 import {
@@ -290,6 +291,8 @@ export function RoomPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
+  const [confirmEmergencyStop, setConfirmEmergencyStop] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const [rightTab, setRightTab] = useState<InspectorTab>(
     () => normalizeStageParam(searchParams.get("stage")) ?? "tasks",
   );
@@ -821,14 +824,25 @@ export function RoomPage() {
   };
 
   const handleTogglePause = async () => {
-    if (!orgId || !activeRoomId || !detail) return;
+    if (!orgId || !activeRoomId || !detail || pauseBusy) return;
     const isPaused = detail.room.status === "paused";
-    await applyRoomControl(orgId, activeRoomId, isPaused ? "resume" : "pause");
-    pushToast({
-      tone: isPaused ? "success" : "warning",
-      title: isPaused ? "Room resumed" : "Room paused (Emergency Stop)",
-    });
-    await refreshSidePanels();
+    setPauseBusy(true);
+    try {
+      await applyRoomControl(orgId, activeRoomId, isPaused ? "resume" : "pause");
+      pushToast({
+        tone: isPaused ? "success" : "warning",
+        title: isPaused ? "Room resumed" : "Room paused (Emergency Stop)",
+      });
+      await refreshSidePanels();
+    } catch (err) {
+      pushToast({
+        tone: "error",
+        title: isPaused ? "Could not resume room" : "Could not pause room",
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setPauseBusy(false);
+    }
   };
 
   const handleSend = async (e?: FormEvent) => {
@@ -1745,9 +1759,16 @@ export function RoomPage() {
 
           <button
             type="button"
+            disabled={pauseBusy}
             aria-label={isPaused ? "Resume Room" : "Emergency Stop"}
-            onClick={() => void handleTogglePause()}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[12px] font-semibold transition-colors ${
+            onClick={() => {
+              if (isPaused) {
+                void handleTogglePause();
+              } else {
+                setConfirmEmergencyStop(true);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[12px] font-semibold transition-colors disabled:opacity-50 ${
               isPaused
                 ? "border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]"
                 : "border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] text-[var(--k-danger)] hover:border-[var(--k-danger)]"
@@ -2607,6 +2628,23 @@ export function RoomPage() {
             )}
         </div>
       </Modal>
+
+      <ConfirmDialog
+        open={confirmEmergencyStop}
+        tone="danger"
+        title="Trigger emergency stop?"
+        description={`Pause #${detail.room.name} and halt active agent execution and messaging until an operator resumes the room.`}
+        confirmLabel="Pause room"
+        busy={pauseBusy}
+        onCancel={() => setConfirmEmergencyStop(false)}
+        onConfirm={async () => {
+          try {
+            await handleTogglePause();
+          } finally {
+            setConfirmEmergencyStop(false);
+          }
+        }}
+      />
     </div>
   );
 }

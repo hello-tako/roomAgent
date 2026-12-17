@@ -4,7 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "exports": {
+    ".": "./src/index.ts",
     "./BrandMark": "./src/BrandMark.tsx",
+    "./ConfirmDialog": "./src/ConfirmDialog.tsx",
     "./theme": "./src/theme.ts"
   },
   "dependencies": {

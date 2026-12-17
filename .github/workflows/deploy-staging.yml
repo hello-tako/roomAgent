@@ -35,11 +35,11 @@ jobs:
       - name: Guard allowed staging branches
         run: |
           case "${GITHUB_REF}" in
-            refs/heads/main|refs/heads/v7/*|refs/heads/v9/*|refs/heads/v10/*)
+            refs/heads/main|refs/heads/v7/*|refs/heads/v9/*|refs/heads/v10/*|refs/heads/v11/*|refs/heads/v12/*)
               echo "Allowed staging deploy ref: ${GITHUB_REF}"
               ;;
             *)
-              echo "Ref ${GITHUB_REF} is not allowed for staging deploy (must be main, v7/*, v9/*, or v10/*)." >&2
+              echo "Ref ${GITHUB_REF} is not allowed for staging deploy (must be main, v7/*, v9/*, v10/*, v11/*, or v12/*)." >&2
               exit 1
               ;;
           esac
@@ -66,6 +66,7 @@ jobs:
         env:
           VITE_BRAND_ENV: staging-kumiro
           VITE_ENABLE_SIGNUP: "true"
+          VITE_V7_UI_ENABLED: "0"
           VITE_W4_PACKS_ENGINE_ENABLED: "1"
           VITE_W4_GALLERY_ENABLED: "1"
           VITE_W5_INTEGRATIONS_ENABLED: "1"

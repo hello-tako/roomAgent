@@ -66,6 +66,31 @@ function setInput(container: Host, id: string, value: string) {
   });
 }
 
+async function confirmDialog(container: Host, requireText?: string) {
+  const byTestId = (id: string) => {
+    const node = container.all().find((n) => n.attributes["data-testid"] === id);
+    if (!node) throw new Error(`Missing data-testid="${id}"`);
+    return node;
+  };
+  expect(byTestId("confirm-dialog").attributes.role).toBe("alertdialog");
+  if (requireText) {
+    const input = byTestId("confirm-dialog-input");
+    expect(byTestId("confirm-dialog-confirm").attributes).toHaveProperty("disabled");
+    input.setAttribute("value", requireText);
+    const ev = new Event("input", { bubbles: true });
+    Object.defineProperty(ev, "target", { value: input });
+    await act(async () => {
+      container.dispatchEvent(ev);
+    });
+  }
+  const btn = byTestId("confirm-dialog-confirm");
+  const click = new Event("click", { bubbles: true, cancelable: true });
+  Object.defineProperty(click, "target", { value: btn });
+  await act(async () => {
+    container.dispatchEvent(click);
+  });
+}
+
 function submitFormContaining(container: Host, buttonText: string) {
   const button = container.button(buttonText);
   const form = container
@@ -759,10 +784,9 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
     expect(view.text()).toContain("Download JSON");
     expect(await blobs[0]!.text()).toContain("room_1");
 
-    // 3. Schedule 7-day deletion, then cancel it — retention values MUST NOT reset to 365
-    expect(view.button("Request workspace deletion").attributes).toHaveProperty("disabled");
-    await setInput(view, "w1-delete-confirm", "DELETE");
+    // 3. Schedule 7-day deletion via ConfirmDialog, then cancel it — retention values MUST NOT reset to 365
     await view.click("Request workspace deletion");
+    await confirmDialog(view, "DELETE");
     expect(view.text()).toContain("Deletion scheduled");
     expect(view.text()).toContain("2026-12-22T12:00:00Z");
     expect(view.all().find((n) => n.attributes.id === "w1-msg-retention")?.attributes.value).toBe(
@@ -793,6 +817,7 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
 
     await setInput(view, "w1-totp-disable-code", "654321");
     await submitFormContaining(view, "Disable 2FA");
+    await confirmDialog(view);
     expect(view.text()).toContain("2FA Disabled");
   });
 
@@ -996,9 +1021,11 @@ describe("W1-4 Privacy & W1-5 2FA TOTP in SettingsPage", () => {
 
     // Permanent deletion button is available because scheduled_for is in the past
     await view.click("Execute permanent deletion");
+    await confirmDialog(view, "DELETE");
     expect(view.text()).toContain("Storage purge busy. (PURGE_BUSY)");
     failExecute = false;
     await view.click("Execute permanent deletion");
+    await confirmDialog(view, "DELETE");
     expect(view.text()).toContain("Workspace permanently deleted");
 
     // TOTP clipboard rejection does not falsely report "Copied", and "Cancel setup" clears recoveryCodes + error

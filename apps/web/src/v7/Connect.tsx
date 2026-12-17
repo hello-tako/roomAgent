@@ -41,20 +41,23 @@ function Logo({ app }: { app: string }) {
       </span>
     );
   }
-  if (app === "VS Code" || app === "Windsurf") {
+  if (app === "Cursor" || app === "VS Code" || app === "Windsurf") {
+    const logoId = app === "Cursor" ? "cursor" : app === "VS Code" ? "copilot" : "windsurf";
     return (
       <span className="app-badge" aria-hidden="true">
-        <AgentLogo id={app === "VS Code" ? "copilot" : "windsurf"} size={24} />
+        <AgentLogo
+          id={logoId}
+          size={24}
+          className={app === "Cursor" ? "text-[var(--k-text)]" : undefined}
+        />
       </span>
     );
   }
   const icon = app.startsWith("Claude")
     ? "claude"
-    : app === "Cursor"
-      ? "cursor-black"
-      : app === "Gemini CLI"
-        ? "gemini"
-        : "openai-black";
+    : app === "Gemini CLI"
+      ? "gemini"
+      : "openai-black";
   return (
     <span className="app-badge" aria-hidden="true">
       <img src={app === "Telegram" ? plane : `/brand/agents/${icon}.svg`} alt="" />

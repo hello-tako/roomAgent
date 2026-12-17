@@ -48,6 +48,7 @@ import {
   SequenceStreamIcon,
 } from "../shared/kumiro-icons";
 import { useI18n } from "../shared/i18n";
+import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
 import { Badge, EmptyState, Modal, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 import { TaskBoard, boardCommands } from "../shared/TaskBoard";
@@ -530,6 +531,8 @@ export function AgentsPage() {
   const [joinModalEmp, setJoinModalEmp] = useState<EmployeeSummary | null>(null);
   const [issuedCode, setIssuedCode] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [suspendTarget, setSuspendTarget] = useState<EmployeeSummary | null>(null);
+  const [suspendBusy, setSuspendBusy] = useState(false);
 
   const load = useCallback(async () => {
     if (!orgId) return;
@@ -603,12 +606,15 @@ export function AgentsPage() {
   };
 
   const handleSuspend = async (emp: EmployeeSummary) => {
+    setSuspendBusy(true);
     try {
       await suspendEmployee(orgId, emp.id);
       pushToast({ tone: "warning", title: `Suspended ${emp.display_name}` });
       await load();
     } catch {
       pushToast({ tone: "error", title: "Could not suspend this agent" });
+    } finally {
+      setSuspendBusy(false);
     }
   };
 
@@ -787,8 +793,9 @@ export function AgentsPage() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void handleSuspend(emp)}
-                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-danger)]"
+                        disabled={suspendBusy}
+                        onClick={() => setSuspendTarget(emp)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-danger)] disabled:opacity-50"
                       >
                         <ShieldAlert className="h-3.5 w-3.5" />
                         {t.console.suspend}
@@ -931,6 +938,29 @@ export function AgentsPage() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={suspendTarget !== null}
+        tone="danger"
+        title="Suspend agent?"
+        description={
+          suspendTarget
+            ? `Suspend ${suspendTarget.display_name} (${suspendTarget.id})? Active MCP sessions will be blocked until the agent is reinstated.`
+            : ""
+        }
+        confirmLabel={t.console.suspend}
+        busy={suspendBusy}
+        onCancel={() => setSuspendTarget(null)}
+        onConfirm={async () => {
+          const target = suspendTarget;
+          if (!target) return;
+          try {
+            await handleSuspend(target);
+          } finally {
+            setSuspendTarget(null);
+          }
+        }}
+      />
     </div>
   );
 }

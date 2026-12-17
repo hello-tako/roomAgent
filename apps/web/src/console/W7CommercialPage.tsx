@@ -82,6 +82,7 @@ import {
   MerkleAuditIcon,
   ZeroTrustHitlIcon,
 } from "../shared/kumiro-icons";
+import { ConfirmDialog, type ConfirmDialogTone } from "../../../../packages/ui/src/ConfirmDialog";
 import { Badge, EmptyState, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 
@@ -107,19 +108,53 @@ function formatMeterValue(key: UsageMetricKey, val: number): string {
   return val.toLocaleString("en-US");
 }
 
-function billingStatusTone(
-  status: BillingV2Status,
+interface PendingConfirmAction {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  tone?: ConfirmDialogTone;
+  requireText?: string;
+  run: () => Promise<void>;
+}
+
+const PLAN_TIER_RANK: Record<string, number> = {
+  free: 0,
+  pro: 1,
+  team: 2,
+  business: 3,
+  enterprise: 4,
+};
+
+export function billingStatusTone(
+  status: BillingV2Status | (string & {}),
 ): "neutral" | "accent" | "warning" | "success" | "danger" {
-  switch (status) {
+  switch (status.trim().toLowerCase()) {
     case "active":
+    case "paid":
       return "success";
     case "trialing":
+    case "on_trial":
       return "accent";
-    case "past_due":
+    case "grace":
+    case "grace_period":
+    case "canceling":
+    case "cancelling":
+    case "pending_cancel":
     case "dunning":
       return "warning";
+    case "past_due":
+    case "unpaid":
+    case "canceled":
     case "cancelled":
+    case "expired":
+    case "failed":
+    case "payment_failed":
+    case "locked":
+    case "suspended":
     case "refunded":
+    case "revoked":
+    case "removed":
+    case "deleted":
       return "danger";
     default:
       return "neutral";
@@ -226,6 +261,7 @@ export function W7CommercialPage() {
   const [referralKind, setReferralKind] = useState<"referral" | "affiliate">("referral");
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [referralBusy, setReferralBusy] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   useEffect(() => {
     document.title = `${t.w7.title} · Kumiro Console`;
@@ -439,8 +475,7 @@ export function W7CommercialPage() {
     }
   };
 
-  const handleChangePlan = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleChangePlan = async () => {
     if (!orgId) return;
     setBillingBusy(true);
     try {
@@ -471,6 +506,28 @@ export function W7CommercialPage() {
     } finally {
       setBillingBusy(false);
     }
+  };
+
+  const requestChangePlanConfirm = (e: FormEvent) => {
+    e.preventDefault();
+    if (!orgId || billingBusy) return;
+    const currentPlan = billing?.subscription.plan_code ?? "free";
+    const currentInterval = billing?.subscription.billing_interval ?? "monthly";
+    const currentSeats = billing?.subscription.seat_quantity ?? 1;
+    const isDowngrade = (PLAN_TIER_RANK[selectedPlan] ?? 2) < (PLAN_TIER_RANK[currentPlan] ?? 0);
+    const isSeatDecrease = parsedSeats < currentSeats;
+    const isSeatChange = parsedSeats !== currentSeats;
+    setPendingConfirm({
+      tone: isDowngrade || isSeatDecrease ? "warning" : "default",
+      title: isDowngrade
+        ? "Downgrade subscription plan?"
+        : isSeatChange
+          ? "Confirm plan and seat change?"
+          : "Confirm subscription update?",
+      description: `Change subscription from ${currentPlan} (${currentInterval}, ${currentSeats} seat${currentSeats === 1 ? "" : "s"}) to ${selectedPlan} (${selectedInterval}, ${parsedSeats} seat${parsedSeats === 1 ? "" : "s"}). Billing changes apply via Dodo Payments.`,
+      confirmLabel: isDowngrade ? "Confirm downgrade" : "Confirm update",
+      run: handleChangePlan,
+    });
   };
 
   const handleCancelBilling = async () => {
@@ -914,6 +971,8 @@ export function W7CommercialPage() {
   const secondaryBtnCls =
     "inline-flex min-h-[44px] items-center justify-center gap-2 rounded-[12px] border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3.5 py-2 text-[13px] font-medium text-[var(--k-text)] shadow-[var(--k-shadow-xs)] transition-colors hover:border-[var(--k-accent-border)] hover:bg-[var(--k-bg-elevated)] disabled:opacity-50";
 
+  const confirmBusy = billingBusy || rbacBusy || enterpriseBusy || referralBusy;
+
   return (
     <div className="mx-auto w-full max-w-[1280px] min-w-0 space-y-6 p-4 sm:p-6">
       {/* V9 Precision Optical Header */}
@@ -937,7 +996,7 @@ export function W7CommercialPage() {
                   </Badge>
                 )}
               </div>
-              <h1 className="mt-1 break-words font-[var(--k-font-display)] text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+              <h1 className="mt-1 break-words font-(family-name:--k-font-display) text-[22px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
                 {t.w7.title}
               </h1>
               <p className="mt-1 break-words text-[13.5px] text-[var(--k-text-muted)]">
@@ -1028,7 +1087,7 @@ export function W7CommercialPage() {
                       <div className="min-w-0">
                         <h2
                           id="w7-usage-heading"
-                          className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                          className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                         >
                           Usage Meters
                         </h2>
@@ -1134,7 +1193,7 @@ export function W7CommercialPage() {
                         <div className="min-w-0">
                           <h2
                             id="w7-dodo-heading"
-                            className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                            className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                           >
                             Dodo Billing Subscription
                           </h2>
@@ -1192,7 +1251,7 @@ export function W7CommercialPage() {
 
                     <div className="p-4 sm:p-5">
                       <form
-                        onSubmit={(e) => void handleChangePlan(e)}
+                        onSubmit={requestChangePlanConfirm}
                         className="grid grid-cols-1 gap-3.5 sm:grid-cols-3"
                       >
                         <div className="min-w-0">
@@ -1288,7 +1347,16 @@ export function W7CommercialPage() {
                             type="button"
                             data-testid="w7-cancel-btn"
                             disabled={billingBusy}
-                            onClick={() => void handleCancelBilling()}
+                            onClick={() =>
+                              setPendingConfirm({
+                                tone: "danger",
+                                title: "Cancel subscription?",
+                                description:
+                                  "Schedule your subscription to cancel at the end of the current billing period. Paid features will stop after renewal expires.",
+                                confirmLabel: "Cancel subscription",
+                                run: handleCancelBilling,
+                              })
+                            }
                             className={secondaryBtnCls}
                           >
                             Cancel Subscription
@@ -1297,7 +1365,17 @@ export function W7CommercialPage() {
                             type="button"
                             data-testid="w7-refund-btn"
                             disabled={billingBusy}
-                            onClick={() => void handleRefundBilling()}
+                            onClick={() =>
+                              setPendingConfirm({
+                                tone: "danger",
+                                requireText: "REFUND",
+                                title: "Request 14-day 100% refund?",
+                                description:
+                                  "Refund your eligible payment under the 14-day guarantee. Active paid subscription access will be reversed.",
+                                confirmLabel: "Confirm refund",
+                                run: handleRefundBilling,
+                              })
+                            }
                             className={secondaryBtnCls}
                           >
                             Request 14d 100% Refund
@@ -1312,7 +1390,7 @@ export function W7CommercialPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h2
                         id="w7-invoices-heading"
-                        className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                        className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                       >
                         Invoices
                       </h2>
@@ -1361,18 +1439,7 @@ export function W7CommercialPage() {
                                   {formatCentsUsd(inv.amount_cents)}
                                 </td>
                                 <td className="px-3.5 py-2.5">
-                                  <Badge
-                                    tone={
-                                      inv.status === "paid"
-                                        ? "success"
-                                        : inv.status === "refunded" ||
-                                            inv.status === "payment_failed"
-                                          ? "danger"
-                                          : "neutral"
-                                    }
-                                  >
-                                    {inv.status}
-                                  </Badge>
+                                  <Badge tone={billingStatusTone(inv.status)}>{inv.status}</Badge>
                                 </td>
                                 <td className="px-3.5 py-2.5 font-mono text-[12px] text-[var(--k-text-muted)] tabular-nums">
                                   {inv.created_at.slice(0, 10)}
@@ -1422,7 +1489,7 @@ export function W7CommercialPage() {
                       <div className="min-w-0">
                         <h2
                           id="w7-rbac-roles-heading"
-                          className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                          className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                         >
                           5-Role Member Bindings
                         </h2>
@@ -1484,7 +1551,7 @@ export function W7CommercialPage() {
                 </section>
 
                 <aside className={`${railCardCls} xl:col-span-4`} aria-label="Assign member role">
-                  <h3 className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
+                  <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
                     Assign Role
                   </h3>
                   <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
@@ -1562,7 +1629,7 @@ export function W7CommercialPage() {
                       </div>
                       <h2
                         id="w7-groups-heading"
-                        className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                        className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                       >
                         User Groups
                       </h2>
@@ -1609,7 +1676,15 @@ export function W7CommercialPage() {
                                     data-testid={`w7-remove-group-member-${grp.id}-${uid}`}
                                     aria-label={`Remove ${uid} from ${grp.name}`}
                                     disabled={rbacBusy}
-                                    onClick={() => void handleRemoveGroupMember(grp.id, uid)}
+                                    onClick={() =>
+                                      setPendingConfirm({
+                                        tone: "danger",
+                                        title: "Remove group member?",
+                                        description: `Remove ${uid} from group "${grp.name}"?`,
+                                        confirmLabel: "Remove member",
+                                        run: () => handleRemoveGroupMember(grp.id, uid),
+                                      })
+                                    }
                                     className="rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--k-text-secondary)] hover:text-[var(--k-danger)] disabled:opacity-50"
                                   >
                                     Remove
@@ -1657,7 +1732,7 @@ export function W7CommercialPage() {
                 </section>
 
                 <aside className={`${railCardCls} xl:col-span-4`} aria-label="Create user group">
-                  <h3 className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
+                  <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
                     Create Group
                   </h3>
                   <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
@@ -1720,7 +1795,7 @@ export function W7CommercialPage() {
                       <div className="min-w-0">
                         <h2
                           id="w7-transfer-heading"
-                          className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                          className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                         >
                           2-Step Ownership Transfer
                         </h2>
@@ -1775,7 +1850,7 @@ export function W7CommercialPage() {
                                   ? "success"
                                   : tr.status === "pending"
                                     ? "warning"
-                                    : "neutral"
+                                    : billingStatusTone(tr.status)
                               }
                             >
                               {tr.status}
@@ -1801,7 +1876,15 @@ export function W7CommercialPage() {
                                   type="button"
                                   data-testid={`w7-accept-transfer-${tr.id}`}
                                   disabled={rbacBusy || !(acceptTokens[tr.id] ?? "").trim()}
-                                  onClick={() => void handleAcceptTransfer(tr.id)}
+                                  onClick={() =>
+                                    setPendingConfirm({
+                                      tone: "danger",
+                                      title: "Accept ownership transfer?",
+                                      description: `Transfer organization ownership from ${tr.from_user_id} to ${tr.to_user_id}?`,
+                                      confirmLabel: "Accept transfer",
+                                      run: () => handleAcceptTransfer(tr.id),
+                                    })
+                                  }
                                   className={primaryBtnCls}
                                 >
                                   Accept Transfer
@@ -1810,7 +1893,15 @@ export function W7CommercialPage() {
                                   type="button"
                                   data-testid={`w7-cancel-transfer-${tr.id}`}
                                   disabled={rbacBusy}
-                                  onClick={() => void handleCancelTransfer(tr.id)}
+                                  onClick={() =>
+                                    setPendingConfirm({
+                                      tone: "warning",
+                                      title: "Cancel ownership transfer?",
+                                      description: `Cancel the pending ownership transfer to ${tr.to_user_id}?`,
+                                      confirmLabel: "Cancel transfer",
+                                      run: () => handleCancelTransfer(tr.id),
+                                    })
+                                  }
                                   className={secondaryBtnCls}
                                 >
                                   Cancel
@@ -1828,7 +1919,7 @@ export function W7CommercialPage() {
                   className={`${railCardCls} xl:col-span-4`}
                   aria-label="Initiate ownership transfer"
                 >
-                  <h3 className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
+                  <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
                     Initiate Transfer
                   </h3>
                   <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
@@ -1904,7 +1995,7 @@ export function W7CommercialPage() {
                           <div className="min-w-0">
                             <h2
                               id="w7-sso-heading"
-                              className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                              className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                             >
                               SSO Configuration (OIDC / SAML)
                             </h2>
@@ -2007,7 +2098,7 @@ export function W7CommercialPage() {
                             </div>
                             <h2
                               id="w7-scim-heading"
-                              className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                              className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                             >
                               SCIM v2 Provisioning Tokens
                             </h2>
@@ -2064,7 +2155,15 @@ export function W7CommercialPage() {
                                       type="button"
                                       data-testid={`w7-revoke-scim-${tok.id}`}
                                       disabled={enterpriseBusy}
-                                      onClick={() => void handleRevokeScimToken(tok.id)}
+                                      onClick={() =>
+                                        setPendingConfirm({
+                                          tone: "danger",
+                                          title: "Revoke SCIM token?",
+                                          description: `Revoke "${tok.name}" (${tok.token_hint})? Provisioning clients using this token will lose access immediately.`,
+                                          confirmLabel: "Revoke token",
+                                          run: () => handleRevokeScimToken(tok.id),
+                                        })
+                                      }
                                       className={secondaryBtnCls}
                                     >
                                       Revoke
@@ -2081,7 +2180,7 @@ export function W7CommercialPage() {
                         className={`${railCardCls} xl:col-span-4`}
                         aria-label="Issue SCIM token"
                       >
-                        <h3 className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
+                        <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
                           Issue SCIM Token
                         </h3>
                         <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
@@ -2134,7 +2233,7 @@ export function W7CommercialPage() {
                             <div className="min-w-0">
                               <h2
                                 id="w7-audit-export-heading"
-                                className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                                className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                               >
                                 Scheduled Audit Exports
                               </h2>
@@ -2198,7 +2297,15 @@ export function W7CommercialPage() {
                                     type="button"
                                     data-testid={`w7-delete-export-${exp.id}`}
                                     disabled={enterpriseBusy}
-                                    onClick={() => void handleDeleteAuditExport(exp.id)}
+                                    onClick={() =>
+                                      setPendingConfirm({
+                                        tone: "danger",
+                                        title: "Delete audit export schedule?",
+                                        description: `Delete the ${exp.cadence} ${exp.format} audit export to ${exp.destination_ref}?`,
+                                        confirmLabel: "Delete schedule",
+                                        run: () => handleDeleteAuditExport(exp.id),
+                                      })
+                                    }
                                     className={secondaryBtnCls}
                                   >
                                     Delete
@@ -2214,7 +2321,7 @@ export function W7CommercialPage() {
                         className={`${railCardCls} xl:col-span-4`}
                         aria-label="Schedule audit export"
                       >
-                        <h3 className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
+                        <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
                           Schedule Export
                         </h3>
                         <form
@@ -2305,7 +2412,7 @@ export function W7CommercialPage() {
                         <div className="min-w-0">
                           <h2
                             id="w7-residency-heading"
-                            className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                            className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                           >
                             Data Residency
                           </h2>
@@ -2374,7 +2481,7 @@ export function W7CommercialPage() {
                 <div className="min-w-0">
                   <h2
                     id="w7-contact-sales-heading"
-                    className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                    className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                   >
                     Contact Sales
                   </h2>
@@ -2513,7 +2620,7 @@ export function W7CommercialPage() {
                       <div className="min-w-0">
                         <h2
                           id="w7-referral-create-heading"
-                          className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                          className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                         >
                           Referral &amp; Affiliate Codes
                         </h2>
@@ -2566,7 +2673,7 @@ export function W7CommercialPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2
                       id="w7-attributions-heading"
-                      className="font-[var(--k-font-display)] text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
+                      className="font-(family-name:--k-font-display) text-[16px] font-semibold tracking-[-0.02em] text-[var(--k-text)]"
                     >
                       Referral Attributions
                     </h2>
@@ -2628,7 +2735,7 @@ export function W7CommercialPage() {
               {/* Sticky Right Action Rail: Generate & Redeem */}
               <div className="min-w-0 space-y-5 xl:sticky xl:top-4 xl:col-span-4">
                 <section className={cardCls} aria-label="Generate referral code">
-                  <h3 className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
+                  <h3 className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]">
                     Generate Code
                   </h3>
                   <p className="mt-0.5 text-[12px] text-[var(--k-text-muted)]">
@@ -2668,7 +2775,7 @@ export function W7CommercialPage() {
                 <section className={cardCls} aria-labelledby="w7-referral-redeem-heading">
                   <h2
                     id="w7-referral-redeem-heading"
-                    className="font-[var(--k-font-display)] text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]"
+                    className="font-(family-name:--k-font-display) text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--k-text)]"
                   >
                     Redeem Referral Code
                   </h2>
@@ -2725,6 +2832,25 @@ export function W7CommercialPage() {
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        tone={pendingConfirm?.tone ?? "default"}
+        title={pendingConfirm?.title ?? ""}
+        description={pendingConfirm?.description ?? ""}
+        confirmLabel={pendingConfirm?.confirmLabel ?? "Confirm"}
+        requireText={pendingConfirm?.requireText}
+        busy={confirmBusy}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={async () => {
+          const action = pendingConfirm;
+          if (!action) return;
+          try {
+            await action.run();
+          } finally {
+            setPendingConfirm(null);
+          }
+        }}
+      />
     </div>
   );
 }

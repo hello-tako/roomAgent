@@ -54,6 +54,7 @@ import {
   ZeroTrustHitlIcon,
 } from "../shared/kumiro-icons";
 import { useI18n, type Dictionary } from "../shared/i18n";
+import { ConfirmDialog } from "../../../../packages/ui/src/ConfirmDialog";
 import { Badge, SkeletonRows, useToast } from "../shared/ui";
 import { useConsole } from "./ConsoleLayout";
 import { triggerFileDownload } from "./PullRequestsAndGovernancePages";
@@ -68,6 +69,42 @@ function formatLocalizedPlan(planCode: string, t: Dictionary): string {
   if (normalized === "free") return tierName;
   const cycleLabel = normalized.includes("year") ? t.pricing.yearly : t.pricing.monthly;
   return `${tierName} · ${cycleLabel}`;
+}
+
+export function billingStatusTone(
+  status: string,
+): "neutral" | "accent" | "warning" | "success" | "danger" {
+  switch (status.trim().toLowerCase()) {
+    case "active":
+    case "paid":
+      return "success";
+    case "trialing":
+    case "on_trial":
+      return "accent";
+    case "grace":
+    case "grace_period":
+    case "canceling":
+    case "cancelling":
+    case "pending_cancel":
+    case "dunning":
+      return "warning";
+    case "past_due":
+    case "unpaid":
+    case "canceled":
+    case "cancelled":
+    case "expired":
+    case "failed":
+    case "payment_failed":
+    case "locked":
+    case "suspended":
+    case "refunded":
+    case "revoked":
+    case "removed":
+    case "deleted":
+      return "danger";
+    default:
+      return "neutral";
+  }
 }
 
 /* ---------- /app/billing ---------- */
@@ -95,6 +132,8 @@ export function BillingPage() {
   const [loading, setLoading] = useState(true);
   const [activating, setActivating] = useState(statusParam === "success");
   const [celebrating, setCelebrating] = useState(false);
+  const [pendingSeats, setPendingSeats] = useState<number | null>(null);
+  const [seatBusy, setSeatBusy] = useState(false);
 
   const [loadError, setLoadError] = useState<string | null>(null);
   const load = useCallback(async () => {
@@ -180,9 +219,17 @@ export function BillingPage() {
     ? Math.max(0, Math.ceil((Date.parse(billing.current_period_end) - Date.now()) / 86_400_000))
     : 0;
 
-  const handleSeatChange = async (delta: number) => {
-    if (!billing) return;
-    const nextSeats = Math.max(2, (billing.seats ?? 2) + delta);
+  const requestSeatChange = (delta: number) => {
+    if (!billing || seatBusy) return;
+    const currentSeats = billing.seats ?? 2;
+    const nextSeats = Math.max(2, currentSeats + delta);
+    if (nextSeats === currentSeats) return;
+    setPendingSeats(nextSeats);
+  };
+
+  const handleConfirmSeatChange = async (nextSeats: number) => {
+    if (!billing || seatBusy) return;
+    setSeatBusy(true);
     try {
       await updateBillingSeats(orgId, nextSeats);
       await load();
@@ -192,6 +239,9 @@ export function BillingPage() {
         tone: "error",
         title: err instanceof Error ? err.message : "Could not update seats",
       });
+    } finally {
+      setSeatBusy(false);
+      setPendingSeats(null);
     }
   };
 
@@ -289,11 +339,11 @@ export function BillingPage() {
                   <span className="font-mono text-[11px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
                     Current subscription
                   </span>
-                  <Badge tone={billing.status === "trialing" ? "accent" : "success"}>
+                  <Badge tone={billingStatusTone(billing.status)}>
                     {billing.status.toUpperCase()}
                   </Badge>
                 </div>
-                <div className="mt-2 font-[var(--k-font-display)] text-[26px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
+                <div className="mt-2 font-(family-name:--k-font-display) text-[26px] font-bold tracking-[-0.03em] text-[var(--k-text)]">
                   {formatLocalizedPlan(billing.plan_code, t)}
                 </div>
                 {billing.status === "trialing" && trialDaysLeft > 0 && (
@@ -324,8 +374,9 @@ export function BillingPage() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void handleSeatChange(-1)}
-                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                    disabled={seatBusy || (billing.seats ?? 2) <= 2}
+                    onClick={() => requestSeatChange(-1)}
+                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
                   >
                     -
                   </button>
@@ -334,8 +385,9 @@ export function BillingPage() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => void handleSeatChange(1)}
-                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                    disabled={seatBusy}
+                    onClick={() => requestSeatChange(1)}
+                    className="h-8 w-8 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] font-mono font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
                   >
                     +
                   </button>
@@ -438,6 +490,29 @@ export function BillingPage() {
           </div>
         </>
       )}
+
+      <ConfirmDialog
+        open={pendingSeats !== null && billing !== null}
+        tone={pendingSeats !== null && pendingSeats < (billing?.seats ?? 2) ? "warning" : "default"}
+        title={
+          pendingSeats !== null && pendingSeats < (billing?.seats ?? 2)
+            ? "Reduce team seats?"
+            : "Add team seats?"
+        }
+        description={
+          pendingSeats !== null && billing !== null
+            ? `Change team seats from ${billing.seats ?? 2} to ${pendingSeats}? Prorated Dodo billing applies immediately.`
+            : ""
+        }
+        confirmLabel="Update seats"
+        busy={seatBusy}
+        onCancel={() => setPendingSeats(null)}
+        onConfirm={async () => {
+          if (pendingSeats !== null) {
+            await handleConfirmSeatChange(pendingSeats);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -476,8 +551,13 @@ export function SettingsPage() {
   const [auditRetentionDays, setAuditRetentionDays] = useState("365");
   const [exportsList, setExportsList] = useState<OrgDataExportRecord[]>([]);
   const [exportFormat, setExportFormat] = useState<"json" | "bundle">("json");
-  const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const [privacyBusy, setPrivacyBusy] = useState(false);
+  const [pendingSettingsConfirm, setPendingSettingsConfirm] = useState<
+    | { kind: "request_deletion" }
+    | { kind: "execute_deletion" }
+    | { kind: "disable_totp"; rawCode: string }
+    | null
+  >(null);
 
   // W1-5 2FA TOTP state
   const [totpFeature, setTotpFeature] = useState<"ready" | "disabled">("disabled");
@@ -674,7 +754,7 @@ export function SettingsPage() {
   };
 
   const handleRequestDeletion = async () => {
-    if (privacyBusy || deleteConfirmText.trim() !== "DELETE") return;
+    if (privacyBusy) return;
     setPrivacyBusy(true);
     try {
       const updated = await requestOrgDeletion(orgId);
@@ -683,7 +763,6 @@ export function SettingsPage() {
       setMessageRetentionDays(String(merged.message_retention_days));
       setAuditRetentionDays(String(merged.audit_retention_days));
       setPrivacyError(null);
-      setDeleteConfirmText("");
       pushToast({
         tone: "warning",
         title: "Workspace deletion scheduled",
@@ -840,9 +919,14 @@ export function SettingsPage() {
     }
   };
 
-  const handleDisableTotp = async (e: FormEvent) => {
+  const handleDisableTotpSubmit = (e: FormEvent) => {
     e.preventDefault();
     const raw = totpDisableCode.trim();
+    if (totpBusy || raw.length < 6) return;
+    setPendingSettingsConfirm({ kind: "disable_totp", rawCode: raw });
+  };
+
+  const handleDisableTotp = async (raw: string) => {
     if (totpBusy || raw.length < 6) return;
     setTotpBusy(true);
     try {
@@ -1271,7 +1355,7 @@ export function SettingsPage() {
                       <button
                         type="button"
                         disabled={privacyBusy}
-                        onClick={() => void handleExecuteDeletion()}
+                        onClick={() => setPendingSettingsConfirm({ kind: "execute_deletion" })}
                         className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -1298,7 +1382,7 @@ export function SettingsPage() {
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="text-[13.5px] font-semibold text-[var(--k-danger)]">
                       Schedule workspace deletion
@@ -1307,33 +1391,15 @@ export function SettingsPage() {
                       Starts a mandatory 7-day cooling-off window before data can be purged.
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-end gap-2">
-                    <div className="min-w-[180px] flex-1">
-                      <label
-                        htmlFor="w1-delete-confirm"
-                        className="block text-[11.5px] font-medium text-[var(--k-text-secondary)]"
-                      >
-                        Type DELETE to confirm
-                      </label>
-                      <input
-                        id="w1-delete-confirm"
-                        type="text"
-                        value={deleteConfirmText}
-                        onChange={(e) => setDeleteConfirmText(e.target.value)}
-                        placeholder="DELETE"
-                        className="mt-1 w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[13px] text-[var(--k-text)] outline-none focus:border-[var(--k-danger)]"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      disabled={privacyBusy || deleteConfirmText.trim() !== "DELETE"}
-                      onClick={() => void handleRequestDeletion()}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Request workspace deletion
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={privacyBusy}
+                    onClick={() => setPendingSettingsConfirm({ kind: "request_deletion" })}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[var(--k-danger)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Request workspace deletion
+                  </button>
                 </div>
               )}
             </div>
@@ -1515,7 +1581,7 @@ export function SettingsPage() {
 
             {totpStatus?.enabled && (
               <form
-                onSubmit={(e) => void handleDisableTotp(e)}
+                onSubmit={handleDisableTotpSubmit}
                 className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-4"
               >
                 <div className="min-w-[180px] flex-1">
@@ -1556,6 +1622,55 @@ export function SettingsPage() {
           it.
         </p>
       </section>
+
+      <ConfirmDialog
+        open={pendingSettingsConfirm !== null}
+        tone={pendingSettingsConfirm?.kind === "disable_totp" ? "warning" : "danger"}
+        requireText={
+          pendingSettingsConfirm?.kind === "request_deletion" ||
+          pendingSettingsConfirm?.kind === "execute_deletion"
+            ? "DELETE"
+            : undefined
+        }
+        title={
+          pendingSettingsConfirm?.kind === "execute_deletion"
+            ? "Permanently delete workspace?"
+            : pendingSettingsConfirm?.kind === "request_deletion"
+              ? "Schedule workspace deletion?"
+              : "Disable two-factor authentication?"
+        }
+        description={
+          pendingSettingsConfirm?.kind === "execute_deletion"
+            ? `Permanently purge "${activeWorkspace.name}" and all rooms, messages, tasks, and artifacts. This action cannot be undone.`
+            : pendingSettingsConfirm?.kind === "request_deletion"
+              ? `Schedule "${activeWorkspace.name}" for deletion after a mandatory 7-day cooling-off window.`
+              : "Your operator account will no longer require a 6-digit TOTP authenticator code when signing in."
+        }
+        confirmLabel={
+          pendingSettingsConfirm?.kind === "execute_deletion"
+            ? "Delete permanently"
+            : pendingSettingsConfirm?.kind === "request_deletion"
+              ? "Schedule deletion"
+              : "Confirm disable 2FA"
+        }
+        busy={privacyBusy || totpBusy}
+        onCancel={() => setPendingSettingsConfirm(null)}
+        onConfirm={async () => {
+          const action = pendingSettingsConfirm;
+          if (!action) return;
+          try {
+            if (action.kind === "request_deletion") {
+              await handleRequestDeletion();
+            } else if (action.kind === "execute_deletion") {
+              await handleExecuteDeletion();
+            } else {
+              await handleDisableTotp(action.rawCode);
+            }
+          } finally {
+            setPendingSettingsConfirm(null);
+          }
+        }}
+      />
     </div>
   );
 }

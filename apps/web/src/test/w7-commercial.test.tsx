@@ -186,6 +186,22 @@ async function submitFormByButtonTestId(container: Host, testId: string) {
   });
 }
 
+async function confirmPendingDialog(container: Host, requireText?: string) {
+  const dialog = findByTestId(container, "confirm-dialog");
+  expect(dialog.attributes.role).toBe("alertdialog");
+  if (requireText) {
+    const input = findByTestId(container, "confirm-dialog-input");
+    expect(findByTestId(container, "confirm-dialog-confirm").attributes).toHaveProperty("disabled");
+    input.setAttribute("value", requireText);
+    const ev = new Event("input", { bubbles: true });
+    Object.defineProperty(ev, "target", { value: input });
+    await act(async () => {
+      container.dispatchEvent(ev);
+    });
+  }
+  await clickNode(container, findByTestId(container, "confirm-dialog-confirm"));
+}
+
 function LocationProbe() {
   const loc = useLocation();
   return <div data-testid="location-probe">{loc.pathname}</div>;
@@ -357,10 +373,12 @@ describe("W7 Commercial Console UI", () => {
     await setControlValue(host.container, "w7-interval-select", "yearly", "change");
     await setControlValue(host.container, "w7-seats-input", "3", "input");
     await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("team");
 
     await clickNode(host.container, findByTestId(host.container, "w7-refund-btn"));
+    await confirmPendingDialog(host.container, "REFUND");
     await flushUi();
     expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("refunded");
   });
@@ -609,6 +627,7 @@ describe("W7 Commercial Console UI", () => {
       "input",
     );
     await clickNode(host.container, findByTestId(host.container, "w7-accept-transfer-xfer_1"));
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(findByTestId(host.container, "w7-transfer-xfer_1").text()).toContain("completed");
 
@@ -855,6 +874,7 @@ describe("W7 Commercial Console UI", () => {
     await setControlValue(host.container, "w7-plan-select", "team", "change");
     await setControlValue(host.container, "w7-seats-input", "750", "input");
     await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(recordedActions).toEqual(["activate"]);
     expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
@@ -867,12 +887,14 @@ describe("W7 Commercial Console UI", () => {
     // Updating an active subscription sends action="change_plan"
     await setControlValue(host.container, "w7-seats-input", "900", "input");
     await submitFormByButtonTestId(host.container, "w7-change-plan-btn");
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(recordedActions).toEqual(["activate", "change_plan"]);
     expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain("900");
 
     // Scheduling cancellation at period end shows "Cancels at period end" despite trial_ends_at & refundable_until
     await clickNode(host.container, findByTestId(host.container, "w7-cancel-btn"));
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(findByTestId(host.container, "w7-billing-status-card").text()).toContain(
       "Cancels at period end",
@@ -1034,6 +1056,7 @@ describe("W7 Commercial Console UI", () => {
       host.container,
       findByTestId(host.container, "w7-remove-group-member-grp_ops-usr_placeholder_m1"),
     );
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(findByTestId(host.container, "w7-group-grp_ops").text()).not.toContain(
       "usr_placeholder_m1",
@@ -1057,6 +1080,7 @@ describe("W7 Commercial Console UI", () => {
     // Cancelling the pending transfer calls cancel endpoint and reloads RBAC snapshot
     const beforeCancelFetches = teamV2Fetches;
     await clickNode(host.container, findByTestId(host.container, "w7-cancel-transfer-xfer_new"));
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(teamV2Fetches).toBeGreaterThan(beforeCancelFetches);
     expect(
@@ -1181,6 +1205,7 @@ describe("W7 Commercial Console UI", () => {
 
     // Revoke SCIM token
     await clickNode(host.container, findByTestId(host.container, "w7-revoke-scim-scim_live_1"));
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(findByTestId(host.container, "w7-scim-row-scim_live_1").text()).toContain("revoked");
     expect(
@@ -1203,6 +1228,7 @@ describe("W7 Commercial Console UI", () => {
     expect(findByTestId(host.container, "w7-audit-export-exp_live_1").text()).toContain("active");
 
     await clickNode(host.container, findByTestId(host.container, "w7-delete-export-exp_live_1"));
+    await confirmPendingDialog(host.container);
     await flushUi();
     expect(
       host.container
