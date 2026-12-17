@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { ConfirmDialog, type ConfirmDialogTone } from "@ai-company/ui/ConfirmDialog";
 import { api, ApiError, bool, humanize, isRow, str, type Row } from "./api";
 import type { AdminPanelClient } from "./views";
 
@@ -13,6 +24,158 @@ type CommercialTab = "orgs" | "leads";
 type OrgStatusFilter = "all" | "active" | "trialing" | "past_due" | "free";
 type LeadStatus = "new" | "contacted" | "qualified" | "closed";
 type LeadStatusFilter = "all" | LeadStatus;
+type PendingConfirm =
+  | {
+      kind: "abuse-lock";
+      orgId: string;
+      orgName: string;
+      lockNext: boolean;
+      reason: string;
+    }
+  | {
+      kind: "retry-dodo-cancel";
+      orgId: string;
+      orgName: string;
+    };
+
+const MODAL_FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]';
+
+function AccessibleModal({
+  labelledBy,
+  testId,
+  busy,
+  initialFocusRef,
+  onClose,
+  children,
+}: {
+  labelledBy: string;
+  testId: string;
+  busy: boolean;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const requestClose = useEffectEvent(() => {
+    if (!busy) onClose();
+  });
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const getFocusable = () =>
+      dialogRef.current?.querySelectorAll?.<HTMLElement>(MODAL_FOCUSABLE_SELECTOR);
+
+    const initial = initialFocusRef?.current;
+    if (
+      initial &&
+      !("disabled" in initial && Boolean((initial as { disabled?: boolean }).disabled))
+    ) {
+      initial.focus?.();
+    } else {
+      const first = getFocusable()?.[0];
+      if (first) first.focus?.();
+      else dialogRef.current?.focus?.();
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault?.();
+        requestClose();
+        return;
+      }
+      if (event.key === "Tab") {
+        const nodes = getFocusable();
+        if (!nodes || nodes.length === 0) {
+          event.preventDefault?.();
+          dialogRef.current?.focus?.();
+          return;
+        }
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        if (!first || !last) return;
+        const active = document.activeElement;
+        if (dialogRef.current?.contains && !dialogRef.current.contains(active)) {
+          event.preventDefault?.();
+          (event.shiftKey ? last : first).focus?.();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault?.();
+          last.focus?.();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault?.();
+          first.focus?.();
+        }
+      }
+    };
+
+    window.addEventListener?.("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener?.("keydown", handleKeyDown);
+      previousFocus?.focus?.();
+    };
+  }, [initialFocusRef]);
+
+  const overlayStyle: CSSProperties = {
+    position: "fixed",
+    inset: 0,
+    zIndex: 50,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "16px",
+  };
+
+  const backdropStyle: CSSProperties = {
+    position: "fixed",
+    inset: 0,
+    backgroundColor: "var(--k-backdrop)",
+    backdropFilter: "blur(4px)",
+    WebkitBackdropFilter: "blur(4px)",
+  };
+
+  const panelStyle: CSSProperties = {
+    position: "relative",
+    zIndex: 10,
+    width: "100%",
+    maxWidth: "560px",
+    maxHeight: "90vh",
+    overflowY: "auto",
+    padding: "24px",
+    borderRadius: "var(--k-radius-xl)",
+    border: "1px solid var(--k-border)",
+    backgroundColor: "var(--k-surface)",
+    color: "var(--k-text)",
+    boxShadow: "var(--k-shadow-modal)",
+  };
+
+  return (
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={labelledBy}
+      aria-busy={busy || undefined}
+      data-testid={testId}
+      className="fixed inset-0 z-50"
+      style={overlayStyle}
+    >
+      <div
+        aria-hidden="true"
+        data-testid={`${testId}-backdrop`}
+        className="fixed inset-0"
+        style={backdropStyle}
+        onClick={() => {
+          if (!busy) onClose();
+        }}
+      />
+      <section className="panel" style={panelStyle}>
+        {children}
+      </section>
+    </div>
+  );
+}
 
 const LEAD_STATUS_OPTIONS: ReadonlyArray<LeadStatus> = ["new", "contacted", "qualified", "closed"];
 
@@ -81,7 +244,13 @@ export type W7OrgSnapshot = {
   trial_ends_at?: string;
   current_period_end?: string;
   meters: Array<{ metric: string; value: number }>;
-  invoices: Array<{ id: string; amount_cents: number; status: string; created_at: string }>;
+  invoices: Array<{
+    id: string;
+    amount_cents: number;
+    total_cents?: number | null;
+    status: string;
+    created_at: string;
+  }>;
   abuse_locked: boolean;
   abuse_reason: string;
   refund_notes: Array<{
@@ -239,13 +408,23 @@ export function normalizeW7OrgSnapshot(raw: unknown, fallbackOrgId = ""): W7OrgS
           )
         : numOr(liveRow[k], 0),
     }));
-  const invoices = rowListProp(root, ["invoices"]).map((inv) => ({
-    id: str(inv, "dodo_invoice_id") || str(inv, "id"),
-    amount_cents: numOr(inv.amount_cents, 0),
-    status: str(inv, "status") || "unknown",
-    created_at: str(inv, "created_at"),
-  }));
+  const invoices = rowListProp(root, ["invoices"]).map((inv) => {
+    const totalCents =
+      typeof inv.total_cents === "number" && Number.isFinite(inv.total_cents)
+        ? inv.total_cents
+        : null;
+    return {
+      id: str(inv, "dodo_invoice_id") || str(inv, "id"),
+      amount_cents: numOr(inv.amount_cents, 0),
+      ...(totalCents !== null ? { total_cents: totalCents } : {}),
+      status: str(inv, "status") || "unknown",
+      created_at: str(inv, "created_at"),
+    };
+  });
   const lockObj = isRow(root.abuse_lock) ? root.abuse_lock : {};
+  const platformControls = isRow(root.platform_controls) ? root.platform_controls : {};
+  const abuseLocked = bool(lockObj.locked ?? root.abuse_locked) === true;
+  const platformLocked = bool(platformControls.locked) === true;
   const refundNotes = rowListProp(root, ["refund_notes"]).map((n) => ({
     id: str(n, "id"),
     invoice_id: str(n, "invoice_id"),
@@ -268,8 +447,12 @@ export function normalizeW7OrgSnapshot(raw: unknown, fallbackOrgId = ""): W7OrgS
     current_period_end: str(sub, "current_period_end") || undefined,
     meters,
     invoices,
-    abuse_locked: bool(lockObj.locked ?? root.abuse_locked) ?? false,
-    abuse_reason: str(lockObj, "reason") || str(root, "abuse_reason"),
+    abuse_locked: abuseLocked || platformLocked,
+    abuse_reason: abuseLocked
+      ? str(lockObj, "reason") || str(root, "abuse_reason")
+      : platformLocked
+        ? "Platform control lock"
+        : str(lockObj, "reason") || str(root, "abuse_reason"),
     refund_notes: refundNotes,
   };
 }
@@ -330,6 +513,9 @@ export function W7CommercialOpsPanel({
   const [overrideSeats, setOverrideSeats] = useState("1");
   const [overrideExpiresAt, setOverrideExpiresAt] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const trialDaysRef = useRef<HTMLInputElement>(null);
+  const overridePlanRef = useRef<HTMLSelectElement>(null);
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -460,22 +646,22 @@ export function W7CommercialOpsPanel({
     }
   };
 
-  const lookupOrg = async (targetOrgId: string) => {
+  const lookupOrg = async (targetOrgId: string, options?: { preserveNotice?: boolean }) => {
     const trimmed = targetOrgId.trim();
     if (!trimmed) return;
     setOrgState({ kind: "loading" });
-    setNotice("");
+    if (!options?.preserveNotice) setNotice("");
     try {
-      const res = await client.get("w7/orgs/" + encodeURIComponent(trimmed));
+      const res = await client.get("commercial/orgs/" + encodeURIComponent(trimmed));
       setOrgState({ kind: "ready", data: normalizeW7OrgSnapshot(res, trimmed) });
       setRefundOrgId(trimmed);
     } catch (err) {
       if (err instanceof ApiError && err.denied) {
         if (revoke) revoke();
         else setOrgState({ kind: "disabled" });
-      } else if (err instanceof ApiError && isW7AdminFeatureDisabled(err)) {
+      } else if (err instanceof ApiError && err.status === 404 && err.code === "FEATURE_DISABLED") {
         setOrgState({ kind: "disabled" });
-      } else if (err instanceof ApiError && err.status === 404 && err.code === "NOT_FOUND") {
+      } else if (err instanceof ApiError && err.status === 404) {
         setOrgState({
           kind: "error",
           message: err.serverMessage || "Organization was not found.",
@@ -491,24 +677,14 @@ export function W7CommercialOpsPanel({
     }
   };
 
-  const inspectCommercialOrg = async (targetOrgId: string) => {
+  const inspectCommercialOrg = async (
+    targetOrgId: string,
+    options?: { preserveNotice?: boolean },
+  ) => {
     const trimmed = targetOrgId.trim();
     if (!trimmed) return;
     setOrgIdInput(trimmed);
-    setOrgState({ kind: "loading" });
-    setNotice("");
-    try {
-      const res = await client.get("commercial/orgs/" + encodeURIComponent(trimmed));
-      setOrgState({ kind: "ready", data: normalizeW7OrgSnapshot(res, trimmed) });
-      setRefundOrgId(trimmed);
-    } catch (err) {
-      if (err instanceof ApiError && err.denied) {
-        if (revoke) revoke();
-        else setOrgState({ kind: "disabled" });
-      } else {
-        await lookupOrg(trimmed);
-      }
-    }
+    await lookupOrg(trimmed, options);
   };
 
   const handleLookupSubmit = (e: FormEvent) => {
@@ -547,7 +723,7 @@ export function W7CommercialOpsPanel({
       setDodoRef("");
       setRefundReason("");
       setNotice("Manual refund note recorded (funds settle in Dodo Payments).");
-      await lookupOrg(targetOrg);
+      await lookupOrg(targetOrg, { preserveNotice: true });
     } catch (err) {
       if (err instanceof ApiError && err.denied && revoke) revoke();
       else setNotice("Could not record manual refund note.");
@@ -556,9 +732,19 @@ export function W7CommercialOpsPanel({
     }
   };
 
-  const handleAbuseLockToggle = async (lockNext: boolean) => {
-    const targetOrg = orgState.kind === "ready" ? orgState.data.org_id : orgIdInput.trim();
+  const handleAbuseLockToggle = async (
+    lockNext: boolean,
+    explicitOrgId?: string,
+    explicitReason?: string,
+  ) => {
+    const targetOrg =
+      explicitOrgId?.trim() ||
+      (orgState.kind === "ready" ? orgState.data.org_id : orgIdInput.trim());
     if (!targetOrg) return;
+    const reason =
+      explicitReason?.trim() ||
+      lockReason.trim() ||
+      (lockNext ? "Abuse policy hold" : "Hold cleared");
     setBusy(true);
     setNotice("");
     try {
@@ -566,13 +752,13 @@ export function W7CommercialOpsPanel({
         `w7/orgs/${encodeURIComponent(targetOrg)}/abuse-lock`,
         {
           locked: lockNext,
-          reason: lockReason.trim() || (lockNext ? "Abuse policy hold" : "Hold cleared"),
+          reason,
         },
         crypto.randomUUID(),
       );
       setLockReason("");
       setNotice(lockNext ? "Organization abuse lock applied." : "Organization abuse lock cleared.");
-      await lookupOrg(targetOrg);
+      await lookupOrg(targetOrg, { preserveNotice: true });
     } catch (err) {
       if (err instanceof ApiError && err.denied && revoke) revoke();
       else setNotice("Could not update organization abuse lock.");
@@ -609,7 +795,7 @@ export function W7CommercialOpsPanel({
       setNotice(`Granted ${days}-day ${trialPlan} trial to ${updatedId}.`);
       loadOrgs(searchQuery, statusFilter);
       if (orgState.kind === "ready" && orgState.data.org_id === updatedId) {
-        await inspectCommercialOrg(updatedId);
+        await inspectCommercialOrg(updatedId, { preserveNotice: true });
       }
     } catch (err) {
       if (err instanceof ApiError && err.denied) revoke?.();
@@ -656,7 +842,7 @@ export function W7CommercialOpsPanel({
       setNotice(`Updated plan override to ${overridePlan} (${seats} seats) for ${updatedId}.`);
       loadOrgs(searchQuery, statusFilter);
       if (orgState.kind === "ready" && orgState.data.org_id === updatedId) {
-        await inspectCommercialOrg(updatedId);
+        await inspectCommercialOrg(updatedId, { preserveNotice: true });
       }
     } catch (err) {
       if (err instanceof ApiError && err.denied) revoke?.();
@@ -750,6 +936,46 @@ export function W7CommercialOpsPanel({
     parsedOverrideSeats <= 200 &&
     overrideReason.trim().length >= 5;
 
+  const confirmTone: ConfirmDialogTone =
+    pendingConfirm?.kind === "abuse-lock" && pendingConfirm.lockNext ? "danger" : "warning";
+  const confirmTitle =
+    pendingConfirm?.kind === "abuse-lock"
+      ? pendingConfirm.lockNext
+        ? "Abuse lock organization?"
+        : "Unlock organization?"
+      : pendingConfirm?.kind === "retry-dodo-cancel"
+        ? "Retry Dodo cancellation?"
+        : "";
+  const confirmLabel =
+    pendingConfirm?.kind === "abuse-lock"
+      ? pendingConfirm.lockNext
+        ? "Confirm Abuse Lock"
+        : "Confirm Unlock Org"
+      : pendingConfirm?.kind === "retry-dodo-cancel"
+        ? "Confirm Retry Cancel"
+        : "Confirm";
+  const confirmDescription =
+    pendingConfirm?.kind === "abuse-lock" ? (
+      pendingConfirm.lockNext ? (
+        <>
+          Locking <strong>{pendingConfirm.orgName}</strong> ({pendingConfirm.orgId}) immediately
+          blocks organization access and revokes active sockets. Reason:{" "}
+          <strong>{pendingConfirm.reason}</strong>.
+        </>
+      ) : (
+        <>
+          Unlocking <strong>{pendingConfirm.orgName}</strong> ({pendingConfirm.orgId}) clears the
+          abuse lock and restores organization access. Reason:{" "}
+          <strong>{pendingConfirm.reason}</strong>.
+        </>
+      )
+    ) : pendingConfirm?.kind === "retry-dodo-cancel" ? (
+      <>
+        Queue a manual retry of the pending Dodo Payments subscription cancellation for{" "}
+        <strong>{pendingConfirm.orgName}</strong> ({pendingConfirm.orgId}).
+      </>
+    ) : null;
+
   return (
     <div style={{ display: "grid", gap: "18px" }}>
       {notice && (
@@ -829,16 +1055,14 @@ export function W7CommercialOpsPanel({
           <section className="panel listPanel" aria-labelledby="w7-admin-lookup-heading">
             <div className="panelHead">
               <div>
-                <p className="eyebrow">W7-6 COMMERCIAL OPS</p>
+                <p className="eyebrow">Commercial Operations</p>
                 <h2 id="w7-admin-lookup-heading">Organization billing &amp; abuse lookup</h2>
               </div>
               {orgState.kind === "ready" && (
                 <div className="buttonRow">
                   <span className="softpill">{orgState.data.plan_code}</span>
                   <span className="softpill">{orgState.data.status}</span>
-                  <span className="softpill">
-                    {orgState.data.abuse_locked ? "Abuse locked" : "Open"}
-                  </span>
+                  <span className="softpill">{orgState.data.abuse_locked ? "Locked" : "Open"}</span>
                 </div>
               )}
             </div>
@@ -909,7 +1133,13 @@ export function W7CommercialOpsPanel({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void handleRetryDodoCancel(orgState.data.org_id)}
+                        onClick={() =>
+                          setPendingConfirm({
+                            kind: "retry-dodo-cancel",
+                            orgId: orgState.data.org_id,
+                            orgName: orgState.data.name || orgState.data.org_id,
+                          })
+                        }
                       >
                         Retry Dodo Cancel
                       </button>
@@ -924,7 +1154,17 @@ export function W7CommercialOpsPanel({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void handleAbuseLockToggle(!orgState.data.abuse_locked)}
+                      onClick={() => {
+                        const lockNext = !orgState.data.abuse_locked;
+                        setPendingConfirm({
+                          kind: "abuse-lock",
+                          orgId: orgState.data.org_id,
+                          orgName: orgState.data.name || orgState.data.org_id,
+                          lockNext,
+                          reason:
+                            lockReason.trim() || (lockNext ? "Abuse policy hold" : "Hold cleared"),
+                        });
+                      }}
                     >
                       {orgState.data.abuse_locked ? "Unlock Org" : "Abuse Lock Org"}
                     </button>
@@ -971,7 +1211,7 @@ export function W7CommercialOpsPanel({
                         {orgState.data.invoices.map((inv) => (
                           <tr key={inv.id}>
                             <td>{inv.id}</td>
-                            <td>{number(inv.amount_cents)}</td>
+                            <td>{number(inv.total_cents ?? inv.amount_cents)}</td>
                             <td>{inv.status}</td>
                           </tr>
                         ))}
@@ -1200,7 +1440,13 @@ export function W7CommercialOpsPanel({
                                 <button
                                   type="button"
                                   disabled={busy}
-                                  onClick={() => void handleRetryDodoCancel(org.org_id)}
+                                  onClick={() =>
+                                    setPendingConfirm({
+                                      kind: "retry-dodo-cancel",
+                                      orgId: org.org_id,
+                                      orgName: org.name || org.org_id,
+                                    })
+                                  }
                                 >
                                   Retry Dodo Cancel
                                 </button>
@@ -1217,11 +1463,12 @@ export function W7CommercialOpsPanel({
 
           {/* Grant Trial Dialog */}
           {trialTarget && (
-            <section
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="grant-trial-title"
-              className="panel"
+            <AccessibleModal
+              labelledBy="grant-trial-title"
+              testId="grant-trial-dialog"
+              busy={busy}
+              initialFocusRef={trialDaysRef}
+              onClose={() => setTrialTarget(null)}
             >
               <div className="panelHead">
                 <div>
@@ -1231,10 +1478,15 @@ export function W7CommercialOpsPanel({
                   </h3>
                 </div>
               </div>
-              <form onSubmit={(e) => void handleGrantTrialSubmit(e)} className="filters">
+              <form
+                onSubmit={(e) => void handleGrantTrialSubmit(e)}
+                className="filters"
+                style={{ display: "grid", gap: "12px", marginBottom: 0 }}
+              >
                 <label>
                   Days (1–90)
                   <input
+                    ref={trialDaysRef}
                     aria-label="Trial days"
                     type="number"
                     min={1}
@@ -1266,23 +1518,26 @@ export function W7CommercialOpsPanel({
                     required
                   />
                 </label>
-                <button type="button" disabled={busy} onClick={() => setTrialTarget(null)}>
-                  Cancel
-                </button>
-                <button type="submit" className="primary" disabled={busy || !trialValid}>
-                  Confirm Grant Trial
-                </button>
+                <div className="buttonRow" style={{ justifyContent: "flex-end", marginTop: "4px" }}>
+                  <button type="button" disabled={busy} onClick={() => setTrialTarget(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="primary" disabled={busy || !trialValid}>
+                    Confirm Grant Trial
+                  </button>
+                </div>
               </form>
-            </section>
+            </AccessibleModal>
           )}
 
           {/* Override Plan Dialog */}
           {overrideTarget && (
-            <section
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="override-plan-title"
-              className="panel"
+            <AccessibleModal
+              labelledBy="override-plan-title"
+              testId="override-plan-dialog"
+              busy={busy}
+              initialFocusRef={overridePlanRef}
+              onClose={() => setOverrideTarget(null)}
             >
               <div className="panelHead">
                 <div>
@@ -1292,10 +1547,15 @@ export function W7CommercialOpsPanel({
                   </h3>
                 </div>
               </div>
-              <form onSubmit={(e) => void handleOverridePlanSubmit(e)} className="filters">
+              <form
+                onSubmit={(e) => void handleOverridePlanSubmit(e)}
+                className="filters"
+                style={{ display: "grid", gap: "12px", marginBottom: 0 }}
+              >
                 <label>
                   Plan tier
                   <select
+                    ref={overridePlanRef}
                     aria-label="Override plan tier"
                     value={overridePlan}
                     onChange={(e) => setOverridePlan(e.target.value as "free" | "pro" | "team")}
@@ -1337,21 +1597,23 @@ export function W7CommercialOpsPanel({
                     required
                   />
                 </label>
-                <button type="button" disabled={busy} onClick={() => setOverrideTarget(null)}>
-                  Cancel
-                </button>
-                <button type="submit" className="primary" disabled={busy || !overrideValid}>
-                  Confirm Override Plan
-                </button>
+                <div className="buttonRow" style={{ justifyContent: "flex-end", marginTop: "4px" }}>
+                  <button type="button" disabled={busy} onClick={() => setOverrideTarget(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="primary" disabled={busy || !overrideValid}>
+                    Confirm Override Plan
+                  </button>
+                </div>
               </form>
-            </section>
+            </AccessibleModal>
           )}
 
           {/* First-Party Privacy Funnel Analytics */}
           <section className="panel listPanel" aria-labelledby="w7-admin-funnel-heading">
             <div className="panelHead">
               <div>
-                <p className="eyebrow">W7-7 PRIVACY ANALYTICS</p>
+                <p className="eyebrow">Product Analytics</p>
                 <h2 id="w7-admin-funnel-heading">Product funnel (hashed org buckets)</h2>
               </div>
               {funnelState.kind === "disabled" && (
@@ -1508,6 +1770,30 @@ export function W7CommercialOpsPanel({
             ))}
         </section>
       )}
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={confirmTitle}
+        description={confirmDescription}
+        confirmLabel={confirmLabel}
+        tone={confirmTone}
+        busy={busy}
+        onCancel={() => {
+          if (!busy) setPendingConfirm(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingConfirm) return;
+          const current = pendingConfirm;
+          try {
+            if (current.kind === "abuse-lock") {
+              await handleAbuseLockToggle(current.lockNext, current.orgId, current.reason);
+            } else {
+              await handleRetryDodoCancel(current.orgId);
+            }
+          } finally {
+            setPendingConfirm(null);
+          }
+        }}
+      />
     </div>
   );
 }

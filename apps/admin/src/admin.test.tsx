@@ -792,10 +792,10 @@ describe("W7 commercial ops panel", () => {
               ],
             };
           }
-          if (route === "w7/orgs/org_missing") {
+          if (route === "commercial/orgs/org_missing") {
             throw new ApiError(404, "NOT_FOUND", "Organization was not found.");
           }
-          if (route === "w7/orgs/org_disabled") {
+          if (route === "commercial/orgs/org_disabled") {
             throw new ApiError(404, "FEATURE_DISABLED", "Feature is disabled.");
           }
           return {

@@ -10,7 +10,7 @@ vi.hoisted(() => {
 });
 
 import { ApiError } from "./api";
-import { W7CommercialOpsPanel } from "./W7CommercialOpsPanel";
+import { normalizeW7OrgSnapshot, W7CommercialOpsPanel } from "./W7CommercialOpsPanel";
 import type { AdminPanelClient } from "./views";
 
 class TestNode extends EventTarget {
@@ -74,7 +74,39 @@ class TestNode extends EventTarget {
     child.parentNode = this;
     this.children.splice(this.children.indexOf(next), 0, child);
   }
-  focus() {}
+  get className() {
+    return this.attributes.class ?? "";
+  }
+  set className(v: string) {
+    this.setAttribute("class", v);
+  }
+  focus() {
+    (document as unknown as { activeElement: unknown }).activeElement = this;
+  }
+  contains(other: unknown): boolean {
+    let cur = other as TestNode | null | undefined;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  querySelectorAll(selector: string): TestNode[] {
+    const parts = selector.split(",").map((s) => s.trim());
+    return this.all()
+      .slice(1)
+      .filter((node) =>
+        parts.some((part) => {
+          if (part.endsWith(":not([disabled])")) {
+            const tag = part.slice(0, -":not([disabled])".length).toUpperCase();
+            return node.nodeName === tag && !node.disabled;
+          }
+          if (part === "a[href]") return node.nodeName === "A" && "href" in node.attributes;
+          if (part === '[tabindex="0"]') return node.attributes.tabindex === "0";
+          return node.nodeName === part.toUpperCase();
+        }),
+      );
+  }
   all(): TestNode[] {
     return [this, ...this.children.flatMap((c) => c.all())];
   }
@@ -157,6 +189,17 @@ async function submit(container: TestNode, form: TestNode) {
   await act(async () => {
     container.dispatchEvent(ev);
   });
+}
+
+async function pressKey(key: string, opts: { shiftKey?: boolean } = {}) {
+  const ev = Object.assign(new Event("keydown", { cancelable: true }), {
+    key,
+    shiftKey: Boolean(opts.shiftKey),
+  });
+  await act(async () => {
+    window.dispatchEvent(ev);
+  });
+  return ev;
 }
 
 describe("V12 M1 T023 Admin Commercial Ops UI", () => {
@@ -250,11 +293,20 @@ describe("V12 M1 T023 Admin Commercial Ops UI", () => {
       await flush();
       expect(get).toHaveBeenCalledWith("commercial/orgs?q=acme&status=active", undefined);
 
-      // Retry Dodo Cancel button visible because dodo_cancel_pending === 1
+      // Retry Dodo Cancel is gated behind ConfirmDialog (no POST until confirmed)
       const retryBtn = container
         .all()
         .find((n) => n.nodeName === "BUTTON" && n.text() === "Retry Dodo Cancel")!;
       await click(container, retryBtn);
+      await flush();
+      expect(change).not.toHaveBeenCalled();
+      expect(
+        container.all().find((n) => n.attributes["data-testid"] === "confirm-dialog"),
+      ).toBeDefined();
+      const confirmRetryBtn = container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "confirm-dialog-confirm")!;
+      await click(container, confirmRetryBtn);
       await flush();
       expect(change).toHaveBeenCalledWith(
         "orgs/org_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/retry-dodo-cancel",
@@ -368,6 +420,360 @@ describe("V12 M1 T023 Admin Commercial Ops UI", () => {
       await flush();
       expect(container.text()).toContain("Commercial Ops");
       expect(container.text()).toContain("Commercial operations");
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("gates Abuse Lock / Unlock and Retry Dodo Cancel behind ConfirmDialog and preserves notices across refreshes", async () => {
+    installDom();
+    const orgId = "org_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let platformLocked = 0;
+    const get = vi.fn(async (route: string) => {
+      if (route === "commercial/funnel") return { stages: [] };
+      if (route === "w7/analytics/funnel") return { stages: [] };
+      if (route === "commercial/orgs") return { items: [] };
+      if (route === `commercial/orgs/${orgId}`) {
+        return {
+          org: { id: orgId, name: "Delta Labs", owner_email: "ops@delta.kumiro.example" },
+          subscription: {
+            plan_code: "pro",
+            plan_tier: "pro",
+            status: "active",
+            seat_quantity: 2,
+            dodo_cancel_pending: 1,
+          },
+          invoices: [
+            {
+              dodo_invoice_id: "inv_taxed_1",
+              amount_cents: 800,
+              total_cents: 960,
+              status: "paid",
+              created_at: "2026-12-17T00:00:00.000Z",
+            },
+            {
+              dodo_invoice_id: "inv_legacy_2",
+              amount_cents: 1200,
+              total_cents: null,
+              status: "paid",
+              created_at: "2026-12-16T00:00:00.000Z",
+            },
+          ],
+          refund_notes: [],
+          abuse_lock: { locked: 0, reason: "Prior check cleared" },
+          platform_controls: { locked: platformLocked },
+        };
+      }
+      if (route === "commercial/orgs/org_plain_404") {
+        throw new ApiError(404);
+      }
+      return {};
+    });
+    const change = vi.fn(async () => ({ ok: true }));
+    const client: AdminPanelClient = { get, change };
+
+    try {
+      const container = new TestNode("DIV");
+      const root = createRoot(container as unknown as HTMLElement);
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client} revoke={vi.fn()} />);
+      });
+      await flush();
+
+      // L6 eyebrows: no internal W7-* labels
+      expect(container.text()).toContain("Commercial Operations");
+      expect(container.text()).toContain("Product Analytics");
+      expect(container.text()).not.toContain("W7-6 COMMERCIAL OPS");
+      expect(container.text()).not.toContain("W7-7 PRIVACY ANALYTICS");
+
+      // M10 lookupOrg calls commercial/orgs/:id (never w7/orgs/:id)
+      const lookupInput = container
+        .all()
+        .find((n) => n.nodeName === "INPUT" && n.attributes.placeholder === "org_...")!;
+      const lookupForm = container.all().filter((n) => n.nodeName === "FORM")[0]!;
+      await setInput(container, lookupInput, orgId);
+      await submit(container, lookupForm);
+      await flush();
+
+      expect(get).toHaveBeenCalledWith(`commercial/orgs/${orgId}`);
+      expect(get.mock.calls.some(([r]) => r.startsWith("w7/orgs/"))).toBe(false);
+
+      // L6 invoice renders total_cents when distinct from amount_cents, and falls back to amount_cents
+      const invoiceRegion = container
+        .all()
+        .find((n) => n.attributes["aria-label"] === "Org invoices")!;
+      expect(invoiceRegion.text()).toContain("inv_taxed_1");
+      expect(invoiceRegion.text()).toContain("960");
+      expect(invoiceRegion.text()).not.toContain("800");
+      expect(invoiceRegion.text()).toContain("inv_legacy_2");
+      expect(invoiceRegion.text()).toContain("1,200");
+
+      // M9 Retry Dodo Cancel in detail panel requires confirmation
+      const detailRetryBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Retry Dodo Cancel")!;
+      await click(container, detailRetryBtn);
+      await flush();
+      expect(change).not.toHaveBeenCalled();
+      const cancelDialogBtn = container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "confirm-dialog-cancel")!;
+      await click(container, cancelDialogBtn);
+      await flush();
+      expect(change).not.toHaveBeenCalled();
+      expect(
+        container.all().find((n) => n.attributes["data-testid"] === "confirm-dialog"),
+      ).toBeUndefined();
+
+      // M9 Abuse Lock requires confirmation; cancel leaves POST unfired, confirm fires POST and keeps notice
+      const lockReasonInput = container
+        .all()
+        .find((n) => n.attributes["aria-label"] === "Abuse lock reason")!;
+      await setInput(container, lockReasonInput, "Credential stuffing burst");
+      const lockBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Abuse Lock Org")!;
+      await click(container, lockBtn);
+      await flush();
+      expect(change).not.toHaveBeenCalled();
+      const lockDialog = container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "confirm-dialog")!;
+      expect(lockDialog.text()).toContain("revokes active sockets");
+      await click(
+        container,
+        container.all().find((n) => n.attributes["data-testid"] === "confirm-dialog-cancel")!,
+      );
+      await flush();
+      expect(change).not.toHaveBeenCalled();
+
+      platformLocked = 1;
+      await click(container, lockBtn);
+      await flush();
+      await click(
+        container,
+        container.all().find((n) => n.attributes["data-testid"] === "confirm-dialog-confirm")!,
+      );
+      await flush();
+      expect(change).toHaveBeenCalledWith(
+        `w7/orgs/${orgId}/abuse-lock`,
+        { locked: true, reason: "Credential stuffing burst" },
+        expect.any(String),
+      );
+      expect(container.text()).toContain("Organization abuse lock applied.");
+
+      // M10 platform_controls.locked = 1 shows Locked in detail view even when abuse_lock.locked = 0
+      expect(container.text()).toContain("Locked");
+      expect(container.text()).toContain("Unlock Org");
+      const snap = normalizeW7OrgSnapshot({
+        org: { id: orgId },
+        abuse_lock: { locked: 0, reason: "Cleared" },
+        platform_controls: { locked: 1 },
+      });
+      expect(snap.abuse_locked).toBe(true);
+
+      // M9 Unlock Org also requires confirmation
+      const unlockBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Unlock Org")!;
+      await click(container, unlockBtn);
+      await flush();
+      expect(change).toHaveBeenCalledTimes(1);
+      await click(
+        container,
+        container.all().find((n) => n.attributes["data-testid"] === "confirm-dialog-cancel")!,
+      );
+      await flush();
+
+      // M10 success notice survives post-mutation refresh for Refund Note, Grant Trial, and Override Plan
+      const refundInvoice = container
+        .all()
+        .find((n) => n.nodeName === "INPUT" && n.attributes.placeholder === "inv_...")!;
+      const refundDodo = container
+        .all()
+        .find((n) => n.nodeName === "INPUT" && n.attributes.placeholder === "dodo_ref_...")!;
+      const refundReason = container
+        .all()
+        .find(
+          (n) => n.nodeName === "INPUT" && n.attributes.placeholder === "14-day support refund",
+        )!;
+      await setInput(container, refundInvoice, "inv_taxed_1");
+      await setInput(container, refundDodo, "dodo_ref_42");
+      await setInput(container, refundReason, "Duplicate charge refund");
+      await submit(container, container.all().filter((n) => n.nodeName === "FORM")[1]!);
+      await flush();
+      expect(container.text()).toContain(
+        "Manual refund note recorded (funds settle in Dodo Payments).",
+      );
+
+      // Grant Trial notice survives inspectCommercialOrg refresh
+      const grantBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Grant Trial")!;
+      await click(container, grantBtn);
+      await flush();
+      await setInput(
+        container,
+        container.all().find((n) => n.attributes["aria-label"] === "Trial reason")!,
+        "Enterprise onboarding grace",
+      );
+      await submit(
+        container,
+        container
+          .all()
+          .find((n) => n.attributes["data-testid"] === "grant-trial-dialog")!
+          .all()
+          .find((n) => n.nodeName === "FORM")!,
+      );
+      await flush();
+      expect(container.text()).toContain(`Granted 14-day pro trial to ${orgId}.`);
+
+      // Override Plan notice survives inspectCommercialOrg refresh
+      const overrideBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Override Plan")!;
+      await click(container, overrideBtn);
+      await flush();
+      await setInput(
+        container,
+        container.all().find((n) => n.attributes["aria-label"] === "Override reason")!,
+        "Strategic pilot seat bump",
+      );
+      await submit(
+        container,
+        container
+          .all()
+          .find((n) => n.attributes["data-testid"] === "override-plan-dialog")!
+          .all()
+          .find((n) => n.nodeName === "FORM")!,
+      );
+      await flush();
+      expect(container.text()).toContain(`Updated plan override to pro (2 seats) for ${orgId}.`);
+
+      // Fresh manual lookup clears the notice and handles plain 404 from commercial/orgs/:id
+      await setInput(container, lookupInput, "org_plain_404");
+      await submit(container, lookupForm);
+      await flush();
+      expect(container.text()).not.toContain(
+        `Updated plan override to pro (2 seats) for ${orgId}.`,
+      );
+      expect(container.text()).toContain("Organization was not found.");
+      expect(container.text()).not.toContain("Not enabled on this workspace");
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders Grant Trial and Override Plan as accessible modal overlays with Escape, backdrop close, and focus management", async () => {
+    installDom();
+    const orgId = "org_cccccccccccccccccccccccccccccccc";
+    const client: AdminPanelClient = {
+      get: vi.fn(async (route: string) => {
+        if (route === "commercial/orgs") {
+          return {
+            items: [
+              {
+                id: orgId,
+                org_id: orgId,
+                name: "Gamma Works",
+                plan_tier: "pro",
+                status: "active",
+                seats: 3,
+                locked: false,
+                dodo_cancel_pending: 0,
+              },
+            ],
+          };
+        }
+        return { stages: [] };
+      }),
+      change: vi.fn(async () => ({ ok: true })),
+    };
+
+    try {
+      const container = new TestNode("DIV");
+      const root = createRoot(container as unknown as HTMLElement);
+      await act(async () => {
+        root.render(<W7CommercialOpsPanel client={client} revoke={vi.fn()} />);
+      });
+      await flush();
+
+      // Grant Trial modal: initial focus, overlay classes/token, Escape closes and restores focus
+      const grantBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Grant Trial")!;
+      grantBtn.focus();
+      await click(container, grantBtn);
+      await flush();
+
+      const trialDialog = container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "grant-trial-dialog")!;
+      const trialBackdrop = container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "grant-trial-dialog-backdrop")!;
+      const daysInput = container.all().find((n) => n.attributes["aria-label"] === "Trial days")!;
+      expect(trialDialog.className).toContain("fixed inset-0 z-50");
+      expect(trialDialog.style.position).toBe("fixed");
+      expect(trialBackdrop.style.backgroundColor).toBe("var(--k-backdrop)");
+      expect(document.activeElement).toBe(daysInput);
+
+      // Focus trap: Shift+Tab on first focusable wraps to last enabled focusable (Cancel while reason empty)
+      const cancelTrialBtn = trialDialog
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Cancel")!;
+      await pressKey("Tab", { shiftKey: true });
+      expect(document.activeElement).toBe(cancelTrialBtn);
+      await pressKey("Tab");
+      expect(document.activeElement).toBe(daysInput);
+
+      // Escape closes Grant Trial modal and restores focus to trigger
+      await pressKey("Escape");
+      await flush();
+      expect(
+        container.all().find((n) => n.attributes["data-testid"] === "grant-trial-dialog"),
+      ).toBeUndefined();
+      expect(document.activeElement).toBe(grantBtn);
+
+      // Override Plan modal: initial focus on first control, Escape and backdrop click close & restore focus
+      const overrideBtn = container
+        .all()
+        .find((n) => n.nodeName === "BUTTON" && n.text() === "Override Plan")!;
+      overrideBtn.focus();
+      await click(container, overrideBtn);
+      await flush();
+
+      const planSelect = container
+        .all()
+        .find((n) => n.attributes["aria-label"] === "Override plan tier")!;
+      expect(document.activeElement).toBe(planSelect);
+      await pressKey("Escape");
+      await flush();
+      expect(
+        container.all().find((n) => n.attributes["data-testid"] === "override-plan-dialog"),
+      ).toBeUndefined();
+      expect(document.activeElement).toBe(overrideBtn);
+
+      // Re-open Override Plan and close via backdrop click
+      await click(container, overrideBtn);
+      await flush();
+      const overrideBackdrop = container
+        .all()
+        .find((n) => n.attributes["data-testid"] === "override-plan-dialog-backdrop")!;
+      await click(container, overrideBackdrop);
+      await flush();
+      expect(
+        container.all().find((n) => n.attributes["data-testid"] === "override-plan-dialog"),
+      ).toBeUndefined();
+      expect(document.activeElement).toBe(overrideBtn);
+
       await act(async () => {
         root.unmount();
       });
