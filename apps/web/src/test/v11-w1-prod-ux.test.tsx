@@ -1029,4 +1029,59 @@ describe("V11-W1-D: McpDeviceApprovePage (/app/device)", () => {
     expect(alerts.some((a) => a.text().includes("503"))).toBe(true);
     expect(alerts.some((a) => a.text().includes("Network error"))).toBe(false);
   });
+
+  it("keeps Allow disabled until /oauth/mcp/device/info completes", async () => {
+    let resolveInfo: ((res: Response) => void) | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/oauth/mcp/device/info")) {
+          return new Promise<Response>((resolve) => {
+            resolveInfo = resolve;
+          });
+        }
+        if (url.includes("/employees")) {
+          return makeJsonResponse({
+            items: [
+              {
+                id: "emp_00000000000000000000000000000001",
+                display_name: "Claude Builder",
+                status: "active",
+                created_at: "2026-12-17T00:00:00Z",
+                online: true,
+              },
+            ],
+            next_cursor: null,
+          });
+        }
+        return makeJsonResponse({});
+      }),
+    );
+
+    await act(async () => {
+      host.root.render(
+        <MemoryRouter initialEntries={["/app/device?user_code=HOLD-9999"]}>
+          <McpDeviceApprovePage />
+        </MemoryRouter>,
+      );
+    });
+    await flushUi(4);
+
+    expect(host.container.button("Allow").attributes).toHaveProperty("disabled");
+
+    resolveInfo!(
+      makeJsonResponse({
+        client_id: "cli_kumiro_01",
+        client_name: "Kumiro CLI",
+        scopes: ["room.read"],
+        target_room_id: "room_target_99",
+        target_room_name: "launch-war-room",
+        expires_at: "2099-01-01T00:10:00.000Z",
+      }),
+    );
+    await flushUi();
+
+    expect(host.container.button("Allow").attributes).not.toHaveProperty("disabled");
+  });
 });

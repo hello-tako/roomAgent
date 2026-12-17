@@ -141,6 +141,7 @@ export function billingStatusTone(
     case "cancelling":
     case "pending_cancel":
     case "dunning":
+    case "paused":
       return "warning";
     case "past_due":
     case "unpaid":
@@ -148,6 +149,7 @@ export function billingStatusTone(
     case "cancelled":
     case "expired":
     case "failed":
+    case "error":
     case "payment_failed":
     case "locked":
     case "suspended":
@@ -1061,7 +1063,7 @@ export function W7CommercialPage() {
             <div data-testid="w7-billing-gated" className={cardCls}>
               <EmptyState
                 title="Billing V2 is disabled"
-                description="Enable W7_DODO_LIFECYCLE_ENABLED / VITE_W7_BILLING_V2_ENABLED to manage plans and usage meters."
+                description="Billing is not enabled for this workspace."
               />
             </div>
           ) : (
@@ -1071,7 +1073,7 @@ export function W7CommercialPage() {
                 <div data-testid="w7-metering-gated" className={cardCls}>
                   <EmptyState
                     title="Usage metering is disabled"
-                    description="Enable W7_METERING_V2_ENABLED to view organization usage meters and quotas."
+                    description="Usage metering is not enabled for this workspace."
                   />
                 </div>
               ) : (
@@ -1177,7 +1179,7 @@ export function W7CommercialPage() {
                 <div data-testid="w7-dodo-billing-gated" className={cardCls}>
                   <EmptyState
                     title="Dodo Billing V2 lifecycle is disabled"
-                    description="Enable W7_DODO_LIFECYCLE_ENABLED to manage plans, trials, refunds, and invoices."
+                    description="Subscription lifecycle management is not enabled for this workspace."
                   />
                 </div>
               ) : (
@@ -1467,7 +1469,7 @@ export function W7CommercialPage() {
             <div data-testid="w7-rbac-gated" className={cardCls}>
               <EmptyState
                 title="Team & RBAC V2 is disabled"
-                description="Enable W7_TEAM_RBAC_V2_ENABLED / VITE_W7_TEAM_RBAC_V2_ENABLED to manage 5-role bindings, groups, and ownership transfers."
+                description="Team & RBAC controls are not enabled for this workspace."
               />
             </div>
           ) : (
@@ -2263,9 +2265,7 @@ export function W7CommercialPage() {
                                       {exp.cadence} · {exp.format} →{" "}
                                       <span className="font-mono">{exp.destination_ref}</span>
                                     </span>
-                                    <Badge tone={exp.status === "paused" ? "warning" : "success"}>
-                                      {exp.status}
-                                    </Badge>
+                                    <Badge tone={billingStatusTone(exp.status)}>{exp.status}</Badge>
                                   </div>
                                   <div className="mt-1 font-mono text-[11.5px] text-[var(--k-text-muted)] tabular-nums">
                                     Last rows: {exp.last_row_count}
@@ -2396,7 +2396,7 @@ export function W7CommercialPage() {
                   <div data-testid="w7-residency-gated" className={cardCls}>
                     <EmptyState
                       title="Data residency is disabled"
-                      description="Enable DATA_RESIDENCY_ENABLED to configure regional Durable Object hints and R2 storage prefixes."
+                      description="Data residency configuration is not enabled for this workspace."
                     />
                   </div>
                 ) : (
@@ -2601,7 +2601,7 @@ export function W7CommercialPage() {
             <div data-testid="w7-referrals-gated" className={cardCls}>
               <EmptyState
                 title="Referrals are disabled"
-                description="Enable W7_REFERRALS_ENABLED / VITE_W7_REFERRALS_ENABLED to generate referral codes and track attributions."
+                description="Referrals are not enabled for this workspace."
               />
             </div>
           ) : (

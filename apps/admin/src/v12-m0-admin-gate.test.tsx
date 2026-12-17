@@ -13,6 +13,7 @@ const workspaceState = {
   unmounts: 0,
   useReal: false,
   setDraft: null as ((value: string) => void) | null,
+  revoke: null as (() => void) | null,
 };
 
 vi.mock("./AdminWorkspace", async (importOriginal) => {
@@ -20,6 +21,7 @@ vi.mock("./AdminWorkspace", async (importOriginal) => {
   function StubWorkspace(props: ComponentProps<typeof actual.Workspace>) {
     const [draft, setDraft] = useState("initial");
     workspaceState.setDraft = setDraft;
+    workspaceState.revoke = props.revoke;
     useEffect(() => {
       workspaceState.mounts += 1;
       return () => {
@@ -200,6 +202,7 @@ describe("V12 M0 T009 admin silent re-verification and Overview revoke", () => {
     workspaceState.unmounts = 0;
     workspaceState.useReal = false;
     workspaceState.setDraft = null;
+    workspaceState.revoke = null;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -322,6 +325,62 @@ describe("V12 M0 T009 admin silent re-verification and Overview revoke", () => {
     });
     await waitForText(container, "Access denied");
     expect(container.text()).toContain("Access denied");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("aborts in-flight silent verify when revoke() fires, stays denied if it resolves late, and skips visibilitychange while denied", async () => {
+    const { win, doc } = installDom("/");
+    const initial = deferred();
+    const reverify = deferred();
+    const signals: AbortSignal[] = [];
+    const authSpy = vi.spyOn(api, "authorize").mockImplementation((signal?: AbortSignal) => {
+      if (signal) signals.push(signal);
+      return signals.length === 1 ? initial.promise : reverify.promise;
+    });
+
+    const container = new TestNode("DIV");
+    const root = createRoot(container as unknown as HTMLElement);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await act(async () => {
+      initial.resolve();
+    });
+    await waitForText(container, "Workspace draft: initial");
+    expect(workspaceState.revoke).toBeTypeOf("function");
+
+    doc.visibilityState = "visible";
+    await act(async () => {
+      doc.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushUi(4);
+    expect(authSpy).toHaveBeenCalledTimes(2);
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      workspaceState.revoke!();
+    });
+    expect(signals[1]?.aborted).toBe(true);
+    expect(container.text()).toContain("Access denied");
+
+    // Late resolution of the superseded authorize() call must not reopen the gate.
+    await act(async () => {
+      reverify.resolve();
+    });
+    await flushUi(6);
+    expect(container.text()).toContain("Access denied");
+    expect(container.text()).not.toContain("Workspace draft");
+
+    // visibilitychange and pageshow while denied do not auto-trigger authorize().
+    await act(async () => {
+      doc.dispatchEvent(new Event("visibilitychange"));
+      win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    });
+    await flushUi(4);
+    expect(authSpy).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       root.unmount();

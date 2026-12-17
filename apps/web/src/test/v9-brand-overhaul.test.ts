@@ -38,6 +38,7 @@ describe("V9 Precision Optical brand & custom icon suite guarantees", () => {
       "apps/web/index.html",
       "apps/admin/index.html",
       "apps/web/public/offline.html",
+      "apps/web/public/offline.css",
       "apps/web/public/manifest.webmanifest",
       "apps/web/public/favicon.svg",
       "apps/web/public/apple-touch-icon.svg",

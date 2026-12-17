@@ -14,9 +14,18 @@ export function PageTransition({
   const reduced = useReducedMotion();
   useEffect(() => {
     if (!focus) return;
-    const target = location.hash
-      ? document.getElementById(decodeURIComponent(location.hash.slice(1)))
-      : ref.current?.querySelector<HTMLElement>("h1");
+    let target: HTMLElement | null;
+    if (location.hash) {
+      let decodedHash: string;
+      try {
+        decodedHash = decodeURIComponent(location.hash.slice(1));
+      } catch {
+        return;
+      }
+      target = document.getElementById(decodedHash);
+    } else {
+      target = ref.current?.querySelector<HTMLElement>("h1") ?? null;
+    }
     if (!target) return;
     target.tabIndex = -1;
     target.focus({ preventScroll: true });

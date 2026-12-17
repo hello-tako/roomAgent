@@ -823,21 +823,23 @@ export function RoomPage() {
     }
   };
 
-  const handleTogglePause = async () => {
+  const handleRoomControl = async (action: "pause" | "resume") => {
     if (!orgId || !activeRoomId || !detail || pauseBusy) return;
-    const isPaused = detail.room.status === "paused";
+    if (action === "pause" && detail.room.status === "paused") return;
+    if (action === "resume" && detail.room.status !== "paused") return;
+    const isResuming = action === "resume";
     setPauseBusy(true);
     try {
-      await applyRoomControl(orgId, activeRoomId, isPaused ? "resume" : "pause");
+      await applyRoomControl(orgId, activeRoomId, action);
       pushToast({
-        tone: isPaused ? "success" : "warning",
-        title: isPaused ? "Room resumed" : "Room paused (Emergency Stop)",
+        tone: isResuming ? "success" : "warning",
+        title: isResuming ? "Room resumed" : "Room paused (Emergency Stop)",
       });
       await refreshSidePanels();
     } catch (err) {
       pushToast({
         tone: "error",
-        title: isPaused ? "Could not resume room" : "Could not pause room",
+        title: isResuming ? "Could not resume room" : "Could not pause room",
         description: err instanceof Error ? err.message : undefined,
       });
     } finally {
@@ -1763,7 +1765,7 @@ export function RoomPage() {
             aria-label={isPaused ? "Resume Room" : "Emergency Stop"}
             onClick={() => {
               if (isPaused) {
-                void handleTogglePause();
+                void handleRoomControl("resume");
               } else {
                 setConfirmEmergencyStop(true);
               }
@@ -2639,7 +2641,7 @@ export function RoomPage() {
         onCancel={() => setConfirmEmergencyStop(false)}
         onConfirm={async () => {
           try {
-            await handleTogglePause();
+            await handleRoomControl("pause");
           } finally {
             setConfirmEmergencyStop(false);
           }

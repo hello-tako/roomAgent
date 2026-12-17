@@ -1,6 +1,12 @@
 /* global self, caches, fetch, URL */
-const CACHE_NAME = "kumiro-static-v2";
-const PRECACHE_URLS = ["/manifest.webmanifest", "/favicon.svg", "/offline.html"];
+const CACHE_NAME = "kumiro-static-v3";
+const PRECACHE_URLS = [
+  "/manifest.webmanifest",
+  "/favicon.svg",
+  "/offline.html",
+  "/offline.css",
+  "/theme-init.js",
+];
 const SENSITIVE_PREFIXES = [
   "/orgs/",
   "/v1/",
@@ -20,7 +26,9 @@ function isCacheableStaticPath(pathname) {
     pathname === "/favicon.svg" ||
     pathname === "/apple-touch-icon.svg" ||
     pathname === "/og-image.svg" ||
-    pathname === "/offline.html"
+    pathname === "/offline.html" ||
+    pathname === "/offline.css" ||
+    pathname === "/theme-init.js"
   );
 }
 

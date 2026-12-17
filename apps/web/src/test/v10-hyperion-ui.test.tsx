@@ -531,13 +531,16 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     await clickNode(host.container, replayTab);
     expect(host.container.text()).toContain("EU AI Act");
 
-    // Verify /replay/architecture-preview CTA
-    const replayCta = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "showcase-replay-cta",
-      "Replay CTA",
-    );
-    expect(replayCta.attributes.href).toBe("/replay/architecture-preview");
+    // Verify no dead /replay/architecture-preview CTA is rendered
+    expect(
+      host.container
+        .all()
+        .some(
+          (n) =>
+            n.attributes["data-testid"] === "showcase-replay-cta" ||
+            n.attributes.href === "/replay/architecture-preview",
+        ),
+    ).toBe(false);
 
     // In-frame Dual-Theme toggle switches document theme
     const themeToggleBtn = findNode(

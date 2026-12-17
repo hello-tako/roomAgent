@@ -1,6 +1,5 @@
-import { ArrowRight, Check, ChevronDown, Moon, Sun } from "lucide-react";
+import { Check, ChevronDown, Moon, Sun } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
 import { AGENT_BRANDS, AgentBadgeAvatar, type AgentBrandId } from "../shared/agent-logos";
 import {
   ConvergenceRoomIcon,
@@ -543,14 +542,6 @@ export function LiveRoomHeroShowcase() {
             <FinOpsBreakerIcon size={13} className="text-[var(--k-cyan-text)]" />
             {footRight}
           </span>
-          <Link
-            to="/replay/architecture-preview"
-            data-testid="showcase-replay-cta"
-            className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[var(--k-accent)] hover:underline"
-          >
-            <span>Open Replay</span>
-            <ArrowRight className="h-3 w-3" aria-hidden="true" />
-          </Link>
         </div>
       </div>
     </div>

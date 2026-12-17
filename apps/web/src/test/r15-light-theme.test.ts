@@ -13,6 +13,8 @@ const ROOT_DIR = resolve(fileURLToPath(new URL("../../../../", import.meta.url))
 const ALLOWED_COLOR_LITERAL_FILES = new Set([
   "packages/brand/src/tokens.css",
   "packages/brand/src/tokens.ts",
+  // Self-contained stylesheet extracted from offline.html (precached standalone by sw.js).
+  "apps/web/public/offline.css",
 ]);
 
 const IGNORED_DIRS = new Set([

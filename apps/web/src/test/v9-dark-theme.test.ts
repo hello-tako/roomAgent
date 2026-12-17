@@ -316,6 +316,7 @@ describe("V9 Optical Obsidian Dark Theme & Dual-Theme Switching", () => {
     const externalEntries: ReadonlyArray<readonly [string, string]> = [
       ["apps/web/index.html", "apps/web/public/theme-init.js"],
       ["apps/admin/index.html", "apps/admin/public/theme-init.js"],
+      ["apps/web/public/offline.html", "apps/web/public/theme-init.js"],
     ];
     for (const [htmlRel, scriptRel] of externalEntries) {
       const html = readFileSync(join(ROOT_DIR, htmlRel), "utf8");
@@ -334,13 +335,8 @@ describe("V9 Optical Obsidian Dark Theme & Dual-Theme Switching", () => {
     }
 
     const offlineHtml = readFileSync(join(ROOT_DIR, "apps/web/public/offline.html"), "utf8");
-    const offlineInline = [...offlineHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
-      .map((m) => m[1] ?? "")
-      .find((body) => body.includes(THEME_STORAGE_KEY));
-    expect(offlineInline, "apps/web/public/offline.html missing kumiro:theme script").toBeDefined();
-    expect(offlineInline).toContain('setAttribute("data-theme", "dark")');
-    expect(offlineInline).toContain('meta[name="color-scheme"]');
-    expect(offlineInline).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(offlineHtml).toContain('<link rel="stylesheet" href="/offline.css" />');
+    expect(offlineHtml).not.toMatch(/<style\b/i);
   });
 
   it("switches light <-> dark via ThemeToggle, persists kumiro:theme, syncs document meta, storage events, and Alt+Shift+T", async () => {

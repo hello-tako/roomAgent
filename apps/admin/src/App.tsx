@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { LockKeyhole, RefreshCw } from "lucide-react";
 import { api, ApiError } from "./api";
 import { AdminThemeToggle, Identity } from "./chrome";
@@ -97,13 +97,24 @@ export function App() {
   const [gate, setGate] = useState<Gate>("checking"),
     [attempt, setAttempt] = useState({ seq: 0, silent: false }),
     [reverifyError, setReverifyError] = useState(false);
+  const controllerRef = useRef<AbortController | null>(null);
+  const genRef = useRef(0);
+  const gateRef = useRef<Gate>(gate);
   const { theme, toggleTheme } = useAdminTheme();
+  useEffect(() => {
+    gateRef.current = gate;
+  }, [gate]);
   const revoke = useCallback(() => {
+    genRef.current += 1;
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    gateRef.current = "denied";
     setReverifyError(false);
     setGate("denied");
   }, []);
   const verify = useCallback((silent = false) => {
     if (!silent) {
+      gateRef.current = "checking";
       setReverifyError(false);
       setGate("checking");
     }
@@ -111,38 +122,53 @@ export function App() {
   }, []);
   const retry = useCallback(() => verify(false), [verify]);
   useEffect(() => {
+    const gen = ++genRef.current;
+    controllerRef.current?.abort();
     const c = new AbortController();
+    controllerRef.current = c;
     void api
       .authorize(c.signal)
       .then(() => {
-        if (!c.signal.aborted) {
-          setReverifyError(false);
-          setGate("allowed");
-        }
+        if (c.signal.aborted || gen !== genRef.current) return;
+        gateRef.current = "allowed";
+        setReverifyError(false);
+        setGate("allowed");
       })
       .catch((e: unknown) => {
-        if (c.signal.aborted) return;
+        if (c.signal.aborted || gen !== genRef.current) return;
         if (e instanceof ApiError && e.denied) {
+          gateRef.current = "denied";
           setReverifyError(false);
           setGate("denied");
           return;
         }
         if (attempt.silent) {
-          setReverifyError(true);
-          setGate((prev) => (prev === "allowed" ? prev : "unavailable"));
+          if (gateRef.current === "allowed") {
+            setReverifyError(true);
+            return;
+          }
+          gateRef.current = "unavailable";
+          setReverifyError(false);
+          setGate("unavailable");
           return;
         }
+        gateRef.current = "unavailable";
         setReverifyError(false);
         setGate("unavailable");
       });
-    return () => c.abort();
+    return () => {
+      c.abort();
+      if (controllerRef.current === c) {
+        controllerRef.current = null;
+      }
+    };
   }, [attempt]);
   useEffect(() => {
     const visible = () => {
-      if (document.visibilityState === "visible") verify(true);
+      if (document.visibilityState === "visible" && gateRef.current !== "denied") verify(true);
     };
     const shown = (e: PageTransitionEvent) => {
-      if (e.persisted) verify(true);
+      if (e.persisted && gateRef.current !== "denied") verify(true);
     };
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("pageshow", shown);

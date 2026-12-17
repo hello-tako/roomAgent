@@ -232,7 +232,8 @@ export function W6PackOnboardingPage() {
   const setupCommand = selectedAgent.buildCommand(joinCode || PLACEHOLDER_JOIN_CODE);
   const deepLinkRoomId =
     selectedRoomId && selectedRoomId !== "__new__" ? selectedRoomId : rooms[0]?.id;
-  const oneClickDeepLink = AGENT_BRANDS[selectedAgent.id].oneClickDeepLink?.(deepLinkRoomId);
+  const selectedBrand = AGENT_BRANDS[selectedAgent.id];
+  const oneClickDeepLink = selectedBrand.oneClickDeepLink?.(deepLinkRoomId);
   const copyTimerRef = useRef<number | null>(null);
   const packRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const agentRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -751,9 +752,9 @@ export function W6PackOnboardingPage() {
                   </div>
                 </div>
 
-                {AGENT_BRANDS[selectedAgent.id].configPath && (
+                {selectedBrand.configFormat === "json" && selectedBrand.configPath && (
                   <p className="font-mono text-[11.5px] text-[var(--k-text-secondary)]">
-                    {AGENT_BRANDS[selectedAgent.id].configPath}
+                    {selectedBrand.configPath}
                   </p>
                 )}
 
@@ -767,7 +768,7 @@ export function W6PackOnboardingPage() {
                   </code>
                 </pre>
 
-                {AGENT_BRANDS[selectedAgent.id].configPath && (
+                {selectedBrand.configFormat === "json" && (
                   <p className="font-mono text-[11.5px] text-[var(--k-text-secondary)]">
                     {formatMcpJoinInstruction(joinCode || PLACEHOLDER_JOIN_CODE)}
                   </p>

@@ -174,4 +174,90 @@ describe("native asset Workers", () => {
     expect(foreignHtml).toContain('<meta name="color-scheme" content="light">');
     expect(foreignHtml).toContain(`<meta name="theme-color" content="${themes.light.bg}">`);
   });
+
+  it("caches hashed /assets/* bundles, preserves dotted /app/* SPA routes, normalizes trailing-slash static files, strips 404 HTML etag/content-length, and handles 304 null bodies", async () => {
+    let canceledBody = false;
+    const assets = {
+      ASSETS: {
+        fetch: async (req: Request) => {
+          const pathname = new URL(req.url).pathname;
+          if (pathname === "/") {
+            return new Response("<!doctype html><div id='root'></div>", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            });
+          }
+          if (pathname === "/assets/app.js") {
+            return new Response("export const ok = true;", {
+              status: 200,
+              headers: { "content-type": "application/javascript; charset=utf-8" },
+            });
+          }
+          if (pathname === "/assets/not-modified.js") {
+            const fakeBody = {
+              cancel: async () => {
+                canceledBody = true;
+              },
+            };
+            return {
+              status: 304,
+              headers: new Headers({ etag: '"v1"' }),
+              body: fakeBody,
+            } as unknown as Response;
+          }
+          return new Response("Not found", {
+            status: 404,
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              etag: '"stale-404"',
+              "content-length": "9",
+            },
+          });
+        },
+      },
+    };
+
+    const consoleWorker = assetSurface("console");
+    const landingWorker = assetSurface("landing");
+
+    const jsRes = await consoleWorker.fetch(
+      new Request(urls.CONSOLE_URL + "/assets/app.js"),
+      assets,
+    );
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+
+    const dottedAppRes = await consoleWorker.fetch(
+      new Request(urls.CONSOLE_URL + "/app/settings.backup"),
+      assets,
+    );
+    expect(dottedAppRes.status).toBe(200);
+    expect(dottedAppRes.headers.get("content-type")).toContain("text/html");
+    expect(dottedAppRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(await dottedAppRes.text()).toContain("id='root'");
+
+    const trailingFavicon = await consoleWorker.fetch(
+      new Request(urls.CONSOLE_URL + "/favicon.ico/"),
+      assets,
+    );
+    expect(trailingFavicon.status).toBe(404);
+    expect(trailingFavicon.headers.get("content-type")).toContain("text/plain");
+
+    const landing404 = await landingWorker.fetch(
+      new Request(urls.SITE_URL + "/does-not-exist"),
+      assets,
+    );
+    expect(landing404.status).toBe(404);
+    expect(landing404.headers.get("content-type")).toContain("text/html");
+    expect(landing404.headers.get("etag")).toBeNull();
+    expect(landing404.headers.get("content-length")).toBeNull();
+
+    const notModified = await consoleWorker.fetch(
+      new Request(urls.CONSOLE_URL + "/assets/not-modified.js"),
+      assets,
+    );
+    expect(notModified.status).toBe(304);
+    expect(notModified.body).toBeNull();
+    expect(canceledBody).toBe(true);
+  });
 });

@@ -519,12 +519,6 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
             },
           ]
         : []),
-      {
-        label: { en: "Replay Studio", vi: "Replay Studio", ja: "リプレイ" }[locale],
-        to: `${CONSOLE_URL}/replays/architecture-preview`,
-        matchPrefix: `${CONSOLE_URL}/replays`,
-        icon: Play,
-      },
     ];
 
     const workspacePrimary: NavItemDef[] = [
@@ -766,6 +760,7 @@ export function ConsoleLayout({ children }: { children?: ReactNode }) {
         to: `${CONSOLE_URL}/agents`,
         matchPrefixes: [
           `${CONSOLE_URL}/agents`,
+          `${CONSOLE_URL}/directory`,
           `${CONSOLE_URL}/runtime`,
           `${CONSOLE_URL}/integrations`,
         ],

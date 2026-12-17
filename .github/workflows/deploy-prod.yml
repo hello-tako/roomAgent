@@ -21,7 +21,7 @@ on:
         type: boolean
       confirm_production:
         description: "Type DEPLOY_PRODUCTION to confirm a live production deploy (required when dry_run is false)"
-        required: true
+        required: false
         default: ""
         type: string
 

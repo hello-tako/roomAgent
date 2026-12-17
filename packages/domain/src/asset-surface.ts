@@ -140,9 +140,11 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       if (!["GET", "HEAD"].includes(request.method))
         return new Response(null, { status: 405, headers: { ...base, allow: "GET, HEAD" } });
       let asset = await env.ASSETS.fetch(request);
-      const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
-      const isStaticFile = STATIC_FILE_EXT_RE.test(url.pathname);
-      const isStaticAsset = isStaticFile || STATIC_ASSET_PREFIX_RE.test(url.pathname);
+      const normalizedPath =
+        url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") || "/" : "/";
+      const isConsoleAppRoute = surface === "console" && /^\/app(?:\/|$)/.test(normalizedPath);
+      const isStaticFile = !isConsoleAppRoute && STATIC_FILE_EXT_RE.test(normalizedPath);
+      const isStaticAsset = isStaticFile || STATIC_ASSET_PREFIX_RE.test(normalizedPath);
       if (
         surface === "landing" &&
         asset.status === 404 &&
@@ -163,11 +165,17 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
       // Landing's generated _headers supplies the exact SHA-256 of its critical CSS.
       if (!headers.has("content-security-policy") || surface !== "landing")
         headers.set("content-security-policy", csp);
-      if (surface !== "landing") headers.set("cache-control", "private, no-store");
       let status = asset.status;
       if (surface === "landing" && /^\/(?:vi\/|ja\/)?404\/?$/.test(url.pathname)) status = 404;
       const isHtmlContent =
         headers.get("content-type")?.toLowerCase().includes("text/html") ?? false;
+      if (surface !== "landing") {
+        const isHashedAsset = status === 200 && /^\/assets\//.test(url.pathname) && !isHtmlContent;
+        headers.set(
+          "cache-control",
+          isHashedAsset ? "public, max-age=31536000, immutable" : "private, no-store",
+        );
+      }
       const allowConsoleOfflineHtml =
         surface === "console" && status === 200 && url.pathname === "/offline.html";
       if (
@@ -190,13 +198,15 @@ export function assetSurface(surface: Surface, env: BrandEnvironment = "prod-kum
         await asset.body?.cancel().catch(() => {});
         headers.set("content-type", "text/html; charset=utf-8");
         headers.set("content-security-policy", csp);
+        headers.delete("content-length");
+        headers.delete("etag");
         const homeHref = surface === "console" ? "/app" : "/";
         return new Response(request.method === "HEAD" ? null : renderLightNotFoundHtml(homeHref), {
           status: 404,
           headers,
         });
       }
-      if (request.method === "HEAD") {
+      if (request.method === "HEAD" || status === 204 || status === 304) {
         await asset.body?.cancel().catch(() => {});
         return new Response(null, { status, headers });
       }

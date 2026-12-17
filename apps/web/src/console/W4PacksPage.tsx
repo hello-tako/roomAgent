@@ -1273,7 +1273,7 @@ export function W4PacksPage() {
           <div className="min-w-0">
             <div className="font-medium text-[var(--k-text)]">W4 Packs Engine Disabled</div>
             <p className="mt-0.5 mb-0 text-[13px] text-[var(--k-text-muted)]">
-              Enable W4_PACKS_ENGINE_ENABLED and W4_GALLERY_ENABLED to activate pack installations.
+              Pack installations are not enabled for this workspace.
             </p>
           </div>
         </div>

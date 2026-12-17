@@ -51,6 +51,8 @@ async function readJsonSafely<T>(res: Response): Promise<T | null> {
   }
 }
 
+// Note: T019 same-origin BFF proxy handles __Host-kumiro_csrf directly in M1;
+// the web client does not currently invoke /human-sessions/cookie to cache a CSRF token.
 function readCsrfCookie(): string {
   if (typeof document === "undefined" || !document.cookie) return "";
   for (const rawPart of document.cookie.split(";")) {
@@ -536,8 +538,9 @@ export function McpDeviceApprovePage() {
   const [params] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
-  const initialUserCode = (params.get("user_code") ?? "").trim().toUpperCase();
-  const [userCode, setUserCode] = useState(params.get("user_code") ?? "");
+  const queryUserCode = params.get("user_code") ?? "";
+  const initialUserCode = queryUserCode.trim().toUpperCase();
+  const [userCode, setUserCode] = useState(queryUserCode);
   const [deviceLookup, setDeviceLookup] = useState<DeviceLookupState>({ status: "idle" });
   const lookupAbortRef = useRef<AbortController | null>(null);
   const [employees, setEmployees] = useState<Array<{ id: string; display_name: string }>>([]);
@@ -666,6 +669,10 @@ export function McpDeviceApprovePage() {
   );
 
   useEffect(() => {
+    setUserCode(queryUserCode);
+  }, [queryUserCode]);
+
+  useEffect(() => {
     if (sessionOrgId && initialUserCode) {
       void fetchDeviceInfo(initialUserCode);
     } else {
@@ -745,9 +752,19 @@ export function McpDeviceApprovePage() {
       });
       return;
     }
-    if (decision === "approve" && !resolvedEmployeeId) {
-      setError("Select an AI employee or enter an employee ID.");
+    if (!normalizedUserCode) {
+      setError("Enter the device code shown by your client.");
       return;
+    }
+    if (decision === "approve") {
+      if (!deviceInfo) {
+        setError("Look up and verify the device code before approving.");
+        return;
+      }
+      if (!resolvedEmployeeId) {
+        setError("Select an AI employee or enter an employee ID.");
+        return;
+      }
     }
     setBusy(true);
     setError(null);
@@ -856,13 +873,10 @@ export function McpDeviceApprovePage() {
                           setDeviceLookup({ status: "idle" });
                         }
                       }}
-                      onBlur={() => {
-                        if (
-                          normalizedUserCode &&
-                          (deviceLookup.status === "idle" ||
-                            deviceLookup.code !== normalizedUserCode)
-                        ) {
-                          void fetchDeviceInfo(normalizedUserCode);
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !busy && normalizedUserCode) {
+                          e.preventDefault();
+                          void fetchDeviceInfo(userCode);
                         }
                       }}
                       placeholder="ABCD-1234"
@@ -1068,7 +1082,7 @@ export function McpDeviceApprovePage() {
           <div className="flex items-center justify-end gap-2.5 border-t border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-6 py-4 sm:px-7">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !normalizedUserCode}
               onClick={() => void submitDevice("deny")}
               className="min-h-[42px] rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] transition-colors hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)] disabled:opacity-50"
             >
@@ -1076,7 +1090,7 @@ export function McpDeviceApprovePage() {
             </button>
             <button
               type="button"
-              disabled={busy || deviceLookup.status === "loading"}
+              disabled={busy || deviceInfo === null || !resolvedEmployeeId}
               onClick={() => void submitDevice("approve")}
               className="min-h-[42px] rounded-xl bg-[var(--k-accent)] px-5 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] transition-colors hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
             >

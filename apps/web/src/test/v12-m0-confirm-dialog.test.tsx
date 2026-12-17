@@ -318,6 +318,115 @@ describe("ConfirmDialog (@ai-company/ui)", () => {
     );
     expect(restoreFocus).toHaveBeenCalledTimes(1);
   });
+
+  it("deduplicates synchronous double-clicks, resets busy on rejected onConfirm without unhandled rejection, and traps Tab when busy", async () => {
+    let resolveConfirm!: () => void;
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConfirm = resolve;
+        }),
+    );
+    await renderEl(
+      <ConfirmDialog
+        open={true}
+        title="Delete item?"
+        description="Permanent."
+        confirmLabel="Delete"
+        onConfirm={onConfirm}
+        onCancel={vi.fn()}
+      />,
+    );
+    const confirmBtn = findByTestId(host.container, "confirm-dialog-confirm");
+    await act(async () => {
+      const first = new Event("click", { bubbles: true });
+      Object.defineProperty(first, "target", { value: confirmBtn });
+      const second = new Event("click", { bubbles: true });
+      Object.defineProperty(second, "target", { value: confirmBtn });
+      host.container.dispatchEvent(first);
+      host.container.dispatchEvent(second);
+    });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(findByTestId(host.container, "confirm-dialog").attributes["aria-busy"]).toBe("true");
+    await act(async () => {
+      resolveConfirm();
+      await Promise.resolve();
+    });
+    expect(findByTestId(host.container, "confirm-dialog").attributes["aria-busy"]).toBeUndefined();
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectConfirm!: (err: Error) => void;
+      const rejectingConfirm = vi.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectConfirm = reject;
+          }),
+      );
+      await renderEl(
+        <ConfirmDialog
+          open={true}
+          title="Delete item?"
+          description="Permanent."
+          confirmLabel="Delete"
+          onConfirm={rejectingConfirm}
+          onCancel={vi.fn()}
+        />,
+      );
+      await clickNode(host.container, findByTestId(host.container, "confirm-dialog-confirm"));
+      expect(findByTestId(host.container, "confirm-dialog").attributes["aria-busy"]).toBe("true");
+      await act(async () => {
+        rejectConfirm(new Error("boom"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(
+        findByTestId(host.container, "confirm-dialog").attributes["aria-busy"],
+      ).toBeUndefined();
+      expect(findByTestId(host.container, "confirm-dialog-confirm").attributes).not.toHaveProperty(
+        "disabled",
+      );
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    await renderEl(
+      <ConfirmDialog
+        open={true}
+        busy={true}
+        title="Working"
+        description={<div>Block description</div>}
+        confirmLabel="Wait"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    const dialog = findByTestId(host.container, "confirm-dialog");
+    expect(dialog.attributes.tabindex).toBe("-1");
+    const descId = dialog.attributes["aria-describedby"];
+    expect(dialog.all().find((n) => n.attributes.id === descId)?.tagName).toBe("div");
+    const dialogFocus = vi.fn();
+    Object.assign(dialog, {
+      focus: dialogFocus,
+      querySelectorAll: () => [],
+      contains: (node: unknown) => node === dialog,
+    });
+    const tabEvent = Object.assign(new Event("keydown"), {
+      key: "Tab",
+      shiftKey: false,
+      preventDefault: vi.fn(),
+    });
+    await act(async () => {
+      window.dispatchEvent(tabEvent);
+    });
+    expect(tabEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(dialogFocus).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("Billing status badge tones & destructive confirmation wiring", () => {

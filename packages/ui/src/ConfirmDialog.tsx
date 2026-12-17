@@ -127,26 +127,71 @@ export function ConfirmDialog({
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const inFlightRef = useRef(false);
+  const confirmSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const [typedText, setTypedText] = useState("");
+  const [pending, setPending] = useState(false);
 
+  const isBusy = Boolean(busy || pending);
   const hasRequireText = typeof requireText === "string" && requireText.length > 0;
-  const confirmDisabled = busy || (hasRequireText && typedText.trim() !== requireText);
+  const confirmDisabled = isBusy || (hasRequireText && typedText.trim() !== requireText);
 
   const requestCancel = useEffectEvent(() => {
-    if (!busy) {
+    if (!isBusy) {
       onCancel();
     }
   });
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      confirmSeqRef.current += 1;
+      inFlightRef.current = false;
+      setPending(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
     setTypedText("");
-  }, [open, requireText, title]);
+  }, [open, requireText, title, description]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (open && !wasOpenRef.current) {
+      previousFocusRef.current = document.activeElement as HTMLElement | null;
+      wasOpenRef.current = true;
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const previous = previousFocusRef.current;
+      previousFocusRef.current = null;
+      previous?.focus?.();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        const previous = previousFocusRef.current;
+        previousFocusRef.current = null;
+        previous?.focus?.();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || typeof document === "undefined" || typeof window === "undefined") {
       return;
     }
-    const previous = document.activeElement as HTMLElement | null;
     const getFocusable = () =>
       dialogRef.current?.querySelectorAll?.<HTMLElement>(FOCUSABLE_SELECTOR);
 
@@ -155,7 +200,12 @@ export function ConfirmDialog({
     } else if (cancelRef.current && !cancelRef.current.disabled) {
       cancelRef.current.focus?.();
     } else {
-      getFocusable()?.[0]?.focus?.();
+      const firstFocusable = getFocusable()?.[0];
+      if (firstFocusable) {
+        firstFocusable.focus?.();
+      } else {
+        dialogRef.current?.focus?.();
+      }
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -166,11 +216,18 @@ export function ConfirmDialog({
       }
       if (event.key === "Tab") {
         const nodes = getFocusable();
-        if (!nodes || nodes.length === 0) return;
+        if (!nodes || nodes.length === 0) {
+          event.preventDefault?.();
+          dialogRef.current?.focus?.();
+          return;
+        }
         const first = nodes[0];
         const last = nodes[nodes.length - 1];
         if (!first || !last) return;
-        if (event.shiftKey && document.activeElement === first) {
+        if (!dialogRef.current?.contains?.(document.activeElement)) {
+          event.preventDefault?.();
+          (event.shiftKey ? last : first)?.focus?.();
+        } else if (event.shiftKey && document.activeElement === first) {
           event.preventDefault?.();
           last.focus?.();
         } else if (!event.shiftKey && document.activeElement === last) {
@@ -183,7 +240,6 @@ export function ConfirmDialog({
     window.addEventListener?.("keydown", handleKeyDown);
     return () => {
       window.removeEventListener?.("keydown", handleKeyDown);
-      previous?.focus?.();
     };
   }, [hasRequireText, open]);
 
@@ -191,15 +247,29 @@ export function ConfirmDialog({
 
   const palette = toneTokens(tone);
 
-  const triggerConfirm = () => {
-    if (confirmDisabled) return;
-    void onConfirm();
+  const triggerConfirm = async () => {
+    if (confirmDisabled || inFlightRef.current) return;
+    inFlightRef.current = true;
+    const seq = ++confirmSeqRef.current;
+    setPending(true);
+    try {
+      await onConfirm();
+    } catch {
+      // Caller handles/displays error; never leave unhandled rejection or stuck busy.
+    } finally {
+      if (confirmSeqRef.current === seq) {
+        inFlightRef.current = false;
+        if (mountedRef.current) {
+          setPending(false);
+        }
+      }
+    }
   };
 
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter" && !confirmDisabled) {
       event.preventDefault();
-      triggerConfirm();
+      void triggerConfirm();
     }
   };
 
@@ -261,8 +331,8 @@ export function ConfirmDialog({
     color: "var(--k-text)",
     fontSize: "13px",
     fontWeight: 600,
-    cursor: busy ? "not-allowed" : "pointer",
-    opacity: busy ? 0.5 : 1,
+    cursor: isBusy ? "not-allowed" : "pointer",
+    opacity: isBusy ? 0.5 : 1,
   };
 
   const confirmButtonStyle: CSSProperties = {
@@ -299,11 +369,12 @@ export function ConfirmDialog({
   return (
     <div
       ref={dialogRef}
+      tabIndex={-1}
       role="alertdialog"
       aria-modal="true"
       aria-labelledby={titleId}
       aria-describedby={descriptionId}
-      aria-busy={busy || undefined}
+      aria-busy={isBusy || undefined}
       data-testid="confirm-dialog"
       data-tone={tone}
       style={overlayStyle}
@@ -313,7 +384,7 @@ export function ConfirmDialog({
         aria-hidden="true"
         data-testid="confirm-dialog-backdrop"
         onClick={() => {
-          if (!busy) onCancel();
+          if (!isBusy) onCancel();
         }}
         style={backdropStyle}
         className="fixed inset-0 bg-[var(--k-backdrop)]"
@@ -341,7 +412,7 @@ export function ConfirmDialog({
             >
               {title}
             </h2>
-            <p
+            <div
               id={descriptionId}
               style={{
                 margin: "6px 0 0",
@@ -351,14 +422,14 @@ export function ConfirmDialog({
               }}
             >
               {description}
-            </p>
+            </div>
           </div>
           <button
             type="button"
             aria-label="Close dialog"
-            disabled={busy}
+            disabled={isBusy}
             onClick={() => {
-              if (!busy) onCancel();
+              if (!isBusy) onCancel();
             }}
             style={{
               display: "inline-flex",
@@ -373,8 +444,8 @@ export function ConfirmDialog({
               border: "1px solid transparent",
               backgroundColor: "transparent",
               color: "var(--k-text-muted)",
-              cursor: busy ? "not-allowed" : "pointer",
-              opacity: busy ? 0.5 : 1,
+              cursor: isBusy ? "not-allowed" : "pointer",
+              opacity: isBusy ? 0.5 : 1,
             }}
             className="min-h-[44px] min-w-[44px]"
           >
@@ -429,7 +500,7 @@ export function ConfirmDialog({
               placeholder={requireText}
               autoComplete="off"
               spellCheck={false}
-              disabled={busy}
+              disabled={isBusy}
               style={inputStyle}
               className="min-h-[44px] w-full"
             />
@@ -449,9 +520,9 @@ export function ConfirmDialog({
             ref={cancelRef}
             type="button"
             data-testid="confirm-dialog-cancel"
-            disabled={busy}
+            disabled={isBusy}
             onClick={() => {
-              if (!busy) onCancel();
+              if (!isBusy) onCancel();
             }}
             style={cancelButtonStyle}
             className="min-h-[44px] rounded-xl px-4 py-2 text-[13px] font-semibold"
@@ -462,7 +533,7 @@ export function ConfirmDialog({
             type="button"
             data-testid="confirm-dialog-confirm"
             disabled={confirmDisabled}
-            onClick={triggerConfirm}
+            onClick={() => void triggerConfirm()}
             style={confirmButtonStyle}
             className="min-h-[44px] rounded-xl px-4 py-2 text-[13px] font-semibold"
           >
