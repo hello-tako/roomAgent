@@ -21,6 +21,7 @@ import {
   AgentLogo,
   type AgentBrandId,
 } from "../shared/agent-logos";
+import { PLANS, formatStorageBytes, formatUsd } from "../../../../packages/domain/src/plans";
 import { CONSOLE_URL, PRICING_NUMBERS, SUPPORT_EMAIL } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
 import {
@@ -53,14 +54,27 @@ function usePageMeta(title: string, description: string) {
   }, [title, description]);
 }
 
+type CompareCell = {
+  label: string;
+  included?: boolean;
+};
+
+type CompareRow = {
+  key: string;
+  label: string;
+  free: CompareCell;
+  pro: CompareCell;
+  team: CompareCell;
+};
+
 function CompareCellValue({
-  value,
+  cell,
   emphasis = "default",
 }: {
-  value: string;
+  cell: CompareCell;
   emphasis?: "default" | "accent" | "violet";
 }) {
-  if (value === "Included") {
+  if (cell.included) {
     const toneClass =
       emphasis === "accent"
         ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
@@ -69,40 +83,382 @@ function CompareCellValue({
           : "border-[var(--k-success-border)] bg-[var(--k-success-soft)] text-[var(--k-success)]";
     return (
       <span
+        data-included="true"
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-medium ${toneClass}`}
       >
         <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        <span>{value}</span>
+        <span>{cell.label}</span>
       </span>
     );
   }
-  return <span>{value}</span>;
+  return <span data-included="false">{cell.label}</span>;
 }
 
 /* ---------- /pricing ---------- */
 
 export function PricingPage() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const navigate = useNavigate();
   const [yearly, setYearly] = useState(true);
 
+  const freePlan = PLANS.free;
+  const proPlan = PLANS.pro;
+  const teamPlan = PLANS.team;
+  const fmtCount = (n: number) => n.toLocaleString("en-US");
+
   usePageMeta(
     "Pricing",
-    "Simple, transparent pricing for Kumiro. Free tier, Pro ($8/mo or $80/yr), and Team ($20/seat/mo or $200/seat/yr) with a 14-day trial and 100% 14-day refund.",
+    `Simple, transparent pricing for Kumiro. ${freePlan.name} (${formatUsd(freePlan.monthlyPriceUsd)}), ${proPlan.name} (${formatUsd(PRICING_NUMBERS.proMonthlyUsd)}/mo or ${formatUsd(PRICING_NUMBERS.proYearlyUsd)}/yr), and ${teamPlan.name} (${formatUsd(PRICING_NUMBERS.teamMonthlyUsd)}/seat/mo or ${formatUsd(PRICING_NUMBERS.teamYearlyUsd)}/seat/yr, min ${teamPlan.minSeats} seats) with a ${PRICING_NUMBERS.trialDays}-day trial and 100% ${PRICING_NUMBERS.refundDays}-day refund.`,
   );
 
   const go = (to: string) => navigateWithTransition(navigate, to);
 
-  const rows: Array<[string, string, string, string]> = [
-    ["Active rooms", "Up to 2", "Unlimited", "Unlimited"],
-    ["Concurrent MCP agents", "3", "12", "Unlimited"],
-    ["Deterministic TTL file leases", "Included", "Included", "Included"],
-    ["Task Kanban + dependency DAG", "Basic board", "Full DAG", "Full DAG + cross-room"],
-    ["GitHub SHA-pinned squash merge", "Included", "Included", "Included"],
-    ["Circuit breaker & auto-trip", "Manual pause", "Automated", "Automated + policies"],
-    ["Audit log retention", "7 days", "30 days", "365 days"],
-    ["Role-based access & approval gates", "Single owner", "Single owner", "Multi-seat RBAC"],
-    ["14-day trial & 100% 14-day refund", "Always free", "Included", "Included"],
+  const copy =
+    locale === "vi"
+      ? {
+          noCard: "Không cần thẻ tín dụng",
+          recommended: "Đề xuất",
+          governance: "Quản trị",
+          included: "Có sẵn",
+          notIncluded: "Không bao gồm",
+          alwaysFree: "Miễn phí mãi mãi",
+          unlimited: "Không giới hạn",
+          singleOwner: "Chủ sở hữu đơn",
+          multiSeatRbac: "RBAC nhiều seat",
+          matrixEyebrow: "BẢNG SO SÁNH",
+          matrixTitle: "So sánh hạn mức & quản trị theo gói",
+          matrixAria: "Bảng so sánh gói dịch vụ",
+          capabilityCol: "Tính năng",
+          singleSeat: (n: number) => `${fmtCount(n)} seat`,
+          teamSeats: (min: number, max: number) =>
+            `Tối thiểu ${fmtCount(min)} seat (tối đa ${fmtCount(max)})`,
+          minSeatsShort: (min: number) => `Tối thiểu ${fmtCount(min)} seat`,
+          days: (n: number) => `${fmtCount(n)} ngày`,
+          includedDays: (n: number) => `Có sẵn (${fmtCount(n)} ngày)`,
+          perSeat: (val: string) => `${val} / seat`,
+          perMonth: (val: string) => `${val} / tháng`,
+          perSeatMonth: (val: string) => `${val} / seat / tháng`,
+          labels: {
+            seats: "Số seat",
+            workspaces: "Workspace mỗi người dùng",
+            rooms: "Phòng hoạt động",
+            agents: "Agent MCP hoạt động",
+            repos: "Kho mã liên kết",
+            history: "Lưu trữ lịch sử",
+            toolCalls: "Lượt gọi công cụ MCP",
+            storage: "Dung lượng lưu trữ",
+            byokRuns: "Lượt chạy BYOK",
+            starterTurns: "Lượt starter agent",
+            roomMemory: "Bộ nhớ phòng",
+            approveMerge: "GitHub Approve & Merge (khoá SHA)",
+            auditLog: "Audit log bất biến",
+            emailToRoom: "Địa chỉ email-to-room",
+            packs: "Gói domain (packs)",
+            integrations: "Tích hợp",
+            rbac: "Phân quyền theo vai trò & cổng duyệt",
+            trialRefund: `Dùng thử ${PRICING_NUMBERS.trialDays} ngày & hoàn tiền 100% trong ${PRICING_NUMBERS.refundDays} ngày`,
+          },
+          trust: {
+            byokTitle: "BYOK · Không cộng thêm phí token",
+            byokBody:
+              "Kết nối trực tiếp tài khoản Claude Code, Codex, Gemini CLI và Cursor của bạn qua MCP.",
+            trialTitle: `Dùng thử ${PRICING_NUMBERS.trialDays} ngày miễn phí`,
+            trialBody:
+              "Đánh giá cơ chế quản trị phòng Pro và Team trên quy trình thực tế trước kỳ thanh toán đầu tiên.",
+            refundTitle: `Hoàn tiền 100% trong ${PRICING_NUMBERS.refundDays} ngày`,
+            refundBody: `Đổi ý sau khi nâng cấp? Yêu cầu hoàn tiền toàn bộ trong vòng ${PRICING_NUMBERS.refundDays} ngày kể từ lần thanh toán đầu tiên.`,
+            refundLink: "Xem chính sách hoàn tiền",
+            dodoTitle: "Dodo Payments MoR",
+            dodoBody: `Thanh toán toàn cầu bằng ${proPlan.currency}, tuân thủ thuế và hoá đơn tự động do Dodo Payments xử lý.`,
+          },
+        }
+      : locale === "ja"
+        ? {
+            noCard: "クレジットカード不要",
+            recommended: "おすすめ",
+            governance: "ガバナンス",
+            included: "対応",
+            notIncluded: "対象外",
+            alwaysFree: "ずっと無料",
+            unlimited: "無制限",
+            singleOwner: "単一オーナー",
+            multiSeatRbac: "複数シートRBAC",
+            matrixEyebrow: "機能比較マトリクス",
+            matrixTitle: "プラン上限とガバナンスを比較",
+            matrixAria: "料金プラン比較表",
+            capabilityCol: "機能・上限",
+            singleSeat: (n: number) => `${fmtCount(n)}シート`,
+            teamSeats: (min: number, max: number) =>
+              `最小${fmtCount(min)}シート（最大${fmtCount(max)}）`,
+            minSeatsShort: (min: number) => `最小${fmtCount(min)}シート`,
+            days: (n: number) => `${fmtCount(n)}日`,
+            includedDays: (n: number) => `対応（${fmtCount(n)}日）`,
+            perSeat: (val: string) => `${val} / シート`,
+            perMonth: (val: string) => `${val} / 月`,
+            perSeatMonth: (val: string) => `${val} / シート / 月`,
+            labels: {
+              seats: "シート数",
+              workspaces: "ユーザーあたりワークスペース",
+              rooms: "アクティブルーム",
+              agents: "アクティブMCPエージェント",
+              repos: "連携リポジトリ",
+              history: "履歴保持期間",
+              toolCalls: "MCPツール呼び出し",
+              storage: "ストレージ",
+              byokRuns: "BYOK実行回数",
+              starterTurns: "スターターエージェント実行",
+              roomMemory: "ルームメモリ",
+              approveMerge: "GitHub Approve & Merge（SHA固定）",
+              auditLog: "改ざん防止監査ログ",
+              emailToRoom: "メール投稿アドレス",
+              packs: "ドメインパック",
+              integrations: "インテグレーション",
+              rbac: "ロールベース権限 & 承認ゲート",
+              trialRefund: `${PRICING_NUMBERS.trialDays}日間トライアル & ${PRICING_NUMBERS.refundDays}日間100%返金保証`,
+            },
+            trust: {
+              byokTitle: "BYOK · トークン上乗せなし",
+              byokBody:
+                "お手持ちのClaude Code、Codex、Gemini CLI、CursorアカウントをMCP経由で直接接続できます。",
+              trialTitle: `${PRICING_NUMBERS.trialDays}日間無料トライアル`,
+              trialBody:
+                "初回課金前に実際のワークフローでPro・Teamのルームガバナンスを評価できます。",
+              refundTitle: `${PRICING_NUMBERS.refundDays}日間100%返金保証`,
+              refundBody: `アップグレード後に方針が変わっても、初回課金から${PRICING_NUMBERS.refundDays}日以内なら全額返金いたします。`,
+              refundLink: "返金ポリシーを読む",
+              dodoTitle: "Dodo Payments MoR",
+              dodoBody: `Dodo Paymentsによるグローバル${proPlan.currency}決済、税務対応、請求書自動発行を提供します。`,
+            },
+          }
+        : {
+            noCard: "No credit card required",
+            recommended: "Recommended",
+            governance: "Governance",
+            included: "Included",
+            notIncluded: "Not included",
+            alwaysFree: "Always free",
+            unlimited: "Unlimited",
+            singleOwner: "Single owner",
+            multiSeatRbac: "Multi-seat RBAC",
+            matrixEyebrow: "CAPABILITY MATRIX",
+            matrixTitle: "Compare plan limits & governance",
+            matrixAria: "Pricing comparison matrix",
+            capabilityCol: "Capability",
+            singleSeat: (n: number) => `${fmtCount(n)} seat`,
+            teamSeats: (min: number, max: number) =>
+              `Min ${fmtCount(min)} seats (up to ${fmtCount(max)})`,
+            minSeatsShort: (min: number) => `Min ${fmtCount(min)} seats`,
+            days: (n: number) => `${fmtCount(n)} days`,
+            includedDays: (n: number) => `Included (${fmtCount(n)} days)`,
+            perSeat: (val: string) => `${val} / seat`,
+            perMonth: (val: string) => `${val} / mo`,
+            perSeatMonth: (val: string) => `${val} / seat / mo`,
+            labels: {
+              seats: "Seats",
+              workspaces: "Workspaces per user",
+              rooms: "Active rooms",
+              agents: "Active MCP agents",
+              repos: "Connected repositories",
+              history: "History retention",
+              toolCalls: "MCP tool calls",
+              storage: "Storage",
+              byokRuns: "BYOK runs",
+              starterTurns: "Starter agent turns",
+              roomMemory: "Room memory",
+              approveMerge: "GitHub Approve & Merge (SHA-pinned)",
+              auditLog: "Immutable audit log",
+              emailToRoom: "Email-to-room addresses",
+              packs: "Domain packs",
+              integrations: "Integrations",
+              rbac: "Role-based access & approval gates",
+              trialRefund: `${PRICING_NUMBERS.trialDays}-day trial & 100% ${PRICING_NUMBERS.refundDays}-day refund`,
+            },
+            trust: {
+              byokTitle: "BYOK · Zero token markup",
+              byokBody:
+                "Connect your own Claude Code, Codex, Gemini CLI, and Cursor accounts directly over MCP.",
+              trialTitle: `${PRICING_NUMBERS.trialDays}-day free trial`,
+              trialBody:
+                "Evaluate Pro and Team room governance across real workflows before your first billing cycle.",
+              refundTitle: `100% ${PRICING_NUMBERS.refundDays}-day refund`,
+              refundBody: `Changed your mind after upgrading? Request a full refund within ${PRICING_NUMBERS.refundDays} days of first payment.`,
+              refundLink: "Read refund policy",
+              dodoTitle: "Dodo Payments MoR",
+              dodoBody: `Global ${proPlan.currency} checkout, tax compliance, and automated invoices handled by Dodo Payments.`,
+            },
+          };
+
+  const countOrUnlimited = (value: number | null) =>
+    value === null ? copy.unlimited : fmtCount(value);
+  const boolCell = (enabled: boolean): CompareCell => ({
+    label: enabled ? copy.included : copy.notIncluded,
+    included: enabled,
+  });
+
+  const rows: CompareRow[] = [
+    {
+      key: "seats",
+      label: copy.labels.seats,
+      free: { label: copy.singleSeat(freePlan.minSeats) },
+      pro: { label: copy.singleSeat(proPlan.minSeats) },
+      team: { label: copy.teamSeats(teamPlan.minSeats, teamPlan.maxSeats) },
+    },
+    {
+      key: "workspaces",
+      label: copy.labels.workspaces,
+      free: { label: fmtCount(freePlan.maxWorkspacesPerUser) },
+      pro: { label: fmtCount(proPlan.maxWorkspacesPerUser) },
+      team: { label: fmtCount(teamPlan.maxWorkspacesPerUser) },
+    },
+    {
+      key: "rooms",
+      label: copy.labels.rooms,
+      free: { label: fmtCount(freePlan.maxActiveRooms) },
+      pro: { label: fmtCount(proPlan.maxActiveRooms) },
+      team: {
+        label: teamPlan.perSeat.maxActiveRooms
+          ? copy.perSeat(fmtCount(teamPlan.maxActiveRooms))
+          : fmtCount(teamPlan.maxActiveRooms),
+      },
+    },
+    {
+      key: "agents",
+      label: copy.labels.agents,
+      free: { label: fmtCount(freePlan.maxActiveAgents) },
+      pro: { label: fmtCount(proPlan.maxActiveAgents) },
+      team: {
+        label: teamPlan.perSeat.maxActiveAgents
+          ? copy.perSeat(fmtCount(teamPlan.maxActiveAgents))
+          : fmtCount(teamPlan.maxActiveAgents),
+      },
+    },
+    {
+      key: "repos",
+      label: copy.labels.repos,
+      free: { label: countOrUnlimited(freePlan.maxRepos) },
+      pro: { label: countOrUnlimited(proPlan.maxRepos) },
+      team: { label: countOrUnlimited(teamPlan.maxRepos) },
+    },
+    {
+      key: "history",
+      label: copy.labels.history,
+      free: { label: copy.days(freePlan.historyDays) },
+      pro: { label: copy.days(proPlan.historyDays) },
+      team: { label: copy.days(teamPlan.historyDays) },
+    },
+    {
+      key: "tool_calls",
+      label: copy.labels.toolCalls,
+      free: { label: copy.perMonth(fmtCount(freePlan.maxToolCallsPerMonth)) },
+      pro: { label: copy.perMonth(fmtCount(proPlan.maxToolCallsPerMonth)) },
+      team: {
+        label: teamPlan.perSeat.maxToolCallsPerMonth
+          ? copy.perSeatMonth(fmtCount(teamPlan.maxToolCallsPerMonth))
+          : copy.perMonth(fmtCount(teamPlan.maxToolCallsPerMonth)),
+      },
+    },
+    {
+      key: "storage",
+      label: copy.labels.storage,
+      free: { label: formatStorageBytes(freePlan.maxStorageBytes) },
+      pro: { label: formatStorageBytes(proPlan.maxStorageBytes) },
+      team: {
+        label: teamPlan.perSeat.maxStorageBytes
+          ? copy.perSeat(formatStorageBytes(teamPlan.maxStorageBytes))
+          : formatStorageBytes(teamPlan.maxStorageBytes),
+      },
+    },
+    {
+      key: "byok_runs",
+      label: copy.labels.byokRuns,
+      free: { label: copy.perMonth(fmtCount(freePlan.maxByokRunsPerMonth)) },
+      pro: { label: copy.perMonth(fmtCount(proPlan.maxByokRunsPerMonth)) },
+      team: {
+        label: teamPlan.perSeat.maxByokRunsPerMonth
+          ? copy.perSeatMonth(fmtCount(teamPlan.maxByokRunsPerMonth))
+          : copy.perMonth(fmtCount(teamPlan.maxByokRunsPerMonth)),
+      },
+    },
+    {
+      key: "starter_turns",
+      label: copy.labels.starterTurns,
+      free: { label: copy.perMonth(fmtCount(freePlan.maxStarterAgentTurnsPerMonth)) },
+      pro: { label: copy.perMonth(fmtCount(proPlan.maxStarterAgentTurnsPerMonth)) },
+      team: {
+        label: teamPlan.perSeat.maxStarterAgentTurnsPerMonth
+          ? copy.perSeatMonth(fmtCount(teamPlan.maxStarterAgentTurnsPerMonth))
+          : copy.perMonth(fmtCount(teamPlan.maxStarterAgentTurnsPerMonth)),
+      },
+    },
+    {
+      key: "room_memory",
+      label: copy.labels.roomMemory,
+      free: boolCell(freePlan.features.roomMemory),
+      pro: boolCell(proPlan.features.roomMemory),
+      team: boolCell(teamPlan.features.roomMemory),
+    },
+    {
+      key: "approve_merge",
+      label: copy.labels.approveMerge,
+      free: boolCell(freePlan.features.approveMerge),
+      pro: boolCell(proPlan.features.approveMerge),
+      team: boolCell(teamPlan.features.approveMerge),
+    },
+    {
+      key: "audit_log",
+      label: copy.labels.auditLog,
+      free: freePlan.features.auditLog
+        ? { label: copy.includedDays(freePlan.historyDays), included: true }
+        : { label: copy.notIncluded, included: false },
+      pro: proPlan.features.auditLog
+        ? { label: copy.includedDays(proPlan.historyDays), included: true }
+        : { label: copy.notIncluded, included: false },
+      team: teamPlan.features.auditLog
+        ? { label: copy.includedDays(teamPlan.historyDays), included: true }
+        : { label: copy.notIncluded, included: false },
+    },
+    {
+      key: "email_to_room",
+      label: copy.labels.emailToRoom,
+      free: { label: fmtCount(freePlan.features.emailToRoomAddresses) },
+      pro: { label: fmtCount(proPlan.features.emailToRoomAddresses) },
+      team: {
+        label: teamPlan.perSeat.emailToRoomAddresses
+          ? copy.perSeat(fmtCount(teamPlan.features.emailToRoomAddresses))
+          : fmtCount(teamPlan.features.emailToRoomAddresses),
+      },
+    },
+    {
+      key: "packs",
+      label: copy.labels.packs,
+      free: { label: countOrUnlimited(freePlan.features.packs) },
+      pro: { label: countOrUnlimited(proPlan.features.packs) },
+      team: { label: countOrUnlimited(teamPlan.features.packs) },
+    },
+    {
+      key: "integrations",
+      label: copy.labels.integrations,
+      free: { label: countOrUnlimited(freePlan.features.integrations) },
+      pro: { label: countOrUnlimited(proPlan.features.integrations) },
+      team: { label: countOrUnlimited(teamPlan.features.integrations) },
+    },
+    {
+      key: "rbac",
+      label: copy.labels.rbac,
+      free: { label: freePlan.features.roles ? copy.multiSeatRbac : copy.singleOwner },
+      pro: { label: proPlan.features.roles ? copy.multiSeatRbac : copy.singleOwner },
+      team: { label: teamPlan.features.roles ? copy.multiSeatRbac : copy.singleOwner },
+    },
+    {
+      key: "trial_refund",
+      label: copy.labels.trialRefund,
+      free: {
+        label: freePlan.trialDays > 0 ? copy.included : copy.alwaysFree,
+        included: freePlan.trialDays > 0,
+      },
+      pro: boolCell(proPlan.trialDays > 0 && proPlan.refundDays > 0),
+      team: boolCell(teamPlan.trialDays > 0 && teamPlan.refundDays > 0),
+    },
   ];
 
   const cards = [
@@ -111,9 +467,9 @@ export function PricingPage() {
       Icon: ConvergenceRoomIcon,
       name: t.pricing.plans.free.name,
       desc: t.pricing.plans.free.desc,
-      price: "$0",
+      price: formatUsd(yearly ? freePlan.yearlyPriceUsd : freePlan.monthlyPriceUsd),
       unit: t.pricing.perMonth,
-      billingNote: "No credit card required",
+      billingNote: copy.noCard,
       cta: t.pricing.startFree,
       href: `${CONSOLE_URL}/signup`,
       features: t.pricing.plans.free.features,
@@ -125,53 +481,53 @@ export function PricingPage() {
       Icon: OrchestratorNodeIcon,
       name: t.pricing.plans.pro.name,
       desc: t.pricing.plans.pro.desc,
-      price: `$${yearly ? PRICING_NUMBERS.proYearlyUsd : PRICING_NUMBERS.proMonthlyUsd}`,
+      price: formatUsd(yearly ? PRICING_NUMBERS.proYearlyUsd : PRICING_NUMBERS.proMonthlyUsd),
       unit: yearly ? t.pricing.perYear : t.pricing.perMonth,
       billingNote: t.pricing.trialNote,
       cta: t.pricing.startTrial,
       href: `${CONSOLE_URL}/signup?plan=${yearly ? "pro_yearly" : "pro_monthly"}`,
       features: t.pricing.plans.pro.features,
       featured: true,
-      badge: "Recommended",
+      badge: copy.recommended,
     },
     {
       key: "team",
       Icon: ZeroTrustHitlIcon,
       name: t.pricing.plans.team.name,
       desc: t.pricing.plans.team.desc,
-      price: `$${yearly ? PRICING_NUMBERS.teamYearlyUsd : PRICING_NUMBERS.teamMonthlyUsd}`,
+      price: formatUsd(yearly ? PRICING_NUMBERS.teamYearlyUsd : PRICING_NUMBERS.teamMonthlyUsd),
       unit: yearly ? t.pricing.perSeatYear : t.pricing.perSeatMonth,
-      billingNote: t.pricing.trialNote,
+      billingNote: `${t.pricing.trialNote} · ${copy.minSeatsShort(teamPlan.minSeats)}`,
       cta: t.pricing.startTrial,
       href: `${CONSOLE_URL}/signup?plan=${yearly ? "team_yearly" : "team_monthly"}`,
       features: t.pricing.plans.team.features,
       featured: false,
-      badge: "Governance",
+      badge: copy.governance,
     },
   ];
 
   const trustPillars = [
     {
       Icon: FinOpsBreakerIcon,
-      title: "BYOK · Zero token markup",
-      body: "Connect your own Claude Code, Codex, Gemini CLI, and Cursor accounts directly over MCP.",
+      title: copy.trust.byokTitle,
+      body: copy.trust.byokBody,
     },
     {
       Icon: SequenceStreamIcon,
-      title: `${PRICING_NUMBERS.trialDays}-day free trial`,
-      body: "Evaluate Pro and Team room governance across real workflows before your first billing cycle.",
+      title: copy.trust.trialTitle,
+      body: copy.trust.trialBody,
     },
     {
       Icon: ZeroTrustHitlIcon,
-      title: `100% ${PRICING_NUMBERS.refundDays}-day refund`,
-      body: "Changed your mind after upgrading? Request a full refund within 14 days of first payment.",
+      title: copy.trust.refundTitle,
+      body: copy.trust.refundBody,
       to: "/refund",
-      linkLabel: "Read refund policy",
+      linkLabel: copy.trust.refundLink,
     },
     {
       Icon: MerkleAuditIcon,
-      title: "Dodo Payments MoR",
-      body: "Global USD checkout, tax compliance, and automated invoices handled by Dodo Payments.",
+      title: copy.trust.dodoTitle,
+      body: copy.trust.dodoBody,
     },
   ];
 
@@ -238,6 +594,7 @@ export function PricingPage() {
             return (
               <div
                 key={card.key}
+                data-testid={`pricing-card-${card.key}`}
                 className={`flex min-w-0 flex-col rounded-[22px] p-7 ${
                   card.featured ? "k-specular-featured" : "k-specular-card"
                 }`}
@@ -317,10 +674,10 @@ export function PricingPage() {
         <div className="mt-16 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <div className="font-mono text-[11.5px] font-semibold tracking-[0.12em] text-[var(--k-accent)] uppercase">
-              CAPABILITY MATRIX
+              {copy.matrixEyebrow}
             </div>
             <h2 className="mt-1.5 text-[24px] font-semibold tracking-[-0.025em] text-[var(--k-text)] sm:text-[28px]">
-              Compare plan limits &amp; governance
+              {copy.matrixTitle}
             </h2>
           </div>
           <p className="text-[13.5px] text-[var(--k-text-muted)]">{t.pricing.dodoNote}</p>
@@ -328,27 +685,31 @@ export function PricingPage() {
 
         {/* Comparison Matrix: stacked rows on phones, specular matrix from sm up */}
         <div className="mt-6 space-y-3 sm:hidden" data-testid="pricing-compare-stacked">
-          {rows.map(([label, freeVal, proVal, teamVal]) => (
-            <div key={label} className="k-specular-card rounded-2xl p-4">
-              <div className="text-[14px] font-semibold text-[var(--k-text)]">{label}</div>
+          {rows.map((row) => (
+            <div
+              key={row.key}
+              data-testid={`pricing-mobile-row-${row.key}`}
+              className="k-specular-card rounded-2xl p-4"
+            >
+              <div className="text-[14px] font-semibold text-[var(--k-text)]">{row.label}</div>
               <dl className="mt-3 grid grid-cols-3 gap-2 text-[12.5px]">
                 <div className="rounded-xl bg-[var(--k-bg-elevated)] p-2.5">
                   <dt className="font-mono text-[11px] font-semibold text-[var(--k-text-secondary)]">
-                    Free
+                    {t.pricing.plans.free.name}
                   </dt>
-                  <dd className="mt-1 text-[var(--k-text-muted)]">{freeVal}</dd>
+                  <dd className="mt-1 text-[var(--k-text-muted)]">{row.free.label}</dd>
                 </div>
                 <div className="rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] p-2.5">
                   <dt className="font-mono text-[11px] font-semibold text-[var(--k-accent)]">
-                    Pro
+                    {t.pricing.plans.pro.name}
                   </dt>
-                  <dd className="mt-1 font-medium text-[var(--k-text)]">{proVal}</dd>
+                  <dd className="mt-1 font-medium text-[var(--k-text)]">{row.pro.label}</dd>
                 </div>
                 <div className="rounded-xl bg-[var(--k-violet-soft)] p-2.5">
                   <dt className="font-mono text-[11px] font-semibold text-[var(--k-violet)]">
-                    Team
+                    {t.pricing.plans.team.name}
                   </dt>
-                  <dd className="mt-1 font-medium text-[var(--k-text)]">{teamVal}</dd>
+                  <dd className="mt-1 font-medium text-[var(--k-text)]">{row.team.label}</dd>
                 </div>
               </dl>
             </div>
@@ -358,39 +719,48 @@ export function PricingPage() {
         <div className="k-specular-card mt-6 hidden overflow-hidden rounded-[22px] sm:block">
           <div
             tabIndex={0}
-            aria-label="Pricing comparison matrix"
+            aria-label={copy.matrixAria}
             className="overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
           >
-            <table className="w-full min-w-[640px] border-collapse text-left text-[13.5px]">
+            <table
+              data-testid="pricing-compare-table"
+              className="w-full min-w-[640px] border-collapse text-left text-[13.5px]"
+            >
               <thead>
                 <tr className="border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)]">
-                  <th className="px-6 py-4 font-semibold text-[var(--k-text)]">Capability</th>
+                  <th className="px-6 py-4 font-semibold text-[var(--k-text)]">
+                    {copy.capabilityCol}
+                  </th>
                   <th className="px-5 py-4 font-mono text-[12px] font-semibold tracking-[0.04em] text-[var(--k-text-secondary)] uppercase">
-                    Free
+                    {t.pricing.plans.free.name}
                   </th>
                   <th className="bg-[var(--k-accent-soft)] px-5 py-4 font-mono text-[12px] font-semibold tracking-[0.04em] text-[var(--k-accent)] uppercase">
-                    Pro
+                    {t.pricing.plans.pro.name}
                   </th>
                   <th className="px-5 py-4 font-mono text-[12px] font-semibold tracking-[0.04em] text-[var(--k-violet)] uppercase">
-                    Team
+                    {t.pricing.plans.team.name}
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map(([label, freeVal, proVal, teamVal]) => (
+                {rows.map((row) => (
                   <tr
-                    key={label}
+                    key={row.key}
+                    data-testid={`pricing-row-${row.key}`}
                     className="border-b border-[var(--k-border-subtle)] transition-colors last:border-b-0 hover:bg-[var(--k-surface-warm)]"
                   >
-                    <td className="px-6 py-4 font-medium text-[var(--k-text)]">{label}</td>
-                    <td className="px-5 py-4 text-[var(--k-text-muted)]">
-                      <CompareCellValue value={freeVal} />
+                    <td className="px-6 py-4 font-medium text-[var(--k-text)]">{row.label}</td>
+                    <td data-plan="free" className="px-5 py-4 text-[var(--k-text-muted)]">
+                      <CompareCellValue cell={row.free} />
                     </td>
-                    <td className="bg-[var(--k-surface-warm)] px-5 py-4 font-medium text-[var(--k-text)]">
-                      <CompareCellValue value={proVal} emphasis="accent" />
+                    <td
+                      data-plan="pro"
+                      className="bg-[var(--k-surface-warm)] px-5 py-4 font-medium text-[var(--k-text)]"
+                    >
+                      <CompareCellValue cell={row.pro} emphasis="accent" />
                     </td>
-                    <td className="px-5 py-4 font-medium text-[var(--k-text)]">
-                      <CompareCellValue value={teamVal} emphasis="violet" />
+                    <td data-plan="team" className="px-5 py-4 font-medium text-[var(--k-text)]">
+                      <CompareCellValue cell={row.team} emphasis="violet" />
                     </td>
                   </tr>
                 ))}

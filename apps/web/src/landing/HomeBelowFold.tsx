@@ -1,6 +1,7 @@
 import { ArrowRight, Check, ChevronDown } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { PLANS, formatUsd } from "../../../../packages/domain/src/plans";
 import { KumiroLogoMark } from "../shared/brand";
 import { CONSOLE_URL, PRICING_NUMBERS } from "../shared/constants";
 import { useI18n } from "../shared/i18n";
@@ -34,7 +35,10 @@ function PricingCard({
   const isTeam = variant === "team";
 
   return (
-    <div className={isPro ? "k-pricing-pro" : "k-card-optical flex flex-col rounded-[22px] p-7"}>
+    <div
+      data-testid={`home-pricing-card-${variant}`}
+      className={isPro ? "k-pricing-pro" : "k-card-optical flex flex-col rounded-[22px] p-7"}
+    >
       {isPro && <div className="k-prism-rule absolute inset-x-0 top-0 h-1" aria-hidden="true" />}
       <div className="flex items-center justify-between gap-2">
         <span className="text-[18px] font-bold text-[var(--k-text)]">{name}</span>
@@ -43,7 +47,7 @@ function PricingCard({
       <p className="mt-1.5 text-[13.5px] text-[var(--k-text-muted)]">{desc}</p>
       <div className="mt-6 flex items-baseline gap-1.5">
         <span className="font-mono text-[44px] font-bold tracking-tight text-[var(--k-text)] tabular-nums">
-          ${price}
+          {formatUsd(price)}
         </span>
         <span className="text-[13px] text-[var(--k-text-muted)]">{unit}</span>
       </div>
@@ -98,16 +102,19 @@ export default function HomeBelowFold() {
     locale === "vi"
       ? {
           popular: "Phổ biến",
-          freeSubnote: "USD · Không cần thẻ",
+          freeSubnote: `${PLANS.free.currency} · Không cần thẻ`,
+          teamMinSeats: `Tối thiểu ${PLANS.team.minSeats} seat`,
         }
       : locale === "ja"
         ? {
             popular: "人気",
-            freeSubnote: "USD · カード不要",
+            freeSubnote: `${PLANS.free.currency} · カード不要`,
+            teamMinSeats: `最小${PLANS.team.minSeats}シート`,
           }
         : {
             popular: "Popular",
-            freeSubnote: "USD · No card required",
+            freeSubnote: `${PLANS.free.currency} · No card required`,
+            teamMinSeats: `Min ${PLANS.team.minSeats} seats`,
           };
 
   const go = (to: string) => navigateWithTransition(navigate, to);
@@ -166,8 +173,8 @@ export default function HomeBelowFold() {
 
         <div role="status" className="sr-only">
           {yearly
-            ? "Yearly: Pro $80/year, Team $200/seat/year"
-            : "Monthly: Pro $8/month, Team $20/seat/month"}
+            ? `Yearly: Pro ${formatUsd(PRICING_NUMBERS.proYearlyUsd)}/year, Team ${formatUsd(PRICING_NUMBERS.teamYearlyUsd)}/seat/year`
+            : `Monthly: Pro ${formatUsd(PRICING_NUMBERS.proMonthlyUsd)}/month, Team ${formatUsd(PRICING_NUMBERS.teamMonthlyUsd)}/seat/month`}
         </div>
 
         <div key={String(yearly)} className="v8-reveal mt-12 grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -175,7 +182,7 @@ export default function HomeBelowFold() {
             variant="free"
             name={t.pricing.plans.free.name}
             desc={t.pricing.plans.free.desc}
-            price={0}
+            price={yearly ? PLANS.free.yearlyPriceUsd : PLANS.free.monthlyPriceUsd}
             unit={t.pricing.perMonth}
             subnote={ui.freeSubnote}
             features={t.pricing.plans.free.features}
@@ -202,7 +209,7 @@ export default function HomeBelowFold() {
             desc={t.pricing.plans.team.desc}
             price={yearly ? PRICING_NUMBERS.teamYearlyUsd : PRICING_NUMBERS.teamMonthlyUsd}
             unit={yearly ? t.pricing.perSeatYear : t.pricing.perSeatMonth}
-            subnote={t.pricing.trialNote}
+            subnote={`${t.pricing.trialNote} · ${ui.teamMinSeats}`}
             features={t.pricing.plans.team.features}
             cta={t.pricing.startTrial}
             onSelect={() =>

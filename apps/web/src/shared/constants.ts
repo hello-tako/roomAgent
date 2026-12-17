@@ -1,3 +1,5 @@
+import { PLANS } from "../../../../packages/domain/src/plans";
+
 declare const __KUMIRO_ORIGINS__: {
   SITE_URL: string;
   CONSOLE_URL: string;
@@ -103,10 +105,10 @@ export function isSignupEnabled(): boolean {
 }
 
 export const PRICING_NUMBERS = {
-  proMonthlyUsd: 8,
-  proYearlyUsd: 80,
-  teamMonthlyUsd: 20,
-  teamYearlyUsd: 200,
-  trialDays: 14,
-  refundDays: 14,
+  proMonthlyUsd: PLANS.pro.monthlyPriceUsd,
+  proYearlyUsd: PLANS.pro.yearlyPriceUsd,
+  teamMonthlyUsd: PLANS.team.monthlyPriceUsd,
+  teamYearlyUsd: PLANS.team.yearlyPriceUsd,
+  trialDays: PLANS.pro.trialDays,
+  refundDays: PLANS.pro.refundDays,
 } as const;
