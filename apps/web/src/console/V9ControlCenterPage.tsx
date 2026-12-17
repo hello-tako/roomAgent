@@ -11,7 +11,6 @@ import {
   Layers,
   Lock,
   MapPin,
-  Play,
   RefreshCw,
   RotateCcw,
   Save,
@@ -34,14 +33,6 @@ import {
 import { Link, useSearchParams } from "react-router-dom";
 import { requestJson } from "../api/kumiro";
 import {
-  V9_PREVIEW_ABAC,
-  V9_PREVIEW_EVALS,
-  V9_PREVIEW_FIGMA_PINS,
-  V9_PREVIEW_FINOPS,
-  V9_PREVIEW_FLAMEGRAPH,
-  V9_PREVIEW_MCP_ROUTERS,
-  V9_PREVIEW_WEBAUTHN_CREDENTIALS,
-  V9_PREVIEW_WEBAUTHN_POLICY,
   createAbacPolicy,
   deleteAbacPolicy,
   deleteWebAuthnCredential,
@@ -111,28 +102,18 @@ function fmtInt(n: number): string {
   return n.toLocaleString("en-US");
 }
 
-function PreviewBanner({ flagName, detail }: { flagName: string; detail: string }) {
+function FeatureDisabledPanel({ title, detail }: { title: string; detail: string }) {
   return (
     <div
       role="status"
-      data-testid="v9-preview-banner"
-      className="flex flex-col gap-2 rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-4 py-3 text-[12.5px] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] sm:flex-row sm:items-start sm:justify-between"
+      data-testid="v9-disabled-panel"
+      className="flex flex-col gap-2 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-5 py-5 text-[13px] text-[var(--k-text)] shadow-[var(--k-shadow-xs)]"
     >
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="accent">Feature Flag Preview</Badge>
-          <code
-            translate="no"
-            className="notranslate font-mono text-[11px] font-semibold text-[var(--k-accent)]"
-          >
-            {flagName}
-          </code>
-        </div>
-        <p className="mt-1 mb-0 leading-relaxed text-[var(--k-text-secondary)]">{detail}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge tone="neutral">Not enabled for this workspace</Badge>
       </div>
-      <div className="shrink-0">
-        <Badge tone="neutral">Preview (not enabled for this workspace)</Badge>
-      </div>
+      <h2 className="m-0 pt-0.5 text-[16px] font-bold text-[var(--k-text)]">{title}</h2>
+      <p className="m-0 max-w-2xl leading-relaxed text-[var(--k-text-secondary)]">{detail}</p>
     </div>
   );
 }
@@ -204,7 +185,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
 
   // Tab 1: WebAuthn Passkeys & Step-Up Policy
   const [webauthnLoading, setWebauthnLoading] = useState(true);
-  const [webauthnPreview, setWebauthnPreview] = useState(false);
+  const [webauthnDisabled, setWebauthnDisabled] = useState(false);
   const [webauthnError, setWebauthnError] = useState<string | null>(null);
   const [credentials, setCredentials] = useState<WebAuthnCredentialRecord[]>([]);
   const [stepUpPolicy, setStepUpPolicy] = useState<WebAuthnStepUpPolicy | null>(null);
@@ -213,7 +194,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
 
   // Tab 2: 4-Tier ABAC Policy & Simulator
   const [abacLoading, setAbacLoading] = useState(true);
-  const [abacPreview, setAbacPreview] = useState(false);
+  const [abacDisabled, setAbacDisabled] = useState(false);
   const [abacError, setAbacError] = useState<string | null>(null);
   const [policies, setPolicies] = useState<AbacPolicyRule[]>([]);
   const [sandbox, setSandbox] = useState<AgentCapabilitySandbox | null>(null);
@@ -236,14 +217,15 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
 
   // Tab 3: FinOps Microcents, Circuit-Breaker & KMS v2
   const [finopsLoading, setFinopsLoading] = useState(true);
-  const [finopsPreview, setFinopsPreview] = useState(false);
+  const [finopsDisabled, setFinopsDisabled] = useState(false);
   const [finopsError, setFinopsError] = useState<string | null>(null);
   const [finops, setFinops] = useState<FinOpsSummarySnapshot | null>(null);
   const [finopsBusyId, setFinopsBusyId] = useState<string | null>(null);
 
   // Tab 4: OTel Flamegraph, Rubric Eval Gate & 2-Way Ecosystem
   const [otelLoading, setOtelLoading] = useState(true);
-  const [otelPreview, setOtelPreview] = useState(false);
+  const [otelDisabled, setOtelDisabled] = useState(false);
+  const [otelAllDisabled, setOtelAllDisabled] = useState(false);
   const [otelError, setOtelError] = useState<string | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string>(() => rooms[0]?.id ?? "");
   const [traceIdInput, setTraceIdInput] = useState("");
@@ -263,7 +245,13 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   }, []);
 
   const buildCurrentSandbox = useCallback((): AgentCapabilitySandbox => {
-    const base = sandbox ?? V9_PREVIEW_ABAC.sandbox;
+    const base: AgentCapabilitySandbox = sandbox ?? {
+      max_data_classification: "confidential",
+      allowed_mcp_tools: [],
+      allowed_repo_path_globs: [],
+      egress_domain_allowlist: [],
+      max_spend_microcents_per_turn: 0,
+    };
     return {
       ...base,
       allowed_mcp_tools: parseCsvList(mcpToolsDraft),
@@ -305,7 +293,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       setCredentials(credsRes.value);
     } else if (isV9FeatureDisabledError(credsRes.reason)) {
       anyDisabled = true;
-      setCredentials([...V9_PREVIEW_WEBAUTHN_CREDENTIALS]);
+      setCredentials([]);
     } else {
       setCredentials([]);
       recordError(credsRes.reason);
@@ -315,7 +303,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       setStepUpPolicy(polRes.value);
     } else if (isV9FeatureDisabledError(polRes.reason)) {
       anyDisabled = true;
-      setStepUpPolicy(V9_PREVIEW_WEBAUTHN_POLICY);
+      setStepUpPolicy(null);
     } else {
       setStepUpPolicy(null);
       recordError(polRes.reason);
@@ -325,9 +313,9 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       setWebauthnError(firstError);
       setStepUpPolicy(null);
       setCredentials([]);
-      setWebauthnPreview(false);
+      setWebauthnDisabled(false);
     } else {
-      setWebauthnPreview(anyDisabled);
+      setWebauthnDisabled(anyDisabled);
     }
     setWebauthnLoading(false);
   }, [orgId]);
@@ -342,19 +330,23 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       if (seq !== abacSeqRef.current) return;
       setPolicies(snap.policies);
       syncSandboxDrafts(snap.sandbox);
-      setAbacPreview(false);
+      setAbacDisabled(false);
     } catch (err) {
       if (seq !== abacSeqRef.current) return;
       if (isV9FeatureDisabledError(err)) {
-        setPolicies([...V9_PREVIEW_ABAC.policies]);
-        syncSandboxDrafts(V9_PREVIEW_ABAC.sandbox);
-        setAbacPreview(true);
+        setPolicies([]);
+        setSandbox(null);
+        setMcpToolsDraft("");
+        setRepoGlobsDraft("");
+        setEgressDomainsDraft("");
+        setSimulation(null);
+        setAbacDisabled(true);
       } else {
         const msg = err instanceof Error ? err.message : "Could not load ABAC policies.";
         setAbacError(msg);
         setPolicies([]);
         setSandbox(null);
-        setAbacPreview(false);
+        setAbacDisabled(false);
       }
     } finally {
       if (seq === abacSeqRef.current) setAbacLoading(false);
@@ -370,17 +362,17 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       const snap = await getFinOpsSummary(orgId);
       if (seq !== finopsSeqRef.current) return;
       setFinops(snap);
-      setFinopsPreview(false);
+      setFinopsDisabled(false);
     } catch (err) {
       if (seq !== finopsSeqRef.current) return;
       if (isV9FeatureDisabledError(err)) {
-        setFinops(V9_PREVIEW_FINOPS);
-        setFinopsPreview(true);
+        setFinops(null);
+        setFinopsDisabled(true);
       } else {
         const msg = err instanceof Error ? err.message : "Could not load FinOps telemetry.";
         setFinopsError(msg);
         setFinops(null);
-        setFinopsPreview(false);
+        setFinopsDisabled(false);
       }
     } finally {
       if (seq === finopsSeqRef.current) setFinopsLoading(false);
@@ -430,7 +422,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       ]);
       if (seq !== otelSeqRef.current) return;
 
-      let anyDisabled = false;
+      let disabledCount = 0;
       let firstError: string | null = null;
       const recordError = (err: unknown) => {
         if (!firstError) {
@@ -443,13 +435,9 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         setFlamegraph(fgRes.value);
         setSelectedSpanId(fgRes.value?.spans[0]?.span_id ?? "");
       } else if (isV9FeatureDisabledError(fgRes.reason)) {
-        anyDisabled = true;
-        setFlamegraph({
-          ...V9_PREVIEW_FLAMEGRAPH,
-          room_id: roomIdToLoad,
-          trace_id: traceIdToLoad.trim() || V9_PREVIEW_FLAMEGRAPH.trace_id,
-        });
-        setSelectedSpanId(V9_PREVIEW_FLAMEGRAPH.spans[0]?.span_id ?? "");
+        disabledCount += 1;
+        setFlamegraph(null);
+        setSelectedSpanId("");
       } else {
         setFlamegraph(null);
         setSelectedSpanId("");
@@ -459,8 +447,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       if (evsRes.status === "fulfilled") {
         setEvals(evsRes.value);
       } else if (isV9FeatureDisabledError(evsRes.reason)) {
-        anyDisabled = true;
-        setEvals([...V9_PREVIEW_EVALS]);
+        disabledCount += 1;
+        setEvals([]);
       } else {
         setEvals([]);
         recordError(evsRes.reason);
@@ -469,7 +457,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       if (routersRes.status === "fulfilled") {
         setMcpRouters(routersRes.value);
       } else if (isV9FeatureDisabledError(routersRes.reason)) {
-        setMcpRouters(anyDisabled ? [...V9_PREVIEW_MCP_ROUTERS] : []);
+        disabledCount += 1;
+        setMcpRouters([]);
       } else {
         setMcpRouters([]);
         recordError(routersRes.reason);
@@ -479,25 +468,18 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         setFigmaPins(pinsRes.value);
         setSelectedPinId(pinsRes.value[0]?.id ?? "");
       } else if (isV9FeatureDisabledError(pinsRes.reason)) {
-        anyDisabled = true;
-        setFigmaPins([...V9_PREVIEW_FIGMA_PINS]);
-        setSelectedPinId(V9_PREVIEW_FIGMA_PINS[0]?.id ?? "");
+        disabledCount += 1;
+        setFigmaPins([]);
+        setSelectedPinId("");
       } else {
         setFigmaPins([]);
         setSelectedPinId("");
         recordError(pinsRes.reason);
       }
 
-      if (
-        anyDisabled &&
-        routersRes.status === "rejected" &&
-        isV9FeatureDisabledError(routersRes.reason)
-      ) {
-        setMcpRouters([...V9_PREVIEW_MCP_ROUTERS]);
-      }
-
       setOtelError(firstError);
-      setOtelPreview(anyDisabled);
+      setOtelDisabled(disabledCount > 0);
+      setOtelAllDisabled(disabledCount === 4);
       setOtelLoading(false);
     },
     [orgId],
@@ -529,7 +511,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         setFlamegraph(null);
         setEvals([]);
         setFigmaPins([]);
-        setOtelPreview(false);
+        setOtelDisabled(false);
+        setOtelAllDisabled(false);
         return;
       }
       const nextKey = `${orgId}:${effectiveRoomId}:${activeTraceId}`;
@@ -569,22 +552,21 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   // Handlers: Tab 1 WebAuthn
   const handleRegisterPasskey = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || webauthnBusy) return;
+    if (!orgId || webauthnBusy || webauthnDisabled) return;
     const label = passkeyLabel.trim() || "Workstation Passkey";
     setWebauthnBusy(true);
     try {
       const created = await registerBrowserPasskey(orgId, label);
       setCredentials((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
       setPasskeyLabel("");
-      setWebauthnPreview(false);
+      setWebauthnDisabled(false);
       pushToast({ tone: "success", title: `Passkey "${created.label}" enrolled` });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        setWebauthnPreview(true);
+        setWebauthnDisabled(true);
         pushToast({
-          tone: "info",
-          title: "WebAuthn backend flag is currently off",
-          description: "Enable V9_WEBAUTHN_STEPUP_ENABLED on the API Worker to enroll live keys.",
+          tone: "warning",
+          title: "Passkeys are not enabled for this workspace",
         });
       } else {
         pushToast({
@@ -600,7 +582,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   };
 
   const handleRevokeCredential = async (cred: WebAuthnCredentialRecord) => {
-    if (!orgId || webauthnBusy || cred.status === "revoked") return;
+    if (!orgId || webauthnBusy || webauthnDisabled || cred.status === "revoked") return;
     setWebauthnBusy(true);
     try {
       await deleteWebAuthnCredential(orgId, cred.id);
@@ -608,7 +590,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       pushToast({ tone: "warning", title: `Revoked passkey "${cred.label}"` });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        pushToast({ tone: "info", title: "Preview mode: backend flag disabled" });
+        setWebauthnDisabled(true);
+        pushToast({ tone: "warning", title: "Passkeys are not enabled for this workspace" });
       } else {
         pushToast({
           tone: "error",
@@ -623,16 +606,20 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
 
   const handleSaveStepUpPolicy = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !stepUpPolicy || webauthnBusy) return;
+    if (!orgId || !stepUpPolicy || webauthnBusy || webauthnDisabled) return;
     setWebauthnBusy(true);
     try {
       const saved = await updateWebAuthnPolicy(orgId, stepUpPolicy);
       setStepUpPolicy(saved);
-      setWebauthnPreview(false);
+      setWebauthnDisabled(false);
       pushToast({ tone: "success", title: "FIDO2 Step-Up policy updated" });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        pushToast({ tone: "info", title: "Preview mode: policy changes require backend flag" });
+        setWebauthnDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Step-up policy is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -653,9 +640,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
 
   const handleCreateRule = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || abacBusy || !ruleName.trim() || missingAbacScopeTarget) return;
+    if (!orgId || abacBusy || abacDisabled || !ruleName.trim() || missingAbacScopeTarget) return;
     const nextSandbox = buildCurrentSandbox();
-    syncSandboxDrafts(nextSandbox);
     setAbacBusy(true);
     const payload: Record<string, unknown> = {
       name: ruleName.trim(),
@@ -675,14 +661,18 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         orgId,
         payload as Parameters<typeof createAbacPolicy>[1],
       );
+      syncSandboxDrafts(nextSandbox);
       setPolicies((prev) => [created, ...prev]);
       setRuleName("");
-      setAbacPreview(false);
+      setAbacDisabled(false);
       pushToast({ tone: "success", title: `ABAC rule "${created.name}" created` });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        setAbacPreview(true);
-        pushToast({ tone: "info", title: "Preview mode: enable V9_ABAC_SIMULATOR_ENABLED on API" });
+        setAbacDisabled(true);
+        setSandbox(null);
+        setPolicies([]);
+        setSimulation(null);
+        pushToast({ tone: "warning", title: "ABAC policies are not enabled for this workspace" });
       } else {
         pushToast({
           tone: "error",
@@ -696,21 +686,21 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   };
 
   const handleSaveSandbox = async () => {
-    if (!orgId || abacBusy) return;
+    if (!orgId || abacBusy || abacDisabled) return;
     const nextSandbox = buildCurrentSandbox();
-    syncSandboxDrafts(nextSandbox);
     setAbacBusy(true);
     try {
       const saved = await updateAbacSandbox(orgId, nextSandbox);
       syncSandboxDrafts(saved);
-      setAbacPreview(false);
+      setAbacDisabled(false);
       pushToast({ tone: "success", title: "Agent Capability Sandbox updated" });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        setAbacPreview(true);
+        setAbacDisabled(true);
+        setSandbox(null);
         pushToast({
-          tone: "info",
-          title: "Sandbox updated locally (enable V9_ABAC_SIMULATOR_ENABLED to persist)",
+          tone: "warning",
+          title: "Agent capability sandbox is not enabled for this workspace",
         });
       } else {
         pushToast({
@@ -725,7 +715,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   };
 
   const handleDeleteRule = async (rule: AbacPolicyRule) => {
-    if (!orgId || abacBusy) return;
+    if (!orgId || abacBusy || abacDisabled) return;
     setAbacBusy(true);
     try {
       await deleteAbacPolicy(orgId, rule.id);
@@ -733,7 +723,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       pushToast({ tone: "warning", title: `Removed rule "${rule.name}"` });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        pushToast({ tone: "info", title: "Preview mode: backend flag disabled" });
+        setAbacDisabled(true);
+        pushToast({ tone: "warning", title: "ABAC policies are not enabled for this workspace" });
       } else {
         pushToast({ tone: "error", title: "Could not delete rule" });
       }
@@ -743,9 +734,8 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   };
 
   const handleRunSimulation = async () => {
-    if (!orgId || simulating) return;
+    if (!orgId || simulating || abacDisabled) return;
     const nextSandbox = buildCurrentSandbox();
-    syncSandboxDrafts(nextSandbox);
     setSimulating(true);
     try {
       const result = await simulateAbacPolicies(orgId, {
@@ -768,32 +758,20 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         } as Parameters<typeof simulateAbacPolicies>[1]["draft_rule"],
         sandbox: nextSandbox,
       });
+      syncSandboxDrafts(nextSandbox);
       setSimulation(result);
-      setAbacPreview(false);
+      setAbacDisabled(false);
       pushToast({
         tone: "success",
         title: `10,000-event dry-run complete (${result.duration_ms}ms)`,
       });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        setAbacPreview(true);
-        setSimulation({
-          sample_size: 10_000,
-          evaluated_events: 10_000,
-          allow_to_deny: 184,
-          deny_to_allow: 12,
-          escalate_hitl_count: 642,
-          unchanged_count: 9_162,
-          duration_ms: 78,
-          top_affected_actions: [
-            { action: "mcp.tools.call", delta: "allow_to_deny", count: 142 },
-            { action: "github.pr.merge", delta: "escalate_hitl", count: 488 },
-            { action: "worktree.exec", delta: "deny_to_allow", count: 12 },
-          ],
-        });
+        setAbacDisabled(true);
+        setSimulation(null);
         pushToast({
-          tone: "info",
-          title: "Loaded preview blast-radius simulation (API flag off)",
+          tone: "warning",
+          title: "Policy simulation is not enabled for this workspace",
         });
       } else {
         pushToast({
@@ -809,7 +787,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
 
   // Handlers: Tab 3 FinOps & KMS
   const handleResetBreaker = async (tripId: string) => {
-    if (!orgId || finopsBusyId) return;
+    if (!orgId || finopsBusyId || finopsDisabled) return;
     setFinopsBusyId(tripId);
     try {
       await resetCircuitBreakerTrip(orgId, tripId);
@@ -826,9 +804,10 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       pushToast({ tone: "success", title: `Circuit-breaker ${tripId} reset` });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
+        setFinopsDisabled(true);
         pushToast({
-          tone: "info",
-          title: "Preview mode: enable FinOps API flag to reset live trips",
+          tone: "warning",
+          title: "FinOps controls are not enabled for this workspace",
         });
       } else {
         pushToast({ tone: "error", title: "Could not reset circuit-breaker" });
@@ -839,7 +818,7 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
   };
 
   const handleRotateKms = async () => {
-    if (!orgId || finopsBusyId) return;
+    if (!orgId || finopsBusyId || finopsDisabled) return;
     setFinopsBusyId("kms_rotate");
     try {
       const rotated = await rotateOrgKmsKey(orgId);
@@ -850,7 +829,11 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
       });
     } catch (err) {
       if (isV9FeatureDisabledError(err)) {
-        pushToast({ tone: "info", title: "Preview mode: KMS rotation requires API flag" });
+        setFinopsDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "KMS rotation is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "Could not rotate KMS DEK" });
       }
@@ -921,13 +904,6 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Link
-            to={`${CONSOLE_URL}/replays/architecture-preview`}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[12.5px] font-semibold text-[var(--k-text)] transition-colors hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
-          >
-            <Play className="h-3.5 w-3.5 text-[var(--k-accent)]" />
-            Replay Studio
-          </Link>
           <button
             type="button"
             onClick={() => {
@@ -996,15 +972,13 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           aria-labelledby="v9-tab-webauthn"
           className="space-y-4"
         >
-          {webauthnPreview && (
-            <PreviewBanner
-              flagName="V9_WEBAUTHN_STEPUP_ENABLED"
-              detail="Preview (not enabled for this workspace). Displaying the interactive Passkey enrollment and RFC 9470 step-up policy preview."
-            />
-          )}
-
           {webauthnLoading ? (
             <SkeletonRows rows={4} />
+          ) : webauthnDisabled ? (
+            <FeatureDisabledPanel
+              title="Passkeys & Step-Up Enforcement"
+              detail="FIDO2 passkey enrollment and transaction step-up policies are not enabled for this workspace."
+            />
           ) : webauthnError || !stepUpPolicy ? (
             <ErrorRetryCard
               message={webauthnError ?? "Could not load Passkey security state."}
@@ -1227,15 +1201,13 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           aria-labelledby="v9-tab-abac"
           className="space-y-4"
         >
-          {abacPreview && (
-            <PreviewBanner
-              flagName="V9_ABAC_SIMULATOR_ENABLED"
-              detail="Displaying interactive 4-Tier ABAC policy authoring (FORBID > ESCALATE_HITL > PERMIT), Agent Capability Sandbox, and 10,000-event dry-run blast-radius simulator."
-            />
-          )}
-
           {abacLoading ? (
             <SkeletonRows rows={4} />
+          ) : abacDisabled ? (
+            <FeatureDisabledPanel
+              title="4-Tier ABAC Policy & Simulator"
+              detail="Attribute-based access control rules, capability sandboxes, and dry-run policy simulations are not enabled for this workspace."
+            />
           ) : abacError || !sandbox ? (
             <ErrorRetryCard
               message={abacError ?? "Could not load ABAC policies."}
@@ -1814,15 +1786,13 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           aria-labelledby="v9-tab-finops"
           className="space-y-4"
         >
-          {finopsPreview && (
-            <PreviewBanner
-              flagName="V9_FINOPS_ROUTER_KMS_V2_ENABLED"
-              detail="Displaying microcent department ledger, 70%/90% automatic model downgrade thresholds, EWMA & 6-turn loop circuit-breakers, and Per-Org KMS Envelope v2 rotation."
-            />
-          )}
-
           {finopsLoading ? (
             <SkeletonRows rows={4} />
+          ) : finopsDisabled ? (
+            <FeatureDisabledPanel
+              title="FinOps, Circuit-Breaker & KMS v2"
+              detail="Department microcent budgets, circuit-breaker controls, and KMS key rotation are not enabled for this workspace."
+            />
           ) : finopsError || !finops ? (
             <ErrorRetryCard
               message={finopsError ?? "Could not load FinOps telemetry."}
@@ -2144,10 +2114,10 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
           aria-labelledby="v9-tab-otel"
           className="space-y-4"
         >
-          {otelPreview && (
-            <PreviewBanner
-              flagName="V9_OTEL_EVAL_GATE_ENABLED / V9_ECOSYSTEM_2WAY_ENABLED"
-              detail="Displaying interactive OTel gen_ai.* span waterfall flamegraph, Automated Rubric Eval Gate, Remote OAuth 2.1 MCP Tool Routers, and 2-Way Figma Spatial Pin canvas."
+          {otelDisabled && !otelAllDisabled && (
+            <FeatureDisabledPanel
+              title="OTel Traces, Evals & Ecosystem"
+              detail="One or more trace, rubric evaluation, or ecosystem integrations are not enabled for this workspace."
             />
           )}
 
@@ -2158,6 +2128,11 @@ export function V9ControlCenterPage({ initialTab = "webauthn" }: { initialTab?: 
                 description="Create a room in your workspace to inspect OTel trace flamegraphs, rubric evaluations, and Figma spatial pins."
               />
             </div>
+          ) : otelAllDisabled && !otelLoading ? (
+            <FeatureDisabledPanel
+              title="OTel Traces, Evals & Ecosystem"
+              detail="Trace flamegraphs, rubric evaluations, remote MCP routers, and Figma spatial pins are not enabled for this workspace."
+            />
           ) : (
             <>
               {/* Room & Trace Selector (explicit submit so typing trace ID does not spam fetches!) */}

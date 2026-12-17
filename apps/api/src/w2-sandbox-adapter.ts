@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp } from "./room-access";
 import { isUltraFlagEnabled, requireUltraFlag } from "./ultra-flags";
-import { registerV9CloudWorktreeRoutes } from "./v9-cloud-worktrees";
+import { isDeployedWorktreeEnv, registerV9CloudWorktreeRoutes } from "./v9-cloud-worktrees";
 import { evaluateCloudWorktreeEntitlement } from "./v9-starter-agent";
 import { w2RoomAccess } from "./w2-room-access";
 
@@ -36,6 +36,16 @@ const BANNED_TOKENS = new Set([
   "chown",
   "sudo",
 ]);
+
+export class SandboxRuntimeUnconfiguredError extends Error {
+  readonly code = "SANDBOX_RUNTIME_UNCONFIGURED" as const;
+  readonly status = 503 as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SandboxRuntimeUnconfiguredError";
+  }
+}
 
 export interface CfSandboxBinding {
   exec(
@@ -93,7 +103,7 @@ function makeSandboxRunId(): string {
 
 function jsonErr(
   c: Ctx,
-  status: 400 | 401 | 403 | 404,
+  status: 400 | 401 | 403 | 404 | 503,
   code: string,
   message: string,
   extra?: Record<string, unknown>,
@@ -266,6 +276,12 @@ export function createSandboxAdapter(env: Env): SandboxExecutionAdapter {
     };
   }
 
+  if (isDeployedWorktreeEnv(env)) {
+    throw new SandboxRuntimeUnconfiguredError(
+      "Sandbox execution runtime requires CF_SANDBOX in deployed environments.",
+    );
+  }
+
   return {
     adapterName: "mock",
     async exec(input: SandboxExecInput): Promise<SandboxExecResult> {
@@ -299,6 +315,16 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
   app.post("/orgs/:orgId/rooms/:roomId/sandbox/runs", async (c) => {
     const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
+
+    let adapter: SandboxExecutionAdapter;
+    try {
+      adapter = createSandboxAdapter(c.env);
+    } catch (err) {
+      if (err instanceof SandboxRuntimeUnconfiguredError) {
+        return jsonErr(c, 503, err.code, err.message);
+      }
+      throw err;
+    }
 
     const body = await readJsonObj(c);
     const requestedCloudWorktree =
@@ -400,7 +426,6 @@ export function registerW2SandboxRoutes(app: ApiApp): void {
       }
     }
 
-    const adapter = createSandboxAdapter(c.env);
     const execResult = await adapter.exec({
       orgId: actor.orgId,
       roomId: actor.roomId,

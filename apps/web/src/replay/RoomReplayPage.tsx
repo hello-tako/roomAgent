@@ -17,7 +17,6 @@ import { Link, useParams } from "react-router-dom";
 import { ApiError } from "../api/kumiro";
 import { getStoredSession } from "../api/session";
 import {
-  ARCHITECTURE_PREVIEW_REPLAY,
   forkReplayPack,
   getPublicRoomReplay,
   isV9FeatureDisabledError,
@@ -70,7 +69,7 @@ export function RoomReplayPage({
   slugOverride?: string;
 }) {
   const { slug: routeSlug } = useParams();
-  const slug = slugOverride ?? routeSlug ?? "architecture-preview";
+  const slug = slugOverride ?? routeSlug ?? "";
   const { pushToast } = useToast();
 
   const loadSeqRef = useRef(0);
@@ -95,6 +94,12 @@ export function RoomReplayPage({
     setLoadError(null);
     setForkResult(null);
     setForkNotice(null);
+    if (!slug.trim()) {
+      setReplay(null);
+      setNotFound(true);
+      setLoading(false);
+      return;
+    }
     try {
       const data = await getPublicRoomReplay(slug);
       if (seq !== loadSeqRef.current) return;
@@ -102,14 +107,7 @@ export function RoomReplayPage({
       setCursor(Math.max(0, data.steps.length - 1));
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      if (slug === "architecture-preview" || (inConsole && isV9FeatureDisabledError(err))) {
-        setReplay({
-          ...ARCHITECTURE_PREVIEW_REPLAY,
-          slug,
-          is_architecture_preview: true,
-        });
-        setCursor(ARCHITECTURE_PREVIEW_REPLAY.steps.length - 1);
-      } else if (
+      if (
         isV9FeatureDisabledError(err) ||
         (err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND"))
       ) {
@@ -122,7 +120,7 @@ export function RoomReplayPage({
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [inConsole, slug]);
+  }, [slug]);
 
   useEffect(() => {
     void loadReplay();
@@ -203,12 +201,12 @@ export function RoomReplayPage({
       if (err instanceof ApiError && err.status === 401 && !inConsole) {
         redirectToConsoleLogin(replay.slug);
       } else if (isV9FeatureDisabledError(err)) {
-        setForkNotice(
-          "1-Click Fork Pack backend flag (V9_PUBLIC_REPLAY_PLG_ENABLED) is currently off on this workspace.",
-        );
+        const msg = "Replay pack forking is not enabled for this workspace.";
+        setForkNotice(msg);
         pushToast({
           tone: "info",
-          title: "Replay fork endpoint is gated behind V9_PUBLIC_REPLAY_PLG_ENABLED",
+          title: "Replay pack forking is unavailable",
+          description: msg,
         });
       } else {
         const msg = err instanceof Error ? err.message : "Could not fork replay pack.";
@@ -241,20 +239,34 @@ export function RoomReplayPage({
         />
       ) : notFound || !replay ? (
         <EmptyState
-          title="Replay not found or private"
-          description="This room replay link is either private, expired, or not yet published."
+          title="This replay is not available yet"
+          description="This room replay is private, expired, not yet published, or unavailable on this workspace."
           action={
-            <Link
-              to={
-                inConsole
-                  ? `${CONSOLE_URL}/replays/architecture-preview`
-                  : "/replay/architecture-preview"
-              }
-              className="inline-flex items-center gap-2 rounded-xl bg-[var(--k-accent)] px-4 py-2 text-[13px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
-            >
-              <Play className="h-3.5 w-3.5" />
-              Open Interactive Architecture Preview
-            </Link>
+            inConsole ? (
+              <Link
+                to={`${CONSOLE_BASE}/rooms`}
+                className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Back to Rooms
+              </Link>
+            ) : SITE_URL ? (
+              <a
+                href={SITE_URL}
+                className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Back to Kumiro
+              </a>
+            ) : (
+              <Link
+                to="/"
+                className="inline-flex items-center gap-2 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13px] font-semibold text-[var(--k-text)] shadow-[var(--k-shadow-xs)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)]"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Back to Kumiro
+              </Link>
+            )
           }
         />
       ) : (

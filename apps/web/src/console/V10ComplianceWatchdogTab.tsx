@@ -14,10 +14,6 @@ import {
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { RoomSummary } from "../api/kumiro";
 import {
-  V10_PREVIEW_COMPLIANCE_BUNDLES,
-  V10_PREVIEW_OCSF_EVENTS,
-  V10_PREVIEW_SIEM_SINKS,
-  V10_PREVIEW_WATCHDOG_INCIDENTS,
   createSiemSink,
   deleteSiemSink,
   flushSiemSink,
@@ -73,7 +69,7 @@ export function V10ComplianceWatchdogTab({
       : (rooms[0]?.id ?? "");
 
   const [loading, setLoading] = useState(true);
-  const [previewMode, setPreviewMode] = useState(false);
+  const [featureDisabled, setFeatureDisabled] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Compliance state
@@ -127,7 +123,9 @@ export function V10ComplianceWatchdogTab({
       setBundles(bundlesRes.value.bundles);
     } else if (isV10FeatureDisabledError(bundlesRes.reason)) {
       anyDisabled = true;
-      setBundles([...V10_PREVIEW_COMPLIANCE_BUNDLES]);
+      setBundles([]);
+      setLastReportMd("");
+      setLastVerify(null);
     } else {
       setBundles([]);
       recordError(bundlesRes.reason);
@@ -137,7 +135,7 @@ export function V10ComplianceWatchdogTab({
       setSinks(sinksRes.value.sinks);
     } else if (isV10FeatureDisabledError(sinksRes.reason)) {
       anyDisabled = true;
-      setSinks([...V10_PREVIEW_SIEM_SINKS]);
+      setSinks([]);
     } else {
       setSinks([]);
       recordError(sinksRes.reason);
@@ -147,7 +145,7 @@ export function V10ComplianceWatchdogTab({
       setOcsfEvents(ocsfRes.value.events);
     } else if (isV10FeatureDisabledError(ocsfRes.reason)) {
       anyDisabled = true;
-      setOcsfEvents([...V10_PREVIEW_OCSF_EVENTS]);
+      setOcsfEvents([]);
     } else {
       setOcsfEvents([]);
       recordError(ocsfRes.reason);
@@ -157,13 +155,14 @@ export function V10ComplianceWatchdogTab({
       setIncidents(wdRes.value.incidents);
     } else if (isV10FeatureDisabledError(wdRes.reason)) {
       anyDisabled = true;
-      setIncidents([...V10_PREVIEW_WATCHDOG_INCIDENTS]);
+      setIncidents([]);
+      setLastScan(null);
     } else {
       setIncidents([]);
       recordError(wdRes.reason);
     }
 
-    setPreviewMode(anyDisabled);
+    setFeatureDisabled(anyDisabled);
     setErrorMsg(firstError);
     setLoading(false);
   }, [effectiveRoomId, orgId]);
@@ -174,7 +173,7 @@ export function V10ComplianceWatchdogTab({
 
   const handleGenerateBundle = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || busyKey) return;
+    if (!orgId || busyKey || featureDisabled) return;
     setBusyKey("generate_bundle");
     try {
       const res = await generateComplianceBundle(orgId, {
@@ -184,32 +183,18 @@ export function V10ComplianceWatchdogTab({
       });
       setBundles((prev) => [res.bundle, ...prev]);
       setLastReportMd(res.markdown_report);
-      setPreviewMode(false);
+      setFeatureDisabled(false);
       pushToast({
         tone: "success",
         title: `Signed ${FRAMEWORK_LABELS[res.bundle.framework]} bundle`,
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const previewBundle: V10ComplianceBundle = {
-          id: `cmp_preview_${Date.now()}`,
-          org_id: orgId,
-          framework,
-          window_days: windowDays,
-          bundle_jcs_sha256: "sha256:8c4a91d2f0e3b71a",
-          merkle_root_sha256: "sha256:5e71d0c8a4b29f11",
-          ed25519_key_id: "ed25519_kmr_v10_01",
-          ed25519_sig_b64: "mQENBFxK9w8BCAC7v2V10PreviewSig",
-          controls_covered: framework === "all" ? 64 : 28,
-          status: "signed",
-          created_at: new Date().toISOString(),
-        };
-        setBundles((prev) => [previewBundle, ...prev]);
-        setLastReportMd(
-          `# Kumiro V10 Compliance Evidence (${FRAMEWORK_LABELS[framework]})\n- Window: ${windowDays}d\n- RFC 8785 JCS SHA-256: ${previewBundle.bundle_jcs_sha256}\n- RFC 9162 Merkle Root: ${previewBundle.merkle_root_sha256}\n- Signature: Ed25519 (${previewBundle.ed25519_key_id})`,
-        );
-        setPreviewMode(true);
-        pushToast({ tone: "info", title: "Generated Architecture Preview compliance bundle" });
+        setFeatureDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Compliance export is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "Failed to generate compliance bundle" });
       }
@@ -219,7 +204,7 @@ export function V10ComplianceWatchdogTab({
   };
 
   const handleVerifyBundle = async (bundle: V10ComplianceBundle) => {
-    if (!orgId || busyKey) return;
+    if (!orgId || busyKey || featureDisabled) return;
     setBusyKey(`verify_${bundle.id}`);
     try {
       const res = await verifyComplianceBundle(orgId, {
@@ -240,21 +225,11 @@ export function V10ComplianceWatchdogTab({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const previewRes: V10ComplianceVerifyResult = {
-          verified: true,
-          bundle_jcs_sha256: bundle.bundle_jcs_sha256,
-          checks: {
-            ed25519_signature: true,
-            rfc8785_jcs_digest: true,
-            rfc9162_merkle_inclusion: true,
-            worm_immutability: true,
-          },
-        };
-        setLastVerify(previewRes);
-        setBundles((prev) =>
-          prev.map((b) => (b.id === bundle.id ? { ...b, status: "verified" } : b)),
-        );
-        pushToast({ tone: "info", title: "Preview signature & Merkle verification passed" });
+        setFeatureDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Compliance verification is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "Could not verify compliance bundle" });
       }
@@ -267,7 +242,15 @@ export function V10ComplianceWatchdogTab({
 
   const handleCreateSiemSink = async (e: FormEvent) => {
     e.preventDefault();
-    if (!orgId || !sinkName.trim() || (!isR2Worm && !sinkEndpoint.trim()) || busyKey) return;
+    if (
+      !orgId ||
+      featureDisabled ||
+      !sinkName.trim() ||
+      (!isR2Worm && !sinkEndpoint.trim()) ||
+      busyKey
+    ) {
+      return;
+    }
     setBusyKey("create_siem");
     const resolvedPrefix = sinkR2Prefix.trim() || `siem-ocsf/${orgId}`;
     try {
@@ -292,28 +275,11 @@ export function V10ComplianceWatchdogTab({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const previewSink: V10SiemSink = {
-          id: `siem_preview_${Date.now()}`,
-          org_id: orgId,
-          name: sinkName.trim(),
-          provider: sinkProvider,
-          endpoint_url: isR2Worm ? null : sinkEndpoint.trim(),
-          r2_prefix: isR2Worm ? resolvedPrefix : null,
-          ip_pinned: true,
-          status: "active",
-          cursor_seq: 0,
-          delivered_count: 0,
-          last_delivered_at: null,
-          last_flushed_at: null,
-          created_at: new Date().toISOString(),
-        };
-        setSinks((prev) => [previewSink, ...prev]);
-        setSinkName("");
-        setSinkEndpoint("");
-        setSinkR2Prefix("");
-        setSinkAuthSecret("");
-        setPreviewMode(true);
-        pushToast({ tone: "info", title: "Added SIEM sink in preview mode" });
+        setFeatureDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "SIEM sinks are not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -326,7 +292,7 @@ export function V10ComplianceWatchdogTab({
   };
 
   const handleFlushSink = async (sink: V10SiemSink) => {
-    if (!orgId || busyKey) return;
+    if (!orgId || busyKey || featureDisabled) return;
     setBusyKey(`flush_${sink.id}`);
     try {
       const res = await flushSiemSink(orgId, sink.id);
@@ -358,18 +324,11 @@ export function V10ComplianceWatchdogTab({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setSinks((prev) =>
-          prev.map((s) =>
-            s.id === sink.id
-              ? {
-                  ...s,
-                  delivered_count: s.delivered_count + 12,
-                  last_flushed_at: new Date().toISOString(),
-                }
-              : s,
-          ),
-        );
-        pushToast({ tone: "info", title: `Preview flush dispatched to ${sink.name}` });
+        setFeatureDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "SIEM flush is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "SIEM flush failed" });
       }
@@ -379,7 +338,7 @@ export function V10ComplianceWatchdogTab({
   };
 
   const handleDeleteSink = async (sink: V10SiemSink) => {
-    if (!orgId || busyKey) return;
+    if (!orgId || busyKey || featureDisabled) return;
     setBusyKey(`del_${sink.id}`);
     try {
       await deleteSiemSink(orgId, sink.id);
@@ -387,8 +346,11 @@ export function V10ComplianceWatchdogTab({
       pushToast({ tone: "warning", title: `Removed SIEM sink "${sink.name}"` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setSinks((prev) => prev.filter((s) => s.id !== sink.id));
-        pushToast({ tone: "info", title: "Removed SIEM sink (preview)" });
+        setFeatureDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "SIEM sink management is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "Could not delete SIEM sink" });
       }
@@ -398,7 +360,7 @@ export function V10ComplianceWatchdogTab({
   };
 
   const handleRunChaosDrill = async () => {
-    if (!orgId || !effectiveRoomId || busyKey) return;
+    if (!orgId || !effectiveRoomId || busyKey || featureDisabled) return;
     setBusyKey("watchdog_drill");
     try {
       const res = await runWatchdogScan(orgId, effectiveRoomId, {
@@ -415,30 +377,11 @@ export function V10ComplianceWatchdogTab({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const simulated: V10WatchdogIncident = {
-          id: `wdg_drill_${Date.now()}`,
-          room_id: effectiveRoomId,
-          fault_kind: faultKind,
-          severity: "high",
-          summary: `Dry-run simulated ${faultKind} detected by Self-Healing Watchdog`,
-          remediation_action:
-            faultKind === "dag_cycle"
-              ? "Tarjan SCC identified cycle and planned safe back-edge break"
-              : faultKind === "expired_lease"
-                ? "Planned lease fencing + kmr_ett_* token revocation"
-                : "Planned deterministic task recovery & turn reassignment",
-          status: "dry_run",
-          detected_at: new Date().toISOString(),
-        };
-        setLastScan({
-          resilience_score: 97,
-          dry_run: true,
-          findings: [{ fault_kind: faultKind, status: "self_heal_ready" }],
-          incidents_created: [simulated],
+        setFeatureDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Watchdog diagnostics are not enabled for this workspace",
         });
-        setIncidents((prev) => [simulated, ...prev]);
-        setPreviewMode(true);
-        pushToast({ tone: "info", title: `Preview Chaos Fault Drill (${faultKind}) · 97/100` });
       } else {
         pushToast({ tone: "error", title: "Watchdog chaos drill failed" });
       }
@@ -453,28 +396,21 @@ export function V10ComplianceWatchdogTab({
 
   return (
     <div className="space-y-5" data-testid="v10-compliance-watchdog-panel">
-      {previewMode && (
+      {featureDisabled && (
         <div
           role="status"
-          data-testid="v10-compliance-preview-banner"
-          className="flex flex-col gap-2 rounded-2xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-4 py-3 text-[12.5px] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] sm:flex-row sm:items-center sm:justify-between"
+          data-testid="v10-compliance-disabled-banner"
+          className="flex flex-col gap-2 rounded-2xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-4 py-3 text-[12.5px] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] sm:flex-row sm:items-center sm:justify-between"
         >
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="accent">V10 Feature Flag Preview</Badge>
-              <code
-                translate="no"
-                className="notranslate font-mono text-[11px] text-[var(--k-accent)]"
-              >
-                V10_COMPLIANCE_SIEM_WATCHDOG_ENABLED
-              </code>
+              <Badge tone="neutral">Not enabled for this workspace</Badge>
             </div>
             <p className="mt-1 mb-0 text-[var(--k-text-secondary)]">
-              Showing Kumiro V10 reference compliance evidence, OCSF v1.1 SIEM streams, and
-              Self-Healing Watchdog telemetry while the backend flag is disabled.
+              Compliance evidence bundles, OCSF SIEM stream sinks, and watchdog diagnostics are not
+              enabled for this workspace.
             </p>
           </div>
-          <Badge tone="neutral">Preview (not enabled for this workspace)</Badge>
         </div>
       )}
 
@@ -517,9 +453,10 @@ export function V10ComplianceWatchdogTab({
           >
             <select
               aria-label="Compliance framework"
+              disabled={featureDisabled}
               value={framework}
               onChange={(e) => setFramework(e.target.value as V10ComplianceFramework)}
-              className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[12.5px] text-[var(--k-text)] sm:col-span-6"
+              className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 text-[12.5px] text-[var(--k-text)] disabled:opacity-50 sm:col-span-6"
             >
               <option value="eu_ai_act">EU AI Act</option>
               <option value="soc2_type2">SOC 2 Type II</option>
@@ -528,9 +465,10 @@ export function V10ComplianceWatchdogTab({
             </select>
             <select
               aria-label="Evidence window days"
+              disabled={featureDisabled}
               value={windowDays}
               onChange={(e) => setWindowDays(Number(e.target.value))}
-              className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12px] text-[var(--k-text)] sm:col-span-2"
+              className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[12px] text-[var(--k-text)] disabled:opacity-50 sm:col-span-2"
             >
               <option value={7}>7d</option>
               <option value={30}>30d</option>
@@ -538,7 +476,7 @@ export function V10ComplianceWatchdogTab({
             </select>
             <button
               type="submit"
-              disabled={busyKey !== null}
+              disabled={busyKey !== null || featureDisabled}
               data-testid="generate-compliance-bundle-btn"
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50 sm:col-span-4"
             >
@@ -548,6 +486,13 @@ export function V10ComplianceWatchdogTab({
           </form>
 
           <div className="space-y-2">
+            {bundles.length === 0 ? (
+              <p className="m-0 rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 px-3 py-4 text-center text-[12.5px] text-[var(--k-text-muted)]">
+                {featureDisabled
+                  ? "Compliance evidence bundles are not enabled for this workspace."
+                  : "No compliance evidence bundles exported yet."}
+              </p>
+            ) : null}
             {bundles.map((b) => {
               const keyFingerprint = b.ed25519_pub_b64
                 ? b.ed25519_pub_b64.slice(0, 12)
@@ -589,7 +534,7 @@ export function V10ComplianceWatchdogTab({
                   </div>
                   <button
                     type="button"
-                    disabled={busyKey !== null}
+                    disabled={busyKey !== null || featureDisabled}
                     data-testid={`verify-bundle-${b.id}`}
                     onClick={() => void handleVerifyBundle(b)}
                     className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-50"
@@ -656,9 +601,10 @@ export function V10ComplianceWatchdogTab({
             <div className="grid grid-cols-2 gap-2">
               <select
                 aria-label="SIEM provider"
+                disabled={featureDisabled}
                 value={sinkProvider}
                 onChange={(e) => setSinkProvider(e.target.value as V10SiemProvider)}
-                className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)]"
+                className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)] disabled:opacity-50"
               >
                 <option value="datadog">Datadog</option>
                 <option value="splunk_hec">Splunk HEC</option>
@@ -669,39 +615,43 @@ export function V10ComplianceWatchdogTab({
               <input
                 type="text"
                 aria-label="SIEM sink name"
+                disabled={featureDisabled}
                 value={sinkName}
                 onChange={(e) => setSinkName(e.target.value)}
                 placeholder="Sink name"
-                className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)]"
+                className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 text-[12px] text-[var(--k-text)] disabled:opacity-50"
               />
             </div>
             {isR2Worm ? (
               <input
                 type="text"
                 aria-label="R2 prefix"
+                disabled={featureDisabled}
                 value={sinkR2Prefix}
                 onChange={(e) => setSinkR2Prefix(e.target.value)}
                 placeholder={`siem-ocsf/${orgId}`}
-                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--k-text)]"
+                className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--k-text)] disabled:opacity-50"
               />
             ) : (
               <>
                 <input
                   type="url"
                   aria-label="SIEM endpoint URL"
+                  disabled={featureDisabled}
                   value={sinkEndpoint}
                   onChange={(e) => setSinkEndpoint(e.target.value)}
                   placeholder="https://hec.splunk.example/services/collector"
-                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--k-text)]"
+                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--k-text)] disabled:opacity-50"
                 />
                 <input
                   type="password"
                   aria-label="SIEM auth secret"
                   autoComplete="new-password"
+                  disabled={featureDisabled}
                   value={sinkAuthSecret}
                   onChange={(e) => setSinkAuthSecret(e.target.value)}
                   placeholder="Auth secret / API token (optional)"
-                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--k-text)]"
+                  className="w-full rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--k-text)] disabled:opacity-50"
                 />
               </>
             )}
@@ -710,7 +660,10 @@ export function V10ComplianceWatchdogTab({
               <button
                 type="submit"
                 disabled={
-                  busyKey !== null || !sinkName.trim() || (!isR2Worm && !sinkEndpoint.trim())
+                  busyKey !== null ||
+                  featureDisabled ||
+                  !sinkName.trim() ||
+                  (!isR2Worm && !sinkEndpoint.trim())
                 }
                 data-testid="add-siem-sink-btn"
                 className="inline-flex items-center gap-1 rounded-xl bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
@@ -722,6 +675,13 @@ export function V10ComplianceWatchdogTab({
           </form>
 
           <div className="space-y-2">
+            {sinks.length === 0 ? (
+              <p className="m-0 rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 px-3 py-4 text-center text-[12px] text-[var(--k-text-muted)]">
+                {featureDisabled
+                  ? "SIEM stream sinks are not enabled for this workspace."
+                  : "No SIEM stream sinks configured yet."}
+              </p>
+            ) : null}
             {sinks.map((sink) => {
               const targetLabel =
                 sink.provider === "r2_worm"
@@ -771,19 +731,19 @@ export function V10ComplianceWatchdogTab({
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        disabled={busyKey !== null}
+                        disabled={busyKey !== null || featureDisabled}
                         onClick={() => void handleFlushSink(sink)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
                       >
                         <Send className="h-3 w-3" />
                         Flush
                       </button>
                       <button
                         type="button"
-                        disabled={busyKey !== null}
+                        disabled={busyKey !== null || featureDisabled}
                         aria-label={`Delete SIEM sink ${sink.name}`}
                         onClick={() => void handleDeleteSink(sink)}
-                        className="inline-flex items-center justify-center rounded-lg border border-[var(--k-border)] p-1.5 text-[var(--k-text-muted)] hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)]"
+                        className="inline-flex items-center justify-center rounded-lg border border-[var(--k-border)] p-1.5 text-[var(--k-text-muted)] hover:border-[var(--k-danger-border)] hover:text-[var(--k-danger)] disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -847,9 +807,10 @@ export function V10ComplianceWatchdogTab({
             )}
             <select
               aria-label="Simulated chaos fault"
+              disabled={featureDisabled}
               value={faultKind}
               onChange={(e) => setFaultKind(e.target.value as V10WatchdogFaultKind)}
-              className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-2 font-mono text-[11.5px] text-[var(--k-text)]"
+              className="rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-2 font-mono text-[11.5px] text-[var(--k-text)] disabled:opacity-50"
             >
               <option value="dag_cycle">dag_cycle</option>
               <option value="expired_lease">expired_lease</option>
@@ -858,7 +819,7 @@ export function V10ComplianceWatchdogTab({
             </select>
             <button
               type="button"
-              disabled={busyKey !== null || !effectiveRoomId}
+              disabled={busyKey !== null || !effectiveRoomId || featureDisabled}
               data-testid="run-chaos-drill-btn"
               onClick={() => void handleRunChaosDrill()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--k-accent)] px-3.5 py-2 text-[12px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
@@ -961,8 +922,9 @@ export function V10ComplianceWatchdogTab({
                 {incidents.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-3 py-6 text-center text-[var(--k-text-muted)]">
-                      No active watchdog incidents. Run a dry-run chaos drill above to verify
-                      healing.
+                      {featureDisabled
+                        ? "Watchdog diagnostics are not enabled for this workspace."
+                        : "No active watchdog incidents. Run a dry-run chaos drill above to verify healing."}
                     </td>
                   </tr>
                 ) : (

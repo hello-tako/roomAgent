@@ -1,6 +1,7 @@
 import { isChangedPath, isId, isRepoSlug, normalizeRepoSlug, sha256Hex } from "@ai-company/domain";
 import type { Context } from "hono";
 import { applyD1BookmarkHeader, openReadDbSession } from "./d1-session";
+import { isTestHarness } from "./events/test-seam";
 import { readJsonObj } from "./push-queue";
 import { recordRoomActivity, type ApiApp, type RoomActor } from "./room-access";
 import { requireUltraFlag } from "./ultra-flags";
@@ -22,7 +23,7 @@ const BRANCH_NAME_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 const SHA1_HEX_RE = /^[0-9a-fA-F]{40}$/;
 const WORKTREE_ID_RE = /^wkt_[0-9a-f]{32}$/;
 
-const LOCAL_WORKTREE_ENVS = new Set(["", "local", "test", "development", "vitest"]);
+const LOCAL_WORKTREE_ENVS = new Set(["local", "test", "development", "dev", "vitest"]);
 
 export class WorktreeRuntimeUnconfiguredError extends Error {
   readonly code = "WORKTREE_RUNTIME_UNCONFIGURED" as const;
@@ -34,12 +35,43 @@ export class WorktreeRuntimeUnconfiguredError extends Error {
   }
 }
 
-function isDeployedWorktreeEnv(env: Env): boolean {
-  const envObj = env as Env & { ENV?: unknown; ENVIRONMENT?: unknown };
+export function isDeployedWorktreeEnv(env: Env): boolean {
+  const envObj = (env ?? {}) as Env & {
+    ENV?: unknown;
+    ENVIRONMENT?: unknown;
+    TEST_MIGRATIONS?: unknown;
+    BOOTSTRAP_LOCAL_HARNESS?: unknown;
+    STAGING_RUNTIME?: unknown;
+  };
+  const hasEnv = "ENV" in envObj && envObj.ENV !== undefined;
+  const hasEnvironment = "ENVIRONMENT" in envObj && envObj.ENVIRONMENT !== undefined;
   const rawEnv = typeof envObj.ENV === "string" ? envObj.ENV.trim().toLowerCase() : "";
   const rawEnvironment =
     typeof envObj.ENVIRONMENT === "string" ? envObj.ENVIRONMENT.trim().toLowerCase() : "";
-  return !LOCAL_WORKTREE_ENVS.has(rawEnv) || !LOCAL_WORKTREE_ENVS.has(rawEnvironment);
+
+  if (hasEnv) {
+    if (!LOCAL_WORKTREE_ENVS.has(rawEnv)) return true;
+    if (hasEnvironment && rawEnvironment.length > 0 && !LOCAL_WORKTREE_ENVS.has(rawEnvironment)) {
+      return true;
+    }
+    return false;
+  }
+
+  if (hasEnvironment) {
+    return !LOCAL_WORKTREE_ENVS.has(rawEnvironment);
+  }
+
+  // Fail closed when ENV/ENVIRONMENT are unset or blank in deployed runtimes.
+  // Only the untouched Vitest harness (which omits ENV for legacy webhook test compatibility
+  // and is rejected from all Wrangler configs by bootstrap checks) may use the mock adapter.
+  const isUntouchedVitestHarness =
+    isTestHarness(envObj) &&
+    envObj.TEST_MIGRATIONS !== undefined &&
+    envObj.BOOTSTRAP_LOCAL_HARNESS === "vitest" &&
+    envObj.STAGING_RUNTIME !== "cloudflare" &&
+    !("ENV" in envObj) &&
+    !("ENVIRONMENT" in envObj);
+  return !isUntouchedVitestHarness;
 }
 
 export type CloudWorktreeAdapterName = "cloudflare_container" | "cloudflare_sandbox" | "mock";
@@ -382,6 +414,18 @@ export function createCloudWorktreeAdapter(env: Env): {
       };
     },
   };
+}
+
+function ensureWorktreeRuntimeConfigured(c: Ctx): Response | null {
+  try {
+    createCloudWorktreeAdapter(c.env);
+    return null;
+  } catch (err) {
+    if (err instanceof WorktreeRuntimeUnconfiguredError) {
+      return jsonErr(c, 503, err.code, err.message);
+    }
+    throw err;
+  }
 }
 
 async function enforceWorktreePlanEntitlement(
@@ -748,6 +792,9 @@ export function registerV9CloudWorktreeRoutes(app: ApiApp): void {
     const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
 
+    const runtimeErr = ensureWorktreeRuntimeConfigured(c);
+    if (runtimeErr) return runtimeErr;
+
     const entitlement = await enforceWorktreePlanEntitlement(c, actor.orgId);
     if (entitlement instanceof Response) return entitlement;
 
@@ -999,6 +1046,9 @@ export function registerV9CloudWorktreeRoutes(app: ApiApp): void {
   app.post("/orgs/:orgId/rooms/:roomId/worktrees/:worktreeId/rerun", async (c) => {
     const actor = await w2RoomAccess(c, "room.message.send");
     if (actor instanceof Response) return actor;
+
+    const runtimeErr = ensureWorktreeRuntimeConfigured(c);
+    if (runtimeErr) return runtimeErr;
 
     const entitlement = await enforceWorktreePlanEntitlement(c, actor.orgId);
     if (entitlement instanceof Response) return entitlement;

@@ -961,44 +961,6 @@ export function SecurityPage() {
 export function ChangelogPage() {
   usePageMeta("Changelog", "Product releases and control-room improvements across Kumiro.");
 
-  const entries = [
-    {
-      version: "v2.4",
-      date: "December 2026",
-      tag: "NEW",
-      tone: "accent" as const,
-      title: "Unified Dodo Payments billing, 14-day trials, and interactive DAG graph",
-      bullets: [
-        "Launched Pro ($8/mo or $80/yr) and Team ($20/seat/mo or $200/seat/yr) subscriptions with 14-day trials.",
-        "Added interactive dependency DAG view alongside Kanban boards inside every room.",
-        "Upgraded split-pane diff inspection with inline lease-coverage verification badges.",
-      ],
-    },
-    {
-      version: "v2.3",
-      date: "November 2026",
-      tag: "IMPROVED",
-      tone: "violet" as const,
-      title: "Instant circuit breakers & live TTL lease countdowns",
-      bullets: [
-        "Automatically trips agents that attempt repeated writes outside their active file leases.",
-        "Added one-click Reset Breaker and room-wide Pause controls directly in the Console.",
-        "Expanded MCP join snippet templates for Claude Code, Codex, Gemini CLI, Cursor, Copilot, and Windsurf.",
-      ],
-    },
-    {
-      version: "v2.2",
-      date: "October 2026",
-      tag: "SHIPPED",
-      tone: "success" as const,
-      title: "SHA-pinned Approve & Merge gate for Connect GitHub",
-      bullets: [
-        "Pinned squash merges to the exact reviewed head_sha to eliminate race conditions.",
-        "Enforced strict separation between artifact creator and human approver.",
-      ],
-    },
-  ];
-
   return (
     <div className="overflow-x-clip">
       <section className="k-optical-band">
@@ -1011,53 +973,34 @@ export function ChangelogPage() {
             What’s new in Kumiro
           </h1>
           <p className="mt-3 max-w-2xl text-[15px] leading-relaxed text-[var(--k-text-secondary)]">
-            Product releases and control-room improvements across Kumiro.
+            Release notes are published here as verified features ship to production.
           </p>
         </div>
       </section>
 
       <div className="mx-auto max-w-[900px] px-4 py-12 sm:px-6 lg:py-16">
-        <div className="k-timeline-rail space-y-6 pl-6 sm:pl-8">
-          {entries.map((entry) => (
-            <article
-              key={entry.version}
-              className="k-specular-card relative min-w-0 rounded-2xl p-6"
+        <section
+          aria-label="Release notes"
+          className="k-specular-card rounded-2xl border border-[var(--k-border)] p-8 text-center sm:p-10"
+        >
+          <Badge tone="neutral">No published releases yet</Badge>
+          <h2 className="mt-3 text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+            Release notes will appear here as features ship
+          </h2>
+          <p className="mx-auto mt-2 max-w-xl text-[14px] leading-relaxed text-[var(--k-text-secondary)]">
+            We only publish changelog entries once updates are live in production. Check back after
+            our next release, or read the documentation for current setup instructions.
+          </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <Link
+              to="/docs"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-4 py-2 text-[13.5px] font-medium text-[var(--k-text)] transition-colors hover:border-[var(--k-accent-border)]"
             >
-              <span
-                aria-hidden="true"
-                className="absolute top-7 -left-[30px] h-3 w-3 rounded-full bg-[var(--k-accent)] ring-4 ring-[var(--k-bg)] sm:-left-[38px]"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    translate="no"
-                    className="notranslate rounded-lg border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-2.5 py-0.5 font-mono text-[12.5px] font-semibold text-[var(--k-accent)]"
-                  >
-                    {entry.version}
-                  </span>
-                  <Badge tone={entry.tone}>{entry.tag}</Badge>
-                </div>
-                <span className="font-mono text-[12px] text-[var(--k-text-muted)]">
-                  {entry.date}
-                </span>
-              </div>
-              <h2 className="mt-3 text-[20px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                {entry.title}
-              </h2>
-              <ul className="mt-4 space-y-2.5 border-t border-[var(--k-border-subtle)] pt-4 text-[14px] text-[var(--k-text-secondary)]">
-                {entry.bullets.map((b) => (
-                  <li key={b} className="flex items-start gap-2.5">
-                    <span
-                      aria-hidden="true"
-                      className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--k-accent)]"
-                    />
-                    <span className="min-w-0 leading-relaxed break-words">{b}</span>
-                  </li>
-                ))}
-              </ul>
-            </article>
-          ))}
-        </div>
+              <span>Read documentation</span>
+              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        </section>
       </div>
     </div>
   );

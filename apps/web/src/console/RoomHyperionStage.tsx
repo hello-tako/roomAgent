@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
   ExternalLink,
   FileCode2,
@@ -15,18 +14,11 @@ import {
   RefreshCw,
   Share2,
   Sparkles,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ApiError } from "../api/kumiro";
 import {
-  V10_PREVIEW_BRANCHES,
-  V10_PREVIEW_BRANCH_DIFF,
-  V10_PREVIEW_CHECKPOINTS,
-  V10_PREVIEW_FOUNTAIN,
-  V10_PREVIEW_KG,
-  V10_PREVIEW_SWARMS,
   advanceSwarm,
   createCheckpoint,
   createKgNode,
@@ -60,7 +52,6 @@ import {
   type V10SwarmTopology,
 } from "../api/v10";
 import {
-  V9_PREVIEW_FIGMA_PINS,
   formatMicrocentsUsd,
   isV9FeatureDisabledError,
   listRoomFigmaPins,
@@ -99,57 +90,15 @@ function formatMsTimestamp(ms: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(rem).padStart(3, "0")}`;
 }
 
-interface LiveDiffHunk {
-  id: string;
-  file: string;
-  header: string;
-  lines: ReadonlyArray<{ kind: "ctx" | "del" | "add"; no: number; text: string }>;
-}
-
-const SAMPLE_LIVE_HUNKS: readonly LiveDiffHunk[] = [
-  {
-    id: "hunk-oauth-1",
-    file: "apps/api/src/oauth-route.ts",
-    header: "@@ -84,4 +84,6 @@ validateRedirect(uri)",
-    lines: [
-      { kind: "ctx", no: 84, text: "export function validateRedirect(uri: string) {" },
-      { kind: "del", no: 85, text: "  return uri.startsWith('http://127.0.0.1');" },
-      { kind: "add", no: 85, text: "  const parsed = new URL(uri);" },
-      {
-        kind: "add",
-        no: 86,
-        text: "  return parsed.hostname === '127.0.0.1' && parsed.protocol === 'http:';",
-      },
-      { kind: "ctx", no: 87, text: "}" },
-    ],
-  },
-  {
-    id: "hunk-lease-2",
-    file: "apps/api/src/lease-guard.ts",
-    header: "@@ -41,3 +41,5 @@ assertWriteLease(path)",
-    lines: [
-      { kind: "del", no: 41, text: "  if (!lease) return true;" },
-      {
-        kind: "add",
-        no: 41,
-        text: "  if (!lease || lease.expired) throw new LeaseFencedError(path);",
-      },
-      { kind: "add", no: 42, text: "  return verifyEpoch(lease.epoch);" },
-    ],
-  },
-];
-
-function PreviewPill({ flag }: { flag: string }) {
+function DisabledStageBanner({ message }: { message: string }) {
   return (
     <div
       role="status"
-      data-testid="v10-stage-preview-banner"
-      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-2 text-[11.5px] text-[var(--k-text)]"
+      data-testid="v10-stage-disabled-banner"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2 text-[11.5px] text-[var(--k-text)]"
     >
-      <span className="font-medium">V10 Architecture Preview</span>
-      <code translate="no" className="notranslate font-mono text-[10.5px] text-[var(--k-accent)]">
-        {flag}
-      </code>
+      <span className="font-medium">{message}</span>
+      <Badge tone="neutral">Not enabled</Badge>
     </div>
   );
 }
@@ -300,7 +249,7 @@ export function RoomHyperionStage({
 
   // --- Mode 1: Swarm & DAG ---
   const [swarms, setSwarms] = useState<V10SwarmRun[]>([]);
-  const [swarmPreview, setSwarmPreview] = useState(false);
+  const [swarmDisabled, setSwarmDisabled] = useState(false);
   const [swarmLoading, setSwarmLoading] = useState(false);
   const [swarmGoal, setSwarmGoal] = useState("");
   const [swarmTopology, setSwarmTopology] = useState<V10SwarmTopology>("fan_out_debate_synthesize");
@@ -312,7 +261,7 @@ export function RoomHyperionStage({
   // --- Mode 2: Time-Travel ---
   const [checkpoints, setCheckpoints] = useState<V10RoomCheckpoint[]>([]);
   const [branches, setBranches] = useState<V10RoomBranch[]>([]);
-  const [ttPreview, setTtPreview] = useState(false);
+  const [ttDisabled, setTtDisabled] = useState(false);
   const [cpLabel, setCpLabel] = useState("");
   const [cpDesc, setCpDesc] = useState("");
   const [branchName, setBranchName] = useState("");
@@ -333,7 +282,7 @@ export function RoomHyperionStage({
   const [kgNodes, setKgNodes] = useState<V10KgNode[]>([]);
   const [kgEdges, setKgEdges] = useState<V10KgEdge[]>([]);
   const [kgConflicts, setKgConflicts] = useState<V10KgConflict[]>([]);
-  const [kgPreview, setKgPreview] = useState(false);
+  const [kgDisabled, setKgDisabled] = useState(false);
   const [kgSearch, setKgSearch] = useState("");
   const [kgKindFilter, setKgKindFilter] = useState<string>("all");
   const [kgInherited, setKgInherited] = useState(true);
@@ -348,9 +297,8 @@ export function RoomHyperionStage({
   const [kgBusy, setKgBusy] = useState(false);
 
   // --- Mode 4: Live Stage ---
-  const [hunkDecisions, setHunkDecisions] = useState<Record<string, "accepted" | "rejected">>({});
-  const [fountain, setFountain] = useState<V10FountainImportResult>(V10_PREVIEW_FOUNTAIN);
-  const [fountainDraft, setFountainDraft] = useState(V10_PREVIEW_FOUNTAIN.fountain_text);
+  const [fountain, setFountain] = useState<V10FountainImportResult | null>(null);
+  const [fountainDraft, setFountainDraft] = useState("");
   const [pins, setPins] = useState<FigmaSpatialPinRecord[]>([]);
   const [selectedPinId, setSelectedPinId] = useState("");
   const [createdPinTaskId, setCreatedPinTaskId] = useState<string | null>(null);
@@ -359,7 +307,7 @@ export function RoomHyperionStage({
     null,
   );
   const [icuResult, setIcuResult] = useState<V10IcuValidateResult | null>(null);
-  const [livePreview, setLivePreview] = useState(false);
+  const [liveDisabled, setLiveDisabled] = useState(false);
   const [liveBusy, setLiveBusy] = useState<string | null>(null);
 
   const loadSwarms = useCallback(async () => {
@@ -368,11 +316,11 @@ export function RoomHyperionStage({
     try {
       const res = await listSwarms(orgId, roomId);
       setSwarms(res.swarms);
-      setSwarmPreview(false);
+      setSwarmDisabled(false);
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setSwarms([...V10_PREVIEW_SWARMS]);
-        setSwarmPreview(true);
+        setSwarms([]);
+        setSwarmDisabled(true);
       }
     } finally {
       setSwarmLoading(false);
@@ -388,15 +336,16 @@ export function RoomHyperionStage({
       setSelectedCheckpointId((prev) => prev || res.checkpoints[0]?.id || "");
       const firstBranch = res.branches[0]?.branch_room_id || "";
       setSelectedBranchRoomId((prev) => prev || firstBranch);
-      setTtPreview(false);
+      setTtDisabled(false);
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setCheckpoints([...V10_PREVIEW_CHECKPOINTS]);
-        setBranches([...V10_PREVIEW_BRANCHES]);
-        setSelectedCheckpointId(V10_PREVIEW_CHECKPOINTS[0]?.id ?? "");
-        setSelectedBranchRoomId(V10_PREVIEW_BRANCHES[0]?.branch_room_id ?? "");
-        setBranchDiff(V10_PREVIEW_BRANCH_DIFF);
-        setTtPreview(true);
+        setCheckpoints([]);
+        setBranches([]);
+        setSelectedCheckpointId("");
+        setSelectedBranchRoomId("");
+        setBranchDiff(null);
+        setMergeReceipt(null);
+        setTtDisabled(true);
       }
     }
   }, [orgId, roomId]);
@@ -412,26 +361,13 @@ export function RoomHyperionStage({
       setKgNodes(res.nodes);
       setKgEdges(res.edges);
       setKgConflicts(res.conflicts);
-      setKgPreview(false);
+      setKgDisabled(false);
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const q = kgSearch.trim().toLowerCase();
-        const filtered = V10_PREVIEW_KG.nodes.filter((n) => {
-          if (kgKindFilter !== "all" && n.kind !== kgKindFilter) return false;
-          if (!kgInherited && n.scope_level !== "room") return false;
-          if (q) {
-            return (
-              n.title.toLowerCase().includes(q) ||
-              n.content.toLowerCase().includes(q) ||
-              n.key_slug.toLowerCase().includes(q)
-            );
-          }
-          return true;
-        });
-        setKgNodes(filtered);
-        setKgEdges([...V10_PREVIEW_KG.edges]);
-        setKgConflicts([...V10_PREVIEW_KG.conflicts]);
-        setKgPreview(true);
+        setKgNodes([]);
+        setKgEdges([]);
+        setKgConflicts([]);
+        setKgDisabled(true);
       }
     }
   }, [kgInherited, kgKindFilter, kgSearch, orgId, roomId]);
@@ -444,12 +380,13 @@ export function RoomHyperionStage({
       setSelectedPinId((prev) =>
         loadedPins.some((p) => p.id === prev) ? prev : (loadedPins[0]?.id ?? ""),
       );
-      setLivePreview(false);
+      setLiveDisabled(false);
     } catch (err) {
       if (isV9FeatureDisabledError(err) || isV10FeatureDisabledError(err)) {
-        setPins([...V9_PREVIEW_FIGMA_PINS]);
-        setSelectedPinId((prev) => prev || V9_PREVIEW_FIGMA_PINS[0]?.id || "");
-        setLivePreview(true);
+        setPins([]);
+        setSelectedPinId("");
+        setFountain(null);
+        setLiveDisabled(true);
       }
     }
   }, [orgId, roomId]);
@@ -462,18 +399,21 @@ export function RoomHyperionStage({
   }, [loadKg, loadLiveStage, loadSwarms, loadTimeTravel, mode]);
 
   useEffect(() => {
-    if (mode !== "timetravel" || !selectedBranchRoomId || !orgId || !roomId || ttPreview) return;
+    if (mode !== "timetravel" || !selectedBranchRoomId || !orgId || !roomId || ttDisabled) return;
     void diffRoomBranch(orgId, roomId, selectedBranchRoomId)
       .then((res) => setBranchDiff(res))
       .catch((err) => {
-        if (isV10FeatureDisabledError(err)) setBranchDiff(V10_PREVIEW_BRANCH_DIFF);
+        if (isV10FeatureDisabledError(err)) {
+          setBranchDiff(null);
+          setTtDisabled(true);
+        }
       });
-  }, [mode, orgId, roomId, selectedBranchRoomId, ttPreview]);
+  }, [mode, orgId, roomId, selectedBranchRoomId, ttDisabled]);
 
   // --- Swarm handlers ---
   const handleCreateSwarm = async (e: FormEvent) => {
     e.preventDefault();
-    if (!swarmGoal.trim() || swarmBusy) return;
+    if (!swarmGoal.trim() || swarmBusy || swarmDisabled) return;
     setSwarmBusy(true);
     const budgetMicrocents = Math.max(
       1_000_000,
@@ -511,23 +451,15 @@ export function RoomHyperionStage({
       });
       setSwarms((prev) => [swarm, ...prev]);
       setSwarmGoal("");
-      setSwarmPreview(false);
+      setSwarmDisabled(false);
       pushToast({ tone: "success", title: `Launched Swarm (${swarm.branches.length} branches)` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const previewRun: V10SwarmRun = {
-          ...V10_PREVIEW_SWARMS[0]!,
-          id: `swm_local_${Date.now()}`,
-          goal: swarmGoal.trim(),
-          topology: swarmTopology,
-          stage: "fan_out",
-          total_budget_microcents: budgetMicrocents,
-          spent_microcents: 0,
-        };
-        setSwarms((prev) => [previewRun, ...prev]);
-        setSwarmGoal("");
-        setSwarmPreview(true);
-        pushToast({ tone: "info", title: "Preview Swarm launched (V10 flag off)" });
+        setSwarmDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Swarm orchestration is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -540,7 +472,7 @@ export function RoomHyperionStage({
   };
 
   const handleAdvanceSwarm = async (swarm: V10SwarmRun) => {
-    if (swarmBusy) return;
+    if (swarmBusy || swarmDisabled) return;
     setSwarmBusy(true);
     try {
       const res = await advanceSwarm(orgId, roomId, swarm.id, {
@@ -550,11 +482,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Swarm advanced to ${res.swarm.stage}` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const idx = SWARM_STAGES.indexOf(swarm.stage);
-        const nextStage: V10SwarmStage =
-          idx >= 0 && idx < SWARM_STAGES.length - 1 ? SWARM_STAGES[idx + 1]! : "completed";
-        setSwarms((prev) => prev.map((s) => (s.id === swarm.id ? { ...s, stage: nextStage } : s)));
-        pushToast({ tone: "info", title: `Preview Swarm advanced -> ${nextStage}` });
+        setSwarmDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Swarm orchestration is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -567,7 +499,7 @@ export function RoomHyperionStage({
   };
 
   const handleSubmitBranch = async (swarmId: string, branchId: string) => {
-    if (swarmBusy) return;
+    if (swarmBusy || swarmDisabled) return;
     setSwarmBusy(true);
     try {
       const res = await submitSwarmBranch(orgId, roomId, swarmId, branchId, {
@@ -578,21 +510,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Submitted branch ${res.branch.branch_key}` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setSwarms((prev) =>
-          prev.map((s) =>
-            s.id === swarmId
-              ? {
-                  ...s,
-                  branches: s.branches.map((b) =>
-                    b.id === branchId
-                      ? { ...b, status: "submitted", spent_microcents: b.allocated_microcents }
-                      : b,
-                  ),
-                }
-              : s,
-          ),
-        );
-        pushToast({ tone: "info", title: "Branch marked submitted (preview)" });
+        setSwarmDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Swarm orchestration is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -607,7 +529,7 @@ export function RoomHyperionStage({
   // --- Time-Travel handlers ---
   const handleCreateCheckpoint = async (e: FormEvent) => {
     e.preventDefault();
-    if (!cpLabel.trim() || ttBusy) return;
+    if (!cpLabel.trim() || ttBusy || ttDisabled) return;
     setTtBusy(true);
     try {
       const { checkpoint } = await createCheckpoint(orgId, roomId, {
@@ -624,24 +546,11 @@ export function RoomHyperionStage({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const localCp: V10RoomCheckpoint = {
-          id: `chk_local_${Date.now()}`,
-          room_id: roomId,
-          label: cpLabel.trim(),
-          description: cpDesc.trim() || null,
-          at_seq: (checkpoints[0]?.at_seq ?? 100) + 1,
-          events_merkle_root: "sha256:7f19c8e2a04b",
-          tasks_count: 6,
-          memory_count: 14,
-          artifacts_count: 4,
-          created_at: new Date().toISOString(),
-        };
-        setCheckpoints((prev) => [localCp, ...prev]);
-        setSelectedCheckpointId(localCp.id);
-        setCpLabel("");
-        setCpDesc("");
-        setTtPreview(true);
-        pushToast({ tone: "info", title: `Preview checkpoint "${localCp.label}" created` });
+        setTtDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Time-travel checkpoints are not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -656,7 +565,7 @@ export function RoomHyperionStage({
   const handleCreateBranch = async (e: FormEvent) => {
     e.preventDefault();
     const targetCpId = selectedCheckpointId || checkpoints[0]?.id;
-    if (!targetCpId || !branchName.trim() || ttBusy) return;
+    if (!targetCpId || !branchName.trim() || ttBusy || ttDisabled) return;
     setTtBusy(true);
     try {
       const res = await createRoomBranch(orgId, roomId, targetCpId, {
@@ -669,22 +578,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Opened ${branchMode} branch "${res.branch.name}"` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const localBranch: V10RoomBranch = {
-          id: `rbr_local_${Date.now()}`,
-          parent_room_id: roomId,
-          branch_room_id: `room_spec_${Date.now()}`,
-          checkpoint_id: targetCpId,
-          name: branchName.trim(),
-          branch_mode: branchMode,
-          status: "active",
-          created_at: new Date().toISOString(),
-        };
-        setBranches((prev) => [localBranch, ...prev]);
-        setSelectedBranchRoomId(localBranch.branch_room_id);
-        setBranchDiff({ ...V10_PREVIEW_BRANCH_DIFF, branch: localBranch });
-        setBranchName("");
-        setTtPreview(true);
-        pushToast({ tone: "info", title: `Preview branch "${localBranch.name}" created` });
+        setTtDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Time-travel branching is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -701,7 +599,7 @@ export function RoomHyperionStage({
     const chosenPlanes = (Object.keys(mergePlanes) as V10MergePlane[]).filter(
       (p) => mergePlanes[p],
     );
-    if (!targetBranchId || chosenPlanes.length === 0 || ttBusy) return;
+    if (!targetBranchId || chosenPlanes.length === 0 || ttBusy || ttDisabled) return;
     setTtBusy(true);
     try {
       const res = await mergeRoomBranch(orgId, roomId, targetBranchId, {
@@ -718,11 +616,11 @@ export function RoomHyperionStage({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setMergeReceipt("sha256:9f41c8a0e712preview");
-        setBranches((prev) =>
-          prev.map((b) => (b.branch_room_id === targetBranchId ? { ...b, status: "merged" } : b)),
-        );
-        pushToast({ tone: "info", title: `Preview merge applied (${chosenPlanes.join(", ")})` });
+        setTtDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Branch merging is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -737,7 +635,7 @@ export function RoomHyperionStage({
   // --- Knowledge Graph handlers ---
   const handleCreateKgNode = async (e: FormEvent) => {
     e.preventDefault();
-    if (!newKgTitle.trim() || !newKgContent.trim() || kgBusy) return;
+    if (!newKgTitle.trim() || !newKgContent.trim() || kgBusy || kgDisabled) return;
     setKgBusy(true);
     const normalizedTitleSlug = newKgTitle
       .trim()
@@ -766,20 +664,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Added KG ${res.node.kind}: ${res.node.title}` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const localNode: V10KgNode = {
-          id: `kgn_local_${Date.now()}`,
-          kind: newKgKind,
-          scope_level: newKgScope,
-          key_slug: slug,
-          title: newKgTitle.trim(),
-          content: newKgContent.trim(),
-        };
-        setKgNodes((prev) => [localNode, ...prev]);
-        setNewKgSlug("");
-        setNewKgTitle("");
-        setNewKgContent("");
-        setKgPreview(true);
-        pushToast({ tone: "info", title: `Preview KG node "${localNode.title}" recorded` });
+        setKgDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Knowledge graph is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -792,7 +681,7 @@ export function RoomHyperionStage({
   };
 
   const handleResolveConflict = async (conflict: V10KgConflict, winningNodeId: string) => {
-    if (kgBusy || !winningNodeId.trim()) return;
+    if (kgBusy || kgDisabled || !winningNodeId.trim()) return;
     setKgBusy(true);
     try {
       const res = await resolveKgConflict(orgId, roomId, conflict.id, {
@@ -803,19 +692,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Resolved KG conflict on ${conflict.key_slug}` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setKgConflicts((prev) =>
-          prev.map((c) =>
-            c.id === conflict.id
-              ? {
-                  ...c,
-                  status: "resolved",
-                  winning_node_id: winningNodeId,
-                  rationale: conflictRationale,
-                }
-              : c,
-          ),
-        );
-        pushToast({ tone: "info", title: `Preview conflict "${conflict.key_slug}" resolved` });
+        setKgDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Knowledge graph is not enabled for this workspace",
+        });
       } else {
         pushToast({
           tone: "error",
@@ -829,7 +710,7 @@ export function RoomHyperionStage({
 
   // --- Live Stage handlers ---
   const handleImportFountain = async () => {
-    if (!fountainDraft.trim() || liveBusy) return;
+    if (!fountainDraft.trim() || liveBusy || liveDisabled) return;
     setLiveBusy("fountain");
     try {
       const res = await importFountain(orgId, roomId, {
@@ -840,23 +721,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Imported ${res.cues.length} screenplay cues` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const lines = fountainDraft.split("\n").filter((l) => l.trim().length > 0);
-        setFountain({
-          title: `${roomName} Screenplay`,
-          fountain_text: fountainDraft,
-          cues: [
-            {
-              id: "cue_preview_imported",
-              scene_heading: lines[0] ?? "INT. ROOM - DAY",
-              speaker: lines[1] ?? "OPERATOR",
-              dialogue: lines.slice(2).join(" ") || "Imported Fountain beat preview.",
-              start_ms: 0,
-              end_ms: 4200,
-            },
-          ],
+        setLiveDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Fountain screenplay import is not enabled for this workspace",
         });
-        setLivePreview(true);
-        pushToast({ tone: "info", title: "Parsed Fountain script locally (V10 flag off)" });
       } else {
         pushToast({ tone: "error", title: "Failed to import Fountain script" });
       }
@@ -866,7 +735,7 @@ export function RoomHyperionStage({
   };
 
   const handleExportFountain = async () => {
-    if (liveBusy) return;
+    if (liveBusy || liveDisabled) return;
     setLiveBusy("export");
     try {
       const exported = await exportFountain(orgId, roomId);
@@ -874,8 +743,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: "Exported canonical .fountain screenplay" });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setFountainDraft(fountain.fountain_text);
-        pushToast({ tone: "info", title: "Loaded preview .fountain export" });
+        setLiveDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Fountain screenplay export is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "Could not export .fountain" });
       }
@@ -890,7 +762,7 @@ export function RoomHyperionStage({
   );
 
   const handleCreatePinTask = async () => {
-    if (!selectedPin || liveBusy) return;
+    if (!selectedPin || liveBusy || liveDisabled) return;
     setLiveBusy("pin");
     try {
       const res = await createPinTask(orgId, roomId, selectedPin.id, {
@@ -904,10 +776,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Created task ${res.task_id} from spatial pin` });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        const localId = `tsk_pin_${selectedPin.id}`;
-        setCreatedPinTaskId(localId);
-        setLivePreview(true);
-        pushToast({ tone: "info", title: `Preview spatial pin task ${localId} queued` });
+        setLiveDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Spatial pin tasks are not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "Failed to create task from spatial pin" });
       }
@@ -917,30 +790,15 @@ export function RoomHyperionStage({
   };
 
   const handleRunRubricEval = async () => {
-    if (liveBusy) return;
+    if (liveBusy || liveDisabled) return;
     setLiveBusy("eval");
     try {
-      const acceptedHunks = SAMPLE_LIVE_HUNKS.filter((h) => hunkDecisions[h.id] === "accepted");
-      const candidateHunks = acceptedHunks.length > 0 ? acceptedHunks : SAMPLE_LIVE_HUNKS;
-      const modifiedPaths = Array.from(new Set(candidateHunks.map((h) => h.file)));
-      const content = candidateHunks
-        .map(
-          (h) =>
-            `--- ${h.file}\n${h.header}\n${h.lines
-              .map((l) => `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}${l.text}`)
-              .join("\n")}`,
-        )
-        .join("\n\n");
-      const artifactSummary =
-        acceptedHunks.length > 0
-          ? `Verified ${acceptedHunks.length} accepted diff hunk(s) for #${roomName}`
-          : `Verified live stage for #${roomName}`;
       const res = await runRubricEval(orgId, roomId, {
         target_ref: `room:${roomName}`,
         candidate: {
-          artifact_summary: artifactSummary,
-          content,
-          modified_paths: modifiedPaths,
+          artifact_summary: `Verified live stage for #${roomName}`,
+          content: fountainDraft,
+          modified_paths: [],
         },
       });
       setLastEval(res);
@@ -950,19 +808,11 @@ export function RoomHyperionStage({
       });
     } catch (err) {
       if (isV9FeatureDisabledError(err) || isV10FeatureDisabledError(err)) {
-        setLastEval({
-          id: "eval_preview_live",
-          rubric_name: "Hyperion Release & Lease Safety",
-          score: 96,
-          threshold: 85,
-          passed: true,
-          judge_model: "rubric-judge-v2",
-          target_ref: `room:${roomName}`,
-          evaluated_at: new Date().toISOString(),
-          rationale: "All modified files covered by active leases; zero unpinned MCP calls.",
+        setLiveDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Rubric evaluation is not enabled for this workspace",
         });
-        setLivePreview(true);
-        pushToast({ tone: "info", title: "Preview Rubric Eval passed (96/85)" });
       } else if (err instanceof ApiError && err.status === 409 && err.code === "EVAL_GATE_FAILED") {
         const errDetails = (err as ApiError & { details?: unknown }).details;
         const rawEval =
@@ -1000,7 +850,7 @@ export function RoomHyperionStage({
   };
 
   const handlePublishReplay = async () => {
-    if (liveBusy) return;
+    if (liveBusy || liveDisabled) return;
     setLiveBusy("replay");
     try {
       const res = await publishPublicReplay(orgId, roomId, {
@@ -1010,18 +860,11 @@ export function RoomHyperionStage({
       pushToast({ tone: "success", title: `Published DLP-scrubbed replay /replay/${res.slug}` });
     } catch (err) {
       if (isV9FeatureDisabledError(err) || isV10FeatureDisabledError(err)) {
-        setPublishedReplay({
-          id: "rep_preview_pub",
-          slug: "architecture-preview",
-          title: `#${roomName} Architecture Preview Replay`,
-          subtitle: "DLP-scrubbed verifiable room replay",
-          dlp_scrubbed: true,
-          merkle_root_sha256: "sha256:9f84c2e17b04a703",
-          share_path: "/replay/architecture-preview",
-          status: "published",
+        setLiveDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "Public replays are not enabled for this workspace",
         });
-        setLivePreview(true);
-        pushToast({ tone: "info", title: "Linked Architecture Preview replay (V9 flag off)" });
       } else {
         pushToast({ tone: "error", title: "Could not publish public replay" });
       }
@@ -1031,7 +874,7 @@ export function RoomHyperionStage({
   };
 
   const handleValidateIcu = async () => {
-    if (liveBusy) return;
+    if (liveBusy || liveDisabled) return;
     setLiveBusy("icu");
     try {
       const res = await validateLocalizationIcu(orgId, roomId, {
@@ -1053,8 +896,11 @@ export function RoomHyperionStage({
       });
     } catch (err) {
       if (isV10FeatureDisabledError(err)) {
-        setIcuResult({ valid: true, issues: [], glossary_hits: 3 });
-        pushToast({ tone: "info", title: "Preview ICU validation passed (3 glossary hits)" });
+        setLiveDisabled(true);
+        pushToast({
+          tone: "warning",
+          title: "ICU validation is not enabled for this workspace",
+        });
       } else {
         pushToast({ tone: "error", title: "ICU validation failed" });
       }
@@ -1098,7 +944,9 @@ export function RoomHyperionStage({
   if (mode === "swarm") {
     return (
       <div className="space-y-3" data-testid="v10-stage-swarm">
-        {swarmPreview && <PreviewPill flag="V10_SWARM_ORCHESTRATOR_ENABLED" />}
+        {swarmDisabled && (
+          <DisabledStageBanner message="Swarm orchestration is not enabled for this workspace." />
+        )}
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
@@ -1173,7 +1021,7 @@ export function RoomHyperionStage({
           </div>
           <button
             type="submit"
-            disabled={swarmBusy || !swarmGoal.trim()}
+            disabled={swarmBusy || swarmDisabled || !swarmGoal.trim()}
             data-testid="launch-swarm-btn"
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
           >
@@ -1186,6 +1034,15 @@ export function RoomHyperionStage({
         {swarmLoading && swarms.length === 0 ? (
           <div className="p-3 font-mono text-[11.5px] text-[var(--k-text-muted)]">
             Loading swarms…
+          </div>
+        ) : swarms.length === 0 ? (
+          <div
+            data-testid="swarms-empty"
+            className="rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-3 text-center text-[12px] text-[var(--k-text-muted)]"
+          >
+            {swarmDisabled
+              ? "Swarm orchestration is not enabled for this workspace."
+              : "No swarm runs recorded for this room yet."}
           </div>
         ) : (
           swarms.map((swarm) => {
@@ -1208,7 +1065,7 @@ export function RoomHyperionStage({
                   </div>
                   <button
                     type="button"
-                    disabled={swarmBusy || TERMINAL_SWARM_STAGES.has(swarm.stage)}
+                    disabled={swarmBusy || swarmDisabled || TERMINAL_SWARM_STAGES.has(swarm.stage)}
                     data-testid={`advance-swarm-${swarm.id}`}
                     onClick={() => void handleAdvanceSwarm(swarm)}
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-45"
@@ -1269,7 +1126,7 @@ export function RoomHyperionStage({
                             {!HIDDEN_SUBMIT_BRANCH_STATUSES.has(br.status) && (
                               <button
                                 type="button"
-                                disabled={swarmBusy}
+                                disabled={swarmBusy || swarmDisabled}
                                 onClick={() => void handleSubmitBranch(swarm.id, br.id)}
                                 className="rounded border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--k-text)] hover:border-[var(--k-accent)]"
                               >
@@ -1311,7 +1168,9 @@ export function RoomHyperionStage({
     const selectedPlaneCount = (Object.values(mergePlanes) as boolean[]).filter(Boolean).length;
     return (
       <div className="space-y-3" data-testid="v10-stage-timetravel">
-        {ttPreview && <PreviewPill flag="V10_TIME_TRAVEL_BRANCHING_ENABLED" />}
+        {ttDisabled && (
+          <DisabledStageBanner message="Time-travel branching is not enabled for this workspace." />
+        )}
 
         {/* Create Atomic Checkpoint */}
         <form
@@ -1333,7 +1192,7 @@ export function RoomHyperionStage({
             />
             <button
               type="submit"
-              disabled={ttBusy || !cpLabel.trim()}
+              disabled={ttBusy || ttDisabled || !cpLabel.trim()}
               data-testid="create-checkpoint-btn"
               className="shrink-0 rounded-lg bg-[var(--k-accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
             >
@@ -1355,6 +1214,13 @@ export function RoomHyperionStage({
           <div className="font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
             Checkpoints ({checkpoints.length})
           </div>
+          {checkpoints.length === 0 && (
+            <p className="m-0 rounded-lg border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 px-2.5 py-2 text-center text-[11px] text-[var(--k-text-muted)]">
+              {ttDisabled
+                ? "Time-travel checkpoints are not enabled for this workspace."
+                : "No checkpoints captured for this room yet."}
+            </p>
+          )}
           {checkpoints.map((cp) => (
             <button
               key={cp.id}
@@ -1402,7 +1268,7 @@ export function RoomHyperionStage({
             </select>
             <button
               type="submit"
-              disabled={ttBusy || !branchName.trim() || checkpoints.length === 0}
+              disabled={ttBusy || ttDisabled || !branchName.trim() || checkpoints.length === 0}
               data-testid="open-branch-btn"
               className="rounded-lg border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--k-accent)] hover:bg-[var(--k-accent)] hover:text-[var(--k-accent-fg)] disabled:opacity-50"
             >
@@ -1434,10 +1300,10 @@ export function RoomHyperionStage({
                 {selectedBranchRoomId && onNavigateBranch && (
                   <button
                     type="button"
-                    disabled={ttPreview}
+                    disabled={ttDisabled}
                     data-testid="open-selected-branch-btn"
                     onClick={() => {
-                      if (!ttPreview) onNavigateBranch(selectedBranchRoomId);
+                      if (!ttDisabled) onNavigateBranch(selectedBranchRoomId);
                     }}
                     className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] text-[var(--k-accent)] hover:border-[var(--k-accent)] disabled:opacity-45"
                   >
@@ -1543,7 +1409,12 @@ export function RoomHyperionStage({
 
             <button
               type="button"
-              disabled={ttBusy || selectedBranch?.status !== "active" || selectedPlaneCount === 0}
+              disabled={
+                ttBusy ||
+                ttDisabled ||
+                selectedBranch?.status !== "active" ||
+                selectedPlaneCount === 0
+              }
               data-testid="merge-selected-planes-btn"
               onClick={() => void handleMergePlanes()}
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--k-accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
@@ -1572,7 +1443,9 @@ export function RoomHyperionStage({
     const kgNodeById = new Map(kgNodes.map((n) => [n.id, n]));
     return (
       <div className="space-y-3" data-testid="v10-stage-kg">
-        {kgPreview && <PreviewPill flag="V10_KNOWLEDGE_GRAPH_V2_ENABLED" />}
+        {kgDisabled && (
+          <DisabledStageBanner message="Knowledge graph is not enabled for this workspace." />
+        )}
 
         {/* Filter & Inheritance Controls */}
         <div className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-2.5">
@@ -1645,7 +1518,7 @@ export function RoomHyperionStage({
                   <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
-                      disabled={kgBusy || !existingId}
+                      disabled={kgBusy || kgDisabled || !existingId}
                       data-testid={`resolve-conflict-${c.id}`}
                       onClick={() => void handleResolveConflict(c, existingId)}
                       className="rounded-lg bg-[var(--k-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
@@ -1654,7 +1527,7 @@ export function RoomHyperionStage({
                     </button>
                     <button
                       type="button"
-                      disabled={kgBusy || !challengerId}
+                      disabled={kgBusy || kgDisabled || !challengerId}
                       data-testid={`resolve-conflict-challenger-${c.id}`}
                       onClick={() => void handleResolveConflict(c, challengerId)}
                       className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-50"
@@ -1721,7 +1594,7 @@ export function RoomHyperionStage({
           />
           <button
             type="submit"
-            disabled={kgBusy || !newKgTitle.trim() || !newKgContent.trim()}
+            disabled={kgBusy || kgDisabled || !newKgTitle.trim() || !newKgContent.trim()}
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--k-accent)] hover:bg-[var(--k-accent)] hover:text-[var(--k-accent-fg)] disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -1734,6 +1607,13 @@ export function RoomHyperionStage({
           <div className="font-mono text-[10.5px] text-[var(--k-text-muted)]">
             {kgNodes.length} nodes · {kgEdges.length} edges
           </div>
+          {kgNodes.length === 0 && (
+            <p className="m-0 rounded-xl border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 p-3 text-center text-[11.5px] text-[var(--k-text-muted)]">
+              {kgDisabled
+                ? "Knowledge graph is not enabled for this workspace."
+                : "No knowledge graph nodes recorded for this room yet."}
+            </p>
+          )}
           {kgNodes.map((node) => (
             <div
               key={node.id}
@@ -1766,17 +1646,19 @@ export function RoomHyperionStage({
     );
   }
 
-  // --- Mode 4: Live Stage (Hunk Diff Accept/Reject, 2-Col Fountain + ms Timeline, Spatial Pin -> Task, Rubric Eval, Public Replay) ---
+  // --- Mode 4: Live Stage (Fountain + ms Timeline, Spatial Pin -> Task, Rubric Eval, Public Replay) ---
   return (
     <div className="space-y-3" data-testid="v10-stage-live">
-      {livePreview && <PreviewPill flag="V10_LIVE_DOMAIN_WORKFLOWS_ENABLED" />}
+      {liveDisabled && (
+        <DisabledStageBanner message="Live stage workflows are not enabled for this workspace." />
+      )}
 
       {/* Rubric Eval Gate & Public Replay Toolbar */}
       <div className="rounded-xl border border-[var(--k-border)] bg-[var(--k-bg-elevated)] p-3 space-y-2">
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={liveBusy !== null}
+            disabled={liveBusy !== null || liveDisabled}
             data-testid="run-rubric-eval-btn"
             onClick={() => void handleRunRubricEval()}
             className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--k-accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"
@@ -1786,7 +1668,7 @@ export function RoomHyperionStage({
           </button>
           <button
             type="button"
-            disabled={liveBusy !== null}
+            disabled={liveBusy !== null || liveDisabled}
             data-testid="publish-public-replay-btn"
             onClick={() => void handlePublishReplay()}
             className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-surface)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--k-text)] hover:border-[var(--k-accent)] hover:text-[var(--k-accent)] disabled:opacity-50"
@@ -1835,82 +1717,18 @@ export function RoomHyperionStage({
         )}
       </div>
 
-      {/* Hunk Diff Reviewer (Accept / Reject) */}
+      {/* Hunk Diff Reviewer */}
       <div className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3">
         <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
           <FileCode2 className="h-3.5 w-3.5 text-[var(--k-accent)]" />
           <span>Hunk Diff Review</span>
         </div>
-        {SAMPLE_LIVE_HUNKS.map((hunk) => {
-          const decision = hunkDecisions[hunk.id];
-          return (
-            <div
-              key={hunk.id}
-              className="overflow-hidden rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)]"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2.5 py-1.5">
-                <code
-                  translate="no"
-                  className="notranslate truncate font-mono text-[10.5px] text-[var(--k-text)]"
-                >
-                  {hunk.file}
-                </code>
-                <div className="flex items-center gap-1">
-                  {decision && (
-                    <Badge tone={decision === "accepted" ? "success" : "danger"}>{decision}</Badge>
-                  )}
-                  <button
-                    type="button"
-                    data-testid={`hunk-accept-${hunk.id}`}
-                    onClick={() => setHunkDecisions((prev) => ({ ...prev, [hunk.id]: "accepted" }))}
-                    className="inline-flex items-center gap-0.5 rounded border border-[var(--k-success-border)] bg-[var(--k-success-soft)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--k-success)]"
-                  >
-                    <Check className="h-3 w-3" />
-                    Accept
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`hunk-reject-${hunk.id}`}
-                    onClick={() => setHunkDecisions((prev) => ({ ...prev, [hunk.id]: "rejected" }))}
-                    className="inline-flex items-center gap-0.5 rounded border border-[var(--k-danger-border)] bg-[var(--k-danger-soft)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--k-danger)]"
-                  >
-                    <X className="h-3 w-3" />
-                    Reject
-                  </button>
-                </div>
-              </div>
-              <div
-                translate="no"
-                tabIndex={0}
-                role="region"
-                aria-label={`Diff hunk for ${hunk.file}`}
-                className="notranslate overflow-x-auto p-1.5 font-mono text-[10.5px] leading-relaxed"
-              >
-                {hunk.lines.map((line, i) => (
-                  <div
-                    key={`${hunk.id}-${i}`}
-                    className={`flex gap-2 rounded px-1.5 ${
-                      line.kind === "add"
-                        ? "bg-[var(--k-success-soft)] text-[var(--k-success)]"
-                        : line.kind === "del"
-                          ? "bg-[var(--k-danger-soft)] text-[var(--k-danger)]"
-                          : "text-[var(--k-text-secondary)]"
-                    }`}
-                  >
-                    <span className="w-5 shrink-0 text-right">{line.no}</span>
-                    <span className="w-2.5 shrink-0 font-bold">
-                      {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
-                    </span>
-                    <span className="whitespace-pre">{line.text}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          );
-        })}
+        <p className="m-0 rounded-lg border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 px-2.5 py-3 text-center text-[11px] text-[var(--k-text-muted)]">
+          No diff hunks pending review for this room yet.
+        </p>
       </div>
 
-      {/* 2-Column .fountain Screenplay Preview + ms Timeline */}
+      {/* 2-Column .fountain Screenplay + ms Timeline */}
       <div className="space-y-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-wider text-[var(--k-text-muted)] uppercase">
@@ -1920,17 +1738,17 @@ export function RoomHyperionStage({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={liveBusy !== null}
+              disabled={liveBusy !== null || liveDisabled || !fountainDraft.trim()}
               onClick={() => void handleImportFountain()}
-              className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)]"
+              className="rounded-lg border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] font-medium text-[var(--k-text)] hover:border-[var(--k-accent)] disabled:opacity-50"
             >
               Import .fountain
             </button>
             <button
               type="button"
-              disabled={liveBusy !== null}
+              disabled={liveBusy !== null || liveDisabled}
               onClick={() => void handleExportFountain()}
-              className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent)]"
+              className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-1 font-mono text-[10px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent)] disabled:opacity-50"
             >
               Export
             </button>
@@ -1940,27 +1758,38 @@ export function RoomHyperionStage({
           <textarea
             rows={5}
             aria-label="Fountain screenplay source"
+            disabled={liveDisabled}
+            placeholder="Paste .fountain screenplay text to import…"
             value={fountainDraft}
             onChange={(e) => setFountainDraft(e.target.value)}
-            className="w-full rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)] p-2 font-mono text-[10.5px] leading-relaxed text-[var(--k-text)]"
+            className="w-full rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)] p-2 font-mono text-[10.5px] leading-relaxed text-[var(--k-text)] disabled:opacity-50"
           />
           <div className="space-y-1.5 rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)] p-2">
-            {fountain.cues.map((cue) => (
-              <div
-                key={cue.id}
-                className="rounded-md border border-[var(--k-border-subtle)] bg-[var(--k-surface)] p-1.5"
+            {!fountain || fountain.cues.length === 0 ? (
+              <p
+                data-testid="fountain-cues-empty"
+                className="m-0 py-6 text-center text-[11px] text-[var(--k-text-muted)]"
               >
-                <div className="flex items-center justify-between gap-1 font-mono text-[9.5px] text-[var(--k-accent)]">
-                  <span className="font-semibold">{cue.speaker}</span>
-                  <span>
-                    {formatMsTimestamp(cue.start_ms)} → {formatMsTimestamp(cue.end_ms)}
-                  </span>
+                No screenplay cues imported yet.
+              </p>
+            ) : (
+              fountain.cues.map((cue) => (
+                <div
+                  key={cue.id}
+                  className="rounded-md border border-[var(--k-border-subtle)] bg-[var(--k-surface)] p-1.5"
+                >
+                  <div className="flex items-center justify-between gap-1 font-mono text-[9.5px] text-[var(--k-accent)]">
+                    <span className="font-semibold">{cue.speaker}</span>
+                    <span>
+                      {formatMsTimestamp(cue.start_ms)} → {formatMsTimestamp(cue.end_ms)}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 mb-0 text-[11px] leading-snug text-[var(--k-text-secondary)]">
+                    {cue.dialogue}
+                  </p>
                 </div>
-                <p className="mt-0.5 mb-0 text-[11px] leading-snug text-[var(--k-text-secondary)]">
-                  {cue.dialogue}
-                </p>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       </div>
@@ -1974,9 +1803,9 @@ export function RoomHyperionStage({
           </span>
           <button
             type="button"
-            disabled={liveBusy !== null}
+            disabled={liveBusy !== null || liveDisabled}
             onClick={() => void handleValidateIcu()}
-            className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent)]"
+            className="rounded-lg border border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--k-text-secondary)] hover:border-[var(--k-accent)] disabled:opacity-50"
           >
             Validate ICU
           </button>
@@ -2013,7 +1842,9 @@ export function RoomHyperionStage({
             data-testid="spatial-pins-empty"
             className="m-0 rounded-lg border border-dashed border-[var(--k-border)] bg-[var(--k-bg-elevated)]/50 px-2.5 py-2 text-center text-[11px] text-[var(--k-text-muted)]"
           >
-            No spatial pins synced for this room yet.
+            {liveDisabled
+              ? "Spatial pins are not enabled for this workspace."
+              : "No spatial pins synced for this room yet."}
           </p>
         ) : (
           selectedPin && (
@@ -2028,7 +1859,7 @@ export function RoomHyperionStage({
               </div>
               <button
                 type="button"
-                disabled={liveBusy !== null}
+                disabled={liveBusy !== null || liveDisabled}
                 data-testid="pin-create-task-btn"
                 onClick={() => void handleCreatePinTask()}
                 className="shrink-0 rounded-lg bg-[var(--k-accent)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--k-accent-fg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50"

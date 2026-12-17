@@ -687,7 +687,7 @@ describe("V9-UI-6 Pillar B: Zero-Trust Control Center (Passkeys, ABAC Simulator,
     expect(host.container.text()).toContain("KMR-301");
   });
 
-  it("renders a graceful commercial preview card when backend endpoints return 404 FEATURE_DISABLED", async () => {
+  it("renders an honest disabled state without preview data or internal flag names on 404 FEATURE_DISABLED", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -710,9 +710,12 @@ describe("V9-UI-6 Pillar B: Zero-Trust Control Center (Passkeys, ABAC Simulator,
     });
     await flushUi();
 
-    expect(host.container.text()).toContain("Feature Flag Preview");
-    expect(host.container.text()).toContain("Preview (not enabled for this workspace)");
-    expect(host.container.text()).toContain("V9_WEBAUTHN_STEPUP_ENABLED");
+    const text = host.container.text();
+    expect(text).toContain("Not enabled for this workspace");
+    expect(text).not.toContain("Feature Flag Preview");
+    expect(text).not.toContain("V9_WEBAUTHN_STEPUP_ENABLED");
+    expect(text).not.toContain("Platform Touch ID");
+    expect(text).not.toContain("404 FEATURE_DISABLED");
   });
 
   it("maps COSE WebAuthn algorithms, parses snake_case N3 register options, and surfaces non-404 errors without preview data", async () => {
@@ -768,24 +771,89 @@ describe("V9-UI-6 Pillar B: Zero-Trust Control Center (Passkeys, ABAC Simulator,
   });
 });
 
+const SAMPLE_BACKEND_REPLAY = {
+  slug: "pkce-hardening-live",
+  title: "Multi-Agent OAuth PKCE Hardening",
+  subtitle: "DLP-scrubbed replay verified from room ledger.",
+  pack_id: "dev-release-pack",
+  pack_name: "Software Release Control Pack",
+  dlp_scrubbed: true,
+  merkle_root_sha256: "sha256:9f84c2e17b04a703",
+  verified_at: "2026-12-16T05:00:00.000Z",
+  steps: [
+    {
+      seq: 101,
+      event_id: "rep_evt_101",
+      kind: "agent",
+      actor_name: "Claude Code",
+      actor_role: "Coding Lead",
+      timestamp: "00:04",
+      summary: "Acquired atomic path lease on OAuth redirect validator",
+      body: "Claimed exclusive write lease before inspecting redirect checks.",
+      sha256: "sha256:41a9c0e2",
+    },
+    {
+      seq: 102,
+      event_id: "rep_evt_102",
+      kind: "diff",
+      actor_name: "Claude Code",
+      actor_role: "Coding Lead",
+      timestamp: "00:18",
+      summary: "Synthesized strict URL hostname check patch",
+      body: "Replaced prefix match with parsed URL host equality.",
+      sha256: "sha256:7b21f8d0",
+      diff: [
+        "--- a/apps/api/src/oauth-route.ts",
+        "+++ b/apps/api/src/oauth-route.ts",
+        "@@ -84,1 +84,2 @@ export function validateRedirect(uri: string) {",
+        "-  return uri.startsWith('http://127.0.0.1');",
+        "+  return new URL(uri).hostname === '127.0.0.1';",
+      ].join("\n"),
+    },
+    {
+      seq: 103,
+      event_id: "rep_evt_103",
+      kind: "agent",
+      actor_name: "Codex Builder",
+      actor_role: "Builder",
+      timestamp: "00:36",
+      summary: "Ran test assertions in worktree",
+      body: "Recorded verification receipt.",
+      sha256: "sha256:c04e91b5",
+    },
+    {
+      seq: 104,
+      event_id: "rep_evt_104",
+      kind: "approval",
+      actor_name: "Gemini Reviewer",
+      actor_role: "Reviewer",
+      timestamp: "00:52",
+      summary: "Approved merge gate",
+      body: "Human operator signed approval.",
+      sha256: "sha256:9f84c2e1",
+      approval_status: "approved",
+    },
+  ],
+};
+
 describe("V9-UI-6 Pillar C: Public Room Replay & 1-Click Fork Pack", () => {
-  it("loads architecture-preview cleanly, filters timeline steps, and executes 1-Click Fork Pack to Workspace", async () => {
+  it("loads a backend replay payload cleanly, filters timeline steps, and executes 1-Click Fork Pack to Workspace", async () => {
     const forkCalls: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const u = new URL(String(input));
-        if (u.pathname.endsWith("/v1/public/replays/architecture-preview")) {
-          return makeJsonResponse({ error: { code: "FEATURE_DISABLED" } }, 404);
+        if (u.pathname.endsWith("/v1/public/replays/pkce-hardening-live")) {
+          return makeJsonResponse(SAMPLE_BACKEND_REPLAY);
         }
-        if (u.pathname.endsWith("/replays/architecture-preview/fork") && init?.method === "POST") {
+        if (u.pathname.endsWith("/replays/pkce-hardening-live/fork") && init?.method === "POST") {
           forkCalls.push(u.pathname);
           return makeJsonResponse({
             ok: true,
             room_id: "room_forked_99",
             room_name: "fork-pkce-release",
             pack_id: "dev-release-pack",
-            forked_from_slug: "architecture-preview",
+            forked_from_slug: "pkce-hardening-live",
           });
         }
         return makeJsonResponse({}, 404);
@@ -797,7 +865,7 @@ describe("V9-UI-6 Pillar C: Public Room Replay & 1-Click Fork Pack", () => {
         <ThemeProvider>
           <I18nProvider>
             <ToastProvider>
-              <MemoryRouter initialEntries={["/replay/architecture-preview"]}>
+              <MemoryRouter initialEntries={["/replay/pkce-hardening-live"]}>
                 <Routes>
                   <Route path="/replay/:slug" element={<RoomReplayPage />} />
                 </Routes>
@@ -809,7 +877,7 @@ describe("V9-UI-6 Pillar C: Public Room Replay & 1-Click Fork Pack", () => {
     });
     await flushUi();
 
-    expect(host.container.text()).toContain("Interactive Architecture Preview");
+    expect(host.container.text()).toContain("Multi-Agent OAuth PKCE Hardening");
     expect(host.container.text()).toContain("DLP Scrubbed & SHA-256 Verified");
     expect(host.container.text()).toContain("1-Click Fork Pack to Workspace");
 
@@ -832,7 +900,7 @@ describe("V9-UI-6 Pillar C: Public Room Replay & 1-Click Fork Pack", () => {
     expect(host.container.text()).toContain("#fork-pkce-release");
   });
 
-  it("renders honest not-found state for unknown public replay slugs without fabricating data", async () => {
+  it("renders honest unavailable state for unknown public replay slugs without fabricating data", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => makeJsonResponse({ error: { code: "NOT_FOUND" } }, 404)),
@@ -855,14 +923,15 @@ describe("V9-UI-6 Pillar C: Public Room Replay & 1-Click Fork Pack", () => {
     });
     await flushUi();
 
-    expect(host.container.text()).toContain("Replay not found or private");
+    expect(host.container.text()).toContain("This replay is not available yet");
+    expect(host.container.text()).toContain("Back to Kumiro");
     expect(host.container.text()).not.toContain("validateRedirect");
   });
 
   it("uses inputValue helper to update replay scrubber cleanly", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => makeJsonResponse({ error: { code: "FEATURE_DISABLED" } }, 404)),
+      vi.fn(async () => makeJsonResponse(SAMPLE_BACKEND_REPLAY)),
     );
 
     await act(async () => {
@@ -870,7 +939,7 @@ describe("V9-UI-6 Pillar C: Public Room Replay & 1-Click Fork Pack", () => {
         <ThemeProvider>
           <I18nProvider>
             <ToastProvider>
-              <MemoryRouter initialEntries={["/replay/architecture-preview"]}>
+              <MemoryRouter initialEntries={["/replay/pkce-hardening-live"]}>
                 <Routes>
                   <Route path="/replay/:slug" element={<RoomReplayPage />} />
                 </Routes>

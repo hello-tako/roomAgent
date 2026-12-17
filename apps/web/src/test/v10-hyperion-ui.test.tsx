@@ -1552,16 +1552,14 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     );
     expect("disabled" in mergeBtn.attributes).toBe(true);
 
-    // Time-Travel preview disables Open
+    // Time-Travel disabled renders honest unavailable state with no preview branch open button
     ttDisabled = true;
     await renderStage("timetravel", "tt-prev");
     await flushUi(8);
-    const openBtn = findNode(
-      host.container,
-      (n) => n.attributes["data-testid"] === "open-selected-branch-btn",
-      "open branch btn",
-    );
-    expect("disabled" in openBtn.attributes).toBe(true);
+    expect(
+      host.container.all().find((n) => n.attributes["data-testid"] === "open-selected-branch-btn"),
+    ).toBeUndefined();
+    expect(host.container.text().toLowerCase()).toContain("not enabled for this workspace");
 
     // KG checks
     await renderStage("kg");
@@ -1949,7 +1947,8 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
       </MemoryRouter>,
     );
     await flushUi(8);
-    expect(host.container.text()).toContain("Preview (not enabled for this workspace)");
+    expect(host.container.text()).toContain("Not enabled for this workspace");
+    expect(host.container.text()).not.toContain("Preview (not enabled for this workspace)");
     expect(host.container.text()).not.toContain("404 FEATURE_DISABLED");
 
     // 3. V9ControlCenterPage lazy loading, ABAC, FinOps null KMS dates, OTel empty rooms & /traces lookup
@@ -2081,7 +2080,8 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     expect(v9Calls.some((c) => c.includes("/policies"))).toBe(false);
     expect(v9Calls.some((c) => c.includes("/finops/summary"))).toBe(false);
     expect(v9Calls.some((c) => c.includes("/traces"))).toBe(false);
-    expect(host.container.text()).toContain("Preview (not enabled for this workspace)");
+    expect(host.container.text()).toContain("Not enabled for this workspace");
+    expect(host.container.text()).not.toContain("Preview (not enabled for this workspace)");
     expect(host.container.text()).not.toContain("404 FEATURE_DISABLED");
 
     // ABAC tab
@@ -2171,7 +2171,7 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     expect(v9Calls.some((c) => c.includes("trc_v9_preview_01"))).toBe(false);
     expect(host.container.text()).toContain("gen_ai.latest.span");
 
-    // Updated flag names on FinOps & OTel preview banners
+    // FinOps & OTel disabled states render honest copy without leaking internal flag names
     finopsDisabled = true;
     otelDisabled = true;
     await clickNode(
@@ -2179,9 +2179,8 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
       findNode(host.container, (n) => n.tagName === "button" && n.text() === "Refresh", "refresh"),
     );
     await flushUi(8);
-    expect(host.container.text()).toContain(
-      "V9_OTEL_EVAL_GATE_ENABLED / V9_ECOSYSTEM_2WAY_ENABLED",
-    );
+    expect(host.container.text()).toContain("Not enabled for this workspace");
+    expect(host.container.text()).not.toContain("V9_OTEL_EVAL_GATE_ENABLED");
     await clickNode(
       host.container,
       findNode(
@@ -2199,7 +2198,8 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
       ),
     );
     await flushUi(8);
-    expect(host.container.text()).toContain("V9_FINOPS_ROUTER_KMS_V2_ENABLED");
+    expect(host.container.text()).toContain("Not enabled for this workspace");
+    expect(host.container.text()).not.toContain("V9_FINOPS_ROUTER_KMS_V2_ENABLED");
 
     // Empty rooms -> "Create a room first" and no /rooms/room_default
     roomsList = [];
