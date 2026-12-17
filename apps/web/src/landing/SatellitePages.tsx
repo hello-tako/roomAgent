@@ -826,18 +826,20 @@ export function PricingPage() {
   const teamPlan = PLANS.team;
   const fmtCount = (n: number) => n.toLocaleString("en-US");
 
-  usePageMeta(
-    "Pricing",
-    `Simple, transparent pricing for Kumiro. ${freePlan.name} (${formatUsd(freePlan.monthlyPriceUsd)}), ${proPlan.name} (${formatUsd(PRICING_NUMBERS.proMonthlyUsd)}/mo or ${formatUsd(PRICING_NUMBERS.proYearlyUsd)}/yr), and ${teamPlan.name} (${formatUsd(PRICING_NUMBERS.teamMonthlyUsd)}/seat/mo or ${formatUsd(PRICING_NUMBERS.teamYearlyUsd)}/seat/yr, min ${teamPlan.minSeats} seats) with a ${PRICING_NUMBERS.trialDays}-day trial and 100% ${PRICING_NUMBERS.refundDays}-day refund.`,
-  );
-
   const go = (to: string) => navigateWithTransition(navigate, to);
 
   const copy =
     locale === "vi"
       ? {
+          heroSubtitle: `Gói dành cho cả trợ lý cá nhân và agent lập trình. Mọi gói trả phí đều có ${PRICING_NUMBERS.trialDays} ngày dùng thử miễn phí và hoàn tiền 100% trong ${PRICING_NUMBERS.refundDays} ngày qua Dodo Payments.`,
+          planDesc: {
+            free: "Dành cho cá nhân trải nghiệm phòng đầu tiên với trợ lý cá nhân hoặc agent lập trình.",
+            pro: "Dành cho người dùng chạy nhiều trợ lý cá nhân và agent lập trình mỗi ngày.",
+            team: "Dành cho đội ngũ cần phân quyền, phê duyệt và nhật ký kiểm toán.",
+          },
+          trialNote: `Dùng thử ${PRICING_NUMBERS.trialDays} ngày | Hủy bất cứ lúc nào`,
           noCard: "Không cần thẻ tín dụng",
-          recommended: "Đề xuất",
+          recommended: "Phổ biến",
           governance: "Quản trị",
           included: "Có sẵn",
           notIncluded: "Không bao gồm",
@@ -879,9 +881,9 @@ export function PricingPage() {
             trialRefund: `Dùng thử ${PRICING_NUMBERS.trialDays} ngày & hoàn tiền 100% trong ${PRICING_NUMBERS.refundDays} ngày`,
           },
           trust: {
-            byokTitle: "BYOK · Không cộng thêm phí token",
+            byokTitle: "BYOK | Không cộng thêm phí token",
             byokBody:
-              "Kết nối trực tiếp tài khoản Claude Code, Codex, Gemini CLI và Cursor của bạn qua MCP.",
+              "Kết nối trực tiếp trợ lý cá nhân (Meta Muse, Manus Cue, Hark, Grok Bot) và agent lập trình (Claude Code, Codex, Gemini CLI, Cursor) của bạn.",
             trialTitle: `Dùng thử ${PRICING_NUMBERS.trialDays} ngày miễn phí`,
             trialBody:
               "Đánh giá cơ chế quản trị phòng Pro và Team trên quy trình thực tế trước kỳ thanh toán đầu tiên.",
@@ -930,6 +932,13 @@ export function PricingPage() {
         }
       : locale === "ja"
         ? {
+            heroSubtitle: `パーソナルアシスタントにもコーディングエージェントにも対応。すべての有料プランに${PRICING_NUMBERS.trialDays}日間無料トライアルとDodo Payments経由の${PRICING_NUMBERS.refundDays}日間100%返金保証が付きます。`,
+            planDesc: {
+              free: "パーソナルAIやコーディングエージェントで最初のルームを試す方向け。",
+              pro: "複数のアシスタントや開発エージェントを毎日活用する方向け。",
+              team: "権限制御・承認フロー・長期監査が必要なチーム向け。",
+            },
+            trialNote: `${PRICING_NUMBERS.trialDays}日間無料トライアル | いつでも解約可能`,
             noCard: "クレジットカード不要",
             recommended: "おすすめ",
             governance: "ガバナンス",
@@ -973,9 +982,9 @@ export function PricingPage() {
               trialRefund: `${PRICING_NUMBERS.trialDays}日間トライアル & ${PRICING_NUMBERS.refundDays}日間100%返金保証`,
             },
             trust: {
-              byokTitle: "BYOK · トークン上乗せなし",
+              byokTitle: "BYOK | トークン上乗せなし",
               byokBody:
-                "お手持ちのClaude Code、Codex、Gemini CLI、CursorアカウントをMCP経由で直接接続できます。",
+                "パーソナルアシスタント（Meta Muse、Manus Cue、Hark、Grok Bot）やコーディングエージェント（Claude Code、Codex、Gemini CLI、Cursor）を直接接続できます。",
               trialTitle: `${PRICING_NUMBERS.trialDays}日間無料トライアル`,
               trialBody:
                 "初回課金前に実際のワークフローでPro・Teamのルームガバナンスを評価できます。",
@@ -1025,6 +1034,13 @@ export function PricingPage() {
             } satisfies ContactSalesCopy,
           }
         : {
+            heroSubtitle: `Plans for personal assistants and coding agents alike. Every paid plan includes a ${PRICING_NUMBERS.trialDays}-day free trial and a 100% ${PRICING_NUMBERS.refundDays}-day refund guarantee via Dodo Payments.`,
+            planDesc: {
+              free: "For individuals setting up their first room with personal assistants or coding agents.",
+              pro: "For power users running multiple personal assistants and coding agents every day.",
+              team: "For teams requiring shared roles, approvals, and governance across every room.",
+            },
+            trialNote: `${PRICING_NUMBERS.trialDays}-day free trial | Cancel anytime`,
             noCard: "No credit card required",
             recommended: "Recommended",
             governance: "Governance",
@@ -1068,9 +1084,9 @@ export function PricingPage() {
               trialRefund: `${PRICING_NUMBERS.trialDays}-day trial & 100% ${PRICING_NUMBERS.refundDays}-day refund`,
             },
             trust: {
-              byokTitle: "BYOK · Zero token markup",
+              byokTitle: "BYOK | Zero token markup",
               byokBody:
-                "Connect your own Claude Code, Codex, Gemini CLI, and Cursor accounts directly over MCP.",
+                "Connect your personal assistants (Meta Muse, Manus Cue, Hark, Grok Bot) and coding agents (Claude Code, Codex, Gemini CLI, Cursor) directly.",
               trialTitle: `${PRICING_NUMBERS.trialDays}-day free trial`,
               trialBody:
                 "Evaluate Pro and Team room governance across real workflows before your first billing cycle.",
@@ -1297,7 +1313,7 @@ export function PricingPage() {
       key: "free",
       Icon: ConvergenceRoomIcon,
       name: t.pricing.plans.free.name,
-      desc: t.pricing.plans.free.desc,
+      desc: copy.planDesc.free,
       price: formatUsd(yearly ? freePlan.yearlyPriceUsd : freePlan.monthlyPriceUsd),
       unit: t.pricing.perMonth,
       billingNote: copy.noCard,
@@ -1311,10 +1327,10 @@ export function PricingPage() {
       key: "pro",
       Icon: OrchestratorNodeIcon,
       name: t.pricing.plans.pro.name,
-      desc: t.pricing.plans.pro.desc,
+      desc: copy.planDesc.pro,
       price: formatUsd(yearly ? PRICING_NUMBERS.proYearlyUsd : PRICING_NUMBERS.proMonthlyUsd),
       unit: yearly ? t.pricing.perYear : t.pricing.perMonth,
-      billingNote: t.pricing.trialNote,
+      billingNote: copy.trialNote,
       cta: signupOpen ? t.pricing.startTrial : t.nav.signIn,
       href: pricingAuthHref(yearly ? "pro_yearly" : "pro_monthly"),
       features: t.pricing.plans.pro.features,
@@ -1325,10 +1341,10 @@ export function PricingPage() {
       key: "team",
       Icon: ZeroTrustHitlIcon,
       name: t.pricing.plans.team.name,
-      desc: t.pricing.plans.team.desc,
+      desc: copy.planDesc.team,
       price: formatUsd(yearly ? PRICING_NUMBERS.teamYearlyUsd : PRICING_NUMBERS.teamMonthlyUsd),
       unit: yearly ? t.pricing.perSeatYear : t.pricing.perSeatMonth,
-      billingNote: `${t.pricing.trialNote} · ${copy.minSeatsShort(teamPlan.minSeats)}`,
+      billingNote: `${copy.trialNote} | ${copy.minSeatsShort(teamPlan.minSeats)}`,
       cta: signupOpen ? t.pricing.startTrial : t.nav.signIn,
       href: pricingAuthHref(yearly ? "team_yearly" : "team_monthly"),
       features: t.pricing.plans.team.features,
@@ -1364,27 +1380,33 @@ export function PricingPage() {
 
   return (
     <div className="overflow-x-clip">
-      {/* Optical Grid Header Band */}
-      <section className="k-optical-band">
-        <div className="mx-auto max-w-[1200px] px-4 py-14 text-center sm:px-6 lg:py-20">
-          <Badge tone="accent">
-            <ConvergenceRoomIcon size={14} />
+      {/* Compact Optical Grid Header Band */}
+      <section data-testid="pricing-hero" className="k-optical-band">
+        <div className="mx-auto max-w-[1200px] px-4 pt-6 pb-5 text-center sm:px-6 lg:pt-8 lg:pb-6">
+          <div className="k-eyebrow-row justify-center">
+            <ConvergenceRoomIcon size={13} />
             <span>{t.pricing.eyebrow}</span>
-          </Badge>
-          <h1 className="mx-auto mt-5 max-w-3xl text-[36px] leading-[1.08] font-semibold tracking-[-0.04em] text-[var(--k-text)] sm:text-[52px]">
+          </div>
+          <h1
+            lang={locale}
+            data-testid="pricing-hero-heading"
+            className={`mx-auto mt-2 max-w-3xl text-[28px] leading-[1.12] font-semibold tracking-[-0.03em] text-[var(--k-text)] sm:text-[36px] ${
+              locale === "ja" ? "k-ja-phrase [word-break:auto-phrase]" : ""
+            }`}
+          >
             {t.pricing.title}
           </h1>
-          <p className="mx-auto mt-4 max-w-2xl text-[15.5px] leading-relaxed text-[var(--k-text-secondary)] sm:text-[17px]">
-            {t.pricing.subtitle}
+          <p className="mx-auto mt-2 max-w-2xl text-[14px] leading-snug text-[var(--k-text-secondary)] sm:text-[15px]">
+            {copy.heroSubtitle}
           </p>
 
           {/* Monthly / Yearly Segmented Pill */}
-          <div className="mt-8 inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1.5 shadow-[var(--k-shadow-xs)]">
+          <div className="mt-4 inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-[var(--k-border-strong)] bg-[var(--k-surface)] p-1 shadow-[var(--k-shadow-xs)]">
             <button
               type="button"
               aria-pressed={!yearly}
               onClick={() => setYearly(false)}
-              className={`min-h-[44px] rounded-full px-4 py-2 text-[13.5px] font-medium transition-colors sm:px-5 ${
+              className={`k-btn-compact min-h-[36px] rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors sm:px-5 ${
                 !yearly
                   ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
                   : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
@@ -1396,7 +1418,7 @@ export function PricingPage() {
               type="button"
               aria-pressed={yearly}
               onClick={() => setYearly(true)}
-              className={`inline-flex min-h-[44px] items-center gap-2 rounded-full px-4 py-2 text-[13.5px] font-medium transition-colors sm:px-5 ${
+              className={`k-btn-compact inline-flex min-h-[36px] items-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors sm:px-5 ${
                 yearly
                   ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow-xs)]"
                   : "text-[var(--k-text-secondary)] hover:text-[var(--k-text)]"
@@ -1404,7 +1426,7 @@ export function PricingPage() {
             >
               <span>{t.pricing.yearly}</span>
               <span
-                className={`rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
+                className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
                   yearly
                     ? "bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)]"
                     : "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
@@ -1417,69 +1439,71 @@ export function PricingPage() {
         </div>
       </section>
 
-      <div className="mx-auto max-w-[1200px] px-4 py-12 sm:px-6 lg:py-16">
+      <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6 lg:py-8">
         {/* 3 Specular Pricing Cards */}
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3 lg:items-stretch">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3 lg:items-stretch">
           {cards.map((card) => {
             const PlanIcon = card.Icon;
             return (
               <div
                 key={card.key}
                 data-testid={`pricing-card-${card.key}`}
-                className={`flex min-w-0 flex-col rounded-[22px] p-7 ${
+                className={`flex min-w-0 flex-col rounded-[20px] p-5 ${
                   card.featured ? "k-specular-featured" : "k-specular-card"
                 }`}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <span
-                    className={`inline-flex h-11 w-11 items-center justify-center rounded-xl border ${
-                      card.featured
-                        ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
-                        : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
-                    }`}
-                  >
-                    <PlanIcon size={20} />
-                  </span>
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                        card.featured
+                          ? "border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
+                          : "border-[var(--k-border)] bg-[var(--k-bg-elevated)] text-[var(--k-text-secondary)]"
+                      }`}
+                    >
+                      <PlanIcon size={17} />
+                    </span>
+                    <h2 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
+                      {card.name}
+                    </h2>
+                  </div>
                   {card.badge && (
                     <Badge tone={card.featured ? "accent" : "violet"}>{card.badge}</Badge>
                   )}
                 </div>
 
-                <h2 className="mt-5 text-[21px] font-semibold tracking-[-0.02em] text-[var(--k-text)]">
-                  {card.name}
-                </h2>
-                <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--k-text-muted)]">
+                <p className="mt-2 text-[13px] leading-snug text-[var(--k-text-muted)]">
                   {card.desc}
                 </p>
 
-                <div className="mt-6 border-y border-[var(--k-border-subtle)] py-5">
+                <div className="mt-4 border-y border-[var(--k-border-subtle)] py-3.5">
                   <div className="flex items-baseline gap-1.5">
-                    <span className="font-mono text-[44px] leading-none font-semibold tracking-[-0.04em] text-[var(--k-text)] tabular-nums">
+                    <span className="font-mono text-[38px] leading-none font-semibold tracking-[-0.04em] text-[var(--k-text)] tabular-nums">
                       {card.price}
                     </span>
-                    <span className="text-[13px] font-medium text-[var(--k-text-muted)]">
+                    <span className="text-[12.5px] font-medium text-[var(--k-text-muted)]">
                       {card.unit}
                     </span>
                   </div>
-                  <div className="mt-2 font-mono text-[11.5px] text-[var(--k-text-muted)]">
+                  <div className="mt-1.5 font-mono text-[11px] text-[var(--k-text-muted)]">
                     {card.billingNote}
                   </div>
                 </div>
 
-                <ul className="mt-6 flex-1 space-y-3 text-[13.5px] text-[var(--k-text-secondary)]">
+                <ul className="mt-4 flex-1 space-y-2 text-[13px] text-[var(--k-text-secondary)]">
                   {card.features.map((f) => (
-                    <li key={f} className="flex items-start gap-2.5">
+                    <li key={f} className="flex items-start gap-2">
                       <span
                         aria-hidden="true"
-                        className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
+                        className={`mt-0.5 inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full ${
                           card.featured
                             ? "bg-[var(--k-accent-soft)] text-[var(--k-accent)]"
                             : "bg-[var(--k-bg-elevated)] text-[var(--k-accent)]"
                         }`}
                       >
-                        <Check className="h-3.5 w-3.5" />
+                        <Check className="h-3 w-3" />
                       </span>
-                      <span className="min-w-0 leading-relaxed">{f}</span>
+                      <span className="min-w-0 leading-snug">{f.replaceAll(" · ", " | ")}</span>
                     </li>
                   ))}
                 </ul>
@@ -1487,7 +1511,7 @@ export function PricingPage() {
                 <button
                   type="button"
                   onClick={() => go(card.href)}
-                  className={`mt-8 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-[14px] font-semibold transition-colors ${
+                  className={`mt-5 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13.5px] font-semibold transition-colors ${
                     card.featured
                       ? "bg-[var(--k-accent)] text-[var(--k-accent-fg)] shadow-[var(--k-shadow)] hover:bg-[var(--k-accent-hover)]"
                       : "border border-[var(--k-border-strong)] bg-[var(--k-bg-elevated)] text-[var(--k-text)] hover:border-[var(--k-accent)] hover:bg-[var(--k-surface)]"

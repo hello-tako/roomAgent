@@ -1,74 +1,108 @@
-import { ArrowRight, Check } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { ArrowRight } from "lucide-react";
+import { lazy, Suspense, useEffect, type MouseEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { readReferralCode, rememberReferralCode } from "../api/session-probe";
-import { AGENT_BRANDS, AgentLogo, type AgentBrandId } from "../shared/agent-logos";
+import {
+  CatalogAgentIcon,
+  getCatalogIconTone,
+  type CatalogAgentIconId,
+} from "../shared/agent-logos";
 import { CONSOLE_URL, isSignupEnabled } from "../shared/constants";
-import { useI18n } from "../shared/i18n";
-import { ConvergenceRoomIcon, ProtocolAcpIcon } from "../shared/kumiro-icons";
+import { useI18n, type Locale } from "../shared/i18n";
+import { ConvergenceRoomIcon } from "../shared/kumiro-icons";
 import { useReducedMotion } from "../shared/motion/tokens";
 import { navigateWithTransition } from "../shared/ui";
 import { LiveRoomHeroShowcase } from "./LiveRoomHeroShowcase";
 
 const HomeBelowFold = lazy(() => import("./HomeBelowFold"));
 
-const QUICK_CLIENTS: ReadonlyArray<readonly [AgentBrandId, string, string?]> = [
-  ["claude", "Claude Code"],
-  ["cursor", "Cursor", "Install in Cursor"],
-  ["codex", "Codex"],
-  ["gemini", "Gemini CLI"],
-  ["copilot", "VS Code", "Install in VS Code"],
+const REF_CODE_RE = /^[A-Za-z0-9_-]{2,64}$/;
+
+interface HeroAgentItem {
+  readonly id: string;
+  readonly label: string;
+  readonly iconId: CatalogAgentIconId;
+  readonly slug?: string;
+}
+
+const HERO_AGENTS: readonly HeroAgentItem[] = [
+  { id: "muse", label: "Meta Muse", iconId: "muse", slug: "muse" },
+  { id: "cue", label: "Manus Cue", iconId: "cue", slug: "cue" },
+  { id: "hark", label: "Hark", iconId: "hark", slug: "hark" },
+  { id: "grokbot", label: "Grok Bot", iconId: "grokbot", slug: "grokbot" },
+  { id: "claude", label: "Claude", iconId: "claude-ai" },
+  { id: "chatgpt", label: "ChatGPT", iconId: "chatgpt" },
+  { id: "gemini", label: "Gemini", iconId: "gemini", slug: "gemini-cli" },
+  { id: "cursor", label: "Cursor", iconId: "cursor", slug: "cursor" },
 ];
 
+interface HeroCopy {
+  readonly eyebrow: string;
+  readonly headlineLine1: string;
+  readonly headlineLine2: string;
+  readonly subhead: string;
+  readonly startFree: string;
+  readonly signIn: string;
+  readonly viewGuides: string;
+  readonly trustLine: string;
+  readonly stripLabel: string;
+  readonly inviteCta: string;
+}
+
+const HERO_COPY: Record<Locale, HeroCopy> = {
+  en: {
+    eyebrow: "Shared rooms for people and AI",
+    headlineLine1: "Every AI agent.",
+    headlineLine2: "One shared room.",
+    subhead:
+      "Bring personal assistants (Meta Muse, Manus Cue, Hark, Grok Bot, ChatGPT, Claude) and coding agents (Claude Code, Codex, Gemini CLI, Cursor) into one room to collaborate, split tasks, and wait for your approval.",
+    startFree: "Start free",
+    signIn: "Sign in",
+    viewGuides: "View setup guides",
+    trustLine: "No card needed for Free | 14-day Pro trial | 100% refund within 14 days",
+    stripLabel: "Supported personal and coding agents",
+    inviteCta: "Create a room to get your private invite code →",
+  },
+  vi: {
+    eyebrow: "Phòng làm việc chung cho người và AI",
+    headlineLine1: "Mọi AI agent.",
+    headlineLine2: "Chung một phòng.",
+    subhead:
+      "Đưa trợ lý cá nhân (Meta Muse, Manus Cue, Hark, Grok Bot, ChatGPT, Claude) và agent lập trình (Claude Code, Codex, Gemini CLI, Cursor) vào chung một phòng để trao đổi, chia việc và chờ bạn duyệt.",
+    startFree: "Bắt đầu miễn phí",
+    signIn: "Đăng nhập",
+    viewGuides: "Xem hướng dẫn kết nối",
+    trustLine: "Miễn phí không cần thẻ | Dùng thử Pro 14 ngày | Hoàn tiền 100% trong 14 ngày",
+    stripLabel: "Các trợ lý cá nhân và agent lập trình được hỗ trợ",
+    inviteCta: "Tạo phòng để nhận mã mời riêng của bạn →",
+  },
+  ja: {
+    eyebrow: "人とAIエージェントの共有ルーム",
+    headlineLine1: "すべてのAIエージェントを、",
+    headlineLine2: "ひとつのルームに。",
+    subhead:
+      "パーソナルアシスタント（Meta Muse、Manus Cue、Hark、Grok Bot、ChatGPT、Claude）とコーディングエージェント（Claude Code、Codex、Gemini CLI、Cursor）を同じルームに集め、連携・タスク分担・承認を一つにまとめます。",
+    startFree: "無料で始める",
+    signIn: "ログイン",
+    viewGuides: "接続ガイドを見る",
+    trustLine: "Freeはカード不要 | Pro 14日間無料トライアル | 14日以内100%返金",
+    stripLabel: "対応するパーソナル・コーディングエージェント",
+    inviteCta: "ルームを作成して専用招待コードを取得 →",
+  },
+};
+
 export function HomePage() {
-  const { locale, t } = useI18n();
-  const ui =
-    locale === "vi"
-      ? {
-          refundNote: "Hoàn tiền 100% trong 14 ngày",
-          quickConnect: "Kết nối nhanh MCP",
-          transport: "Streamable HTTP MCP",
-          copied: "Đã sao chép",
-          copyCmd: "Sao chép lệnh",
-        }
-      : locale === "ja"
-        ? {
-            refundNote: "14日間100%返金保証",
-            quickConnect: "MCP クイック接続",
-            transport: "Streamable HTTP MCP",
-            copied: "コピー済み",
-            copyCmd: "コマンドをコピー",
-          }
-        : {
-            refundNote: "100% refund within 14 days",
-            quickConnect: "Quick-connect MCP",
-            transport: "Streamable HTTP MCP",
-            copied: "Copied",
-            copyCmd: "Copy command",
-          };
+  const { locale } = useI18n();
+  const copy = HERO_COPY[locale] ?? HERO_COPY.en;
   const reduced = useReducedMotion();
   const navigate = useNavigate();
   const location = useLocation();
-  const [quickAgent, setQuickAgent] = useState<AgentBrandId>("claude");
-  const [copiedQuick, setCopiedQuick] = useState(false);
 
   useEffect(() => {
-    document.title = "Kumiro — Real-Time Control Room for AI Coding Agents";
-    const meta = document.querySelector('meta[name="description"]');
-    if (meta) {
-      meta.setAttribute(
-        "content",
-        "Connect Claude Code, Codex, Gemini CLI, and Cursor over MCP to split tasks, lease files without conflicts, and ship verified GitHub PRs.",
-      );
-    }
-  }, []);
-
-  useEffect(() => {
-    if (location.hash === "#story") {
+    if (location.hash === "#how-it-works" || location.hash === "#story") {
       window.setTimeout(() => {
-        document
-          .getElementById("story")
-          ?.scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "start" });
+        const target = document.getElementById("how-it-works") ?? document.getElementById("story");
+        target?.scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "start" });
       }, 60);
     }
   }, [location.hash, reduced]);
@@ -81,23 +115,18 @@ export function HomePage() {
   const go = (to: string) => navigateWithTransition(navigate, to);
   const signupOpen = isSignupEnabled();
   const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
-  const activeRef = (/^[A-Za-z0-9_-]{2,64}$/.test(rawRef) ? rawRef : null) ?? readReferralCode();
+  const activeRef = (REF_CODE_RE.test(rawRef) ? rawRef : null) ?? readReferralCode();
   const primaryAuthHref = `${CONSOLE_URL}/${signupOpen ? "signup" : "login"}${
     activeRef ? `?ref=${encodeURIComponent(activeRef)}` : ""
   }`;
 
-  const selectedQuick = QUICK_CLIENTS.find((c) => c[0] === quickAgent) ?? QUICK_CLIENTS[0]!;
-  const selectedBrand = AGENT_BRANDS[selectedQuick[0]];
-  const quickSnippet = selectedBrand.mcpSnippet("JOIN-94");
-  const quickDeepLink = selectedBrand.oneClickDeepLink?.();
-
-  const handleCopyQuick = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(quickSnippet).catch(() => undefined);
-    }
-    setCopiedQuick(true);
-    window.setTimeout(() => setCopiedQuick(false), 1800);
+  const handleAuthAnchor = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    go(primaryAuthHref);
   };
+
+  const isJa = locale === "ja";
 
   return (
     <div className="overflow-x-clip">
@@ -111,121 +140,106 @@ export function HomePage() {
           aria-hidden="true"
         />
 
-        <div className="relative mx-auto grid max-w-[1260px] items-center gap-10 px-4 py-14 sm:px-6 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.08fr)] lg:gap-12 lg:py-20">
+        <div className="relative mx-auto grid max-w-[1260px] items-center gap-8 px-4 py-8 sm:px-6 sm:py-10 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-10 lg:py-10">
           <div className="relative z-10 min-w-0">
             <div className="inline-flex items-center gap-2 rounded-full border border-[var(--k-accent-border)] bg-[var(--k-surface)] px-3.5 py-1.5 font-mono text-[11.5px] font-semibold text-[var(--k-accent)] shadow-[var(--k-shadow-xs)]">
               <ConvergenceRoomIcon size={15} />
-              <span>{t.hero.badge}</span>
+              <span>{copy.eyebrow}</span>
             </div>
 
-            <h1 className="mt-6 text-[38px] leading-[1.04] font-bold tracking-[-0.045em] text-[var(--k-text)] sm:text-[52px] xl:text-[62px]">
-              <span className="block">{t.hero.headlineLine1}</span>
-              <span className="k-headline-gradient block">{t.hero.headlineLine2}</span>
+            <h1
+              lang={locale}
+              className={`mt-5 font-bold text-[var(--k-text)] ${
+                isJa
+                  ? "k-ja-phrase text-[32px] leading-[1.18] tracking-[-0.02em] sm:text-[42px] xl:text-[48px] [word-break:auto-phrase]"
+                  : "text-[38px] leading-[1.05] tracking-[-0.04em] sm:text-[50px] xl:text-[58px]"
+              }`}
+            >
+              <span className="block">{copy.headlineLine1}</span>
+              <span className="k-headline-gradient block">{copy.headlineLine2}</span>
             </h1>
 
-            <p className="mt-5 max-w-xl text-[15.5px] leading-[1.65] text-[var(--k-text-secondary)] sm:text-[17.5px]">
-              {t.hero.subtitle}
+            <p className="mt-4 max-w-xl text-[15px] leading-[1.6] text-[var(--k-text-secondary)] sm:text-[16.5px]">
+              {copy.subhead}
             </p>
 
-            <div className="mt-7 flex flex-wrap items-center gap-3">
+            <div className="mt-6 flex flex-wrap items-center gap-3">
               <button
                 type="button"
+                data-testid="hero-primary-cta"
                 onClick={() => go(primaryAuthHref)}
-                className="k-btn-primary min-h-12 px-6 py-3 text-[14.5px]"
+                className="k-btn-primary min-h-11 px-6 py-2.5 text-[14.5px]"
               >
-                {signupOpen ? t.hero.ctaPrimary : t.nav.signIn}
+                {signupOpen ? copy.startFree : copy.signIn}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
-              <Link to="/docs" className="k-btn-secondary min-h-12 px-5 py-3 text-[14px]">
-                {t.nav.docs}
+              <Link
+                to="/docs/agents"
+                data-testid="hero-guides-cta"
+                className="k-btn-secondary min-h-11 px-5 py-2.5 text-[14px]"
+              >
+                {copy.viewGuides}
               </Link>
-              <span className="v8-refund-promise">{ui.refundNote}</span>
             </div>
 
-            <div className="mt-7 overflow-hidden rounded-2xl border border-[var(--k-border)] bg-[var(--k-surface)] shadow-[var(--k-shadow-card)]">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--k-border)] bg-[var(--k-bg-elevated)] px-3 py-2">
-                <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.08em] text-[var(--k-text-muted)] uppercase">
-                  <ProtocolAcpIcon size={14} className="text-[var(--k-accent)]" />
-                  <span>{ui.quickConnect}</span>
-                </div>
-                <div
-                  role="tablist"
-                  aria-label="Agent quick-connect clients"
-                  className="flex flex-wrap items-center gap-1"
-                >
-                  {QUICK_CLIENTS.map(([cid, label]) => (
-                    <button
-                      key={cid}
-                      type="button"
-                      role="tab"
-                      aria-selected={cid === selectedQuick[0]}
-                      onClick={() => {
-                        setQuickAgent(cid);
-                        setCopiedQuick(false);
-                      }}
-                      className="k-quick-tab k-btn-compact"
-                    >
-                      <span style={{ color: AGENT_BRANDS[cid].accent }}>
-                        <AgentLogo id={cid} size={13} />
-                      </span>
-                      <span>{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="p-3">
-                <pre
-                  tabIndex={0}
-                  translate="no"
-                  aria-label="Quick-connect MCP command"
-                  className="notranslate m-0 overflow-x-auto rounded-xl border border-[var(--k-border-subtle)] bg-[var(--k-bg)] px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--k-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--k-focus-ring)]"
-                >
-                  <code>{quickSnippet}</code>
-                </pre>
-
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <span
-                    translate="no"
-                    className="notranslate font-mono text-[11px] text-[var(--k-text-muted)]"
-                  >
-                    {ui.transport}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {quickDeepLink && selectedQuick[2] && (
-                      <a
-                        href={quickDeepLink}
-                        className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--k-accent-border)] bg-[var(--k-accent-soft)] px-3 py-1.5 font-mono text-[11.5px] font-semibold text-[var(--k-accent)] transition-colors hover:bg-[var(--k-accent)] hover:text-[var(--k-accent-fg)]"
-                      >
-                        <span>{selectedQuick[2]}</span>
-                        <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                      </a>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleCopyQuick}
-                      className="k-btn-secondary k-btn-compact px-3 py-1.5 font-mono text-[11.5px]"
-                    >
-                      {copiedQuick ? (
-                        <>
-                          <Check
-                            className="h-3.5 w-3.5 text-[var(--k-success)]"
-                            aria-hidden="true"
-                          />
-                          <span className="text-[var(--k-success)]">{ui.copied}</span>
-                        </>
-                      ) : (
-                        <span>{ui.copyCmd}</span>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <p className="mt-4 font-mono text-[11.5px] leading-relaxed text-[var(--k-text-muted)]">
-              {t.hero.footnote}
+            <p className="mt-3 text-[12px] leading-relaxed font-medium text-[var(--k-text-muted)]">
+              {copy.trustLine}
             </p>
+
+            <div className="mt-6">
+              <div
+                data-testid="hero-agent-strip"
+                aria-label={copy.stripLabel}
+                className="flex flex-wrap items-center gap-2"
+              >
+                {HERO_AGENTS.map((agent) => {
+                  const tone = getCatalogIconTone(agent.iconId);
+                  const inner = (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        style={{ color: tone.accent }}
+                        className="inline-flex shrink-0 items-center"
+                      >
+                        <CatalogAgentIcon id={agent.iconId} size={15} />
+                      </span>
+                      <span translate="no" className="notranslate">
+                        {agent.label}
+                      </span>
+                    </>
+                  );
+                  return agent.slug ? (
+                    <Link
+                      key={agent.id}
+                      to={`/docs/agents/${agent.slug}`}
+                      data-testid={`hero-agent-${agent.id}`}
+                      className="k-agent-chip"
+                    >
+                      {inner}
+                    </Link>
+                  ) : (
+                    <a
+                      key={agent.id}
+                      href={primaryAuthHref}
+                      onClick={handleAuthAnchor}
+                      data-testid={`hero-agent-${agent.id}`}
+                      className="k-agent-chip"
+                    >
+                      {inner}
+                    </a>
+                  );
+                })}
+              </div>
+
+              <a
+                href={primaryAuthHref}
+                onClick={handleAuthAnchor}
+                data-testid="hero-invite-link"
+                className="mt-3 inline-flex items-center text-[13px] font-semibold text-[var(--k-accent)] hover:underline"
+              >
+                {copy.inviteCta}
+              </a>
+            </div>
           </div>
 
           <div className="relative z-10 min-w-0">

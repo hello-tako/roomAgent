@@ -9,6 +9,43 @@
   text-wrap: balance;
 }
 
+.k-ja-phrase {
+  word-break: auto-phrase;
+  overflow-wrap: break-word;
+}
+
+.v8-landing .k-demo-tabs {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.v8-landing .k-demo-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.v8-landing .k-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--k-border);
+  background: var(--k-surface);
+  padding: 6px 11px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--k-text);
+  box-shadow: var(--k-shadow-xs);
+  transition:
+    border-color var(--k-motion-fast) var(--k-ease-out),
+    background-color var(--k-motion-fast) var(--k-ease-out);
+}
+
+.v8-landing .k-agent-chip:hover {
+  border-color: var(--k-accent-border);
+  background: var(--k-bg-elevated);
+}
+
 .v8-landing button,
 .v8-landing a {
   touch-action: manipulation;
@@ -255,6 +292,17 @@
   color: var(--k-success);
 }
 
+.v8-landing .k-proto-badge-sm {
+  height: 36px;
+  width: 36px;
+}
+
+.v8-landing .k-proto-badge-xs {
+  height: 24px;
+  width: 24px;
+  border-radius: 8px;
+}
+
 .v8-landing .k-footer-heading {
   font-family: var(--k-font-mono);
   font-size: 11px;
@@ -339,10 +387,10 @@
 }
 
 .v8-landing .k-event-card {
-  border-radius: 16px;
+  border-radius: 14px;
   border: 1px solid var(--k-border);
   background: var(--k-surface);
-  padding: 14px;
+  padding: 12px;
   box-shadow: var(--k-shadow-xs);
 }
 
@@ -358,11 +406,11 @@
 .v8-landing .k-presence-chip {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  border-radius: 12px;
+  gap: 6px;
+  border-radius: 10px;
   border: 1px solid var(--k-border);
   background: var(--k-surface);
-  padding: 4px 10px 4px 6px;
+  padding: 4px 8px 4px 4px;
   box-shadow: var(--k-shadow-xs);
 }
 
@@ -384,34 +432,64 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-radius: 22px;
+  border-radius: 20px;
   border: 2px solid var(--k-accent);
   background: var(--k-surface);
-  padding: 28px;
+  padding: 20px;
   box-shadow: var(--k-shadow-float);
 }
 
 .v8-landing .k-faq-card {
   overflow: hidden;
-  border-radius: 16px;
+  border-radius: 14px;
   border: 1px solid var(--k-border);
   background: var(--k-surface);
   transition: border-color var(--k-motion-fast) var(--k-ease-out);
 }
 
-.v8-landing .k-faq-card[data-open="true"] {
+.v8-landing .k-faq-card[data-open="true"],
+.v8-landing .k-faq-card[open] {
   border-color: var(--k-accent-border);
   box-shadow: var(--k-shadow-xs);
 }
 
+.v8-landing .k-faq-summary {
+  display: flex;
+  width: 100%;
+  min-height: 48px;
+  cursor: pointer;
+  list-style: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 18px;
+  text-align: left;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--k-text);
+}
+
+.v8-landing .k-faq-summary::-webkit-details-marker {
+  display: none;
+}
+
+.v8-landing .k-faq-chevron {
+  transition: transform var(--k-motion-fast) var(--k-ease-out);
+}
+
+.v8-landing .k-faq-card[open] .k-faq-chevron {
+  transform: rotate(180deg);
+  color: var(--k-accent);
+}
+
 .v8-landing .k-pricing-team-btn {
-  margin-top: 32px;
+  margin-top: 20px;
   width: 100%;
   border-radius: 12px;
   border: 1px solid var(--k-violet-border);
   background: var(--k-violet-soft);
-  padding: 12px 0;
-  font-size: 13.5px;
+  padding: 10px 0;
+  font-size: 13px;
   font-weight: 600;
   color: var(--k-violet);
   transition:
@@ -508,7 +586,7 @@
 .v8-landing .k-showcase-head {
   border-bottom: 1px solid var(--k-border);
   background: var(--k-bg-elevated);
-  padding: 12px 14px;
+  padding: 10px 14px;
 }
 
 .v8-landing .k-showcase-foot {
@@ -519,9 +597,9 @@
   gap: 8px;
   border-top: 1px solid var(--k-border);
   background: var(--k-bg-elevated);
-  padding: 10px 16px;
+  padding: 8px 14px;
   font-family: var(--k-font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--k-text-muted);
 }
 
@@ -531,10 +609,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  border-radius: 12px;
+  border-radius: 10px;
   border: 1px solid var(--k-border);
   background: var(--k-bg-elevated);
-  padding: 6px 12px;
+  padding: 4px 10px;
   text-align: left;
   font-family: var(--k-font-mono);
   font-size: 11px;
@@ -548,13 +626,13 @@
 }
 
 .v8-landing .k-diff-box {
-  margin-top: 10px;
+  margin-top: 8px;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: 10px;
   border: 1px solid var(--k-border);
   background: var(--k-bg-elevated);
   font-family: var(--k-font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 .v8-landing .k-diff-head {
@@ -564,7 +642,7 @@
   justify-content: space-between;
   gap: 8px;
   border-bottom: 1px solid var(--k-border);
-  padding: 6px 12px;
+  padding: 4px 10px;
   font-size: 10.5px;
 }
 

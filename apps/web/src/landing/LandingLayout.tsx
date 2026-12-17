@@ -27,6 +27,7 @@ import "./satellites.css";
 const FOOTER_LOCALE_FALLBACKS: Record<
   Locale,
   {
+    tagline: string;
     solutionsHeading: string;
     legalHeading: string;
     contactLabel: string;
@@ -34,22 +35,25 @@ const FOOTER_LOCALE_FALLBACKS: Record<
   }
 > = {
   en: {
+    tagline: "Shared rooms for people, personal assistants, and coding agents.",
     solutionsHeading: "Solutions",
     legalHeading: "Legal",
     contactLabel: "Contact:",
-    dodoTagline: "Dodo Payments · 14-day trial · 100% 14-day refund",
+    dodoTagline: "Dodo Payments - 14-day trial - 100% 14-day refund",
   },
   vi: {
+    tagline: "Phòng làm việc chung cho con người, trợ lý cá nhân và agent lập trình.",
     solutionsHeading: "Giải pháp",
     legalHeading: "Pháp lý",
     contactLabel: "Liên hệ:",
-    dodoTagline: "Dodo Payments · Dùng thử 14 ngày · Hoàn tiền 100% trong 14 ngày",
+    dodoTagline: "Dodo Payments - Dùng thử 14 ngày - Hoàn tiền 100% trong 14 ngày",
   },
   ja: {
+    tagline: "人とパーソナルAI・コーディングエージェントのための共有ルーム。",
     solutionsHeading: "ソリューション",
     legalHeading: "法務情報",
     contactLabel: "お問い合わせ:",
-    dodoTagline: "Dodo Payments · 14日間無料トライアル · 14日間100%返金保証",
+    dodoTagline: "Dodo Payments - 14日間無料トライアル - 14日間100%返金保証",
   },
 };
 
@@ -96,14 +100,15 @@ export function LandingLayout({ children }: { children: ReactNode }) {
     setMobileOpen(false);
   }, [location.pathname]);
 
-  const navLinks: Array<{ to: string; label: string; isStory?: boolean }> = [
-    { to: "/#story", label: t.nav.product, isStory: true },
+  const navLinks: Array<{ to: string; label: string; isProduct?: boolean }> = [
+    { to: "/#how-it-works", label: t.nav.product, isProduct: true },
     { to: "/pricing", label: t.nav.pricing },
     { to: "/docs", label: t.nav.docs },
     { to: "/security", label: t.nav.security },
     { to: "/changelog", label: t.nav.changelog },
   ];
 
+  const showSolutions = isW6PersonaLandingEnabled();
   const signupOpen = isSignupEnabled();
   const rawRef = new URLSearchParams(location.search).get("ref")?.trim() ?? "";
   const activeRef = (/^[A-Za-z0-9_-]{2,64}$/.test(rawRef) ? rawRef : null) ?? readReferralCode();
@@ -126,7 +131,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
   const goProduct = () => {
     setMobileOpen(false);
     if (location.pathname === "/") {
-      const target = document.getElementById("story");
+      const target = document.getElementById("how-it-works") ?? document.getElementById("story");
       if (target) {
         target.scrollIntoView({
           behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -137,7 +142,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
         return;
       }
     }
-    go("/#story");
+    go("/#how-it-works");
   };
 
   return (
@@ -160,11 +165,12 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             className="hidden items-center gap-1 rounded-full border border-[var(--k-border)] bg-[var(--k-surface-glass)] p-1 shadow-[var(--k-shadow-xs)] lg:flex"
           >
             {navLinks.map((item) => {
-              const active = item.isStory
-                ? location.pathname === "/" && location.hash === "#story"
+              const active = item.isProduct
+                ? location.pathname === "/" &&
+                  (location.hash === "#how-it-works" || location.hash === "#story")
                 : location.pathname === item.to ||
                   (item.to === "/docs" && location.pathname.startsWith("/docs/"));
-              return item.isStory ? (
+              return item.isProduct ? (
                 <button
                   key={item.to}
                   type="button"
@@ -187,53 +193,54 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             })}
           </nav>
 
-          <div className="hidden items-center gap-2 lg:flex">
-            <LanguageSwitcher compact />
+          <div className="flex items-center gap-2">
+            <div className="hidden lg:flex">
+              <LanguageSwitcher compact />
+            </div>
             <ThemeToggle compact />
-            <span className="h-5 w-px bg-[var(--k-border)]" aria-hidden="true" />
-            {signedIn ? (
-              <button
-                type="button"
-                onClick={() => go(CONSOLE_URL)}
-                className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
-              >
-                {t.nav.openConsole}
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            ) : (
-              <>
+            <div className="hidden items-center gap-2 lg:flex">
+              <span className="h-5 w-px bg-[var(--k-border)]" aria-hidden="true" />
+              {signedIn ? (
                 <button
                   type="button"
-                  onClick={() => go(loginHref)}
-                  className={
-                    signupOpen
-                      ? "k-btn-compact whitespace-nowrap rounded-xl px-3 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
-                      : "k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
-                  }
+                  onClick={() => go(CONSOLE_URL)}
+                  className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
                 >
-                  {t.nav.signIn}
+                  {t.nav.openConsole}
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
-                {signupOpen && (
+              ) : (
+                <>
                   <button
                     type="button"
-                    onClick={() => go(signupHref)}
-                    className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
+                    onClick={() => go(loginHref)}
+                    className={
+                      signupOpen
+                        ? "k-btn-compact whitespace-nowrap rounded-xl px-3 py-2 text-[13px] font-medium text-[var(--k-text-secondary)] hover:bg-[var(--k-hover)] hover:text-[var(--k-text)]"
+                        : "k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
+                    }
                   >
-                    {t.nav.startFree}
+                    {t.nav.signIn}
                   </button>
-                )}
-              </>
-            )}
-          </div>
+                  {signupOpen && (
+                    <button
+                      type="button"
+                      onClick={() => go(signupHref)}
+                      className="k-btn-primary k-btn-compact whitespace-nowrap px-4 py-2 text-[13px]"
+                    >
+                      {t.nav.startFree}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
 
-          <div className="flex items-center gap-2 lg:hidden">
-            <ThemeToggle compact />
             <button
               type="button"
               aria-label="Toggle navigation menu"
               aria-expanded={mobileOpen}
               onClick={() => setMobileOpen((v) => !v)}
-              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)]"
+              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--k-border-strong)] bg-[var(--k-surface)] text-[var(--k-text)] shadow-[var(--k-shadow-xs)] lg:hidden"
             >
               {mobileOpen ? (
                 <X className="h-5 w-5" aria-hidden="true" />
@@ -248,7 +255,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
           <div className="border-t border-[var(--k-border)] bg-[var(--k-surface)] px-4 py-4 shadow-[var(--k-shadow-float)] lg:hidden">
             <div className="flex flex-col gap-1.5">
               {navLinks.map((item) =>
-                item.isStory ? (
+                item.isProduct ? (
                   <button
                     key={item.to}
                     type="button"
@@ -265,7 +272,6 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               )}
               <div className="my-2 flex items-center justify-between gap-2 border-t border-[var(--k-border)] pt-3">
                 <LanguageSwitcher />
-                <ThemeToggle />
               </div>
               {signedIn ? (
                 <a
@@ -314,32 +320,38 @@ export function LandingLayout({ children }: { children: ReactNode }) {
           aria-hidden="true"
         />
         <div className="k-prism-rule h-[2px] w-full opacity-75" aria-hidden="true" />
-        <div className="relative mx-auto max-w-[1240px] px-4 py-16 sm:px-6">
-          <div className="grid grid-cols-1 gap-10 md:grid-cols-12">
-            <div className="md:col-span-4">
+        <div className="relative mx-auto max-w-[1240px] px-4 py-10 sm:px-6">
+          <div data-testid="landing-footer-grid" className="grid grid-cols-1 gap-8 md:grid-cols-12">
+            <div
+              data-footer-col="brand"
+              className={showSolutions ? "md:col-span-4" : "md:col-span-6"}
+            >
               <KumiroWordmark size={26} />
-              <p className="mt-3.5 max-w-xs text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
-                {t.footer.tagline}
+              <p className="mt-3 max-w-sm text-[13.5px] leading-relaxed text-[var(--k-text-secondary)]">
+                {footerFallback.tagline}
               </p>
 
-              <div className="mt-5 inline-flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-2 font-mono text-[11.5px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)]">
+              <div className="mt-4 inline-flex items-center gap-2 rounded-xl border border-[var(--k-border)] bg-[var(--k-surface)] px-3 py-1.5 font-mono text-[11px] text-[var(--k-text-secondary)] shadow-[var(--k-shadow-xs)]">
                 <ConvergenceRoomIcon size={14} className="text-[var(--k-accent)]" />
-                <span>MCP · A2A v1.0 · ACP · WSS</span>
+                <span>MCP | A2A | Email | Webhook</span>
               </div>
 
-              <div className="mt-4 font-mono text-[12px] text-[var(--k-text-muted)]">
+              <div className="mt-3.5 font-mono text-[12px] text-[var(--k-text-muted)]">
                 {contactLabel}{" "}
                 <Link
                   to="/support"
                   className="text-[var(--k-text-secondary)] underline decoration-[var(--k-border-strong)] underline-offset-4 transition-colors hover:text-[var(--k-accent)]"
                 >
-                  {locale === "vi" ? "Hỗ trợ" : locale === "ja" ? "サポート" : "Support"} ·{" "}
+                  {locale === "vi" ? "Hỗ trợ" : locale === "ja" ? "サポート" : "Support"} |{" "}
                   {SUPPORT_EMAIL}
                 </Link>
               </div>
             </div>
 
-            <div className="md:col-span-2">
+            <div
+              data-footer-col="product"
+              className={showSolutions ? "md:col-span-2" : "md:col-span-3"}
+            >
               <div className="k-footer-heading">{t.nav.product}</div>
               <ul className="k-footer-list">
                 <li>
@@ -362,8 +374,8 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               </ul>
             </div>
 
-            {isW6PersonaLandingEnabled() && (
-              <div className="md:col-span-3">
+            {showSolutions && (
+              <div data-footer-col="solutions" className="md:col-span-3">
                 <div className="k-footer-heading">{solutionsHeading}</div>
                 <ul className="k-footer-list">
                   {(["dev", "creator", "commerce", "research", "support", "agency"] as const).map(
@@ -377,7 +389,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
               </div>
             )}
 
-            <div className="md:col-span-3">
+            <div data-footer-col="legal" className="md:col-span-3">
               <div className="k-footer-heading">{legalHeading}</div>
               <ul className="k-footer-list">
                 <li>
@@ -396,7 +408,7 @@ export function LandingLayout({ children }: { children: ReactNode }) {
             </div>
           </div>
 
-          <div className="mt-12 flex flex-col items-start justify-between gap-4 border-t border-[var(--k-border)] pt-6 text-[12.5px] text-[var(--k-text-muted)] sm:flex-row sm:items-center">
+          <div className="mt-8 flex flex-col items-start justify-between gap-3 border-t border-[var(--k-border)] pt-5 text-[12.5px] text-[var(--k-text-muted)] sm:flex-row sm:items-center">
             <span>{t.footer.copyright}</span>
             <span className="font-mono text-[11.5px]">{dodoTagline}</span>
           </div>

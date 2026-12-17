@@ -484,7 +484,7 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     );
   });
 
-  it("renders 5-Tab Dual-Theme Live Product Playground on Landing and translate='no' on LandingLayout", async () => {
+  it("renders 3-tab Demo Showcase on Landing, global ThemeToggle only, and translate='no' on LandingLayout", async () => {
     await renderIntoHost(
       <MemoryRouter initialEntries={["/"]}>
         <ThemeProvider>
@@ -508,45 +508,50 @@ describe("Kumiro V10 Hyperion UI & Bundle Architecture", () => {
     expect(landingRoot.attributes.translate).toBe("no");
     expect(landingRoot.attributes.class).toContain("notranslate");
 
-    // Verify all 5 interactive tabs exist
-    for (const tabId of ["swarm", "timetravel", "zerotrust", "finops", "compliance"]) {
+    // Verify all 3 streamlined Demo tabs exist (M2 T032) and legacy 5-tab V10 jargon is absent
+    for (const tabId of ["personal", "coding", "content"]) {
       findNode(host.container, (n) => n.attributes["data-testid"] === `hero-tab-${tabId}`, tabId);
     }
+    expect(
+      host.container
+        .all()
+        .some((n) => n.attributes["data-testid"] === "hero-demo-badge" && n.text() === "Demo"),
+    ).toBe(true);
 
-    // Switch through tabs and verify content updates
-    const ttTab = findNode(
+    const codingTab = findNode(
       host.container,
-      (n) => n.attributes["data-testid"] === "hero-tab-timetravel",
-      "Time-Travel tab",
+      (n) => n.attributes["data-testid"] === "hero-tab-coding",
+      "Coding tab",
     );
-    await clickNode(host.container, ttTab);
-    expect(host.container.text()).toContain("speculative room branch");
-    expect(host.container.text()).toContain("4-Plane diff");
+    await clickNode(host.container, codingTab);
+    expect(host.container.text()).not.toContain("Tarjan SCC");
+    expect(host.container.text()).not.toContain("V10 LIVE");
 
-    const replayTab = findNode(
+    const contentTab = findNode(
       host.container,
-      (n) => n.attributes["data-testid"] === "hero-tab-compliance",
-      "Public Replay & Compliance tab",
+      (n) => n.attributes["data-testid"] === "hero-tab-content",
+      "Content tab",
     );
-    await clickNode(host.container, replayTab);
-    expect(host.container.text()).toContain("EU AI Act");
+    await clickNode(host.container, contentTab);
+    expect(host.container.text()).not.toContain("EU AI Act");
 
-    // Verify no dead /replay/architecture-preview CTA is rendered
+    // Verify no dead /replay/architecture-preview CTA or standalone showcase theme toggle
     expect(
       host.container
         .all()
         .some(
           (n) =>
             n.attributes["data-testid"] === "showcase-replay-cta" ||
+            n.attributes["data-testid"] === "showcase-theme-toggle" ||
             n.attributes.href === "/replay/architecture-preview",
         ),
     ).toBe(false);
 
-    // In-frame Dual-Theme toggle switches document theme
+    // Single global header ThemeToggle switches document theme
     const themeToggleBtn = findNode(
       host.container,
-      (n) => n.attributes["data-testid"] === "showcase-theme-toggle",
-      "Showcase theme toggle",
+      (n) => n.attributes["data-testid"] === "theme-toggle",
+      "Global theme toggle",
     );
     await clickNode(host.container, themeToggleBtn);
     expect(document.documentElement.setAttribute).toHaveBeenCalledWith("data-theme", "dark");
