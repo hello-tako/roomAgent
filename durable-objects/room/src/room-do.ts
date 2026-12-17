@@ -236,6 +236,7 @@ export interface RoomMutation extends RoomDecision {
 
 export interface RoomLog extends RoomDecision {
   events: RoomEnvelope[];
+  hasMore?: boolean;
 }
 
 export interface RoomWaitResult extends RoomDecision {
@@ -340,6 +341,37 @@ export interface RoomSnapshot {
 }
 
 const WS_AUTH_TIMEOUT_MS = 10_000;
+const TYPING_THROTTLE_MS = 800;
+const TYPING_TTL_MS = 5_000;
+
+function parseTypingFrame(raw: string): { isTyping: boolean } | null | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.type !== "typing") {
+    return undefined;
+  }
+  if (record.v !== undefined && record.v !== 1) {
+    return null;
+  }
+  if (typeof record.is_typing === "boolean") {
+    return { isTyping: record.is_typing };
+  }
+  if (record.data && typeof record.data === "object" && !Array.isArray(record.data)) {
+    const data = record.data as Record<string, unknown>;
+    if (typeof data.is_typing === "boolean") {
+      return { isTyping: data.is_typing };
+    }
+  }
+  return null;
+}
 const MAX_WAITERS = 50;
 const MAX_WAITERS_PER_ACTOR = 4;
 const CANCELLED_WAITER_TTL_MS = 60_000;
@@ -426,6 +458,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
   private readonly cancelledWaiters = new Map<string, number>();
   private readonly waiterCountByActor = new Map<string, number>();
   private readonly activityRateWindows = new Map<string, number[]>();
+  private readonly typingLastBroadcastMs = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: RoomEnv) {
     super(ctx, env);
@@ -2121,6 +2154,7 @@ export class RoomDO extends DurableObject<RoomEnv> {
       return { ...deny("INVALID_SEQUENCE", opened.seq), events: [] };
     }
     const cutoff = resolveHistoryCutoff(command);
+    const fetchLimit = limit + 1;
     const rows =
       beforeSeq === null
         ? cutoff
@@ -2128,13 +2162,13 @@ export class RoomDO extends DurableObject<RoomEnv> {
               .exec<StoredEvent>(
                 `SELECT seq, event_id, type, body FROM events WHERE created_at >= ? ORDER BY seq DESC LIMIT ?`,
                 cutoff,
-                limit,
+                fetchLimit,
               )
               .toArray()
           : this.ctx.storage.sql
               .exec<StoredEvent>(
                 `SELECT seq, event_id, type, body FROM events ORDER BY seq DESC LIMIT ?`,
-                limit,
+                fetchLimit,
               )
               .toArray()
         : cutoff
@@ -2143,20 +2177,22 @@ export class RoomDO extends DurableObject<RoomEnv> {
                 `SELECT seq, event_id, type, body FROM events WHERE seq < ? AND created_at >= ? ORDER BY seq DESC LIMIT ?`,
                 beforeSeq,
                 cutoff,
-                limit,
+                fetchLimit,
               )
               .toArray()
           : this.ctx.storage.sql
               .exec<StoredEvent>(
                 `SELECT seq, event_id, type, body FROM events WHERE seq < ? ORDER BY seq DESC LIMIT ?`,
                 beforeSeq,
-                limit,
+                fetchLimit,
               )
               .toArray();
+    const hasMore = rows.length > limit;
     const events = rows
+      .slice(0, limit)
       .reverse()
       .map((row) => envelope(row.type, row.event_id, row.seq, parseData(row.body)));
-    return { ...allow(opened.seq), events };
+    return { ...allow(opened.seq), events, hasMore };
   }
 
   async tasks(command: RoomTasksCommand): Promise<RoomTasksResult> {
@@ -2717,6 +2753,34 @@ export class RoomDO extends DurableObject<RoomEnv> {
       this.send(ws, this.errorEnvelope("INVALID_INPUT", "Message is not valid."));
       return;
     }
+    if (message.length <= 1024 && message.includes('"typing"')) {
+      const typing = parseTypingFrame(message);
+      if (typing !== undefined) {
+        if (typing === null) {
+          this.send(ws, this.errorEnvelope("INVALID_INPUT", "Typing frame is not valid."));
+          return;
+        }
+        const humanSocket = readHumanAttachment(ws);
+        const agentSocket = humanSocket ? null : readAttachment(ws);
+        if (!humanSocket && !agentSocket) {
+          this.send(ws, this.errorEnvelope("NOT_READY", "Session hello is required."));
+          return;
+        }
+        const boundRoom = this.bound();
+        if (!boundRoom) {
+          this.send(ws, this.errorEnvelope("TENANT_BOUNDARY", "Room was not found."));
+          return;
+        }
+        this.dispatchTyping(
+          boundRoom.roomId,
+          humanSocket ? "human" : "employee",
+          humanSocket ? humanSocket.userId : agentSocket!.employeeId,
+          typing.isTyping,
+          ws,
+        );
+        return;
+      }
+    }
     const parsed = parseClientMessage(message);
     if (!parsed) {
       this.send(ws, this.errorEnvelope("INVALID_INPUT", "Message is not valid."));
@@ -2850,11 +2914,16 @@ export class RoomDO extends DurableObject<RoomEnv> {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
+    const closingHuman = readHumanAttachment(ws);
+    if (closingHuman) {
+      this.typingLastBroadcastMs.delete(`human:${closingHuman.userId}`);
+    }
     const attachment = readAttachment(ws);
     if (!attachment) {
       await this.refreshAuthAlarm(ws);
       return;
     }
+    this.typingLastBroadcastMs.delete(`employee:${attachment.employeeId}`);
     const stillOpen = this.socketsFor(attachment.employeeId).some(
       (socket) =>
         socket !== ws &&
@@ -3399,7 +3468,36 @@ export class RoomDO extends DurableObject<RoomEnv> {
       await this.project(input.orgId, input.roomId, applied);
       this.broadcast(applied.envelope);
     }
+    if (
+      input.type === "message.created" &&
+      typeof input.data.body === "string" &&
+      input.data.body.length > 0
+    ) {
+      await this.indexRoomMessageSearch(
+        input.orgId,
+        input.roomId,
+        applied.envelope.seq,
+        input.data.body,
+      );
+    }
     return { ...allow(applied.envelope.seq), event: applied.envelope, duplicate: false };
+  }
+
+  private async indexRoomMessageSearch(
+    orgId: string,
+    roomId: string,
+    seq: number,
+    body: string,
+  ): Promise<void> {
+    try {
+      await this.env.DB.prepare(
+        `INSERT INTO room_message_search_index (room_id, org_id, seq, body) VALUES (?, ?, ?, ?)`,
+      )
+        .bind(roomId, orgId, seq, redactSecrets(body))
+        .run();
+    } catch {
+      // Search index table may be absent in isolated legacy DO unit tests.
+    }
   }
 
   private async open(command: ActorCommand, action: string, write = false): Promise<RoomDecision> {
@@ -4659,6 +4757,205 @@ export class RoomDO extends DurableObject<RoomEnv> {
         }
       }
     }
+  }
+
+  private dispatchTyping(
+    roomId: string,
+    actorType: RoomActorType,
+    actorId: string,
+    isTyping: boolean,
+    except?: WebSocket,
+  ): boolean {
+    const key = `${actorType}:${actorId}`;
+    const nowMs = Date.now();
+    if (isTyping) {
+      const last = this.typingLastBroadcastMs.get(key);
+      if (last !== undefined && nowMs - last < TYPING_THROTTLE_MS) {
+        return true;
+      }
+      if (this.typingLastBroadcastMs.size >= 256) {
+        for (const [entryKey, ts] of this.typingLastBroadcastMs) {
+          if (nowMs - ts >= 10_000) this.typingLastBroadcastMs.delete(entryKey);
+        }
+        if (this.typingLastBroadcastMs.size >= 256) {
+          const oldest = this.typingLastBroadcastMs.keys().next().value;
+          if (oldest !== undefined) this.typingLastBroadcastMs.delete(oldest);
+        }
+      }
+      this.typingLastBroadcastMs.set(key, nowMs);
+    } else {
+      this.typingLastBroadcastMs.delete(key);
+    }
+    this.broadcastRaw(
+      {
+        v: 1,
+        type: "typing",
+        data: {
+          room_id: roomId,
+          actor_id: actorId,
+          actor_type: actorType,
+          is_typing: Boolean(isTyping),
+          expires_at: new Date(nowMs + TYPING_TTL_MS).toISOString(),
+        },
+      },
+      except,
+    );
+    return false;
+  }
+
+  async emitTyping(input: {
+    orgId: string;
+    roomId: string;
+    actorType: RoomActorType;
+    actorId: string;
+    isTyping: boolean;
+  }): Promise<{ ok: boolean; throttled: boolean }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { ok: false, throttled: false };
+    }
+    const throttled = this.dispatchTyping(
+      input.roomId,
+      input.actorType,
+      input.actorId,
+      Boolean(input.isTyping),
+    );
+    return { ok: true, throttled };
+  }
+
+  async broadcastRoomEvent(input: {
+    orgId: string;
+    roomId: string;
+    type: string;
+    data: Record<string, unknown>;
+  }): Promise<{ ok: boolean }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { ok: false };
+    }
+    if (typeof input.type !== "string" || input.type.length < 1 || input.type.length > 80) {
+      return { ok: false };
+    }
+    this.broadcastRaw({
+      v: 1,
+      type: input.type,
+      event_id: createId("evt"),
+      ts: new Date().toISOString(),
+      data: input.data,
+    });
+    return { ok: true };
+  }
+
+  async minSeqSince(input: {
+    orgId: string;
+    roomId: string;
+    minCreatedAt: string;
+  }): Promise<{ minSeq: number | null }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { minSeq: null };
+    }
+    const head = this.seq();
+    if (head <= 0) {
+      return { minSeq: null };
+    }
+    const row = this.ctx.storage.sql
+      .exec<{ min_seq: number | null }>(
+        `SELECT MIN(seq) AS min_seq FROM events WHERE created_at >= ?`,
+        input.minCreatedAt,
+      )
+      .toArray()[0];
+    return { minSeq: row?.min_seq ?? head + 1 };
+  }
+
+  async notifyThreadReply(input: {
+    orgId: string;
+    roomId: string;
+    threadId: string;
+    parentSeq: number | null;
+    message: Record<string, unknown>;
+    messageId: string;
+    actorType: RoomActorType;
+    actorId: string;
+    body: string;
+    messageCount: number;
+  }): Promise<{ ok: boolean; woken: string[] }> {
+    const bound = this.bound();
+    if (!bound || bound.orgId !== input.orgId || bound.roomId !== input.roomId) {
+      return { ok: false, woken: [] };
+    }
+    const nowIso = new Date().toISOString();
+    this.broadcastRaw({
+      v: 1,
+      type: "thread.reply.created",
+      event_id: createId("evt"),
+      ts: nowIso,
+      data: {
+        room_id: input.roomId,
+        thread_id: input.threadId,
+        parent_seq: input.parentSeq,
+        root_event_seq: input.parentSeq,
+        message: input.message,
+        message_count: input.messageCount,
+      },
+    });
+    if (this.currentRoomState() === "paused" || !input.body.includes("@")) {
+      return { ok: true, woken: [] };
+    }
+    const audience = await this.messageAudience(
+      {
+        orgId: input.orgId,
+        roomId: input.roomId,
+        actorType: input.actorType,
+        actorId: input.actorId,
+        body: input.body,
+        idempotencyKey: `thr_${input.messageId.slice(-24)}`,
+      },
+      input.body,
+      { enforceMentionLimit: false },
+    );
+    if (!audience || audience.mentionsJson === null || audience.targets.length === 0) {
+      return { ok: true, woken: [] };
+    }
+    const wakeTargets = audience.targets.filter(
+      (id) => !(input.actorType === "employee" && id === input.actorId),
+    );
+    if (wakeTargets.length === 0) {
+      return { ok: true, woken: [] };
+    }
+    const refSeq = input.parentSeq ?? 0;
+    await this.enqueueAgentWakes(
+      input.orgId,
+      input.roomId,
+      wakeTargets,
+      refSeq,
+      input.messageId,
+      input.actorType,
+      input.actorId,
+      input.body,
+      { allowAgentWakes: true },
+    );
+    await Promise.allSettled(
+      wakeTargets.map((employeeId) =>
+        this.env.AGENT.getByName(`agent:${input.orgId}:${employeeId}`).pushStreamEvent({
+          orgId: input.orgId,
+          employeeId,
+          type: "room.message",
+          data: {
+            room_id: input.roomId,
+            room_seq: refSeq,
+            thread_id: input.threadId,
+            message_id: input.messageId,
+            event_type: "thread.reply.created",
+            actor_type: input.actorType,
+            actor_id: input.actorId,
+            body: input.body.slice(0, 1800),
+            at: nowIso,
+          },
+        }),
+      ),
+    );
+    return { ok: true, woken: wakeTargets };
   }
 
   async streamMessageDelta(input: {

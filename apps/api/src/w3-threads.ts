@@ -713,15 +713,43 @@ export function registerW3ThreadRoutes(app: ApiApp): void {
 
     await recordRoomActivity(c.env.DB, actor, "thread.reply", message.id);
 
+    const responseThread = updatedThread ?? {
+      ...existingThread,
+      message_count: existingThread.message_count + 1,
+      updated_at: nowIso,
+      linked_task_id: existingThread.linked_task_id ?? resolvedTaskId,
+    };
+
+    if (existingThread.root_event_seq !== null && existingThread.root_event_seq > 0) {
+      await c.env.DB.prepare(
+        `INSERT INTO room_message_search_index (room_id, org_id, seq, body) VALUES (?, ?, ?, ?)`,
+      )
+        .bind(actor.roomId, actor.orgId, existingThread.root_event_seq, message.body)
+        .run()
+        .catch(() => {});
+    }
+
+    try {
+      await c.env.ROOM.getByName(`room:${actor.orgId}:${actor.roomId}`).notifyThreadReply({
+        orgId: actor.orgId,
+        roomId: actor.roomId,
+        threadId,
+        parentSeq: existingThread.root_event_seq,
+        message: { ...message },
+        messageId: message.id,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        body: message.body,
+        messageCount: responseThread.message_count,
+      });
+    } catch {
+      // Best-effort realtime broadcast and @mention wake after durable D1 insert.
+    }
+
     return c.json(
       {
         message,
-        thread: updatedThread ?? {
-          ...existingThread,
-          message_count: existingThread.message_count + 1,
-          updated_at: nowIso,
-          linked_task_id: existingThread.linked_task_id ?? resolvedTaskId,
-        },
+        thread: responseThread,
         ...(createdTask ? { created_task: createdTask } : {}),
       },
       201,
